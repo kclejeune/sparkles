@@ -547,3 +547,26 @@ fn directed_components_match_the_rule_evaluator() {
         );
     }
 }
+
+#[test]
+fn directed_cycle_chain_and_mixed_components_match_the_rules() {
+    let path = "ex:a ex:r ex:b . ex:b ex:r ex:c . ex:c ex:r ex:d . ex:d ex:r ex:e .";
+    for extra in [
+        "ex:e ex:r ex:a .",
+        "",
+        "ex:b ex:r ex:a . ex:d ex:r ex:c .",
+        "ex:e ex:r ex:a . ex:a ex:r ex:a, ex:d . ex:c ex:r ex:b .",
+    ] {
+        let s = store(&format!("{path} {extra}"));
+        for filter in ["", ", notEqual(?x, ?z)"] {
+            let p = Profile::Rules(format!(
+                "@prefix ex: <http://ex.org/>. [tr: (?x ex:r ?y), (?y ex:r ?z){filter} -> (?x ex:r ?z)]"
+            ));
+            assert_eq!(
+                facts(&s, &p, true),
+                facts(&s, &p, false),
+                "{extra} {filter}"
+            );
+        }
+    }
+}

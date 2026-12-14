@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Inner steps between two polls of the cancellation flag.
-const POLL_EVERY: usize = 1024;
+const POLL_EVERY: usize = 32;
 
 /// Counts inner steps and polls the cancellation flag every [`POLL_EVERY`] of them.
 struct Poll<'a> {
@@ -59,15 +59,22 @@ struct Poll<'a> {
 
 impl<'a> Poll<'a> {
     fn new(cancel: Option<&'a AtomicBool>) -> Poll<'a> {
-        Poll { cancel, steps: 0 }
+        // Observe an already cancelled run even on a tiny relation.
+        Poll {
+            cancel,
+            steps: POLL_EVERY - 1,
+        }
     }
 
     #[inline]
     fn tick(&mut self, k: usize) -> anyhow::Result<()> {
+        let Some(cancel) = self.cancel else {
+            return Ok(());
+        };
         self.steps += k;
         if self.steps >= POLL_EVERY {
             self.steps = 0;
-            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancel.load(Ordering::Relaxed) {
                 anyhow::bail!("reasoning cancelled");
             }
         }
@@ -176,6 +183,34 @@ impl<'g> Sink<'g> {
         self.total += 1;
         if self.out.len() >= self.batch {
             self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Append consecutive missing targets in bounded chunks. Only write
+    /// directly into already charged spare capacity. Leave every growth,
+    /// batch boundary and room failure to the ordinary single-pair path.
+    fn emit_run(
+        &mut self,
+        ids: &[u64],
+        pair: impl Fn(u64) -> Triple,
+        poll: &mut Poll,
+    ) -> anyhow::Result<()> {
+        poll.tick(POLL_EVERY)?;
+        for chunk in ids.chunks(POLL_EVERY) {
+            let n = chunk.len();
+            if n <= self.out.capacity() - self.out.len()
+                && n < self.batch - self.out.len()
+                && n <= self.room - self.total
+            {
+                self.out.extend(chunk.iter().copied().map(&pair));
+                self.total += n;
+            } else {
+                for &b in chunk {
+                    self.emit(pair(b))?;
+                }
+            }
+            poll.tick(POLL_EVERY)?;
         }
         Ok(())
     }
@@ -1902,6 +1937,13 @@ fn component_members(
     Ok((moff, members))
 }
 
+/// A single nontrivial SCC reaches every local node, including each source.
+/// Only a condensation DAG needs a bitset to describe the targets.
+enum Targets<'a> {
+    All,
+    Bits(&'a mut ReachRow),
+}
+
 /// A row of the condensation DAG, expanded to local node bits. Only the
 /// accumulator is dense. Rows waiting for other predecessors keep just their
 /// nonempty words, and the last reader frees them.
@@ -1934,9 +1976,20 @@ impl ReachRow {
 
     /// Restore the old sorted target order without sorting individual nodes.
     fn order(&mut self, poll: &mut Poll) -> anyhow::Result<()> {
-        if self.touched.len() <= 64 {
-            poll.tick(self.touched.len())?;
+        if self.touched.len() <= 64 && poll.cancel.is_none() {
             self.touched.sort_unstable();
+        } else if self.touched.len() <= 64 {
+            // Keep small sparse rows independent of the size of the graph,
+            // including when the sort itself must be interruptible.
+            for i in 1..self.touched.len() {
+                for j in (1..=i).rev() {
+                    poll.tick(1)?;
+                    if self.touched[j - 1] <= self.touched[j] {
+                        break;
+                    }
+                    self.touched.swap(j - 1, j);
+                }
+            }
         } else {
             self.touched.clear();
             for (i, &bits) in self.words.iter().enumerate() {
@@ -2255,7 +2308,11 @@ impl Local {
         self.transitive_rows(
             &budget,
             &mut Poll::new(cancel),
-            |mine, cyclic, row, scratch, poll| {
+            |mine, cyclic, mut targets, scratch, poll| {
+                let len = match &targets {
+                    Targets::All => self.ids.len(),
+                    Targets::Bits(row) => row.len,
+                };
                 // Fail fast before materializing a component whose missing closure pairs cannot
                 // fit in the run's triple room, u32 row address space, or finite local memory
                 // budget (accounting for spare graph capacity and reclaimable scratch).
@@ -2269,7 +2326,7 @@ impl Local {
                     let skip_self =
                         cyclic && irreflexive && !sink.g.equiv_plural(self.ids[x as usize]);
                     let have_self = skip_self && have.binary_search(&x).is_ok();
-                    let want = row.len - usize::from(skip_self);
+                    let want = len - usize::from(skip_self);
                     let already = have.len() - usize::from(have_self);
                     missing_c = missing_c
                         .checked_add(want.saturating_sub(already))
@@ -2302,29 +2359,48 @@ impl Local {
                     .check_fit_after(reclaimable, needed)
                     .map_err(|e| e.with_context(" (closing a transitive relation)".into()))?;
                 if missing_c != 0 {
-                    row.order(poll)?;
+                    if let Targets::Bits(row) = &mut targets {
+                        row.order(poll)?;
+                    }
                     for &x in mine {
                         poll.tick(1)?;
                         if !self.emits(x) {
                             continue;
                         }
                         let have = self.out(x);
-                        let mut h = 0;
-                        let skip_self = irreflexive && !sink.g.equiv_plural(self.ids[x as usize]);
-                        for z in row.targets() {
-                            poll.tick(1)?;
-                            if skip_self && z == x {
-                                continue;
+                        let a = self.ids[x as usize];
+                        let skip_self = irreflexive && !sink.g.equiv_plural(a);
+                        let pair = |b| if self.reversed { [b, q, a] } else { [a, q, b] };
+                        match &targets {
+                            Targets::All => {
+                                // Gaps in the sorted adjacency are exactly the missing pairs.
+                                let mut start = 0;
+                                for end in have.iter().map(|&z| z as usize).chain([len]) {
+                                    poll.tick(1)?;
+                                    let source = x as usize;
+                                    if skip_self && (start..end).contains(&source) {
+                                        sink.emit_run(&self.ids[start..source], pair, poll)?;
+                                        start = source + 1;
+                                    }
+                                    if start < end {
+                                        sink.emit_run(&self.ids[start..end], pair, poll)?;
+                                    }
+                                    start = end + 1;
+                                }
                             }
-                            while h < have.len() && have[h] < z {
-                                poll.tick(1)?;
-                                h += 1;
+                            Targets::Bits(row) => {
+                                // Every direct edge also occurs in the positive-length row.
+                                let mut edges = have.iter().copied();
+                                let mut next = edges.next();
+                                for z in row.targets() {
+                                    poll.tick(1)?;
+                                    if next == Some(z) {
+                                        next = edges.next();
+                                    } else if !skip_self || z != x {
+                                        sink.emit(pair(self.ids[z as usize]))?;
+                                    }
+                                }
                             }
-                            if h < have.len() && have[h] == z {
-                                continue;
-                            }
-                            let (a, b) = (self.ids[x as usize], self.ids[z as usize]);
-                            sink.emit(if self.reversed { [b, q, a] } else { [a, q, b] })?;
                         }
                     }
                 }
@@ -2339,10 +2415,19 @@ impl Local {
         &self,
         budget: &Arc<Budget>,
         poll: &mut Poll,
-        mut visit: impl FnMut(&[u32], bool, &mut ReachRow, usize, &mut Poll) -> anyhow::Result<()>,
+        mut visit: impl FnMut(&[u32], bool, Targets<'_>, usize, &mut Poll) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let n = self.ids.len();
-        let (comp, ncomp, mut work) = self.components(budget, poll)?;
+        let (mut comp, ncomp, mut work) = self.components(budget, poll)?;
+        if ncomp == 1 && n > 1 {
+            // Reuse Tarjan's charged array for the one ascending member list.
+            // A singleton still needs the ordinary self-edge check below.
+            for (x, member) in comp.iter_mut().enumerate() {
+                poll.tick(1)?;
+                *member = x as u32;
+            }
+            return visit(&comp, true, Targets::All, work.reserved(), poll);
+        }
         work.try_grow((n + ncomp + 1) * size_of::<u32>())?;
         let (moff, members) = component_members(&comp, ncomp, poll)?;
         let group = |c: usize| &members[moff[c] as usize..moff[c + 1] as usize];
@@ -2411,7 +2496,7 @@ impl Local {
                     row.union_word(x / 64, 1 << (x % 64));
                 }
             }
-            visit(mine, cyclic, &mut row, work.reserved(), poll)?;
+            visit(mine, cyclic, Targets::Bits(&mut row), work.reserved(), poll)?;
             if !cyclic && readers[c] > 0 {
                 let x = mine[0];
                 row.union_word(x / 64, 1 << (x % 64));
@@ -2817,12 +2902,15 @@ impl BaseReach {
                 scratch.clear();
                 scratch.insert_seen(ix)?;
                 scratch.push_stack(ix)?;
+                let mut poll = Poll::new(cancel);
                 let mut steps: usize = 0;
                 let mut pending: u64 = 0;
                 while let Some(u) = scratch.stack.pop() {
+                    poll.tick(1)?;
                     let lo = off[u as usize] as usize;
                     let hi = off[u as usize + 1] as usize;
                     for &v in &adj[lo..hi] {
+                        poll.tick(1)?;
                         steps += 1;
                         pending += 1;
                         let cv = comp[v as usize];
@@ -3900,11 +3988,112 @@ mod directed_tests {
     use super::*;
 
     fn chain(n: u32) -> Local {
+        path_with_returns(n, &[])
+    }
+
+    fn path_with_returns(n: u32, returns: &[(u64, u64)]) -> Local {
         let mut b = Builder::new(&Budget::unlimited());
         for i in 1..n {
             b.edge(u64::from(i - 1), u64::from(i)).unwrap();
         }
+        for &(x, z) in returns {
+            b.edge(x, z).unwrap();
+        }
         b.finish(Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn one_component_emits_only_sorted_gaps_and_checks_room_first() {
+        // Only sources 0 and 2 emit. The extra edges include a diagonal,
+        // a duplicate, and a gap on either side of an existing edge.
+        let mut local = path_with_returns(5, &[(4, 0), (0, 0), (0, 3), (0, 3), (2, 1)]);
+        local.emit = vec![true, false, true, false, false];
+        local.reversed = true;
+        for filtered in [false, true] {
+            let mut expected = vec![[2, 7, 0], [4, 7, 0], [0, 7, 2]];
+            if !filtered {
+                expected.push([2, 7, 2]);
+            }
+            expected.push([4, 7, 2]);
+            let budget = Budget::unlimited();
+            let mut g = Graph::default();
+            let mut sink = Sink::new(&mut g, &budget, 0, expected.len() - 1);
+            let err = local.transitive(7, filtered, &mut sink, None).unwrap_err();
+            assert!(err.is::<Overflow>());
+            assert_eq!(sink.total, 0);
+            assert_eq!(budget.used(), 0);
+            sink.room = expected.len();
+            sink.batch = expected.len() + 1;
+            local.transitive(7, filtered, &mut sink, None).unwrap();
+            assert_eq!(sink.out, expected);
+            drop(sink);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn full_component_keeps_pair_order_across_batch_boundaries() {
+        let local = path_with_returns(67, &[(66, 0)]);
+        let budget = Budget::unlimited();
+        let mut graph = Graph::try_with_capacity(0, &budget).unwrap();
+        let mut sink = Sink::new(&mut graph, &budget, 0, 67 * 66);
+        sink.batch = 79;
+        local.transitive(7, false, &mut sink, None).unwrap();
+        assert_eq!(sink.merges, 67 * 66 / 79);
+        assert_eq!(sink.finish().unwrap(), 67 * 66);
+        let expected = (0..67).flat_map(|x| {
+            (0..67)
+                .filter(move |&z| z != (x + 1) % 67)
+                .map(move |z| [x, 7, z])
+        });
+        assert!(graph.facts().eq(expected));
+    }
+
+    #[test]
+    fn filtered_cycle_keeps_the_diagonal_of_a_plural_class() {
+        let budget = Budget::unlimited();
+        let mut equiv =
+            crate::equiv::EquivTable::new(8, true, FxHashSet::default(), &budget).unwrap();
+        equiv.union(0, 9).unwrap();
+        let mut g = Graph::default();
+        g.set_equiv(Some(equiv));
+        let mut sink = Sink::new(&mut g, &budget, 0, 1);
+        sink.batch = 2;
+        path_with_returns(2, &[(1, 0)])
+            .transitive(7, true, &mut sink, None)
+            .unwrap();
+        assert_eq!(sink.out, [[0, 7, 0]]);
+    }
+
+    #[test]
+    fn singleton_needs_a_self_edge_for_positive_length_reachability() {
+        for cyclic in [false, true] {
+            let budget = Budget::unlimited();
+            let mut b = Builder::new(&budget);
+            b.node(0).unwrap();
+            if cyclic {
+                b.edge(0, 0).unwrap();
+            }
+            let local = b.finish(Vec::new()).unwrap();
+            let mut count = 0;
+            local
+                .transitive_rows(
+                    &budget,
+                    &mut Poll::new(None),
+                    |mine, cycle, targets, _, _| {
+                        assert_eq!(mine, &[0]);
+                        assert_eq!(cycle, cyclic);
+                        let Targets::Bits(row) = targets else {
+                            panic!("singleton skipped the self-edge check");
+                        };
+                        assert!(row.targets().eq(cyclic.then_some(0)));
+                        count += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]
@@ -3915,6 +4104,9 @@ mod directed_tests {
         const N: usize = 10_000;
         chain(N as u32)
             .transitive_rows(&budget, &mut Poll::new(None), |mine, cyclic, row, _, _| {
+                let Targets::Bits(row) = row else {
+                    panic!("an acyclic chain cannot reach all nodes");
+                };
                 assert!(!cyclic);
                 let x = mine[0] as usize;
                 assert_eq!(mine.len(), 1);
@@ -3952,7 +4144,21 @@ mod directed_tests {
             b.edge(0, i).unwrap();
             b.edge(1, i).unwrap();
         }
-        let local = b.finish(Vec::new()).unwrap();
+        check_scratch(&b.finish(Vec::new()).unwrap());
+    }
+
+    #[test]
+    fn directed_scratch_is_pre_admitted_and_released() {
+        for local in [
+            path_with_returns(130, &[(129, 0)]),
+            chain(130),
+            path_with_returns(130, &[(49, 0), (128, 72)]),
+        ] {
+            check_scratch(&local);
+        }
+    }
+
+    fn check_scratch(local: &Local) {
         let run = |budget: &Arc<Budget>| {
             local.transitive_rows(budget, &mut Poll::new(None), |_, _, _, _, _| Ok(()))
         };
@@ -3973,6 +4179,27 @@ mod directed_tests {
     }
 
     #[test]
+    fn sparse_word_order_is_cancellable_and_preserves_target_order() {
+        let budget = Budget::unlimited();
+        let mut work = Held::new(&budget);
+        let mut row = ReachRow::new(64 * 64, &mut work).unwrap();
+        for i in (0..64).rev() {
+            row.union_word(i, 1);
+        }
+        let cancel = AtomicBool::new(false);
+        let mut poll = Poll::new(Some(&cancel));
+        poll.tick(1).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            row.order(&mut poll).unwrap_err().to_string(),
+            "reasoning cancelled"
+        );
+        cancel.store(false, Ordering::Relaxed);
+        row.order(&mut poll).unwrap();
+        assert!(row.targets().eq((0..64).map(|i| i * 64)));
+    }
+
+    #[test]
     fn cancellation_during_dag_propagation_releases_scratch() {
         let budget = Budget::unlimited();
         let cancel = AtomicBool::new(false);
@@ -3985,17 +4212,22 @@ mod directed_tests {
             })
             .unwrap_err();
         assert_eq!(error.to_string(), "reasoning cancelled");
-        assert!((1..=1024).contains(&rows));
+        assert!((1..=32).contains(&rows));
         assert_eq!(budget.used(), 0);
     }
 
     #[test]
-    fn cancellation_in_a_single_scc_stops_emission_within_one_poll() {
-        let mut b = Builder::new(&Budget::unlimited());
-        for i in 0..256 {
-            b.edge(i, (i + 1) % 256).unwrap();
+    fn cancellation_stops_directed_emission_within_32_steps() {
+        for local in [
+            path_with_returns(256, &[(255, 0)]),
+            chain(256),
+            path_with_returns(256, &[(80, 0), (255, 192)]),
+        ] {
+            check_cancellation(&local);
         }
-        let local = b.finish(Vec::new()).unwrap();
+    }
+
+    fn check_cancellation(local: &Local) {
         // Scratch and the first 1,024 triples fit in the first 64 KiB lease.
         // The next output buffer growth triggers cancellation synchronously.
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4018,7 +4250,7 @@ mod directed_tests {
             .transitive(7, false, &mut sink, Some(&cancel))
             .unwrap_err();
         assert_eq!(error.to_string(), "reasoning cancelled");
-        assert!((1025..=2048).contains(&sink.total), "{}", sink.total);
+        assert!((1025..=1056).contains(&sink.total), "{}", sink.total);
         drop(sink);
         assert_eq!(budget.used(), 0);
     }
