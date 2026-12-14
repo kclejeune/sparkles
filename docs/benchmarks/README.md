@@ -10,8 +10,6 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 ### Core SPARQL suites
 
-[Compare query workloads](queries.md)
-
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
 | Synthetic suite | 28 HTTP SPARQL queries at 1.05M and 10.5M triples (warm, cold, changed-store, and mixed-load). | [Methodology](synthetic/README.md) | [Results](synthetic/RESULTS.md) |
@@ -22,16 +20,12 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 ### Reasoning and ontologies
 
-[Compare classifiers](ontologies.md)
-
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
 | LUBM and reasoning | Materialized OWL 2 RL query times, Nemo materialization comparisons, and query-time reasoning. | [Methodology](reasoning/README.md) | [Results](reasoning/RESULTS.md) |
 | OWL 2 EL and native DL classification | GO, ChEBI lite, ORE 2015, and generated fixtures covering ELK/Konclude parity, incremental edits, and restart reload. | [Methodology](el-classification/README.md) | [Results](el-classification/RESULTS.md) |
 
 ### Search, spatial and graph
-
-[Compare search latency](search.md)
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
@@ -42,8 +36,6 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 | Paths and graph algorithms | Shortest-path, weighted-pair, and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/RESULTS.md) |
 
 ### Storage, writes and applications
-
-[Storage results](storage.md) · [Client libraries and Ask](applications.md)
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|

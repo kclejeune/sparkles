@@ -4,11 +4,11 @@ description: Core design principles and capability index covering SPARQL queryin
 
 # Features
 
-## Why Sparkles
+## Design principles
 
 Graph projects routinely split storage, reasoning, validation, search, and versioning across separate services. Sparkles puts RDF storage, SPARQL 1.0–1.2, OWL 2 reasoning, SHACL and ShEx write guards, full-text, vector and spatial search, versioned branches, and grounded MCP agent memory in one Rust engine ([system design](ARCHITECTURE.md)).
 
-Performance is a prerequisite for keeping those workflows together. Seven compressed quad permutations, a streaming cost-based executor, and native Rust OWL 2 EL and DL classification deliver sub-millisecond SPARQL queries, fast bulk loads, and low resident memory without sidecar hops ([benchmarks](BENCHMARKS.md)).
+Performance is a prerequisite for keeping those workflows together. Seven compressed quad permutations, a streaming cost-based executor, and native Rust OWL 2 EL and DL classification deliver sub-millisecond indexed lookups, millisecond-scale WatDiv joins, fast bulk loads, and low resident memory ([benchmarks](BENCHMARKS.md)).
 
 Developers and curators share the same binary. Deploy a Fuseki-compatible HTTP server, embed native bindings in Rust, Python, JVM, or Node.js, check files with the built-in formatter, linter, and LSP, and inspect dry-run commit previews before writing ([getting started](GETTING-STARTED.md)).
 

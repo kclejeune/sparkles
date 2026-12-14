@@ -14,8 +14,8 @@ cover the same material.
 ## Learning
 
 Choose a short exercise below to try one part of Sparkles. For a longer
-walkthrough, the [learning paths](LEARN.md) connect queries, reasoning and
-validation to the changes they help check.
+walkthrough, the [museum tutorial](examples/museum/README.md) connects queries,
+reasoning and validation to the changes they help check.
 
 | Audience | First exercise | Next step |
 |---|---|---|
