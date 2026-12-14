@@ -286,6 +286,8 @@ const showToc = headings !== false && (hasToc || headings.length > 0);
               </div>
             </aside>
           )}
+          {/* No TOC: reserve the TOC column width so pages without headings keep the same horizontal alignment. */}
+          {showSidebar && !showToc && <div aria-hidden="true" class="hidden xl:block w-(--nb-toc-width) shrink-0" />}
         </div>
       </div>
     )}
