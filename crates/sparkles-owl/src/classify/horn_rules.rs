@@ -2124,13 +2124,45 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                            scan_work: &mut usize,
                            scratch: &mut Scratch<'_, S>|
      -> Option<Vec<Ex>> {
-        let mut fs = Vec::new();
+        // Collect the common case on the stack. Charge one exact allocation
+        // for the result after deduplication instead of repeatedly growing a
+        // shared reservation for a short-lived list. A longer run spills to
+        // the ordinary pre-admitted vector.
+        let mut local = [0; 256];
+        let mut used = 0;
+        let mut spill = Vec::new();
+        let mut add = |a, scratch: &mut Scratch<'_, S>| {
+            if used < local.len() {
+                local[used] = a;
+                used += 1;
+            } else {
+                if spill.is_empty() {
+                    if !scratch.admit(2 * size_of_val(&local)) {
+                        return false;
+                    }
+                    spill = Vec::with_capacity(2 * local.len());
+                    for chunk in local.chunks(POLL) {
+                        if !scratch.out.proof_poll() {
+                            return false;
+                        }
+                        spill.extend_from_slice(chunk);
+                    }
+                    if !scratch.out.proof_poll() {
+                        return false;
+                    }
+                }
+                if !scratch.push(&mut spill, a) {
+                    return false;
+                }
+            }
+            true
+        };
         for &(s, a) in &h.alls {
             *scan_work += 1;
-            if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
+            if scan_work.is_multiple_of(POLL) && !scratch.out.proof_poll() {
                 return None;
             }
-            if roles.sub(r, s) && !scratch.push(&mut fs, a) {
+            if roles.sub(r, s) && !add(a, scratch) {
                 return None;
             }
         }
@@ -2139,6 +2171,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         {
             let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
             for &hd in &h.holders {
+                proof_step(scan_work, scratch.out).ok()?;
                 let r3 = hi.blocks.r3_of(hd);
                 if r3.is_empty() {
                     continue;
@@ -2146,7 +2179,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
                     for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
                         *scan_work += 1;
-                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
                             return None;
                         }
                         let start = r3.partition_point(|&(role, _)| role < s);
@@ -2155,10 +2188,10 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                                 break;
                             }
                             *scan_work += 1;
-                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
+                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
                                 return None;
                             }
-                            if !scratch.push(&mut fs, a) {
+                            if !add(a, scratch) {
                                 return None;
                             }
                         }
@@ -2166,21 +2199,25 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 } else {
                     for &(s, a) in r3 {
                         *scan_work += 1;
-                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
                             return None;
                         }
-                        if (s == r || r_sup.binary_search(&s).is_ok()) && !scratch.push(&mut fs, a)
-                        {
+                        if (s == r || r_sup.binary_search(&s).is_ok()) && !add(a, scratch) {
                             return None;
                         }
                     }
                 }
             }
         }
+        let fs = if spill.is_empty() {
+            &mut local[..used]
+        } else {
+            spill.as_mut_slice()
+        };
+        let mut end = fs.len();
         if fs.len() > 1 {
-            super::dl_rules::sort_polled(&mut fs, &mut |_| proof_step(scan_work, scratch.out))
-                .ok()?;
-            let mut end = 1;
+            super::dl_rules::sort_polled(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
+            end = 1;
             for i in 1..fs.len() {
                 proof_step(scan_work, scratch.out).ok()?;
                 if fs[i] != fs[end - 1] {
@@ -2188,9 +2225,26 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                     end += 1;
                 }
             }
-            fs.truncate(end);
         }
-        Some(fs)
+        if !spill.is_empty() {
+            spill.truncate(end);
+            return Some(spill);
+        }
+        if end == 0 {
+            return Some(Vec::new());
+        }
+        if !scratch.admit(end * size_of::<Ex>()) {
+            return None;
+        }
+        if end == 1 {
+            return Some(vec![local[0]]);
+        }
+        let mut result = Vec::with_capacity(end);
+        for &a in &local[..end] {
+            proof_step(scan_work, scratch.out).ok()?;
+            result.push(a);
+        }
+        Some(result)
     };
     let mut selected = Vec::new();
     for (idx, &(r, n)) in prefix.iter().chain(tail).enumerate() {
@@ -2488,13 +2542,13 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
     let mut role_work = 0usize;
     for &s in r3_roles {
         role_work += 1;
-        if role_work.is_multiple_of(32) && !out.go_on() {
+        if role_work.is_multiple_of(32) && !out.proof_poll() {
             return;
         }
         let mut present = false;
         for &existing in &h.all_roles[..existing_len] {
             role_work += 1;
-            if role_work.is_multiple_of(32) && !out.go_on() {
+            if role_work.is_multiple_of(32) && !out.proof_poll() {
                 return;
             }
             if existing == s {
@@ -2512,14 +2566,14 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
         let mut needs = false;
         'succs: for &(r, n) in &h.succ.list {
             work += 1;
-            if work.is_multiple_of(POLL) && !out.go_on() {
+            if work.is_multiple_of(POLL) && !out.proof_poll() {
                 return;
             }
             let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
             let mut matched_role = false;
             for &s in r3_roles {
                 work += 1;
-                if work.is_multiple_of(32) && !out.go_on() {
+                if work.is_multiple_of(32) && !out.proof_poll() {
                     return;
                 }
                 if s == r || r_sup.binary_search(&s).is_ok() {
@@ -2533,7 +2587,7 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
             if nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
                 for &(s, a) in r3 {
                     work += 1;
-                    if work.is_multiple_of(POLL) && !out.go_on() {
+                    if work.is_multiple_of(POLL) && !out.proof_poll() {
                         return;
                     }
                     if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
@@ -4685,16 +4739,16 @@ mod tests {
             }
         }
         let mut it = Interner::new();
-        let cs: Vec<_> = (0..12)
+        let cs: Vec<_> = (0..520)
             .map(|i| it.class(&Class::new(format!("urn:scratch:{i}"))))
             .collect();
         let target = it.node(Node::Conj(cs[0], cs[1]));
         let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
-        ix.horn = index(12).0.horn;
+        ix.horn = index(520).0.horn;
         ix.horn.as_mut().unwrap().base = it.nodes.len() as Ex;
         let mut st = State::default();
         hs(&mut st).alls.extend(cs[2..].iter().map(|&e| (0, e)));
-        // Refuse each successive allocation, including filler growth, the flattening
+        // Refuse each successive allocation, including the stack spill and its growth, the flattening
         // stack and output, and finally the combined core.
         for remaining in 0..16 {
             let mut out = Limited {
