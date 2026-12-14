@@ -1,7 +1,9 @@
 """Cold-process answer checks under the scope created by bench-ql-ontop.sh."""
 
 import argparse
+import csv
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -13,9 +15,22 @@ import tarfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def _load_bench_answers():
+    spec = importlib.util.spec_from_file_location(
+        "bench_answers", SCRIPTS / "bench-answers.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BENCH_ANSWERS = _load_bench_answers()
 CACHE = Path("../cache")
 PACKAGE = Path(os.environ.get("ONTOP_HOME", "../gcroots/ontop-cli")).resolve()
 HOME = PACKAGE / "share/java/ontop"
@@ -152,6 +167,13 @@ def owl2bench(scale):
     )
 
 
+def verify_smoke_csv(path):
+    with Path(path).open(newline="") as src:
+        rows = list(csv.reader(src))
+    if rows != [["x"], ["urn:example:ada"]]:
+        raise ValueError(f"CLI returned unexpected CSV rows: {rows!r}")
+
+
 def smoke():
     ns = (
         'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
@@ -184,8 +206,7 @@ def smoke():
         "cli.csv",
         timeout=TIMEOUT,
     )
-    if "urn:example:ada" not in Path("cli.csv").read_text():
-        raise ValueError("CLI missed the inferred Person")
+    verify_smoke_csv("cli.csv")
 
 
 def prepare(args):
@@ -255,13 +276,53 @@ def canonical(result):
         or any(row.keys() - names for row in rows)
     ):
         raise ValueError("Invalid projection")
-    bindings = {
+    bindings = Counter(
         tuple(term(row[v]) if v in row else None for v in header) for row in rows
-    }
+    )
     return header, bindings
 
 
-def execute(name, command, output):
+def order_sequence(query_text, result):
+    header = sorted(result["head"]["vars"])
+    keys = BENCH_ANSWERS.order_keys(query_text, header)
+    if not keys:
+        return None
+    seq = [
+        tuple(BENCH_ANSWERS.term(row.get(v), True) for v in keys)
+        for row in result["results"]["bindings"]
+    ]
+    return seq if BENCH_ANSWERS.orderable(seq) else None
+
+
+def bag_digest(header, bag):
+    digest = hashlib.sha256()
+    digest.update((json.dumps(header) + "\n").encode())
+    for line, count in sorted((json.dumps(row), count) for row, count in bag.items()):
+        digest.update(f"{count}\t{line}\n".encode())
+    return digest.hexdigest()
+
+
+def compare_answers(ref_vars, ref_answer, got_vars, got_answer):
+    match = {"agree": False}
+    if ref_answer is None or got_answer is None:
+        return match
+    ref_bag, ref_order = ref_answer
+    got_bag, got_order = got_answer
+    same_header = got_vars == ref_vars
+    same_order = (
+        True if ref_order is None and got_order is None else ref_order == got_order
+    )
+    match.update(
+        same_header=same_header,
+        same_order=same_order,
+        agree=same_header and ref_bag == got_bag and same_order,
+        missing=sum((ref_bag - got_bag).values()),
+        extra=sum((got_bag - ref_bag).values()),
+    )
+    return match
+
+
+def execute(name, command, output, query_text=None):
     start = time.monotonic()
     with open(name + ".log", "wb") as log, open(name + ".stdout", "wb") as stdout:
         try:
@@ -276,28 +337,30 @@ def execute(name, command, output):
     try:
         with open(output) as src:
             result = json.load(src)
-        header, rows = canonical(result)
+        header, bag = canonical(result)
+        order_seq = (
+            order_sequence(query_text, result) if query_text is not None else None
+        )
     except (OSError, KeyError, ValueError, TypeError, AttributeError) as err:
         return dict(info, status="invalid", error=str(err)), None
-    digest = hashlib.sha256()
-    digest.update((json.dumps(header) + "\n").encode())
-    for line in sorted(map(json.dumps, rows)):
-        digest.update((line + "\n").encode())
     info.update(
         status="ok",
         variables=header,
-        rows=len(result["results"]["bindings"]),
-        distinct=len(rows),
+        rows=sum(bag.values()),
+        distinct=len(bag),
         sha256=sha(output),
-        set_sha256=digest.hexdigest(),
+        bag_sha256=bag_digest(header, bag),
     )
-    return info, rows
+    if order_seq is not None:
+        info["order_sha256"] = hashlib.sha256(repr(order_seq).encode()).hexdigest()
+    return info, (bag, order_seq)
 
 
 def compare(args, mapping, query):
     name = query.stem
+    query_text = query.read_text()
     entries = {"query_sha256": sha(query)}
-    sets = {}
+    answers = {}
     commands = {
         "ontop": [DRIVER, "query", mapping, query, name + ".ontop.json"],
         "ql": [
@@ -331,24 +394,24 @@ def compare(args, mapping, query):
     for engine, cmd in commands.items():
         prefix = f"{name}.{engine}"
         output = prefix + (".json" if engine == "ontop" else ".stdout")
-        entries[engine], sets[engine] = execute(prefix, cmd, output)
+        entries[engine], answers[engine] = execute(
+            prefix, cmd, output, query_text=query_text
+        )
     pairs = [("ql", "ontop")]
     if args.rl:
         pairs.extend([("rl", "ontop"), ("ql", "rl")])
     for engine, reference in pairs:
-        ref, got = sets[reference], sets[engine]
-        match = {"agree": False}
-        if ref is not None and got is not None:
-            same = entries[engine]["variables"] == entries[reference]["variables"]
-            match.update(
-                same_header=same,
-                agree=same and ref == got,
-                missing=len(ref - got),
-                extra=len(got - ref),
-            )
-        entries[f"{engine}_vs_{reference}"] = match
+        entries[f"{engine}_vs_{reference}"] = compare_answers(
+            entries[reference].get("variables"),
+            answers[reference],
+            entries[engine].get("variables"),
+            answers[engine],
+        )
     if args.suite == "smoke":
-        entries["expected"] = sets["ontop"] == {(("uri", "urn:example:ada"),)}
+        ontop_answer = answers["ontop"]
+        entries["expected"] = ontop_answer is not None and ontop_answer[0] == Counter(
+            {(("uri", "urn:example:ada"),): 1}
+        )
     return entries
 
 
@@ -432,7 +495,7 @@ def main():
         print(
             query.stem,
             {
-                k: v.get("distinct", v["status"])
+                k: v.get("rows", v["status"])
                 for k, v in entry.items()
                 if k in ("ontop", "ql", "rl")
             },

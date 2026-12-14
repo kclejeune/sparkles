@@ -81,9 +81,11 @@ stand in for warm endpoint latency.
 The read-only `record.json` identifies the host, revision, binaries,
 configuration and SHA-256 digests of inputs, queries and results. The run
 keeps setup logs, per-query logs and raw answers. The comparison sorts
-projected variable names and compares distinct bindings by RDF term
-identity. It normalizes language tag case and implicit `xsd:string`,
-preserves unbound positions and rejects blank-node results. Missing and
-extra counts describe the first engine relative to the second.
+projected variable names, compares solution bags with multiplicity by RDF term
+identity, and checks `ORDER BY` key sequences while allowing ties when the
+query defines orderable sort keys. It normalizes language tag case and implicit
+`xsd:string`, preserves unbound positions and rejects blank-node results.
+Missing and extra occurrence counts describe the first engine relative to the
+second.
 `python3 -m unittest discover -s scripts/ql-compare` checks the comparator
 without downloading inputs.
