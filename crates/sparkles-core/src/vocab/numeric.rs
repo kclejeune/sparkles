@@ -774,7 +774,10 @@ impl NumWriter {
                 // This optional column cannot represent the next rank. Stop
                 // writing both streams and keep the original lexical keys.
                 self.rank_overflow = true;
-                tracing::warn!("numeric rank exceeds u32, falling back to vocabulary keys");
+                tracing::warn!(
+                    target: "sparkles::vocab::numeric",
+                    "numeric rank exceeds u32, falling back to vocabulary keys"
+                );
                 return Ok(());
             };
             self.rank.push(rank);

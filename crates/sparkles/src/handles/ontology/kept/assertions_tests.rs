@@ -347,22 +347,47 @@ fn kept_assertions_targeted_edits_match_fresh_and_use_log_diff() {
             .unwrap();
             let _ = assert_parity_with_fresh(&ds, &req(), el_only, "orphan-reif-cleaned");
 
-            // 11. Punning an existing undeclared predicate as NamedIndividual (typing fallback).
+            // 11. A NamedIndividual declaration leaves the property kind open.
+            // Lenient mapping still reads the resource-valued triple as an object assertion.
             ds.update(&format!("{P} INSERT DATA {{ :ind1 :pun :ind2 . }}"))
                 .unwrap();
-            let _ = assert_parity_with_fresh(&ds, &req(), el_only, "undeclared-pred-before-pun");
-            let scans_before = ASSERTION_SCAN_HITS.with(|c| c.get());
+            let before =
+                assert_parity_with_fresh(&ds, &req(), el_only, "undeclared-pred-before-pun");
+            assert_eq!(before.classification.stats.unmapped, 0);
+            let (diffs, scans, remaps) = paths();
             ds.update(&format!(
                 "{P} INSERT DATA {{ :pun a owl:NamedIndividual . }}"
             ))
             .unwrap();
-            let _ = assert_parity_with_fresh(&ds, &req(), el_only, "punned-named-ind");
-            assert!(
-                ASSERTION_SCAN_HITS.with(|c| c.get()) > scans_before,
-                "punning a live assertion predicate must fall back to full scan"
-            );
+            let punned = assert_parity_with_fresh(&ds, &req(), el_only, "punned-named-ind");
+            assert_eq!(punned.classification.stats.unmapped, 0);
+            if is_persistent {
+                assert_eq!(paths(), (diffs + 1, scans, remaps + 1));
+            } else {
+                // In-memory stores have no commit log to diff.
+                assert_eq!(paths(), (diffs, scans + 1, remaps));
+            }
+
+            // An explicit data property cannot take :ind2 as its value. Moving
+            // the assertion into the unmapped triples requires a full scan.
+            let (diffs, scans, remaps) = paths();
             ds.update(&format!(
-                "{P} DELETE DATA {{ :ind1 :pun :ind2 . :pun a owl:NamedIndividual . }}"
+                "{P} INSERT DATA {{ :pun a owl:DatatypeProperty . }}"
+            ))
+            .unwrap();
+            let conflict = assert_parity_with_fresh(&ds, &req(), el_only, "pun-data-property");
+            assert_eq!(paths(), (diffs, scans + 1, remaps));
+            assert_eq!(conflict.classification.stats.unmapped, 1);
+            let triple = &conflict.classification.unmapped.triples[0];
+            assert_eq!(triple.predicate.as_str(), "http://ex.org/pun");
+            let original = before.opened.ontology.map_assertion(triple).unwrap();
+            assert!(matches!(
+                original.kind,
+                sparkles_owl::AxiomKind::ObjectPropertyAssertion(..)
+            ));
+            assert_eq!(punned.opened.ontology.map_assertion(triple), Some(original));
+            ds.update(&format!(
+                "{P} DELETE DATA {{ :ind1 :pun :ind2 . :pun a owl:NamedIndividual, owl:DatatypeProperty . }}"
             ))
             .unwrap();
             let _ = assert_parity_with_fresh(&ds, &req(), el_only, "pun-cleanup");
