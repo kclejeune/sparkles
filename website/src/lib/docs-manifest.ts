@@ -155,9 +155,22 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Reference",
     icon: "ph:code",
     pages: [
-      page("usage", "CLI and configuration", "USAGE.md"),
-      page("api", "HTTP API", "API.md"),
+      page("reference/cli", "CLI reference", "reference/cli.md"),
+      page("reference/http-api", "HTTP API", "reference/http-api.md"),
+      page("reference/bindings", "Language bindings & clients", "reference/bindings.md"),
+      page("reference/deployment", "Server & deployment", "reference/deployment.md"),
       page("environment", "Environment variables", "ENVIRONMENT.md"),
+      page("capabilities", "Standards & compatibility", "CAPABILITIES.md"),
+    ],
+    groups: [
+      {
+        label: "Full specifications",
+        collapsed: true,
+        pages: [
+          page("usage", "Complete CLI & usage manual", "USAGE.md"),
+          page("api", "Complete HTTP API specification", "API.md"),
+        ],
+      },
     ],
   },
   {
@@ -165,7 +178,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     icon: "ph:chart-bar",
     pages: [
       page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
-      page("capabilities", "Standards and limitations", "CAPABILITIES.md"),
       page("comparison", "Compare engines", "COMPARISON.md"),
       page("benchmarks/reference", "How comparisons work", "benchmarks/reference/README.md"),
       page("benchmarks/workloads", "Choose a workload", "benchmarks/README.md", "Benchmark workloads"),

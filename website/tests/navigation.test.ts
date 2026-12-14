@@ -10,7 +10,7 @@ test("primary destinations match the sidebar and identify nested pages without p
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
     ["Overview", "/features/"], ["Get started", "/getting-started/"], ["Guides", "/querying/"],
-    ["Architecture", "/concepts/"], ["Reference", "/usage/"], ["Benchmarks", "/benchmarks/"],
+    ["Architecture", "/concepts/"], ["Reference", "/reference/cli/"], ["Benchmarks", "/benchmarks/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flatten = (items: ReturnType<typeof sidebarItems>): string[] =>

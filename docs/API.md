@@ -13351,7 +13351,7 @@ by its label, Ana by the quote of the reifier `r2` and the platform team by the 
 "team". Ana's membership of the platform team was superseded, so it is listed under
 `# superseded` and not among the facts.
 
-```
+```text
 # dataset=mem commit=2 seeds=3 facts=8 truncated=false
 ## <urn:uuid:pay> "Payments team" (org:OrganizationalUnit) seed=1
 <urn:uuid:pay> rdfs:label "Payments team"@en [1]

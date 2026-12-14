@@ -1,0 +1,207 @@
+---
+description: Command reference for the sparkles CLI, covering subcommands by domain, global store options, targeting rules, and exit codes.
+---
+
+# CLI reference
+
+The `sparkles` binary provides both the HTTP server and the command-line tools for
+loading, querying, validating, versioning, and administering RDF databases. Commands that
+open a database directory acquire its `sparkles.lock` file and cannot run concurrently
+with a live server on the same directory. Use remote targeting (`--server` and
+`--dataset`) when a server owns the database, or inspect read-only metadata with commands
+marked safe alongside a running server.
+
+For complete flag descriptions, worked workflows, and subcommand examples, see the
+[complete CLI and usage manual](../USAGE.md) and the
+[environment variables reference](../ENVIRONMENT.md).
+
+## Target selection and ownership
+
+Most data and administration commands accept either a local database path or a remote
+server target. Local and remote flags are mutually exclusive on a single invocation.
+
+| Target mode | Flags and environment | Ownership and locking |
+|---|---|---|
+| Local persistent store | `--loc PATH` (and optional `--branch NAME`) | Opens `PATH` directly and holds `sparkles.lock` for the duration of the command. |
+| Local in-memory files | `--data FILE...` (on `query`, `schema`, `shacl`, `shex`) | Reads input files into a transient in-memory store with no directory lock. |
+| Remote server | `--server URL` (or `SPARKLES_SERVER`) and `--dataset NAME` | Sends HTTP requests to a running server. Uses `SPARKLES_TOKEN` or saved credentials from `sparkles auth login`. |
+| Catalog directory | `--data DIR` (on `serve`, `dataset`, `migrate`, `secrets`) | Targets a server data directory holding the dataset registry and persistent stores. |
+
+Commands refuse to send bearer tokens or basic credentials over plain HTTP to a
+non-loopback host unless `--insecure-http` is passed.
+
+## Global options
+
+Global flags may appear before or after the subcommand name. Store and engine options
+apply only to commands that open a database or run `serve`. Commands that open no store,
+such as `auth`, `check`, `fmt`, `lint`, `lsp`, `openapi`, `ping`, and the standalone file
+tools, hide and ignore these options.
+
+| Flag | Default | Scope and behaviour |
+|---|---|---|
+| `--memory-profile default\|small` | `default` | Selects cache and query-memory defaults. Explicit cache flags override the profile. |
+| `--cache-mb N` | `1024` (`small`: `256`) | Process-wide block cache size in MiB. Scales down on constrained hosts. |
+| `--result-cache-mb N` | `256` (`small`: `64`) | Process-wide query result cache in MiB. `0` disables caching. |
+| `--derived-table-cache-mb N` | `256` (`small`: `64`) | Process-wide retained table budget for demand reasoning in MiB. |
+| `--history-cache-mb N` | `512` (`small`: `128`) | Memory in MiB for materialized past states during point-in-time reads. |
+| `--vector-memory-mb N` | `4096` | Memory limit in MiB per index generation for packed vectors and HNSW graphs. |
+| `--service-cache-mb N` | `64` (`small`: `16`) | Memory budget in MiB for `SERVICE <cache:...>` results. `--service-cache-ttl` defaults to `3600` s and `--service-cache-disk-mb` to `256` MiB. |
+| `--algo-threads N` | `0` (half of cores) | Shared thread pool for graph algorithms. `--algo-max-threads-per-call` defaults to `4` and `--algo-cache-mb` to `256`. |
+| `--union-default-graph` | off | Treats the default graph as the union of all named graphs. |
+| `--aggregate-errors MODE` | `jena` | Controls aggregate error semantics (`jena`, `sparkles`, or `spec`). |
+| `--branch NAME` | `main` | Selects the target branch for `query`, `update`, `load`, `dump`, `log`, `diff`, `snapshot`, `compact`, `stats`, `clone`, and `backup create`. |
+| `--no-validate` | off | Skips write-time validation on local `load`, `update`, and `infer`. |
+| `--commit-digests` | off | Persists a change digest on every commit for opened local databases. |
+| `--no-change-log` | off | Disables recording the history change log unless dataset settings enable it. `--change-log-mb` defaults to `1024`. |
+| `--vocab-codec front\|fsst` | existing codec | Sets the vocabulary codec for newly built index generations. |
+| `--geo-crs FILE` | built-in CRSs | Loads custom projected GeoSPARQL CRS definitions from JSON. Also reads `SPARKLES_GEO_CRS`. |
+| `--log-format text\|json` | `text` | Formats diagnostic log output written to standard error. |
+
+For storage-engine tuning flags such as `--max-snapshots`, `--max-branches`,
+`--max-prefixes`, `--no-patterns`, `--wal-prealloc-kb`, and `--no-group-commit`, see
+[serve options](../USAGE.md#serve-options).
+
+## Server, datasets, and operations
+
+These subcommands run the HTTP server, administer datasets and settings, and maintain
+on-disk storage integrity and upgrades.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `serve` | Run the Fuseki-compatible SPARQL server and web UI. | `--data DIR`, `--host 127.0.0.1`, `--port 3030`, `--auth-config FILE`, `--tls-cert FILE`, `--tls-key FILE`, `--read-only`. | Holds `sparkles.lock` on every opened persistent dataset in `--data`. |
+| `ping` | Check server readiness via `GET /$/ready`. | `--server URL` (or `SPARKLES_HEALTHCHECK_URL`), `--insecure-http`. | Remote HTTP only; no local lock. |
+| `dataset` | Create, list, inspect, compact, or remove datasets (`list`, `create`, `info`, `delete`). | `--data DIR` (stopped server) or `--server URL`. | Locks catalog when using `--data`; remote HTTP otherwise. |
+| `settings` | Inspect, edit, apply, or validate layered dataset and server settings. | `--server URL`, `--dataset NAME`, `--global`, `check`, `edit`, `set`. | Remote HTTP for live edits; read-only local files for `check`. |
+| `secrets` | Manage sealed runtime model API keys on a server or rekey a stopped store. | `--server URL` (`list`, `set`, `delete`), or `--data DIR` (`rekey`, `unseal`, `--secrets-key`). | Remote HTTP for runtime keys; stopped server for `rekey` and `unseal`. |
+| `auth` | Hash passwords, mint tokens, verify auth files, and sign in for CLI sessions (`hash`, `token`, `check`, `login`, `logout`, `whoami`). | `--server URL`, `--config FILE`. | No database lock. Writes `$XDG_CONFIG_HOME/sparkles/credentials.toml` on `login`. |
+| `check` | Verify database files, indexes, and write-ahead logs without modifying them. | `--loc PATH`, `--format text\|json`. | Read-only; safe alongside a running server. |
+| `migrate` | Upgrade a stopped server's databases or one store to the current on-disk format versions. | `--data DIR` or `--loc PATH`, `--check` (dry-run version report). | Requires exclusive access on a stopped database; `--check` is read-only. |
+| `compact` | Merge overlay updates into a fresh compressed index generation. | `--loc PATH` or `--server URL --dataset NAME`, `--branch NAME`. | Exclusive local lock on `--loc`; server-managed online job over HTTP. |
+| `compaction` | Show or update automatic compaction thresholds for a dataset. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP otherwise. |
+| `quota` | Inspect, set, or reset a persistent dataset's storage quota. | `--loc PATH` or `--server URL --dataset NAME`, `--max-mb N`, `--default`. | Local lock on `--loc`; remote HTTP otherwise. |
+| `stats` | Print dataset quad counts, generation metadata, and disk usage. | `--loc PATH` or `--server URL --dataset NAME`, `--branch NAME`. | Local lock on `--loc`; remote HTTP otherwise. |
+| `vocab-index` | Add the numeric column (`vocab.num`) to an existing generation built without it. | `--loc PATH`. | Exclusive local lock. |
+| `replication` | Manage dataset replication (`status`, `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`). | `--server URL`, `--dataset NAME`. | Remote HTTP only. |
+| `notify` | Inspect outbound notification delivery status or send a test event. | `--server URL`. | Remote HTTP only. |
+| `config` | Convert external server configurations such as Fuseki `config.ttl` and `shiro.ini`. | `fuseki` subcommand, input paths. | Read-only on config files; no database lock. |
+
+## Data, queries, and updates
+
+These commands load, export, query, and mutate RDF datasets, tabular inputs, and stored
+mappings.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `load` | Bulk load RDF, CSV, or TSV files into a database, creating it if absent. | `--loc PATH` or `--server URL --dataset NAME`, `--graph IRI`, `--base-iri IRI`, `--key COL`, `--no-validate`. | Exclusive local write lock on `--loc`; HTTP upload on `--server`. |
+| `query` | Execute a SPARQL SELECT, ASK, CONSTRUCT, or DESCRIBE query. | `--loc PATH`, `--data FILE`, or `--server URL --dataset NAME`; `--results table\|json\|csv\|tsv\|xml`, `--memory-mb N`, `--at REV`, `--live`. | Local lock on `--loc`; no lock on `--data` or `--server`. |
+| `update` | Execute a SPARQL Update script or inline statement. | `--loc PATH` or `--server URL --dataset NAME`, `--file PATH`, `--dry-run`, `--message TEXT`. | Local write lock on `--loc`; HTTP update on `--server`. |
+| `patch` | Apply RDF Patch files, one commit per file. | `--loc PATH` or `--server URL --dataset NAME`. | Local write lock on `--loc`; HTTP patch on `--server`. |
+| `dump` | Export a database or named graph in any supported RDF syntax. | `--loc PATH` or `--server URL --dataset NAME`, `--format nq` (default), `--compress`, `--at REV`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `queries` | Manage and execute stored parameterized SPARQL queries (`list`, `get`, `put`, `delete`, `run`). | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `views` | Create, list, inspect, or remove incremental materialized views. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `graphql` | Execute GraphQL queries or manage the dataset's GraphQL mapping schema. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `describe-settings` | Show or change DESCRIBE expansion mode (`cbd`, `scbd`, `outgoing`) and limits. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `source` | Browse, register, and load checksum-pinned catalog sources on a server. | `--server URL`, `--dataset NAME`. | Remote HTTP only. |
+| `csv` | Convert CSV or TSV tables to RDF without loading, or emit CSVW metadata. | Input file, `--base-iri`, `--key`. | Read-only on input files; no database lock. |
+| `map` | Run, validate, convert, or draft R2RML, RML, and YARRRML mappings. | Mapping file, `--loc PATH` or `--server URL --dataset NAME` for stored mappings. | No lock for standalone file runs; locks `--loc` for stored mappings. |
+
+## Versioning, history, and backups
+
+Sparkles tracks every write as a commit and supports branches, named snapshots, Git
+export, and incremental backup repositories.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `branch` | Manage branches (`list`, `create`, `show`, `delete`, `protect`). | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `merge` | Merge a source branch into `--branch` (`main` by default). | `--loc PATH` or `--server URL --dataset NAME`, source branch name. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `revert` | Undo an earlier commit on `--branch` with a new commit. | `--loc PATH` or `--server URL --dataset NAME`, commit selector. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `cherry-pick` | Apply one commit from another branch onto `--branch`. | `--loc PATH` or `--server URL --dataset NAME`, commit selector. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `snapshot` | Pin commits with named snapshots and manage history retention (`list`, `create`, `delete`, `retention`). | `--loc PATH` or `--server URL --dataset NAME`, `--branch NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `log` | List commit metadata for a database or branch. | `--loc PATH` or `--server URL --dataset NAME`, `--branch NAME`. | Read-only on `--loc`; safe alongside a running server. |
+| `diff` | Print quads added and removed between two revisions (`N`, `commit:N`, `time:...`, `snapshot:NAME`, `head`). | `--loc PATH` or `--server URL --dataset NAME`, `--branch NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `history` | Query recorded changes across a commit range from the change log. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `clone` | Copy a database into a new independent store with a fresh dataset identity. | `--loc PATH` (or `--server`), destination path, `--branch NAME`. | Local lock on source `--loc`; online task on `--server`. |
+| `git` | Export branches to canonical Git commits or import Git refs into a branch. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `backup` | Capture compressed N-Quads dumps (`--loc --out`) or manage repository backups (`create`, `list`, `restore`, `verify`, `delete`). | `--config FILE` (or `SPARKLES_BACKUP_CONFIG`), `--compress zstd` (default for file dumps). | Local lock on `--loc`; repository lock on shared backup repos. |
+| `repo` | Administer backup repositories (`add`, `list`, `show`, `test`, `verify`, `remove`, `gc`, `locks`). | `--config FILE` (or `SPARKLES_BACKUP_CONFIG`). | Repository lock for mutating ops; no database lock. |
+
+## Ontologies, reasoning, validation, and search
+
+These commands inspect schemas, classify OWL 2 ontologies, materialize inferences, check
+SHACL and ShEx constraints, and build search or graph-analytics indexes.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `ontology` | Inspect OWL 2 summaries, axioms, profiles, edits, and classifications on a store or ontology file. | `--loc PATH`, `--server URL --dataset NAME`, or file path; `--graph`, `--no-imports`, `--mode lenient\|strict` (`lenient`), `--iri-mode strict\|lenient` (`strict`, env `SPARKLES_IRI_MODE`). | Local lock on `--loc`; read-only on ontology files; remote HTTP on `--server`. |
+| `infer` | Materialize inferences (`rdfs`, `rdfs-simple`, `owl-rl`, or Jena rules), inspect status, or run consistency checks (`--check`). | `--loc PATH` or `--server URL --dataset NAME`, `--no-validate`. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `schema` | Print classes, predicates, exact counts, and RDFS/OWL declarations. | `--loc PATH`, `--data FILE`, or `--server URL --dataset NAME`. | Local lock on `--loc`; no lock on `--data` or `--server`. |
+| `shacl` | Validate data against SHACL shapes or convert shapes between syntaxes (`validate`, `convert`). | `--loc PATH`, `--data FILE`, or `--server URL --dataset NAME`, `--shapes FILE`. | Local lock on `--loc`; no lock on files or `--server`. |
+| `shex` | Validate data against ShEx schemas and shape maps (`validate`, `print`). | `--loc PATH`, `--data FILE`, or `--server URL --dataset NAME`, `--shex-max-imports 64`, `--shex-max-import-mb 16`. | Local lock on `--loc`; no lock on files or `--server`. |
+| `validation` | Inspect, configure, or disable the dataset write-time SHACL or ShEx guard. | `--loc PATH` or `--server URL --dataset NAME`, `--lang shacl\|shex`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `index` | Manage full-text (`text`), spatial (`geo`), and vector (`vector`) indexes. | `--loc PATH` or `--server URL --dataset NAME`. | Local write lock on `--loc`; background task on `--server`. |
+| `algo` | Run graph algorithms (PageRank, communities, similarity, embeddings) and manage named projections. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+
+The `--iri-mode` option on `sparkles ontology` controls IRI validation when reading
+functional-style and OWL/XML ontology files. It defaults to `strict` and reads
+`SPARKLES_IRI_MODE` when the flag is omitted. Passing `--iri-mode=lenient` accepts
+non-conformant IRIs commonly found in legacy biomedical ontologies while keeping strict
+validation as the default.
+
+## Agents, models, and memory
+
+These commands expose Sparkles over MCP, run natural-language queries, ingest documents,
+and synchronize coding-assistant memory.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `mcp` | Serve databases or RDF files over the Model Context Protocol (JSON-RPC on stdin/stdout). | `--loc PATH`, `--data FILE`, or `--server URL --dataset NAME`. | Local lock on `--loc`; no lock on `--data` or `--server`. |
+| `ask` | Answer natural-language questions by grounding, drafting, checking, running, and summarizing SPARQL. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
+| `ingest` | Convert Markdown, HTML, and PDF documents into proposed facts on a review branch, or draft CSV/TSV mappings. | `--loc PATH` or `--server URL --dataset NAME`. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `memory` | Import, sync, brief, recall, assert, query, and review coding-agent memory. | `--dataset NAME` (or `SPARKLES_MEMORY_DATASET`), `--server URL`, `sync --watch`. | Remote HTTP against the configured memory server. |
+| `graphrag` | Build or refresh GraphRAG community reports and print report status or titles. | `--loc PATH` or `--server URL --dataset NAME`. | Local write lock on `--loc`; remote HTTP on `--server`. |
+| `models` | Pull, list, verify, or remove pinned local model snapshots from Hugging Face Hub. | `--dir DIR` (or `SPARKLES_MODELS_DIR`), `--manifest FILE`, `--hub-token-file FILE` (or `HF_TOKEN`). | Writes to the local model store directory; no database lock. |
+
+## Formatting, linting, editor, and file tools
+
+These standalone tools format, lint, inspect, convert, and compare RDF and SPARQL files
+or generate API and shell artifacts without opening a database directory.
+
+| Command | Purpose | Key flags and defaults | Lock / ownership |
+|---|---|---|---|
+| `fmt` | Format SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACLC. | `--check`, `-l` (list changed files), `--write`. | File-only; no database lock. |
+| `lint` | Lint SPARQL, Turtle, and TriG for scope, prefix, variable, join, and literal issues. | `--fix` (applies safe fixes). | File-only; no database lock. |
+| `lsp` | Run the stdio language server for formatting, diagnostics, lint findings, and quick fixes. | Reads `.sparklesfmt.toml` and optional `SPARKLES_TOKEN`. | No database lock. |
+| `openapi` | Print the OpenAPI 3.1 HTTP API specification without starting a server. | `--format json\|yaml` (`json`). | No database lock. |
+| `completions` | Emit shell completion scripts for `bash`, `zsh`, `fish`, `elvish`, or `powershell`. | Shell name argument. | No database lock. |
+| `man` | Generate roff man pages for `sparkles` and every subcommand. | Output directory argument. | No database lock. |
+| `convert` (`riot`) | Stream-convert, count, or validate RDF files across supported syntaxes. | `--syntax`, `--output nq` (default), `--merge`, `--compress`, `--count`, `--validate`, `--check`. | File-only; no database lock. |
+| `compare` (`rdfdiff`, `rdfcompare`) | Compare two RDF graphs or datasets for isomorphism. | Two input paths. | File-only; no database lock. |
+| `qparse`, `uparse` | Parse, print, or inspect the algebra and physical plan of SPARQL queries or updates. | Query or update file/text (`qparse` reads store flags for physical plans). | No database lock. |
+| `iri`, `langtag`, `rset`, `rdfpatch` | Validate IRIs and BCP 47 language tags, convert SPARQL result sets, or inspect RDF Patches. | Format and input flags per tool. | File-only; no database lock. |
+| `rsparql`, `rupdate` | Execute SPARQL queries or updates against any standard SPARQL 1.1 HTTP endpoint. | `--service URL`, `--query` / `--update`. | Remote HTTP only; no local lock. |
+
+## Exit codes
+
+An exit status of `0` indicates success. A SPARQL `ASK` query exits `0` whether the
+result is `true` or `false`. Nonzero statuses distinguish usage errors, negative check
+results, conflicts, and operational failures.
+
+| Command | Exit status | Meaning |
+|---|---|---|
+| Any CLI command | `2` | Unknown flag, missing required argument, or other CLI usage error. |
+| `check` | `1`, `2` | `1` for errors or failed integrity checks; `2` when only warnings were found. |
+| `migrate` | `1` | One or more databases fall outside the supported format migration window. |
+| `shacl validate`, `shex validate`, `infer --check` | `1`, `2` | `1` for non-conforming data or findings; `2` for an incomplete inference check. |
+| `schema` | `2` | Schema inspection exceeded its configured budget. |
+| `compare` | `1`, `2` | `1` when the RDF inputs differ; `2` on a comparison error. |
+| `fmt --check`, `lint` | `1`, `2` | `1` when formatting changes or lint findings exist; `2` on a tool error. |
+| `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevented the branch operation from completing. |
+| Local `update --dry-run` | `0`, `1` | `0` for an admitted or no-change preview; `1` for a refusal (preview on stdout) or operational error (diagnostics on stderr). |
+| Local `update` or `load` (guard refusal) | `3` | Write-time validation guard rejected the commit; findings appear on stderr. |
+| Remote `update`, `load`, or `patch` refusal | `1` | The server refused the write; HTTP status and message appear on stderr. |
+| `memory` | `3`, `75` | `3` for a partial operation; `75` when the memory server is unreachable. |
+| Backup and branch operations | `130` | The command was interrupted by a signal. |
+
+For scripts, prefer structured output formats such as `sparkles query --results json` and
+`sparkles check --format json` over exit codes alone when a command shares status `1`
+between negative results and operational errors.
