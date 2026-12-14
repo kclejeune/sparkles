@@ -1,0 +1,667 @@
+---
+/**
+ * UiGallery — progressive enhancement for `/visualization/ui-tour/`.
+ *
+ * Transforms the rendered Markdown screenshot sections in place (with zero
+ * duplicate image markup) into a filterable responsive thumbnail gallery and
+ * opens a native `<dialog>` lightbox with keyboard navigation and focus
+ * management.
+ */
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+---
+
+<nav
+  data-ui-gallery
+  aria-label="Filter screenshots by section"
+  class="ui-gallery-filters"
+  data-pagefind-ignore
+></nav>
+
+<dialog
+  data-ui-gallery-dialog
+  aria-label="Screenshot gallery viewer"
+  class="ui-gallery-dialog"
+  data-pagefind-ignore
+>
+  <div class="ui-gallery-modal" data-ui-gallery-modal>
+    <header class="ui-gallery-modal-header">
+      <div class="ui-gallery-modal-meta">
+        <span class="ui-gallery-modal-section" data-ui-gallery-section></span>
+        <span class="ui-gallery-modal-counter" data-ui-gallery-counter aria-live="polite"></span>
+      </div>
+      <button
+        type="button"
+        class="ui-gallery-icon-btn"
+        data-ui-gallery-close
+        aria-label="Close gallery"
+      >
+        <Icon name="ph:x" class="h-5 w-5" />
+      </button>
+    </header>
+
+    <div class="ui-gallery-stage">
+      <button
+        type="button"
+        class="ui-gallery-nav-btn ui-gallery-nav-prev"
+        data-ui-gallery-prev
+        aria-label="Previous screenshot"
+      >
+        <Icon name="ph:caret-left" class="h-5 w-5" />
+      </button>
+      <div class="ui-gallery-media">
+        <img alt="" class="ui-gallery-lightbox-img" data-ui-gallery-img />
+      </div>
+      <button
+        type="button"
+        class="ui-gallery-nav-btn ui-gallery-nav-next"
+        data-ui-gallery-next
+        aria-label="Next screenshot"
+      >
+        <Icon name="ph:caret-right" class="h-5 w-5" />
+      </button>
+    </div>
+
+    <p class="ui-gallery-modal-caption" data-ui-gallery-caption></p>
+  </div>
+</dialog>
+
+<script>
+  import { lockScroll, mount, unlockScroll } from "@cloudflare/nimbus-docs/client";
+
+  interface GalleryItem {
+    sectionId: string;
+    sectionTitle: string;
+    src: string;
+    alt: string;
+    button: HTMLButtonElement;
+  }
+
+  interface GallerySection {
+    id: string;
+    title: string;
+    element: HTMLElement;
+    count: number;
+  }
+
+  function headingText(heading: HTMLElement): string {
+    const clone = heading.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll(".heading-anchor, [aria-hidden='true']").forEach((el) => el.remove());
+    return clone.textContent?.trim() ?? "";
+  }
+
+  function extractStandaloneImage(el: Element): HTMLImageElement | null {
+    if (el.tagName !== "P") return null;
+    const img = el.querySelector<HTMLImageElement>("img");
+    if (!img) return null;
+    const clone = el.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll("img, picture, button[data-nb-zoom-trigger]").forEach((node) => node.remove());
+    if ((clone.textContent ?? "").trim().length > 0) return null;
+    return img;
+  }
+
+  mount("[data-ui-gallery]", (filterBar) => {
+    const article = document.querySelector<HTMLElement>(
+      'article.docs-content[data-doc-id="visualization/ui-tour"]',
+    );
+    const dialog = document.querySelector<HTMLDialogElement>("[data-ui-gallery-dialog]");
+    if (!article || !dialog) return () => {};
+
+    const modalEl = dialog.querySelector<HTMLElement>("[data-ui-gallery-modal]");
+    const sectionEl = dialog.querySelector<HTMLElement>("[data-ui-gallery-section]");
+    const counterEl = dialog.querySelector<HTMLElement>("[data-ui-gallery-counter]");
+    const captionEl = dialog.querySelector<HTMLElement>("[data-ui-gallery-caption]");
+    const imgEl = dialog.querySelector<HTMLImageElement>("[data-ui-gallery-img]");
+    const prevBtn = dialog.querySelector<HTMLButtonElement>("[data-ui-gallery-prev]");
+    const nextBtn = dialog.querySelector<HTMLButtonElement>("[data-ui-gallery-next]");
+    const closeBtn = dialog.querySelector<HTMLButtonElement>("[data-ui-gallery-close]");
+
+    if (!modalEl || !sectionEl || !counterEl || !captionEl || !imgEl || !prevBtn || !nextBtn || !closeBtn) {
+      return () => {};
+    }
+
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    // Prevent Nimbus ImageZoom from wrapping any gallery images.
+    article.setAttribute("data-nb-zoom", "off");
+    article.querySelectorAll<HTMLElement>("[data-nb-zoom-trigger]").forEach((trigger) => {
+      trigger.replaceWith(...trigger.childNodes);
+    });
+
+    const sections: GallerySection[] = [];
+    const items: GalleryItem[] = [];
+
+    if (article.dataset.uiGalleryEnhanced !== "true") {
+      const children = [...article.children];
+      let currentSectionEl: HTMLElement | null = null;
+      let currentSectionId = "";
+      let currentSectionTitle = "";
+      let currentGrid: HTMLDivElement | null = null;
+      let currentSectionRecord: GallerySection | null = null;
+
+      for (const child of children) {
+        if (child.tagName === "H2") {
+          const h2 = child as HTMLElement;
+          currentSectionId = h2.id || `section-${sections.length + 1}`;
+          currentSectionTitle = headingText(h2);
+          currentSectionEl = document.createElement("section");
+          currentSectionEl.className = "ui-gallery-section";
+          currentSectionEl.dataset.sectionId = currentSectionId;
+          h2.replaceWith(currentSectionEl);
+          currentSectionEl.append(h2);
+          currentGrid = null;
+          currentSectionRecord = {
+            id: currentSectionId,
+            title: currentSectionTitle,
+            element: currentSectionEl,
+            count: 0,
+          };
+          sections.push(currentSectionRecord);
+          continue;
+        }
+
+        if (!currentSectionEl || !currentSectionRecord) continue;
+
+        const img = extractStandaloneImage(child);
+        if (img) {
+          if (!currentGrid) {
+            currentGrid = document.createElement("div");
+            currentGrid.className = "ui-gallery-grid";
+            currentGrid.setAttribute("data-nb-zoom", "off");
+            currentSectionEl.append(currentGrid);
+          }
+
+          const mediaSource = img.parentElement instanceof HTMLPictureElement ? img.parentElement : img;
+          img.setAttribute("data-nb-zoom", "off");
+          img.classList.add("ui-gallery-thumb");
+          img.loading = "lazy";
+          img.decoding = "async";
+
+          const alt = img.alt.trim();
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "ui-gallery-card";
+          button.setAttribute("aria-haspopup", "dialog");
+          button.setAttribute("aria-label", alt ? `View screenshot: ${alt}` : "View screenshot");
+
+          const frame = document.createElement("span");
+          frame.className = "ui-gallery-frame";
+          frame.append(mediaSource);
+
+          const caption = document.createElement("span");
+          caption.className = "ui-gallery-caption";
+          caption.textContent = alt;
+
+          button.append(frame, caption);
+          currentGrid.append(button);
+          child.remove();
+
+          currentSectionRecord.count += 1;
+          items.push({
+            sectionId: currentSectionId,
+            sectionTitle: currentSectionTitle,
+            src: img.currentSrc || img.src,
+            alt,
+            button,
+          });
+        } else {
+          currentGrid = null;
+          currentSectionEl.append(child);
+        }
+      }
+
+      article.dataset.uiGalleryEnhanced = "true";
+    } else {
+      article.querySelectorAll<HTMLElement>(".ui-gallery-section").forEach((sec) => {
+        const id = sec.dataset.sectionId ?? "";
+        const h2 = sec.querySelector<HTMLElement>("h2");
+        const title = h2 ? headingText(h2) : id;
+        const buttons = [...sec.querySelectorAll<HTMLButtonElement>("button.ui-gallery-card")];
+        sections.push({ id, title, element: sec, count: buttons.length });
+        for (const button of buttons) {
+          const img = button.querySelector<HTMLImageElement>("img");
+          if (!img) continue;
+          items.push({
+            sectionId: id,
+            sectionTitle: title,
+            src: img.currentSrc || img.src,
+            alt: img.alt.trim(),
+            button,
+          });
+        }
+      });
+    }
+
+    let filteredItems: GalleryItem[] = [...items];
+    let currentIndex = -1;
+    let opener: HTMLButtonElement | null = null;
+
+    const pillButtons: HTMLButtonElement[] = [];
+
+    const setFilter = (sectionId: string) => {
+      for (const pill of pillButtons) {
+        const selected = pill.dataset.filterId === sectionId;
+        pill.setAttribute("aria-pressed", String(selected));
+        pill.classList.toggle("is-active", selected);
+      }
+      for (const sec of sections) {
+        sec.element.hidden = sectionId !== "all" && sec.id !== sectionId;
+      }
+      filteredItems =
+        sectionId === "all"
+          ? [...items]
+          : items.filter((item) => item.sectionId === sectionId);
+    };
+
+    filterBar.replaceChildren();
+    const createPill = (id: string, label: string, count: number) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ui-gallery-pill";
+      btn.dataset.filterId = id;
+      btn.setAttribute("aria-pressed", id === "all" ? "true" : "false");
+      if (id === "all") btn.classList.add("is-active");
+
+      const text = document.createElement("span");
+      text.textContent = label;
+      const badge = document.createElement("span");
+      badge.className = "ui-gallery-pill-count";
+      badge.textContent = String(count);
+
+      btn.append(text, badge);
+      btn.addEventListener("click", () => setFilter(id), { signal });
+      pillButtons.push(btn);
+      filterBar.append(btn);
+    };
+
+    createPill("all", "All", items.length);
+    for (const sec of sections) {
+      if (sec.count > 0) createPill(sec.id, sec.title, sec.count);
+    }
+
+    const renderLightbox = () => {
+      const item = filteredItems[currentIndex];
+      if (!item) return;
+      const img = item.button.querySelector<HTMLImageElement>("img");
+      imgEl.src = img?.currentSrc || img?.src || item.src;
+      imgEl.alt = item.alt;
+      sectionEl.textContent = item.sectionTitle;
+      counterEl.textContent = `${currentIndex + 1} / ${filteredItems.length}`;
+      captionEl.textContent = item.alt;
+      const canStep = filteredItems.length > 1;
+      prevBtn.disabled = !canStep;
+      nextBtn.disabled = !canStep;
+    };
+
+    const step = (delta: number) => {
+      if (filteredItems.length <= 1) return;
+      currentIndex = (currentIndex + delta + filteredItems.length) % filteredItems.length;
+      renderLightbox();
+    };
+
+    const openItem = (item: GalleryItem) => {
+      const idx = filteredItems.indexOf(item);
+      if (idx === -1) return;
+      currentIndex = idx;
+      opener = item.button;
+      renderLightbox();
+      if (!dialog.open) {
+        dialog.showModal();
+        lockScroll();
+      }
+      closeBtn.focus({ preventScroll: true });
+    };
+
+    for (const item of items) {
+      item.button.addEventListener("click", () => openItem(item), { signal });
+    }
+
+    prevBtn.addEventListener("click", () => step(-1), { signal });
+    nextBtn.addEventListener("click", () => step(1), { signal });
+    closeBtn.addEventListener("click", () => dialog.close(), { signal });
+
+    dialog.addEventListener(
+      "click",
+      (event) => {
+        if (event.target === dialog) dialog.close();
+      },
+      { signal },
+    );
+
+    dialog.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          step(-1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          step(1);
+        }
+      },
+      { signal },
+    );
+
+    dialog.addEventListener(
+      "close",
+      () => {
+        unlockScroll();
+        const target = filteredItems[currentIndex]?.button ?? opener;
+        if (target && !target.closest("[hidden]")) {
+          target.focus();
+        }
+        opener = null;
+      },
+      { signal },
+    );
+
+    return () => {
+      controller.abort();
+      if (dialog.open) {
+        dialog.close();
+        unlockScroll();
+      }
+    };
+  });
+</script>
+
+<style is:global>
+  .ui-gallery-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    padding: 0.75rem 0;
+    margin-bottom: 1.25rem;
+    border-bottom: 1px solid var(--nb-border);
+    background: color-mix(in oklch, var(--nb-background) 92%, transparent);
+    backdrop-filter: blur(8px);
+  }
+
+  @media (min-width: 80rem) {
+    .ui-gallery-filters {
+      position: sticky;
+      top: var(--nb-header-height);
+      z-index: 15;
+    }
+  }
+
+  .ui-gallery-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.32rem 0.7rem;
+    border-radius: 9999px;
+    border: 1px solid var(--nb-border);
+    background: var(--nb-card);
+    color: var(--nb-muted-foreground);
+    font-family: var(--nb-font-sans);
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .ui-gallery-pill:hover {
+    border-color: var(--nb-border-strong);
+    background: var(--nb-accent);
+    color: var(--nb-foreground);
+  }
+
+  .ui-gallery-pill.is-active {
+    border-color: var(--nb-brand);
+    background: var(--nb-brand-wash);
+    color: var(--nb-foreground);
+  }
+
+  .ui-gallery-pill:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: 2px;
+  }
+
+  .ui-gallery-pill-count {
+    font-family: var(--nb-font-mono);
+    font-size: 0.72rem;
+    opacity: 0.75;
+  }
+
+  .ui-gallery-section[hidden] {
+    display: none;
+  }
+
+  .ui-gallery-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+    margin: 1.25rem 0 2.25rem;
+  }
+
+  @media (min-width: 40rem) {
+    .ui-gallery-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 80rem) {
+    .ui-gallery-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .ui-gallery-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    padding: 0;
+    margin: 0;
+    text-align: left;
+    border: 1px solid var(--nb-border);
+    border-radius: var(--nb-radius);
+    background: var(--nb-card);
+    color: var(--nb-card-foreground);
+    box-shadow: var(--nb-shadow-sm);
+    overflow: hidden;
+    cursor: zoom-in;
+    transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .ui-gallery-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--nb-brand);
+    box-shadow: var(--nb-shadow-lg);
+  }
+
+  .ui-gallery-card:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: 2px;
+  }
+
+  .ui-gallery-frame {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    aspect-ratio: 16 / 10;
+    width: 100%;
+    background: var(--nb-muted);
+    border-bottom: 1px solid var(--nb-border);
+    overflow: hidden;
+  }
+
+  .ui-gallery-thumb {
+    display: block;
+    width: 100%;
+    height: 100%;
+    margin: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    object-fit: cover;
+    object-position: top center;
+  }
+
+  .ui-gallery-caption {
+    display: block;
+    padding: 0.7rem 0.85rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: var(--nb-muted-foreground);
+  }
+
+  .ui-gallery-card:hover .ui-gallery-caption {
+    color: var(--nb-foreground);
+  }
+
+  /* ---- Lightbox dialog ---- */
+  .ui-gallery-dialog {
+    width: 100vw;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 1rem;
+    border: 0;
+    background: transparent;
+    color: var(--nb-foreground);
+  }
+
+  .ui-gallery-dialog[open] {
+    display: grid;
+    place-items: center;
+  }
+
+  .ui-gallery-dialog::backdrop {
+    background: color-mix(in oklch, var(--nb-background) 88%, black 12%);
+    backdrop-filter: blur(6px);
+  }
+
+  .ui-gallery-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    width: min(96vw, 84rem);
+    max-height: 94dvh;
+    padding: 0.9rem 1rem 1rem;
+    border: 1px solid var(--nb-border);
+    border-radius: var(--nb-radius);
+    background: var(--nb-card);
+    box-shadow: var(--nb-shadow-lg);
+  }
+
+  .ui-gallery-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .ui-gallery-modal-meta {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+
+  .ui-gallery-modal-section {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--nb-foreground);
+  }
+
+  .ui-gallery-modal-counter {
+    font-family: var(--nb-font-mono);
+    font-size: 0.8125rem;
+    color: var(--nb-muted-foreground);
+  }
+
+  .ui-gallery-icon-btn,
+  .ui-gallery-nav-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    flex-shrink: 0;
+    border-radius: var(--nb-radius-sm);
+    border: 1px solid var(--nb-border);
+    background: var(--nb-card);
+    color: var(--nb-foreground);
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .ui-gallery-icon-btn:hover,
+  .ui-gallery-nav-btn:hover:not(:disabled) {
+    background: var(--nb-accent);
+    border-color: var(--nb-border-strong);
+  }
+
+  .ui-gallery-nav-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .ui-gallery-icon-btn:focus-visible,
+  .ui-gallery-nav-btn:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: 2px;
+  }
+
+  .ui-gallery-stage {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.65rem;
+    min-height: 0;
+  }
+
+  .ui-gallery-media {
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    min-height: 0;
+    border-radius: var(--nb-radius-sm);
+    background: var(--nb-muted);
+    overflow: hidden;
+  }
+
+  .ui-gallery-lightbox-img {
+    display: block;
+    max-width: min(100%, 92vw);
+    max-height: 78dvh;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+
+  .ui-gallery-modal-caption {
+    margin: 0;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--nb-muted-foreground);
+    text-align: center;
+  }
+
+  @media (max-width: 40rem) {
+    .ui-gallery-dialog {
+      padding: 0.5rem;
+    }
+
+    .ui-gallery-modal {
+      width: 96vw;
+      padding: 0.75rem;
+    }
+
+    .ui-gallery-stage {
+      gap: 0.35rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ui-gallery-card,
+    .ui-gallery-pill,
+    .ui-gallery-icon-btn,
+    .ui-gallery-nav-btn {
+      transition: none;
+    }
+  }
+</style>

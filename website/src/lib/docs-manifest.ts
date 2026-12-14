@@ -81,6 +81,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
       page("visualization/index", "Web interface", "visualization/README.md"),
       page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
       page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
+      page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
     ],
   },
   {

@@ -6,6 +6,8 @@ description: Verify an answer against cited rows, compare team membership across
 
 Open `/ui/` on a Sparkles server with the browser interface enabled.
 Choose a dataset and check the branch in the top bar before making changes.
+For screenshots of every workflow across the browser interface, open the
+[Web UI tour and screenshot gallery](ui-tour.md).
 
 ## Web UI tour
 

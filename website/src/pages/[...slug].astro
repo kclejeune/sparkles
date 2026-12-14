@@ -17,6 +17,7 @@ import {
 } from "@cloudflare/nimbus-docs/runtime";
 import { components } from "../components";
 import BenchmarkSection from "../components/BenchmarkSection.astro";
+import UiGallery from "../components/UiGallery.astro";
 import { getBenchmarkCharts } from "../lib/benchmark-charts";
 
 export const getStaticPaths = getDocsStaticPaths;
@@ -100,6 +101,7 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
       </nav>
     )}
     {benchmarkCharts && <BenchmarkSection section={benchmarkCharts} pageId={entry.id} />}
+    {entry.id === "visualization/ui-tour" && <UiGallery />}
   </Fragment>
   <Content components={components} />
   <Fragment slot="content-footer">

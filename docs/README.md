@@ -44,7 +44,7 @@ validation to the changes they help check.
 | [Search and graph analysis](search/README.md) | Combine text and vector results, run a spatial query or find a path. |
 | [Reasoning and validation](reasoning/README.md) | Choose an OWL profile or validate an edit with SHACL or ShEx. |
 | [AI and agents](ai/README.md) | Configure MCP, ingest documents or generate GraphRAG community reports. |
-| [Workbench tour](visualization/README.md#web-ui-tour) | Explore results or edit OWL classes, SKOS concepts and SHACL shapes. |
+| [Workbench tour](visualization/README.md#web-ui-tour) | Explore results, edit OWL classes, SKOS concepts and SHACL shapes, or browse the [UI screenshot gallery](visualization/ui-tour.md). |
 | [Libraries and integrations](integrations/README.md) | Compare bindings or map tabular data to RDF. |
 | [Server and security](server/README.md) | Set access grants, query budgets and telemetry. |
 | [Operations](operations/README.md) | Verify backups, check integrity or diagnose startup failures. |
