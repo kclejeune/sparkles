@@ -453,6 +453,39 @@ fn copy_bucket(src: &[usize], held: &mut Held<'_>, s: &Scratch<'_>) -> Result<Ve
     Ok(copy)
 }
 
+type BucketSplit = (Vec<usize>, Vec<usize>);
+
+/// Most clashes miss the entire bucket. Keep its original allocation until
+/// the first covered member proves that pruning needs a partition.
+pub(super) fn split_if_covered(
+    bucket: &[usize],
+    covered: impl Fn(usize) -> bool,
+    held: &mut Held<'_>,
+    scan: &mut TerminologyScan<'_>,
+    s: &Scratch<'_>,
+) -> Result<Option<BucketSplit>, Error> {
+    for (i, &first) in bucket.iter().enumerate() {
+        scan.step()?;
+        if !covered(first) {
+            continue;
+        }
+        let mut outside = copy_bucket(&bucket[..i], held, s)?;
+        let mut inside = Vec::new();
+        held.push_vec(&mut inside, first, s)?;
+        for &item in &bucket[i + 1..] {
+            scan.step()?;
+            let dest = if covered(item) {
+                &mut inside
+            } else {
+                &mut outside
+            };
+            held.push_vec(dest, item, s)?;
+        }
+        return Ok(Some((inside, outside)));
+    }
+    Ok(None)
+}
+
 fn absorb_results(
     (to_test, mut tested): Buckets<'_>,
     unsat: impl Fn(usize) -> Option<bool>,
@@ -2792,36 +2825,23 @@ fn classify_inner<'m>(
                         return Ok(false);
                     }
                     let mut parts = Held::new(meter);
-                    let mut ab_in = Vec::new();
-                    let mut ab_out = Vec::new();
-                    for &a in &ab {
-                        scan.step()?;
-                        let dest = if plus_rows.has(a as u32, u as u32) {
-                            &mut ab_in
-                        } else {
-                            &mut ab_out
-                        };
-                        parts.push_vec(dest, a, s)?;
-                    }
-                    if ab_in.is_empty() {
+                    let Some((ab_in, ab_out)) = split_if_covered(
+                        &ab,
+                        |a| plus_rows.has(a as u32, u as u32),
+                        &mut parts,
+                        &mut scan,
+                        s,
+                    )?
+                    else {
                         phase3_held.push_vec(items, (ab, pb), s)?;
                         continue;
-                    }
-                    let mut pb_in = Vec::new();
-                    let mut pb_out = Vec::new();
-                    for &g in &pb {
-                        scan.step()?;
-                        let dest = if group_under(g, cg) {
-                            &mut pb_in
-                        } else {
-                            &mut pb_out
-                        };
-                        parts.push_vec(dest, g, s)?;
-                    }
-                    if pb_in.is_empty() {
+                    };
+                    let Some((pb_in, pb_out)) =
+                        split_if_covered(&pb, |g| group_under(g, cg), &mut parts, &mut scan, s)?
+                    else {
                         phase3_held.push_vec(items, (ab, pb), s)?;
                         continue;
-                    }
+                    };
                     let bytes = vec_bytes(&ab);
                     drop(ab);
                     phase3_held.release(bytes);

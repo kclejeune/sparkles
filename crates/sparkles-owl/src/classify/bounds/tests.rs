@@ -6388,3 +6388,37 @@ fn accepted_bucket_moves_without_a_second_payload_grant() {
     drop((accepted, dest));
     assert_eq!(meter.live(), 0);
 }
+
+#[test]
+fn uncovered_bucket_needs_no_partition_grant() {
+    let limits = Limits::default();
+    let budget = Cell::new(0);
+    let accept = |n| n <= budget.get();
+    let meter = Meter::new(Some(&accept));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut scan = TerminologyScan {
+        limits: &limits,
+        steps: 0,
+    };
+    let mut held = Held::new(&meter);
+    let bucket = [1, 2, 3, 4, 5, 6];
+    assert!(
+        complement::split_if_covered(&bucket, |_| false, &mut held, &mut scan, &s)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(scan.steps, bucket.len());
+    assert_eq!(meter.live(), 0);
+    budget.set(1024);
+    let (inside, outside) =
+        complement::split_if_covered(&bucket, |i| i % 3 == 0, &mut held, &mut scan, &s)
+            .unwrap()
+            .unwrap();
+    assert_eq!(inside, [3, 6]);
+    assert_eq!(outside, [1, 2, 4, 5]);
+    assert_eq!(meter.live(), vec_bytes(&inside) + vec_bytes(&outside));
+}
