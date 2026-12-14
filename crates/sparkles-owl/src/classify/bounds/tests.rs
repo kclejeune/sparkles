@@ -6220,6 +6220,42 @@ fn streamed_types_poll_within_a_single_large_row() {
 }
 
 #[test]
+fn parallel_decline_never_hides_a_caller_stop() {
+    let limits = Limits {
+        threads: 2,
+        ..Limits::default()
+    };
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits: &limits,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let pool = ParallelAdmit::new(&session, 0);
+    for stopped in 0..2 {
+        for stop in [Error::Cancelled, Error::Timeout] {
+            let result = pool.dispatch::<()>(2, &mut 100, &s, |i, _, _| {
+                if i == stopped {
+                    Err(stop.clone())
+                } else {
+                    Ok(None)
+                }
+            });
+            assert!(matches!(result, Err(e) if e == stop), "worker {stopped}");
+            assert_eq!(meter.live(), 0);
+        }
+    }
+}
+
+#[test]
 fn fold_sat_rows_admits_probe_storage_before_lookup() {
     let axioms = ontology(&format!("Declaration(Class(:{}))", "A".repeat(16384)));
     let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();

@@ -11391,16 +11391,29 @@ impl<'m> Search<'_, '_, 'm> {
         let bytes =
             state_vec_bytes(src).saturating_add(src.nodes.len().saturating_mul(size_of::<u32>()));
         self.mem.take(bytes, self.s)?;
-        self.st.nodes = src.nodes.clone();
-        self.st.nom_node = src.nom_node.clone();
+        fn copy<T: Clone>(src: &[T], s: &Scratch<'_>) -> Result<Vec<T>, Stop> {
+            let mut dst = Vec::with_capacity(src.len());
+            for value in src {
+                s.scan_step()?;
+                dst.push(value.clone());
+            }
+            Ok(dst)
+        }
+        self.st.nodes = copy(&src.nodes, self.s)?;
+        self.st.nom_node = copy(&src.nom_node, self.s)?;
         self.st.test_root = u32::MAX;
-        self.st.ors = src.ors.clone();
-        self.st.dirty = src.dirty.clone();
-        self.st.leasts = src.leasts.clone();
+        self.st.ors = copy(&src.ors, self.s)?;
+        self.st.dirty = copy(&src.dirty, self.s)?;
+        self.st.leasts = copy(&src.leasts, self.s)?;
         self.st.leasts_head = src.leasts_head;
-        self.st.early_leasts = src.early_leasts.clone();
+        self.st.early_leasts = copy(&src.early_leasts, self.s)?;
         self.st.early_leasts_head = src.early_leasts_head;
-        self.st.count = src.count.clone();
+        self.st.count = CountRuntime {
+            dirty: copy(&src.count.dirty, self.s)?,
+            nom_hints: copy(&src.count.nom_hints, self.s)?,
+            dirty_trail: Vec::new(),
+            ..src.count
+        };
         self.node_stamp = vec![0; self.st.nodes.len()];
         Ok(())
     }
@@ -11899,6 +11912,13 @@ fn state_vec_bytes(st: &State) -> usize {
         .saturating_add(vec_bytes(&st.count.nom_hints))
 }
 
+fn snapshot_bytes<T>(st: &State, live: &Cell<usize>) -> usize {
+    // The boxed snapshot and its Rc allocation (two counts and the live counter).
+    live.get()
+        .saturating_add(state_vec_bytes(st))
+        .saturating_add(size_of::<T>() + 3 * size_of::<usize>())
+}
+
 fn clear_state_deps(st: &mut State, s: &Scratch<'_>) -> Result<bool, ScanStop> {
     for node_rc in &mut st.nodes {
         s.scan_step()?;
@@ -11960,7 +11980,6 @@ fn clear_state_deps(st: &mut State, s: &Scratch<'_>) -> Result<bool, ScanStop> {
             }
         }
     }
-    st.count.dirty_trail.clear();
     st.count.last_clash_node = None;
     Ok(true)
 }
@@ -11983,6 +12002,8 @@ impl Kb {
         let verdict = search.run_with(&[], false, None, false, false);
         let outcome = match verdict {
             Ok(Some(true)) => {
+                // Snapshot searches start with no choices to undo.
+                search.st.count.dirty_trail = Vec::new();
                 let st = std::mem::take(&mut search.st);
                 let live = Rc::clone(&search.mem.nodes);
                 let branched = search.next_epoch > 0;
@@ -12006,7 +12027,7 @@ impl Kb {
                     self.complete_abox = CompleteAboxState::Unavailable;
                     return Ok(());
                 }
-                let bytes = live.get().saturating_add(state_vec_bytes(&st));
+                let bytes = snapshot_bytes::<CompleteAbox>(&st, &live);
                 match self.mem.need(bytes, s) {
                     Ok(()) => {
                         self.complete_abox = CompleteAboxState::Ready(Box::new(CompleteAbox {
@@ -12052,6 +12073,8 @@ impl Kb {
             .and_then(|()| search.drain_base_abox_det());
         let outcome = match built {
             Ok(()) => {
+                // Snapshot searches start with no choices to undo.
+                search.st.count.dirty_trail = Vec::new();
                 let st = std::mem::take(&mut search.st);
                 let live = Rc::clone(&search.mem.nodes);
                 Ok(Some((st, live)))
@@ -12064,7 +12087,7 @@ impl Kb {
         *work = (*work).saturating_sub(before_work - local_work);
         match outcome {
             Ok(Some((st, live))) => {
-                let bytes = live.get().saturating_add(state_vec_bytes(&st));
+                let bytes = snapshot_bytes::<BaseAbox>(&st, &live);
                 match self.mem.need(bytes, s) {
                     Ok(()) => {
                         self.base_abox =
@@ -12287,16 +12310,27 @@ impl ModelCache {
         labels
     }
 
-    fn insert_label(&mut self, h: u64, label: &[u32], s: &Scratch<'_>) -> Result<(), Error> {
+    fn insert_label(
+        &mut self,
+        h: u64,
+        label: impl AsRef<[u32]> + Into<Box<[u32]>>,
+        source: Option<&mut Held<'_>>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
         let before = s.meter.mark();
         let result = (|| {
             if !s.hash_set_insert(&mut self.seen, h)? {
                 return Ok(());
             }
             s.reserve(&mut self.labels, 1)?;
-            s.grow(size_of_val(label))?;
+            let bytes = size_of_val(label.as_ref());
+            if let Some(outputs) = source {
+                outputs.transfer(bytes, &mut self.bytes);
+            } else {
+                s.grow(bytes)?;
+            }
             let idx = self.labels.len() as u32;
-            for (i, &a) in label.iter().enumerate() {
+            for (i, &a) in label.as_ref().iter().enumerate() {
                 if i.is_multiple_of(32) {
                     poll(s.limits)?;
                 }
@@ -12311,20 +12345,24 @@ impl ModelCache {
         result
     }
 
+    fn label_hash(label: &[u32], s: &Scratch<'_>) -> Result<u64, Error> {
+        poll(s.limits)?;
+        let mut h = 0u64;
+        for (i, &a) in label.iter().enumerate() {
+            if i.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            h = h.wrapping_add(mix(a));
+        }
+        Ok(h)
+    }
+
     fn seed_from(&mut self, seed_labels: &[Box<[u32]>], s: &Scratch<'_>) -> Result<(), Error> {
         for label in seed_labels {
             if self.labels.len() >= MAX_HARVESTED {
                 break;
             }
-            poll(s.limits)?;
-            let mut h = 0u64;
-            for (i, &a) in label.iter().enumerate() {
-                if i.is_multiple_of(32) {
-                    poll(s.limits)?;
-                }
-                h = h.wrapping_add(mix(a));
-            }
-            self.insert_label(h, label, s)?;
+            self.insert_label(Self::label_hash(label, s)?, label.as_ref(), None, s)?;
         }
         Ok(())
     }
@@ -12364,7 +12402,7 @@ impl ModelCache {
                 continue;
             }
             dl_rules::sort_polled(&mut buf, &mut |_| s.scan_step())?;
-            self.insert_label(h, &buf, s)?;
+            self.insert_label(h, buf.as_slice(), None, s)?;
         }
         Ok(())
     }
@@ -12645,6 +12683,28 @@ pub(super) fn settle(
     )
 }
 
+fn order_seeds<'a>(
+    seed: &[&'a Class],
+    low: &Taxonomy,
+    rows: &Closure,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<Vec<&'a Class>, Error> {
+    let mut ordered = Vec::new();
+    held.reserve_vec(&mut ordered, seed.len(), s)?;
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    for &c in seed {
+        scan.step()?;
+        ordered.push(c);
+    }
+    let rank = |c: &Class| low.node_of(c).map_or(usize::MAX, |n| rows.above[n].len());
+    dl_rules::sort_polled_by(&mut ordered, |a, b| rank(a) < rank(b), &mut |_| scan.step())?;
+    Ok(ordered)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_par(
     module: &[&K],
@@ -12705,11 +12765,7 @@ pub(super) fn settle_par(
         // Sort seed classes top-down (ancestors before descendants) across up to 3 waves
         // so later waves inherit all proved subsumptions, unsatisfiable ancestors, and
         // harvested countermodels without repeating descendant tableau tests.
-        let mut ordered_seed = Vec::new();
-        held.reserve_vec(&mut ordered_seed, seed.len(), s)?;
-        ordered_seed.extend_from_slice(seed);
-        ordered_seed
-            .sort_unstable_by_key(|c| low.node_of(c).map_or(usize::MAX, |n| rows.above[n].len()));
+        let ordered_seed = order_seeds(seed, low, rows, &mut held, s)?;
         let mut waves: Vec<&[&Class]> = Vec::new();
         held.reserve_vec(&mut waves, 3, s)?;
         if ordered_seed.len() >= 128 {
@@ -12737,16 +12793,6 @@ pub(super) fn settle_par(
         let mut total_tests = init_tests;
         let mut wave_unsat: FxHashSet<u32> = FxHashSet::default();
         let mut wave_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
-        let label_hash = |lbl: &[u32]| -> Result<u64, Error> {
-            let mut h = 0u64;
-            for (i, &a) in lbl.iter().enumerate() {
-                if i.is_multiple_of(32) {
-                    poll(s.limits)?;
-                }
-                h = h.wrapping_add(mix(a));
-            }
-            Ok(h)
-        };
         let mut seen_label_hashes: FxHashSet<u64> = FxHashSet::default();
         const MAX_WAVE_LABELS: usize = 2048;
         for (wi, wave_seed) in waves.iter().enumerate() {
@@ -12754,7 +12800,7 @@ pub(super) fn settle_par(
             let harvest = !is_last && seed_labels.len() < MAX_WAVE_LABELS;
             let n = pool.threads.min((wave_seed.len() / 4).max(1));
             let next_item = AtomicUsize::new(0);
-            let (results, _outputs) = pool.dispatch(n, work, s, |_, ws, budget| {
+            let (results, mut outputs) = pool.dispatch(n, work, s, |_, ws, budget| {
                 let Some(mut kb) = Kb::read(module, ws)? else {
                     return Ok(None);
                 };
@@ -12803,7 +12849,7 @@ pub(super) fn settle_par(
                             _ => {}
                         }
                     }
-                    out.push(ax, s)?;
+                    out.push_worker(ax, &mut outputs, s)?;
                 }
                 if harvest {
                     for (i, lbl) in w_labels.into_iter().enumerate() {
@@ -12813,8 +12859,12 @@ pub(super) fn settle_par(
                         if seed_labels.len() >= MAX_WAVE_LABELS {
                             break;
                         }
-                        if held.insert_set(&mut seen_label_hashes, label_hash(&lbl)?, s)? {
-                            held.grow(size_of_val(lbl.as_ref()), s)?;
+                        if held.insert_set(
+                            &mut seen_label_hashes,
+                            ModelCache::label_hash(&lbl, s)?,
+                            s,
+                        )? {
+                            outputs.transfer(size_of_val(lbl.as_ref()), &mut held.bytes);
                             held.push_vec(&mut seed_labels, lbl, s)?;
                         }
                     }
@@ -12842,14 +12892,13 @@ pub(super) fn settle_par(
         return Ok(None);
     };
     let mut held = Held::new(s.meter);
-    let mut ordered_seed = Vec::new();
-    if let Err(e) = held.reserve_vec(&mut ordered_seed, seed.len(), s) {
-        kb.mem.free(s);
-        return Err(e);
-    }
-    ordered_seed.extend_from_slice(seed);
-    ordered_seed
-        .sort_unstable_by_key(|c| low.node_of(c).map_or(usize::MAX, |n| rows.above[n].len()));
+    let ordered_seed = match order_seeds(seed, low, rows, &mut held, s) {
+        Ok(v) => v,
+        Err(e) => {
+            kb.mem.free(s);
+            return Err(e);
+        }
+    };
     let empty_unsat = FxHashSet::default();
     let empty_sub = FxHashSet::default();
     let found = rows_of_shard(
@@ -13027,6 +13076,13 @@ impl OwnedAxioms<'_> {
         s.push(&mut self.axioms, k)
     }
 
+    fn push_worker(&mut self, k: K, outputs: &mut Held<'_>, s: &Scratch<'_>) -> Result<(), Error> {
+        let h = dl_reduce::axiom_retained_heap_bytes(&k);
+        s.push(&mut self.axioms, k)?;
+        outputs.transfer(h, &mut self.heap);
+        Ok(())
+    }
+
     fn into_vec(mut self) -> Vec<K> {
         self.heap = 0;
         std::mem::take(&mut self.axioms)
@@ -13135,9 +13191,6 @@ fn rows_of_shard(
     };
     let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
     for class in &kb.atoms {
-        if !s.spend_with_poll_interval(1, 32)? {
-            return Ok(None);
-        }
         if !s.spend_with_poll_interval(1, 32)? {
             return Ok(None);
         }
@@ -13753,7 +13806,7 @@ fn full_of(
         let named_map_ref: &[(usize, u32)] = &named_map;
         let node_of_ref: &[u32] = &node_of;
         let next_ind = std::sync::atomic::AtomicUsize::new(0);
-        let (step2_res, _outputs) = pool.dispatch(n_threads, work, s, |_, ws, w_work| {
+        let (step2_res, mut outputs) = pool.dispatch(n_threads, work, s, |_, ws, w_work| {
             let Some(mut wkb) = Kb::read(ontology, ws)? else {
                 return Ok(None);
             };
@@ -13772,6 +13825,9 @@ fn full_of(
             held.reserve_vec(&mut w_atoms, wkb.atoms.len(), ws)?;
             let mut w_proved: Vec<u32> = Vec::new();
             loop {
+                if !ws.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 let seq = next_ind.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if seq >= named_map_ref.len() {
                     break;
@@ -13780,6 +13836,9 @@ fn full_of(
                 w_proved.clear();
                 let ind = Individual::Named(individuals[low_idx].clone());
                 while let Some(&d) = w_ind_open[ind_id as usize].first() {
+                    if !ws.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
                     let Some(follows) = follows_from_proved(&w_proved, d, node_of_ref, rows, ws)?
                     else {
                         return Ok(None);
@@ -13832,9 +13891,20 @@ fn full_of(
             };
             tests += t;
             for ax in items {
-                out.push(ax, s)?;
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
+                out.push_worker(ax, &mut outputs, s)?;
             }
-            cache_guard.cache.seed_from(&labels, s)?;
+            for label in labels {
+                if cache_guard.cache.labels.len() >= MAX_HARVESTED {
+                    break;
+                }
+                let hash = ModelCache::label_hash(&label, s)?;
+                cache_guard
+                    .cache
+                    .insert_label(hash, label, Some(&mut outputs), s)?;
+            }
         }
     } else {
         let mut proved: Vec<u32> = Vec::new();
@@ -13894,7 +13964,7 @@ fn full_of(
         let n_threads = pool.threads.min(total_real / 8).max(2);
         let seed_labels: &[Box<[u32]>] = &cache_guard.cache.labels;
         let next_cls = std::sync::atomic::AtomicUsize::new(0);
-        let (results, _outputs) = pool.dispatch(n_threads, work, s, |_, ws, budget| {
+        let (results, mut outputs) = pool.dispatch(n_threads, work, s, |_, ws, budget| {
             let Some(mut wkb) = Kb::read(ontology, ws)? else {
                 return Ok(None);
             };
@@ -13919,7 +13989,10 @@ fn full_of(
                 Some(FullAnswer::Consistent(items, t)) => {
                     tests += t;
                     for ax in items {
-                        out.push(ax, s)?;
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            return Ok(None);
+                        }
+                        out.push_worker(ax, &mut outputs, s)?;
                     }
                 }
                 None => return Ok(None),

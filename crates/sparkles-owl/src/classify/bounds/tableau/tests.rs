@@ -2960,7 +2960,7 @@ fn worker_candidate_and_model_buffers_release_partial_admission() {
     let mut cache = ModelCache::with_atoms(32, &s).unwrap();
     cap.set(meter.live() + 128);
     assert!(matches!(
-        cache.insert_label(1, &[0; 32], &s),
+        cache.insert_label(1, &[0; 32][..], None, &s),
         Err(Error::Memory { .. })
     ));
     cache.free(&meter);
@@ -3254,4 +3254,64 @@ fn shard_regression_step_three_polls_inside_proved_rows() {
             Ok(result?.is_some())
         });
     }
+}
+
+#[test]
+fn worker_payloads_move_under_the_existing_grant() {
+    let ax = K::SubClassOf(C::Class(class(&"A".repeat(4096))), C::Class(class("B")));
+    let heap = dl_reduce::axiom_retained_heap_bytes(&ax);
+    assert!(heap >= 4096);
+    let cap = heap + 4 * size_of::<K>();
+    let accept = |n| n <= cap;
+    let meter = Meter::new(Some(&accept));
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut outputs = Held::new(&meter);
+    outputs.grow(heap, &s).unwrap();
+    let mut dest = OwnedAxioms {
+        meter: &meter,
+        axioms: Vec::new(),
+        heap: 0,
+    };
+    dest.push_worker(ax, &mut outputs, &s).unwrap();
+    assert_eq!(outputs.bytes, 0);
+    assert_eq!(meter.live(), heap + vec_bytes(&dest.axioms));
+    drop(dest);
+    assert_eq!(meter.live(), 0);
+
+    let label = vec![0u32; 1024].into_boxed_slice();
+    let bytes = size_of_val(label.as_ref());
+    outputs.grow(bytes, &s).unwrap();
+    let mut cache = ModelCache::new();
+    cache
+        .insert_label(1, label, Some(&mut outputs), &s)
+        .unwrap();
+    assert_eq!(outputs.bytes, 0);
+    assert_eq!(cache.bytes, meter.live());
+    cache.free(&meter);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn snapshot_copies_observe_work_refusal_across_short_vectors() {
+    scratch(|s| {
+        let axioms = ontology("Declaration(Class(:A))");
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let src = State {
+            nom_node: vec![0; 20],
+            dirty: vec![0; 20],
+            ..State::default()
+        };
+        s.work.set(ROW_WORK - 31);
+        assert!(matches!(search.init_from_state(&src), Err(Stop::Over)));
+        assert_eq!(s.work.get(), ROW_WORK + 1);
+        drop(search);
+        kb.mem.free(s);
+    });
 }

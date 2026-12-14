@@ -444,6 +444,13 @@ impl<'a> ParallelAdmit<'a> {
         });
         *work -= steps.into_inner();
         s.work.set(s.work.get().saturating_add(scans.into_inner()));
+        // Join the entire wave before a decline, memory refusal or conclusive
+        // answer can mask a caller stop from another shard.
+        for result in &results {
+            if let Err(stop @ (Error::Cancelled | Error::Timeout)) = result {
+                return Err(stop.clone());
+            }
+        }
         held.grow(live.into_inner() - base, s)?;
         Ok((results, held))
     }
