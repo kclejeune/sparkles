@@ -119,9 +119,18 @@ class AnswerTests(unittest.TestCase):
     def test_npd_only_rewrites_queries(self):
         args = SimpleNamespace(suite="npd", sparkles="sparkles", rl=False)
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
-            with patch("run.npd"), patch("run.setup"):
+            with patch("run.npd"), patch("run.setup") as mock_setup:
                 Path("asserted.nt").write_text("<urn:s> <urn:p> <urn:o> .")
                 run.prepare(args)
+            mock_setup.assert_called_once_with(
+                "sparkles",
+                "load",
+                "--create",
+                "--loc",
+                "ql.db",
+                "asserted.nt",
+                "schema.owl",
+            )
             jdbc = Path("export.properties").read_text()
             self.assertIn("MODE=PostgreSQL", jdbc)
             self.assertNotIn("existentialReasoning", jdbc)

@@ -230,7 +230,9 @@ def prepare(args):
         owl2bench(args.suite.split("-")[1])
     if not Path("asserted.nt").stat().st_size:
         raise ValueError("No asserted data")
-    setup(args.sparkles, "load", "--loc", "ql.db", "asserted.nt", "schema.owl")
+    setup(
+        args.sparkles, "load", "--create", "--loc", "ql.db", "asserted.nt", "schema.owl"
+    )
     if args.rl:
         shutil.copytree("ql.db", "rl.db")
         setup(
