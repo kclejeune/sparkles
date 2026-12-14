@@ -2825,6 +2825,9 @@ struct StepOut {
 #[derive(Default)]
 struct Tally {
     applied: usize,
+    /// Coverage visits and conclusions carry across activations until
+    /// the worker flushes this tally, which also polls cancellation.
+    shared_work: usize,
     /// stored conclusions
     stored: usize,
     /// the change in waiting messages
@@ -7277,7 +7280,6 @@ impl<'a> Run<'a> {
             && !R::DISJ
             && !top_chain
             && self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors);
-        let mut shared_work = 0;
         let end_at_stop = shared
             || top_chain
             || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
@@ -7312,7 +7314,7 @@ impl<'a> Run<'a> {
                     let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
                         self.apply_top_chain::<R>(me, &mut st, c, &mut out)
                     } else if shared && let Concl::Sub(d) = c {
-                        self.apply_shared_sub::<R>(me, &mut st, d, &mut out, &mut shared_work)
+                        self.apply_shared_sub::<R>(me, &mut st, d, &mut out, &mut tally.shared_work)
                     } else {
                         (
                             apply_rules::<_, R>(self.ix, me, &mut st, c, &mut out),
@@ -7326,7 +7328,7 @@ impl<'a> Run<'a> {
                         }
                     }
                     tally.applied += 1;
-                    if shared && !self.shared_step(&mut shared_work) {
+                    if shared && !self.shared_step(&mut tally.shared_work) {
                         break 'outer;
                     }
                     if end_at_stop && self.stopped() {
@@ -10858,7 +10860,7 @@ mod horn_accounting_tests {
             let mut tally = Tally {
                 applied: 1,
                 stored: 1,
-                queued: 0,
+                ..Tally::default()
             };
             assert!(!run.flush(&mut tally));
             assert_eq!(run.stop.load(Ordering::Relaxed), STOP_MEMORY);
@@ -11356,6 +11358,17 @@ mod horn_accounting_tests {
 
     #[test]
     fn shared_coverage_polls_across_duplicate_existentials() {
+        check_shared_coverage_poll(16, &[3]);
+    }
+
+    #[test]
+    fn shared_coverage_polls_across_activations() {
+        // Fifteen link visits and one conclusion per activation. Only the
+        // second conclusion reaches the 32-step poll.
+        check_shared_coverage_poll(15, &[1, 1]);
+    }
+
+    fn check_shared_coverage_poll(links_per_scan: usize, batches: &[usize]) {
         let mut f = horn_fixture();
         let hi = f.ix.horn.as_mut().unwrap();
         hi.share_successors = true;
@@ -11368,11 +11381,10 @@ mod horn_accounting_tests {
             st.init = true;
             st.subs.insert(f.exist);
             let links = &mut st.extra.get_or_insert_with(Box::default).horn.succ;
-            for &other in &f.targets[1..=16] {
+            for &other in &f.targets[1..=links_per_scan] {
                 links.insert((f.r, other));
             }
         }
-        root.todo.lock().extend([Concl::Sub(f.exist); 3]);
         let b = Bounds {
             cancelled: Some(&|| true),
             ..bounds(false)
@@ -11380,16 +11392,22 @@ mod horn_accounting_tests {
         let mut r = run(&f.ix, &ctx, &b);
         r.r3s = true;
         r.proofs.set(SuccessorProofs::default()).ok().unwrap();
-        r.set_queued(3);
+        r.set_queued(batches.iter().sum::<usize>() as isize);
         let mut tally = Tally::default();
-        r.process::<Horn>(
-            f.root,
-            &mut VecDeque::new(),
-            &mut tally,
-            &mut Vec::new(),
-            &mut Outbox::default(),
-            &mut Marks::default(),
-        );
+        for &n in batches {
+            assert!(!r.stopped());
+            root.todo
+                .lock()
+                .extend(std::iter::repeat_n(Concl::Sub(f.exist), n));
+            r.process::<Horn>(
+                f.root,
+                &mut VecDeque::new(),
+                &mut tally,
+                &mut Vec::new(),
+                &mut Outbox::default(),
+                &mut Marks::default(),
+            );
+        }
         assert_eq!(r.stop.load(Ordering::Relaxed), STOP_CANCEL);
         assert_eq!(tally.applied, 2);
     }
