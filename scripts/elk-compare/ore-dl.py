@@ -800,7 +800,7 @@ IRI_REPAIR_MAP = {
     "]": "%5D",
     "\ufffd": "%EF%BF%BD",
 }
-IRI_REPAIR_TOKENS = re.compile(r'"(?:[^"\\]+|\\.)*"|#[^\n]*|(<[^>]*>)', re.DOTALL)
+IRI_REPAIR_TOKENS = re.compile(r'"(?:[^"\\]+|\\.)*"|#[^\n]*|(<[^<>"\s]*>)', re.DOTALL)
 
 
 def repair_invalid_iris(text: str) -> tuple[str, dict[str, int]]:
@@ -859,10 +859,10 @@ def cmd_extract(path, listing, d, repair_iris=True):
 
             raw_bytes = z.read(names[n])
             repaired_text, counts = repair_invalid_iris(
-                raw_bytes.decode("utf-8", errors="replace")
+                raw_bytes.decode("utf-8", errors="surrogateescape")
             )
             if counts:
-                out_bytes = repaired_text.encode("utf-8")
+                out_bytes = repaired_text.encode("utf-8", errors="surrogateescape")
                 repairs_by_file[n] = {
                     "file": n,
                     "original_sha256": hashlib.sha256(raw_bytes).hexdigest(),
@@ -879,14 +879,16 @@ def cmd_extract(path, listing, d, repair_iris=True):
                     dst.write(raw_bytes)
                 os.replace(target + ".part", target)
 
+    manifest_path = os.path.join(d, "iri-repairs.json")
     if repair_iris:
-        manifest_path = os.path.join(d, "iri-repairs.json")
         manifest = {
             "repaired": [repairs_by_file[k] for k in sorted(repairs_by_file)],
         }
         with open(manifest_path + ".part", "w", encoding="utf-8") as dst:
             dst.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         os.replace(manifest_path + ".part", manifest_path)
+    elif os.path.exists(manifest_path):
+        os.unlink(manifest_path)
 
 
 def build_parser():

@@ -68,6 +68,23 @@ class RepairInvalidIrisTests(unittest.TestCase):
         self.assertEqual(repaired, src)
         self.assertEqual(counts, {})
 
+    def test_unclosed_angle_bracket_does_not_cross_token_boundaries(self):
+        src = (
+            "Ontology(<http://example.org/unclosed\n"
+            '  AnnotationAssertion(rdfs:label :A "keep [0] > inside literal")\n'
+            "  SubClassOf(<http://example.org/a[1]> <http://example.org/b>)\n"
+            ")\n"
+        )
+        expected = (
+            "Ontology(<http://example.org/unclosed\n"
+            '  AnnotationAssertion(rdfs:label :A "keep [0] > inside literal")\n'
+            "  SubClassOf(<http://example.org/a%5B1%5D> <http://example.org/b>)\n"
+            ")\n"
+        )
+        repaired, counts = ore_dl.repair_invalid_iris(src)
+        self.assertEqual(repaired, expected)
+        self.assertEqual(counts, {"[": 1, "]": 1})
+
 
 class ExtractTests(unittest.TestCase):
     def _make_fixture(self, tmpdir: str, files: dict[str, bytes]) -> tuple[str, str]:
@@ -178,6 +195,29 @@ class ExtractTests(unittest.TestCase):
             manifest = json.loads(Path(out_dir, "iri-repairs.json").read_text(encoding="utf-8"))
             self.assertEqual(len(manifest["repaired"]), 1)
             self.assertEqual(manifest["repaired"][0]["file"], "ore_ont_5753.owl")
+
+            # Re-running with --no-repair-iris restores raw bytes and removes stale manifest.
+            rc3 = ore_dl.main(["extract", "--no-repair-iris", zip_path, listing_path, out_dir])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(Path(out_dir, "ore_ont_5753.owl").read_bytes(), raw)
+            self.assertFalse(Path(out_dir, "iri-repairs.json").exists())
+
+    def test_extract_preserves_non_utf8_bytes_outside_iris(self):
+        raw = (
+            b"Ontology(<http://example.org/a[1]>\n"
+            b'  AnnotationAssertion(rdfs:label :A "latin1 \xfc literal")\n'
+            b"  # raw comment \xff byte\n"
+            b")\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path, listing_path = self._make_fixture(tmpdir, {"mixed.owl": raw})
+            out_dir = os.path.join(tmpdir, "out")
+            rc = ore_dl.main(["extract", zip_path, listing_path, out_dir])
+            self.assertEqual(rc, 0)
+            got = Path(out_dir, "mixed.owl").read_bytes()
+            self.assertIn(b"<http://example.org/a%5B1%5D>", got)
+            self.assertIn(b'"latin1 \xfc literal"', got)
+            self.assertIn(b"# raw comment \xff byte", got)
 
 
 if __name__ == "__main__":
