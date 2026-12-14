@@ -1,34 +1,38 @@
-# Who engraved Salt Marsh?
+# Museum catalog tutorial
 
-A single edit can change the answers an application returns. In this
-tutorial, you’ll test an edit on a branch, compare two versions of a
-catalog and trace the difference back to the records behind each answer.
+Merging two entity identifiers in a knowledge graph can silently alter downstream application queries. This tutorial uses a compact fictional museum catalog (`Mira Vale`, `M. Vale`, and the engraving *Salt Marsh*) as a stand-in for production entity-resolution and taxonomy-merge workflows: staging an equivalence link on a branch, catching an attribution error before it reaches readers, enforcing a cardinality rule at commit time, and auditing both the old and new answers against immutable snapshots.
 
-A fictional museum has learned that Mira Vale signed her work “M. Vale”.
-Searching under both names turns up *Salt Marsh*, a plate engraved four
-years after she died. Should it appear in her catalog?
+## What this tutorial demonstrates
 
-Start by [loading the collection](#load-the-collection). The three steps
-use the same store and run in order.
+Each step exercises a core Sparkles mechanism on a single local store without a server, model, or API key.
 
-1. [Review the identity link](#review-the-identity-link). Try the link on a branch and check which credits need a second look.
-2. [Test the catalog query](#test-the-catalog-query). Compare the list of works before and after the correction.
-3. [Cite a retained attribution](#cite-a-retained-attribution). Find the quote and commit that support each answer.
+| Production problem | Sparkles mechanism |
+|---|---|
+| Staging risky identity or schema edits without affecting readers | Zero-copy branches (`sparkles branch create`, `--branch`) |
+| Enforcing domain invariants before bad writes commit | Write-time SHACL guards (`sparkles settings validation set --mode reject`) |
+| Replacing outdated claims while retaining source provenance | Cited memory assertions with `replace` supersession (`sparkles memory assert`) |
+| Auditing changed query answers against historical states | Named snapshots and time-travel reads (`sparkles snapshot create`, `--at`, `sparkles memory recall`) |
+
+In the scenario, a museum learns that artist Mira Vale (1908-1948) signed her plates "M. Vale". Linking the two identifiers brings *Salt Marsh*, a plate engraved in 1952 after her death, into her catalog. Start by [loading the collection](#load-the-collection), then run the three tasks in order in the same shell.
+
+1. [Review the identity link](#review-the-identity-link). Stage the link on a branch, inspect which credits change, enforce a SHACL cardinality guard, and correct the register.
+2. [Test the catalog query](#test-the-catalog-query). Compare application query results across the `original` and `corrected` snapshots.
+3. [Cite a retained attribution](#cite-a-retained-attribution). Trace both the superseded and current credits back to their source documents and commits.
 
 ## Load the collection
 
 Sparkles is experimental. Keep the input files so the store can be rebuilt.
 This exercise uses the [Sparkles CLI](../../GETTING-STARTED.md#build-from-source)
-on `PATH`, a POSIX shell, `mktemp` and `jq`. It runs offline without a server,
-model or API key. Start at the repository root and run the steps in order
-in the same shell. Each run uses a fresh temporary directory.
+on `PATH`, a POSIX shell, `mktemp`, and `jq`. Start at the repository root and
+run the steps in order in the same shell. Each run uses a fresh temporary
+directory.
 
 ```sh
 cd docs/examples/museum
 scratch=$(mktemp -d)
 db="$scratch/museum"
 echo "$db"
-sparkles load --loc "$db" collection.ttl
+sparkles load --create --loc "$db" collection.ttl
 sparkles memory assert --loc "$db" --file register.json --json
 sparkles snapshot create --loc "$db" original
 sparkles query --loc "$db" --query vale.rq --results csv
@@ -41,15 +45,19 @@ title,year,credit
 West Pier,1934,Mira Vale
 ```
 
-[The Turtle file](collection.ttl) puts names, dates and two archive excerpts
+[The Turtle file](collection.ttl) puts names, dates, and two archive excerpts
 in the default graph. The prefix `m:` stands for `https://museum.example/`.
 [The register](register.json) supplies three engraving credits and their quotes.
 `memory assert` writes them to the named graph `m:plates` and records the source
 `m:register-1`. The `original` snapshot pins that commit for later comparison.
 
+In production, pinning a named snapshot before an entity-resolution or taxonomy
+change preserves an immutable baseline that survives compaction and lets
+automated checks compare answers deterministically.
+
 ## Review the identity link
 
-The artist file says “Mira Vale (1908–1948) signed her plates M. Vale.”
+The artist file says "Mira Vale (1908-1948) signed her plates M. Vale."
 The curator proposes [one triple](identity.ru), `m:mv owl:sameAs m:vale`.
 It says the two identifiers denote the same person. An attribution such as
 `m:p3 m:engraver m:mv` makes a separate claim about who engraved one plate.
@@ -63,7 +71,7 @@ sparkles update --loc "$db" --branch review --update identity.ru
 sparkles query --loc "$db" --branch review --query vale.rq --results csv
 ```
 
-The review branch returns three works, adding both credits under “M. Vale”.
+The review branch returns three works, adding both credits under "M. Vale".
 
 ```csv
 title,year,credit
@@ -79,7 +87,7 @@ step brings both credits under her initials into the result. The query
 follows these links explicitly and needs no OWL inference step.
 
 *Breakwater* fits Vale's lifetime. For *Salt Marsh*, the workshop ledger
-reads “1952. Theo Reed engraved P3 after a sketch by Mira Vale.” The curator
+reads "1952. Theo Reed engraved P3 after a sketch by Mira Vale." The curator
 accepts the identity evidence and requests a correction to P3 before
 publishing the link.
 
@@ -127,6 +135,10 @@ sparkles update --loc "$db" --update identity.ru
 sparkles snapshot create --loc "$db" corrected
 ```
 
+In production, staging entity merges on a branch exposes unintended joins
+before live readers see them, while a write-time SHACL guard rejects partial
+fixes that would violate cardinality or schema invariants.
+
 ## Test the catalog query
 
 After [loading the collection](#load-the-collection) and
@@ -172,6 +184,10 @@ A local command opens the store directly. If a server holds the directory
 and the command reports a lock, stop that server or use its
 [HTTP query endpoint](../../API.md#per-dataset-sparql-protocol-fuseki-compatible).
 
+In production, replaying application regression queries against pinned
+snapshots verifies exact bound values rather than row counts alone before
+signing off on a data release.
+
 ## Cite a retained attribution
 
 A research assistant needs to explain an earlier answer about *Salt Marsh*.
@@ -205,7 +221,7 @@ A truncated recall may omit evidence.
 
 The assistant can now explain that the first register credited Vale, while
 the revision credits Reed for engraving and Vale for the sketch. Cite the
-dataset ID, branch `main`, returned `commit`, graph, source and quote together.
+dataset ID, branch `main`, returned `commit`, graph, source, and quote together.
 The commit identifies the state the assistant read. In a fresh run the
 original answer comes from commit 2. Commit 3 records the correction and
 commit 4 adds the identity link. The corrected answer cites commit 4 even
@@ -217,3 +233,7 @@ while the answers need to be reproducible. A commit number alone cannot
 keep history readable across compaction. The snapshots live inside the
 store, so they disappear when the temporary directory is removed. For the
 provenance attached to each assertion, see [memory writes](../../API.md#memory-writes).
+
+In production, combining named snapshots with superseded memory assertions lets
+audit pipelines reconstruct past answers and link every revised claim to its
+exact source record and commit.

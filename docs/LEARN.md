@@ -10,16 +10,14 @@ an exercise. Each exercise below uses a small local dataset.
 
 ## How does a query read the graph?
 
-[Load one book and query it twice](GETTING-STARTED.md#quickstart), first
-from the command line and then over HTTP. Add a second title and check
-that the count changes. The [query guide](querying/README.md) explains
+[Create a dataset and query it over HTTP](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui)
+through the Graph Store Protocol and SPARQL endpoints. The [query guide](querying/README.md) explains
 how to select facts and combine patterns in SPARQL.
 
 ## What can the model tell me?
 
-[Classify a university ontology](GETTING-STARTED.md#browse-and-curate-an-ontology)
-to see why a professor counts as a person even when the file only says
-that professors are staff. Then [try a write guard](GETTING-STARTED.md#optional-write-guard).
+[Curate an ontology in the workbench](visualization/ontology-workbench.md)
+to classify hierarchies and test DL queries. Then [try a write guard](reasoning/validation.md#write-time-validation).
 [Reasoning](reasoning/README.md) finds consequences of the model.
 [Validation](reasoning/validation.md) checks whether a proposed change
 meets a constraint.

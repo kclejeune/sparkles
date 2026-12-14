@@ -56,7 +56,7 @@ on held-out DBpedia questions.
 
 ## Agent memory
 
-After the [books quickstart](../GETTING-STARTED.md#quickstart), stop the server
+After running a local server from [getting started](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui), stop the server
 to release the store. This local example records a title in a separate source
 graph and recalls its citation without a model or API key.
 

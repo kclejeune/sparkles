@@ -167,8 +167,7 @@ curl -fsS localhost:3030/books/sparql -H 'Accept: text/csv' \
   --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
-Continue with [steps 5 and 6 of the quickstart](docs/GETTING-STARTED.md#quickstart) to
-insert a second title and repeat the query.
+Continue with [creating and querying a dataset over HTTP](docs/GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) or the [museum tutorial](docs/examples/museum/README.md).
 
 ## Documentation
 

@@ -19,8 +19,8 @@ reasoning and validation to the changes they help check.
 
 | Audience | First exercise | Next step |
 |---|---|---|
-| Ontology curators | [Classify a university ontology](GETTING-STARTED.md#browse-and-curate-an-ontology). Check that `Professor` inherits from `Person` through `Staff`. | [Test a SHACL guard](GETTING-STARTED.md#optional-write-guard), then [review a label on a branch](GETTING-STARTED.md#review-and-merge-a-label) in the web UI. |
-| Application developers | [Update the books dataset over HTTP](GETTING-STARTED.md#quickstart). Repeat the query after adding a title and check that the count changes from `1` to `2`. | [Pin a snapshot](storage/versioning.md#time-travel-and-snapshots) and compare the original answer with the current one. |
+| Ontology curators | [Explore the ontology workbench](visualization/ontology-workbench.md). Check class hierarchies, DL Query, and branch-based edits. | [Test a SHACL guard](reasoning/validation.md#write-time-validation), then [review and merge a branch](USAGE.md#branches-and-merges) in the web UI. |
+| Application developers | [Create and query a dataset over HTTP](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui). Upload RDF via Graph Store Protocol and query it at `/sparql`. | [Pin a snapshot](storage/versioning.md#time-travel-and-snapshots) and compare the original answer with the current one. |
 | AI developers | [Recall a cited fact](ai/README.md#agent-memory) without a model or API key. Find the commit and the quote “Title: A book” from `urn:catalog`. | [Connect an MCP client](USAGE.md#mcp-server-llm-agents) and check [memory grants](USAGE.md#agent-memory-grants) before enabling writes. |
 
 ## How-to guides
@@ -29,8 +29,8 @@ reasoning and validation to the changes they help check.
 
 * Follow the [setup walkthrough](GETTING-STARTED.md) to [build from source](GETTING-STARTED.md#build-from-source) or deploy with
   [Docker](USAGE.md#docker), [NixOS](USAGE.md#deploying-on-nixos) or [Kubernetes](USAGE.md#kubernetes-helm).
-* [Secure the server](GETTING-STARTED.md#secure-a-server) before exposing it beyond loopback.
-  [Plan a restore](GETTING-STARTED.md#protect-and-recover-data). Backup and spill encryption
+* [Secure the server](server/README.md) before exposing it beyond loopback.
+  [Plan a restore](operations/README.md). Backup and spill encryption
   are optional. Live indexes, vocabulary and write-ahead logs rely on host encryption.
 * [Configure an editor](editors.md) for SPARQL formatting and the language server.
 * [Import agent memory](USAGE.md#agent-memory) or [ask questions with a model](USAGE.md#asking-questions-with-a-model).

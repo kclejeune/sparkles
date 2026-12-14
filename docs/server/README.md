@@ -22,7 +22,7 @@ flowchart TD
 
 ## Server and protocols
 
-Start the [quickstart server](../GETTING-STARTED.md#quickstart) with the `books`
+Start the [HTTP server](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) with the `books`
 dataset and check for a title from a second terminal.
 This request uses the default loopback address with authentication off.
 

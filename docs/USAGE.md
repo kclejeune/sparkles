@@ -5,7 +5,7 @@ description: Operational reference for the Sparkles server, CLI tools, embedded 
 # Usage
 
 Use this reference to look up command syntax, server options and library calls.
-For a first run, the [quickstart](GETTING-STARTED.md#quickstart) walks through a local query and an HTTP update.
+For a first run, [getting started](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) walks through creating a dataset, uploading RDF, and running a query over HTTP.
 For an existing database, check which process owns it before running a command. Use [HTTP](API.md) while a server holds the directory.
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
@@ -924,7 +924,7 @@ Use one target per invocation. The command lists show alternatives. Replace
 
 ### Load and query RDF
 
-In an empty directory, load the book from the [quickstart](GETTING-STARTED.md#quickstart).
+In an empty directory, load a sample Turtle file into a local store (see [getting started](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) for the HTTP workflow).
 The CSV output has a `title` header and one row, `A book`.
 
 ```sh

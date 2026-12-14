@@ -32,7 +32,7 @@ Sparkles uses MVCC so concurrent readers see a stable snapshot while one writer 
 
 ### Commits and receipts
 
-Each commit records a sequence number, UTC timestamp, net inserted and deleted quad counts, and an optional message and digest. Write receipts return this metadata, omitting quad counts for restricted callers, while the `Sparkles-Commit` HTTP header carries only the commit sequence number. No-op updates return the current head without advancing the sequence.
+Each commit records a sequence number, UTC timestamp, net inserted and deleted quad counts, and an optional message and digest. Write receipts return this metadata, omitting both quad counts and the change digest for restricted callers, while the `Sparkles-Commit` HTTP header carries only the commit sequence number. No-op updates return the current head without advancing the sequence.
 
 One writer serializes commits through a checksummed WAL ([commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)).
 

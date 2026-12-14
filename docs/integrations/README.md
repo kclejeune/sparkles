@@ -21,7 +21,7 @@ flowchart TD
 ```
 
 For example, when `sparkles serve` owns the `books` dataset, a second terminal can
-[query it over HTTP](../GETTING-STARTED.md#quickstart). The same server can expose
+[query it over HTTP](../GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui). The same server can expose
 [MCP over HTTP](../USAGE.md#over-http) at `/$/mcp` with `--mcp`. A standalone
 [`sparkles mcp --loc` process](../USAGE.md#mcp-server-llm-agents) uses standard
 input and output and opens the directory itself.
