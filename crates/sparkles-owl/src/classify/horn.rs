@@ -2000,8 +2000,10 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         }
     }
     let hi = ix.horn.as_mut().expect("a run with the Horn rules");
-    hi.share_successors =
-        hi.recursive_existentials && ix.universal.is_empty() && !ix.roles.any_functional;
+    hi.share_successors = hi.recursive_existentials
+        && ix.universal.is_empty()
+        && !ix.roles.any_functional
+        && super::saturate::r3s_enabled();
     for (e, c) in cand.into_iter().enumerate() {
         if c {
             hi.flags[e] |= HornIx::ABSORBED;

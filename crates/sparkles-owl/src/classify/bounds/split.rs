@@ -87,6 +87,10 @@ pub(super) const COVERS: usize = 8;
 /// The most conjuncts on the left of a counted definition and disjuncts of a union.
 const CONJUNCTS: usize = 64;
 
+// The guard, proxy and span names have a fixed prefix and at most two
+// zone indices. Include the allocation overlap while formatting them.
+const MARK_BYTES: usize = 4 * (guarded::OURS.len() + 2 * usize::BITS as usize);
+
 fn ours(name: std::fmt::Arguments<'_>) -> C {
     C::Class(Class::new(format!("{}{name}", guarded::OURS)))
 }
@@ -1371,6 +1375,60 @@ fn below(out: &mut Vec<K>, sub: C, sup: C, s: &Scratch<'_>) -> Result<(), Error>
     keep(out, K::SubClassOf(sub, sup), s)
 }
 
+/// Hold the temporary class and probe names while emitting their axioms.
+/// The filler and root probes can coexist. Allow for formatting overlap
+/// and the single default mark returned for a passive class.
+fn probe_scratch<'m>(iri: &str, filler: bool, s: &Scratch<'m>) -> Result<Held<'m>, Error> {
+    let mut tmp = Held::new(s.meter);
+    let len = iri.len().saturating_add(guarded::OURS.len() + 3);
+    tmp.grow(
+        len.saturating_mul(if filler { 5 } else { 3 })
+            .saturating_add(MARK_BYTES + size_of::<C>()),
+        s,
+    )?;
+    Ok(tmp)
+}
+
+/// All operands are named classes. Admit each clone and the intersection
+/// before building them, then transfer only the retained bytes to the round.
+fn probe_below(
+    out: &mut Vec<K>,
+    sub: &C,
+    marks: &[C],
+    sup: &C,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if !s.spend_with_poll_interval(1, 32)? {
+        return Ok(false);
+    }
+    let mut held = Held::new(s.meter);
+    let mut retained =
+        dl_reduce::ce_retained_bytes(sub).saturating_add(dl_reduce::ce_retained_bytes(sup));
+    held.grow(retained, s)?;
+    let lhs = if marks.is_empty() {
+        sub.clone()
+    } else {
+        held.grow(dl_reduce::btree_set_bytes::<C>(marks.len() + 1), s)?;
+        let mut cs = BTreeSet::new();
+        cs.insert(sub.clone());
+        for mark in marks {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(false);
+            }
+            let bytes = dl_reduce::ce_retained_bytes(mark);
+            held.grow(bytes, s)?;
+            if cs.insert(mark.clone()) {
+                retained = retained.saturating_add(bytes);
+            }
+        }
+        retained = retained.saturating_add(dl_reduce::btree_set_bytes::<C>(cs.len()));
+        C::ObjectIntersectionOf(cs)
+    };
+    s.push(out, K::SubClassOf(lhs, sup.clone()))?;
+    held.bytes -= retained;
+    Ok(true)
+}
+
 /// Whether `triggers` has a positive at-most restriction of two or more alongside an
 /// exact cardinality or at-least restriction of two or more on the same property, which
 /// plain upper bounds (`≤n` → `≤1`) necessarily collapse to unsatisfiability.
@@ -2528,9 +2586,6 @@ pub(super) fn parted(
                 .and_then(|o| o.map(RotChoice::to_expr)),
         }
     };
-    // The guard, proxy and span names have a fixed prefix and at most two
-    // zone indices. Include the allocation overlap while formatting them.
-    const MARK_BYTES: usize = 4 * (guarded::OURS.len() + 2 * usize::BITS as usize);
     let allow_alt = root_alt.is_some();
     let under = |clause: usize,
                  few: bool,
@@ -4393,13 +4448,20 @@ pub(super) fn marked<'a>(
     // The probe of `owl:Thing` takes every mark. Each named class that the lower bound
     // leaves satisfiable takes each mark from an axiom, from the lower bound or on a
     // probe.
-    let top = probe(&Class::thing());
-    let top_marks = plain.all();
-    if top_marks.is_empty() {
-        below(&mut owned, top, thing(), s)?;
-    } else {
-        for mark in top_marks {
-            below(&mut owned, top.clone(), mark, s)?;
+    {
+        let _tmp = probe_scratch(crate::vocab::OWL_THING, false, s)?;
+        let top = probe(&Class::thing());
+        let top_marks = plain.all();
+        if top_marks.is_empty() {
+            if !probe_below(&mut owned, &top, &[], &thing(), s)? {
+                return Ok(None);
+            }
+        } else {
+            for mark in &top_marks {
+                if !probe_below(&mut owned, &top, &[], mark, s)? {
+                    return Ok(None);
+                }
+            }
         }
     }
     let node_count = plain.tax.nodes().len();
@@ -4436,10 +4498,15 @@ pub(super) fn marked<'a>(
         }
         if plain.passive(x) {
             let k = &node.classes[0];
+            let _tmp = probe_scratch(k.as_str(), false, s)?;
             let root = probe(k);
-            below(&mut owned, root.clone(), C::Class(k.clone()), s)?;
-            for mark in plain.all() {
-                below(&mut owned, root.clone(), mark, s)?;
+            if !probe_below(&mut owned, &root, &[], &C::Class(k.clone()), s)? {
+                return Ok(None);
+            }
+            for mark in &plain.all() {
+                if !probe_below(&mut owned, &root, &[], mark, s)? {
+                    return Ok(None);
+                }
             }
             continue;
         }
@@ -4528,55 +4595,58 @@ pub(super) fn marked<'a>(
             }
         }
         for class in &node.classes {
-            if !s.spend(1 + stated.len() + marks.len() + fill_marks.len())? {
+            if !s.spend_with_poll_interval(1, 32)? {
                 return Ok(None);
             }
-            if guarded::ours(class.as_str()) || class.as_str() == crate::vocab::OWL_THING {
+            if guarded::ours(class.as_str())
+                || class.as_str() == crate::vocab::OWL_THING
+                || (!open_anc && !plain.probed[x] && stated.is_empty())
+            {
                 continue;
             }
+            let _tmp = probe_scratch(class.as_str(), open_anc, s)?;
             let this = C::Class(class.clone());
+            let mut emit =
+                |sub: &C, operands: &[C], sup: &C| probe_below(&mut owned, sub, operands, sup, s);
             for mark in &stated {
-                below(&mut owned, this.clone(), mark.clone(), s)?;
+                if !emit(&this, &[], mark)? {
+                    return Ok(None);
+                }
             }
             if open_anc {
                 let fp = fill_probe(class);
-                if !fill_marks.is_empty() {
-                    below(
-                        &mut owned,
-                        and(std::iter::once(this.clone()).chain(fill_marks.iter().cloned())),
-                        fp.clone(),
-                        s,
-                    )?;
+                if !fill_marks.is_empty() && !emit(&this, &fill_marks, &fp)? {
+                    return Ok(None);
                 }
-                below(&mut owned, fp.clone(), this.clone(), s)?;
+                if !emit(&fp, &[], &this)? {
+                    return Ok(None);
+                }
                 for mark in &fill_marks {
-                    below(&mut owned, fp.clone(), mark.clone(), s)?;
-                }
-                let p = probe(class);
-                if is_open {
-                    below(&mut owned, p.clone(), this, s)?;
-                    for mark in &marks {
-                        below(&mut owned, p.clone(), mark.clone(), s)?;
+                    if !emit(&fp, &[], mark)? {
+                        return Ok(None);
                     }
-                } else {
-                    below(&mut owned, p, fp, s)?;
                 }
-            } else if plain.probed[x] {
-                let probe = probe(class);
-                // A marked witness of this class already satisfies every
-                // requirement of its probe. Let the upper bound name that
-                // intersection so recursive successors can share it.
-                if !marks.is_empty() {
-                    below(
-                        &mut owned,
-                        and(std::iter::once(this.clone()).chain(marks.iter().cloned())),
-                        probe.clone(),
-                        s,
-                    )?;
+                if !is_open {
+                    if !emit(&probe(class), &[], &fp)? {
+                        return Ok(None);
+                    }
+                    continue;
                 }
-                below(&mut owned, probe.clone(), this, s)?;
+            }
+            if open_anc || plain.probed[x] {
+                let p = probe(class);
+                // Only default marks can name a recursive witness. Alternate
+                // probes constrain roots and must not be inherited by fillers.
+                if !open_anc && !marks.is_empty() && !emit(&this, &marks, &p)? {
+                    return Ok(None);
+                }
+                if !emit(&p, &[], &this)? {
+                    return Ok(None);
+                }
                 for mark in &marks {
-                    below(&mut owned, probe.clone(), mark.clone(), s)?;
+                    if !emit(&p, &[], mark)? {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -4983,6 +5053,70 @@ mod leaf_tests {
         assert_eq!(refused.live(), 0);
         assert!(matches!(check(&meter, &cancel, 31), Err(Error::Cancelled)));
         assert!(!check(&meter, &limits, ROW_WORK).unwrap());
+    }
+
+    #[test]
+    fn result_probe_refuses_before_allocating_a_long_name() {
+        const LONG: usize = 1 << 20;
+        let k = Class::new(format!("urn:{}", "t".repeat(LONG)));
+        let ax = K::SubClassOf(C::Class(class("D")), C::Class(k.clone()));
+        let refs = [&ax];
+        let limits = Limits::default();
+        let setup = Meter::new(None);
+        let s = Scratch {
+            meter: &setup,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&refs, &s).unwrap().unwrap();
+        let mut p = plain(&slots, &[], &refs, 1, &[], &tax, &rows, &[], &[], &s)
+            .unwrap()
+            .unwrap();
+        assert!(
+            p.isolate_results(&refs, &[], rows.top as usize, &s)
+                .unwrap()
+        );
+        assert!(p.passive(tax.node_of(&k).unwrap()));
+
+        let gate = |n| n <= LONG / 2;
+        let meter = Meter::new(Some(&gate));
+        let scratch = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (result, sample) =
+            measure_allocations(|| marked(&refs, &[], &slots, &p, None, &[], &[], &[], &scratch));
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        assert!(sample.peak <= LONG / 2, "{sample:?}");
+    }
+
+    #[test]
+    fn probe_intersection_releases_partial_tree_on_refusal() {
+        const LONG: usize = 1 << 20;
+        let marks = [
+            made(),
+            C::Class(Class::new(format!("urn:{}", "m".repeat(LONG)))),
+        ];
+        let sub = C::Class(class("D"));
+        let sup = probe(&class("D"));
+        let gate = |n| n <= LONG / 2;
+        let meter = Meter::new(Some(&gate));
+        let limits = Limits::default();
+        let scratch = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut out = Vec::new();
+        let (result, sample) =
+            measure_allocations(|| probe_below(&mut out, &sub, &marks, &sup, &scratch));
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        assert!(sample.peak <= LONG / 2, "{sample:?}");
+        assert!(out.is_empty());
+        assert_eq!(meter.live(), 0);
     }
 
     #[test]

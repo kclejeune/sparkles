@@ -43590,17 +43590,14 @@ Ontology(
             )
         };
 
-        // Exact promotion + rehash case (12 -> 29): promotes List(16) -> Set(28) -> Set(56).
-        let (_, af12, ap12, act_a12, act_p12) = check_growth(12, 17);
-        assert_eq!(act_a12, 320);
-        assert_eq!(act_p12, 480);
-        assert!(af12 >= 320 && ap12 >= 480);
-
-        // Exact multi-rehash case (28 -> 57): Set(28) -> Set(56) -> Set(112).
-        let (_, af28, ap28, act_a28, act_p28) = check_growth(28, 29);
-        assert_eq!(act_a28, 640);
-        assert_eq!(act_p28, 960);
-        assert!(af28 >= 640 && ap28 >= 960);
+        // Rehashing holds both tables, including both control trailers.
+        let table = |cap| dl_clause::hash_table_bytes(cap, size_of::<index::Ex>());
+        for (start, add, old, new) in [(12, 17, 28, 56), (28, 29, 56, 112)] {
+            let (_, projected, peak, actual, actual_peak) = check_growth(start, add);
+            let expected = (table(new), table(old) + table(new));
+            assert_eq!((projected, peak), expected);
+            assert_eq!((actual, actual_peak), expected);
+        }
 
         // Sweep across list, promotion, and multi-rehash boundaries.
         for initial in [0, 1, 7, 8, 11, 12, 13, 14, 27, 28, 29, 55, 56, 57] {
@@ -43614,7 +43611,9 @@ Ontology(
     fn subs_duplicate_insert_never_rehashes_full_set() {
         // 1. Already-full 28-entry and 56-entry Subs::Set rows receiving duplicates must
         //    project zero growth and never rehash/grow on duplicate insertion.
-        for (full_len, expected_bytes) in [(28usize, 160usize), (56usize, 320usize)] {
+        let table = |cap| dl_clause::hash_table_bytes(cap, size_of::<index::Ex>());
+        for full_len in [28usize, 56] {
+            let expected_bytes = table(full_len);
             let mut subs = saturate::Subs::default();
             for i in 0..full_len {
                 assert!(subs.insert(i as index::Ex));
@@ -43638,25 +43637,25 @@ Ontology(
         }
 
         // 2. 27-entry Subs::Set row receiving 1 new entry (filling to 28) followed by
-        //    duplicates must project zero net/transient growth and stay at 160 bytes.
+        //    duplicates must project zero net/transient growth and keep the same allocation.
         let mut subs = saturate::Subs::default();
         for i in 0..27u32 {
             assert!(subs.insert(i));
         }
         assert_eq!(subs.len(), 27);
-        assert_eq!(subs.bytes(), 160);
+        assert_eq!(subs.bytes(), table(28));
         assert_eq!(subs.projected_growth_bytes(1), (0, 0));
 
         assert!(subs.insert(27));
         assert_eq!(subs.len(), 28);
-        assert_eq!(subs.bytes(), 160);
+        assert_eq!(subs.bytes(), table(28));
 
         for dup in [0u32, 13, 27] {
             assert!(!subs.insert(dup));
             assert_eq!(
                 subs.bytes(),
-                160,
-                "duplicate {dup} after filling 27 -> 28 must not rehash to 320/480 bytes"
+                table(28),
+                "duplicate {dup} after filling 27 -> 28 must not rehash"
             );
         }
         assert_eq!(subs.len(), 28);

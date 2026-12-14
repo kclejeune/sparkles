@@ -2110,6 +2110,9 @@ fn read_gaps(
 /// Once the lower bound is final, each upper bound is folded in as soon as its run
 /// finishes and then dropped, so that at most one upper bound lives beside the next run.
 struct Cap {
+    /// Counts from the last completed fold, including rows left bottom
+    /// by the newest upper. Split search reads these between candidate runs.
+    open_rows: OpenRows,
     /// consistent upper bounds folded so far
     count: usize,
     /// split upper bounds folded so far
@@ -2129,11 +2132,19 @@ struct Cap {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct OpenRows {
+    unsat: usize,
+    satisfiable: usize,
+    pairs: usize,
+}
+
 impl Cap {
     fn new(nodes: usize, s: &Scratch<'_>) -> Result<Self, Error> {
         let bytes = nodes.saturating_mul(size_of::<Option<Vec<u32>>>());
         s.grow(bytes)?;
         Ok(Cap {
+            open_rows: OpenRows::default(),
             count: 0,
             split: 0,
             guarded: 0,
@@ -2237,22 +2248,26 @@ impl Cap {
         drop(mine);
         s.meter.free(mine_bytes);
 
+        let mut open = OpenRows::default();
         for (x, node) in low.nodes().iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                self.broken = true;
+                return Ok(false);
+            }
             let x = x as u32;
             if x == rows.bottom || node.classes.is_empty() {
                 continue;
             }
             let m = a.node_of[x as usize];
-            if m == up.rows.bottom {
-                continue;
-            }
-            match &mut self.extras[x as usize] {
+            let extra = &mut self.extras[x as usize];
+            match extra {
+                _ if m == up.rows.bottom => {}
                 None => {
                     let mut row = Vec::new();
                     let above = &up.rows.above[m as usize];
                     for &u in std::iter::once(&m).chain(above.iter()) {
                         for &l in a.lower_of[u as usize].iter() {
-                            if !s.spend(1)? {
+                            if !s.spend_with_poll_interval(1, 32)? {
                                 self.broken = true;
                                 return Ok(false);
                             }
@@ -2265,20 +2280,22 @@ impl Cap {
                     row.dedup();
                     row.shrink_to_fit();
                     self.bytes = self.bytes.saturating_add(vec_bytes(&row));
-                    self.extras[x as usize] = Some(row);
+                    *extra = Some(row);
                 }
                 Some(cur) => {
-                    if cur.is_empty() {
-                        continue;
+                    let mut kept = 0;
+                    for i in 0..cur.len() {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            self.broken = true;
+                            return Ok(false);
+                        }
+                        let theirs = a.class_of[cur[i] as usize];
+                        if theirs != u32::MAX && up.rows.has(m, theirs) {
+                            cur[kept] = cur[i];
+                            kept += 1;
+                        }
                     }
-                    if !s.spend(cur.len())? {
-                        self.broken = true;
-                        return Ok(false);
-                    }
-                    cur.retain(|&l| {
-                        let theirs = a.class_of[l as usize];
-                        theirs != u32::MAX && up.rows.has(m, theirs)
-                    });
+                    cur.truncate(kept);
                     if cur.is_empty() {
                         let old = vec_bytes(cur);
                         *cur = Vec::new();
@@ -2286,7 +2303,16 @@ impl Cap {
                     }
                 }
             }
+            match extra {
+                None => open.unsat += 1,
+                Some(v) if !v.is_empty() => {
+                    open.satisfiable += 1;
+                    open.pairs = open.pairs.saturating_add(v.len());
+                }
+                Some(_) => {}
+            }
         }
+        self.open_rows = open;
 
         let old_et = self.extra_types.as_ref().map_or(0, vec_bytes);
         let new_et = vec_bytes(&next_extra_types);
@@ -2300,18 +2326,8 @@ impl Cap {
         self.extra_types.as_ref().is_none_or(|v| !v.is_empty())
     }
 
-    fn has_open(&self, low: &Taxonomy, rows: &Closure) -> bool {
-        if self.count == 0 {
-            return false;
-        }
-        low.nodes().iter().enumerate().any(|(x, node)| {
-            let x = x as u32;
-            x != rows.bottom
-                && !node.classes.is_empty()
-                && self.extras[x as usize]
-                    .as_ref()
-                    .is_none_or(|v| !v.is_empty())
-        })
+    fn has_open(&self) -> bool {
+        self.count != 0 && (self.open_rows.unsat != 0 || self.open_rows.satisfiable != 0)
     }
 
     fn open(&self, low: &Taxonomy, rows: &Closure, s: &Scratch<'_>) -> Result<Vec<u32>, Error> {
@@ -2465,29 +2481,16 @@ impl Cap {
 
     /// Summary of remaining open obligations in `cap`:
     /// `(unsat_in_all_nodes, open_sat_nodes, total_extra_class_pairs, extra_types_len)`.
-    fn open_work(&self, low: &Taxonomy, rows: &Closure) -> (usize, usize, usize, usize) {
-        if self.count == 0 || self.extras.is_empty() {
+    fn open_work(&self) -> (usize, usize, usize, usize) {
+        if self.count == 0 {
             return (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         }
-        let mut unsat = 0usize;
-        let mut open_sat = 0usize;
-        let mut pairs = 0usize;
-        for (x, node) in low.nodes().iter().enumerate() {
-            let x = x as u32;
-            if x == rows.bottom || node.classes.is_empty() {
-                continue;
-            }
-            match &self.extras[x as usize] {
-                None => unsat += 1,
-                Some(v) if !v.is_empty() => {
-                    open_sat += 1;
-                    pairs = pairs.saturating_add(v.len());
-                }
-                Some(_) => {}
-            }
-        }
-        let ind_pairs = self.extra_types.as_ref().map_or(0, Vec::len);
-        (unsat, open_sat, pairs, ind_pairs)
+        (
+            self.open_rows.unsat,
+            self.open_rows.satisfiable,
+            self.open_rows.pairs,
+            self.extra_types.as_ref().map_or(0, Vec::len),
+        )
     }
 
     fn free(&mut self, meter: &Meter<'_>) {
@@ -4087,7 +4090,7 @@ fn classify_inner(
     // Split bounds, when the bounds leave a class open or the types of an individual
     // apart and an at-most restriction of two or more stands in a positive position.
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
-    if guardable && (cap.count == 0 || cap.apart() || cap.has_open(&low_tax, &low_rows)) {
+    if guardable && (cap.count == 0 || cap.apart() || cap.has_open()) {
         let mark = meter.mark();
         let cap_before = cap.bytes;
         let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
@@ -4333,7 +4336,7 @@ fn classify_inner(
                     });
                 }
                 let before_count = cap.count;
-                let before_work = cap.open_work(&low_tax, &low_rows);
+                let before_work = cap.open_work();
                 let state = up.held.bytes;
                 let base_mark = meter.mark().saturating_sub(state);
                 s.grow(tax.estimated_bytes())?;
@@ -4362,7 +4365,7 @@ fn classify_inner(
                     return Ok(SplitRun::Stop);
                 }
                 cap.split += 1;
-                let after_work = cap.open_work(&low_tax, &low_rows);
+                let after_work = cap.open_work();
                 let shrunk = before_count == 0
                     || after_work.0 < before_work.0
                     || after_work.1 < before_work.1
@@ -4375,8 +4378,7 @@ fn classify_inner(
                     this_unsat,
                 })
             };
-            let closed =
-                |cap: &Cap| cap.count > 0 && !cap.apart() && !cap.has_open(&low_tax, &low_rows);
+            let closed = |cap: &Cap| cap.count > 0 && !cap.apart() && !cap.has_open();
             let mut picks = 1;
             let mut pick = 0;
             let initial_picks = if paired.is_some() || !split::covers(&heads) {
@@ -4395,9 +4397,8 @@ fn classify_inner(
             // bottom-collapsed classes) so shunning flips open unions without re-triggering
             // unrelated cross-union clashes.
             while pick < picks {
-                let need_unsat_break = split::covers(&heads)
-                    && cap.count > 0
-                    && cap.open_work(&low_tax, &low_rows).0 > 0;
+                let need_unsat_break =
+                    split::covers(&heads) && cap.count > 0 && cap.open_work().0 > 0;
                 // A root alternate cannot change a witness or an individual. If
                 // the best order used a property mask, try its bare global
                 // default before phase 2 compares rotations against it. This
@@ -4417,7 +4418,7 @@ fn classify_inner(
                 if !retry && pick >= initial_picks && (!need_unsat_break || unsat_no_shrink >= 1) {
                     break;
                 }
-                let prev_unsat = cap.open_work(&low_tax, &low_rows).0;
+                let prev_unsat = cap.open_work().0;
                 // Spend the first four existing cover picks on two class orders,
                 // then test the opposite property choices only at open roots.
                 // Nested variants advance each pass. On pass three the endpoint
@@ -4484,7 +4485,7 @@ fn classify_inner(
                         if closed(cap) {
                             break;
                         }
-                        let cur_unsat = cap.open_work(&low_tax, &low_rows).0;
+                        let cur_unsat = cap.open_work().0;
                         if pick > initial_picks && !retry {
                             if cur_unsat < prev_unsat {
                                 unsat_no_shrink = 0;
@@ -4692,7 +4693,7 @@ fn classify_inner(
                                         rot_no_shrink = 0;
                                     } else {
                                         rot_no_shrink += 1;
-                                        let ow = cap.open_work(&low_tax, &low_rows);
+                                        let ow = cap.open_work();
                                         if rot >= 2
                                             && ((ow.0 == 0 && (rot_no_shrink >= 2 || ow.2 <= 100))
                                                 || (rot_no_shrink >= 2 && ow.2 <= 100))
@@ -4774,7 +4775,7 @@ fn classify_inner(
                 // and individuals keep the safe `best_pick` default, while open-class probes
                 // rotate coherently through quarantined poison units (such as `UBERON_0001062`
                 // and `RO_0002207`) with zero filler collapse.
-                if !stalled_split && !closed(cap) && cap.open_work(&low_tax, &low_rows).1 > 0 {
+                if !stalled_split && !closed(cap) && cap.open_work().1 > 0 {
                     let poison_idxs: Vec<usize> =
                         (0..units.len()).filter(|&u| poison_unit[u]).collect();
                     let poison_mask = (!poison_idxs.is_empty()).then(|| build_mask(&poison_idxs));
@@ -4791,7 +4792,7 @@ fn classify_inner(
                     };
                     let mut root_no_shrink = 0usize;
                     for rot in 0..root_max_rot {
-                        if closed(cap) || cap.open_work(&low_tax, &low_rows).1 == 0 {
+                        if closed(cap) || cap.open_work().1 == 0 {
                             break;
                         }
                         let spec = split::RotSpec {
@@ -4834,11 +4835,7 @@ fn classify_inner(
                 // with inverted disjunct orders across subclasses, uniform `vp = 0/1` leaves
                 // one branch open; shunning open targets in `Rewrite::expr` resolves all of
                 // them consistently in one Horn run.
-                if !stalled_split
-                    && best_width > 1
-                    && !closed(cap)
-                    && cap.open_work(&low_tax, &low_rows).2 > 0
-                {
+                if !stalled_split && best_width > 1 && !closed(cap) && cap.open_work().2 > 0 {
                     let Some(open_targets) = cap.extra(&low_tax, &low_rows, &s)? else {
                         return Ok(None);
                     };
@@ -4883,7 +4880,7 @@ fn classify_inner(
                 }
                 // Phase 2C: Targeted global shunning fallback ONLY when unsat-in-all classes
                 // or a large open-obligation residual (> 256) remain after coherent rotation.
-                let rem_work = cap.open_work(&low_tax, &low_rows);
+                let rem_work = cap.open_work();
                 if !stalled_split && !closed(cap) && (rem_work.0 > 0 || rem_work.2 > 256) {
                     let disj_nodes =
                         split::union_disjunct_nodes(&heads, &low_tax, low_rows.bottom as usize);
@@ -4975,9 +4972,7 @@ fn classify_inner(
                                 } else {
                                     meter.free(vec_bytes(&batch));
                                     no_shrink_runs += 1;
-                                    if no_shrink_runs >= 2
-                                        && cap.open_work(&low_tax, &low_rows).0 == 0
-                                    {
+                                    if no_shrink_runs >= 2 && cap.open_work().0 == 0 {
                                         break;
                                     }
                                 }
@@ -5025,9 +5020,7 @@ fn classify_inner(
                                         }
                                     } else if !collapsed {
                                         no_shrink_runs += 1;
-                                        if no_shrink_runs >= 3
-                                            && cap.open_work(&low_tax, &low_rows).0 == 0
-                                        {
+                                        if no_shrink_runs >= 3 && cap.open_work().0 == 0 {
                                             break;
                                         }
                                     }
@@ -5041,7 +5034,7 @@ fn classify_inner(
                 }
                 // Phase 2D: If any differentiating open target still remains (e.g. from a
                 // union group of size > 6), do one targeted RootAlt shun run.
-                if !stalled_split && !closed(cap) && cap.open_work(&low_tax, &low_rows).1 > 0 {
+                if !stalled_split && !closed(cap) && cap.open_work().1 > 0 {
                     let Some(rem) = cap.extra_by_freq(&low_tax, &low_rows, &s)? else {
                         return Ok(None);
                     };
@@ -5077,7 +5070,7 @@ fn classify_inner(
                 && unsat_no_shrink == 0
                 && pick < picks
                 && !closed(cap)
-                && (cap.count == 0 || cap.open_work(&low_tax, &low_rows).0 > 0)
+                && (cap.count == 0 || cap.open_work().0 > 0)
             {
                 if slots.is_empty() && cap.count == 0 && pick >= 2 {
                     break;
@@ -5093,7 +5086,7 @@ fn classify_inner(
                         pick += 1;
                         if cap.count > 0 && !shrunk {
                             extra_no_shrink += 1;
-                            let has_unsat = cap.open_work(&low_tax, &low_rows).0 > 0;
+                            let has_unsat = cap.open_work().0 > 0;
                             if !has_unsat || extra_no_shrink >= 3 {
                                 break;
                             }
@@ -5396,7 +5389,7 @@ fn classify_inner(
                         return Ok(BoundRun::Rejected);
                     }
                     let before_count = cap.count;
-                    let before_work = cap.open_work(&low_tax, &low_rows);
+                    let before_work = cap.open_work();
                     let state = up.held.bytes;
                     let base_mark = meter.mark().saturating_sub(state);
                     s.grow(tax.estimated_bytes())?;
@@ -5449,7 +5442,7 @@ fn classify_inner(
                         return Ok(BoundRun::Stop);
                     }
                     cap.guarded += 1;
-                    let after_work = cap.open_work(&low_tax, &low_rows);
+                    let after_work = cap.open_work();
                     let shrunk = before_count == 0
                         || after_work.0 < before_work.0
                         || after_work.1 < before_work.1
@@ -5513,7 +5506,7 @@ fn classify_inner(
                         BoundRun::Folded { shrunk } => {
                             base_pick.get_or_insert(cur_pick);
                             if pick >= GUARDED
-                                || (!cap.apart() && !cap.has_open(&low_tax, &low_rows))
+                                || (!cap.apart() && !cap.has_open())
                                 || (cap.count > 1 && !shrunk)
                             {
                                 break;
@@ -5724,7 +5717,7 @@ fn classify_inner(
                     if guard_mem_over || cap.count == 0 {
                         break;
                     }
-                    if !cap.apart() && !cap.has_open(&low_tax, &low_rows) {
+                    if !cap.apart() && !cap.has_open() {
                         break;
                     }
                     let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
@@ -5738,7 +5731,7 @@ fn classify_inner(
                     // First try shunning `extra` scoped only to the profiles of `open` classes
                     // from a known-consistent base pick (and its opposite `follow` parity), so
                     // unrelated classes and individuals never conflict with the shunned picks.
-                    if !scoped_open_tried && cap.has_open(&low_tax, &low_rows) {
+                    if !scoped_open_tried && cap.has_open() {
                         scoped_open_tried = true;
                         let open = cap.open(&low_tax, &low_rows, &s)?;
                         let open_mask = open_class_profiles(&open)?;
@@ -7320,7 +7313,7 @@ fn classify_inner(
         // and the remaining open obligations are already small, settle them directly via
         // batched signature-preserving star modules instead of spending global guarded rounds.
         if large_ontology && cap.count > 0 {
-            let cur_work = cap.open_work(&low_tax, &low_rows);
+            let cur_work = cap.open_work();
             let (unsat_cnt, _, class_pairs, ind_pairs) = cur_work;
             if unsat_cnt == 0 && class_pairs == 0 && ind_pairs == 0 {
                 break;
@@ -7346,7 +7339,7 @@ fn classify_inner(
         while round < rounds.len() && guardable && (cap.count == 0 || cap.apart()) {
             let (elect_mode, assign) = rounds[round];
             round += 1;
-            let before_work = cap.open_work(&low_tax, &low_rows);
+            let before_work = cap.open_work();
             let had_consistent = cap.count > 0;
             let added = guard(elect_mode, assign, &mut cap, &mut effort.runs)?;
             if !added && !cap.broken && elect_mode == 2 && assign {
@@ -7359,7 +7352,7 @@ fn classify_inner(
                 return Ok(None);
             }
             if large_ontology && cap.count > 0 {
-                let after_work = cap.open_work(&low_tax, &low_rows);
+                let after_work = cap.open_work();
                 let shrunk = !had_consistent
                     || after_work.0 < before_work.0
                     || after_work.1 < before_work.1
@@ -7375,7 +7368,7 @@ fn classify_inner(
             }
         }
         if large_ontology && cap.count > 0 && cap.apart() {
-            let cur_work = cap.open_work(&low_tax, &low_rows);
+            let cur_work = cap.open_work();
             if last_batched_work != Some(cur_work) {
                 last_batched_work = Some(cur_work);
                 if let Some(rows) = settle_batched(
@@ -7457,7 +7450,7 @@ fn classify_inner(
                     break;
                 }
                 None => {
-                    let cur_work = cap.open_work(&low_tax, &low_rows);
+                    let cur_work = cap.open_work();
                     if cap.count > 0
                         && last_batched_work != Some(cur_work)
                         && let Some(rows) = settle_batched(
@@ -7501,7 +7494,7 @@ fn classify_inner(
         effort.settled = 0;
         effort.tableau = 0;
         if large_ontology || round >= rounds.len() {
-            let cur_work = cap.open_work(&low_tax, &low_rows);
+            let cur_work = cap.open_work();
             if last_batched_work != Some(cur_work) {
                 last_batched_work = Some(cur_work);
                 if let Some(rows) = settle_batched(
@@ -7570,7 +7563,7 @@ fn classify_inner(
         };
         if !added || cap.broken {
             if !cap.broken && cap.count > 0 && has_counted_gap && plain_roles {
-                let cur_work = cap.open_work(&low_tax, &low_rows);
+                let cur_work = cap.open_work();
                 if last_batched_work != Some(cur_work)
                     && let Some(rows) = settle_batched(
                         &cap,
@@ -7591,7 +7584,7 @@ fn classify_inner(
         drop(after);
         if !shrunk {
             if cap.count > 0 && has_counted_gap && plain_roles {
-                let cur_work = cap.open_work(&low_tax, &low_rows);
+                let cur_work = cap.open_work();
                 if last_batched_work != Some(cur_work)
                     && let Some(rows) = settle_batched(
                         &cap,

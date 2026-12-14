@@ -1071,8 +1071,21 @@ fn recursive_witnesses_keep_chain_inverse_and_late_update_consequences() {
     let (before, _) = same_answers("before", &base, &limits);
     let (after, _) = same_answers("after", &both, &limits);
     let old = super::saturate::R3S.replace(false);
-    let (unshared, _, _) = run(&both, &limits, DeferStates::Never);
+    let mut baseline = Classifier::of(&both);
+    let unshared = with_defer_states(DeferStates::Never, || baseline.classify(&limits));
     super::saturate::R3S.set(old);
+    let unshared = unshared.unwrap();
+    assert!(
+        !baseline
+            .sat
+            .index
+            .as_ref()
+            .unwrap()
+            .horn
+            .as_ref()
+            .unwrap()
+            .share_successors
+    );
     assert!(unshared.complete && after.taxonomy == unshared.taxonomy);
     assert!(!before.taxonomy.is_subclass(&ex("X"), &ex("Goal")));
     assert!(after.complete && after.consistent);

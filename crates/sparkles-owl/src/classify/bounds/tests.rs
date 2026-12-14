@@ -4039,14 +4039,13 @@ fn single_module_settle_decline_falls_back_to_batched_without_panic() {
         limits: &Limits::default(),
         work: Cell::new(0),
     };
-    let closed = closure(&tax, false, &s).unwrap().unwrap();
     let before_live = meter.live();
     let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
     cap.count = 1;
     cap.free(&meter);
     assert_eq!(cap.count, 0);
     assert_eq!(
-        cap.open_work(&tax, &closed),
+        cap.open_work(),
         (usize::MAX, usize::MAX, usize::MAX, usize::MAX)
     );
     assert_eq!(meter.live(), before_live);
@@ -5562,4 +5561,69 @@ fn union_replays_only_shared_existentials_into_transitive_chains() {
         assert!(bounded.complete && bounded.consistent);
         assert_eq!(lines(&bounded.taxonomy), lines(&reference.taxonomy));
     }
+}
+
+#[test]
+fn open_rows_charge_and_poll_even_when_every_probe_is_bottom() {
+    let axioms = ontology(
+        &(0..96)
+            .map(|i| format!("Declaration(Class(:X{i})) "))
+            .collect::<String>(),
+    );
+    let refs: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let tax = classify(&refs, &limits).0.taxonomy;
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    // A guarded upper without probes leaves every row open. No row has
+    // a superclass list to charge, so the row visits themselves must count.
+    let mut up = Upper {
+        tax: tax.clone(),
+        rows: closure(&tax, true, &s).unwrap().unwrap(),
+        types: Vec::new(),
+        probed: true,
+        own: false,
+        direct: Box::default(),
+        bytes: 0,
+    };
+    s.work.set(0);
+    against(&up, &tax, &s).unwrap().unwrap();
+    let setup_work = s.work.get();
+    assert!(setup_work + 32 < RANGE_POLL_STEP);
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    s.work.set(ROW_WORK - setup_work);
+    assert!(!cap.fold(&up, &tax, &rows, &[], &s).unwrap());
+    assert!(cap.broken);
+    assert_eq!(s.work.get(), ROW_WORK + 1);
+
+    let cancel = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let stopped = Scratch {
+        meter: &meter,
+        limits: &cancel,
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    assert!(matches!(
+        cap.fold(&up, &tax, &rows, &[], &stopped),
+        Err(Error::Cancelled)
+    ));
+    assert!(stopped.work.get() > setup_work && stopped.work.get() <= setup_work + 32);
+
+    s.work.set(0);
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    assert!(cap.fold(&up, &tax, &rows, &[], &s).unwrap());
+    assert!(cap.has_open());
+    assert_eq!(cap.open_work(), (97, 0, 0, 0));
+    up.own = true;
+    assert!(cap.fold(&up, &tax, &rows, &[], &s).unwrap());
+    assert!(!cap.has_open());
+    assert_eq!(cap.open_work(), (0, 0, 0, 0));
 }

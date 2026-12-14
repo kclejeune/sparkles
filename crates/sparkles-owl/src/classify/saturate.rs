@@ -491,7 +491,7 @@ impl Subs {
     /// The bytes the members take.
     pub fn bytes(&self) -> usize {
         match self {
-            Subs::Set(set) => table_bytes(set.capacity(), 4),
+            Subs::Set(set) => super::dl_clause::hash_table_bytes(set.capacity(), size_of::<Ex>()),
             Subs::List(list) => list.capacity() * 4,
         }
     }
@@ -535,7 +535,7 @@ impl Subs {
                         return (usize::MAX, 0);
                     };
                     let mut set_cap = hash_usable_cap(buckets);
-                    let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                    let next_bytes = super::dl_clause::hash_table_bytes(set_cap, size_of::<Ex>());
                     peak = peak.max(cur_bytes.saturating_add(next_bytes));
                     cur_bytes = next_bytes;
                     while final_len > set_cap {
@@ -544,7 +544,8 @@ impl Subs {
                         };
                         buckets = next_buckets;
                         set_cap = hash_usable_cap(buckets);
-                        let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                        let next_bytes =
+                            super::dl_clause::hash_table_bytes(set_cap, size_of::<Ex>());
                         peak = peak.max(cur_bytes.saturating_add(next_bytes));
                         cur_bytes = next_bytes;
                     }
@@ -573,7 +574,7 @@ impl Subs {
                     };
                     buckets = next_buckets;
                     set_cap = hash_usable_cap(buckets);
-                    let next_bytes = table_bytes_saturating(set_cap, std::mem::size_of::<Ex>());
+                    let next_bytes = super::dl_clause::hash_table_bytes(set_cap, size_of::<Ex>());
                     peak = peak.max(cur_bytes.saturating_add(next_bytes));
                     cur_bytes = next_bytes;
                 }
@@ -1791,7 +1792,7 @@ thread_local! {
     pub(super) static R3S: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-fn r3s_enabled() -> bool {
+pub(super) fn r3s_enabled() -> bool {
     #[cfg(test)]
     return R3S.get();
     // Only diagnostic runs expose the comparison arm.
@@ -7276,6 +7277,7 @@ impl<'a> Run<'a> {
             && !R::DISJ
             && !top_chain
             && self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors);
+        let mut shared_work = 0;
         let end_at_stop = shared
             || top_chain
             || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
@@ -7310,7 +7312,7 @@ impl<'a> Run<'a> {
                     let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
                         self.apply_top_chain::<R>(me, &mut st, c, &mut out)
                     } else if shared && let Concl::Sub(d) = c {
-                        self.apply_shared_sub::<R>(me, &mut st, d, &mut out)
+                        self.apply_shared_sub::<R>(me, &mut st, d, &mut out, &mut shared_work)
                     } else {
                         (
                             apply_rules::<_, R>(self.ix, me, &mut st, c, &mut out),
@@ -7324,6 +7326,9 @@ impl<'a> Run<'a> {
                         }
                     }
                     tally.applied += 1;
+                    if shared && !self.shared_step(&mut shared_work) {
+                        break 'outer;
+                    }
                     if end_at_stop && self.stopped() {
                         break 'outer;
                     }
@@ -7549,6 +7554,14 @@ impl<'a> Run<'a> {
         reads
     }
 
+    /// Count conclusions and coverage scans together. A batch of short scans
+    /// can otherwise run until the much coarser activation accounting check.
+    #[inline]
+    fn shared_step(&self, work: &mut usize) -> bool {
+        *work = work.wrapping_add(1);
+        !work.is_multiple_of(horn_rules::POLL) || self.proof_poll()
+    }
+
     /// In a shared run the same labels can be present in hundreds of
     /// thousands of contexts. Reserve their actual tables and propagation
     /// lists, including rehash overlap, before publishing the new label.
@@ -7559,6 +7572,7 @@ impl<'a> Run<'a> {
         st: &mut State,
         d: Ex,
         out: &mut Out<'_, '_>,
+        work: &mut usize,
     ) -> (bool, bool) {
         if st.bottom {
             return (false, false);
@@ -7609,14 +7623,24 @@ impl<'a> Run<'a> {
             && head.succ != me
         {
             let links = &x.horn.succ;
-            (st.subs.contains(&head.succ) && links.contains(&(r, me)))
-                || (self.proofs.get().is_some()
-                    && links.list.iter().take(16).any(|&(s, a)| {
-                        r == s
-                            && out
-                                .proven(a)
-                                .is_some_and(|v| v.binary_search(&head.succ).is_ok())
-                    }))
+            let own = st.subs.contains(&head.succ);
+            let mut found = own && links.set.as_ref().is_some_and(|set| set.contains(&(r, me)));
+            let proofs = self.proofs.get();
+            if !found && (proofs.is_some() || (own && links.set.is_none())) {
+                for &(s, a) in links.list.iter().take(SMALL) {
+                    if !self.shared_step(work) {
+                        return (false, false);
+                    }
+                    if r == s
+                        && ((own && a == me)
+                            || proofs.is_some_and(|p| p.row(a).binary_search(&head.succ).is_ok()))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
         } else {
             false
         };
@@ -11310,27 +11334,71 @@ mod horn_accounting_tests {
         assert_eq!(r.held_head.load(Ordering::SeqCst), END);
     }
 
+    fn horn_fixture() -> Fixture {
+        // The accounting fixture builds an EL index that retains forward
+        // links. Supply the Horn tables for tests that seed contexts directly.
+        let mut f = fixture();
+        f.ix.horn = Some(Box::new(HornIx {
+            base: f.size as Ex,
+            flags: Vec::new(),
+            dominate: true,
+            recursive_existentials: false,
+            share_successors: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+            body_exist: Vec::new(),
+            blocks: Default::default(),
+            defer: None,
+        }));
+        f
+    }
+
+    #[test]
+    fn shared_coverage_polls_across_duplicate_existentials() {
+        let mut f = horn_fixture();
+        let hi = f.ix.horn.as_mut().unwrap();
+        hi.share_successors = true;
+        hi.dominate = false;
+        assert!(f.ix.head(f.exist).pos);
+        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+        let root = ctx[f.root as usize].get_or_init(Box::default);
+        {
+            let mut st = root.st.lock();
+            st.init = true;
+            st.subs.insert(f.exist);
+            let links = &mut st.extra.get_or_insert_with(Box::default).horn.succ;
+            for &other in &f.targets[1..=16] {
+                links.insert((f.r, other));
+            }
+        }
+        root.todo.lock().extend([Concl::Sub(f.exist); 3]);
+        let b = Bounds {
+            cancelled: Some(&|| true),
+            ..bounds(false)
+        };
+        let mut r = run(&f.ix, &ctx, &b);
+        r.r3s = true;
+        r.proofs.set(SuccessorProofs::default()).ok().unwrap();
+        r.set_queued(3);
+        let mut tally = Tally::default();
+        r.process::<Horn>(
+            f.root,
+            &mut VecDeque::new(),
+            &mut tally,
+            &mut Vec::new(),
+            &mut Outbox::default(),
+            &mut Marks::default(),
+        );
+        assert_eq!(r.stop.load(Ordering::Relaxed), STOP_CANCEL);
+        assert_eq!(tally.applied, 2);
+    }
+
     #[test]
     fn r3s_four_worker_stress() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = std::thread::spawn(move || {
-            // The accounting fixture deliberately builds an EL index that retains
-            // the forward links of its chain. Supply the Horn tables for the
-            // universal restrictions seeded directly in the four contexts.
-            let mut f = fixture();
-            f.ix.horn = Some(Box::new(HornIx {
-                base: f.size as Ex,
-                flags: Vec::new(),
-                dominate: true,
-                recursive_existentials: false,
-                share_successors: false,
-                dead: Vec::new(),
-                uncounted: Vec::new(),
-                top_atmost: Vec::new(),
-                body_exist: Vec::new(),
-                blocks: Default::default(),
-                defer: None,
-            }));
+            let f = horn_fixture();
             with_force_helper_work(|| {
                 for i in 0..1000 {
                     let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
@@ -11471,11 +11539,12 @@ mod horn_accounting_tests {
             }
             assert_eq!(st.subs.len(), SUBS_LIST);
             let initial = st.subs.bytes();
-            let (net, overlap) = st.subs.projected_growth_bytes(1);
-            assert!(overlap > 0);
+            let table = super::super::dl_clause::hash_table_bytes(28, size_of::<Ex>());
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!((initial, table), (64, 176));
             let b = Bounds {
                 base_memory: initial,
-                max_memory: Some(initial + net + overlap - usize::from(refused)),
+                max_memory: Some(initial + table - usize::from(refused)),
                 ..bounds(false)
             };
             let run = run(&f.ix, &ctx, &b);
@@ -11495,10 +11564,13 @@ mod horn_accounting_tests {
                 already_panicking: false,
                 meter: Default::default(),
             };
-            let (stored, _) = run.apply_shared_sub::<Horn>(f.root, &mut st, TOP, &mut out);
+            let (stored, _) = run.apply_shared_sub::<Horn>(f.root, &mut st, TOP, &mut out, &mut 0);
             assert_eq!(stored, !refused);
             assert_eq!(st.subs.contains(&TOP), !refused);
-            assert_eq!(run.memory.load(Ordering::Relaxed), st.subs.bytes());
+            let retained = if refused { initial } else { table };
+            assert_eq!(run.memory.load(Ordering::Relaxed), retained);
+            assert_eq!(st.subs.bytes(), retained);
+            assert_eq!(run.peak.load(Ordering::Relaxed), initial + table);
             assert_eq!(run.stopped(), refused);
         }
     }
