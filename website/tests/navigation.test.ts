@@ -9,8 +9,8 @@ import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/l
 test("primary destinations match the sidebar and identify nested pages without prefix matches", () => {
   const links = primaryNavigation("/");
   assert.deepEqual(links.map((link) => [link.label, link.href]), [
-    ["Discover", "/features/"], ["Get started", "/getting-started/"], ["Learn", "/learn/"],
-    ["Build", "/integrations/"], ["Understand", "/concepts/"], ["Reference", "/usage/"], ["Evaluate", "/benchmarks/"],
+    ["Overview", "/features/"], ["Get started", "/getting-started/"], ["Guides", "/querying/"],
+    ["Architecture", "/concepts/"], ["Reference", "/usage/"], ["Benchmarks", "/benchmarks/"],
   ]);
   assert.ok(!links.some((link) => link.active));
   const flatten = (items: ReturnType<typeof sidebarItems>): string[] =>
@@ -23,8 +23,8 @@ test("primary destinations match the sidebar and identify nested pages without p
     assert.equal(active[0]!.current, route === active[0]!.href);
     assert.deepEqual(primaryNavigation(route.slice(0, -1)), primaryNavigation(route));
   }
-  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Learn");
-  assert.equal(primaryNavigation("/benchmarks/watdiv/").find((link) => link.active)?.label, "Evaluate");
+  assert.equal(primaryNavigation("/querying/incremental-views/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/benchmarks/watdiv/").find((link) => link.active)?.label, "Benchmarks");
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
@@ -36,7 +36,7 @@ test("Learn offers separate paths to an exercise, a tutorial and reference mater
   }
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
   assert.ok(start.render.includes("](/learn/)"));
-  assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Learn" && link.active && !link.current));
+  assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Get started" && link.active && !link.current));
 });
 
 test("only the museum guide is published and both versions link the tasks and six repository fixtures", () => {

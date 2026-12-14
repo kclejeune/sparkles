@@ -74,7 +74,7 @@ export const MUSEUM_TASKS = [
 
 export const DOC_SECTIONS: readonly DocSection[] = [
   {
-    label: "Discover",
+    label: "Overview",
     icon: "ph:compass",
     pages: [
       page("features", "Feature guide", "FEATURES.md"),
@@ -90,17 +90,16 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     pages: [
       page("getting-started", "Start with Sparkles", "GETTING-STARTED.md"),
       page("editors", "Set up an editor", "editors.md"),
-    ],
-  },
-  {
-    label: "Learn",
-    icon: "ph:book-open-text",
-    pages: [
       page("learn", "Choose a learning path", "LEARN.md"),
       page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
         description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
       }),
     ],
+  },
+  {
+    label: "Guides",
+    icon: "ph:book-open-text",
+    pages: [],
     groups: [
       {
         label: "Querying",
@@ -118,29 +117,26 @@ export const DOC_SECTIONS: readonly DocSection[] = [
           page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md"),
         ],
       },
-    ],
-  },
-  {
-    label: "Build",
-    icon: "ph:hammer",
-    pages: [
-      page("integrations/index", "Libraries and clients", "integrations/README.md"),
-      page("search/index", "Search and graph analysis", "search/README.md"),
-      page("server/index", "Server and security", "server/README.md"),
-      page("operations/index", "Deploy and operate", "operations/README.md"),
-    ],
-    groups: [
       {
-        label: "AI and agents",
+        label: "Search and AI",
         pages: [
+          page("search/index", "Search and graph analysis", "search/README.md"),
           page("ai/index", "MCP, Ask and memory", "ai/README.md"),
           page("ai/graphrag-and-ingestion", "GraphRAG and ingestion", "ai/graphrag-and-ingestion.md"),
+        ],
+      },
+      {
+        label: "Libraries, server and operations",
+        pages: [
+          page("integrations/index", "Libraries and clients", "integrations/README.md"),
+          page("server/index", "Server and security", "server/README.md"),
+          page("operations/index", "Deploy and operate", "operations/README.md"),
         ],
       },
     ],
   },
   {
-    label: "Understand",
+    label: "Architecture",
     icon: "ph:cpu",
     pages: [
       page("concepts", "Core concepts", "CONCEPTS.md"),
@@ -161,7 +157,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     ],
   },
   {
-    label: "Evaluate",
+    label: "Benchmarks",
     icon: "ph:chart-bar",
     pages: [
       page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),

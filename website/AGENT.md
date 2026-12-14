@@ -98,9 +98,9 @@ List installable items: `npx @cloudflare/nimbus-docs list`.
 
 ## Sidebar
 
-The manifest drives the sidebar and the seven primary destinations. Each group opens its first page. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Evaluate places the comparison rules before five workload groups and the operator instructions last.
+The manifest drives the sidebar and the six primary destinations. Each group opens its first page. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Benchmarks places the comparison rules before five workload groups and the operator instructions last.
 
-The museum tutorial at `/examples/museum/` publishes only `docs/examples/museum/README.md`. Its six inputs remain repository links. Keep `MUSEUM_TASKS` aligned with the guide headings. Learn opens `docs/LEARN.md` and links to the full tutorial. Its ordered steps and quoted catalog list render as cards on the tutorial page. The homepage uses the one-book quickstart from the root README for its CLI and server examples. The homepage measurement and benchmark overview use the WatDiv all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
+The museum tutorial at `/examples/museum/` publishes only `docs/examples/museum/README.md`. Its six inputs remain repository links. Keep `MUSEUM_TASKS` aligned with the guide headings. The learning paths page opens `docs/LEARN.md` and links to the full tutorial. Its ordered steps and quoted catalog list render as cards on the tutorial page. The homepage uses the one-book quickstart from the root README for its CLI and server examples. The homepage measurement and benchmark overview use the WatDiv all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
 
 Joined workloads have separate edit links and omit the single-file timestamp. The loader includes chart summaries and values in Markdown and agent exports. For each new Mermaid diagram, add a short accessible description in `src/lib/mermaid-fence.ts`. The original source remains readable without scripts.
 
