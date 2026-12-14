@@ -2383,6 +2383,26 @@ fn a_split_bound_keeps_a_slot_filler_under_a_guarded_union_satisfiable() {
 }
 
 #[test]
+fn later_split_bounds_preserve_open_probes_and_settled_individuals() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "EquivalentClasses(:Pair ObjectIntersectionOf(:Holder ObjectMaxCardinality(2 :r :Filler) ObjectMinCardinality(2 :r :Filler)))
+         SubClassOf(:Filler :U)
+         EquivalentClasses(:U ObjectUnionOf(:Left :Right))
+         SubClassOf(:Left :Tag1) SubClassOf(:Right :Tag2)
+         ClassAssertion(:Outside :i) SubClassOf(:Outside :Type)
+         EquivalentClasses(:Enum ObjectOneOf(:i)) SubClassOf(:Enum :Outside)",
+    );
+    for i in 0..1024 {
+        writeln!(body, "SubClassOf(:Other{i} :Outside)").unwrap();
+    }
+    let out = settled_as_whole_dl(&body);
+    assert!(out.stats.bounds_split >= 2);
+    assert!(!out.taxonomy.is_subclass(&class("Filler"), &class("Tag1")));
+    assert!(!out.taxonomy.is_subclass(&class("Filler"), &class("Tag2")));
+}
+
+#[test]
 fn a_split_bound_avoids_extra_superclasses_across_unlinked_unions() {
     // Two disjoint union groups rotate out of phase unless the avoiding pass shuns the
     // extra superclass :Bad across both unions at once.

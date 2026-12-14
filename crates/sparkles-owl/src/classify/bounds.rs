@@ -2507,6 +2507,7 @@ impl Cap {
         low_types: &[u64],
         probed: bool,
         own: bool,
+        classes_only: bool,
         direct_low: Option<&[bool]>,
         s: &Scratch<'_>,
     ) -> Result<Option<usize>, Error> {
@@ -2520,6 +2521,7 @@ impl Cap {
             low_types,
             probed,
             own,
+            classes_only,
             direct_low,
             s,
         );
@@ -2537,6 +2539,7 @@ impl Cap {
         low_types: &[u64],
         probed: bool,
         own: bool,
+        classes_only: bool,
         direct_low: Option<&[bool]>,
         s: &Scratch<'_>,
     ) -> Result<Option<usize>, Error> {
@@ -2591,6 +2594,11 @@ impl Cap {
                 continue;
             }
             let Some(e) = up.met_class_ex(c.as_str()) else {
+                // Missing targets are empty in the module extension. Every
+                // open source must still be present, even if only declared.
+                if classes_only && self.extras[x].as_ref().is_some_and(Vec::is_empty) {
+                    continue;
+                }
                 self.broken = true;
                 return Ok(None);
             };
@@ -3265,6 +3273,94 @@ impl<T> std::ops::Deref for HeldVec<'_, T> {
 
     fn deref(&self) -> &[T] {
         &self.vec
+    }
+}
+
+type SplitModule<'a, 'm> = (HeldVec<'m, &'a K>, MeteredAxioms<'m>);
+
+/// A split upper can only remove candidates from an earlier fold. Its bottom
+/// module needs the open sources, their probes and the consistency probe.
+/// Each model extends to the marked terminology by making omitted names
+/// empty. No omitted class can subsume a satisfiable source. Closed rows
+/// stay closed under intersection.
+///
+/// The caller first proves consistency and settles all individual types.
+/// For a terminology preserved by disjoint union, the
+/// split witness construction can start from the query alone. Join the
+/// resulting countermodel to the previously certified model of the input,
+/// keeping all individuals on the latter side. This preserves the input
+/// assertions and keys, so no ABox is needed for the remaining rows.
+/// If individuals also occur in named enumerations, their classes must
+/// be empty on the new component. Require that explicitly. Inclusions
+/// from an enumeration hold vacuously there.
+///
+/// Declare each open source even when all its axioms were local.
+fn open_split_module<'a, 'm>(
+    marked: &'a split::Marked<'_>,
+    enumerations: &[&Class],
+    cap: &Cap,
+    low: &Taxonomy,
+    s: &Scratch<'m>,
+) -> Result<Option<SplitModule<'a, 'm>>, Error> {
+    if cap.count == 0 || cap.apart() || low.nodes().len() < 1024 {
+        return Ok(None);
+    }
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    let mut held = Held::new(s.meter);
+    let mut given = Vec::new();
+    held.reserve_vec(&mut given, marked.kept.len() + marked.owned.len(), s)?;
+    for ax in marked.kept.iter().copied().chain(marked.owned.iter()) {
+        scan.step()?;
+        if !assertion(ax) && !members_typed(ax) && enumerated(ax).is_none() {
+            given.push(ax);
+        }
+    }
+    let mut probes = Vec::new();
+    let mut seeds = Vec::new();
+    let mut names = MeteredAxioms::new(s.meter);
+    for &c in enumerations {
+        scan.step()?;
+        let mut tmp = Held::new(s.meter);
+        tmp.grow(
+            c.as_str()
+                .len()
+                .saturating_add(crate::vocab::OWL_NOTHING.len()),
+            s,
+        )?;
+        names.push(K::SubClassOf(C::Class(c.clone()), nothing()), s)?;
+    }
+    let mut seed_probe = |iri: &str| -> Result<(), Error> {
+        held.grow((guarded::OURS.len() + 2 + iri.len()).saturating_mul(3), s)?;
+        held.push_vec(&mut probes, guarded::probe(iri), s)
+    };
+    seed_probe(crate::vocab::OWL_THING)?;
+    let mut seed_held = Held::new(s.meter);
+    for (i, node) in low.nodes().iter().enumerate() {
+        scan.step()?;
+        let Some(c) = node.classes.first() else {
+            continue;
+        };
+        if cap.extras[i].as_ref().is_none_or(|v| !v.is_empty()) {
+            seed_probe(c.as_str())?;
+            seed_held.push_vec(&mut seeds, c.as_str(), s)?;
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(c.as_str().len(), s)?;
+            names.push(K::Declaration(Entity::Class(c.clone())), s)?;
+        }
+    }
+    for probe in &probes {
+        scan.step()?;
+        seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
+    }
+    let stopped = OnceCell::new();
+    let stop = || record_stop(s.limits, &stopped);
+    match crate::transform::bottom_module_iris_refs(&given, &seeds, &stop, s.meter) {
+        Ok(Some(rows)) => Ok(Some((HeldVec::new(s.meter, rows), names))),
+        Ok(None) | Err(Stopped::Memory) => Ok(None),
+        Err(Stopped::Caller) => Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
     }
 }
 
@@ -4257,6 +4353,9 @@ fn classify_inner(
     // object property is empty in every interpretation and in their union.
     let mut plain_roles = true;
     let mut individual_free_terminology = true;
+    let mut only_enumerations = true;
+    let mut enumerations = Vec::new();
+    let mut enum_held = Held::new(&meter);
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut nameless: Vec<&Individual> = Vec::new();
@@ -4314,6 +4413,11 @@ fn classify_inner(
         }
         if (unnamed != 0 || individuals.len() != named_before) && !assertion(ax) {
             individual_free_terminology = false;
+            if let Some((C::Class(c), _)) = enumerated(ax) {
+                enum_held.push_vec(&mut enumerations, c, &s)?;
+            } else if !members_typed(ax) {
+                only_enumerations = false;
+            }
         }
         if unnamed > 0 {
             // an individual without a name outside an assertion has no profile
@@ -5221,7 +5325,23 @@ fn classify_inner(
                     meter.free(owned_after_heap + owned_before_vec);
                     return Ok(SplitRun::Stop);
                 };
-                let outcome = run_on_sat_outcome(&marked.kept, &marked.owned, &[], true, runs)?;
+                let module = if plain_roles && only_enumerations {
+                    match open_split_module(&marked, &enumerations, cap, &low_tax, &s) {
+                        Ok(m) => m,
+                        Err(Error::Memory { .. }) => None,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                let classes_only = module.is_some();
+                let outcome = match &module {
+                    Some((module, names)) => {
+                        run_on_sat_outcome(module, names.as_slice(), &[], true, runs)?
+                    }
+                    None => run_on_sat_outcome(&marked.kept, &marked.owned, &[], true, runs)?,
+                };
+                drop(module);
                 meter
                     .free(heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept));
                 drop(marked);
@@ -5261,10 +5381,11 @@ fn classify_inner(
                     &up.sat,
                     &low_tax,
                     &low_rows,
-                    &individuals,
-                    &low_types,
+                    if classes_only { &[] } else { &individuals },
+                    if classes_only { &[] } else { &low_types },
                     true,
                     true,
+                    classes_only,
                     None,
                     &s,
                 )?;
@@ -6370,6 +6491,7 @@ fn classify_inner(
                         &individuals,
                         &low_types,
                         true,
+                        false,
                         false,
                         direct_low_ref,
                         &s,
