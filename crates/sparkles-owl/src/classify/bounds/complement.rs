@@ -45,7 +45,7 @@ const NEG_PROXY_PREFIX: &str = "urn:sparkles:bounds:cpn";
 const SENTINEL_PREFIX: &str = "urn:sparkles:bounds:cps";
 const BUCKET_A_PREFIX: &str = "urn:sparkles:bounds:cba";
 const BUCKET_P_PREFIX: &str = "urn:sparkles:bounds:cbp";
-const TEST_PREFIX: &str = "urn:sparkles:bounds:ct";
+pub(in crate::classify) const TEST_PREFIX: &str = "urn:sparkles:bounds:ct";
 
 /// Maximum number of group-testing Horn rounds before declining to ordinary bounds.
 const MAX_GROUP_ROUNDS: usize = 128;
@@ -533,6 +533,7 @@ fn classify_inner<'m>(
     let run_horn = |base_refs: &[&K],
                     extra1: &[K],
                     extra2: &[K],
+                    tests_only: bool,
                     runs: &mut usize|
      -> Result<Option<HornRun<'m>>, Error> {
         let len = base_refs.len() + extra1.len() + extra2.len();
@@ -544,7 +545,18 @@ fn classify_inner<'m>(
         refs.extend(extra1.iter());
         refs.extend(extra2.iter());
         let with = beside(meter);
-        let answer = component(session, &refs, with, true, true, runs);
+        let answer = if tests_only {
+            *runs += 1;
+            let mut probe = Saturation::new();
+            probe.clash_tests_only = true;
+            match session.exact(&mut probe, &refs, None, with, true) {
+                Ok(Some((ok, tax, stats))) => Ok(Some((probe, ok, tax, stats))),
+                Ok(None) | Err(Error::Memory { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        } else {
+            component(session, &refs, with, true, true, runs)
+        };
         drop(refs);
         drop(refs_held);
         let Some((sub, ok, tax, stats)) = answer? else {
@@ -664,6 +676,7 @@ fn classify_inner<'m>(
             &det.core,
             pos_axioms.as_slice(),
             sentinel_axioms.as_slice(),
+            false,
             &mut effort.runs,
         )?;
         drop(sentinel_axioms);
@@ -681,7 +694,7 @@ fn classify_inner<'m>(
                 decls.push(K::Declaration(Entity::Class(d.clone())), s)?;
             }
             let Some((ans_live, false, ans_tax, ans_tax_held, ans_stats, ans_with)) =
-                run_horn(&det.core, decls.as_slice(), &[], &mut effort.runs)?
+                run_horn(&det.core, decls.as_slice(), &[], false, &mut effort.runs)?
             else {
                 return Ok(None);
             };
@@ -780,6 +793,7 @@ fn classify_inner<'m>(
             &det.core,
             pos_axioms.as_slice(),
             neg_axioms.as_slice(),
+            false,
             &mut effort.runs,
         )?;
         drop(neg_axioms);
@@ -797,7 +811,7 @@ fn classify_inner<'m>(
                 decls.push(K::Declaration(Entity::Class(d.clone())), s)?;
             }
             let Some((ans_live, false, ans_tax, ans_tax_held, ans_stats, ans_with)) =
-                run_horn(&det.core, decls.as_slice(), &[], &mut effort.runs)?
+                run_horn(&det.core, decls.as_slice(), &[], false, &mut effort.runs)?
             else {
                 return Ok(None);
             };
@@ -1281,6 +1295,69 @@ fn classify_inner<'m>(
                 }
             }
 
+            // A batch asks only whether its own test classes are empty. A
+            // bottom-locality module preserving every symbol of the batch
+            // gives exactly that answer. Each model of the module extends
+            // to the core without changing any of the added constraints.
+            // The sweep below also reads non-test classes and must still
+            // run against the entire core.
+            let stopped = OnceCell::new();
+            let stop = || record_stop(limits, &stopped);
+            let mark = meter.mark();
+            let modules = if g_count >= 1024 {
+                match LocalityIndex::build(&det.core, &stop, meter) {
+                    Ok(index) => Some(RefCell::new(index)),
+                    Err(Stopped::Memory) => None,
+                    Err(Stopped::Caller) => {
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                }
+            } else {
+                None
+            };
+            let _modules_held = Held {
+                meter,
+                bytes: meter.mark() - mark,
+            };
+            let test_batch = |batch: &[K], runs: &mut usize| {
+                let full = |runs: &mut usize| run_horn(&det.core, &[], batch, true, runs);
+                let Some(loc) = &modules else {
+                    return full(runs);
+                };
+                let mut seeds = Vec::new();
+                let mut held = Held::new(meter);
+                let mut scan = TerminologyScan { limits, steps: 0 };
+                for ax in batch {
+                    scan.step()?;
+                    visit_axiom_entities(ax, &mut |e| {
+                        scan.step()?;
+                        match e {
+                            EntityRef::Class(k) => held.push_vec(&mut seeds, k.as_str(), s),
+                            EntityRef::ObjectProperty(p) => {
+                                held.push_vec(&mut seeds, p.as_str(), s)
+                            }
+                            _ => Ok(()),
+                        }
+                    })?;
+                }
+                let stopped = OnceCell::new();
+                let stop = || record_stop(limits, &stopped);
+                let result = loc
+                    .borrow_mut()
+                    .bottom_module_iris(&seeds, None, &stop, meter);
+                drop((seeds, held));
+                let mut module = match result {
+                    Ok(Some(m)) => m,
+                    Ok(None) | Err(Stopped::Memory) => return full(runs),
+                    Err(Stopped::Caller) => {
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                };
+                let result = run_horn(&module.axioms, &[], batch, true, runs);
+                module.free(meter);
+                result
+            };
+
             // Step 3a-extended: test `disj_nodes` against maximal existential proxy groups
             // whose filler lies under a `disj_node`. This immediately captures top-level
             // inverse-role clashes (e.g., `GO_0008150` vs `∃has_part.GO_0005575`) in one
@@ -1346,7 +1423,7 @@ fn classify_inner<'m>(
                             ext_held.grow(tc.as_str().len(), s)?;
                             test_classes.push(tc);
                         }
-                        let run = run_horn(&det.core, &[], batch_ax.as_slice(), &mut effort.runs)?;
+                        let run = test_batch(batch_ax.as_slice(), &mut effort.runs)?;
                         drop(batch_ax);
                         if let Some((b_live, true, b_tax, b_tax_held, _, _)) = run {
                             let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
@@ -1596,7 +1673,7 @@ fn classify_inner<'m>(
                         tc_held.grow(tc.as_str().len(), s)?;
                         test_classes.push(tc);
                     }
-                    let batch_run = run_horn(&det.core, &[], batch_ax.as_slice(), runs)?;
+                    let batch_run = test_batch(batch_ax.as_slice(), runs)?;
                     drop(batch_ax);
                     let Some((b_live, true, b_tax, b_tax_held, _, _)) = batch_run else {
                         return Ok(None);
@@ -1604,9 +1681,10 @@ fn classify_inner<'m>(
                     let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
                     let to_test_len = to_test.len();
                     for (bi, bucket) in to_test.into_iter().enumerate() {
-                        let sat_ok = b_tax
-                            .node_of(&test_classes[bi])
-                            .is_some_and(|nid| Some(nid) != b_bot);
+                        let Some(nid) = b_tax.node_of(&test_classes[bi]) else {
+                            return Ok(None);
+                        };
+                        let sat_ok = Some(nid) != b_bot;
                         if sat_ok {
                             out_held.grow(vec_bytes(&bucket), s)?;
                             out_held.push_vec(&mut consistent_buckets, bucket, s)?;
@@ -1625,8 +1703,13 @@ fn classify_inner<'m>(
                             };
                             let chunk = bucket.len().div_ceil(ways);
                             for part in bucket.chunks(chunk) {
-                                let piece = part.to_vec();
-                                pending_held.grow(vec_bytes(&piece), s)?;
+                                let mut piece = Vec::new();
+                                pending_held.reserve_vec(&mut piece, part.len(), s)?;
+                                let mut scan = TerminologyScan { limits, steps: 0 };
+                                for &item in part {
+                                    scan.step()?;
+                                    piece.push(item);
+                                }
                                 pending_held.push_vec(&mut pending, piece, s)?;
                             }
                         }
@@ -1689,7 +1772,7 @@ fn classify_inner<'m>(
                             tc_held.grow(tc.as_str().len(), s)?;
                             test_classes.push(tc);
                         }
-                        let merge_run = run_horn(&det.core, &[], batch_ax.as_slice(), runs)?;
+                        let merge_run = test_batch(batch_ax.as_slice(), runs)?;
                         drop(batch_ax);
                         let Some((m_live, true, m_tax, m_tax_held, _, _)) = merge_run else {
                             break;
@@ -1730,47 +1813,100 @@ fn classify_inner<'m>(
                 Ok(Some((consistent_buckets, out_held)))
             };
 
-            let Some((p_buckets, _p_buckets_held)) =
-                make_consistent_buckets(&proxy_leaves, true, &mut effort.runs)?
-            else {
-                return Ok(None);
-            };
-
             let mut sat_witnesses: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
             let mut global_sat: Vec<(Vec<bool>, Vec<usize>)> = Vec::new();
             let mut inv_global_sat: Vec<(Vec<bool>, Vec<bool>)> = Vec::new();
             let mut work: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
             let mut lazy_a_buckets: Option<(Vec<Vec<usize>>, Held<'m>)> = None;
-            let mut inv_work_prop: Option<ObjectPropertyExpression> = None;
-
-            // Check whether every proxy group `g ∈ 0..g_count` is `∃r.X_g` over a single
-            // shared role `r` with a satisfiable named core filler `X_g`. When any proxy
-            // bucket is large (`> 64`), inverse-bucket testing (`T ⊑ BF(fb) ⊓ ∃r⁻.BA(ab)`)
-            // tests consistent filler buckets `fb` against consistent core buckets `ab`
-            // using only ONE `r⁻`-link per test class instead of `|pb|` `r`-links.
-            let shared_exist_prop: Option<&ObjectPropertyExpression> =
-                if p_buckets.iter().any(|pb| pb.len() > 64) {
-                    match det.defs[groups[0][0]].1 {
-                        C::ObjectSomeValuesFrom(prop, _)
-                            if (0..g_count).all(|g| {
-                                matches!(
-                                    det.defs[groups[g][0]].1,
-                                    C::ObjectSomeValuesFrom(p, f)
-                                        if p == prop
-                                            && matches!(f.as_ref(), C::Class(fc)
-                                                if plus_tax.node_of(fc).is_some_and(|nid| {
-                                                    nid == top || node_core_rep[nid].is_some()
-                                                }))
-                                )
-                            }) =>
-                        {
-                            Some(prop)
-                        }
-                        _ => None,
+            // When all proxies are existentials over one common role,
+            // T ⊑ F₁ ⊓ … ⊓ Fₙ ⊓ ∃r⁻.BA tests one shared successor.
+            // A consistent core bucket already witnesses every filler
+            // above a member. Reuse those witnesses instead of saturating
+            // the proxy buckets and then bisecting the fillers again.
+            let mut scan = TerminologyScan { limits, steps: 0 };
+            let mut shared_exist_prop = match det.defs[groups[0][0]].1 {
+                C::ObjectSomeValuesFrom(p, _) if proxy_leaves.len() > 64 => Some(p),
+                _ => None,
+            };
+            if let Some(prop) = shared_exist_prop {
+                for group in &groups {
+                    scan.step()?;
+                    if !matches!(det.defs[group[0]].1, C::ObjectSomeValuesFrom(p, f)
+                        if p == prop && matches!(f.as_ref(), C::Class(fc)
+                            if plus_tax.node_of(fc).is_some_and(|nid|
+                                nid == top || (nid != bot && node_core_rep[nid].is_some()))))
+                    {
+                        shared_exist_prop = None;
+                        break;
                     }
-                } else {
-                    None
+                }
+            }
+            let inv_work_prop = shared_exist_prop.map(ObjectPropertyExpression::inverse);
+            let (p_buckets, _p_buckets_held) = if shared_exist_prop.is_some() {
+                let Some(ab) = make_consistent_buckets(&core_leaves, false, &mut effort.runs)?
+                else {
+                    return Ok(None);
                 };
+                let mut tmp = Held::new(meter);
+                let mut owner = Vec::new();
+                tmp.reserve_vec(&mut owner, n_nodes, s)?;
+                for _ in 0..n_nodes {
+                    scan.step()?;
+                    owner.push(usize::MAX);
+                }
+                for (i, bucket) in ab.0.iter().enumerate() {
+                    scan.step()?;
+                    for &leaf in bucket {
+                        scan.step()?;
+                        owner[leaf] = i;
+                        for &up in &plus_rows.above[leaf] {
+                            scan.step()?;
+                            if owner[up as usize] == usize::MAX {
+                                owner[up as usize] = i;
+                            }
+                        }
+                    }
+                }
+                owner[top] = ab.0.len();
+                lazy_a_buckets = Some(ab);
+                // Keep the proxy signature uniform: sigs_clash below
+                // reads only the first member when pruning a whole pair.
+                let mut by_witness = BTreeMap::new();
+                let mut buckets: Vec<Vec<usize>> = Vec::new();
+                let mut held = Held::new(meter);
+                for &g in &proxy_leaves {
+                    scan.step()?;
+                    let C::ObjectSomeValuesFrom(_, f) = det.defs[groups[g][0]].1 else {
+                        unreachable!()
+                    };
+                    let C::Class(fc) = f.as_ref() else {
+                        unreachable!()
+                    };
+                    let witness = owner[plus_tax.node_of(fc).unwrap()];
+                    if witness == usize::MAX {
+                        return Ok(None);
+                    }
+                    let key = (witness, group_sigs[g].as_slice());
+                    let at = match by_witness.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            tmp.grow(4 * (size_of_val(&key) + size_of::<usize>()), s)?;
+                            let at = buckets.len();
+                            held.push_vec(&mut buckets, Vec::new(), s)?;
+                            e.insert(at);
+                            at
+                        }
+                    };
+                    held.push_vec(&mut buckets[at], g, s)?;
+                }
+                (buckets, held)
+            } else {
+                let Some(buckets) = make_consistent_buckets(&proxy_leaves, true, &mut effort.runs)?
+                else {
+                    return Ok(None);
+                };
+                buckets
+            };
 
             // Global witness sweep: for small consistent proxy buckets (`pb.len() <= 64`),
             // run Horn once on `O_core ∪ {⊤ ⊑ P_all, P_all ⊑ E_g (g ∈ pb)}`. Every core class
@@ -1795,7 +1931,8 @@ fn classify_inner<'m>(
                             s,
                         )?;
                     }
-                    let sweep = run_horn(&det.core, &[], pb_ax.as_slice(), &mut effort.runs)?;
+                    let sweep =
+                        run_horn(&det.core, &[], pb_ax.as_slice(), false, &mut effort.runs)?;
                     drop(pb_ax);
                     if let Some((pb_live, true, pb_tax, pb_tax_held, _, _)) = sweep {
                         let pb_bot = pb_tax.node_of_iri(crate::vocab::OWL_NOTHING);
@@ -1873,298 +2010,138 @@ fn classify_inner<'m>(
                         lazy_a_buckets = Some(ab);
                     }
                     let a_buckets_ref = &lazy_a_buckets.as_ref().unwrap().0;
-                    if let Some(prop) = shared_exist_prop {
+                    if let Some(inv_prop) = &inv_work_prop
+                        && pb.len() > 64
+                        && p_buckets.len() <= 16
+                    {
                         let mut inv_held = Held::new(meter);
-                        let mut fn_to_gs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                        let mut top_gs: Vec<usize> = Vec::new();
-                        for &g in pb {
-                            let C::ObjectSomeValuesFrom(_, filler) = det.defs[groups[g][0]].1
-                            else {
-                                unreachable!()
-                            };
-                            let C::Class(fc) = filler.as_ref() else {
-                                unreachable!()
-                            };
-                            let fn_id = plus_tax.node_of(fc).unwrap();
-                            if fn_id == top {
-                                inv_held.push_vec(&mut top_gs, g, s)?;
-                            } else {
-                                let entry = match fn_to_gs.entry(fn_id) {
-                                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                                    std::collections::btree_map::Entry::Vacant(e) => {
-                                        inv_held.grow(
-                                            (size_of::<usize>() + size_of::<Vec<usize>>())
-                                                .saturating_mul(2),
-                                            s,
-                                        )?;
-                                        e.insert(Vec::new())
-                                    }
-                                };
-                                inv_held.push_vec(entry, g, s)?;
+                        // Inverse global witness sweep: for each consistent core bucket `ab`,
+                        // one Horn run on `O_core ∪ {A_b ⊑ a (a ∈ ab), ⊤ ⊑ ∃r⁻.A_b}` certifies
+                        // every satisfiable filler `X_g` (and all ancestors of `ab` and `g`)
+                        // simultaneously, leaving only the small set of unsatisfiable fillers
+                        // to isolate in `work`.
+                        let mut eligible_abs = Vec::new();
+                        for (abi, ab) in a_buckets_ref.iter().enumerate() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if !sigs_clash(&core_sigs[ab[0]], sp) {
+                                inv_held.push_vec(&mut eligible_abs, abi, s)?;
                             }
                         }
-                        // Every satisfiable core filler `fn_id` has a `core_leaf` descendant `l`
-                        // (`l ⊑ fn_id`) already assigned to an internally consistent bucket in
-                        // `a_buckets_ref`. Grouping fillers by any leaf bucket beneath them
-                        // yields internally consistent filler buckets with zero extra Horn runs.
-                        let mut node_bucket: Vec<u32> = Vec::new();
-                        inv_held.reserve_vec(&mut node_bucket, n_nodes, s)?;
-                        node_bucket.resize(n_nodes, u32::MAX);
-                        for (ai, ab) in a_buckets_ref.iter().enumerate() {
-                            for &l in ab {
-                                if !s.spend(1 + plus_rows.above[l].len())? {
-                                    return Ok(None);
-                                }
-                                if node_bucket[l] == u32::MAX {
-                                    node_bucket[l] = ai as u32;
-                                }
-                                for &anc in &plus_rows.above[l] {
-                                    let au = anc as usize;
-                                    if node_bucket[au] == u32::MAX {
-                                        node_bucket[au] = ai as u32;
-                                    }
-                                }
+                        let do_inv_sweep = eligible_abs.len() <= 16;
+                        for abi in eligible_abs {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
                             }
-                        }
-                        let mut f_buckets: Vec<Vec<usize>> = Vec::new();
-                        inv_held.reserve_vec(&mut f_buckets, a_buckets_ref.len(), s)?;
-                        f_buckets.resize_with(a_buckets_ref.len(), Vec::new);
-                        let mut leftover_fns: Vec<usize> = Vec::new();
-                        for &fn_id in fn_to_gs.keys() {
-                            let bi = node_bucket[fn_id];
-                            if bi != u32::MAX {
-                                inv_held.push_vec(&mut f_buckets[bi as usize], fn_id, s)?;
-                            } else {
-                                inv_held.push_vec(&mut leftover_fns, fn_id, s)?;
-                            }
-                        }
-                        f_buckets.retain(|b| !b.is_empty());
-                        let mut f_ok = true;
-                        if !leftover_fns.is_empty() {
-                            if let Some((extra_fb, _extra_held)) =
-                                make_consistent_buckets(&leftover_fns, false, &mut effort.runs)?
-                            {
-                                for fb in extra_fb {
-                                    inv_held.grow(vec_bytes(&fb), s)?;
-                                    inv_held.push_vec(&mut f_buckets, fb, s)?;
-                                }
-                            } else {
-                                f_ok = false;
-                            }
-                        }
-                        if f_ok {
-                            let inv_prop = prop.inverse();
-                            inv_work_prop = Some(inv_prop.clone());
-                            // Map each `g ∈ pb` to its consistent filler bucket index so filtered
-                            // inverse-sweep candidates partition directly into consistent buckets.
-                            let mut fn_to_fbi: FxHashMap<usize, usize> = FxHashMap::default();
-                            inv_held.grow(
-                                crate::classify::hash_table_size(
-                                    fn_to_gs.len(),
-                                    size_of::<(usize, usize)>(),
-                                ),
-                                s,
-                            )?;
-                            fn_to_fbi.reserve(fn_to_gs.len());
-                            for (fbi, fb) in f_buckets.iter().enumerate() {
-                                for (j, &fn_id) in fb.iter().enumerate() {
-                                    if j.is_multiple_of(32) {
-                                        poll(limits)?;
-                                    }
-                                    fn_to_fbi.insert(fn_id, fbi);
-                                }
-                            }
-                            let mut pb_buckets: Vec<Vec<usize>> = Vec::new();
-                            for fb in &f_buckets {
-                                let mut gs: Vec<usize> = Vec::new();
-                                for fn_id in fb {
-                                    if let Some(list) = fn_to_gs.get(fn_id) {
-                                        inv_held.reserve_vec(&mut gs, list.len(), s)?;
-                                        gs.extend_from_slice(list);
-                                    }
-                                }
-                                inv_held.push_vec(&mut pb_buckets, gs, s)?;
-                            }
-                            if !top_gs.is_empty() {
-                                inv_held.push_vec(&mut pb_buckets, top_gs.clone(), s)?;
-                            }
-
-                            // Inverse global witness sweep: for each consistent core bucket `ab`,
-                            // one Horn run on `O_core ∪ {A_b ⊑ a (a ∈ ab), ⊤ ⊑ ∃r⁻.A_b}` certifies
-                            // every satisfiable filler `X_g` (and all ancestors of `ab` and `g`)
-                            // simultaneously, leaving only the small set of unsatisfiable fillers
-                            // to isolate in `work`.
-                            let mut eligible_abs = Vec::new();
-                            for (abi, ab) in a_buckets_ref.iter().enumerate() {
-                                if !s.spend_with_poll_interval(1, 32)? {
-                                    return Ok(None);
-                                }
-                                if !sigs_clash(&core_sigs[ab[0]], sp) {
-                                    inv_held.push_vec(&mut eligible_abs, abi, s)?;
-                                }
-                            }
-                            let do_inv_sweep = !eligible_abs.is_empty() && eligible_abs.len() <= 16;
-                            for abi in eligible_abs {
-                                if !s.spend_with_poll_interval(1, 32)? {
-                                    return Ok(None);
-                                }
-                                let sweep = if do_inv_sweep {
-                                    let ab = &a_buckets_ref[abi];
-                                    let a_all =
-                                        Class::new(format!("{BUCKET_A_PREFIX}g{pbi}_{abi}"));
-                                    let mut sw_ax = MeteredAxioms::with_capacity(ab.len() + 2, s)?;
-                                    if ab.len() == 1 {
-                                        sw_ax.push(
-                                            K::SubClassOf(
-                                                thing(),
-                                                C::ObjectSomeValuesFrom(
-                                                    inv_prop.clone(),
-                                                    Box::new(C::Class(
-                                                        node_core_rep[ab[0]].clone().unwrap(),
-                                                    )),
-                                                ),
-                                            ),
-                                            s,
-                                        )?;
-                                    } else {
-                                        for &x in ab {
-                                            if !s.spend_with_poll_interval(1, 32)? {
-                                                return Ok(None);
-                                            }
-                                            sw_ax.push(
-                                                K::SubClassOf(
-                                                    C::Class(a_all.clone()),
-                                                    C::Class(node_core_rep[x].clone().unwrap()),
-                                                ),
-                                                s,
-                                            )?;
-                                        }
-                                        sw_ax.push(
-                                            K::SubClassOf(
-                                                thing(),
-                                                C::ObjectSomeValuesFrom(
-                                                    inv_prop.clone(),
-                                                    Box::new(C::Class(a_all)),
-                                                ),
-                                            ),
-                                            s,
-                                        )?;
-                                    }
-                                    let sweep = run_horn(
-                                        &det.core,
-                                        &[],
-                                        sw_ax.as_slice(),
-                                        &mut effort.runs,
-                                    )?;
-                                    drop(sw_ax);
-                                    sweep
-                                } else {
-                                    None
-                                };
+                            let sweep = if do_inv_sweep {
                                 let ab = &a_buckets_ref[abi];
-                                if let Some((sw_tax, sw_tax_held)) = sweep.and_then(sweep_taxonomy)
-                                {
-                                    let sw_bot = sw_tax.node_of_iri(crate::vocab::OWL_NOTHING);
-                                    let mut a_anc_bits: Vec<bool> = Vec::new();
-                                    phase3_held.reserve_vec(&mut a_anc_bits, n_nodes, s)?;
-                                    a_anc_bits.resize(n_nodes, false);
-                                    for &al in ab {
-                                        if !s.spend(1 + plus_rows.above[al].len())? {
-                                            return Ok(None);
-                                        }
-                                        a_anc_bits[al] = true;
-                                        for &anc in &plus_rows.above[al] {
-                                            a_anc_bits[anc as usize] = true;
-                                        }
-                                    }
-                                    let mut g_sat_bits: Vec<bool> = Vec::new();
-                                    phase3_held.reserve_vec(&mut g_sat_bits, g_count, s)?;
-                                    g_sat_bits.resize(g_count, false);
-                                    let mut sw_held = Held::new(meter);
-                                    let mut unsat_by_fb: BTreeMap<usize, Vec<usize>> =
-                                        BTreeMap::new();
-                                    let mut mark_g_sat = |g: usize| -> Result<(), Error> {
-                                        if !g_sat_bits[g] {
-                                            g_sat_bits[g] = true;
-                                            for (k, &gp) in g_above[g].iter().enumerate() {
-                                                if k.is_multiple_of(32) {
-                                                    poll(limits)?;
-                                                }
-                                                g_sat_bits[gp] = true;
-                                            }
-                                        }
-                                        Ok(())
-                                    };
-                                    for &g in &top_gs {
-                                        mark_g_sat(g)?;
-                                    }
-                                    for (&fn_id, gs) in &fn_to_gs {
-                                        if !s.spend(1 + gs.len())? {
-                                            return Ok(None);
-                                        }
-                                        let fc = node_core_rep[fn_id].as_ref().unwrap();
-                                        let sat_ok = sw_tax
-                                            .node_of(fc)
-                                            .is_some_and(|nid| Some(nid) != sw_bot);
-                                        if sat_ok {
-                                            for &g in gs {
-                                                mark_g_sat(g)?;
-                                            }
-                                        } else {
-                                            let fbi = fn_to_fbi[&fn_id];
-                                            let entry = match unsat_by_fb.entry(fbi) {
-                                                std::collections::btree_map::Entry::Occupied(e) => {
-                                                    e.into_mut()
-                                                }
-                                                std::collections::btree_map::Entry::Vacant(e) => {
-                                                    sw_held.grow(
-                                                        (size_of::<usize>()
-                                                            + size_of::<Vec<usize>>())
-                                                        .saturating_mul(2),
-                                                        s,
-                                                    )?;
-                                                    e.insert(Vec::new())
-                                                }
-                                            };
-                                            sw_held.reserve_vec(entry, gs.len(), s)?;
-                                            entry.extend_from_slice(gs);
-                                        }
-                                    }
-                                    drop((sw_tax, sw_tax_held));
-                                    phase3_held.push_vec(
-                                        &mut inv_global_sat,
-                                        (a_anc_bits, g_sat_bits),
+                                let a_all = Class::new(format!("{BUCKET_A_PREFIX}g{pbi}_{abi}"));
+                                let mut sw_ax = MeteredAxioms::with_capacity(ab.len() + 2, s)?;
+                                if ab.len() == 1 {
+                                    sw_ax.push(
+                                        K::SubClassOf(
+                                            thing(),
+                                            C::ObjectSomeValuesFrom(
+                                                inv_prop.clone(),
+                                                Box::new(C::Class(
+                                                    node_core_rep[ab[0]].clone().unwrap(),
+                                                )),
+                                            ),
+                                        ),
                                         s,
                                     )?;
-                                    for (_, pbb) in unsat_by_fb {
-                                        if pbb.is_empty() || bucket_covered(ab, &pbb, &covered_by_u)
-                                        {
-                                            continue;
-                                        }
-                                        let item = (ab.clone(), pbb);
-                                        phase3_held.grow(
-                                            vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)),
-                                            s,
-                                        )?;
-                                        phase3_held.push_vec(&mut work, item, s)?;
-                                    }
-                                    drop(sw_held);
                                 } else {
-                                    for pbb in &pb_buckets {
-                                        if bucket_covered(ab, pbb, &covered_by_u) {
-                                            continue;
+                                    for &x in ab {
+                                        if !s.spend_with_poll_interval(1, 32)? {
+                                            return Ok(None);
                                         }
-                                        let item = (ab.clone(), pbb.clone());
-                                        phase3_held.grow(
-                                            vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)),
+                                        sw_ax.push(
+                                            K::SubClassOf(
+                                                C::Class(a_all.clone()),
+                                                C::Class(node_core_rep[x].clone().unwrap()),
+                                            ),
                                             s,
                                         )?;
-                                        phase3_held.push_vec(&mut work, item, s)?;
+                                    }
+                                    sw_ax.push(
+                                        K::SubClassOf(
+                                            thing(),
+                                            C::ObjectSomeValuesFrom(
+                                                inv_prop.clone(),
+                                                Box::new(C::Class(a_all)),
+                                            ),
+                                        ),
+                                        s,
+                                    )?;
+                                }
+                                let sweep = run_horn(
+                                    &det.core,
+                                    &[],
+                                    sw_ax.as_slice(),
+                                    false,
+                                    &mut effort.runs,
+                                )?;
+                                drop(sw_ax);
+                                sweep
+                            } else {
+                                None
+                            };
+                            let ab = &a_buckets_ref[abi];
+                            if let Some((sw_tax, sw_tax_held)) = sweep.and_then(sweep_taxonomy) {
+                                let sw_bot = sw_tax.node_of_iri(crate::vocab::OWL_NOTHING);
+                                let mut a_anc_bits: Vec<bool> = Vec::new();
+                                phase3_held.reserve_vec(&mut a_anc_bits, n_nodes, s)?;
+                                a_anc_bits.resize(n_nodes, false);
+                                for &al in ab {
+                                    if !s.spend(1 + plus_rows.above[al].len())? {
+                                        return Ok(None);
+                                    }
+                                    a_anc_bits[al] = true;
+                                    for &anc in &plus_rows.above[al] {
+                                        scan.step()?;
+                                        a_anc_bits[anc as usize] = true;
                                     }
                                 }
+                                let mut g_sat_bits: Vec<bool> = Vec::new();
+                                phase3_held.reserve_vec(&mut g_sat_bits, g_count, s)?;
+                                g_sat_bits.resize(g_count, false);
+                                let mut remaining = Vec::new();
+                                for &g in pb {
+                                    scan.step()?;
+                                    let C::ObjectSomeValuesFrom(_, f) = det.defs[groups[g][0]].1
+                                    else {
+                                        unreachable!()
+                                    };
+                                    let C::Class(fc) = f.as_ref() else {
+                                        unreachable!()
+                                    };
+                                    if sw_tax.node_of(fc).is_some_and(|id| Some(id) != sw_bot) {
+                                        g_sat_bits[g] = true;
+                                        for &gp in &g_above[g] {
+                                            scan.step()?;
+                                            g_sat_bits[gp] = true;
+                                        }
+                                    } else {
+                                        phase3_held.push_vec(&mut remaining, g, s)?;
+                                    }
+                                }
+                                drop((sw_tax, sw_tax_held));
+                                phase3_held.push_vec(
+                                    &mut inv_global_sat,
+                                    (a_anc_bits, g_sat_bits),
+                                    s,
+                                )?;
+                                if !bucket_covered(ab, &remaining, &covered_by_u) {
+                                    phase3_held.grow(vec_bytes(ab), s)?;
+                                    phase3_held.push_vec(&mut work, (ab.clone(), remaining), s)?;
+                                }
+                            } else if !bucket_covered(ab, pb, &covered_by_u) {
+                                phase3_held.grow(vec_bytes(ab).saturating_add(vec_bytes(pb)), s)?;
+                                phase3_held.push_vec(&mut work, (ab.clone(), pb.clone()), s)?;
                             }
-                            continue;
                         }
+                        continue;
                     }
                     for ab in a_buckets_ref {
                         let sa = &core_sigs[ab[0]];
@@ -2607,7 +2584,7 @@ fn classify_inner<'m>(
                     assemble_held,
                 ));
 
-                let batch_run = run_horn(&det.core, &[], batch_ax.as_slice(), &mut effort.runs)?;
+                let batch_run = test_batch(batch_ax.as_slice(), &mut effort.runs)?;
                 drop(batch_ax);
                 let Some((b_live, true, b_tax, b_tax_held, _, _)) = batch_run else {
                     return Ok(None);
@@ -2616,9 +2593,10 @@ fn classify_inner<'m>(
                 let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
                 let mut unsat_items: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
                 for (ti, (ab, pb)) in batch.into_iter().enumerate() {
-                    let sat_ok = b_tax
-                        .node_of(&test_classes[ti])
-                        .is_some_and(|nid| Some(nid) != b_bot);
+                    let Some(nid) = b_tax.node_of(&test_classes[ti]) else {
+                        return Ok(None);
+                    };
+                    let sat_ok = Some(nid) != b_bot;
                     if sat_ok {
                         if sat_witnesses.len() < MAX_SAT_WITNESSES
                             && (ab.len() >= 4 || pb.len() >= 4 || sat_witnesses.len() < 64)
@@ -2711,10 +2689,11 @@ fn classify_inner<'m>(
                     } else if split_budget == 0 {
                         phase3_held.grow(vec_bytes(&ab).saturating_add(vec_bytes(&pb)), s)?;
                         phase3_held.push_vec(&mut deferred_work, (ab, pb), s)?;
-                    } else if ab.len() > 1 {
+                    } else if ab.len() > 1 && (inv_work_prop.is_none() || pb.len() == 1) {
                         split_budget -= 1;
-                        // Always isolate clashing core classes before splitting `pb`, so
-                        // `pb` stays shared as a single proxy bucket class while `ab` shrinks.
+                        // Split the conjunction at the test root first. The other
+                        // bucket stays shared by all tests as a successor. In the
+                        // inverse encoding the root is the filler bucket instead.
                         let ways = if pb.len() > 512 && inv_work_prop.is_none() {
                             4
                         } else if ab.len() >= 32 && work.len() < 512 {
@@ -2805,8 +2784,13 @@ fn classify_inner<'m>(
 
     // Phase 4: final pure-Horn classification of O_core + exact named generators.
     generators.sort_and_dedup(limits)?;
-    let Some((ans_live, true, tax, tax_held, stats, with)) =
-        run_horn(&det.core, generators.as_slice(), &[], &mut effort.runs)?
+    let Some((ans_live, true, tax, tax_held, stats, with)) = run_horn(
+        &det.core,
+        generators.as_slice(),
+        &[],
+        false,
+        &mut effort.runs,
+    )?
     else {
         return Ok(None);
     };

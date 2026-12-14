@@ -2935,6 +2935,32 @@ fn pure_complement_transitive_existential_sweep_matches_whole_dl() {
 }
 
 #[test]
+fn complement_batches_seed_inverse_roles_and_both_sides_of_a_clash() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "InverseObjectProperties(:r :back)
+         DisjointClasses(:Clash :F0)
+         SubClassOf(ObjectSomeValuesFrom(:back :A) :Clash)
+         SubClassOf(:Child :A) SubClassOf(:Sub :F0)
+         Declaration(Class(:Unrelated))",
+    );
+    for i in 0..1024 {
+        writeln!(
+            body,
+            "EquivalentClasses(:D{i} ObjectComplementOf(ObjectSomeValuesFrom(:r :F{i})))"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(&rows, &tight());
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("Child"), &class("D0")));
+    assert!(!out.taxonomy.is_subclass(&class("A"), &class("D1")));
+    assert!(!out.taxonomy.is_subclass(&class("Unrelated"), &class("D0")));
+}
+
+#[test]
 fn pure_complement_handles_bottom_property_clash_and_rejects_swrl() {
     let body = "SubClassOf(ObjectIntersectionOf(:A :B) ObjectSomeValuesFrom(owl:bottomObjectProperty owl:Thing))
          EquivalentClasses(:NotB ObjectComplementOf(:B))";
