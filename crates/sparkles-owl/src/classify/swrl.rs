@@ -37,6 +37,10 @@
 //! consistent), or exceeds the grounding or work budget causes the module to decline cleanly
 //! (`Ok(None)`), leaving the rule excluded rather than silently dropped.
 
+mod closure;
+#[cfg(test)]
+mod closure_tests;
+
 use super::certified::{Session, admit, sort};
 use super::dtcheck::range::{
     Defs, Fail as DtFail, MembershipDefs, RangeBuild, RangeCheck, Ranges, Rid, map_backing_bytes,
@@ -58,6 +62,8 @@ use std::sync::Arc;
 
 /// Maximum work units spent scanning, joining, and comparing within one call.
 const SWRL_WORK_BUDGET: usize = 1 << 24;
+/// Maximum number of individual fact and join steps between stop checks.
+const SWRL_POLL_STEP: usize = 32;
 /// Maximum forward-chaining iterations before handing off to exact grounding / bounds.
 const MAX_FC_ROUNDS: usize = 32;
 /// Maximum ground assertions emitted by forward chaining across all rounds.
@@ -110,7 +116,7 @@ impl Scratch<'_> {
     fn spend(&self, n: usize) -> Result<bool, Error> {
         let before = self.work.get();
         let now = self.charge(n);
-        if before / RANGE_POLL_STEP != now / RANGE_POLL_STEP {
+        if before / SWRL_POLL_STEP != now / SWRL_POLL_STEP {
             poll(self.limits)?;
         }
         Ok(now <= SWRL_WORK_BUDGET)
@@ -4054,7 +4060,7 @@ fn literal_bytes(l: &Literal) -> usize {
 struct Facts<'a, 'm> {
     inds: &'a [NamedIndividual],
     ind_idx: FxHashMap<&'a str, usize>,
-    /// Entailed named class IRIs for each named individual index (sorted).
+    /// Sorted entailed class IRIs, stored only at equality representatives.
     types: Vec<Vec<String>>,
     /// Entailed named class IRIs as a fast set per individual.
     type_sets: Vec<FxHashSet<String>>,
@@ -4063,16 +4069,15 @@ struct Facts<'a, 'm> {
     /// class appeared at least twice in the same `DisjointClasses` / `DisjointUnion` (or
     /// binary complement/bottom-intersection) group.
     disjoint_class_groups: FxHashMap<String, Vec<(u32, bool)>>,
-    /// Union-find parent array for entailed `SameIndividual` classes.
+    /// Flattened equality classes. The lowest named index wins any merge.
     same_parent: Vec<usize>,
     /// Inverted index for `DifferentIndividuals` groups on canonical representatives
     /// (built after final equality unions): `diff_ind_groups[rep]` holds sorted group IDs.
     diff_ind_groups: Vec<Vec<u32>>,
-    /// Entailed object property edges: `prop_iri -> sorted Vec<(subj_idx, obj_idx)>`.
-    obj_edges: BTreeMap<String, Vec<(usize, usize)>>,
-    obj_edge_sets: FxHashMap<String, FxHashSet<(usize, usize)>>,
-    /// Entailed data property edges: `dp_iri -> Vec<(subj_idx, Literal)>`.
-    data_edges: BTreeMap<String, Vec<(usize, Literal)>>,
+    objects: closure::Objects<'m>,
+    data_edges: closure::Data,
+    /// One named witness per equality class for joins and exact grounding.
+    representatives: Vec<usize>,
     /// Functional data properties declared in the ontology.
     functional_dp: FxHashSet<String>,
     /// Object property domains & ranges (named classes only, for sound candidate pruning).
@@ -4088,31 +4093,8 @@ struct Facts<'a, 'm> {
 }
 
 impl<'a, 'm> Facts<'a, 'm> {
-    fn find(&self, mut x: usize) -> usize {
-        while self.same_parent[x] != x {
-            x = self.same_parent[x];
-        }
-        x
-    }
-
-    fn union(parent: &mut [usize], a: usize, b: usize) -> bool {
-        let mut ra = a;
-        while parent[ra] != ra {
-            ra = parent[ra];
-        }
-        let mut rb = b;
-        while parent[rb] != rb {
-            rb = parent[rb];
-        }
-        if ra == rb {
-            return false;
-        }
-        if ra < rb {
-            parent[rb] = ra;
-        } else {
-            parent[ra] = rb;
-        }
-        true
+    fn find(&self, x: usize) -> usize {
+        self.same_parent[x]
     }
 
     fn same(&self, a: usize, b: usize) -> bool {
@@ -4235,12 +4217,12 @@ impl<'a, 'm> Facts<'a, 'm> {
         }
         // Any disjoint pair of entailed named classes proves `a != b` in every model.
         if !self.disjoint_class_groups.is_empty() {
-            for ca in &self.types[a] {
+            for ca in &self.types[ra] {
                 if !s.spend(1)? {
                     return Ok(None);
                 }
                 if let Some(pa) = self.disjoint_class_groups.get(ca.as_str()) {
-                    for cb in &self.types[b] {
+                    for cb in &self.types[rb] {
                         if !s.spend(1)? {
                             return Ok(None);
                         }
@@ -4268,7 +4250,7 @@ impl<'a, 'm> Facts<'a, 'm> {
             return Ok(Some(true));
         }
         if let Some(pc) = self.disjoint_class_groups.get(cls_iri) {
-            for ca in &self.types[a] {
+            for ca in &self.types[self.find(a)] {
                 if !s.spend(1)? {
                     return Ok(None);
                 }
@@ -4300,7 +4282,8 @@ impl<'a, 'm> Facts<'a, 'm> {
         }
         match ce {
             C::Class(c) => Ok(Some(
-                c.as_str() == crate::vocab::OWL_THING || self.type_sets[a].contains(c.as_str()),
+                c.as_str() == crate::vocab::OWL_THING
+                    || self.type_sets[self.find(a)].contains(c.as_str()),
             )),
             C::ObjectIntersectionOf(cs) => {
                 for c in cs {
@@ -4346,74 +4329,27 @@ impl<'a, 'm> Facts<'a, 'm> {
                     .is_some_and(|&b| self.has_obj_edge(p, a, b)),
             )),
             C::DataHasValue(dp, lit) => self.has_data_edge(dp.as_str(), a, lit, s),
-            C::ObjectSomeValuesFrom(p, f) => match p {
-                ObjectPropertyExpression::Property(op) => {
-                    if op.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY {
-                        for b in 0..self.inds.len() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            let Some(h) = self.has_class_expr(b, f, s)? else {
-                                return Ok(None);
-                            };
-                            if h {
-                                return Ok(Some(true));
-                            }
-                        }
-                        return Ok(Some(false));
+            C::ObjectSomeValuesFrom(p, f) => {
+                let targets = if p.named().as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY {
+                    &self.representatives[..]
+                } else {
+                    self.objects.targets(p, self.find(a))
+                };
+                for &b in targets {
+                    if !s.spend(1)? {
+                        return Ok(None);
                     }
-                    if let Some(edges) = self.obj_edges.get(op.as_str()) {
-                        let start = edges.partition_point(|&(u, _)| u < a);
-                        for &(u, v) in &edges[start..] {
-                            if u != a {
-                                break;
-                            }
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            let Some(h) = self.has_class_expr(v, f, s)? else {
-                                return Ok(None);
-                            };
-                            if h {
-                                return Ok(Some(true));
-                            }
-                        }
+                    if b >= self.inds.len() {
+                        continue;
                     }
-                    Ok(Some(false))
+                    match self.has_class_expr(b, f, s)? {
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                        None => return Ok(None),
+                    }
                 }
-                ObjectPropertyExpression::InverseOf(op) => {
-                    if op.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY {
-                        for b in 0..self.inds.len() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            let Some(h) = self.has_class_expr(b, f, s)? else {
-                                return Ok(None);
-                            };
-                            if h {
-                                return Ok(Some(true));
-                            }
-                        }
-                        return Ok(Some(false));
-                    }
-                    if let Some(edges) = self.obj_edges.get(op.as_str()) {
-                        for &(u, v) in edges {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            if v == a {
-                                let Some(h) = self.has_class_expr(u, f, s)? else {
-                                    return Ok(None);
-                                };
-                                if h {
-                                    return Ok(Some(true));
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(false))
-                }
-            },
+                Ok(Some(false))
+            }
             C::ObjectComplementOf(inner) => match inner.as_ref() {
                 C::Class(c) => self.ind_disjoint_from_class(a, c.as_str(), s),
                 C::ObjectOneOf(is) => {
@@ -4444,30 +4380,21 @@ impl<'a, 'm> Facts<'a, 'm> {
     }
 
     fn has_obj_edge(&self, p: &ObjectPropertyExpression, a: usize, b: usize) -> bool {
-        match p {
-            ObjectPropertyExpression::Property(op) => {
-                if op.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY {
-                    return true;
-                }
-                if op.as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY {
-                    return false;
-                }
-                self.obj_edge_sets
-                    .get(op.as_str())
-                    .is_some_and(|s| s.contains(&(a, b)))
-            }
-            ObjectPropertyExpression::InverseOf(op) => {
-                if op.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY {
-                    return true;
-                }
-                if op.as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY {
-                    return false;
-                }
-                self.obj_edge_sets
-                    .get(op.as_str())
-                    .is_some_and(|s| s.contains(&(b, a)))
-            }
+        match p.named().as_str() {
+            crate::vocab::OWL_TOP_OBJECT_PROPERTY => true,
+            crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY => false,
+            _ => self.objects.contains(p, self.find(a), self.find(b)),
         }
+    }
+
+    fn data_for(&self, dp: &str, a: usize) -> &[(usize, Literal)] {
+        let Some(edges) = self.data_edges.get(dp) else {
+            return &[];
+        };
+        let rep = self.find(a);
+        let start = edges.partition_point(|(u, _)| *u < rep);
+        let end = edges.partition_point(|(u, _)| *u <= rep);
+        &edges[start..end]
     }
 
     fn has_data_edge(
@@ -4477,14 +4404,16 @@ impl<'a, 'm> Facts<'a, 'm> {
         lit: &Literal,
         s: &Scratch<'_>,
     ) -> Result<Option<bool>, Error> {
-        if let Some(edges) = self.data_edges.get(dp) {
-            for (u, l) in edges {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
-                if *u == a && builtins::metered_eq(l, lit, s)? == Some(true) {
-                    return Ok(Some(true));
-                }
+        for (_, l) in self.data_for(dp, a) {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let eq = builtins::metered_eq(l, lit, s)?;
+            if s.work.get() > SWRL_WORK_BUDGET {
+                return Ok(None);
+            }
+            if eq == Some(true) {
+                return Ok(Some(true));
             }
         }
         Ok(Some(false))
@@ -4496,74 +4425,119 @@ impl<'a, 'm> Facts<'a, 'm> {
         axioms: &[&K],
         s: &Scratch<'m>,
     ) -> Result<Option<Self>, Error> {
-        let n = inds.len();
+        work_result(Self::build_checked(inds, sat, axioms, s))
+    }
+
+    fn build_checked(
+        inds: &'a [NamedIndividual],
+        sat: &Saturation,
+        axioms: &[&K],
+        s: &Scratch<'m>,
+    ) -> Result<Self, WorkStop> {
         let mut kept_held = Held::new(s.meter);
         let mut build_held = Held::new(s.meter);
-
+        let mut ind_idx = FxHashMap::default();
+        for (i, ind) in inds.iter().enumerate() {
+            s.tick(1)?;
+            kept_held.insert_map_with(&mut ind_idx, 0, s.limits, || (ind.as_str(), i))?;
+        }
+        // Blank node labels have their own namespace and never enter ind_idx.
+        let mut anon = FxHashMap::default();
+        for &ax in axioms {
+            s.tick(1)?;
+            let mut register = |i: &Individual| -> Result<(), WorkStop> {
+                s.tick(1)?;
+                if let Individual::Anonymous(id) = i
+                    && !anon.contains_key(id.label())
+                {
+                    let next = inds.len() + anon.len();
+                    build_held.insert_map_with(&mut anon, id.label().len(), s.limits, || {
+                        (id.label().to_owned(), next)
+                    })?;
+                }
+                Ok(())
+            };
+            match ax {
+                K::SameIndividual(is) => {
+                    for i in is {
+                        register(i)?;
+                    }
+                }
+                K::DifferentIndividuals(is) => {
+                    for i in is {
+                        register(i)?;
+                    }
+                }
+                K::ObjectPropertyAssertion(_, a, b) => {
+                    register(a)?;
+                    register(b)?;
+                }
+                K::DataPropertyAssertion(_, a, _) | K::ClassAssertion(_, a) => register(a)?,
+                _ => {}
+            }
+        }
+        let index = |i: &Individual| match i {
+            Individual::Named(id) => ind_idx.get(id.as_str()).copied(),
+            Individual::Anonymous(id) => anon.get(id.label()).copied(),
+        };
+        let n = inds.len() + anon.len();
         kept_held.grow(
             n.saturating_mul(
-                size_of::<(&str, usize)>()
-                    + 16
-                    + size_of::<Vec<String>>()
-                    + size_of::<FxHashSet<String>>()
-                    + size_of::<usize>(),
+                size_of::<Vec<String>>() + size_of::<FxHashSet<String>>() + size_of::<usize>(),
             ),
             s.limits,
         )?;
-
-        let mut ind_idx: FxHashMap<&'a str, usize> = FxHashMap::default();
-        for (i, ind) in inds.iter().enumerate() {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            ind_idx.insert(ind.as_str(), i);
+        let mut types: Vec<Vec<String>> = Vec::with_capacity(n);
+        let mut type_sets: Vec<FxHashSet<String>> = Vec::with_capacity(n);
+        let mut same_parent = Vec::with_capacity(n);
+        for i in 0..n {
+            s.tick(1)?;
+            types.push(Vec::new());
+            type_sets.push(FxHashSet::default());
+            same_parent.push(i);
         }
-        let mut types: Vec<Vec<String>> = vec![Vec::new(); n];
-        let mut type_sets: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n];
-        let mut failed: Option<Error> = None;
-        let mut over = false;
+        let mut status = Ok(());
+        let mut visit_held = Held::new(s.meter);
+        // visit_realization borrows the IRIs. Its unsplit buffers hold only
+        // top names and one context's named subsumers (classes plus Thing).
+        // Include growth overlap without charging copies of individual names.
+        let visit_bytes = if let Some(split) = &sat.split_answer {
+            split.visit_realization_scratch_bytes()
+        } else {
+            sat.interner
+                .classes
+                .len()
+                .saturating_add(1)
+                .max(4)
+                .saturating_mul(3 * (size_of::<&str>() + size_of::<Ex>()))
+        };
+        visit_held.grow(visit_bytes, s.limits)?;
         let _ = sat.visit_realization(&mut |ind, classes| {
-            let Some(&i) = ind_idx.get(ind) else {
-                return true;
-            };
-            for c in classes {
-                match s.spend(1) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        over = true;
-                        return false;
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        return false;
+            status = (|| -> Result<(), WorkStop> {
+                s.tick(1)?;
+                if let Some(&i) = ind_idx.get(ind) {
+                    for c in classes {
+                        s.tick(1)?;
+                        if !type_sets[i].contains(c) {
+                            kept_held.insert_set_with(
+                                &mut type_sets[i],
+                                c.len(),
+                                s.limits,
+                                || c.to_owned(),
+                            )?;
+                            kept_held
+                                .push_with(&mut types[i], c.len(), s.limits, || c.to_owned())?;
+                        }
                     }
                 }
-                if !type_sets[i].contains(c)
-                    && let Err(e) = kept_held
-                        .insert_set_with(&mut type_sets[i], c.len(), s.limits, || c.to_owned())
-                        .and_then(|()| {
-                            kept_held.push_with(&mut types[i], c.len(), s.limits, || c.to_owned())
-                        })
-                {
-                    failed = Some(e);
-                    return false;
-                }
-            }
-            true
+                Ok(())
+            })();
+            status.is_ok()
         });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        if over {
-            return Ok(None);
-        }
-        for ts in &mut types {
-            ts.sort_unstable();
-        }
-
+        status?;
+        drop(visit_held);
         let mut disjoint_class_groups: FxHashMap<String, Vec<(u32, bool)>> = FxHashMap::default();
         let mut next_class_gid: u32 = 0;
-        let mut same_parent: Vec<usize> = (0..n).collect();
         let mut raw_diff_groups: Vec<Vec<usize>> = Vec::new();
         let mut raw_obj: Vec<(ObjectPropertyExpression, usize, usize)> = Vec::new();
         let mut raw_data: Vec<(String, usize, Literal)> = Vec::new();
@@ -4584,15 +4558,26 @@ impl<'a, 'm> Facts<'a, 'm> {
         let mut class_has_self: Vec<(String, ObjectPropertyExpression)> = Vec::new();
         let mut def_map: FxHashMap<Datatype, Arc<DataRange>> = FxHashMap::default();
 
+        let add_domain = |map: &mut FxHashMap<String, Vec<String>>,
+                          p: &str,
+                          c: &str,
+                          kept: &mut Held<'_>|
+         -> Result<(), Error> {
+            if !map.contains_key(p) {
+                kept.insert_map_with(map, p.len(), s.limits, || (p.to_owned(), Vec::new()))?;
+            }
+            kept.push_with(map.get_mut(p).unwrap(), c.len(), s.limits, || c.to_owned())
+        };
+
         let add_class_disjoint_group = |groups: &mut FxHashMap<String, Vec<(u32, bool)>>,
                                         next_gid: &mut u32,
                                         kept: &mut Held<'m>,
                                         members: &mut [&str]|
-         -> Result<Option<()>, Error> {
+         -> Result<(), WorkStop> {
             if members.len() < 2 {
-                return Ok(Some(()));
+                return Ok(());
             }
-            sort(members, s.limits)?;
+            dl_rules::sort_polled(members, &mut |n| s.tick(n))?;
             let gid = *next_gid;
             *next_gid = next_gid.checked_add(1).ok_or(Error::Memory {
                 used: usize::MAX,
@@ -4600,15 +4585,11 @@ impl<'a, 'm> Facts<'a, 'm> {
             })?;
             let mut i = 0usize;
             while i < members.len() {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
+                s.tick(1)?;
                 let cls = members[i];
                 let mut j = i + 1;
                 while j < members.len() && members[j] == cls {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
+                    s.tick(1)?;
                     j += 1;
                 }
                 let repeated = j - i >= 2;
@@ -4621,60 +4602,50 @@ impl<'a, 'm> Facts<'a, 'm> {
                 kept.push(list, (gid, repeated), s.limits)?;
                 i = j;
             }
-            Ok(Some(()))
+            Ok(())
         };
 
         for &ax in axioms {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
+            s.tick(1)?;
             match ax {
                 K::DatatypeDefinition(dt, dr) => {
                     if !crate::vocab::is_reserved(dt.as_str()) {
-                        let bytes = dt
-                            .as_str()
-                            .len()
-                            .saturating_add(dtcheck::range::data_range_bytes(dr))
-                            .saturating_add(size_of::<(Datatype, Arc<DataRange>)>() + 24);
-                        build_held.grow(bytes, s.limits)?;
-                        def_map.insert(dt.clone(), Arc::new(dr.clone()));
+                        let copy = s.copy_range(dr, &mut build_held)?;
+                        build_held.insert_map_with(
+                            &mut def_map,
+                            dt.as_str()
+                                .len()
+                                .saturating_add(size_of::<DataRange>() + 2 * size_of::<usize>()),
+                            s.limits,
+                            || (dt.clone(), Arc::new(copy)),
+                        )?;
                     }
                 }
                 K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
                     let mut tmp_held = Held::new(s.meter);
                     let mut named: Vec<&str> = Vec::new();
                     for c in cs {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
+                        s.tick(1)?;
                         if let C::Class(cls) = c {
                             tmp_held.push(&mut named, cls.as_str(), s.limits)?;
                         }
                     }
-                    if add_class_disjoint_group(
+                    add_class_disjoint_group(
                         &mut disjoint_class_groups,
                         &mut next_class_gid,
                         &mut kept_held,
                         &mut named,
-                    )?
-                    .is_none()
-                    {
-                        return Ok(None);
-                    }
+                    )?;
                 }
                 K::SubClassOf(C::Class(a), C::ObjectComplementOf(b)) => {
                     if let C::Class(b) = b.as_ref() {
                         let mut pair = [a.as_str(), b.as_str()];
-                        if add_class_disjoint_group(
+                        add_class_disjoint_group(
                             &mut disjoint_class_groups,
                             &mut next_class_gid,
                             &mut kept_held,
                             &mut pair,
-                        )?
-                        .is_none()
-                        {
-                            return Ok(None);
-                        }
+                        )?;
                     }
                 }
                 K::SubClassOf(C::ObjectIntersectionOf(cs), C::Class(bot))
@@ -4683,16 +4654,12 @@ impl<'a, 'm> Facts<'a, 'm> {
                     let mut it = cs.iter();
                     if let (Some(C::Class(a)), Some(C::Class(b))) = (it.next(), it.next()) {
                         let mut pair = [a.as_str(), b.as_str()];
-                        if add_class_disjoint_group(
+                        add_class_disjoint_group(
                             &mut disjoint_class_groups,
                             &mut next_class_gid,
                             &mut kept_held,
                             &mut pair,
-                        )?
-                        .is_none()
-                        {
-                            return Ok(None);
-                        }
+                        )?;
                     }
                 }
                 K::SubClassOf(C::Class(c), rhs) => {
@@ -4704,67 +4671,62 @@ impl<'a, 'm> Facts<'a, 'm> {
                         &mut class_data_val,
                         &mut class_has_self,
                         &mut build_held,
-                        s.limits,
+                        s,
                     )?;
                 }
                 K::EquivalentClasses(cs) => {
-                    let mut named_cls: Vec<&str> = Vec::new();
-                    let mut one_of_inds: Option<Vec<usize>> = None;
+                    let mut tmp = Held::new(s.meter);
+                    let mut named_cls = Vec::new();
+                    let mut one_of_inds = None;
                     for c in cs {
-                        match c {
-                            C::Class(k) => named_cls.push(k.as_str()),
-                            C::ObjectOneOf(is) => {
+                        s.tick(1)?;
+                        if let C::Class(k) = c {
+                            tmp.push(&mut named_cls, k.as_str(), s.limits)?;
+                        }
+                        let mut consider = |part: &C| -> Result<(), WorkStop> {
+                            s.tick(1)?;
+                            if let C::ObjectOneOf(is) = part {
                                 let mut ids = Vec::new();
-                                if is.iter().all(|i| match i {
-                                    Individual::Named(ni) => {
-                                        if let Some(&idx) = ind_idx.get(ni.as_str()) {
-                                            ids.push(idx);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    _ => false,
-                                }) {
-                                    one_of_inds = Some(ids);
+                                for i in is {
+                                    s.tick(1)?;
+                                    let Individual::Named(ni) = i else {
+                                        return Ok(());
+                                    };
+                                    let Some(&idx) = ind_idx.get(ni.as_str()) else {
+                                        return Ok(());
+                                    };
+                                    tmp.push(&mut ids, idx, s.limits)?;
                                 }
+                                one_of_inds = Some(ids);
                             }
-                            C::ObjectIntersectionOf(parts) => {
-                                for p in parts {
-                                    if let C::ObjectOneOf(is) = p {
-                                        let mut ids = Vec::new();
-                                        if is.iter().all(|i| match i {
-                                            Individual::Named(ni) => {
-                                                if let Some(&idx) = ind_idx.get(ni.as_str()) {
-                                                    ids.push(idx);
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            }
-                                            _ => false,
-                                        }) {
-                                            one_of_inds = Some(ids);
-                                        }
-                                    }
-                                }
+                            Ok(())
+                        };
+                        if let C::ObjectIntersectionOf(parts) = c {
+                            for p in parts {
+                                consider(p)?;
                             }
-                            _ => {}
+                        } else {
+                            consider(c)?;
                         }
                     }
                     if let Some(ids) = one_of_inds {
                         for cls in &named_cls {
-                            kept_held.grow(
-                                cls.len()
-                                    + ids.len().saturating_mul(size_of::<usize>())
-                                    + size_of::<(String, Vec<usize>)>()
-                                    + 16,
+                            s.tick(1)?;
+                            let mut copy = Vec::new();
+                            for &id in &ids {
+                                s.tick(1)?;
+                                kept_held.push(&mut copy, id, s.limits)?;
+                            }
+                            kept_held.insert_map_with(
+                                &mut one_of_equiv,
+                                cls.len(),
                                 s.limits,
+                                || ((*cls).to_owned(), copy),
                             )?;
-                            one_of_equiv.insert((*cls).to_owned(), ids.clone());
                         }
                     }
                     for cls in &named_cls {
+                        s.tick(1)?;
                         for other in cs {
                             collect_rhs_value_implications(
                                 cls,
@@ -4774,7 +4736,7 @@ impl<'a, 'm> Facts<'a, 'm> {
                                 &mut class_data_val,
                                 &mut class_has_self,
                                 &mut build_held,
-                                s.limits,
+                                s,
                             )?;
                         }
                     }
@@ -4782,13 +4744,12 @@ impl<'a, 'm> Facts<'a, 'm> {
                 K::SameIndividual(is) => {
                     let mut first: Option<usize> = None;
                     for i in is {
-                        if let Individual::Named(ni) = i
-                            && let Some(&idx) = ind_idx.get(ni.as_str())
-                        {
+                        s.tick(1)?;
+                        if let Some(idx) = index(i) {
                             match first {
                                 None => first = Some(idx),
                                 Some(f) => {
-                                    Self::union(&mut same_parent, f, idx);
+                                    closure::union(&mut same_parent, f, idx, s)?;
                                 }
                             }
                         }
@@ -4797,12 +4758,8 @@ impl<'a, 'm> Facts<'a, 'm> {
                 K::DifferentIndividuals(is) => {
                     let mut ids: Vec<usize> = Vec::new();
                     for i in is {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        if let Individual::Named(ni) = i
-                            && let Some(&idx) = ind_idx.get(ni.as_str())
-                        {
+                        s.tick(1)?;
+                        if let Some(idx) = index(i) {
                             build_held.push(&mut ids, idx, s.limits)?;
                         }
                     }
@@ -4810,16 +4767,30 @@ impl<'a, 'm> Facts<'a, 'm> {
                         build_held.push(&mut raw_diff_groups, ids, s.limits)?;
                     }
                 }
-                K::ObjectPropertyAssertion(p, Individual::Named(a), Individual::Named(b)) => {
-                    if let (Some(&ia), Some(&ib)) =
-                        (ind_idx.get(a.as_str()), ind_idx.get(b.as_str()))
-                    {
+                K::ObjectPropertyAssertion(p, a, b) => {
+                    if let (Some(ia), Some(ib)) = (index(a), index(b)) {
                         build_held.grow(p.named().as_str().len(), s.limits)?;
                         build_held.push(&mut raw_obj, (p.clone(), ia, ib), s.limits)?;
                     }
                 }
-                K::ClassAssertion(ce, Individual::Named(a)) => {
-                    if let Some(&ia) = ind_idx.get(a.as_str()) {
+                K::ClassAssertion(ce, a) => {
+                    if let Some(ia) = index(a) {
+                        if let C::Class(c) = ce
+                            && !type_sets[ia].contains(c.as_str())
+                        {
+                            kept_held.insert_set_with(
+                                &mut type_sets[ia],
+                                c.as_str().len(),
+                                s.limits,
+                                || c.as_str().to_owned(),
+                            )?;
+                            kept_held.push_with(
+                                &mut types[ia],
+                                c.as_str().len(),
+                                s.limits,
+                                || c.as_str().to_owned(),
+                            )?;
+                        }
                         let mut dummy_val = Vec::new();
                         let mut dummy_data = Vec::new();
                         let mut dummy_self = Vec::new();
@@ -4831,21 +4802,24 @@ impl<'a, 'm> Facts<'a, 'm> {
                             &mut dummy_data,
                             &mut dummy_self,
                             &mut build_held,
-                            s.limits,
+                            s,
                         )?;
                         for (_, p, ib) in dummy_val {
+                            s.tick(1)?;
                             build_held.push(&mut raw_obj, (p, ia, ib), s.limits)?;
                         }
                         for (_, dp, lit) in dummy_data {
+                            s.tick(1)?;
                             build_held.push(&mut raw_data, (dp, ia, lit), s.limits)?;
                         }
                         for (_, p) in dummy_self {
+                            s.tick(1)?;
                             build_held.push(&mut raw_obj, (p, ia, ia), s.limits)?;
                         }
                     }
                 }
-                K::DataPropertyAssertion(dp, Individual::Named(a), lit) => {
-                    if let Some(&ia) = ind_idx.get(a.as_str()) {
+                K::DataPropertyAssertion(dp, a, lit) => {
+                    if let Some(ia) = index(a) {
                         build_held.grow(dp.as_str().len() + literal_bytes(lit), s.limits)?;
                         build_held.push(
                             &mut raw_data,
@@ -4862,26 +4836,32 @@ impl<'a, 'm> Facts<'a, 'm> {
                     build_held.push(&mut sub_op, (a.clone(), b.clone()), s.limits)?;
                 }
                 K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), b) => {
-                    let chain_bytes: usize = ps
-                        .iter()
-                        .map(|p| size_of::<ObjectPropertyExpression>() + p.named().as_str().len())
-                        .sum();
-                    build_held.grow(chain_bytes + b.named().as_str().len(), s.limits)?;
-                    build_held.push(&mut chains, (ps.clone(), b.clone()), s.limits)?;
+                    let mut chain = Vec::new();
+                    for step in ps {
+                        s.tick(1)?;
+                        build_held.push_with(
+                            &mut chain,
+                            step.named().as_str().len(),
+                            s.limits,
+                            || step.clone(),
+                        )?;
+                    }
+                    build_held.push_with(
+                        &mut chains,
+                        b.named().as_str().len(),
+                        s.limits,
+                        || (chain, b.clone()),
+                    )?;
                 }
                 K::EquivalentObjectProperties(ps) => {
-                    let ps: Vec<_> = ps.iter().cloned().collect();
-                    for i in 0..ps.len() {
-                        let next = (i + 1) % ps.len();
-                        if i != next {
-                            build_held.grow(
-                                ps[i].named().as_str().len() + ps[next].named().as_str().len(),
-                                s.limits,
-                            )?;
-                            build_held.push(
+                    if ps.len() > 1 {
+                        for (a, b) in ps.iter().zip(ps.iter().cycle().skip(1)) {
+                            s.tick(1)?;
+                            build_held.push_with(
                                 &mut sub_op,
-                                (ps[i].clone(), ps[next].clone()),
+                                a.named().as_str().len() + b.named().as_str().len(),
                                 s.limits,
+                                || (a.clone(), b.clone()),
                             )?;
                         }
                     }
@@ -4913,30 +4893,10 @@ impl<'a, 'm> Facts<'a, 'm> {
                     build_held.push(&mut inv_functional_op, p.clone(), s.limits)?;
                 }
                 K::ObjectPropertyDomain(ObjectPropertyExpression::Property(p), C::Class(c)) => {
-                    if !op_domains.contains_key(p.as_str()) {
-                        kept_held.grow(
-                            p.as_str().len() + size_of::<(String, Vec<String>)>() + 16,
-                            s.limits,
-                        )?;
-                    }
-                    kept_held.grow(c.as_str().len() + size_of::<String>(), s.limits)?;
-                    op_domains
-                        .entry(p.as_str().to_owned())
-                        .or_default()
-                        .push(c.as_str().to_owned());
+                    add_domain(&mut op_domains, p.as_str(), c.as_str(), &mut kept_held)?;
                 }
                 K::ObjectPropertyRange(ObjectPropertyExpression::Property(p), C::Class(c)) => {
-                    if !op_ranges.contains_key(p.as_str()) {
-                        kept_held.grow(
-                            p.as_str().len() + size_of::<(String, Vec<String>)>() + 16,
-                            s.limits,
-                        )?;
-                    }
-                    kept_held.grow(c.as_str().len() + size_of::<String>(), s.limits)?;
-                    op_ranges
-                        .entry(p.as_str().to_owned())
-                        .or_default()
-                        .push(c.as_str().to_owned());
+                    add_domain(&mut op_ranges, p.as_str(), c.as_str(), &mut kept_held)?;
                 }
                 K::SubDataPropertyOf(a, b) => {
                     build_held.grow(a.as_str().len() + b.as_str().len(), s.limits)?;
@@ -4947,37 +4907,30 @@ impl<'a, 'm> Facts<'a, 'm> {
                     )?;
                 }
                 K::EquivalentDataProperties(ps) => {
-                    let ps: Vec<_> = ps.iter().map(|p| p.as_str().to_owned()).collect();
-                    for i in 0..ps.len() {
-                        let next = (i + 1) % ps.len();
-                        if i != next {
-                            build_held.grow(ps[i].len() + ps[next].len(), s.limits)?;
-                            build_held.push(
+                    if ps.len() > 1 {
+                        for (a, b) in ps.iter().zip(ps.iter().cycle().skip(1)) {
+                            s.tick(1)?;
+                            build_held.push_with(
                                 &mut sub_dp,
-                                (ps[i].clone(), ps[next].clone()),
+                                a.as_str().len() + b.as_str().len(),
                                 s.limits,
+                                || (a.as_str().to_owned(), b.as_str().to_owned()),
                             )?;
                         }
                     }
                 }
                 K::FunctionalDataProperty(dp) => {
                     if !functional_dp.contains(dp.as_str()) {
-                        kept_held.grow(dp.as_str().len() + size_of::<String>() + 16, s.limits)?;
-                        functional_dp.insert(dp.as_str().to_owned());
+                        kept_held.insert_set_with(
+                            &mut functional_dp,
+                            dp.as_str().len(),
+                            s.limits,
+                            || dp.as_str().to_owned(),
+                        )?;
                     }
                 }
                 K::DataPropertyDomain(dp, C::Class(c)) => {
-                    if !dp_domains.contains_key(dp.as_str()) {
-                        kept_held.grow(
-                            dp.as_str().len() + size_of::<(String, Vec<String>)>() + 16,
-                            s.limits,
-                        )?;
-                    }
-                    kept_held.grow(c.as_str().len() + size_of::<String>(), s.limits)?;
-                    dp_domains
-                        .entry(dp.as_str().to_owned())
-                        .or_default()
-                        .push(c.as_str().to_owned());
+                    add_domain(&mut dp_domains, dp.as_str(), c.as_str(), &mut kept_held)?;
                 }
                 _ => {}
             }
@@ -4985,10 +4938,9 @@ impl<'a, 'm> Facts<'a, 'm> {
 
         // Propagate class-implied ObjectHasValue / DataHasValue / ObjectHasSelf to entailed instances.
         for (cls, p, b) in class_has_val {
+            s.tick(1)?;
             for (i, set) in type_sets.iter().enumerate() {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
+                s.tick(1)?;
                 if set.contains(&cls) {
                     build_held.grow(p.named().as_str().len(), s.limits)?;
                     build_held.push(&mut raw_obj, (p.clone(), i, b), s.limits)?;
@@ -4996,10 +4948,9 @@ impl<'a, 'm> Facts<'a, 'm> {
             }
         }
         for (cls, dp, lit) in class_data_val {
+            s.tick(1)?;
             for (i, set) in type_sets.iter().enumerate() {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
+                s.tick(1)?;
                 if set.contains(&cls) {
                     build_held.grow(dp.len() + literal_bytes(&lit), s.limits)?;
                     build_held.push(&mut raw_data, (dp.clone(), i, lit.clone()), s.limits)?;
@@ -5007,10 +4958,9 @@ impl<'a, 'm> Facts<'a, 'm> {
             }
         }
         for (cls, p) in class_has_self {
+            s.tick(1)?;
             for (i, set) in type_sets.iter().enumerate() {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
+                s.tick(1)?;
                 if set.contains(&cls) {
                     build_held.grow(p.named().as_str().len(), s.limits)?;
                     build_held.push(&mut raw_obj, (p.clone(), i, i), s.limits)?;
@@ -5018,394 +4968,55 @@ impl<'a, 'm> Facts<'a, 'm> {
             }
         }
         for p in &reflexive_op {
+            s.tick(1)?;
             for i in 0..n {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
+                s.tick(1)?;
                 build_held.grow(p.named().as_str().len(), s.limits)?;
                 build_held.push(&mut raw_obj, (p.clone(), i, i), s.limits)?;
             }
         }
 
-        // Close object property edges under hierarchy, inverses, transitivity, chains, SameIndividual & functionality.
-        let mut obj_edge_sets: FxHashMap<String, FxHashSet<(usize, usize)>> = FxHashMap::default();
-        let insert_ope = |sets: &mut FxHashMap<String, FxHashSet<(usize, usize)>>,
-                          kept: &mut Held<'m>,
-                          p: &ObjectPropertyExpression,
-                          a: usize,
-                          b: usize|
-         -> Result<bool, Error> {
-            let (name, edge) = match p {
-                ObjectPropertyExpression::Property(op) => (op.as_str(), (a, b)),
-                ObjectPropertyExpression::InverseOf(op) => (op.as_str(), (b, a)),
-            };
-            if !sets.contains_key(name) {
-                kept.grow(
-                    name.len() + size_of::<(String, FxHashSet<(usize, usize)>)>() + 24,
-                    s.limits,
-                )?;
-                sets.insert(name.to_owned(), FxHashSet::default());
+        let mut objects = closure::Objects::new(s.meter);
+        objects.close(
+            &mut same_parent,
+            &raw_obj,
+            &sub_op,
+            &transitive_op,
+            &chains,
+            &functional_op,
+            &inv_functional_op,
+            s,
+        )?;
+        let data_map = closure::data(
+            &raw_data,
+            &sub_dp,
+            &same_parent,
+            inds.len(),
+            &mut kept_held,
+            s,
+        )?;
+        let mut representatives = Vec::new();
+        for (id, &rep) in same_parent.iter().enumerate() {
+            s.tick(1)?;
+            if id == rep {
+                if id < inds.len() {
+                    kept_held.push(&mut representatives, id, s.limits)?;
+                }
+                continue;
             }
-            let set = sets.get_mut(name).expect("inserted above");
-            if set.contains(&edge) {
-                Ok(false)
-            } else {
-                kept.grow(size_of::<(usize, usize)>() + 16, s.limits)?;
-                set.insert(edge);
-                Ok(true)
+            for c in std::mem::take(&mut types[id]) {
+                s.tick(1)?;
+                if !type_sets[rep].contains(&c) {
+                    kept_held
+                        .insert_set_with(&mut type_sets[rep], c.len(), s.limits, || c.clone())?;
+                    kept_held.push(&mut types[rep], c, s.limits)?;
+                }
             }
-        };
-        for (p, a, b) in raw_obj {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            insert_ope(&mut obj_edge_sets, &mut kept_held, &p, a, b)?;
+            type_sets[id].clear();
         }
-
-        let mut changed = true;
-        let mut rounds = 0usize;
-        while changed && rounds < 32 {
-            changed = false;
-            rounds += 1;
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            // SameIndividual propagation across object edges
-            let mut same_classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-            for i in 0..n {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
-                let mut r = i;
-                while same_parent[r] != r {
-                    r = same_parent[r];
-                }
-                same_classes.entry(r).or_default().push(i);
-            }
-            if same_classes.values().any(|g| g.len() > 1) {
-                let mut extra_held = Held::new(s.meter);
-                let mut extra: Vec<(String, usize, usize)> = Vec::new();
-                for (p, set) in &obj_edge_sets {
-                    for &(a, b) in set {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        let mut ra = a;
-                        while same_parent[ra] != ra {
-                            ra = same_parent[ra];
-                        }
-                        let mut rb = b;
-                        while same_parent[rb] != rb {
-                            rb = same_parent[rb];
-                        }
-                        for &a2 in &same_classes[&ra] {
-                            for &b2 in &same_classes[&rb] {
-                                if !s.spend(1)? {
-                                    return Ok(None);
-                                }
-                                if !set.contains(&(a2, b2)) {
-                                    extra_held.grow(p.len(), s.limits)?;
-                                    extra_held.push(&mut extra, (p.clone(), a2, b2), s.limits)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                for (p, a, b) in extra {
-                    let set = obj_edge_sets.entry(p).or_default();
-                    if !set.contains(&(a, b)) {
-                        kept_held.grow(size_of::<(usize, usize)>() + 16, s.limits)?;
-                        set.insert((a, b));
-                        changed = true;
-                    }
-                }
-            }
-            // SubObjectPropertyOf / Inverse / Symmetric
-            {
-                let mut extra_held = Held::new(s.meter);
-                let mut extra_ope: Vec<(ObjectPropertyExpression, usize, usize)> = Vec::new();
-                for (sub, sup) in &sub_op {
-                    let pairs = ope_pairs(&obj_edge_sets, sub);
-                    extra_held.grow(vec_bytes(&pairs), s.limits)?;
-                    for (a, b) in pairs {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        extra_held.grow(sup.named().as_str().len(), s.limits)?;
-                        extra_held.push(&mut extra_ope, (sup.clone(), a, b), s.limits)?;
-                    }
-                }
-                for (p, a, b) in extra_ope {
-                    changed |= insert_ope(&mut obj_edge_sets, &mut kept_held, &p, a, b)?;
-                }
-            }
-            // TransitiveObjectProperty
-            {
-                let mut extra_held = Held::new(s.meter);
-                let mut extra_tr: Vec<(ObjectPropertyExpression, usize, usize)> = Vec::new();
-                for p in &transitive_op {
-                    let pairs = ope_pairs(&obj_edge_sets, p);
-                    extra_held.grow(vec_bytes(&pairs), s.limits)?;
-                    for &(a, b) in &pairs {
-                        for &(c, d) in &pairs {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            if b == c {
-                                extra_held.grow(p.named().as_str().len(), s.limits)?;
-                                extra_held.push(&mut extra_tr, (p.clone(), a, d), s.limits)?;
-                            }
-                        }
-                    }
-                }
-                for (p, a, b) in extra_tr {
-                    changed |= insert_ope(&mut obj_edge_sets, &mut kept_held, &p, a, b)?;
-                }
-            }
-            // Property chains
-            {
-                let mut extra_held = Held::new(s.meter);
-                let mut extra_ch: Vec<(ObjectPropertyExpression, usize, usize)> = Vec::new();
-                for (chain, sup) in &chains {
-                    if chain.is_empty() {
-                        continue;
-                    }
-                    let mut cur = ope_pairs(&obj_edge_sets, &chain[0]);
-                    extra_held.grow(vec_bytes(&cur), s.limits)?;
-                    for step in &chain[1..] {
-                        let next_pairs = ope_pairs(&obj_edge_sets, step);
-                        extra_held.grow(vec_bytes(&next_pairs), s.limits)?;
-                        let mut joined = Vec::new();
-                        for &(a, b) in &cur {
-                            for &(c, d) in &next_pairs {
-                                if !s.spend(1)? {
-                                    return Ok(None);
-                                }
-                                if b == c {
-                                    extra_held.push(&mut joined, (a, d), s.limits)?;
-                                }
-                            }
-                        }
-                        joined.sort_unstable();
-                        joined.dedup();
-                        cur = joined;
-                        if cur.is_empty() {
-                            break;
-                        }
-                    }
-                    for (a, b) in cur {
-                        extra_held.grow(sup.named().as_str().len(), s.limits)?;
-                        extra_held.push(&mut extra_ch, (sup.clone(), a, b), s.limits)?;
-                    }
-                }
-                for (p, a, b) in extra_ch {
-                    changed |= insert_ope(&mut obj_edge_sets, &mut kept_held, &p, a, b)?;
-                }
-            }
-            // Functional / InverseFunctional object properties merge targets/sources
-            for p in &functional_op {
-                let pairs = ope_pairs(&obj_edge_sets, p);
-                let mut first_target: FxHashMap<usize, usize> = FxHashMap::default();
-                for (a, b) in pairs {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if let Some(&prev) = first_target.get(&a) {
-                        changed |= Self::union(&mut same_parent, prev, b);
-                    } else {
-                        first_target.insert(a, b);
-                    }
-                }
-            }
-            for p in &inv_functional_op {
-                let pairs = ope_pairs(&obj_edge_sets, p);
-                let mut first_source: FxHashMap<usize, usize> = FxHashMap::default();
-                for (a, b) in pairs {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if let Some(&prev) = first_source.get(&b) {
-                        changed |= Self::union(&mut same_parent, prev, a);
-                    } else {
-                        first_source.insert(b, a);
-                    }
-                }
-            }
-        }
-
-        let mut obj_edges: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-        for (p, set) in &obj_edge_sets {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            kept_held.grow(
-                p.len()
-                    + set.len().saturating_mul(size_of::<(usize, usize)>())
-                    + size_of::<(String, Vec<(usize, usize)>)>()
-                    + 64,
-                s.limits,
-            )?;
-            let mut v: Vec<(usize, usize)> = set.iter().copied().collect();
-            v.sort_unstable();
-            obj_edges.insert(p.clone(), v);
-        }
-
-        // Data property closure under SameIndividual and SubDataPropertyOf
-        let mut data_map: BTreeMap<String, Vec<(usize, Literal)>> = BTreeMap::new();
-        for (dp, a, l) in raw_data {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            if !data_map.contains_key(&dp) {
-                kept_held.grow(
-                    dp.len() + size_of::<(String, Vec<(usize, Literal)>)>() + 64,
-                    s.limits,
-                )?;
-            }
-            kept_held.grow(size_of::<(usize, Literal)>() + literal_bytes(&l), s.limits)?;
-            data_map.entry(dp).or_default().push((a, l));
-        }
-        let mut dp_changed = true;
-        let mut dp_rounds = 0usize;
-        while dp_changed && dp_rounds < 16 {
-            dp_changed = false;
-            dp_rounds += 1;
-            let mut extra_held = Held::new(s.meter);
-            let mut extra = Vec::new();
-            for (sub, sup) in &sub_dp {
-                if let Some(entries) = data_map.get(sub) {
-                    for (a, l) in entries {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        extra_held.grow(sup.len() + literal_bytes(l), s.limits)?;
-                        extra_held.push(&mut extra, (sup.clone(), *a, l.clone()), s.limits)?;
-                    }
-                }
-            }
-            for (dp, a, l) in extra {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
-                if !data_map.contains_key(&dp) {
-                    kept_held.grow(
-                        dp.len() + size_of::<(String, Vec<(usize, Literal)>)>() + 64,
-                        s.limits,
-                    )?;
-                }
-                let vec = data_map.entry(dp).or_default();
-                let mut dup = false;
-                for (u, x) in vec.iter() {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if *u == a && x == &l {
-                        dup = true;
-                        break;
-                    }
-                }
-                if !dup {
-                    kept_held.grow(size_of::<(usize, Literal)>() + literal_bytes(&l), s.limits)?;
-                    vec.push((a, l));
-                    dp_changed = true;
-                }
-            }
-        }
-        // Propagate SameIndividual across data edges
-        let mut same_groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for i in 0..n {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            let mut r = i;
-            while same_parent[r] != r {
-                r = same_parent[r];
-            }
-            same_groups.entry(r).or_default().push(i);
-        }
-        if same_groups.values().any(|g| g.len() > 1) {
-            // Propagate entailed named types across final equality aliases.
-            for g in same_groups.values() {
-                if g.len() <= 1 {
-                    continue;
-                }
-                let mut merged_held = Held::new(s.meter);
-                let mut merged: Vec<String> = Vec::new();
-                for &u in g {
-                    for c in &types[u] {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        merged_held.grow(c.len(), s.limits)?;
-                        merged_held.push(&mut merged, c.clone(), s.limits)?;
-                    }
-                }
-                sort(&mut merged, s.limits)?;
-                merged.dedup();
-                for &u in g {
-                    let mut grew = false;
-                    for c in &merged {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        if !type_sets[u].contains(c.as_str()) {
-                            kept_held.insert_set_with(
-                                &mut type_sets[u],
-                                c.len(),
-                                s.limits,
-                                || c.clone(),
-                            )?;
-                            kept_held.grow(c.len(), s.limits)?;
-                            kept_held.push(&mut types[u], c.clone(), s.limits)?;
-                            grew = true;
-                        }
-                    }
-                    if grew {
-                        sort(&mut types[u], s.limits)?;
-                    }
-                }
-            }
-            for vec in data_map.values_mut() {
-                let mut snap_held = Held::new(s.meter);
-                let snap_bytes: usize = vec
-                    .iter()
-                    .map(|(_, l)| size_of::<(usize, Literal)>() + literal_bytes(l))
-                    .sum();
-                snap_held.grow(snap_bytes, s.limits)?;
-                let snapshot = vec.clone();
-                for (a, l) in snapshot {
-                    let mut r = a;
-                    while same_parent[r] != r {
-                        r = same_parent[r];
-                    }
-                    for &a2 in &same_groups[&r] {
-                        if !s.spend(1)? {
-                            return Ok(None);
-                        }
-                        let mut dup = false;
-                        for (u, x) in vec.iter() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            if *u == a2 && x == &l {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if !dup {
-                            kept_held.grow(
-                                size_of::<(usize, Literal)>() + literal_bytes(&l),
-                                s.limits,
-                            )?;
-                            vec.push((a2, l.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        for vec in data_map.values_mut() {
-            vec.sort();
-            vec.dedup();
+        for ts in &mut types {
+            s.tick(1)?;
+            dl_rules::sort_polled(ts, &mut |n| s.tick(n))?;
         }
 
         // Build inverted postings for `DifferentIndividuals` groups on canonical representatives
@@ -5413,24 +5024,30 @@ impl<'a, 'm> Facts<'a, 'm> {
         let mut diff_ind_groups: Vec<Vec<u32>> = Vec::new();
         if !raw_diff_groups.is_empty() {
             kept_held.grow(n.saturating_mul(size_of::<Vec<u32>>()), s.limits)?;
-            diff_ind_groups = vec![Vec::new(); n];
+            diff_ind_groups = Vec::with_capacity(n);
+            for _ in 0..n {
+                s.tick(1)?;
+                diff_ind_groups.push(Vec::new());
+            }
             let mut next_ind_gid: u32 = 0;
             let mut reps_held = Held::new(s.meter);
             let mut reps: Vec<usize> = Vec::new();
             for group in raw_diff_groups {
                 reps.clear();
                 for id in group {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    let mut r = id;
-                    while same_parent[r] != r {
-                        r = same_parent[r];
-                    }
-                    reps_held.push(&mut reps, r, s.limits)?;
+                    s.tick(1)?;
+                    reps_held.push(&mut reps, same_parent[id], s.limits)?;
                 }
-                sort(&mut reps, s.limits)?;
-                reps.dedup();
+                dl_rules::sort_polled(&mut reps, &mut |n| s.tick(n))?;
+                let mut write = 0;
+                for read in 0..reps.len() {
+                    s.tick(1)?;
+                    if write == 0 || reps[read] != reps[write - 1] {
+                        reps[write] = reps[read];
+                        write += 1;
+                    }
+                }
+                reps.truncate(write);
                 if reps.len() < 2 {
                     continue;
                 }
@@ -5440,9 +5057,7 @@ impl<'a, 'm> Facts<'a, 'm> {
                     limit: s.limits.max_memory.unwrap_or(usize::MAX),
                 })?;
                 for &rep in &reps {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
+                    s.tick(1)?;
                     kept_held.push(&mut diff_ind_groups[rep], gid, s.limits)?;
                 }
             }
@@ -5450,15 +5065,10 @@ impl<'a, 'm> Facts<'a, 'm> {
             drop(reps_held);
         }
 
-        let Some(data_ranges) =
-            work_result(DataRangeCache::new(Defs::from_non_reserved(def_map), s))?
-        else {
-            return Ok(None);
-        };
+        let data_ranges = DataRangeCache::new(Defs::from_non_reserved(def_map), s)?;
         let data_ranges = RefCell::new(data_ranges);
-        drop(build_held);
 
-        Ok(Some(Facts {
+        Ok(Facts {
             inds,
             ind_idx,
             types,
@@ -5466,8 +5076,8 @@ impl<'a, 'm> Facts<'a, 'm> {
             disjoint_class_groups,
             same_parent,
             diff_ind_groups,
-            obj_edges,
-            obj_edge_sets,
+            objects,
+            representatives,
             data_edges: data_map,
             functional_dp,
             op_domains,
@@ -5476,23 +5086,7 @@ impl<'a, 'm> Facts<'a, 'm> {
             one_of_equiv,
             data_ranges,
             _held: kept_held,
-        }))
-    }
-}
-
-fn ope_pairs(
-    sets: &FxHashMap<String, FxHashSet<(usize, usize)>>,
-    p: &ObjectPropertyExpression,
-) -> Vec<(usize, usize)> {
-    match p {
-        ObjectPropertyExpression::Property(op) => sets
-            .get(op.as_str())
-            .map(|s| s.iter().copied().collect())
-            .unwrap_or_default(),
-        ObjectPropertyExpression::InverseOf(op) => sets
-            .get(op.as_str())
-            .map(|s| s.iter().map(|&(a, b)| (b, a)).collect())
-            .unwrap_or_default(),
+        })
     }
 }
 
@@ -5505,13 +5099,15 @@ fn collect_rhs_value_implications(
     data_val: &mut Vec<(String, String, Literal)>,
     has_self: &mut Vec<(String, ObjectPropertyExpression)>,
     held: &mut Held<'_>,
-    limits: &Limits,
-) -> Result<(), Error> {
+    s: &Scratch<'_>,
+) -> Result<(), WorkStop> {
+    s.tick(1)?;
+    let limits = s.limits;
     match ce {
         C::ObjectIntersectionOf(cs) => {
             for c in cs {
                 collect_rhs_value_implications(
-                    cls, c, ind_idx, has_val, data_val, has_self, held, limits,
+                    cls, c, ind_idx, has_val, data_val, has_self, held, s,
                 )?;
             }
         }
@@ -5663,11 +5259,12 @@ impl<'a> JoinFrame<'a> {
                     return Ok(check(facts.has_class_expr(i, ce, s)?));
                 }
                 if matches!(a, SwrlIArg::Variable(_)) {
-                    for i in start..facts.inds.len() {
+                    for pos in start..facts.representatives.len() {
+                        let i = facts.representatives[pos];
                         match facts.has_class_expr(i, ce, s)? {
                             Some(true) => {
                                 self.bind_ind(0, a, i, binding, held, s)?;
-                                self.next = Some(i + 1);
+                                self.next = Some(pos + 1);
                                 return Ok(Matched);
                             }
                             None => return Ok(Stopped),
@@ -5682,7 +5279,7 @@ impl<'a> JoinFrame<'a> {
                 if let (Some(i), Some(j)) = (x, y) {
                     return Ok(check(Some(facts.has_obj_edge(p, i, j))));
                 }
-                // Scan physical edges in subject order, including for inverse properties.
+                // Normalize to physical orientation before selecting the bound endpoint.
                 let (a, b, x, y) = if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
                     (b, a, y, x)
                 } else {
@@ -5693,21 +5290,31 @@ impl<'a> JoinFrame<'a> {
                 {
                     return Ok(Exhausted);
                 }
-                let Some(edges) = facts.obj_edges.get(p.named().as_str()) else {
+                let Some(r) = facts.objects.get(p) else {
                     return Ok(Exhausted);
                 };
-                let start = match (start, x) {
-                    (0, Some(i)) => edges.partition_point(|&(u, _)| u < i),
-                    _ => start,
+                let x = x.map(|v| facts.find(v));
+                let y = y.map(|v| facts.find(v));
+                let bound = match (x, y) {
+                    (Some(i), _) => r.forward.get(&i),
+                    (_, Some(j)) => r.reverse.get(&j),
+                    _ => None,
                 };
-                for (pos, &(i, j)) in edges.iter().enumerate().skip(start) {
+                let count = if x.is_some() || y.is_some() {
+                    bound.map_or(0, Vec::len)
+                } else {
+                    r.edges.len()
+                };
+                for pos in start..count {
                     if !s.spend(1)? {
                         return Ok(Stopped);
                     }
-                    if x.is_some_and(|v| v != i) {
-                        break;
-                    }
-                    if y.is_some_and(|v| v != j) || (a == b && i != j) {
+                    let (i, j) = match (x, y) {
+                        (Some(i), _) => (i, bound.unwrap()[pos]),
+                        (_, Some(j)) => (bound.unwrap()[pos], j),
+                        _ => r.edges[pos],
+                    };
+                    if i >= facts.inds.len() || j >= facts.inds.len() || (a == b && i != j) {
                         continue;
                     }
                     self.bind_ind(0, a, i, binding, held, s)?;
@@ -5725,20 +5332,25 @@ impl<'a> JoinFrame<'a> {
                 if x.is_none() && !matches!(a, SwrlIArg::Variable(_)) {
                     return Ok(Exhausted);
                 }
-                let Some(edges) = facts.data_edges.get(p.as_str()) else {
-                    return Ok(Exhausted);
+                let edges = match x {
+                    Some(i) => facts.data_for(p.as_str(), i),
+                    None => facts
+                        .data_edges
+                        .get(p.as_str())
+                        .map_or(&[][..], Vec::as_slice),
                 };
                 for (pos, (i, lit)) in edges.iter().enumerate().skip(start) {
                     if !s.spend(1)? {
                         return Ok(Stopped);
                     }
-                    if x.is_some_and(|v| v != *i) {
-                        continue;
-                    }
-                    if let Some(value) = y
-                        && builtins::metered_eq(lit, value, s)? != Some(true)
-                    {
-                        continue;
+                    if let Some(value) = y {
+                        let eq = builtins::metered_eq(lit, value, s)?;
+                        if s.work.get() > SWRL_WORK_BUDGET {
+                            return Ok(Stopped);
+                        }
+                        if eq != Some(true) {
+                            continue;
+                        }
                     }
                     let bind_value = y.is_none();
                     self.bind_ind(0, a, *i, binding, held, s)?;
@@ -5766,8 +5378,25 @@ impl<'a> JoinFrame<'a> {
                 {
                     return Ok(Exhausted);
                 }
-                let rows = if x.is_some() { 1 } else { facts.inds.len() };
-                let cols = if y.is_some() { 1 } else { facts.inds.len() };
+                let reps = &facts.representatives;
+                if matches!(atom, SwrlAtom::SameIndividualAtom(..)) {
+                    if let (Some(i), Some(j)) = (x, y) {
+                        return Ok(check(Some(facts.same(i, j))));
+                    }
+                    let i = if let Some(v) = x.or(y) {
+                        facts.find(v)
+                    } else if let Some(&i) = reps.get(start) {
+                        self.next = Some(start + 1);
+                        i
+                    } else {
+                        return Ok(Exhausted);
+                    };
+                    self.bind_ind(0, a, i, binding, held, s)?;
+                    self.bind_ind(1, b, i, binding, held, s)?;
+                    return Ok(Matched);
+                }
+                let rows = if x.is_some() { 1 } else { reps.len() };
+                let cols = if y.is_some() { 1 } else { reps.len() };
                 let Some(count) = rows.checked_mul(cols) else {
                     return Ok(Stopped);
                 };
@@ -5775,16 +5404,12 @@ impl<'a> JoinFrame<'a> {
                     if !s.spend(1)? {
                         return Ok(Stopped);
                     }
-                    let i = x.unwrap_or(pos / cols);
-                    let j = y.unwrap_or(pos % cols);
+                    let i = x.unwrap_or_else(|| reps[pos / cols]);
+                    let j = y.unwrap_or_else(|| reps[pos % cols]);
                     if a == b && i != j {
                         continue;
                     }
-                    let matches = if matches!(atom, SwrlAtom::SameIndividualAtom(..)) {
-                        facts.same(i, j)
-                    } else if let Some(diff) = facts.diff(i, j, s)? {
-                        diff
-                    } else {
+                    let Some(matches) = facts.diff(i, j, s)? else {
                         return Ok(Stopped);
                     };
                     if matches {
@@ -5950,7 +5575,7 @@ fn atom_priority(
         }
         // Object/Data property atoms with 1 bound end are very selective.
         SwrlAtom::ObjectPropertyAtom(p, a, b) if i_bound(a) || i_bound(b) => {
-            let sz = facts.obj_edges.get(p.named().as_str()).map_or(0, Vec::len);
+            let sz = facts.objects.get(p).map_or(0, |r| r.edges.len());
             (2, sz)
         }
         SwrlAtom::DataPropertyAtom(p, a, _) if i_bound(a) => {
@@ -5961,7 +5586,7 @@ fn atom_priority(
         SwrlAtom::SameIndividualAtom(a, b) if i_bound(a) || i_bound(b) => (2, 1),
         // Unbound ObjectProperty / DataProperty edges
         SwrlAtom::ObjectPropertyAtom(p, _, _) => {
-            let sz = facts.obj_edges.get(p.named().as_str()).map_or(0, Vec::len);
+            let sz = facts.objects.get(p).map_or(0, |r| r.edges.len());
             (3, sz)
         }
         SwrlAtom::DataPropertyAtom(p, _, _) => {
@@ -6446,7 +6071,8 @@ fn candidate_domains<'a, 'm>(
     facts: &Facts<'_, '_>,
     s: &Scratch<'m>,
 ) -> Result<Option<IndividualDomains<'m>>, Error> {
-    let Some((mut doms, held)) = all_domains(vars.len(), facts.inds.len(), s)? else {
+    let Some((mut doms, held)) = all_domains(vars.len(), facts.representatives.iter().copied(), s)?
+    else {
         return Ok(None);
     };
 
@@ -6461,11 +6087,14 @@ fn candidate_domains<'a, 'm>(
         let Ok(idx) = vars.binary_search(&v) else {
             return Ok(true);
         };
-        if !s.spend(1 + doms[idx].len())? {
+        if !s.spend(1)? {
             return Ok(false);
         }
         let mut write = 0;
         for read in 0..doms[idx].len() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
             let a = doms[idx][read];
             let Some(disj) = facts.ind_disjoint_from_class(a, cls_iri, s)? else {
                 return Ok(false);
@@ -6477,30 +6106,39 @@ fn candidate_domains<'a, 'm>(
         }
         doms[idx].truncate(write);
         if let Some(one_of) = facts.one_of_equiv.get(cls_iri) {
-            if !s.spend(1 + doms[idx].len().saturating_mul(one_of.len()))? {
+            return filter_nominal(&mut doms[idx], one_of, facts, s);
+        }
+        Ok(true)
+    }
+
+    fn filter_nominal(
+        domain: &mut Vec<usize>,
+        members: &[usize],
+        facts: &Facts<'_, '_>,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        let mut write = 0;
+        for read in 0..domain.len() {
+            if !s.spend(1)? {
                 return Ok(false);
             }
-            let mut write = 0;
-            for read in 0..doms[idx].len() {
-                let a = doms[idx][read];
-                let mut keep = false;
-                for &m in one_of {
-                    match facts.diff(a, m, s)? {
-                        Some(false) => {
-                            keep = true;
-                            break;
-                        }
-                        Some(true) => {}
-                        None => return Ok(false),
-                    }
+            let a = domain[read];
+            for &m in members {
+                if !s.spend(1)? {
+                    return Ok(false);
                 }
-                if keep {
-                    doms[idx][write] = a;
-                    write += 1;
+                match facts.diff(a, m, s)? {
+                    Some(false) => {
+                        domain[write] = a;
+                        write += 1;
+                        break;
+                    }
+                    Some(true) => {}
+                    None => return Ok(false),
                 }
             }
-            doms[idx].truncate(write);
         }
+        domain.truncate(write);
         Ok(true)
     }
 
@@ -6529,30 +6167,10 @@ fn candidate_domains<'a, 'm>(
                             members.push(idx);
                         }
                     }
-                    if members.len() == is.len() {
-                        if !s.spend(1 + doms[idx].len().saturating_mul(members.len()))? {
-                            return Ok(None);
-                        }
-                        let mut write = 0;
-                        for read in 0..doms[idx].len() {
-                            let a = doms[idx][read];
-                            let mut keep = false;
-                            for &m in &members {
-                                match facts.diff(a, m, s)? {
-                                    Some(false) => {
-                                        keep = true;
-                                        break;
-                                    }
-                                    Some(true) => {}
-                                    None => return Ok(None),
-                                }
-                            }
-                            if keep {
-                                doms[idx][write] = a;
-                                write += 1;
-                            }
-                        }
-                        doms[idx].truncate(write);
+                    if members.len() == is.len()
+                        && !filter_nominal(&mut doms[idx], &members, facts, s)?
+                    {
+                        return Ok(None);
                     }
                 }
             }
@@ -6606,11 +6224,14 @@ fn candidate_domains<'a, 'm>(
                     vars.binary_search(&v.as_str()),
                     facts.ind_idx.get(ni.as_str()),
                 ) {
-                    if !s.spend(1 + doms[idx].len())? {
+                    if !s.spend(1)? {
                         return Ok(None);
                     }
                     let mut write = 0;
                     for read in 0..doms[idx].len() {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
                         let a = doms[idx][read];
                         let Some(diff) = facts.diff(a, target, s)? else {
                             return Ok(None);
@@ -6631,9 +6252,10 @@ fn candidate_domains<'a, 'm>(
 
 fn all_domains<'m>(
     vars: usize,
-    individuals: usize,
+    ids: impl ExactSizeIterator<Item = usize> + Clone,
     s: &Scratch<'m>,
 ) -> Result<Option<IndividualDomains<'m>>, Error> {
+    let individuals = ids.len();
     let mut held = Held::new(s.meter);
     let per_var =
         size_of::<Vec<usize>>().saturating_add(individuals.saturating_mul(size_of::<usize>()));
@@ -6649,7 +6271,7 @@ fn all_domains<'m>(
             return Ok(None);
         }
         let mut domain = Vec::with_capacity(individuals);
-        for i in 0..individuals {
+        for i in ids.clone() {
             if !s.spend(1)? {
                 return Ok(None);
             }
@@ -6887,14 +6509,12 @@ fn emit_ground_clause<'a>(
                     Some(true) => GroundAtom::True,
                     Some(false) => {
                         let mut functional_false = false;
-                        if facts.functional_dp.contains(dp.as_str())
-                            && let Some(edges) = facts.data_edges.get(dp.as_str())
-                        {
-                            for (u, l) in edges {
+                        if facts.functional_dp.contains(dp.as_str()) {
+                            for (_, l) in facts.data_for(dp.as_str(), i1) {
                                 if !s.spend(1)? {
                                     return Ok(false);
                                 }
-                                if *u == i1 && builtins::metered_eq(l, lit, s)? == Some(false) {
+                                if builtins::metered_eq(l, lit, s)? == Some(false) {
                                     functional_false = true;
                                     break;
                                 }
@@ -6916,24 +6536,18 @@ fn emit_ground_clause<'a>(
                 };
                 let mut already = false;
                 let mut functional_false = false;
-                if let Some(edges) = facts.data_edges.get(dp.as_str()) {
-                    let is_func = facts.functional_dp.contains(dp.as_str());
-                    for (u, l) in edges {
-                        if !s.spend(1)? {
-                            return Ok(false);
+                let is_func = facts.functional_dp.contains(dp.as_str());
+                for (_, l) in facts.data_for(dp.as_str(), i1) {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    match facts.eval_data_range(dr, l, s)? {
+                        Some(true) => {
+                            already = true;
+                            break;
                         }
-                        if *u == i1 {
-                            match facts.eval_data_range(dr, l, s)? {
-                                Some(true) => {
-                                    already = true;
-                                    break;
-                                }
-                                Some(false) if is_func => {
-                                    functional_false = true;
-                                }
-                                _ => {}
-                            }
-                        }
+                        Some(false) if is_func => functional_false = true,
+                        _ => {}
                     }
                 }
                 if already {
@@ -7336,7 +6950,9 @@ fn ground_functional_data_rule<'m>(
     let Some((vars, _vars_held)) = individual_variables(rule, s)? else {
         return Ok(None);
     };
-    let Some((mut doms, _domains_held)) = all_domains(vars.len(), facts.inds.len(), s)? else {
+    let Some((mut doms, _domains_held)) =
+        all_domains(vars.len(), facts.representatives.iter().copied(), s)?
+    else {
         return Ok(None);
     };
     for (i, &v) in vars.iter().enumerate() {
@@ -7347,11 +6963,14 @@ fn ground_functional_data_rule<'m>(
             if let SwrlAtom::ClassAtom(C::Class(c), SwrlIArg::Variable(av)) = atom
                 && av.as_str() == v
             {
-                if !s.spend(1 + doms[i].len())? {
+                if !s.spend(1)? {
                     return Ok(None);
                 }
                 let mut write = 0;
                 for read in 0..doms[i].len() {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
                     let a = doms[i][read];
                     let Some(disj) = facts.ind_disjoint_from_class(a, c.as_str(), s)? else {
                         return Ok(None);
@@ -7381,24 +7000,8 @@ fn ground_functional_data_rule<'m>(
                 .map_or(&[], std::slice::from_ref),
             _ => return Ok(None),
         };
-        let Some(edges) = facts.data_edges.get(dp.as_str()) else {
-            return Ok(None);
-        };
         for &u in subjects {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            let mut found = false;
-            for (x, _) in edges {
-                if !s.spend(1)? {
-                    return Ok(None);
-                }
-                if *x == u {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
+            if !s.spend(1)? || facts.data_for(dp.as_str(), u).is_empty() {
                 return Ok(None);
             }
         }
@@ -7420,17 +7023,10 @@ fn ground_functional_data_rule<'m>(
                 SwrlIArg::Individual(Individual::Named(ni)) => facts.ind_idx[ni.as_str()],
                 _ => return Ok(false),
             };
-            let mut found_lit = None;
-            for (x, l) in &facts.data_edges[dp.as_str()] {
-                if !s.spend(1)? {
-                    return Ok(false);
-                }
-                if *x == u {
-                    found_lit = Some(l);
-                    break;
-                }
+            if !s.spend(1)? {
+                return Ok(false);
             }
-            let lit = found_lit.unwrap();
+            let lit = &facts.data_for(dp.as_str(), u)[0].1;
             if let Some(prev) = binding.data.get(dv) {
                 match builtins::metered_eq(&prev.value, lit, s)? {
                     Some(true) => {}
@@ -7883,7 +7479,7 @@ pub(super) fn classify(
             cur_refs.extend(owl_rows.iter().copied());
             cur_refs.extend(derived.iter());
             let Some(facts) = Facts::build(&individuals, &low.sat, &cur_refs, &s)? else {
-                break;
+                return Ok(None);
             };
             drop(cur_refs);
             drop(cur_refs_held);
@@ -10684,8 +10280,10 @@ mod tests {
         let meter = super::Meter::new(None);
         let polls = AtomicUsize::new(0);
         let limits = Limits {
-            // The body scans cross two work boundaries. Cancel inside construction.
-            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 2)),
+            // Let the entire body scan finish before cancelling construction.
+            cancelled: Some(Arc::new(move || {
+                polls.fetch_add(1, Ordering::Relaxed) >= width / super::SWRL_POLL_STEP
+            })),
             ..Limits::default()
         };
         let s = super::Scratch {
@@ -10961,7 +10559,7 @@ mod tests {
             work: Default::default(),
         };
         assert!(matches!(
-            super::all_domains(1, 4 * super::RANGE_POLL_STEP, &s),
+            super::all_domains(1, 0..4 * super::RANGE_POLL_STEP, &s),
             Err(super::Error::Cancelled)
         ));
         assert_eq!(meter.live(), 0);
@@ -11020,7 +10618,7 @@ mod tests {
             .unwrap();
         let var = SwrlVariable::new(ex("x"));
         let atom = SwrlAtom::ClassAtom(super::C::Class(cls("Missing")), var.into());
-        let rule = DlSafeRule::new(vec![atom; 2 * super::RANGE_POLL_STEP], vec![]);
+        let rule = DlSafeRule::new(vec![atom; 2 * super::SWRL_POLL_STEP], vec![]);
         let before = meter.live();
         s.work.set(0);
         polls.store(0, Ordering::Relaxed);
@@ -11286,7 +10884,7 @@ mod tests {
             Err(super::Error::Memory { .. })
         ));
         assert!(matches!(
-            super::all_domains(32, cap, &s),
+            super::all_domains(32, 0..cap, &s),
             Err(super::Error::Memory { .. })
         ));
         assert_eq!(limited.live(), 0);
