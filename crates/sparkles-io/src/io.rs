@@ -837,7 +837,7 @@ pub fn parse_source_ref<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         Rung::Ofn => {
             let mut prefixes = BTreeMap::new();
             pipe_quads(parallelism, make_sink, |emit| {
-                prefixes = parse_ofn(src, emit)?;
+                prefixes = parse_ofn(src, Default::default(), emit)?;
                 Ok(())
             })?;
             return Ok(prefixes);
@@ -1158,6 +1158,15 @@ pub fn read_ofn_ref<E: FromIoError>(
     src: &SourceRef<'_>,
     threads: usize,
 ) -> std::result::Result<(sparkles_ontology::ofn_read::Document, bool), E> {
+    read_ofn_ref_with_options(src, threads, Default::default())
+}
+
+#[doc(hidden)]
+pub fn read_ofn_ref_with_options<E: FromIoError>(
+    src: &SourceRef<'_>,
+    threads: usize,
+    options: sparkles_ontology::ofn_read::ParseOptions,
+) -> std::result::Result<(sparkles_ontology::ofn_read::Document, bool), E> {
     let bytes = load_bytes::<E>(src)?;
     let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
         E::from(Error::RdfParse(format!(
@@ -1166,12 +1175,13 @@ pub fn read_ofn_ref<E: FromIoError>(
         )))
     })?;
     let blank = memchr::memmem::find(text.as_bytes(), b"_:").is_some();
-    let doc = sparkles_ontology::ofn_read::parse_parallel(text, threads).map_err(|e| {
-        E::from(Error::RdfParse(format!(
-            "{}: OWL functional-style syntax, {e}",
-            src.name
-        )))
-    })?;
+    let doc = sparkles_ontology::ofn_read::parse_parallel_with_options(text, threads, options)
+        .map_err(|e| {
+            E::from(Error::RdfParse(format!(
+                "{}: OWL functional-style syntax, {e}",
+                src.name
+            )))
+        })?;
     Ok((doc, blank))
 }
 
@@ -1195,7 +1205,7 @@ pub fn parse_source_into_ref<E: FromIoError>(
             parse_jena(src, j, false, |q, _| sink(q))?;
             Ok(BTreeMap::new())
         }
-        Rung::Ofn => parse_ofn(src, &mut |q, _| sink(q)),
+        Rung::Ofn => parse_ofn(src, Default::default(), &mut |q, _| sink(q)),
         Rung::Buffered => {
             let bytes = load_bytes::<E>(src)?;
             crate::nesting::check(src.rdf_format()?, bytes.as_ref(), src.name)?;
@@ -1291,12 +1301,12 @@ fn parse_jena<E: FromIoError>(
 /// the whole document. The triples count against [`Source::max_decompressed`] as
 /// N-Quads lines, as a Jena body's quads do, since a short axiom can map to many
 /// triples. Returns the document's prefix declarations.
-fn parse_ofn<E: FromIoError>(
+#[doc(hidden)]
+pub fn parse_ofn<E: FromIoError>(
     src: &SourceRef<'_>,
+    options: sparkles_ontology::ofn_read::ParseOptions,
     sink: &mut dyn FnMut(Quad, u64) -> std::result::Result<(), E>,
 ) -> std::result::Result<BTreeMap<String, String>, E> {
-    use oxrdf::{BlankNode, NamedOrBlankNode, Term};
-    use rustc_hash::FxHashMap;
     let bytes = load_bytes::<E>(src)?;
     let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
         E::from(Error::RdfParse(format!(
@@ -1310,12 +1320,35 @@ fn parse_ofn<E: FromIoError>(
             src.name
         )))
     };
-    let mut reader = sparkles_ontology::ofn_read::Reader::new(text).map_err(failed)?;
-    let graph = match src.graph {
+    let mut reader =
+        sparkles_ontology::ofn_read::Reader::new_with_options(text, options).map_err(failed)?;
+    let header = reader.header().clone();
+    map_ontology(
+        &header,
+        reader.by_ref().map(|ax| ax.map_err(failed)),
+        src.graph,
+        src.max_decompressed,
+        sink,
+    )?;
+    Ok(reader.prefixes().iter().cloned().collect())
+}
+
+/// Map the header and each axiom of an OWL document to quads, keeping blank
+/// node identities consistent throughout the document.
+pub fn map_ontology<E: FromIoError>(
+    header: &sparkles_ontology::Header,
+    axioms: impl Iterator<Item = std::result::Result<sparkles_ontology::Axiom, E>>,
+    graph: Option<&NamedNode>,
+    max_decompressed: Option<u64>,
+    sink: &mut dyn FnMut(Quad, u64) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    use oxrdf::{BlankNode, NamedOrBlankNode, Term};
+    use rustc_hash::FxHashMap;
+    let graph = match graph {
         Some(g) => GraphName::NamedNode(g.clone()),
         None => GraphName::DefaultGraph,
     };
-    let mut expansion = crate::jena_formats::Expansion::new(src.max_decompressed);
+    let mut expansion = crate::jena_formats::Expansion::new(max_decompressed);
     // The writer labels the nodes it generates `g(<n>`, which no label of the document
     // can be, since `(` ends one. The output labels generated nodes `o<n>` and
     // anonymous individuals `a<n>`, so the two never meet.
@@ -1350,26 +1383,21 @@ fn parse_ofn<E: FromIoError>(
         sink(q, size)
     };
     let mut w = sparkles_ontology::write::Writer::new(&mut fresh);
-    let header = reader.header().clone();
     let node: NamedOrBlankNode = match &header.iri {
         Some(i) => i.clone().into(),
         None => BlankNode::new_unchecked("g(0").into(),
     };
-    w.header(&header, &node);
+    w.header(header, &node);
     for t in std::mem::take(&mut w.triples) {
         emit(t, &mut rename)?;
     }
-    for ax in reader.by_ref() {
-        w.axiom(&ax.map_err(failed)?);
+    for ax in axioms {
+        w.axiom(&ax?);
         for t in std::mem::take(&mut w.triples) {
             emit(t, &mut rename)?;
         }
     }
-    Ok(reader
-        .prefixes()
-        .iter()
-        .map(|(p, n)| (p.clone(), n.clone()))
-        .collect())
+    Ok(())
 }
 
 /// Quads a decoder hands to the sinks at once.

@@ -256,6 +256,26 @@ pub fn read_ofn(
     sparkles_io::io::read_ofn_ref(&src.as_io_ref(), threads)
 }
 
+/// Read a functional-style document with explicit reader options.
+pub fn read_ofn_with_options(
+    src: &Source,
+    threads: usize,
+    options: sparkles_io::sparkles_ontology::ofn_read::ParseOptions,
+) -> Result<(sparkles_io::sparkles_ontology::ofn_read::Document, bool)> {
+    sparkles_io::io::read_ofn_ref_with_options(&src.as_io_ref(), threads, options)
+}
+
+/// Stream a functional-style source into a temporary ontology dataset.
+pub fn parse_ofn_into(
+    src: &Source,
+    options: sparkles_io::sparkles_ontology::ofn_read::ParseOptions,
+    mut sink: impl FnMut(Quad) -> Result<()>,
+) -> Result<BTreeMap<String, String>> {
+    sparkles_io::io::parse_ofn(&src.as_io_ref(), options, &mut |q, _| sink(q))
+}
+
+pub use sparkles_io::io::map_ontology;
+
 /// Parse one source into a synchronous callback, without collecting its quads.
 pub fn parse_source_into(
     src: &Source,

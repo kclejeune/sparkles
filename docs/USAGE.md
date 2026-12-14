@@ -1205,6 +1205,15 @@ sparkles ontology check   onto.ttl --profile all     # check a file without a da
 sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
 ```
 
+For OWL functional-style syntax (`.ofn`) and OWL/XML (`.owx`), `sparkles ontology`
+and `el_classify` require RFC 3987 IRIs by default. The `--iri-mode strict|lenient`
+option overrides `SPARKLES_IRI_MODE`. Both accept either value in any letter case.
+In lenient mode, the reader retries an invalid IRI after percent-encoding illegal
+characters as UTF-8 bytes. For example, `<urn:class[A]>` becomes
+`<urn:class%5BA%5D>`. Valid IRIs, existing escapes and quoted text stay unchanged.
+An IRI that still fails validation raises the original error. The separate
+`--mode` option controls how RDF triples map to OWL axioms.
+
 Classification reports a taxonomy. Check the result for unsatisfiable classes
 or partial coverage before relying on it. `--target` writes to a named graph.
 

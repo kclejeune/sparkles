@@ -2,11 +2,11 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--iri-mode strict|lenient] [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
-//! `Ontology(`), RDF/XML (`.owl`, `.rdf`), Turtle (`.ttl`) or N-Triples (`.nt`).
+//! `Ontology(`), OWL/XML (`.owx`), RDF/XML (`.owl`, `.rdf`), Turtle (`.ttl`) or N-Triples (`.nt`).
 //! `--ofn-out` writes the axioms read as functional-style syntax, which ELK reads, so
 //! that both reasoners classify the same axioms. `--taxonomy` writes the taxonomy as
 //! lines `EQ c1 c2 …` for each nonempty node, including singletons and `SUB c d` for each direct
@@ -27,7 +27,7 @@ use oxrdfio::{RdfFormat, RdfParser};
 use sparkles_owl::classify::{
     Classifier, Expansion, Gap, Limits, Realization, Saturation, logical,
 };
-use sparkles_owl::{Axiom, Class, NamedIndividual, ofn, ofn_read, read};
+use sparkles_owl::{Axiom, Class, IriMode, NamedIndividual, ofn, ofn_read, owx, read};
 use std::alloc::{GlobalAlloc, Layout};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -211,9 +211,14 @@ fn main() {
     let mut coverage = true;
     let mut dl_attempt_work: Option<usize> = None;
     let mut dl_attempt_width: Option<usize> = None;
+    let mut iri_mode = None;
     let mut input = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--iri-mode" => iri_mode = Some(args.next().unwrap_or_default()),
+            _ if a.starts_with("--iri-mode=") => {
+                iri_mode = Some(a["--iri-mode=".len()..].to_owned())
+            }
             "--task" => {
                 task = match args.next().as_deref() {
                     Some("classification") => Task::Classification,
@@ -268,9 +273,18 @@ fn main() {
             _ => input = Some(a),
         }
     }
+    let iri_mode: IriMode = iri_mode
+        .or_else(|| std::env::var_os("SPARKLES_IRI_MODE").map(|s| s.to_string_lossy().into_owned()))
+        .as_deref()
+        .unwrap_or("strict")
+        .parse()
+        .unwrap_or_else(|e| {
+            eprintln!("--iri-mode / SPARKLES_IRI_MODE: {e}");
+            std::process::exit(2);
+        });
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
+            "usage: el_classify [--iri-mode strict|lenient] [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
@@ -307,13 +321,21 @@ fn main() {
         } else {
             threads
         };
-        let doc = if ofn_out.is_some() {
-            ofn_read::parse_parallel(&text, parse_threads)
-        } else {
-            ofn_read::parse_logical_parallel(&text, parse_threads)
-        }
+        let doc = ofn_read::parse_parallel_with_options(
+            &text,
+            parse_threads,
+            ofn_read::ParseOptions {
+                iri_mode,
+                skip_annotations: ofn_out.is_none(),
+                ..Default::default()
+            },
+        )
         .unwrap_or_else(|e| panic!("{input}: {e}"));
         rules = doc.rules;
+        (doc.axioms, doc.header)
+    } else if input.ends_with(".owx") {
+        let doc = owx::parse_with_options(std::str::from_utf8(&bytes).expect("UTF-8"), iri_mode)
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
         (doc.axioms, doc.header)
     } else {
         let format = if input.ends_with(".ttl") {

@@ -43,6 +43,7 @@
 use super::classify::{ClassifyRequest, logical_axioms};
 use super::{CheckRequest, Inferences, OntologyRequest, ReadView, check};
 use crate::Dataset;
+use crate::codec::Codec;
 use crate::error::{Error, Result};
 use crate::io::{RdfSyntax, Source};
 use crate::sparql::QueryOptions;
@@ -55,6 +56,7 @@ use sparkles_owl::profiles::{CheckOptions, Checker, Report};
 use sparkles_owl::read::{self, Mode, ReadOptions};
 use sparkles_owl::transform::Dropped;
 use sparkles_owl::{Axiom, AxiomKind, ClassExpression, Entity, ObjectPropertyExpression, vocab};
+use sparkles_owl::{IriMode, ofn_read, owx};
 use sparkles_reasoner::inputs::{GraphRef, Import, ImportMode, MAX_IMPORTS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -100,6 +102,69 @@ impl FileClassification {
     }
 }
 
+pub(super) fn is_owx(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| Codec::strip_extension(n).rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("owx"))
+}
+
+pub(super) fn read_owx(path: &Path, iri_mode: IriMode) -> Result<ofn_read::Document> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut file = BufReader::new(std::fs::File::open(path)?);
+    let (codec, _) = Codec::detect(None, file.fill_buf()?, Some(path))?;
+    let mut text = String::new();
+    codec.reader(file, None)?.read_to_string(&mut text)?;
+    owx::parse_with_options(&text, iri_mode)
+        .map_err(|e| Error::RdfParse(format!("{}: OWL/XML, {e}", path.display())))
+}
+
+/// Load a standalone ontology for commands that need a dataset. RDF formats
+/// retain their usual validation policy, independent of the OWL reader.
+pub fn load_dataset(path: &Path, iri_mode: IriMode) -> Result<Dataset> {
+    let ds = Dataset::memory();
+    let source = if is_owx(path) {
+        None
+    } else {
+        let src = Source::from_path(path, None)?;
+        if src.format != RdfSyntax::OwlFunctional || iri_mode == IriMode::Strict {
+            ds.store().load(&[src])?;
+            return Ok(ds);
+        }
+        Some(src)
+    };
+    let mut writer = ds.store().write();
+    let mut labels = std::collections::HashMap::new();
+    let mut insert = |q| -> Result<()> {
+        let ids = writer.encode_quad(&q, &mut labels)?;
+        writer.insert(ids)?;
+        Ok(())
+    };
+    let prefixes = if let Some(src) = source {
+        crate::io::parse_ofn_into(
+            &src,
+            ofn_read::ParseOptions {
+                iri_mode,
+                ..Default::default()
+            },
+            insert,
+        )?
+    } else {
+        let doc = read_owx(path, iri_mode)?;
+        crate::io::map_ontology(
+            &doc.header,
+            doc.axioms.into_iter().map(Ok),
+            None,
+            None,
+            &mut |q, _| insert(q),
+        )?;
+        doc.prefixes.into_iter().collect()
+    };
+    writer.stage_prefixes(prefixes);
+    writer.commit()?;
+    Ok(ds)
+}
+
 impl OntologyFile {
     /// Read `path` as `req` asks, parsing on up to `threads` threads (0: one per core),
     /// or `None` when the store path reads the file instead (see the module).
@@ -107,6 +172,17 @@ impl OntologyFile {
         path: &Path,
         req: &OntologyRequest,
         threads: usize,
+    ) -> Result<Option<OntologyFile>> {
+        Self::read_with_iri_mode(path, req, threads, IriMode::default())
+    }
+
+    /// Read a file with an explicit OWL IRI policy. If this returns `None`,
+    /// use the same policy with [`load_dataset`].
+    pub fn read_with_iri_mode(
+        path: &Path,
+        req: &OntologyRequest,
+        threads: usize,
+        iri_mode: IriMode,
     ) -> Result<Option<OntologyFile>> {
         req.validate()?;
         if req.at.is_some() || req.inferences || req.graphs() != [GraphRef::Default] {
@@ -124,7 +200,14 @@ impl OntologyFile {
             RdfSyntax::OwlFunctional if req.mode == Mode::Lenient => {
                 // the store labels anonymous individuals in its own order, which a read
                 // of the document does not reproduce
-                let Ok((doc, false)) = crate::io::read_ofn(&src, threads) else {
+                let Ok((doc, false)) = crate::io::read_ofn_with_options(
+                    &src,
+                    threads,
+                    ofn_read::ParseOptions {
+                        iri_mode,
+                        ..Default::default()
+                    },
+                ) else {
                     return Ok(None);
                 };
                 let prefixes: BTreeMap<String, String> = doc.prefixes.iter().cloned().collect();

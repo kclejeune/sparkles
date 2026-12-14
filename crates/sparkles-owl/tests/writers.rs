@@ -3130,3 +3130,41 @@ fn obo_nbsp_iris_header_fields_and_wide_logical_definitions() {
     assert_eq!(c_json_rep.skipped_count, 1);
     assert!(obographs::parse(&c_json).unwrap().axioms.is_empty());
 }
+
+#[test]
+fn owx_iri_mode_repairs_references_and_expansions_only() {
+    let input = r#"<Ontology xml:base="http://[::1]/a b/" ontologyIRI="o[x]">
+        <Prefix name="ex" IRI="urn:ex:[ns]:"/>
+        <Import>next [1]</Import>
+        <Declaration><Class abbreviatedIRI="ex:C�"/></Declaration>
+        <AnnotationAssertion>
+            <AnnotationProperty IRI="urn:label"/>
+            <IRI>o[x]</IRI>
+            <Literal datatypeIRI="urn:my type">a [b] �</Literal>
+        </AnnotationAssertion>
+    </Ontology>"#;
+    assert!(
+        owx::parse_with_options(r#"<Ontology xml:base="no-scheme"/>"#, IriMode::Lenient).is_err()
+    );
+    assert!(owx::parse(input).is_err());
+    let doc = owx::parse_with_options(input, IriMode::Lenient).unwrap();
+    let expected = input
+        .replace("a b/", "a%20b/")
+        .replace("o[x]", "o%5Bx%5D")
+        .replace("[ns]", "%5Bns%5D")
+        .replace("next [1]", "next%20%5B1%5D")
+        .replace("C�", "C%EF%BF%BD")
+        .replace("my type", "my%20type");
+    assert_eq!(doc, owx::parse(&expected).unwrap());
+    assert_eq!(
+        doc.header.iri.unwrap().as_str(),
+        "http://[::1]/a%20b/o%5Bx%5D"
+    );
+    assert!(
+        owx::parse_with_options(
+            r#"<Ontology ontologyIRI="relative [1]"/>"#,
+            IriMode::Lenient
+        )
+        .is_err()
+    );
+}

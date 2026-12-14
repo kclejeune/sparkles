@@ -343,6 +343,9 @@ pub struct Read {
     /// lenient or strict
     #[arg(long, default_value = "lenient")]
     pub mode: String,
+    /// Validate IRIs in functional-style and OWL/XML files (strict or lenient)
+    #[arg(long, env = "SPARKLES_IRI_MODE", default_value_t)]
+    pub iri_mode: owl::IriMode,
 }
 
 impl Read {
@@ -828,18 +831,13 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 }
                 (Some(f), None) => {
                     let req = read.request()?;
-                    match OntologyFile::read(&f, &req, 0)? {
+                    match OntologyFile::read_with_iri_mode(&f, &req, 0, read.iri_mode)? {
                         // the file's axioms, read without a database
                         Some(file) => {
                             classify_body_of_file(&file, &c, &read, about.clone(), &format, &qopts)?
                         }
                         None => {
-                            let ds = sparkles::Dataset::memory();
-                            let source = sparkles::io::Source::from_path(&f, None)
-                                .with_context(|| format!("cannot read {}", f.display()))?;
-                            ds.store()
-                                .load(&[source])
-                                .with_context(|| format!("cannot read {}", f.display()))?;
+                            let ds = load_file_dataset(&f, read.iri_mode)?;
                             local_run(&ds, &f.display().to_string())?
                         }
                     }
@@ -1018,7 +1016,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 ))
             };
             let j = if let Some(f) = file {
-                let ds = load_file_dataset(&f)?;
+                let ds = load_file_dataset(&f, read.iri_mode)?;
                 run_local(&ds, &f.display().to_string())?
             } else {
                 match local(&at)? {
@@ -1081,7 +1079,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 ))
             };
             let j = if let Some(f) = file {
-                let ds = load_file_dataset(&f)?;
+                let ds = load_file_dataset(&f, read.iri_mode)?;
                 run_local(&ds, &f.display().to_string())?
             } else {
                 match local(&at)? {
@@ -1388,14 +1386,8 @@ fn renderer(ds: &sparkles::Dataset) -> Renderer {
     Renderer::new(ds.prefixes())
 }
 
-fn load_file_dataset(f: &Path) -> Result<sparkles::Dataset> {
-    let ds = sparkles::Dataset::memory();
-    let source = sparkles::io::Source::from_path(f, None)
-        .with_context(|| format!("cannot read {}", f.display()))?;
-    ds.store()
-        .load(&[source])
-        .with_context(|| format!("cannot read {}", f.display()))?;
-    Ok(ds)
+fn load_file_dataset(f: &Path, iri_mode: owl::IriMode) -> Result<sparkles::Dataset> {
+    onto::file::load_dataset(f, iri_mode).with_context(|| format!("cannot read {}", f.display()))
 }
 
 fn checked_timeout(timeout: Option<f64>) -> Result<Option<std::time::Duration>> {
@@ -1472,7 +1464,7 @@ fn axioms_of(files: &[PathBuf]) -> Result<Vec<Axiom>> {
 /// file are followed only to the graphs of the file.
 fn check_file(f: &Path, read: &Read, check: &CheckRequest) -> Result<J> {
     let req = read.request()?;
-    if let Some(file) = OntologyFile::read(f, &req, 0)? {
+    if let Some(file) = OntologyFile::read_with_iri_mode(f, &req, 0, read.iri_mode)? {
         let reports = file.check(check, &Default::default())?;
         return Ok(reports_body(
             &file.name,
@@ -1483,13 +1475,7 @@ fn check_file(f: &Path, read: &Read, check: &CheckRequest) -> Result<J> {
             check.assertions,
         ));
     }
-    let ds = sparkles::Dataset::memory();
-    let source = sparkles::io::Source::from_path(f, None)
-        .with_context(|| format!("cannot read {}", f.display()))?;
-    ds.store()
-        .load(&[source])
-        .with_context(|| format!("cannot read {}", f.display()))?;
-    let req = read.request()?;
+    let ds = load_file_dataset(f, read.iri_mode)?;
     let o = ds.ontology().open(&req, &Default::default())?;
     let reports = check_opened(&o, check, &Default::default())?;
     Ok(check_body(

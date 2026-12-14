@@ -3277,3 +3277,72 @@ fn classify_is_rooted_by_default() {
     );
     assert_eq!(classify(true), j);
 }
+
+#[test]
+fn iri_mode_controls_owl_file_reads() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("x.ofn"),
+        "Ontology(Declaration(Class(<urn:c[1]>)))",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("x.owx"),
+        r#"<Ontology><Declaration><Class IRI="urn:c[1]"/></Declaration></Ontology>"#,
+    )
+    .unwrap();
+    let run = |mode: Option<&str>, args: &[&str]| {
+        let mut cmd = crate::common::cli_isolated_in(d.path());
+        cmd.env_remove("SPARKLES_SERVER")
+            .env_remove("SPARKLES_IRI_MODE");
+        if let Some(mode) = mode {
+            cmd.env("SPARKLES_IRI_MODE", mode);
+        }
+        cmd.arg("ontology").args(args).output().unwrap()
+    };
+    for path in ["x.ofn", "x.owx"] {
+        for mode in [None, Some("strict"), Some("STRICT")] {
+            let o = run(mode, &["check", path]);
+            assert!(
+                !o.status.success() && err(&o).contains("invalid IRI"),
+                "{}",
+                err(&o)
+            );
+        }
+        let o = run(Some("LeNiEnT"), &["check", path, "--mode", "strict"]);
+        assert!(o.status.success(), "{}", err(&o));
+        let o = run(
+            Some("strict"),
+            &["classify", path, "--iri-mode=lenient", "--format", "text"],
+        );
+        assert!(o.status.success(), "{}", err(&o));
+        let o = run(Some("lenient"), &["check", path, "--iri-mode", "strict"]);
+        assert!(
+            !o.status.success() && err(&o).contains("invalid IRI"),
+            "{}",
+            err(&o)
+        );
+        let o = run(
+            None,
+            &[
+                "relax",
+                "--input",
+                path,
+                "--iri-mode",
+                "lenient",
+                "--output",
+                "out.ofn",
+            ],
+        );
+        assert!(o.status.success(), "{}", err(&o));
+        let body = std::fs::read_to_string(d.path().join("out.ofn")).unwrap();
+        assert!(body.contains("urn:c%5B1%5D"), "{body}");
+    }
+    let o = run(Some("bogus"), &["check", "x.ofn"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        err(&o).contains("--iri-mode") && err(&o).contains("strict or lenient"),
+        "{}",
+        err(&o)
+    );
+}

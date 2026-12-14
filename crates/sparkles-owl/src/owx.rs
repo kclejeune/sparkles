@@ -11,6 +11,7 @@
 //! supporting `<Prefix>`, `xml:base`, `abbreviatedIRI`, `IRI`, `nodeID`, `xml:lang`,
 //! `datatypeIRI`, CDATA sections, comments and entity references with bounded nesting.
 
+use crate::IriMode;
 use crate::model::*;
 use crate::ofn::{Renderer, STANDARD_PREFIXES};
 use crate::ofn_read::{Document, ParseError};
@@ -881,7 +882,12 @@ pub fn document<'a>(
 
 /// Read an OWL/XML document into a [`Document`].
 pub fn parse(text: &str) -> Result<Document, ParseError> {
-    let mut r = XmlReader::new(text);
+    parse_with_options(text, IriMode::default())
+}
+
+/// Read an OWL/XML document with the given IRI validation policy.
+pub fn parse_with_options(text: &str, iri_mode: IriMode) -> Result<Document, ParseError> {
+    let mut r = XmlReader::new(text, iri_mode);
     r.parse_ontology()
 }
 
@@ -893,6 +899,7 @@ struct XmlReader<'a> {
     prefixes: FxHashMap<String, String>,
     declared_prefixes: Vec<(String, String)>,
     base: Option<oxiri::Iri<String>>,
+    iri_mode: IriMode,
     depth: usize,
 }
 
@@ -910,7 +917,7 @@ enum Event {
 }
 
 impl<'a> XmlReader<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, iri_mode: IriMode) -> Self {
         let mut prefixes = FxHashMap::default();
         for (p, ns) in STANDARD_PREFIXES {
             prefixes.insert(p.to_string(), ns.to_string());
@@ -923,6 +930,7 @@ impl<'a> XmlReader<'a> {
             prefixes,
             declared_prefixes: Vec::new(),
             base: None,
+            iri_mode,
             depth: 0,
         }
     }
@@ -1240,14 +1248,21 @@ impl<'a> XmlReader<'a> {
     }
 
     fn resolve_iri(&self, raw: &str) -> Result<Iri, ParseError> {
-        let resolved = if let Some(base) = &self.base {
-            base.resolve(raw)
-                .map(|i| i.into_inner())
-                .map_err(|e| self.err(format!("invalid IRI '{raw}': {e}")))?
+        if let Some(base) = &self.base {
+            self.iri_mode
+                .resolve(base, raw)
+                .map(Iri::from)
+                .map_err(|e| self.err(format!("invalid IRI '{raw}': {e}")))
         } else {
-            raw.to_string()
-        };
-        parse_iri(&resolved).map_err(|e| self.err(e.0))
+            self.absolute_iri(raw)
+        }
+    }
+
+    fn absolute_iri(&self, raw: &str) -> Result<Iri, ParseError> {
+        self.iri_mode
+            .parse(raw)
+            .map(Iri::from)
+            .map_err(|e| self.err(format!("invalid IRI <{raw}>: {e}")))
     }
 
     fn expand_abbreviated(&self, curie: &str) -> Result<Iri, ParseError> {
@@ -1259,7 +1274,7 @@ impl<'a> XmlReader<'a> {
             .get(p)
             .ok_or_else(|| self.err(format!("undeclared prefix '{p}:'")))?;
         let full = format!("{ns}{local}");
-        parse_iri(&full).map_err(|e| self.err(e.0))
+        self.absolute_iri(&full)
     }
 
     fn iri_from_attrs(&self, attrs: &[(String, String)]) -> Result<Iri, ParseError> {
@@ -1284,7 +1299,12 @@ impl<'a> XmlReader<'a> {
             }
         };
         if let Some((_, b)) = attrs.iter().find(|(k, _)| k == "xml:base") {
-            self.base = oxiri::Iri::parse(b.clone()).ok();
+            self.base = match self.iri_mode.parse(b) {
+                Ok(base) => Some(base),
+                // Preserve the original reader's treatment of an unusable base.
+                Err(_) if self.iri_mode == IriMode::Strict => None,
+                Err(e) => return Err(self.err(format!("invalid xml:base '{b}': {e}"))),
+            };
         }
         let mut header = Header::default();
         if let Some((_, iri)) = attrs.iter().find(|(k, _)| k == "ontologyIRI") {
@@ -1307,13 +1327,18 @@ impl<'a> XmlReader<'a> {
                             if !empty {
                                 self.expect_end("Prefix")?;
                             }
-                            self.prefixes.insert(pname.to_string(), piri.to_string());
+                            // Strict reads have always validated the expansion at use.
+                            let piri = if self.iri_mode == IriMode::Lenient {
+                                self.absolute_iri(piri)?.into_string()
+                            } else {
+                                piri.to_owned()
+                            };
+                            self.prefixes.insert(pname.to_string(), piri.clone());
                             if !STANDARD_PREFIXES
                                 .iter()
                                 .any(|(sp, sn)| *sp == pname && *sn == piri)
                             {
-                                self.declared_prefixes
-                                    .push((pname.to_string(), piri.to_string()));
+                                self.declared_prefixes.push((pname.to_string(), piri));
                             }
                         }
                         "Import" => {

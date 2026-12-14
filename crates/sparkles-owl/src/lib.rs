@@ -55,7 +55,7 @@ pub mod profiles;
 pub mod read;
 pub mod transform;
 
-pub use sparkles_ontology::{model, ofn, ofn_read, validate, vocab, write, write_common};
+pub use sparkles_ontology::{IriMode, model, ofn, ofn_read, validate, vocab, write, write_common};
 
 pub use model::*;
 pub use read::{Mode, Ontology, ReadOptions, is_terminological};

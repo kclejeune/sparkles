@@ -292,7 +292,7 @@ pub fn resume(
         std::process::exit(1);
     }
     let q = QueryOptions::default();
-    let w = WorkingOntology::read(file, &read.request()?, threads, &q)
+    let w = WorkingOntology::read_with_iri_mode(file, &read.request()?, threads, &q, read.iri_mode)
         .with_context(|| format!("cannot read {}", file.display()))?;
     for o in &output {
         write_working(&w, o)?;
@@ -519,7 +519,7 @@ fn log_write_report(
 fn read_input(io: &Io, opts: &StoreOptions, q: &QueryOptions) -> Result<WorkingOntology> {
     let req = io.read.request()?;
     if let Some(f) = &io.input {
-        return WorkingOntology::read(f, &req, 0, q)
+        return WorkingOntology::read_with_iri_mode(f, &req, 0, q, io.read.iri_mode)
             .with_context(|| format!("cannot read {}", f.display()));
     }
     if let Some(loc) = &io.loc {

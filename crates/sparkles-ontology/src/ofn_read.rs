@@ -14,6 +14,7 @@
 //! [`crate::validate::axiom`], so that what the reader returns can be written to triples.
 //! Errors name the line and column of the token they are about.
 
+use crate::IriMode;
 use crate::model::*;
 use crate::vocab;
 use std::collections::BTreeSet;
@@ -70,6 +71,8 @@ pub struct Options {
 /// Extended options for [`parse_with_options`] and [`parse_parallel_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParseOptions {
+    /// How to validate full IRIs and expanded names.
+    pub iri_mode: IriMode,
     /// pass over SWRL rules and count them in [`Document::rules`] instead of parsing them
     /// into [`AxiomKind::DlSafeRule`] axioms
     pub skip_rules: bool,
@@ -86,7 +89,7 @@ impl From<Options> for ParseOptions {
     fn from(o: Options) -> Self {
         ParseOptions {
             skip_rules: o.skip_rules,
-            skip_annotations: false,
+            ..Self::default()
         }
     }
 }
@@ -515,7 +518,9 @@ impl<'r, 'a> SkipParser<'r, 'a> {
                             self.reader.pos = i + 1;
                             return Ok((BorrowTok::Full(&text[start + 1..i]), start));
                         }
-                        b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => {
+                        b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C
+                            if b[i] == b'<' || self.reader.options.iri_mode == IriMode::Strict =>
+                        {
                             let bad = b[i] as char;
                             return Err(self.reader.error_at(
                                 start,
@@ -526,7 +531,8 @@ impl<'r, 'a> SkipParser<'r, 'a> {
                         }
                         c if c >= 0x80 => {
                             let ch = text[i..].chars().next().unwrap_or('x');
-                            if ch.is_whitespace() {
+                            if ch.is_whitespace() && self.reader.options.iri_mode == IriMode::Strict
+                            {
                                 return Err(self.reader.error_at(
                                     start,
                                     format!(
@@ -654,7 +660,11 @@ impl<'r, 'a> SkipParser<'r, 'a> {
     }
 
     fn validate_full_iri(&self, s: &str) -> Result<bool, ParseError> {
-        oxiri::Iri::parse(s).map_err(|e| self.reader.error(format!("invalid IRI <{s}>: {e}")))?;
+        self.reader
+            .options
+            .iri_mode
+            .validate(s)
+            .map_err(|e| self.reader.error(format!("invalid IRI <{s}>: {e}")))?;
         Ok(s == vocab::RDF_PLAIN_LITERAL)
     }
 
@@ -703,9 +713,7 @@ impl<'r, 'a> SkipParser<'r, 'a> {
                 len += s.len();
             }
             let expanded = std::str::from_utf8(&buf[..len]).expect("valid UTF-8");
-            oxiri::Iri::parse(expanded)
-                .map_err(|e| self.reader.error(format!("invalid IRI <{expanded}>: {e}")))?;
-            Ok(expanded == vocab::RDF_PLAIN_LITERAL)
+            self.validate_full_iri(expanded)
         } else {
             self.iri_scratch.clear();
             self.iri_scratch.push_str(ns);
@@ -720,11 +728,7 @@ impl<'r, 'a> SkipParser<'r, 'a> {
                     self.iri_scratch.push(c);
                 }
             }
-            oxiri::Iri::parse(self.iri_scratch.as_str()).map_err(|e| {
-                self.reader
-                    .error(format!("invalid IRI <{}>: {e}", self.iri_scratch))
-            })?;
-            Ok(self.iri_scratch == vocab::RDF_PLAIN_LITERAL)
+            self.validate_full_iri(&self.iri_scratch)
         }
     }
 
@@ -1101,7 +1105,9 @@ impl<'a> Reader<'a> {
                     return Err(self.error_at(start, "an IRI is not closed with '>'"));
                 };
                 let iri = &rest[1..end];
-                if let Some(bad) = iri.chars().find(|c| c.is_whitespace() || *c == '<') {
+                if let Some(bad) = iri.chars().find(|c| {
+                    *c == '<' || (c.is_whitespace() && self.options.iri_mode == IriMode::Strict)
+                }) {
                     return Err(self.error_at(
                         start,
                         format!("an IRI holds the character {bad:?}, or is not closed with '>'"),
@@ -1251,7 +1257,15 @@ impl<'a> Reader<'a> {
 
     fn full_iri(&mut self, s: &str) -> Result<Iri, ParseError> {
         self.charge_bytes(s.len())?;
-        parse_iri(s).map_err(|e| self.error(e.0))
+        self.checked_iri(s)
+    }
+
+    fn checked_iri(&self, s: &str) -> Result<Iri, ParseError> {
+        self.options
+            .iri_mode
+            .parse(s)
+            .map(Iri::from)
+            .map_err(|e| self.error(format!("invalid IRI <{s}>: {e}")))
     }
 
     /// The IRI of a prefixed name.
@@ -1279,7 +1293,7 @@ impl<'a> Reader<'a> {
                 s.push(c);
             }
         }
-        parse_iri(&s).map_err(|e| self.error(e.0))
+        self.checked_iri(&s)
     }
 
     fn iri(&mut self) -> Result<Iri, ParseError> {
@@ -2291,6 +2305,79 @@ pub fn triples(doc: &Document, fresh: &mut dyn FnMut() -> oxrdf::BlankNode) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iri_mode_defaults_to_strict_and_rejects_structural_errors() {
+        // The bracket and replacement-character cases occur in ORE 5753, 16542 and 9881.
+        for c in ['[', ']', '\u{fffd}', ' '] {
+            let text = format!("Ontology(Declaration(Class(<urn:a{c}b>)))");
+            assert!(parse(&text).is_err(), "{text}");
+            assert_eq!(
+                parse(&text),
+                parse_with_options(
+                    &text,
+                    ParseOptions {
+                        iri_mode: IriMode::Strict,
+                        ..Default::default()
+                    }
+                )
+            );
+        }
+        for bad in [
+            "no-scheme",
+            "no[scheme]",
+            "http://[broken]/x",
+            "urn:a <urn:b",
+        ] {
+            let text = format!("Ontology(AnnotationAssertion(rdfs:label <{bad}> \"x\"))");
+            for skip_annotations in [false, true] {
+                let options = ParseOptions {
+                    iri_mode: IriMode::Lenient,
+                    skip_annotations,
+                    ..Default::default()
+                };
+                assert!(parse_with_options(&text, options).is_err(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn iri_mode_preserves_literals_and_matches_parallel_and_logical_reads() {
+        let input = r#"Prefix(ex:=<http://ex.org/a b/>)
+Ontology(<http://[::1]/o[1]%2f>
+Annotation(rdfs:seeAlso <urn:some thing>)
+Declaration(Class(ex:C[0]))
+AnnotationAssertion(rdfs:label <urn:some thing> "literal <urn:some thing> [x] �")
+SubClassOf(<urn:c[1]�> <http://ex.org/α%20β>)
+)"#;
+        let expected = input
+            .replace("a b/", "a%20b/")
+            .replace("o[1]", "o%5B1%5D")
+            .replace("ex:C[0]", "ex:C%5B0%5D")
+            .replacen("urn:some thing", "urn:some%20thing", 2)
+            .replace("c[1]�", "c%5B1%5D%EF%BF%BD");
+        for skip_annotations in [false, true] {
+            let options = ParseOptions {
+                iri_mode: IriMode::Lenient,
+                skip_annotations,
+                ..Default::default()
+            };
+            let want = parse_with_options(
+                &expected,
+                ParseOptions {
+                    skip_annotations,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(parse_with_options(input, options).unwrap(), want);
+            assert_eq!(
+                parse_parallel_with_options(input, 4, options).unwrap(),
+                want
+            );
+            assert_eq!(chunked(input, 2, options), Some(want));
+        }
+    }
 
     /// A document whose axioms include strings that span lines, lines inside strings
     /// that begin like axioms, comments, full IRIs with parentheses and anonymous

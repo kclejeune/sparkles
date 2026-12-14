@@ -6,9 +6,8 @@
 //! with the threads, deadline and budgets of the caller's options.
 
 use super::classify::{ClassifyRequest, classify_once};
-use super::file::OntologyFile;
+use super::file::{self, OntologyFile};
 use super::{OntologyRequest, Opened};
-use crate::Dataset;
 use crate::error::{Error, Result};
 use crate::sparql::QueryOptions;
 use sparkles_owl::classify::{Classification, Excluded, Unmapped};
@@ -16,7 +15,7 @@ use sparkles_owl::ofn::Renderer;
 use sparkles_owl::transform::{
     self, Document, MaterializeOptions, ReasonOptions, ReduceOptions, RelaxOptions, Report,
 };
-use sparkles_owl::{Axiom, AxiomKind};
+use sparkles_owl::{Axiom, AxiomKind, IriMode, ofn_read};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -48,20 +47,48 @@ impl WorkingOntology {
         threads: usize,
         opts: &QueryOptions,
     ) -> Result<WorkingOntology> {
+        Self::read_with_iri_mode(path, req, threads, opts, IriMode::default())
+    }
+
+    /// Read the first document of a chain with an explicit OWL IRI policy.
+    pub fn read_with_iri_mode(
+        path: &Path,
+        req: &OntologyRequest,
+        threads: usize,
+        opts: &QueryOptions,
+        iri_mode: IriMode,
+    ) -> Result<WorkingOntology> {
         req.validate()?;
-        let source = crate::io::Source::from_path(path, None)?;
         // the native read answers the default graph of the file, leniently, at its only
         // state; any other request goes through the readers that honour it
         let plain = req.at.is_none()
             && !req.inferences
             && req.graphs() == [sparkles_reasoner::inputs::GraphRef::Default]
             && req.mode == sparkles_owl::read::Mode::Lenient;
-        if plain && source.format == crate::io::RdfSyntax::OwlFunctional {
+        let owx = file::is_owx(path);
+        if plain
+            && (owx
+                || crate::io::RdfSyntax::from_path(path)
+                    == Some(crate::io::RdfSyntax::OwlFunctional))
+        {
             let threads = match threads {
                 0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
                 n => n,
             };
-            let (doc, _) = crate::io::read_ofn(&source, threads)?;
+            let doc = if owx {
+                file::read_owx(path, iri_mode)?
+            } else {
+                let source = crate::io::Source::from_path(path, None)?;
+                crate::io::read_ofn_with_options(
+                    &source,
+                    threads,
+                    ofn_read::ParseOptions {
+                        iri_mode,
+                        ..Default::default()
+                    },
+                )?
+                .0
+            };
             return Ok(WorkingOntology {
                 name: path.display().to_string(),
                 doc: Document::new(doc.header, doc.axioms),
@@ -69,7 +96,7 @@ impl WorkingOntology {
                 unmapped: Unmapped::default(),
             });
         }
-        if let Some(file) = OntologyFile::read(path, req, threads)? {
+        if let Some(file) = OntologyFile::read_with_iri_mode(path, req, threads, iri_mode)? {
             let prefixes = file.prefixes();
             let name = file.name.clone();
             let (doc, unmapped) = file.into_counted_document(opts)?;
@@ -80,8 +107,7 @@ impl WorkingOntology {
                 unmapped,
             });
         }
-        let ds = Dataset::memory();
-        ds.store().load(&[source])?;
+        let ds = file::load_dataset(path, iri_mode)?;
         let opened = ds.ontology().open(req, opts)?;
         WorkingOntology::from_opened(path.display().to_string(), &opened, ds.prefixes(), opts)
     }
