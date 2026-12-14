@@ -13,11 +13,16 @@ the ontologies of each stratum and size band to the three sets in turn, in the o
 hash of the file name, so the split is the same on every host and shared ontologies stay
 in the same split across tasks, and keeps the copies of one ontology that the corpus holds
 under several names, which have the same fingerprint, in one set. `extract` writes the
-files of a list to a directory, for the reasoners.
+files of a list to a directory, for the reasoners. By default, `extract` deterministically
+percent-encodes RFC 3987-invalid IRI characters (`[`, `]`, and U+FFFD) inside `<...>` IRI
+tokens (leaving quoted string literals and syntax untouched) so upstream ORE 2015 files
+with malformed IRIs are repaired identically for every reasoner, and records original and
+repaired SHA-256 digests plus replacement counts in `DIR/iri-repairs.json`. Pass
+`--no-repair-iris` for raw archive bytes.
 
     ore-dl.py scan ZIP OUT.jsonl [--task classification|consistency|realization] [--jobs N]
     ore-dl.py select SCAN.jsonl OUT.tsv [--inventory SHARED.jsonl ...]
-    ore-dl.py extract ZIP LIST DIR
+    ore-dl.py extract ZIP LIST DIR [--no-repair-iris]
 
 An axiom is Horn when the clause it stands for has at most one disjunct, which the
 polarity counts of Krötzsch, Rudolph and Hitzler (*Complexities of Horn Description
@@ -790,23 +795,98 @@ def cmd_select(scan, out, inventory_paths=None):
                     )) + "\n")
 
 
-def cmd_extract(path, listing, d):
-    z = zipfile.ZipFile(path)
-    names = {i.filename.split("/")[-1]: i for i in z.infolist() if "/files/" in i.filename}
+IRI_REPAIR_MAP = {
+    "[": "%5B",
+    "]": "%5D",
+    "\ufffd": "%EF%BF%BD",
+}
+IRI_REPAIR_TOKENS = re.compile(r'"(?:[^"\\]+|\\.)*"|#[^\n]*|(<[^>]*>)', re.DOTALL)
+
+
+def repair_invalid_iris(text: str) -> tuple[str, dict[str, int]]:
+    """Percent-encode RFC 3987-invalid IRI characters inside `<...>` tokens.
+
+    Scans OWL Functional-Style Syntax tokens while leaving quoted string literals
+    (including `\\"` and `\\\\` escapes and multi-line strings) and `#` comments
+    untouched. Only `[`, `]`, and U+FFFD inside `<...>` IRI tokens are replaced.
+    Returns `(repaired_text, replacement_counts)`.
+    """
+    if "[" not in text and "]" not in text and "\ufffd" not in text:
+        return text, {}
+
+    counts: dict[str, int] = {}
+
+    def _replace_token(match: re.Match[str]) -> str:
+        iri = match.group(1)
+        if iri is None:
+            return match.group(0)
+        if "[" not in iri and "]" not in iri and "\ufffd" not in iri:
+            return iri
+        out = []
+        for ch in iri:
+            repl = IRI_REPAIR_MAP.get(ch)
+            if repl is not None:
+                counts[ch] = counts.get(ch, 0) + 1
+                out.append(repl)
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    repaired = IRI_REPAIR_TOKENS.sub(_replace_token, text)
+    return repaired, dict(sorted(counts.items()))
+
+
+def cmd_extract(path, listing, d, repair_iris=True):
     os.makedirs(d, exist_ok=True)
     with open(listing) as f:
         lines = f.readlines()
-    for line in lines:
-        n = line.split("\t")[0].strip()
-        if not n or n == "file":
-            continue
-        target = os.path.join(d, n)
-        if os.path.exists(target) and os.path.getsize(target) == names[n].file_size:
-            continue
-        with z.open(names[n]) as src, open(target + ".part", "wb") as dst:
-            while chunk := src.read(1 << 20):
-                dst.write(chunk)
-        os.replace(target + ".part", target)
+    repairs_by_file = {}
+    with zipfile.ZipFile(path) as z:
+        names = {i.filename.split("/")[-1]: i for i in z.infolist() if "/files/" in i.filename}
+        for line in lines:
+            n = line.split("\t")[0].strip()
+            if not n or n == "file":
+                continue
+            target = os.path.join(d, n)
+            if not repair_iris:
+                if os.path.exists(target) and os.path.getsize(target) == names[n].file_size:
+                    continue
+                with z.open(names[n]) as src, open(target + ".part", "wb") as dst:
+                    while chunk := src.read(1 << 20):
+                        dst.write(chunk)
+                os.replace(target + ".part", target)
+                continue
+
+            raw_bytes = z.read(names[n])
+            repaired_text, counts = repair_invalid_iris(
+                raw_bytes.decode("utf-8", errors="replace")
+            )
+            if counts:
+                out_bytes = repaired_text.encode("utf-8")
+                repairs_by_file[n] = {
+                    "file": n,
+                    "original_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "repaired_sha256": hashlib.sha256(out_bytes).hexdigest(),
+                    "replacements": counts,
+                }
+                with open(target + ".part", "wb") as dst:
+                    dst.write(out_bytes)
+                os.replace(target + ".part", target)
+            else:
+                if os.path.exists(target) and os.path.getsize(target) == len(raw_bytes):
+                    continue
+                with open(target + ".part", "wb") as dst:
+                    dst.write(raw_bytes)
+                os.replace(target + ".part", target)
+
+    if repair_iris:
+        manifest_path = os.path.join(d, "iri-repairs.json")
+        manifest = {
+            "repaired": [repairs_by_file[k] for k in sorted(repairs_by_file)],
+        }
+        with open(manifest_path + ".part", "w", encoding="utf-8") as dst:
+            dst.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        os.replace(manifest_path + ".part", manifest_path)
 
 
 def build_parser():
@@ -825,6 +905,11 @@ def build_parser():
     ext.add_argument("zip_path")
     ext.add_argument("listing_path")
     ext.add_argument("out_dir")
+    ext.add_argument(
+        "--no-repair-iris",
+        action="store_true",
+        help="Write raw archive bytes without percent-encoding invalid IRI characters.",
+    )
     return ap
 
 
@@ -842,7 +927,12 @@ def main(argv):
     elif args.cmd == "select":
         cmd_select(args.scan_path, args.out_path, inventory_paths=args.inventory or None)
     elif args.cmd == "extract":
-        cmd_extract(args.zip_path, args.listing_path, args.out_dir)
+        cmd_extract(
+            args.zip_path,
+            args.listing_path,
+            args.out_dir,
+            repair_iris=not args.no_repair_iris,
+        )
     return 0
 
 

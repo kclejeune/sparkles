@@ -46,4 +46,13 @@ ChEBI lite and ORE 2015 (Zenodo record 18578, `ore2015_sample.zip`). Interleaved
 Sparkles/Konclude DL timing rounds use `scripts/elk-compare/ore-dl-bench.py`, keeping
 Konclude's taxonomy conversion and HermiT oracle checks outside the timed window.
 
+The upstream Zenodo ORE 2015 archive contains three DL files with RFC 3987-invalid
+characters inside IRIs: `[` and `]` in `ore_ont_5753.owl`, and `U+FFFD` in
+`ore_ont_16542.owl` and `ore_ont_9881.owl`. By default, `scripts/elk-compare/ore-dl.py
+extract` deterministically percent-encodes those characters inside `<...>` IRI tokens
+while leaving quoted string literals untouched so every compared engine reads the same
+repaired inputs. Extraction writes `iri-repairs.json` beside the extracted files with
+the original and repaired SHA-256 digests and per-character replacement counts for each
+modified ontology, and `--no-repair-iris` extracts the raw archive bytes instead.
+
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md)
