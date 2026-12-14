@@ -678,3 +678,49 @@ fn locality_extraction_polls_every_32_steps_including_rejected_postings() {
     loc.free(&meter);
     assert_eq!(meter.live(), 0);
 }
+
+#[test]
+fn seed_scans_stop_and_restore_admission() {
+    let meter = Meter::new(None);
+    assert!(meter.grow(17));
+    let seeds = ["http://e/#Seed"; 96];
+    let mut index = LocalityIndex::build(&[], &|| false, &meter).unwrap();
+    for cancel_at in [1, 4] {
+        let polls = Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() == cancel_at
+        };
+        let mark = meter.live();
+        let result = bottom_module_iris_refs(&[], &seeds, &stop, &meter);
+        assert!(matches!(result, Err(Stopped::Caller)));
+        assert_eq!(meter.live(), mark);
+        polls.set(0);
+        let result = index.bottom_module_iris(&seeds, None, &stop, &meter);
+        assert!(matches!(result, Err(Stopped::Caller)));
+        assert_eq!(meter.live(), mark);
+    }
+    index.free(&meter);
+    assert_eq!(meter.live(), 17);
+}
+
+#[test]
+fn seed_sort_and_dedup_stop_and_restore_admission() {
+    let (k, _) = read("SubClassOf(:Seed :Hub)");
+    let rows: Vec<_> = k.iter().collect();
+    let meter = Meter::new(None);
+    let mut index = LocalityIndex::build(&rows, &|| false, &meter).unwrap();
+    let mark = meter.live();
+    for cancel_at in [4, 7] {
+        let polls = Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() == cancel_at
+        };
+        let result = index.bottom_module_iris(&["http://e/#Seed"; 96], None, &stop, &meter);
+        assert!(matches!(result, Err(Stopped::Caller)));
+        assert_eq!(meter.live(), mark);
+    }
+    index.free(&meter);
+    assert_eq!(meter.live(), 0);
+}

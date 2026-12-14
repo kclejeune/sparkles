@@ -6049,6 +6049,41 @@ fn inverse_sweep_keeps_taxonomies_charged_through_consumption() {
 }
 
 #[test]
+fn successful_buckets_poll_and_release_on_cancel() {
+    let axioms = ontology("SubClassOf(:A :B)");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(&rows, &Limits::default());
+    let polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            polls.fetch_add(1, Ordering::Relaxed) == 1
+        })),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    assert!(meter.grow(17));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    {
+        let mut accepted = Vec::new();
+        let result = complement::absorb_tested_buckets(
+            vec![vec![1, 2]; 2048],
+            &vec![class("A"); 2048],
+            &out.taxonomy,
+            (&mut accepted, &mut Held::new(&meter)),
+            (&mut Vec::new(), &mut Held::new(&meter)),
+            &s,
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(accepted.len(), 32);
+    }
+    assert_eq!(meter.live(), 17);
+}
+
+#[test]
 fn early_counts_respect_explicit_work_limits() {
     use std::fmt::Write;
     let mut body = String::new();

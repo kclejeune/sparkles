@@ -88,6 +88,52 @@ struct Detected<'a, 'm> {
     _held: Held<'m>,
 }
 
+/// Partition one complete batch. A missing test row invalidates the proof.
+pub(super) fn absorb_tested_buckets(
+    to_test: Vec<Vec<usize>>,
+    test_classes: &[Class],
+    b_tax: &Taxonomy,
+    (consistent_buckets, out_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
+    (pending, pending_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    let limits = s.limits;
+    let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
+    let to_test_len = to_test.len();
+    let mut scan = TerminologyScan { limits, steps: 0 };
+    for (bi, bucket) in to_test.into_iter().enumerate() {
+        scan.step()?;
+        let Some(nid) = b_tax.node_of(&test_classes[bi]) else {
+            return Ok(false);
+        };
+        let sat_ok = Some(nid) != b_bot;
+        if sat_ok {
+            out_held.grow(vec_bytes(&bucket), s)?;
+            out_held.push_vec(consistent_buckets, bucket, s)?;
+        } else {
+            let rem = to_test_len.saturating_sub(bi + 1);
+            let ways = if bucket.len() >= 32 && pending.len() + rem + 8 <= MAX_BATCH_TESTS {
+                8
+            } else if bucket.len() >= 8 && pending.len() + rem + 4 <= MAX_BATCH_TESTS {
+                4
+            } else {
+                2
+            };
+            let chunk = bucket.len().div_ceil(ways);
+            for part in bucket.chunks(chunk) {
+                let mut piece = Vec::new();
+                pending_held.reserve_vec(&mut piece, part.len(), s)?;
+                for &item in part {
+                    scan.step()?;
+                    piece.push(item);
+                }
+                pending_held.push_vec(pending, piece, s)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn pos_proxy(i: usize) -> Class {
     Class::new(format!("{POS_PROXY_PREFIX}{i}"))
 }
@@ -1678,41 +1724,15 @@ fn classify_inner<'m>(
                     let Some((b_live, true, b_tax, b_tax_held, _, _)) = batch_run else {
                         return Ok(None);
                     };
-                    let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
-                    let to_test_len = to_test.len();
-                    for (bi, bucket) in to_test.into_iter().enumerate() {
-                        let Some(nid) = b_tax.node_of(&test_classes[bi]) else {
-                            return Ok(None);
-                        };
-                        let sat_ok = Some(nid) != b_bot;
-                        if sat_ok {
-                            out_held.grow(vec_bytes(&bucket), s)?;
-                            out_held.push_vec(&mut consistent_buckets, bucket, s)?;
-                        } else {
-                            let rem = to_test_len.saturating_sub(bi + 1);
-                            let ways = if bucket.len() >= 32
-                                && pending.len() + rem + 8 <= MAX_BATCH_TESTS
-                            {
-                                8
-                            } else if bucket.len() >= 8
-                                && pending.len() + rem + 4 <= MAX_BATCH_TESTS
-                            {
-                                4
-                            } else {
-                                2
-                            };
-                            let chunk = bucket.len().div_ceil(ways);
-                            for part in bucket.chunks(chunk) {
-                                let mut piece = Vec::new();
-                                pending_held.reserve_vec(&mut piece, part.len(), s)?;
-                                let mut scan = TerminologyScan { limits, steps: 0 };
-                                for &item in part {
-                                    scan.step()?;
-                                    piece.push(item);
-                                }
-                                pending_held.push_vec(&mut pending, piece, s)?;
-                            }
-                        }
+                    if !absorb_tested_buckets(
+                        to_test,
+                        &test_classes,
+                        &b_tax,
+                        (&mut consistent_buckets, &mut out_held),
+                        (&mut pending, &mut pending_held),
+                        s,
+                    )? {
+                        return Ok(None);
                     }
                     drop((b_live, b_tax, b_tax_held));
                 }

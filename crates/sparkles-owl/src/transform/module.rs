@@ -130,7 +130,9 @@ fn bottom_module_iter_refs<'a, 's>(
         let work = Work::new(given.len().saturating_mul(128), stop, meter);
         let mut x = Extraction::new(&ix, Mode::Bottom, None, &work);
         let mut ids = Vec::new();
+        let tick = module_scan(stop);
         for iri in seed_iris.clone() {
+            tick()?;
             if let Some(id) = ix.id(iri)
                 && !meter.push(&mut ids, id)
             {
@@ -153,6 +155,7 @@ fn bottom_module_iter_refs<'a, 's>(
             }
             seed_set = FxHashSet::with_capacity_and_hasher(seed_len, Default::default());
             for iri in seed_iris {
+                tick()?;
                 seed_set.insert(iri);
             }
         }
@@ -276,7 +279,9 @@ impl<'a> LocalityIndex<'a> {
                     return Err(Stopped::Memory);
                 }
             }
-            decls.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            sparkles_budget::sort_checked_by(&mut decls, module_scan(stop), |a, b| {
+                Ok(a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)))
+            })?;
 
             let work = Work::new(given.len().saturating_mul(64).max(16_384), stop, meter);
             let collect_empty = |mode: Mode| -> Result<(Vec<u32>, Vec<u32>), Stopped> {
@@ -424,12 +429,18 @@ impl<'a> LocalityIndex<'a> {
                     Mode::Top => (&self.empty_top_axioms, &self.empty_top_sig),
                 };
                 for &j in base_axs {
+                    if !work.poll_step() {
+                        return Ok(false);
+                    }
                     self.mod_stamp[j as usize] = st;
                     if !work.push(out_axioms, j) {
                         return Ok(false);
                     }
                 }
                 for &e in base_sig {
+                    if !work.poll_step() {
+                        return Ok(false);
+                    }
                     self.sig_stamp[e as usize] = st;
                     if !work.push(out_sig, e) {
                         return Ok(false);
@@ -437,6 +448,9 @@ impl<'a> LocalityIndex<'a> {
                 }
             }
             for &e in seed_ids {
+                if !work.poll_step() {
+                    return Ok(false);
+                }
                 if self.sig_stamp[e as usize] != st {
                     self.sig_stamp[e as usize] = st;
                     if !work.push(out_sig, e) || !work.push(&mut queue, e) {
@@ -596,6 +610,26 @@ impl<'a> LocalityIndex<'a> {
         }
     }
 
+    fn seed_ids(
+        &self,
+        seed_iris: &[&str],
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Vec<u32>, Stopped> {
+        let tick = module_scan(stop);
+        let mut ids = Vec::new();
+        for &iri in seed_iris {
+            tick()?;
+            if let Some(id) = self.ix.id(iri)
+                && !meter.push(&mut ids, id)
+            {
+                return Err(Stopped::Memory);
+            }
+        }
+        sort_unique_by_key(&mut ids, |&id| id, &tick)?;
+        Ok(ids)
+    }
+
     fn materialize_module(
         &self,
         axiom_ids: &[u32],
@@ -604,13 +638,11 @@ impl<'a> LocalityIndex<'a> {
         stop: &dyn Fn() -> bool,
         meter: &Meter<'_>,
     ) -> Result<ExtractedModule<'a>, Stopped> {
-        sig_ids.sort_unstable();
-        sig_ids.dedup();
+        let tick = module_scan(stop);
+        sort_unique_by_key(&mut sig_ids, |&id| id, &tick)?;
         let mut entries: Vec<(usize, &'a AxiomKind)> = Vec::new();
-        for (idx, &j) in axiom_ids.iter().enumerate() {
-            if polled(idx, stop) {
-                return Err(Stopped::Caller);
-            }
+        for &j in axiom_ids {
+            tick()?;
             if !meter.push(
                 &mut entries,
                 (self.given_pos[j as usize], self.ix.axioms[j as usize]),
@@ -622,6 +654,7 @@ impl<'a> LocalityIndex<'a> {
             |iri: &str, entries: &mut Vec<(usize, &'a AxiomKind)>| -> Result<(), Stopped> {
                 let mut at = self.decls.partition_point(|d| d.0 < iri);
                 while let Some(&(d_iri, pos, ax)) = self.decls.get(at) {
+                    tick()?;
                     if d_iri != iri {
                         break;
                     }
@@ -632,24 +665,23 @@ impl<'a> LocalityIndex<'a> {
                 }
                 Ok(())
             };
-        for (idx, &e) in sig_ids.iter().enumerate() {
-            if polled(idx, stop) {
-                return Err(Stopped::Caller);
-            }
+        for &e in &sig_ids {
+            tick()?;
             add_decls(self.ix.names[e as usize].as_str(), &mut entries)?;
         }
         for &iri in seed_iris {
+            tick()?;
             if self.ix.id(iri).is_none() {
                 add_decls(iri, &mut entries)?;
             }
         }
-        entries.sort_unstable_by_key(|&(pos, _)| pos);
-        entries.dedup_by_key(|e| e.0);
+        sort_unique_by_key(&mut entries, |e| e.0, &tick)?;
         let mut axioms = Vec::new();
         if !meter.reserve(&mut axioms, entries.len()) {
             return Err(Stopped::Memory);
         }
         for (_, ax) in entries {
+            tick()?;
             axioms.push(ax);
         }
         Ok(ExtractedModule {
@@ -675,16 +707,7 @@ impl<'a> LocalityIndex<'a> {
                 stop,
                 meter,
             );
-            let mut ids = Vec::new();
-            for &iri in seed_iris {
-                if let Some(id) = self.ix.id(iri)
-                    && !meter.push(&mut ids, id)
-                {
-                    return Err(Stopped::Memory);
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
+            let ids = self.seed_ids(seed_iris, stop, meter)?;
             // Start with whichever empty-signature base is smaller; both ⊥⊤* and ⊤⊥*
             // converge to the same unique star module.
             let mut mode = if self.empty_bottom_axioms.len() <= self.empty_top_axioms.len() {
@@ -774,16 +797,7 @@ impl<'a> LocalityIndex<'a> {
                 stop,
                 meter,
             );
-            let mut ids = Vec::new();
-            for &iri in seed_iris {
-                if let Some(id) = self.ix.id(iri)
-                    && !meter.push(&mut ids, id)
-                {
-                    return Err(Stopped::Memory);
-                }
-            }
-            ids.sort_unstable();
-            ids.dedup();
+            let ids = self.seed_ids(seed_iris, stop, meter)?;
             let mut active = Vec::new();
             let mut sig = Vec::new();
             if !self.extract_pass(Mode::Bottom, &ids, None, &mut active, &mut sig, &work)? {
@@ -1351,6 +1365,37 @@ pub(crate) fn coverage_refs<'c>(
     });
     meter.settle(mark, given, kept);
     c
+}
+
+/// Share a poll counter across seed collection, ordering and materialization.
+fn module_scan(stop: &dyn Fn() -> bool) -> impl Fn() -> Result<(), Stopped> + '_ {
+    let steps = Cell::new(0usize);
+    move || {
+        let i = steps.get();
+        steps.set(i.wrapping_add(1));
+        if polled(i, stop) {
+            return Err(Stopped::Caller);
+        }
+        Ok(())
+    }
+}
+
+fn sort_unique_by_key<T: Copy, K: Ord>(
+    values: &mut Vec<T>,
+    key: impl Fn(&T) -> K,
+    tick: &impl Fn() -> Result<(), Stopped>,
+) -> Result<(), Stopped> {
+    sparkles_budget::sort_checked_by(values, tick, |a, b| Ok(key(a).cmp(&key(b))))?;
+    let mut kept = 0;
+    for i in 0..values.len() {
+        tick()?;
+        if kept == 0 || key(&values[i]) != key(&values[kept - 1]) {
+            values[kept] = values[i];
+            kept += 1;
+        }
+    }
+    values.truncate(kept);
+    Ok(())
 }
 
 /// Whether `stop` says to stop at the `i`th step of a scan, which asks it once every
@@ -2232,6 +2277,9 @@ impl<'i> Extraction<'i> {
         entity: &mut dyn FnMut(u32) -> Step,
     ) {
         for &e in seed {
+            if self.work.is_some_and(|w| !w.poll_step()) {
+                return;
+            }
             if let Step::Stop = entity(e) {
                 return;
             }
