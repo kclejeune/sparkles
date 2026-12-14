@@ -2520,6 +2520,18 @@ struct Against {
     lower_of: Vec<Box<[u32]>>,
 }
 
+fn metered_probe<'a>(name: &str, buf: &'a mut String, s: &Scratch<'_>) -> Result<&'a str, Error> {
+    let required = guarded::probe_len(name);
+    if required > buf.capacity() {
+        s.grow(required)?;
+        let old = buf.capacity();
+        buf.clear();
+        buf.reserve_exact(required);
+        s.meter.free(old);
+    }
+    Ok(guarded::probe_into(name, buf))
+}
+
 fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against>, Error> {
     let n = low.nodes().len();
     s.grow(2 * n * size_of::<u32>() + up.tax.nodes().len() * size_of::<Box<[u32]>>())?;
@@ -2546,15 +2558,7 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
             // class that only the witness run proved empty has none either, and the
             // bound then says nothing of that class.
             if up.probed && empty != Some(i) {
-                let required = guarded::probe_len(c.as_str());
-                if required > probe_buf.capacity() {
-                    s.grow(required)?;
-                    let old = probe_buf.capacity();
-                    probe_buf.clear();
-                    probe_buf.reserve_exact(required);
-                    s.meter.free(old);
-                }
-                let probe_iri = guarded::probe_into(c.as_str(), &mut probe_buf);
+                let probe_iri = metered_probe(c.as_str(), &mut probe_buf, s)?;
                 node_of[i] = match up.tax.node_of_iri(probe_iri) {
                     Some(p) => p as u32,
                     None if up.own || up.is_direct(m) => m as u32,
@@ -3050,7 +3054,9 @@ impl Cap {
             s,
         );
         self.settle_meter(mark, before, s.meter);
-        res
+        let result = ScanStop::finish(res)?.flatten();
+        self.broken |= result.is_none();
+        Ok(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3066,7 +3072,7 @@ impl Cap {
         classes_only: bool,
         direct_low: Option<&[bool]>,
         s: &Scratch<'_>,
-    ) -> Result<Option<usize>, Error> {
+    ) -> Result<Option<usize>, ScanStop> {
         let n_low = low.nodes().len();
         let n_expr = up.interner.nodes.len();
         s.grow(
@@ -3078,12 +3084,10 @@ impl Cap {
         if (super::index::TOP as usize) < n_expr {
             expr_to_low[super::index::TOP as usize] = rows.top;
         }
-        let mut this_unsat = 1usize; // owl:Nothing
+        let mut bottom = FxHashSet::default();
+        let mut queue = Vec::new();
         for (id, &is_met) in up.interner.met.iter().enumerate() {
-            if !s.spend_with_poll_interval(1, 32)? {
-                self.broken = true;
-                return Ok(None);
-            }
+            s.scan_step()?;
             if !is_met {
                 continue;
             }
@@ -3091,25 +3095,47 @@ impl Cap {
             let Some(e) = up.interner.get(&super::index::Node::Class(id as u32)) else {
                 continue;
             };
-            if up.is_bottom(e) {
-                this_unsat += 1;
+            if up.is_bottom(e) && s.hash_set_insert(&mut bottom, e)? {
+                s.push(&mut queue, e)?;
             }
             if let Some(l) = low.node_of(c) {
                 if (e as usize) < n_expr {
                     expr_to_low[e as usize] = l as u32;
                 }
             } else if !(probed && guarded::ours(c.as_str())) {
-                self.broken = true;
                 return Ok(None);
             }
         }
+        // Lift bottom through mutual subsumption as query_closure does. Check
+        // the reverse edge after the visitor has released the context lock.
+        let mut candidates = Vec::new();
+        while let Some(u) = queue.pop() {
+            s.scan_step()?;
+            candidates.clear();
+            up.visit_all_named_subsumers(
+                u,
+                || s.scan_step(),
+                |e| {
+                    if up.is_visible_class(e) && !bottom.contains(&e) {
+                        s.push(&mut candidates, e)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for &e in &candidates {
+                s.scan_step()?;
+                if up.raw_has_subsumer(e, u) && s.hash_set_insert(&mut bottom, e)? {
+                    s.push(&mut queue, e)?;
+                }
+            }
+        }
+        let unsatisfiable = |e| e == super::index::BOTTOM || bottom.contains(&e) || up.is_bottom(e);
+        let this_unsat = 1 + bottom.len();
+        let mut probe_buf = String::new();
         let mut class_ex_of: Vec<u32> = vec![u32::MAX; n_low];
         let mut answer_ex_of: Vec<u32> = vec![u32::MAX; n_low];
         for (x, node) in low.nodes().iter().enumerate() {
-            if !s.spend_with_poll_interval(1, 32)? {
-                self.broken = true;
-                return Ok(None);
-            }
+            s.scan_step()?;
             let x_u32 = x as u32;
             let Some(c) = node.classes.first() else {
                 continue;
@@ -3123,12 +3149,11 @@ impl Cap {
                 if classes_only && self.extras[x].as_ref().is_some_and(Vec::is_empty) {
                     continue;
                 }
-                self.broken = true;
                 return Ok(None);
             };
             class_ex_of[x] = e;
             answer_ex_of[x] = if probed {
-                if let Some(p) = up.met_class_ex(&guarded::probe(c.as_str())) {
+                if let Some(p) = up.met_class_ex(metered_probe(c.as_str(), &mut probe_buf, s)?) {
                     p
                 } else if own || direct_low.is_some_and(|d| d.get(x).copied().unwrap_or(false)) {
                     e
@@ -3143,116 +3168,89 @@ impl Cap {
         // hidden internal classes, matching `taxonomy::lift_top`).
         let mut top_low: Vec<u32> = Vec::new();
         s.push(&mut top_low, rows.top)?;
-        let mut top_queue: Vec<u32> = Vec::new();
-        s.push(&mut top_queue, super::index::TOP)?;
-        let mut top_seen: FxHashSet<u32> = FxHashSet::default();
-        top_seen.insert(super::index::TOP);
-        let mut top_steps = 0usize;
-        while let Some(u) = top_queue.pop() {
-            let res = up.visit_satisfiable_named_subsumers(
-                u,
-                || {
-                    top_steps += 1;
-                    if top_steps.is_multiple_of(32) {
-                        poll(s.limits)?;
-                    }
-                    Ok(())
-                },
-                |ex| {
-                    if top_seen.insert(ex) {
-                        s.push(&mut top_queue, ex)?;
-                        if let Some(&l) = expr_to_low.get(ex as usize)
-                            && l != u32::MAX
-                        {
-                            s.push(&mut top_low, l)?;
-                        }
-                    }
-                    Ok(())
-                },
-            );
-            if res? == Some(true) {
-                self.broken = true;
-                return Ok(None);
+        s.push(&mut queue, super::index::TOP)?;
+        let mut top_seen = FxHashSet::default();
+        s.hash_set_insert(&mut top_seen, super::index::TOP)?;
+        while let Some(u) = queue.pop() {
+            s.scan_step()?;
+            if unsatisfiable(u) {
+                if u == super::index::TOP {
+                    return Ok(None);
+                }
+                continue;
             }
+            if let Some(&l) = expr_to_low.get(u as usize)
+                && l != u32::MAX
+            {
+                s.push(&mut top_low, l)?;
+            }
+            up.visit_satisfiable_named_subsumers(
+                u,
+                || s.scan_step(),
+                |e| {
+                    if s.hash_set_insert(&mut top_seen, e)? {
+                        s.push(&mut queue, e)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         sort(&mut top_low, s.limits)?;
         top_low.dedup();
-        drop(top_queue);
-        drop(top_seen);
 
-        // Read individual types directly into `low` node coordinates.
-        let mut mine: Vec<u64> = Vec::new();
-        let mut failed: Option<Error> = None;
-        let mut declined = false;
-        let visited = up.visit_realization(&mut |ind, classes| {
-            let Ok(i) = individuals.binary_search_by(|n| n.as_str().cmp(ind)) else {
-                declined = true;
-                return false;
-            };
-            let hi = (i as u64) << 32;
-            for (at, c) in classes.enumerate() {
-                if probed && guarded::ours(c) {
-                    if at % RANGE_POLL_STEP == RANGE_POLL_STEP - 1
-                        && let Err(e) = poll(s.limits)
+        // Stream met types into lower-bound coordinates. The two closures
+        // above already cover universal types and all visible bottom classes.
+        let mut mine = Vec::new();
+        if !individuals.is_empty() {
+            if up.dirty || up.index.is_none() || !up.consistent || up.split_answer.is_some() {
+                return Ok(None);
+            }
+            up.try_visit_met_individuals(
+                || s.scan_step(),
+                |ex, ind| {
+                    if super::index::is_anonymous(ind)
+                        || (up.reduced && ind.as_str().starts_with(dl_reduce::PREFIX))
                     {
-                        failed = Some(e);
-                        return false;
+                        return Ok(());
                     }
-                    continue;
-                }
-                let Some(l) = low.node_of_iri(c) else {
-                    declined = true;
-                    return false;
-                };
-                match s.spend(1) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        declined = true;
-                        return false;
+                    let i = individuals
+                        .binary_search_by(|n| n.as_str().cmp(ind.as_str()))
+                        .map_err(|_| ScanStop::Over)?;
+                    let hi = (i as u64) << 32;
+                    up.visit_satisfiable_named_subsumers(
+                        ex,
+                        || s.scan_step(),
+                        |e| {
+                            if !bottom.contains(&e)
+                                && let Some(&l) = expr_to_low.get(e as usize)
+                                && l != u32::MAX
+                            {
+                                s.push(&mut mine, hi | l as u64)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    for &tl in &top_low {
+                        s.scan_step()?;
+                        s.push(&mut mine, hi | tl as u64)?;
                     }
-                    Err(e) => {
-                        failed = Some(e);
-                        return false;
-                    }
-                }
-                if let Err(e) = s.push(&mut mine, hi | l as u64) {
-                    failed = Some(e);
-                    return false;
-                }
-            }
-            for &tl in &top_low {
-                if let Err(e) = s.push(&mut mine, hi | tl as u64) {
-                    failed = Some(e);
-                    return false;
-                }
-            }
-            true
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        if declined || visited != Some(Some(true)) {
-            self.broken = true;
-            return Ok(None);
+                    Ok(())
+                },
+            )?;
         }
         sort(&mut mine, s.limits)?;
         mine.dedup();
-        if !s.spend(low_types.len())? {
-            self.broken = true;
-            return Ok(None);
-        }
-        if low_types.iter().any(|p| mine.binary_search(p).is_err()) {
-            self.broken = true;
-            return Ok(None);
+        for p in low_types {
+            s.scan_step()?;
+            if mine.binary_search(p).is_err() {
+                return Ok(None);
+            }
         }
         let next_extra_types = match &self.extra_types {
             None => {
                 let mut v = Vec::new();
                 for &p in &mine {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        self.broken = true;
-                        return Ok(None);
-                    }
+                    s.scan_step()?;
                     if low_types.binary_search(&p).is_err() {
                         s.push(&mut v, p)?;
                     }
@@ -3263,10 +3261,7 @@ impl Cap {
             Some(cur) => {
                 let mut v = Vec::new();
                 for &p in cur {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        self.broken = true;
-                        return Ok(None);
-                    }
+                    s.scan_step()?;
                     if mine.binary_search(&p).is_ok() {
                         s.push(&mut v, p)?;
                     }
@@ -3278,12 +3273,8 @@ impl Cap {
         drop(mine);
 
         let mut open = OpenRows::default();
-        let mut visit_steps = 0usize;
         for (x, node) in low.nodes().iter().enumerate() {
-            if !s.spend_with_poll_interval(1, 32)? {
-                self.broken = true;
-                return Ok(None);
-            }
+            s.scan_step()?;
             let x_u32 = x as u32;
             if x_u32 == rows.bottom || node.classes.is_empty() {
                 continue;
@@ -3291,7 +3282,7 @@ impl Cap {
             let ans_ex = answer_ex_of[x];
             let extra = &mut self.extras[x];
             match extra {
-                _ if ans_ex == u32::MAX || up.is_bottom(ans_ex) => {}
+                _ if ans_ex == u32::MAX || unsatisfiable(ans_ex) => {}
                 None => {
                     let mut row: Vec<u32> = Vec::new();
                     if let Some(&self_l) = expr_to_low.get(ans_ex as usize)
@@ -3301,20 +3292,14 @@ impl Cap {
                         s.push(&mut row, self_l)?;
                     }
                     for &tl in &top_low {
+                        s.scan_step()?;
                         if !rows.has(x_u32, tl) {
                             s.push(&mut row, tl)?;
                         }
                     }
-                    let mut work_exhausted = false;
                     let visited_sat = up.visit_satisfiable_named_subsumers(
                         ans_ex,
-                        || {
-                            visit_steps += 1;
-                            if visit_steps.is_multiple_of(32) && !s.spend(32)? {
-                                work_exhausted = true;
-                            }
-                            Ok::<(), Error>(())
-                        },
+                        || s.scan_step(),
                         |ex| {
                             if let Some(&l) = expr_to_low.get(ex as usize)
                                 && l != u32::MAX
@@ -3325,10 +3310,6 @@ impl Cap {
                             Ok(())
                         },
                     )?;
-                    if work_exhausted {
-                        self.broken = true;
-                        return Ok(None);
-                    }
                     if visited_sat != Some(true) {
                         sort(&mut row, s.limits)?;
                         row.dedup();
@@ -3340,10 +3321,7 @@ impl Cap {
                 Some(cur) => {
                     let mut kept = 0;
                     for i in 0..cur.len() {
-                        if !s.spend_with_poll_interval(1, 32)? {
-                            self.broken = true;
-                            return Ok(None);
-                        }
+                        s.scan_step()?;
                         let l = cur[i];
                         let theirs = class_ex_of[l as usize];
                         if (theirs != u32::MAX && up.raw_has_subsumer(ans_ex, theirs))

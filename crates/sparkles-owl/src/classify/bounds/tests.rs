@@ -6187,3 +6187,100 @@ fn streamed_types_poll_within_a_single_large_row() {
     ));
     assert_eq!(meter.mark(), 0);
 }
+
+#[test]
+fn fold_sat_rows_admits_probe_storage_before_lookup() {
+    let axioms = ontology(&format!("Declaration(Class(:{}))", "A".repeat(16384)));
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let (out, up) = classify(&refs, &limits);
+    let low = &out.taxonomy;
+    let meter = Meter::new(Some(&|used| used <= 8192));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let rows = closure(low, false, &s).unwrap().unwrap();
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    let before = meter.live();
+    let result = cap.fold_sat(&up, low, &rows, &[], &[], true, true, false, None, &s);
+    assert!(matches!(result, Err(Error::Memory { .. })), "{result:?}");
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
+fn fold_sat_rows_stops_at_first_refused_entry() {
+    let body: String = (0..512).map(|i| format!("SubClassOf(:A :B{i}) ")).collect();
+    let axioms = ontology(&body);
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let (out, up) = classify(&refs, &limits);
+    let low = &out.taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let rows = closure(low, false, &s).unwrap().unwrap();
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    let before = meter.live();
+    s.work.set(
+        ROW_WORK
+            - up.interner.met.len()
+            - low.nodes().len()
+            - low.node_of(&class("A")).unwrap()
+            - 16,
+    );
+    assert_eq!(
+        cap.fold_sat(&up, low, &rows, &[], &[], false, false, false, None, &s)
+            .unwrap(),
+        None
+    );
+    assert!(cap.broken);
+    assert_eq!(s.work.get(), ROW_WORK + 1);
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
+fn fold_sat_rows_lifts_bottom_and_skips_unrequested_realization() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B)) ClassAssertion(:T :i)");
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let (out, mut up) = classify(&refs, &limits);
+    let low = &out.taxonomy;
+    let a = up.met_class_ex(class("A").as_str()).unwrap();
+    let b = up.met_class_ex(class("B").as_str()).unwrap();
+    up.worlds.insert(a, (true, vec![b]));
+    up.worlds.insert(b, (false, vec![a]));
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let rows = closure(low, false, &s).unwrap().unwrap();
+    for with_types in [false, true] {
+        let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+        let ind = NamedIndividual::new("urn:bounds:i");
+        let individuals = [&ind];
+        let types = [low.node_of(&class("T")).unwrap() as u64];
+        let count = cap
+            .fold_sat(
+                &up,
+                low,
+                &rows,
+                if with_types { &individuals } else { &[] },
+                if with_types { &types } else { &[] },
+                false,
+                false,
+                !with_types,
+                None,
+                &s,
+            )
+            .unwrap();
+        assert_eq!(count, Some(3));
+        assert!(cap.extras[low.node_of(&class("B")).unwrap()].is_none());
+    }
+}

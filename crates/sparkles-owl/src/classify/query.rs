@@ -1095,28 +1095,32 @@ impl Saturation {
         &self,
         f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool,
     ) -> bool {
+        self.try_visit_met_individuals(|| Ok(()), |e, i| f(e, i).then_some(()).ok_or(()))
+            .is_ok()
+    }
+
+    /// Ticks even for filtered entries and aliases that have no context.
+    pub(super) fn try_visit_met_individuals<E>(
+        &self,
+        mut tick: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(Ex, &NamedIndividual) -> Result<(), E>,
+    ) -> Result<(), E> {
         for (name, ex) in &self.type_copies.names {
-            if !f(*ex, name) {
-                return false;
-            }
+            tick()?;
+            visit(*ex, name)?;
         }
         for (i, m) in self.interner.met_individuals.iter().enumerate() {
-            if !*m {
-                continue;
-            }
-            if let Some(e) = self.individual_context(i as u32)
-                && !f(e, &self.interner.individuals[i])
-            {
-                return false;
+            tick()?;
+            if *m && let Some(e) = self.individual_context(i as u32) {
+                visit(e, &self.interner.individuals[i])?;
             }
         }
         if let Some(canon) = &self.interner.canon {
             let hub = canon.generated_hub();
             for (alias, rep) in canon.iter() {
-                if hub.is_some_and(|h| h == alias) {
-                    continue;
-                }
-                if let Some(id) = self.interner.individuals.get(rep)
+                tick()?;
+                if hub != Some(alias)
+                    && let Some(id) = self.interner.individuals.get(rep)
                     && self
                         .interner
                         .met_individuals
@@ -1124,13 +1128,12 @@ impl Saturation {
                         .copied()
                         .unwrap_or(false)
                     && let Some(e) = self.individual_context(id)
-                    && !f(e, alias)
                 {
-                    return false;
+                    visit(e, alias)?;
                 }
             }
         }
-        true
+        Ok(())
     }
 
     /// [`Saturation::describe`] with every name of the run's axioms.
