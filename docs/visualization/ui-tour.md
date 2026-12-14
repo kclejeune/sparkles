@@ -54,7 +54,7 @@ Explore opens any resource as an interactive neighbourhood graph alongside its p
 
 ![Explore Facets panel brushing age and employer distributions across drawn resources.](../images/explore-facets.png)
 
-![Resource explorer with the Paths panel listing three shortest foaf:knows paths from Freya Lindqvist to Lukáš Novák across ten people with numbered edge overlays.](../images/path-finder.png)
+![Resource explorer with the Paths panel listing three shortest foaf:knows paths from Freya Lindqvist to Lukáš Novák across twelve people with numbered edge overlays.](../images/path-finder.png)
 
 ## Reasoning and proofs
 
@@ -104,7 +104,7 @@ Browse presents a read-focused reference view of classes, individuals, definitio
 
 ![Browse individual page for Ada displaying read-only materialized inferred types Artist and Musician alongside materialized object assertions.](../images/browse-materialized-individual.png)
 
-![Browse term page in branch-aware inline edit mode with an updated mitochondrion definition and a new synonym ready to preview.](../images/browse-edit.png)
+![Browse term page in branch-aware inline edit mode with an updated mitochondrion definition ready to preview.](../images/browse-edit.png)
 
 ![A curator adds ATP synthesis to the definition of mitochondrion, and the preview shows six triples removed and six added.](../images/browse-edit-preview.png)
 
@@ -132,7 +132,7 @@ Sparkles provides a visual SHACL shape editor, shape-driven data entry forms wit
 
 ![SHACL data entry form flagging an invalid email address with inline and server validation feedback.](../images/forms.png)
 
-![Editing form saved to a session branch with a review banner for inspecting changes before merge.](../images/forms-branch.png)
+![Editing form on a session branch showing an inline age validation error.](../images/forms-branch.png)
 
 ![A nested SKOS label form shows the proposed changes before saving.](../images/forms-nested.png)
 
@@ -154,7 +154,7 @@ Spatial queries and located graph links render on an offline MapLibre basemap wi
 
 ![Query results drawn on the map as labelled great-circle freight routes.](../images/result-arcs.png)
 
-![Embedding map projecting 6,000 64-dimensional freight shipment vectors to 2D by cargo class, with a lasso selecting 1,171 shipments for Use in query or Open as graph.](../images/embedding-map.png)
+![Embedding map projecting 6,000 64-dimensional freight shipment vectors to 2D by cargo class, with a lasso selecting 1,055 shipments for Use in query or Open as graph.](../images/embedding-map.png)
 
 ## History, diffs, and branches
 
@@ -198,7 +198,7 @@ Ask answers plain-language questions with checked SPARQL queries and cited rows 
 
 Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Administration, validation, and schema](README.md#administration-validation-and-schema) and [Deployment and operations](../operations/README.md).
 
-![Dataset overview page showing dataset statistics, controls, and the Top classes summary.](../images/dataset.png)
+![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 
 ![Watches page with a subtree watch on Professor expanded to list the commits that modified watched terms.](../images/watches.png)
 

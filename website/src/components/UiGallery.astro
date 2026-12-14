@@ -279,6 +279,27 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
       if (sec.count > 0) createPill(sec.id, sec.title, sec.count);
     }
 
+    const revealAnchor = (hash: string) => {
+      if (!hash || hash === "#") return;
+      const id = decodeURIComponent(hash.slice(1));
+      const target = document.getElementById(id);
+      if (!target) return;
+      if (target.closest("[hidden]")) {
+        setFilter("all");
+        target.scrollIntoView();
+      }
+    };
+
+    window.addEventListener("hashchange", () => revealAnchor(window.location.hash), { signal });
+    document.addEventListener(
+      "click",
+      (event) => {
+        const link = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href^="#"]');
+        if (link) revealAnchor(link.getAttribute("href") ?? "");
+      },
+      { signal },
+    );
+
     const renderLightbox = () => {
       const item = filteredItems[currentIndex];
       if (!item) return;
@@ -346,7 +367,7 @@ import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
       "close",
       () => {
         unlockScroll();
-        const target = filteredItems[currentIndex]?.button ?? opener;
+        const target = opener ?? filteredItems[currentIndex]?.button;
         if (target && !target.closest("[hidden]")) {
           target.focus();
         }
