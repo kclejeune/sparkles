@@ -1466,14 +1466,13 @@ fn any_disjunctive_polled(axioms: &[&K], limits: &Limits) -> Result<bool, Error>
     for &k in axioms {
         if !logical(k) || index::top_inclusion(k) {
             visited += 1;
-            if visited.is_multiple_of(RANGE_POLL_STEP) {
+            if visited.is_multiple_of(32) {
                 poll(limits)?;
             }
             continue;
         }
-        if profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || poll(limits))?
-            .is_some()
-            && !dl::shape_polled(k, RANGE_POLL_STEP, &mut || poll(limits))?.horn
+        if profiles::el_first_polled(k, 32, &mut visited, &mut || poll(limits))?.is_some()
+            && !dl::shape_polled(k, 32, &mut || poll(limits))?.horn
         {
             return Ok(true);
         }
@@ -1875,6 +1874,18 @@ fn build_plan<'a>(
             Ok::<(), Error>(())
         })?;
         admit(meter.push(&mut core_rows, ax), limits)?;
+    }
+
+    // Each probe batch classifies the core again. When the core still
+    // needs disjunctive reasoning and retains over seven eighths of the
+    // classes, try the original bounds once instead. Keep the separate
+    // benefit of detaching assertions and of removing all disjunctions.
+    if !forced(limits)
+        && detached.is_none()
+        && proj_count.saturating_mul(8) < n_classes
+        && any_disjunctive_polled(&core_rows, limits)?
+    {
+        return Ok(None);
     }
 
     // Emit synthetic `Declaration(Class(c))` axioms for any non-projected class that occurred
@@ -5464,6 +5475,34 @@ fn finish_stats(
 mod tests {
     use super::*;
     use crate::ofn_read;
+
+    #[test]
+    fn small_projection_keeps_the_direct_run_when_the_core_is_disjunctive() {
+        use std::fmt::Write;
+        let mut source = String::from("Prefix(:=<urn:test:>) Ontology(\n");
+        for i in 0..MIN_PROJECTED_DEFS {
+            writeln!(
+                source,
+                "EquivalentClasses(:D{i} ObjectSomeValuesFrom(:r :A))"
+            )
+            .unwrap();
+        }
+        for i in 0..MIN_PROJECTED_DEFS * 8 {
+            writeln!(source, "SubClassOf(:C{i} :A)").unwrap();
+        }
+        source.push_str("SubClassOf(:A ObjectUnionOf(:B :C)))");
+        let doc = ofn_read::parse(&source).unwrap();
+        let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let meter = Meter::new(None);
+        assert!(
+            build_plan(&rows, &meter, &Limits::default())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(meter.mark(), 0);
+        let forced = build_plan(&rows, &meter, &proj_limits(1)).unwrap().unwrap();
+        assert_eq!(forced.projected.len(), MIN_PROJECTED_DEFS);
+    }
 
     fn proj_limits(threads: usize) -> Limits {
         Limits {

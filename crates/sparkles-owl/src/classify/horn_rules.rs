@@ -990,17 +990,28 @@ fn extend<S: Sink, const DEFER: bool>(
     let before = target.get(out);
     let mut core = Vec::with_capacity(len);
     let mut work = 0;
-    for &e in before {
+    // The core is canonical, and the per-role fillers are sorted and
+    // deduplicated once per flush. Deferral only removes entries. Merge
+    // the two runs instead of sorting their union for each successor.
+    let mut rest = before;
+    let proofs = out.proven(n).is_some();
+    'new: for &v in fs {
         if proof_step(&mut work, out).is_err() {
             return false;
         }
-        core.push(e);
-    }
-    'new: for &v in fs {
-        if !scan_step(&mut work, out) {
-            return false;
+        while let Some((&e, tail)) = rest.split_first()
+            && e < v
+        {
+            if proof_step(&mut work, out).is_err() {
+                return false;
+            }
+            core.push(e);
+            rest = tail;
         }
-        if out.proven(n).is_some() {
+        if v == TOP || rest.first() == Some(&v) {
+            continue;
+        }
+        if proofs {
             if proves(out, n, v) {
                 continue;
             }
@@ -1015,8 +1026,11 @@ fn extend<S: Sink, const DEFER: bool>(
         }
         core.push(v);
     }
-    if !sort_core(&mut core, &mut work, out) {
-        return false;
+    for &e in rest {
+        if proof_step(&mut work, out).is_err() {
+            return false;
+        }
+        core.push(e);
     }
     if core.len() == before.len() {
         return DEFER && gave;
@@ -2164,7 +2178,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 }
             }
         }
-        if fs.len() > 1 && (scratch.out.proven(TOP).is_some() || !h.holders.is_empty()) {
+        if fs.len() > 1 {
             super::dl_rules::sort_polled(&mut fs, &mut |_| proof_step(scan_work, scratch.out))
                 .ok()?;
             let mut end = 1;
@@ -4552,6 +4566,44 @@ mod tests {
         }
         sync(&ix, &mut st, &mut Checks::new(1));
         assert_eq!(hs(&mut st).dom.as_ref().unwrap().sorted, LIVE_MOST + 32);
+    }
+
+    #[test]
+    fn r3_merges_sorted_cores_with_overlapping_unordered_fillers() {
+        struct Merge<'a> {
+            before: &'a [Ex],
+            result: Vec<Ex>,
+        }
+        impl Sink for Merge<'_> {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn borrowed_core(&self, _: Ex) -> Option<&[Ex]> {
+                Some(self.before)
+            }
+            fn conjunction(&mut self, core: &[Ex]) -> Option<Ex> {
+                self.result.extend_from_slice(core);
+                Some(100)
+            }
+        }
+        let (ix, cs) = index(6);
+        let mut st = State::default();
+        hs(&mut st)
+            .alls
+            .extend([cs[4], cs[0], TOP, cs[3], cs[2], cs[0]].map(|e| (0, e)));
+        let mut out = Merge {
+            before: &[cs[1], cs[3], cs[5]],
+            result: Vec::new(),
+        };
+        let mut flush = FlushSends::new(TOP, &mut out);
+        assert!(flush_r3::<_, false>(
+            &ix,
+            &mut st,
+            &[(0, 99)],
+            &mut flush.sends,
+            flush.out
+        ));
+        drop(flush);
+        assert_eq!(out.result, cs);
     }
 
     #[test]
