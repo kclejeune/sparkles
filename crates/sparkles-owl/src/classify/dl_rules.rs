@@ -17543,6 +17543,10 @@ fn reaching_reads(dx: &DlIx, st: &State, v: Ex) -> usize {
 /// keeps its bound in the same way on every schedule.
 fn charge_reaching_reads<S: Sink>(dx: &DlIx, st: &mut State, v: Ex, out: &mut S) {
     let reads = reaching_reads(dx, st, v);
+    charge_pred_reads(st, reads, out);
+}
+
+fn charge_pred_reads<S: Sink>(st: &mut State, reads: usize, out: &mut S) {
     let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) else {
         return;
     };
@@ -17551,6 +17555,18 @@ fn charge_reaching_reads<S: Sink>(dx: &DlIx, st: &mut State, v: Ex, out: &mut S)
     if rem >= WORK_READS {
         out.worked(rem / WORK_READS);
     }
+}
+
+/// A new maximal literal replays the clauses from its successor. Even
+/// when no role matches, each candidate costs a clause lookup. Charge
+/// this direction of Pred too in the non-counting attempt.
+fn charge_pred_replay(st: &mut State, v: Ex, out: &mut impl Sink) -> bool {
+    let reads = dl(st).and_then(|x| x.pred_in.get(&v)).map_or(0, Vec::len);
+    if reads == 0 {
+        return true;
+    }
+    charge_pred_reads(st, reads, out);
+    out.go_on()
 }
 
 /// A clause over the predecessor from the successor `v`, in the context `me`: Pred with
@@ -19661,10 +19677,18 @@ fn process<S: Sink>(
                         if replayed && v == edge_v {
                             continue;
                         }
+                        if !dx.counting && !charge_pred_replay(st, v, &mut found_guard) {
+                            mark_interrupted(st);
+                            return;
+                        }
                         let cids = dl(st)
                             .and_then(|x| x.pred_in.get(&v))
-                            .map_or(&[][..], |v| v.as_slice());
-                        for &cid in cids {
+                            .map_or(&[][..], Vec::as_slice);
+                        for (i, &cid) in cids.iter().enumerate() {
+                            if i != 0 && i.is_multiple_of(32) && !found_guard.go_on() {
+                                mark_interrupted(st);
+                                return;
+                            }
                             if !pred(
                                 ix,
                                 st,
@@ -21757,6 +21781,21 @@ mod tests {
         let mut bare = State::default();
         charge_reaching_reads(&dx, &mut bare, 10, &mut Guard::new(&mut sink));
         assert_eq!(sink.work, 1 + 1_311 / WORK_READS);
+    }
+
+    #[test]
+    fn pred_replay_charges_candidates_before_examining_their_roles() {
+        let mut st = State::default();
+        ds(&mut st).pred_in.insert(7, (0..11).collect());
+        let mut out = Charges {
+            limit: Some(0),
+            ..Default::default()
+        };
+        assert!(charge_pred_replay(&mut st, 7, &mut out));
+        assert_eq!(out.work, 0);
+        assert!(!charge_pred_replay(&mut st, 7, &mut out));
+        assert_eq!(out.work, 1);
+        assert_eq!(dl(&st).unwrap().scan_reads, 6);
     }
 
     /// Item 1396: in a run that counts, Pred over a successor whose restrictions the

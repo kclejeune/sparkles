@@ -820,6 +820,21 @@ const HORN_MEMORY_FACTOR: usize = 64;
 /// deferred-state retry or EL fallback.
 const HORN_MEMORY_CEILING: usize = 2 << 30;
 
+/// A finished fallback can retain more than the saturation ceiling once
+/// its taxonomy and realization are built. After releasing it, let each
+/// bound use that space plus the usual minimum working space, within the
+/// session ceiling. A large speculative DL peak alone grants no extra room.
+fn bounds_horn_memory(explicit: Option<usize>, released: usize, ceiling: usize) -> Option<usize> {
+    explicit.or_else(|| {
+        (released > HORN_MEMORY_CEILING).then(|| {
+            released
+                .saturating_add(HORN_MEMORY_FLOOR)
+                .min(HORN_MEMORY_CEILING.saturating_mul(2))
+                .min(ceiling)
+        })
+    })
+}
+
 /// Options for OWL classification. The default uses the canonical OWL 2 DL
 /// classifier with module coverage. Set [`el_only`](Limits::el_only) for the EL rules.
 #[derive(Clone)]
@@ -836,7 +851,9 @@ pub struct Limits {
     pub max_memory: Option<usize>,
     /// the estimated bytes a Horn saturation attempt may hold before it stops and retries
     /// with deferred states or falls back to OWL 2 EL. `None` uses the automatic default
-    /// `max(1 GiB, 64 * allowance_base)`. Always intersected with
+    /// `max(1 GiB, 64 * allowance_base)` capped at 2 GiB. After releasing a
+    /// fallback larger than this cap, certified bounds can use its space
+    /// plus 1 GiB, up to 4 GiB in the same session. Always intersected with
     /// [`max_memory`](Limits::max_memory) when both are set; leaves Tier D's allowance
     /// independent.
     pub horn_memory: Option<usize>,
@@ -882,8 +899,9 @@ pub struct Limits {
     /// caller sets a memory limit, its default can grow to one conclusion per 256 bytes,
     /// up to 4,194,304. Root derivations and a growing clause backlog can stop the
     /// extension early. Allocation admission still checks the actual byte estimates. Counting
-    /// also charges the restrictions that its Pred rule reads, 16 to a conclusion, so that
-    /// a run whose clauses over predecessors derive nothing still reaches the bound. A run
+    /// also charges the restrictions that its Pred rule reads. Without counting,
+    /// Pred charges successor clauses replayed for a new maximal literal.
+    /// Each scan charges 16 candidates per conclusion even if none match. A run
     /// of Tier D with neither has the bound of
     /// [`dl_attempt_work`](Limits::dl_attempt_work), and so does the run that starts
     /// again without counting and without the rooted rules after a run that counted passed
@@ -11460,6 +11478,15 @@ impl Saturation {
                     .deadline
                     .map(|d| now + d.saturating_duration_since(now) / 2),
                 max_memory: Some(bounds_limit),
+                horn_memory: bounds_horn_memory(
+                    limits.horn_memory,
+                    if can_shed {
+                        old.memory.saturating_sub(held_bytes)
+                    } else {
+                        0
+                    },
+                    bounds_limit,
+                ),
                 ..limits.clone()
             };
             let source = self.source_len;
@@ -44192,6 +44219,24 @@ Ontology(\n\
         assert!(
             polls.load(Ordering::Relaxed) >= 8,
             "cancellation must be polled while scanning/emitting wide ObjectOneOf members"
+        );
+    }
+
+    #[test]
+    fn bounds_reuse_only_released_fallback_space_within_the_session() {
+        let cap = HORN_MEMORY_CEILING;
+        let floor = HORN_MEMORY_FLOOR;
+        assert_eq!(bounds_horn_memory(None, 0, usize::MAX), None);
+        assert_eq!(bounds_horn_memory(None, cap, usize::MAX), None);
+        assert_eq!(
+            bounds_horn_memory(None, cap + 1, usize::MAX),
+            Some(cap + 1 + floor)
+        );
+        assert_eq!(bounds_horn_memory(None, cap + 1, cap), Some(cap));
+        assert_eq!(bounds_horn_memory(Some(17), cap + 1, cap), Some(17));
+        assert_eq!(
+            bounds_horn_memory(None, usize::MAX, usize::MAX),
+            Some(cap.saturating_mul(2))
         );
     }
 
