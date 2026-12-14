@@ -31,13 +31,17 @@
 //! selects its node in every state. A SPARQL selector can select anything, so a map
 //! with one is validated in full.
 
-use crate::ir::{Dir, Ir, Se, SeId};
+use crate::ir::{Dir, Ir, PairKind, Se, SeId};
+use crate::typing::{AdmittedVec, allocation_bytes};
 use crate::{Association, NodeSelector, ShapeMap};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparkles_core::guard::WriteOptions;
 use sparkles_core::id::Id;
 use sparkles_core::index::Perm;
+use sparkles_core::sparql::output::{
+    OutputBudget, OutputReservation, OwnedTerm, SnapshotOutputRoot, term_bytes,
+};
 use sparkles_core::store::{Chunk, Snapshot};
 use sparkles_core::validation::DataGraph;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +55,8 @@ pub(super) struct Plan {
     out: Option<FxHashSet<String>>,
     /// predicates of the incoming arcs read at a node
     inn: FxHashSet<String>,
+    /// Unique value pair kinds read across arcs, in schema order.
+    pub reader_kinds: Vec<PairKind>,
     /// Negative shape dependencies require invalidation before reusing a verdict.
     pub negative: bool,
     /// the map has a SPARQL selector
@@ -91,6 +97,7 @@ impl Plan {
                 break;
             }
         }
+        let mut kinds = FxHashSet::default();
         let mut steps = FxHashSet::default();
         for s in &ir.shapes {
             opts.check()?;
@@ -114,6 +121,10 @@ impl Plan {
                 if let Some(v) = tc.value
                     && refers(ir, v, 0, opts)?
                 {
+                    let kind = tc.pair.expect("compiled value expression has a pair");
+                    if kinds.insert(kind) {
+                        p.reader_kinds.push(kind);
+                    }
                     // An EXTRA arc may be left over only if its value fails.
                     if !p.negative {
                         for pred in &s.extra {
@@ -442,36 +453,80 @@ pub(super) struct Resolved {
     steps: Vec<(Id, Dir)>,
 }
 
+/// An incremental map owns both the association slots and their lexical copies.
+/// Keep both reservations until the map has dropped, including on early returns.
+pub(super) struct AdmittedMap {
+    pub map: ShapeMap,
+    storage: Option<OutputReservation>,
+    payload: OutputReservation,
+}
+
+impl AdmittedMap {
+    fn new(budget: &OutputBudget) -> sparkles_core::Result<Self> {
+        Ok(Self {
+            map: ShapeMap::default(),
+            storage: None,
+            payload: budget.reserve(0)?,
+        })
+    }
+
+    fn push(
+        &mut self,
+        (term, label): (&Term, &crate::ShapeLabel),
+        budget: &OutputBudget,
+    ) -> sparkles_core::Result<()> {
+        let label_bytes = match label {
+            crate::ShapeLabel::Iri(s) | crate::ShapeLabel::BNode(s) => s.len() as u64,
+            crate::ShapeLabel::Start => 0,
+        };
+        let next = term_bytes(term)
+            .and_then(|n| n.checked_add(label_bytes))
+            .and_then(|n| n.checked_add(self.payload.bytes()))
+            .ok_or_else(|| sparkles_core::Error::invalid("ShEx association size overflow"))?;
+        self.payload.grow_to(next)?;
+        let rows = &mut self.map.0;
+        if rows.len() == rows.capacity() {
+            let capacity = rows.len().saturating_mul(2).max(4);
+            let credit = budget.reserve(allocation_bytes::<Association>(capacity)?)?;
+            rows.reserve_exact(capacity - rows.len());
+            self.storage = Some(credit);
+        }
+        rows.push(Association {
+            node: NodeSelector::Term(term.clone()),
+            shape: label.clone(),
+        });
+        Ok(())
+    }
+}
+
 /// The associations of `map` at `nodes` (ids and terms of the state after the write)
 /// in the state `data` reads (`None`: no data graph).
-pub(super) fn associations(
-    map: &ShapeMap,
+pub(super) fn associations<'a>(
+    map: &'a ShapeMap,
     view: &Snapshot,
     data: Option<&DataGraph>,
-    nodes: &[(Id, Term)],
+    nodes: impl IntoIterator<Item = (Id, &'a Term)>,
     walk: &mut Walk<'_>,
-) -> sparkles_core::Result<Option<ShapeMap>> {
-    let mut out = Vec::new();
-    // borrowed pairs: a pair is cloned once, however many selectors select it
+    budget: &OutputBudget,
+) -> sparkles_core::Result<Option<AdmittedMap>> {
+    let mut out = AdmittedMap::new(budget)?;
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
-    let mut here = Vec::new();
+    let mut here = AdmittedVec::default();
     for (id, term) in nodes {
-        here.clear();
-        if !node_associations(map, view, data, *id, term, &mut here, walk)? {
+        (walk.check)()?;
+        here.values.clear();
+        if !node_associations(map, view, data, (id, term), &mut here, walk, budget)? {
             return Ok(None);
         }
-        for &i in &here {
+        for &i in &here.values {
             (walk.check)()?;
             let pair = association(map, i, term);
             if seen.insert(pair) {
-                out.push(Association {
-                    node: NodeSelector::Term(pair.0.clone()),
-                    shape: pair.1.clone(),
-                });
+                out.push(pair, budget)?;
             }
         }
     }
-    Ok(Some(ShapeMap(out)))
+    Ok(Some(out))
 }
 
 /// The pair association `i` of `map` gives at a node `term` it selects: the node as the
@@ -490,10 +545,10 @@ fn node_associations(
     map: &ShapeMap,
     view: &Snapshot,
     data: Option<&DataGraph>,
-    id: Id,
-    term: &Term,
-    out: &mut Vec<u32>,
+    (id, term): (Id, &Term),
+    out: &mut AdmittedVec<u32>,
     walk: &mut Walk<'_>,
+    budget: &OutputBudget,
 ) -> sparkles_core::Result<bool> {
     let fixed = |t: &Option<Term>| -> Option<Option<Id>> {
         match t {
@@ -537,34 +592,37 @@ fn node_associations(
                     return Ok(false);
                 }
                 seen.insert(pair);
-                out.push(i);
+                out.push(i, |bytes| budget.reserve(bytes))?;
             }
         }
     }
     Ok(true)
 }
 
-pub(super) fn decode(view: &Snapshot, id: Id) -> sparkles_core::Result<Term> {
-    view.term(id)
+pub(super) fn decode(output: &SnapshotOutputRoot, id: Id) -> sparkles_core::Result<OwnedTerm> {
+    output
+        .term(id)?
         .ok_or_else(|| sparkles_core::Error::invalid("missing ShEx dependency term"))
 }
 
 /// A decoded region member: its term and the indices of the associations of the map
 /// that select it, one for each distinct pair.
-type Member = (Term, Vec<u32>);
+type Member = (OwnedTerm, AdmittedVec<u32>);
 
 /// The members of a propagation region, each decoded and associated with the shape map
 /// once, when it joins, and reused by every later round of typing. A member keeps the
 /// indices of its associations, not copies of their terms and labels, so overlapping
 /// selectors cost one index per distinct pair.
-pub(super) struct Region {
+pub(super) struct Region<'a> {
+    output: &'a SnapshotOutputRoot,
     /// Member id to its decoded term and post-state selector indices.
     members: BTreeMap<Id, Member>,
 }
 
-impl Region {
-    pub fn new() -> Region {
+impl<'a> Region<'a> {
+    pub fn new(output: &'a SnapshotOutputRoot) -> Self {
         Region {
+            output,
             members: BTreeMap::new(),
         }
     }
@@ -588,9 +646,17 @@ impl Region {
             }
             #[cfg(test)]
             observe_decode();
-            let term = decode(view, id)?;
-            let mut assoc = Vec::new();
-            if !node_associations(map, view, Some(data), id, &term, &mut assoc, walk)? {
+            let term = decode(self.output, id)?;
+            let mut assoc = AdmittedVec::default();
+            if !node_associations(
+                map,
+                view,
+                Some(data),
+                (id, term.as_term()),
+                &mut assoc,
+                walk,
+                self.output.budget(),
+            )? {
                 return Ok(false);
             }
             self.members.insert(id, (term, assoc));
@@ -601,40 +667,34 @@ impl Region {
     }
 
     /// The decoded members in id order.
-    pub fn nodes(&self, walk: &Walk<'_>) -> sparkles_core::Result<Vec<(Id, Term)>> {
-        let mut nodes = Vec::with_capacity(self.members.len());
-        for (&id, (term, _)) in &self.members {
-            (walk.check)()?;
-            nodes.push((id, term.clone()));
-        }
-        Ok(nodes)
+    pub fn nodes(&self) -> impl Iterator<Item = (Id, &Term)> {
+        self.members
+            .iter()
+            .map(|(&id, (term, _))| (id, term.as_term()))
     }
 
     /// The associations of `map` the members joined with, in the state they were joined
     /// in, in the order [`associations`] gives over [`Self::nodes`].
-    pub fn map(&self, map: &ShapeMap, walk: &Walk<'_>) -> sparkles_core::Result<ShapeMap> {
+    pub fn map(&self, map: &ShapeMap, walk: &Walk<'_>) -> sparkles_core::Result<AdmittedMap> {
         let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
-        let mut out = Vec::new();
+        let mut out = AdmittedMap::new(self.output.budget())?;
         for (term, assoc) in self.members.values() {
             (walk.check)()?;
-            for &i in assoc {
+            for &i in &assoc.values {
                 (walk.check)()?;
-                let pair = association(map, i, term);
+                let pair = association(map, i, term.as_term());
                 if seen.insert(pair) {
-                    out.push(Association {
-                        node: NodeSelector::Term(pair.0.clone()),
-                        shape: pair.1.clone(),
-                    });
+                    out.push(pair, self.output.budget())?;
                 }
             }
         }
-        Ok(ShapeMap(out))
+        Ok(out)
     }
 
     /// The association indices the members keep.
     #[cfg(test)]
     pub fn cached(&self) -> usize {
-        self.members.values().map(|(_, a)| a.len()).sum()
+        self.members.values().map(|(_, a)| a.values.len()).sum()
     }
 }
 

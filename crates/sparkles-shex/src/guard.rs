@@ -812,7 +812,7 @@ impl ShexEngine {
         }
         let mut seeds = crate::typing::AdmittedVec::default();
         // each member is decoded and associated once, when it joins the region
-        let mut members = incremental::Region::new();
+        let mut members = incremental::Region::new(&output);
         let (after, values) = loop {
             check()?;
             if !members.join(&m.map, &c.view, post_data, queue.iter().copied(), walk)? {
@@ -830,11 +830,19 @@ impl ShexEngine {
                         }
                         seeds.push((n, k), |bytes| output.budget().reserve(bytes))?;
                     }
-                } else if !invalidate {
-                    // No old verdict exists to compare. Even an unselected node
-                    // can have readers through a previously inactive branch.
-                    roots.insert(n);
-                    stack.push(n);
+                }
+                if !invalidate {
+                    // An unrelated cached kind at this node says nothing about
+                    // the pair a reader needs. Follow readers without waiting
+                    // for a verdict comparison when any such pair is missing.
+                    for &kind in &m.plan.reader_kinds {
+                        check()?;
+                        if !t.values.contains_key(&(n, kind)) {
+                            roots.insert(n);
+                            stack.push(n);
+                            break;
+                        }
+                    }
                 }
             }
             let map = members.map(&m.map, walk)?;
@@ -853,7 +861,7 @@ impl ShexEngine {
             let (after, values) = crate::engine::validate_typed_with_output(
                 &c.view,
                 &m.schema,
-                &map,
+                &map.map,
                 vo,
                 Some(&fixed),
                 &seeds.values,
@@ -892,16 +900,21 @@ impl ShexEngine {
                 break (after, values);
             }
         };
-        let nodes = members.nodes(walk)?;
         // the results before the write at the region's nodes, from the head's typing
-        let Some(before_map) =
-            incremental::associations(&m.map, &c.view, Some(pre_data), &nodes, walk)?
+        let Some(before_map) = incremental::associations(
+            &m.map,
+            &c.view,
+            Some(pre_data),
+            members.nodes(),
+            walk,
+            output.budget(),
+        )?
         else {
             return Ok(Propagation::Budget);
         };
         let mut before: Vec<crate::ShapeResult> = Vec::new();
         let mut before_total = 0usize;
-        for a in &before_map.0 {
+        for a in &before_map.map.0 {
             check()?;
             let NodeSelector::Term(node) = &a.node else {
                 return Ok(Propagation::Unknown);
@@ -1075,10 +1088,15 @@ impl ShexEngine {
         let Some(affected) = affected else {
             return full("budget");
         };
-        let mut nodes = Vec::with_capacity(affected.len());
+        let Some((vo, _)) = &post else {
+            return full("baseline");
+        };
+        let output = crate::shapemap::output_root(&c.view, vo, vo.deadline)?;
+        let mut nodes = crate::typing::AdmittedVec::default();
         for id in affected {
             check()?;
-            nodes.push((id, incremental::decode(&c.view, id)?));
+            let term = incremental::decode(&output, id)?;
+            nodes.push((id, term), |bytes| output.budget().reserve(bytes))?;
         }
         let mut run = |snap: &Arc<Snapshot>,
                        st: &Option<(ValidateOptions, DataGraph)>|
@@ -1087,15 +1105,26 @@ impl ShexEngine {
                 &m.map,
                 &c.view,
                 st.as_ref().map(|s| &s.1),
-                &nodes,
+                nodes.values.iter().map(|(id, term)| (*id, term.as_term())),
                 &mut walk,
+                output.budget(),
             )?
             else {
                 return Ok(None);
             };
             let result = match st {
-                Some((vo, _)) if !map.0.is_empty() => {
-                    crate::validate(snap, &m.schema, &map, vo).map_err(engine_error)?
+                Some((vo, _)) if !map.map.0.is_empty() => {
+                    crate::engine::validate_typed_with_output(
+                        snap,
+                        &m.schema,
+                        &map.map,
+                        vo,
+                        None,
+                        &[],
+                        Arc::ptr_eq(snap, &c.view).then_some(&output),
+                    )
+                    .map_err(engine_error)?
+                    .0
                 }
                 _ => ResultMap {
                     conforms: true,
@@ -1356,6 +1385,20 @@ impl GuardEngine for ShexEngine {
             Changes::Rebuilt { .. } => c.base,
             _ => &c.view,
         };
+        // A fixed target becomes active as soon as its data graph is available,
+        // even when no changed predicate is read by the shape.
+        let mut selection_changed = false;
+        if let DataGraphSel::Graphs(graphs) = &self.cfg.data_graph {
+            for g in graphs {
+                c.opts.check()?;
+                if g != sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI
+                    && c.base.lookup_iri(g).is_some() != c.view.lookup_iri(g).is_some()
+                {
+                    selection_changed = true;
+                    break;
+                }
+            }
+        }
         let (relevant, schema_changed) = self.relevant(&model, change_view, &c.changes, c.opts)?;
         if self.graph_dirty.load(Ordering::Relaxed) {
             // After a bypass the old cache is no longer evidence of the previous
@@ -1372,6 +1415,10 @@ impl GuardEngine for ShexEngine {
         }
         if schema_changed {
             return self.schema_write(c, Some(&model), ctx);
+        }
+        if selection_changed {
+            let checked = self.full(&model, Some(&model), c, "baseline")?;
+            return self.finish_candidate(checked, None, c.opts, ctx);
         }
         if !relevant {
             return Ok(CheckAction::Skipped);

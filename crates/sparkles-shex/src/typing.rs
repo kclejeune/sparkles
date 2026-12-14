@@ -1943,7 +1943,7 @@ fn edge_offset(start: u32, additional: usize, limit: u32) -> sparkles_core::Resu
     Ok(end as u32)
 }
 
-fn allocation_bytes<T>(len: usize) -> sparkles_core::Result<u64> {
+pub(crate) fn allocation_bytes<T>(len: usize) -> sparkles_core::Result<u64> {
     let bytes = (len as u64).saturating_mul(size_of::<T>() as u64);
     if bytes > isize::MAX as u64 {
         return Err(sparkles_core::Error::BudgetExceeded(Exceeded {

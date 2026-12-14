@@ -148,25 +148,33 @@ fn validate_impl(
     )]
     let mut absent_ids: FxHashMap<sparkles_core::sparql::output::OwnedTerm, Id> =
         FxHashMap::default();
-    let nodes: Vec<Id> = entries
-        .iter()
-        .map(|e| match e.id {
+    // The prefix maps results back to selectors. Cached pairs need no second
+    // copy of that prefix, and the entire allocation stays charged through use.
+    let count = entries
+        .len()
+        .checked_add(extra.len())
+        .ok_or_else(|| sparkles_core::Error::invalid("too many ShEx typing seeds"))?;
+    let _seed_credit = root
+        .budget()
+        .reserve(typing::allocation_bytes::<(Id, PairKind)>(count)?)?;
+    let mut seeds = Vec::with_capacity(count);
+    for e in &entries {
+        root.budget().check()?;
+        let node = match e.id {
             Some(id) => id,
             None => *absent_ids.entry(e.node.clone()).or_insert_with(|| {
                 absent.push(e.node.clone());
                 Id::local(absent.len() as u64 - 1)
             }),
-        })
-        .collect();
+        };
+        seeds.push((node, e.kind));
+    }
+    for chunk in extra.chunks(CHECK_EVERY) {
+        root.budget().check()?;
+        seeds.extend_from_slice(chunk);
+    }
     let ir = schema.ir();
     let env = Env::from_compiled(schema, snap, &data, absent, opts, root);
-    let seeds: Vec<(Id, PairKind)> = nodes
-        .iter()
-        .zip(&entries)
-        .map(|(&n, e)| (n, e.kind))
-        .collect();
-    let mut all_seeds = seeds.clone();
-    all_seeds.extend_from_slice(extra);
 
     // start actions, once per validation
     let tracing = Registry::new(opts.semact_trace);
@@ -180,7 +188,7 @@ fn validate_impl(
         }
     });
 
-    let t = typing::run_fixed(&env, &all_seeds, fixed)?;
+    let t = typing::run_fixed(&env, &seeds, fixed)?;
     tracing::debug!(pairs = t.len(), waves = ?t.waves, "shex typing");
 
     // per result: the verdict, then the prints and the reasons

@@ -70,13 +70,13 @@ impl DataGraph {
         extra: &[String],
         exclude: &[String],
         shapes: &Shapes,
-        prior_snap: &Snapshot,
-        prior: &[Id],
+        (prior_snap, prior): (&Snapshot, &[Id]),
+        check: impl Fn() -> sparkles_core::Result<()>,
     ) -> Result<(DataGraph, Vec<Id>)> {
         let reuse = (Arc::ptr_eq(&snap.generation, &prior_snap.generation)
             && prior.len() == shapes.terms.len())
         .then_some(prior);
-        Self::build(snap, data_graph, extra, exclude, shapes, reuse, || Ok(()))
+        Self::build(snap, data_graph, extra, exclude, shapes, reuse, check)
     }
 
     pub fn new_checked(
@@ -807,8 +807,16 @@ mod reuse_tests {
         let (pre, pre_mapped) = fresh(&base);
         // the state before the write, from the one after it
         observe_mapping_with(None);
-        let (_, reused) =
-            DataGraph::new_reusing(base.clone(), None, &[], &[], &shapes, &view, &post).unwrap();
+        let (_, reused) = DataGraph::new_reusing(
+            base.clone(),
+            None,
+            &[],
+            &[],
+            &shapes,
+            (&view, &post),
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(reused, pre);
         let resolved = mapped_terms();
         assert!(
@@ -823,7 +831,10 @@ mod reuse_tests {
         );
         // the state after the write, from the one before it
         let (_, reused) =
-            DataGraph::new_reusing(view.clone(), None, &[], &[], &shapes, &base, &pre).unwrap();
+            DataGraph::new_reusing(view.clone(), None, &[], &[], &shapes, (&base, &pre), || {
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(reused, post);
     }
 }

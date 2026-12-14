@@ -378,7 +378,16 @@ impl<'a> Changed<'a> {
             // changed types so many wide types cannot multiply scan work.
             let mut entries = 0usize;
             let mut scan_budget = max_visit.saturating_mul(8);
-            for (&o, xs) in &types {
+            // Overflow sends a class's subjects to every target. Allocate the
+            // shared routing credit in ID order regardless of log or hash order.
+            let mut ordered = Vec::with_capacity(types.len());
+            for &id in types.keys() {
+                check()?;
+                ordered.push(id);
+            }
+            sparkles_budget::sort_checked(&mut ordered, check)?;
+            for o in ordered {
+                let xs = &types[&o];
                 check()?;
                 match superclasses(states, o, max_visit, &mut scan_budget, opts)? {
                     SuperScan::Found(cs) => {
@@ -1930,6 +1939,51 @@ mod tests {
                 let limit = (n as f64 * share.max_share) as usize;
                 assert_eq!(take_nodes_read(), limit + 1);
             }
+        }
+    }
+
+    #[test]
+    fn dependency_fix_class_credit_uses_sorted_ids() {
+        use sparkles_core::store::Store;
+        let mut shapes = String::new();
+        let store = Store::in_memory(Default::default());
+        let mut tx = store.write();
+        let ty = tx.intern(&Term::NamedNode(rdf::TYPE.into_owned())).unwrap();
+        let mut changes = Vec::new();
+        for i in 0..24 {
+            shapes.push_str(&format!(
+                "ex:S{i} a sh:NodeShape ; sh:targetClass ex:C{i} .\n"
+            ));
+            let mut intern = |n: &str| {
+                tx.intern(&Term::NamedNode(
+                    NamedNode::new(format!("http://ex.org/{n}{i}")).unwrap(),
+                ))
+                .unwrap()
+            };
+            let change = [intern("n"), ty, intern("C")];
+            tx.insert([change[0], ty, change[2], Id::DEFAULT_GRAPH])
+                .unwrap();
+            changes.push(change);
+        }
+        tx.commit().unwrap();
+        let (_, m) = model(&shapes);
+        let snap = store.snapshot();
+        changes.sort_unstable_by_key(|r| r[2]);
+        let expected = changes[0][2];
+        for _ in 0..24 {
+            changes.rotate_left(1);
+            let routed = Changed::new(&snap, &changes, m.dispatch.as_ref(), [None, None], 1, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                routed
+                    .class_types
+                    .values()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![expected]
+            );
         }
     }
 

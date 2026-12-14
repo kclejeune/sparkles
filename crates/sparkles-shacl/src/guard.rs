@@ -487,15 +487,16 @@ impl ShaclEngine {
                 &vo.extra_graphs,
                 &vo.exclude_graphs,
                 shapes,
-                &other.data.snap,
-                &other.ids,
+                (&other.data.snap, &other.ids),
+                || o.check(),
             ),
-            None => DataGraph::new(
+            None => DataGraph::new_checked(
                 snap.clone(),
                 vo.data_graph.as_deref(),
                 &vo.extra_graphs,
                 &vo.exclude_graphs,
                 shapes,
+                || o.check(),
             ),
         }
         .map_err(engine_error)?;
@@ -858,9 +859,23 @@ impl GuardEngine for ShaclEngine {
         base_baseline: Option<&Baseline>,
         base_exact: Option<Exact>,
     ) -> sparkles_core::Result<CheckAction<Loaded, Exact, ()>> {
+        // A fixed target becomes active as soon as its data graph is available,
+        // even when no changed predicate is read by the shape.
+        let mut selection_changed = false;
+        if let DataGraphSel::Graphs(graphs) = &self.cfg.data_graph {
+            for g in graphs {
+                c.opts.check()?;
+                if g != sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI
+                    && c.base.lookup_iri(g).is_some() != c.view.lookup_iri(g).is_some()
+                {
+                    selection_changed = true;
+                    break;
+                }
+            }
+        }
         // relevance: a write that touches neither the data graph nor the shapes cannot
         // change the report
-        let (mut data, mut shapes_changed) = (false, false);
+        let (mut data, mut shapes_changed) = (selection_changed, false);
         match c.changes.graphs() {
             Some(gs) => {
                 for g in gs {
@@ -939,6 +954,7 @@ impl GuardEngine for ShaclEngine {
             )?;
             (checked, Some(new))
         } else {
+            let base_exact = base_exact.filter(|_| !selection_changed);
             // a write no shape can read: with the state of the head known, it carries over
             if base_exact.is_some() && !self.reads_changes(c, loaded)? {
                 return Ok(CheckAction::Skipped);
@@ -1524,6 +1540,41 @@ mod control_tests {
     use std::time::Duration;
 
     #[test]
+    fn dependency_fix_cancel_during_guard_mapping() {
+        let text = (0..128)
+            .map(|i| format!("<urn:s{i}> <http://www.w3.org/ns/shacl#targetNode> <urn:x{i}> .\n"))
+            .collect::<String>();
+        let shapes = Shapes::parse(&text, RdfFormat::Turtle, None).unwrap();
+        let cfg =
+            serde_json::from_value(serde_json::json!({"mode":"warn", "shapes":{"inline":text}}))
+                .unwrap();
+        let guard = ShaclGuard::new(cfg, Loaded::new(shapes.clone()), None, None);
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let engine = guard.inner.engine();
+        let post = engine
+            .state(&snap, &shapes, &WriteOptions::default())
+            .unwrap()
+            .unwrap();
+        for prior in [None, Some(&post)] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let opts = WriteOptions {
+                cancel: Some(flag.clone()),
+                ..Default::default()
+            };
+            crate::data::observe_mapping_with(Some(flag));
+            let result = engine.state_reusing(&snap, &shapes, &opts, prior);
+            let mapped = crate::data::mapped_terms();
+            crate::data::observe_mapping_with(None);
+            assert!(
+                matches!(result, Err(sparkles_core::Error::Cancelled)),
+                "mapped {mapped}"
+            );
+            assert!((5..=32).contains(&mapped));
+        }
+    }
+
+    #[test]
     fn operation_controls_survive_guard_adapter_and_runtime() {
         let text = "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetNode <urn:focus> ; sh:nodeKind sh:IRI .";
         let shapes = Shapes::parse(text, RdfFormat::Turtle, None).unwrap();
@@ -1548,15 +1599,20 @@ mod control_tests {
             flag.store(false, Ordering::Relaxed);
             primary.store(false, Ordering::Relaxed);
             let mut opts = opts.clone();
-            if source == 2 {
-                opts.deadline = Some(Instant::now());
-            }
             let mut state = guard
                 .inner
                 .engine()
                 .state(&snap, &shapes, &opts)
                 .unwrap()
                 .unwrap();
+            if source == 2 {
+                opts.deadline = Some(Instant::now());
+                assert!(matches!(
+                    guard.inner.engine().state(&snap, &shapes, &opts),
+                    Err(sparkles_core::Error::Timeout)
+                ));
+                state.opts.deadline = opts.deadline;
+            }
             assert_eq!(state.opts.deadline, opts.deadline);
             assert!(state.opts.cancellation.as_ref().unwrap().check().is_ok());
             if source == 0 {

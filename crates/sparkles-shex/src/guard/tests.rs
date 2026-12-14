@@ -2845,3 +2845,119 @@ fn dependency_limit_rebuilds_typing_from_a_full_validation() {
     let fixed = summary(&upd(&store, "INSERT DATA { ex:x ex:ok 2 }").unwrap());
     assert_eq!((fixed.strategy, fixed.blocking), (Strategy::Incremental, 0));
 }
+
+#[test]
+fn dependency_fix_first_named_graph_runs_term_selectors() {
+    let store = Store::in_memory(Default::default());
+    let mut config = cfg(
+        "reject",
+        &format!("{P} ex:S {{ ex:required . }}"),
+        "ex:a@ex:S",
+    );
+    config.data_graph = DataGraphSel::Graphs(vec!["urn:watched".into()]);
+    installed(set_config(&store, Some(config), &NoImports).unwrap());
+    let Err(Error::Rejected(r)) = upd(
+        &store,
+        "INSERT DATA { GRAPH <urn:watched> { ex:x ex:unread 1 } }",
+    ) else {
+        panic!("activation must validate the fixed selector");
+    };
+    assert_eq!(r.summary.strategy, Strategy::Full);
+    assert_eq!(r.summary.blocking, 1);
+}
+
+#[test]
+fn dependency_fix_partial_typing_keeps_other_kind() {
+    let store = Store::in_memory(Default::default());
+    upd(
+        &store,
+        "INSERT DATA { ex:a ex:link ex:x . ex:x ex:required 1 ; ex:other 2 }",
+    )
+    .unwrap();
+    let schema = format!(
+        "{P} ex:Root {{ ex:link @ex:Leaf }} ex:Leaf {{ ex:required . }} ex:Other {{ ex:other . }}"
+    );
+    let (guard, initial) = installed(
+        set_config(
+            &store,
+            Some(cfg("warn", &schema, "ex:a@ex:Root, ex:x@ex:Other")),
+            &NoImports,
+        )
+        .unwrap(),
+    );
+    assert_eq!(initial.blocking, 0);
+    let x = store.snapshot().lookup_iri(&format!("{EX}x")).unwrap();
+    let model = guard.model();
+    let leaf = model.schema.label(&format!("{EX}Leaf")).unwrap();
+    let other = model.schema.label(&format!("{EX}Other")).unwrap();
+    {
+        let mut head = guard.typing().lock();
+        let t = Arc::make_mut(head.as_mut().unwrap());
+        assert!(t.values.remove(&(x, leaf)).is_some());
+        t.by_node.get_mut(&x).unwrap().retain(|&k| k != leaf);
+        assert!(t.values.contains_key(&(x, other)));
+    }
+    for (write, count) in [
+        ("DELETE DATA { ex:x ex:required 1 }", 1),
+        ("INSERT DATA { ex:x ex:required 1 }", 0),
+    ] {
+        let report = summary(&upd(&store, write).unwrap());
+        assert_eq!(report.blocking, count);
+        assert_eq!(report.total, 2);
+        assert_eq!(report.strategy, Strategy::Incremental);
+        assert_eq!(
+            nonconformant(&verdicts(&guard, &store.snapshot())).len() as u64,
+            count
+        );
+    }
+}
+
+// Measure remaining credit on the same 128 KiB root across success and error.
+pub(super) fn available_kib(budget: &sparkles_core::sparql::output::OutputBudget) -> usize {
+    let mut held = Vec::new();
+    for _ in 0..=128 {
+        let Ok(credit) = budget.reserve(1024) else {
+            return held.len();
+        };
+        held.push(credit);
+    }
+    panic!("test root did not enforce its memory cap");
+}
+
+#[test]
+fn dependency_fix_extra_seed_buffer_pre_admits_and_releases() {
+    let store = Store::in_memory(Default::default());
+    upd(&store, "INSERT DATA { ex:x ex:p 1 }").unwrap();
+    let snap = store.snapshot();
+    let schema = crate::compile(
+        &Schema::parse_shexc(&format!("{P} ex:S IRI"), None).unwrap(),
+        &NoImports,
+    )
+    .unwrap();
+    let x = snap.lookup_iri(&format!("{EX}x")).unwrap();
+    let kind = schema.label(&format!("{EX}S")).unwrap();
+    let opts = ValidateOptions {
+        selector_query: Some(QueryOptions {
+            max_memory_bytes: Some(128 * 1024),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let output = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+    let before = available_kib(output.budget());
+    assert!(before > 32);
+    let extra = vec![(x, kind); 16384];
+    let result = crate::engine::validate_typed_with_output(
+        &snap,
+        &schema,
+        &ShapeMap::default(),
+        &opts,
+        None,
+        &extra,
+        Some(&output),
+    );
+    assert!(
+        matches!(result.err().as_ref().and_then(|e| e.downcast_ref::<Error>()), Some(Error::BudgetExceeded(b)) if b.kind == sparkles_core::error::BudgetKind::Memory)
+    );
+    assert_eq!(available_kib(output.budget()), before);
+}

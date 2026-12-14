@@ -254,13 +254,15 @@ fn cancellation_stops_skipped_selectors_and_empty_reverse_probes() {
         shape: crate::ShapeLabel::Start,
     };
     let map = ShapeMap(vec![a; 500]);
+    let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
     assert!(matches!(
         associations(
             &map,
             &snap,
             Some(&graph),
-            &[(hub, snap.term(hub).unwrap())],
-            &mut walk
+            [(hub, &snap.term(hub).unwrap())],
+            &mut walk,
+            output.budget()
         ),
         Err(Error::Cancelled)
     ));
@@ -276,13 +278,15 @@ fn duplicate_selectors_share_pair_admission_and_refusal_is_explicit() {
         shape: crate::ShapeLabel::Start,
     };
     let mut map = ShapeMap(vec![a.clone(); 100]);
-    let nodes = [(hub, term)];
+    let nodes = [(hub, &term)];
+    let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
     let mut walk = Walk::new(1, 0, &|| Ok(()));
     walk.pairs_left = 1;
     assert_eq!(
-        associations(&map, &snap, None, &nodes, &mut walk)
+        associations(&map, &snap, None, nodes, &mut walk, output.budget())
             .unwrap()
             .unwrap()
+            .map
             .0
             .len(),
         1
@@ -294,7 +298,7 @@ fn duplicate_selectors_share_pair_admission_and_refusal_is_explicit() {
     });
     walk.pairs_left = 1;
     assert!(
-        associations(&map, &snap, None, &nodes, &mut walk)
+        associations(&map, &snap, None, nodes, &mut walk, output.budget())
             .unwrap()
             .is_none()
     );
@@ -314,14 +318,68 @@ fn missing_stored_ids_are_errors_not_missing_matches() {
             regex: None,
         }],
     );
+    let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
     for bad in [Id::delta(99999), Id::vocab(99999)] {
         let mut walk = Walk::new(1, 0, &|| Ok(()));
         assert!(
-            Region::new()
+            Region::new(&output)
                 .join(&ShapeMap(vec![]), &snap, &graph, [bad], &mut walk)
                 .is_err()
         );
         assert!(nc.check(crate::ir::NcId(0), bad).is_err());
         assert!(nc.explain(crate::ir::NcId(0), bad).is_err());
     }
+}
+
+#[test]
+fn dependency_fix_region_holds_credit_until_drop_and_releases_on_refusal() {
+    let large = "x".repeat(192 * 1024);
+    let (_, snap, _) = fixture(&format!("ex:a ex:p ex:hub, \"{large}\" ."));
+    let graph = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let pool = sparkles_core::sparql::pool::QueryPool::new(1024 * 1024);
+    let opts = QueryOptions {
+        pool: Some(pool.clone()),
+        max_memory_bytes: Some(128 * 1024),
+        ..Default::default()
+    };
+    let output = SnapshotOutputRoot::new(snap.clone(), &opts).unwrap();
+    let budget = output.budget();
+    let hub = id(&snap, "hub");
+    // Warm the decoder's query-wide account before comparing live credit.
+    drop(output.term(hub).unwrap().unwrap());
+    let before = super::super::tests::available_kib(budget);
+    assert!(before > 16);
+    assert!(pool.granted() > 0);
+    let big_id = snap
+        .lookup_term(&oxrdf::Literal::new_simple_literal(&large).into())
+        .unwrap();
+    let mut walk = Walk::new(10, 10, &|| Ok(()));
+    let mut region = Region::new(&output);
+    assert!(matches!(
+        region.join(&ShapeMap::default(), &snap, &graph, [big_id], &mut walk),
+        Err(Error::BudgetExceeded(b)) if b.kind == sparkles_core::error::BudgetKind::Memory
+    ));
+    assert_eq!(region.nodes().count(), 0);
+    assert_eq!(super::super::tests::available_kib(budget), before);
+    let association = |label: String| Association {
+        node: NodeSelector::Term(snap.term(hub).unwrap()),
+        shape: crate::ShapeLabel::Iri(label),
+    };
+    let map = ShapeMap(vec![association("l".repeat(8192)), association(large)]);
+    assert!(region.join(&map, &snap, &graph, [hub], &mut walk).unwrap());
+    let joined = super::super::tests::available_kib(budget);
+    assert!(matches!(region.map(&map, &walk),
+        Err(Error::BudgetExceeded(b)) if b.kind == sparkles_core::error::BudgetKind::Memory));
+    assert_eq!(super::super::tests::available_kib(budget), joined);
+    let mut small = Region::new(&output);
+    let map = ShapeMap(vec![association("s".repeat(8192))]);
+    assert!(small.join(&map, &snap, &graph, [hub], &mut walk).unwrap());
+    let copied = small.map(&map, &walk).unwrap();
+    assert!(super::super::tests::available_kib(budget) + 8 <= joined);
+    drop(copied);
+    drop(small);
+    drop(region);
+    assert_eq!(super::super::tests::available_kib(budget), before);
+    drop(output);
+    assert_eq!(pool.granted(), 0);
 }

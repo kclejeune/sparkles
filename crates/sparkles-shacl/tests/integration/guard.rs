@@ -831,3 +831,23 @@ fn bypassed_writes_are_flagged_in_the_commit_log() {
     );
     assert_eq!(catalog(&root), flags);
 }
+
+#[test]
+fn dependency_fix_first_named_graph_runs_fixed_targets() {
+    let store = Store::in_memory(Default::default());
+    let mut config = cfg(GuardMode::Reject);
+    config.data_graph = DataGraphSel::Graphs(vec!["urn:watched".into()]);
+    config.shapes = ShapesSource {
+        inline: Some("@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetNode <urn:fixed> ; sh:property [ sh:path <urn:required> ; sh:minCount 1 ] .".into()),
+        ..Default::default()
+    };
+    enable(&store, config);
+    let Err(Error::Rejected(r)) = upd(
+        &store,
+        "INSERT DATA { GRAPH <urn:watched> { ex:x ex:unread 1 } }",
+    ) else {
+        panic!("activation must validate the fixed target");
+    };
+    assert_eq!(r.summary.strategy, sparkles_core::guard::Strategy::Full);
+    assert_eq!(r.summary.blocking, 1);
+}
