@@ -1,0 +1,468 @@
+use super::cli_update_support::{HttpProbe, expect, run};
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const INSERT: &str = "INSERT DATA { <urn:a> <urn:p> 1 }";
+
+#[test]
+fn preflight_rejects_competing_targets_and_inputs_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    for args in [
+        &[
+            "load",
+            "--loc",
+            "db",
+            "--server",
+            &server.url,
+            "missing.ttl",
+        ][..],
+        &["dump", "--loc", "db", "--insecure-http"],
+        &["patch", "--loc", "db", "--dataset", "d", "missing.patch"],
+        &["vector", "list", "--loc", "db", "--server", &server.url],
+        &[
+            "index",
+            "vector",
+            "list",
+            "--loc",
+            "db",
+            "--server",
+            &server.url,
+        ],
+        &["update", "--loc", "db", "--file", "-", INSERT],
+        &[
+            "vector",
+            "create",
+            "--loc",
+            "db",
+            "--name",
+            "v",
+            "--predicate",
+            "urn:p",
+            "--no-hnsw",
+            "--m",
+            "4",
+        ],
+        &[
+            "queries", "put", "--loc", "db", "q", "--query", "-", "--json", "-",
+        ],
+        &[
+            "shacl", "validate", "--loc", "db", "--data", "-", "--shapes", "-",
+        ],
+        &["query", "--loc", "db", "--file", "-", "ASK {}"],
+        &["views", "--loc", "db", "explain", "--file", "-", "ASK {}"],
+        #[cfg(feature = "memory")]
+        &["memory", "--loc", "db", "--server", &server.url, "status"],
+        #[cfg(feature = "memory")]
+        &["memory", "--loc", "db", "query", "why", "--sparql", "-"],
+        #[cfg(feature = "memory")]
+        &[
+            "memory", "--loc", "db", "assert", "--file", "-", "--fact", "s p o",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "graphrag",
+            "--loc",
+            "db",
+            "--server",
+            &server.url,
+            "reports",
+        ],
+    ] {
+        let o = run(dir.path(), None, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
+    }
+    assert!(!dir.path().join("db").exists());
+    #[cfg(feature = "memory")]
+    {
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        for command in ["memory", "graphrag"] {
+            expect(
+                &run(
+                    dir.path(),
+                    Some(&server.url),
+                    &[command, "--loc", "empty", "status"],
+                ),
+                2,
+            );
+            assert_eq!(fs::read_dir(dir.path().join("empty")).unwrap().count(), 0);
+        }
+    }
+    assert!(server.finish().is_empty());
+}
+
+#[test]
+fn reads_and_index_creation_never_create_a_missing_database() {
+    let d = tempfile::tempdir().unwrap();
+    for args in [
+        &["query", "--loc", "db", "ASK {}"][..],
+        &["dump", "--loc", "db"],
+        &["stats", "--loc", "db"],
+        &["branch", "list", "--loc", "db"],
+        &["history", "--loc", "db"],
+        &[
+            "vector",
+            "create",
+            "--loc",
+            "db",
+            "--name",
+            "v",
+            "--dim",
+            "3",
+            "--predicate",
+            "urn:p",
+        ],
+    ] {
+        expect(&run(d.path(), Some("invalid://ambient"), args), 1);
+        assert!(!d.path().join("db").exists());
+    }
+}
+
+#[test]
+fn stdin_and_atomic_batch_use_the_local_target() {
+    let d = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
+        .current_dir(d.path())
+        .env("SPARKLES_SERVER", "invalid://ambient")
+        .args(["update", "--loc", "db", "--file", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(INSERT.as_bytes())
+        .unwrap();
+    assert!(expect(&child.wait_with_output().unwrap(), 0).contains("db @ main"));
+    let local = |args: &[&str]| run(d.path(), Some("invalid://ambient"), args);
+    for invalid in [
+        "# empty",
+        "CLEAR ALL; CLEAR ALL",
+        "BASE <urn:x> CLEAR ALL",
+        "LOAD <file:///no/such/file>",
+    ] {
+        expect(
+            &local(&[
+                "update",
+                "--loc",
+                "db",
+                "--statement",
+                "INSERT DATA { <urn:b> <urn:p> 2 }",
+                "--statement",
+                invalid,
+            ]),
+            1,
+        );
+        let o = local(&[
+            "query",
+            "--loc",
+            "db",
+            "--results",
+            "json",
+            "ASK { <urn:b> ?p ?o }",
+        ]);
+        expect(&o, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["boolean"],
+            false
+        );
+    }
+    let o = local(&[
+        "update",
+        "--loc",
+        "db",
+        "--statement",
+        "PREFIX e: <urn:> INSERT DATA { e:b e:p \";\" } # comment",
+        "--statement",
+        "INSERT DATA { <urn:c> <urn:p> 3 }",
+    ]);
+    assert!(expect(&o, 0).contains("commit 2"));
+}
+
+#[test]
+fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("out.ttl.gz");
+    let repo = d.path().join("repository");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join(sparkles::formats::BACKUP_REPOSITORY_MARKER), "{}").unwrap();
+    fs::write(&file, "old").unwrap();
+    fs::write(d.path().join("a.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
+    let local = |args: &[&str]| run(d.path(), Some("invalid://ambient"), args);
+    expect(&local(&["load", "--loc", "db", "a.ttl"]), 0);
+    let backup = local(&["backup", "--loc", "db", "--out", "repository"]);
+    assert!(expect(&backup, 1).contains("backup repository"));
+    assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
+    for flags in [
+        &[][..],
+        &["--graph", "default", "--max-bytes", "1"],
+        &["--graph", "default", "--compress", "bad"],
+    ] {
+        let o = local(&[&["dump", "--loc", "db", "--out", "out.ttl.gz"][..], flags].concat());
+        expect(&o, 1);
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(!fs::read_dir(d.path()).unwrap().flatten().any(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with(".sparkles-out-")
+        }));
+    }
+    expect(
+        &local(&[
+            "dump",
+            "--loc",
+            "db",
+            "--out",
+            "out.ttl.gz",
+            "--format",
+            "nt",
+            "--graph",
+            "default",
+        ]),
+        0,
+    );
+    let reader = flate2::read::GzDecoder::new(fs::File::open(file).unwrap());
+    let quads = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::NTriples)
+        .for_reader(reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(quads.len(), 1);
+}
+
+#[cfg(feature = "auth")]
+mod remote {
+    use super::*;
+
+    const DISCOVERY: &str = r#"{"paths":{"/{ds}/upload":{"post":{"requestBody":{"content":{"multipart/form-data":{}}}}},"/{ds}/update":{"post":{"requestBody":{"content":{"application/vnd.sparkles.update-preview+json":{}}}}}}}"#;
+    const RECEIPT: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
+
+    #[test]
+    fn live_preview_preserves_the_head_and_upload_commits_both_documents() {
+        let d = tempfile::tempdir().unwrap();
+        let (_child, port) = crate::common::ServerProcess::start(
+            crate::common::serve()
+                .args(["--mem", "ds", "--idle-release-ms", "0"])
+                .arg("--data")
+                .arg(d.path().join("data")),
+            &d.path().join("server.log"),
+        );
+        crate::common::wait_ready(port);
+        let base = format!("http://127.0.0.1:{port}");
+        let call = |args: &[&str]| run(d.path(), Some(&base), args);
+        let preview = || {
+            let o = call(&[
+                "update",
+                "--dataset",
+                "ds",
+                "--dry-run",
+                "--format",
+                "json",
+                "--changes",
+                "1",
+                INSERT,
+            ]);
+            expect(&o, 0);
+            serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+        };
+        let first = preview();
+        assert_eq!(first["branch"], "main");
+        assert_eq!(first["graphs"][0]["inserted"], 1);
+        assert_eq!(first["changes"]["total"], 1);
+        assert_eq!(first["head"], preview()["head"]);
+        let file = "_:same <urn:p> <urn:o> .\n";
+        fs::write(d.path().join("a.nt"), file).unwrap();
+        fs::write(d.path().join("b.nt"), "invalid").unwrap();
+        let upload = || {
+            call(&[
+                "load",
+                "--dataset",
+                "ds",
+                "--graph",
+                "urn:g",
+                "a.nt",
+                "b.nt",
+            ])
+        };
+        expect(&upload(), 1);
+        assert_eq!(first["head"], preview()["head"]);
+        fs::write(d.path().join("b.nt"), file).unwrap();
+        let loaded = upload();
+        assert!(expect(&loaded, 0).contains("loaded 2 quads from 2 input quads"));
+        assert!(loaded.stdout.is_empty());
+        assert_eq!(preview()["head"], first["head"].as_u64().unwrap() + 1);
+    }
+
+    #[test]
+    fn multipart_is_one_request_and_legacy_failures_never_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let load = |server: &HttpProbe| {
+            run(
+                d.path(),
+                Some(&server.url),
+                &[
+                    "load",
+                    "--dataset",
+                    "ds",
+                    "--branch",
+                    "review",
+                    "--graph",
+                    "urn:g",
+                    "a.ttl",
+                    "b.nt",
+                    "c.ttl",
+                ],
+            )
+        };
+        fs::write(d.path().join("a.ttl"), "_:x <urn:p> 1 .").unwrap();
+        let probe = HttpProbe::new(None);
+        expect(&load(&probe), 1);
+        assert!(probe.finish().is_empty());
+        fs::write(d.path().join("b.nt"), "_:x <urn:p> <urn:b> .").unwrap();
+        fs::write(d.path().join("c.ttl"), "_:x <urn:p> 3 .").unwrap();
+        let probe = HttpProbe::responses(
+            |i| Some(("200 OK", if i == 0 { DISCOVERY } else { RECEIPT })),
+            "application/json",
+        );
+        let out = load(&probe);
+        assert!(expect(&out, 0).contains("commit 12345678-1234-1234-1234-123456789012:7"));
+        assert!(out.stdout.is_empty());
+        let requests = probe.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .line
+                .contains("/ds%40review/upload?receipt=true&graph=urn%3Ag")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&requests[1].body)
+                .matches("filename=")
+                .count(),
+            3
+        );
+        fs::write(d.path().join("b.nt"), "invalid").unwrap();
+        let probe = HttpProbe::new(Some(("404 Not Found", "{}")));
+        assert!(expect(&load(&probe), 1).contains("b.nt"));
+        assert_eq!(probe.finish().len(), 1);
+        fs::write(d.path().join("b.nt"), "_:x <urn:p> <urn:b> .").unwrap();
+        for (status, body, marker) in [
+            ("422 Unprocessable Entity", "{}", "failed"),
+            ("200 OK", "{}", "receipt unknown"),
+            ("200 OK", "oops", "receipt unknown"),
+        ] {
+            let probe = HttpProbe::responses(
+                move |i| {
+                    Some(match i {
+                        0 => ("404 Not Found", "{}"),
+                        1 => ("200 OK", RECEIPT),
+                        _ => (status, body),
+                    })
+                },
+                "application/json",
+            );
+            let out = load(&probe);
+            let msg = expect(&out, 1);
+            for part in [
+                marker,
+                "completed [\"a.ttl\"]",
+                "pending",
+                "b.nt",
+                "c.ttl",
+                ":7",
+            ] {
+                assert!(msg.contains(part), "{msg}");
+            }
+            assert!(out.stdout.is_empty());
+            assert_eq!(probe.finish().len(), 3);
+        }
+    }
+
+    #[test]
+    fn truncated_transfers_preserve_files_and_report_partial_stdout() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("kept.nq");
+        fs::write(&path, b"original").unwrap();
+        static BODY: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| "<urn:s> <urn:p> <urn:o> .\n".repeat(4096));
+        for file in [true, false] {
+            let probe = HttpProbe::truncated(&BODY, "application/n-quads");
+            let mut args = vec!["dump", "--dataset", "ds"];
+            if file {
+                args.extend(["--out", "kept.nq"]);
+            }
+            let output = run(d.path(), Some(&probe.url), &args);
+            let err = expect(&output, 1);
+            if file {
+                assert!(output.stdout.is_empty());
+                assert_eq!(fs::read(&path).unwrap(), b"original");
+            } else {
+                assert!(!output.stdout.is_empty());
+                assert!(err.contains("partial output"), "{err}");
+            }
+            assert_eq!(probe.finish().len(), 1);
+        }
+        let probe =
+            HttpProbe::with_content_type(Some(("200 OK", "binary")), "application/rdf+thrift");
+        let output = run(
+            d.path(),
+            Some(&probe.url),
+            &["query", "--dataset", "ds", "--results", "json", "ASK {}"],
+        );
+        assert!(expect(&output, 1).contains("unexpected result media type"));
+        assert!(output.stdout.is_empty());
+        assert_eq!(probe.finish().len(), 1);
+    }
+
+    #[test]
+    fn preview_needs_an_advertisement_and_a_typed_summary() {
+        let d = tempfile::tempdir().unwrap();
+        let preview = |probe: &HttpProbe| {
+            run(
+                d.path(),
+                Some(&probe.url),
+                &[
+                    "update",
+                    "--dataset",
+                    "ds",
+                    "--dry-run",
+                    "--format",
+                    "json",
+                    INSERT,
+                ],
+            )
+        };
+        let probe = HttpProbe::new(Some(("200 OK", r#"{"paths":{}}"#)));
+        expect(&preview(&probe), 1);
+        let req = probe.finish();
+        assert_eq!(req.len(), 1);
+        assert!(req[0].line.starts_with("GET /$/openapi.json "));
+        let probe = HttpProbe::responses(
+            |i| {
+                Some(if i == 0 {
+                    ("200 OK", DISCOVERY)
+                } else {
+                    (
+                        "200 OK\r\nSparkles-Dry-Run: true",
+                        r#"{"dryRun":true,"committed":false,"wouldCommit":true,"head":2,"outcome":"commit","graphs":[{"graph":null,"inserted":"1","deleted":0}]}"#,
+                    )
+                })
+            },
+            "application/json",
+        );
+        assert!(expect(&preview(&probe), 1).contains("invalid preview summary"));
+        let req = probe.finish();
+        assert_eq!(req.len(), 2);
+        assert!(
+            req[1]
+                .headers
+                .iter()
+                .any(|h| h == "content-type: application/vnd.sparkles.update-preview+json")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&req[1].body).unwrap()["previewUpdate"],
+            INSERT
+        );
+    }
+}

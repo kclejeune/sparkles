@@ -61,6 +61,7 @@ mod cli_queries;
 mod cli_query_defaults;
 mod cli_query_execution;
 mod cli_query_targets;
+mod cli_reliable;
 #[cfg(feature = "shacl")]
 mod cli_schema;
 mod cli_server_settings;

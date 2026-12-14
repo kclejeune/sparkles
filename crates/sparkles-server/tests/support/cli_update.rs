@@ -52,6 +52,25 @@ impl HttpProbe {
         response: Option<(&'static str, &'static str)>,
         content_type: &'static str,
     ) -> Self {
+        Self::responses(move |_| response, content_type)
+    }
+
+    pub fn responses(
+        response: impl Fn(usize) -> Option<(&'static str, &'static str)> + Send + 'static,
+        content_type: &'static str,
+    ) -> Self {
+        Self::serve(response, content_type, false)
+    }
+
+    pub fn truncated(body: &'static str, content_type: &'static str) -> Self {
+        Self::serve(move |_| Some(("200 OK", body)), content_type, true)
+    }
+
+    fn serve(
+        response: impl Fn(usize) -> Option<(&'static str, &'static str)> + Send + 'static,
+        content_type: &'static str,
+        truncated: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -60,13 +79,23 @@ impl HttpProbe {
             let mut requests = Vec::new();
             loop {
                 match listener.accept() {
-                    Ok((stream, _)) => requests.push(record(stream, response, content_type)),
+                    Ok((stream, _)) => requests.push(record(
+                        stream,
+                        response(requests.len()),
+                        content_type,
+                        truncated,
+                    )),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if stop.recv_timeout(Duration::from_millis(5))
                             != Err(mpsc::RecvTimeoutError::Timeout)
                         {
                             while let Ok((stream, _)) = listener.accept() {
-                                requests.push(record(stream, response, content_type));
+                                requests.push(record(
+                                    stream,
+                                    response(requests.len()),
+                                    content_type,
+                                    truncated,
+                                ));
                             }
                             return requests;
                         }
@@ -84,7 +113,12 @@ impl HttpProbe {
     }
 }
 
-fn record(mut stream: TcpStream, response: Option<(&str, &str)>, content_type: &str) -> Request {
+fn record(
+    mut stream: TcpStream,
+    response: Option<(&str, &str)>,
+    content_type: &str,
+    truncated: bool,
+) -> Request {
     let mut request = Request {
         line: String::new(),
         headers: Vec::new(),
@@ -120,7 +154,7 @@ fn record(mut stream: TcpStream, response: Option<(&str, &str)>, content_type: &
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        body.len() + usize::from(truncated)
     ).unwrap();
     request
 }
