@@ -45,7 +45,7 @@ const TRUE: u8 = 2;
 const FALSE: u8 = 3;
 
 /// Evaluations between checks of the timeout and cancellation.
-pub(crate) const CHECK_EVERY: usize = 256;
+pub(crate) const CHECK_EVERY: usize = 32;
 /// Pairs per parallel task, and the least pairs of a wave that run in parallel.
 const CHUNK: usize = 256;
 const PARALLEL_MIN: usize = 512;
@@ -1570,27 +1570,7 @@ impl<'a> Env<'a> {
                 Err(e) => return Err(e),
             }
         };
-        match decoded {
-            Some(value) => Ok(value),
-            None => {
-                let mut cache_gen = self.neigh_cache.reclaim_generation();
-                loop {
-                    match self.output.budget().copy_term(
-                        oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into(),
-                    ) {
-                        Ok(term) => return Ok(term),
-                        Err(sparkles_core::Error::BudgetExceeded(ref b))
-                            if b.kind == BudgetKind::Memory =>
-                        {
-                            if !self.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
-                                return Err(sparkles_core::Error::BudgetExceeded(*b));
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        }
+        decoded.ok_or_else(|| sparkles_core::Error::invalid("missing ShEx typing term"))
     }
 
     /// Is `se` evaluated at the value, without a pair?
@@ -1976,8 +1956,8 @@ fn allocation_bytes<T>(len: usize) -> sparkles_core::Result<u64> {
 }
 
 /// Graph arrays and pending reads keep their allocated capacity admitted until dropped.
-struct AdmittedVec<T, R = OutputReservation> {
-    values: Vec<T>,
+pub(crate) struct AdmittedVec<T, R = OutputReservation> {
+    pub(crate) values: Vec<T>,
     _reservation: Option<R>,
 }
 
@@ -2007,7 +1987,7 @@ impl<T, R> AdmittedVec<T, R> {
         Ok(())
     }
 
-    fn push<E: From<sparkles_core::Error>>(
+    pub(crate) fn push<E: From<sparkles_core::Error>>(
         &mut self,
         value: T,
         admit: impl FnOnce(u64) -> Result<R, E>,

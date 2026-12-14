@@ -22,6 +22,10 @@
 //! unknown: only a change to its own neighbourhood can turn such a pair `true`. So a new `foaf:knows` arc between two
 //! people who conform validates one node, not every person who knows them.
 //!
+//! Negated shape reads and EXTRA on references invalidate their potential
+//! readers in both states before typing. A missing old verdict seeds the
+//! reverse walk even when no selector currently reaches that node.
+//!
 //! A `{FOCUS p o}` or `{s p FOCUS}` selector selects a node by an arc, so a changed `p`
 //! arc can add or remove an association at its subject (or object). A term selector
 //! selects its node in every state. A SPARQL selector can select anything, so a map
@@ -31,11 +35,12 @@ use crate::ir::{Dir, Ir, Se, SeId};
 use crate::{Association, NodeSelector, ShapeMap};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
+use sparkles_core::guard::WriteOptions;
 use sparkles_core::id::Id;
 use sparkles_core::index::Perm;
 use sparkles_core::store::{Chunk, Snapshot};
 use sparkles_core::validation::DataGraph;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The static part of the analysis: what a validation reads and follows.
 #[derive(Clone, Debug, Default)]
@@ -46,37 +51,56 @@ pub(super) struct Plan {
     out: Option<FxHashSet<String>>,
     /// predicates of the incoming arcs read at a node
     inn: FxHashSet<String>,
-    /// the predicates of `{FOCUS p o}` (`true`) and `{s p FOCUS}` (`false`) selectors
-    selectors: Vec<(String, bool)>,
+    /// Negative shape dependencies require invalidation before reusing a verdict.
+    pub negative: bool,
     /// the map has a SPARQL selector
     pub sparql: bool,
 }
 
 /// Whether a value expression reads the neighbourhood of the value.
-fn refers(ir: &Ir, se: SeId, depth: usize) -> bool {
+fn refers(ir: &Ir, se: SeId, depth: usize, opts: &WriteOptions) -> sparkles_core::Result<bool> {
+    opts.check()?;
     if depth > 256 {
-        return true;
+        return Ok(true);
     }
     match &ir.ses[se.index()] {
-        Se::Ref(_) | Se::Shape(_) => true,
-        Se::And(xs) | Se::Or(xs) => xs.iter().any(|x| refers(ir, *x, depth + 1)),
-        Se::Not(x) => refers(ir, *x, depth + 1),
-        Se::Nc(_) | Se::External => false,
+        Se::Ref(_) | Se::Shape(_) => Ok(true),
+        Se::And(xs) | Se::Or(xs) => {
+            for &x in xs {
+                if refers(ir, x, depth + 1, opts)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Se::Not(x) => refers(ir, *x, depth + 1, opts),
+        Se::Nc(_) | Se::External => Ok(false),
     }
 }
 
 impl Plan {
-    pub fn new(ir: &Ir, map: &ShapeMap) -> Plan {
+    pub fn new(ir: &Ir, map: &ShapeMap, opts: &WriteOptions) -> sparkles_core::Result<Plan> {
         let mut p = Plan {
             out: Some(FxHashSet::default()),
             ..Default::default()
         };
+        for se in &ir.ses {
+            opts.check()?;
+            if matches!(se, Se::Not(_)) {
+                p.negative = true;
+                break;
+            }
+        }
         let mut steps = FxHashSet::default();
         for s in &ir.shapes {
+            opts.check()?;
+            // EXTENDS can apply EXTRA to an inherited constraint.
+            p.negative |= s.ext.is_some() && !s.extra.is_empty();
             if s.closed || s.ext.is_some() {
                 p.out = None;
             }
             for tc in &s.tcs {
+                opts.check()?;
                 match tc.dir {
                     Dir::Out => {
                         if let Some(o) = &mut p.out {
@@ -87,30 +111,63 @@ impl Plan {
                         p.inn.insert(tc.pred.clone());
                     }
                 }
-                if tc.value.is_some_and(|v| refers(ir, v, 0))
-                    && steps.insert((tc.pred.clone(), tc.dir))
+                if let Some(v) = tc.value
+                    && refers(ir, v, 0, opts)?
                 {
-                    p.steps.push((tc.pred.clone(), tc.dir));
+                    // An EXTRA arc may be left over only if its value fails.
+                    if !p.negative {
+                        for pred in &s.extra {
+                            opts.check()?;
+                            if *pred == tc.pred {
+                                p.negative = true;
+                                break;
+                            }
+                        }
+                    }
+                    if steps.insert((tc.pred.clone(), tc.dir)) {
+                        p.steps.push((tc.pred.clone(), tc.dir));
+                    }
                 }
             }
             if let Some(o) = &mut p.out {
-                o.extend(s.extra.iter().cloned());
+                for pred in &s.extra {
+                    opts.check()?;
+                    o.insert(pred.clone());
+                }
             }
         }
         for a in &map.0 {
+            opts.check()?;
             match &a.node {
                 NodeSelector::Term(_) => {}
                 NodeSelector::Focus {
                     predicate,
                     focus_is_subject,
                     ..
-                } => p
-                    .selectors
-                    .push((predicate.as_str().to_string(), *focus_is_subject)),
+                } => {
+                    // Selector membership reads the same endpoint as a constraint.
+                    // Re-probe all selectors there in both states, even on deletion.
+                    if *focus_is_subject {
+                        if let Some(out) = &mut p.out {
+                            out.insert(predicate.as_str().into());
+                        }
+                    } else {
+                        p.inn.insert(predicate.as_str().into());
+                    }
+                }
                 NodeSelector::Sparql(_) => p.sparql = true,
             }
         }
-        p
+        Ok(p)
+    }
+
+    /// Relevance and direct invalidation must agree on selector reads.
+    /// A closed shape, EXTENDS or a query selector can read every predicate.
+    pub fn reads(&self) -> Option<impl Iterator<Item = &String>> {
+        if self.sparql {
+            return None;
+        }
+        Some(self.out.as_ref()?.iter().chain(&self.inn))
     }
 
     /// Whether a validation follows references from a node to its values (the case
@@ -121,24 +178,33 @@ impl Plan {
 
     /// The plan's predicates as ids of `view` (predicates it does not have are left
     /// out: no arc has them).
-    pub fn resolve(&self, view: &Snapshot) -> Resolved {
-        let ids = |ps: &mut dyn Iterator<Item = &String>| -> FxHashSet<Id> {
-            ps.filter_map(|p| view.lookup_iri(p)).collect()
+    pub fn resolve(
+        &self,
+        view: &Snapshot,
+        check: &dyn Fn() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<Resolved> {
+        let ids = |ps: &FxHashSet<String>| -> sparkles_core::Result<FxHashSet<Id>> {
+            let mut ids = FxHashSet::default();
+            for p in ps {
+                check()?;
+                if let Some(id) = view.lookup_iri(p) {
+                    ids.insert(id);
+                }
+            }
+            Ok(ids)
         };
-        Resolved {
-            out: self.out.as_ref().map(|o| ids(&mut o.iter())),
-            inn: ids(&mut self.inn.iter()),
-            selectors: self
-                .selectors
-                .iter()
-                .filter_map(|(p, subj)| view.lookup_iri(p).map(|id| (id, *subj)))
-                .collect(),
-            steps: self
-                .steps
-                .iter()
-                .filter_map(|(p, d)| view.lookup_iri(p).map(|id| (id, *d)))
-                .collect(),
+        let mut steps = Vec::new();
+        for (p, dir) in &self.steps {
+            check()?;
+            if let Some(id) = view.lookup_iri(p) {
+                steps.push((id, *dir));
+            }
         }
+        Ok(Resolved {
+            out: self.out.as_ref().map(ids).transpose()?,
+            inn: ids(&self.inn)?,
+            steps,
+        })
     }
 }
 
@@ -146,9 +212,12 @@ impl Plan {
 /// admission bounds the region. Edge admission also bounds repeated reads of the
 /// same node and rows outside the selected data graph.
 pub(super) struct Walk<'a> {
-    seen: FxHashSet<Id>,
+    seen: BTreeSet<Id>,
     max_nodes: usize,
     edges_left: usize,
+    /// Bound retained association indices and propagation seeds independently
+    /// of scanned graph edges. Many labels can select one node.
+    pairs_left: usize,
     check: &'a dyn Fn() -> sparkles_core::Result<()>,
 }
 
@@ -158,16 +227,24 @@ impl<'a> Walk<'a> {
         max_edges: usize,
         check: &'a dyn Fn() -> sparkles_core::Result<()>,
     ) -> Self {
+        let pairs_left = super::MAX_DEPENDENCIES;
+        #[cfg(test)]
+        let pairs_left = super::tests::pair_limit(pairs_left);
         Self {
-            seen: FxHashSet::default(),
+            seen: BTreeSet::new(),
             max_nodes,
             edges_left: max_edges,
+            pairs_left,
             check,
         }
     }
 
+    pub fn restart(&mut self) {
+        self.seen.clear();
+    }
+
     /// The read-only region can be shared with typing workers.
-    pub fn admitted(&self) -> &FxHashSet<Id> {
+    pub fn admitted(&self) -> &BTreeSet<Id> {
         &self.seen
     }
 
@@ -201,14 +278,7 @@ impl<'a> Walk<'a> {
             let nodes = outgoing
                 .then_some(s)
                 .into_iter()
-                .chain(incoming.then_some(o))
-                .chain(
-                    r.selectors.iter().filter(|(sp, _)| *sp == p).map(
-                        |(_, subj)| {
-                            if *subj { s } else { o }
-                        },
-                    ),
-                );
+                .chain(incoming.then_some(o));
             for node in nodes {
                 match self.admit(node) {
                     Some(true) => out.push(node),
@@ -236,9 +306,20 @@ impl<'a> Walk<'a> {
         if !self.expand(r, states, seeds, |_| {})? {
             return Ok(None);
         }
-        let mut nodes: Vec<_> = self.seen.iter().copied().collect();
-        nodes.sort_unstable();
+        let mut nodes = Vec::with_capacity(self.seen.len());
+        for &node in &self.seen {
+            (self.check)()?;
+            nodes.push(node);
+        }
         Ok(Some(nodes))
+    }
+
+    pub fn take_pair(&mut self) -> bool {
+        let Some(remaining) = self.pairs_left.checked_sub(1) else {
+            return false;
+        };
+        self.pairs_left = remaining;
+        true
     }
 
     fn take_edge(&mut self) -> bool {
@@ -291,6 +372,7 @@ impl<'a> Walk<'a> {
             check()?;
             for data in states.iter().flatten() {
                 for &(predicate, dir) in &r.steps {
+                    check()?;
                     let (perm, prefix) = match dir {
                         // (reader, predicate, node): an outgoing constraint at reader
                         Dir::Out => (Perm::Pos, [predicate.0, node.0]),
@@ -357,7 +439,6 @@ fn scan_rows(
 pub(super) struct Resolved {
     out: Option<FxHashSet<Id>>,
     inn: FxHashSet<Id>,
-    selectors: Vec<(Id, bool)>,
     steps: Vec<(Id, Dir)>,
 }
 
@@ -380,6 +461,7 @@ pub(super) fn associations(
             return Ok(None);
         }
         for &i in &here {
+            (walk.check)()?;
             let pair = association(map, i, term);
             if seen.insert(pair) {
                 out.push(Association {
@@ -449,12 +531,22 @@ fn node_associations(
             let i = u32::try_from(i).map_err(|_| {
                 sparkles_core::Error::invalid("the shape map has too many associations")
             })?;
-            if seen.insert(association(map, i, term)) {
+            let pair = association(map, i, term);
+            if !seen.contains(&pair) {
+                if !walk.take_pair() {
+                    return Ok(false);
+                }
+                seen.insert(pair);
                 out.push(i);
             }
         }
     }
     Ok(true)
+}
+
+pub(super) fn decode(view: &Snapshot, id: Id) -> sparkles_core::Result<Term> {
+    view.term(id)
+        .ok_or_else(|| sparkles_core::Error::invalid("missing ShEx dependency term"))
 }
 
 /// A decoded region member: its term and the indices of the associations of the map
@@ -466,9 +558,8 @@ type Member = (Term, Vec<u32>);
 /// indices of its associations, not copies of their terms and labels, so overlapping
 /// selectors cost one index per distinct pair.
 pub(super) struct Region {
-    /// member id → its term and its associations in the state after the write (`None`:
-    /// an id without a term, which is left out)
-    members: BTreeMap<Id, Option<Member>>,
+    /// Member id to its decoded term and post-state selector indices.
+    members: BTreeMap<Id, Member>,
 }
 
 impl Region {
@@ -497,17 +588,12 @@ impl Region {
             }
             #[cfg(test)]
             observe_decode();
-            let member = match view.term(id) {
-                Some(term) => {
-                    let mut assoc = Vec::new();
-                    if !node_associations(map, view, Some(data), id, &term, &mut assoc, walk)? {
-                        return Ok(false);
-                    }
-                    Some((term, assoc))
-                }
-                None => None,
-            };
-            self.members.insert(id, member);
+            let term = decode(view, id)?;
+            let mut assoc = Vec::new();
+            if !node_associations(map, view, Some(data), id, &term, &mut assoc, walk)? {
+                return Ok(false);
+            }
+            self.members.insert(id, (term, assoc));
         }
         #[cfg(test)]
         observe_cached(self.cached());
@@ -515,20 +601,24 @@ impl Region {
     }
 
     /// The decoded members in id order.
-    pub fn nodes(&self) -> Vec<(Id, Term)> {
-        self.members
-            .iter()
-            .filter_map(|(&id, m)| m.as_ref().map(|(t, _)| (id, t.clone())))
-            .collect()
+    pub fn nodes(&self, walk: &Walk<'_>) -> sparkles_core::Result<Vec<(Id, Term)>> {
+        let mut nodes = Vec::with_capacity(self.members.len());
+        for (&id, (term, _)) in &self.members {
+            (walk.check)()?;
+            nodes.push((id, term.clone()));
+        }
+        Ok(nodes)
     }
 
     /// The associations of `map` the members joined with, in the state they were joined
     /// in, in the order [`associations`] gives over [`Self::nodes`].
-    pub fn map(&self, map: &ShapeMap) -> ShapeMap {
+    pub fn map(&self, map: &ShapeMap, walk: &Walk<'_>) -> sparkles_core::Result<ShapeMap> {
         let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
         let mut out = Vec::new();
-        for (term, assoc) in self.members.values().flatten() {
+        for (term, assoc) in self.members.values() {
+            (walk.check)()?;
             for &i in assoc {
+                (walk.check)()?;
                 let pair = association(map, i, term);
                 if seen.insert(pair) {
                     out.push(Association {
@@ -538,13 +628,13 @@ impl Region {
                 }
             }
         }
-        ShapeMap(out)
+        Ok(ShapeMap(out))
     }
 
     /// The association indices the members keep.
     #[cfg(test)]
     pub fn cached(&self) -> usize {
-        self.members.values().flatten().map(|(_, a)| a.len()).sum()
+        self.members.values().map(|(_, a)| a.len()).sum()
     }
 }
 

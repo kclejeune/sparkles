@@ -24,7 +24,12 @@ fn fixture(ttl: &str) -> (Store, Arc<Snapshot>, Plan) {
     )
     .unwrap();
     let compiled = crate::compile(&schema, &crate::NoImports).unwrap();
-    let plan = Plan::new(compiled.ir(), &ShapeMap(Vec::new()));
+    let plan = Plan::new(
+        compiled.ir(),
+        &ShapeMap(Vec::new()),
+        &WriteOptions::default(),
+    )
+    .unwrap();
     (store, snap, plan)
 }
 
@@ -47,7 +52,7 @@ fn i15_hub_stops_at_first_unadmitted_node() {
     assert!(
         !walk
             .expand(
-                &plan.resolve(&snap),
+                &plan.resolve(&snap, &|| Ok(())).unwrap(),
                 [Some(&data), None],
                 vec![hub],
                 |node| readers.push(node),
@@ -70,7 +75,7 @@ fn i15_duplicate_readers_consume_edge_allowance_without_growing_region() {
         let mut readers = Vec::new();
         assert_eq!(
             walk.expand(
-                &plan.resolve(&snap),
+                &plan.resolve(&snap, &|| Ok(())).unwrap(),
                 [Some(&data), None],
                 vec![hub],
                 |node| readers.push(node),
@@ -98,7 +103,11 @@ fn i15_conservative_discovery_covers_deleted_forward_and_inverse_arcs() {
     let post = DataGraph::new(view.clone(), None, &[], &[]).unwrap();
     let find = |states| {
         Walk::new(3, 2, &|| Ok(()))
-            .affected(&plan.resolve(&view), states, vec![id(&view, "hub")])
+            .affected(
+                &plan.resolve(&view, &|| Ok(())).unwrap(),
+                states,
+                vec![id(&view, "hub")],
+            )
             .unwrap()
             .unwrap()
     };
@@ -121,9 +130,12 @@ fn i15_stop_during_reader_scan_returns_cancellation() {
     let check = || opts.check();
     let mut walk = Walk::new(3, 2, &check);
     assert_eq!(walk.admit(hub), Some(true));
-    let result = walk.expand(&plan.resolve(&snap), [Some(&data), None], vec![hub], |_| {
-        cancel.store(true, Ordering::Relaxed)
-    });
+    let result = walk.expand(
+        &plan.resolve(&snap, &|| Ok(())).unwrap(),
+        [Some(&data), None],
+        vec![hub],
+        |_| cancel.store(true, Ordering::Relaxed),
+    );
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(walk.seen.len(), 2);
 }
@@ -140,7 +152,7 @@ fn i15_r2_direct_admission_stops_consuming_the_log() {
     });
     let mut walk = Walk::new(2, 0, &|| Ok(()));
     assert!(
-        walk.direct(&plan.resolve(&snap), rows, |_| true)
+        walk.direct(&plan.resolve(&snap, &|| Ok(())).unwrap(), rows, |_| true)
             .unwrap()
             .is_none()
     );
@@ -210,5 +222,106 @@ fn i15_r2_focus_probes_stream_and_respect_graph_selection() {
             walk.focus(&data, hub, predicate, Some(hidden), forward),
             Err(Error::Cancelled)
         ));
+    }
+}
+
+#[test]
+fn cancellation_stops_skipped_selectors_and_empty_reverse_probes() {
+    use std::cell::Cell;
+    let (_, snap, plan) = fixture("ex:a ex:p ex:hub .");
+    let graph = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let hub = id(&snap, "hub");
+    let polls = Cell::new(0);
+    let check = || {
+        polls.set(polls.get() + 1);
+        if polls.get() == 16 {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut r = plan.resolve(&snap, &|| Ok(())).unwrap();
+    r.steps = vec![(id(&snap, "p"), Dir::In); 500];
+    let mut walk = Walk::new(10, 1, &check);
+    assert!(matches!(
+        walk.expand(&r, [Some(&graph), None], vec![hub], |_| {}),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(walk.edges_left, 1);
+    polls.set(0);
+    let a = Association {
+        node: NodeSelector::Term(snap.term(id(&snap, "a")).unwrap()),
+        shape: crate::ShapeLabel::Start,
+    };
+    let map = ShapeMap(vec![a; 500]);
+    assert!(matches!(
+        associations(
+            &map,
+            &snap,
+            Some(&graph),
+            &[(hub, snap.term(hub).unwrap())],
+            &mut walk
+        ),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn duplicate_selectors_share_pair_admission_and_refusal_is_explicit() {
+    let (_, snap, _) = fixture("ex:a ex:p ex:hub .");
+    let hub = id(&snap, "hub");
+    let term = snap.term(hub).unwrap();
+    let a = Association {
+        node: NodeSelector::Term(term.clone()),
+        shape: crate::ShapeLabel::Start,
+    };
+    let mut map = ShapeMap(vec![a.clone(); 100]);
+    let nodes = [(hub, term)];
+    let mut walk = Walk::new(1, 0, &|| Ok(()));
+    walk.pairs_left = 1;
+    assert_eq!(
+        associations(&map, &snap, None, &nodes, &mut walk)
+            .unwrap()
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    assert_eq!(walk.pairs_left, 0);
+    map.0.push(Association {
+        shape: crate::ShapeLabel::Iri("urn:other".into()),
+        ..a
+    });
+    walk.pairs_left = 1;
+    assert!(
+        associations(&map, &snap, None, &nodes, &mut walk)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn missing_stored_ids_are_errors_not_missing_matches() {
+    let (_, snap, _) = fixture("ex:a ex:p ex:hub .");
+    let graph = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let nc = crate::nc::NcPlan::new(
+        &snap,
+        &[crate::ir::NcIr {
+            nc: crate::ast::NodeConstraint {
+                min_length: Some(1),
+                ..Default::default()
+            },
+            regex: None,
+        }],
+    );
+    for bad in [Id::delta(99999), Id::vocab(99999)] {
+        let mut walk = Walk::new(1, 0, &|| Ok(()));
+        assert!(
+            Region::new()
+                .join(&ShapeMap(vec![]), &snap, &graph, [bad], &mut walk)
+                .is_err()
+        );
+        assert!(nc.check(crate::ir::NcId(0), bad).is_err());
+        assert!(nc.explain(crate::ir::NcId(0), bad).is_err());
     }
 }

@@ -567,6 +567,14 @@ fn in_memory_stores_keep_no_files() {
     assert!(set_config(&s, Some(c), &NoImports).is_err());
 }
 
+fn read_predicates(ir: &crate::ir::Ir, map: &ShapeMap) -> Option<Vec<String>> {
+    let plan = incremental::Plan::new(ir, map, &WriteOptions::default()).unwrap();
+    let mut names: Vec<_> = plan.reads()?.cloned().collect();
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
+
 #[test]
 fn closed_shapes_read_every_predicate() {
     let schema = crate::compile(
@@ -734,7 +742,7 @@ proptest! {
         let (g, _) = installed(
             set_config(&s, Some(cfg("warn", SKIP_SCHEMA, SKIP_MAP)), &NoImports).unwrap(),
         );
-        prop_assert!(g.model().reads.is_some());
+        prop_assert!(g.model().plan.reads().is_some());
         let before = verdicts(&g, &s.snapshot());
         let r = write(&s, &changes).unwrap();
         let Some(v) = r.validation else {
@@ -2473,7 +2481,12 @@ thread_local! {
     static VALIDATION_STOP: std::cell::Cell<Option<(ValidationCheckpoint, bool)>> = const {
         std::cell::Cell::new(None)
     };
+    static PAIR_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static WALK_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pair_limit(default: usize) -> usize {
+    PAIR_LIMIT.with(|limit| limit.take().unwrap_or(default))
 }
 
 pub(super) fn walk_focus_limit(default: usize) -> usize {
@@ -2637,4 +2650,198 @@ fn i15_r3_terminal_stop_preserves_guard_diagnostics() {
         assert_eq!(store.snapshot().commit, head + 1);
         assert_eq!(guard.typing().lock().as_ref().unwrap().commit, head + 1);
     }
+}
+
+#[test]
+fn negative_inverse_and_selector_changes_match_fresh_typing() {
+    let store = Store::in_memory(Default::default());
+    upd(
+        &store,
+        "INSERT DATA {
+        ex:list ex:select ex:a, ex:prior . ex:a ex:active true .
+        ex:x ex:owner ex:a . ex:y ex:owner ex:b .
+    }",
+    )
+    .unwrap();
+    let schema = format!(
+        "{P}
+        ex:Root {{ ^ex:owner @ex:Allowed }}
+        ex:Allowed NOT @ex:Blocked
+        ex:Blocked {{ ex:block . }}"
+    );
+    let map = "{ex:list ex:select FOCUS}@ex:Root, {FOCUS ex:active true}@ex:Root";
+    let (guard, initial) =
+        installed(set_config(&store, Some(cfg("warn", &schema, map)), &NoImports).unwrap());
+    assert_eq!((initial.blocking, initial.total), (1, 2));
+    for (write, expected) in [
+        ("INSERT DATA { ex:x ex:block true }", (2, 2)),
+        ("DELETE DATA { ex:list ex:select ex:a }", (2, 2)),
+        ("DELETE DATA { ex:a ex:active true }", (1, 1)),
+        ("DELETE DATA { ex:x ex:block true }", (1, 1)),
+        ("INSERT DATA { ex:list ex:select ex:a, ex:b }", (1, 3)),
+        (
+            "DELETE DATA { ex:x ex:owner ex:a } ; INSERT DATA { ex:x ex:owner ex:b }",
+            (3, 3),
+        ),
+        (
+            "DELETE DATA { ex:y ex:owner ex:b } ; INSERT DATA { ex:y ex:owner ex:a }",
+            (1, 3),
+        ),
+        ("INSERT DATA { ex:y ex:block false }", (2, 3)),
+        ("DELETE DATA { ex:y ex:block false }", (1, 3)),
+    ] {
+        let report = summary(&upd(&store, write).unwrap());
+        let fresh = verdicts(&guard, &store.snapshot());
+        let violations = nonconformant(&fresh);
+        assert_eq!((report.blocking, report.total), expected, "{write}");
+        assert_eq!(
+            (violations.len() as u64, fresh.len() as u64),
+            expected,
+            "{write}"
+        );
+        assert_eq!(report.strategy, Strategy::Incremental, "{write}");
+        assert_eq!(typing_commit(&guard), Some(store.snapshot().commit));
+        for row in report.results {
+            assert!(violations.contains(&format!(
+                "{}|{}Root",
+                row["node"]["value"].as_str().unwrap(),
+                EX
+            )));
+        }
+    }
+}
+
+#[test]
+fn missing_reader_and_negative_closures_use_explicit_budget_fallback() {
+    for leaf in [
+        "ex:Leaf { ex:required . }",
+        "ex:Leaf NOT @ex:Bad ex:Bad { ex:required . }",
+    ] {
+        let store = Store::in_memory(Default::default());
+        upd(
+            &store,
+            "INSERT DATA { ex:a ex:link ex:x . ex:b ex:link ex:x }",
+        )
+        .unwrap();
+        let schema = format!("{P} ex:Root {{ ex:link @ex:Leaf }} {leaf}");
+        let (guard, _) = installed(
+            set_config(
+                &store,
+                Some(cfg("warn", &schema, "ex:a@ex:Root")),
+                &NoImports,
+            )
+            .unwrap(),
+        );
+        // A missing old pair must not prevent propagation to a cached reader.
+        let id = store.snapshot().lookup_iri(&format!("{EX}x")).unwrap();
+        {
+            let mut head = guard.typing().lock();
+            let typing = Arc::make_mut(head.as_mut().unwrap());
+            typing.by_node.remove(&id);
+            typing.values.retain(|(n, _), _| *n != id);
+        }
+        for write in [
+            "INSERT DATA { ex:x ex:required 1 }",
+            "DELETE DATA { ex:x ex:required 1 }",
+        ] {
+            WALK_LIMIT.with(|limit| limit.set(Some(1)));
+            let report = summary(&upd(&store, write).unwrap());
+            assert_eq!(
+                (report.strategy, report.fallback.as_deref()),
+                (Strategy::Full, Some("budget"))
+            );
+            let fresh = verdicts(&guard, &store.snapshot());
+            assert_eq!(report.blocking as usize, nonconformant(&fresh).len());
+            assert_eq!(report.total as usize, fresh.len());
+        }
+    }
+}
+
+#[test]
+fn absent_term_selectors_never_reuse_call_local_ids() {
+    let store = Store::in_memory(Default::default());
+    let schema = format!("{P} ex:Root {{ ex:link @ex:Leaf }} ex:Leaf {{ ex:ok . }}");
+    let (guard, initial) = installed(
+        set_config(
+            &store,
+            Some(cfg("warn", &schema, "ex:a@ex:Root, ex:b@ex:Root")),
+            &NoImports,
+        )
+        .unwrap(),
+    );
+    assert_eq!(initial.blocking, 2);
+    assert!(guard.typing().lock().as_ref().unwrap().values.is_empty());
+    for write in [
+        "INSERT DATA { ex:b ex:link ex:x . ex:x ex:ok 1 }",
+        "INSERT DATA { ex:a ex:link ex:x }",
+        "DELETE DATA { ex:x ex:ok 1 }",
+    ] {
+        let report = summary(&upd(&store, write).unwrap());
+        let fresh = verdicts(&guard, &store.snapshot());
+        assert_eq!(report.blocking as usize, nonconformant(&fresh).len());
+        assert_eq!(report.total, 2);
+    }
+}
+
+#[test]
+fn branch_merge_invalidates_the_target_typing_only_on_publication() {
+    use sparkles_core::branch::MergeOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let main = open(&dir.path().join("typing-branches"));
+    upd(
+        &main,
+        "INSERT DATA { ex:root ex:link ex:x . ex:list ex:select ex:root }",
+    )
+    .unwrap();
+    main.create_branch("edits", &Default::default()).unwrap();
+    let edits = main.branch("edits").unwrap();
+    let schema = format!(
+        "{P} ex:Root {{ ex:link @ex:Allowed }} ex:Allowed NOT @ex:Blocked ex:Blocked {{ ex:block . }}"
+    );
+    let (guard, initial) = installed(
+        set_config(
+            &main,
+            Some(cfg("warn", &schema, "{ex:list ex:select FOCUS}@ex:Root")),
+            &NoImports,
+        )
+        .unwrap(),
+    );
+    assert_eq!(initial.blocking, 0);
+    let head = typing_commit(&guard);
+    upd(&edits, "INSERT DATA { ex:x ex:block true }").unwrap();
+    assert_eq!(typing_commit(&guard), head);
+    assert!(nonconformant(&verdicts(&guard, &main.snapshot())).is_empty());
+    let MergeOutcome::Merged(report) = main.merge("edits", "main", &Default::default()).unwrap()
+    else {
+        panic!("expected merge of disjoint data");
+    };
+    let validation = report.commit.unwrap().validation.unwrap();
+    assert_eq!(validation.blocking, 1);
+    assert_eq!(nonconformant(&verdicts(&guard, &main.snapshot())).len(), 1);
+    let restored = summary(&upd(&main, "DELETE DATA { ex:x ex:block true }").unwrap());
+    assert_eq!(restored.blocking, 0);
+    assert!(nonconformant(&verdicts(&guard, &main.snapshot())).is_empty());
+}
+
+#[test]
+fn dependency_limit_rebuilds_typing_from_a_full_validation() {
+    let store = Store::in_memory(Default::default());
+    upd(&store, "INSERT DATA { ex:r ex:child ex:x . ex:x ex:ok 1 }").unwrap();
+    let schema = format!("{P} ex:S {{ ex:child @ex:T }} ex:T {{ ex:ok . }}");
+    let (guard, _) =
+        installed(set_config(&store, Some(cfg("warn", &schema, "ex:r@ex:S")), &NoImports).unwrap());
+    PAIR_LIMIT.with(|limit| limit.set(Some(0)));
+    let report = summary(&upd(&store, "DELETE DATA { ex:x ex:ok 1 }").unwrap());
+    assert_eq!(
+        (report.strategy, report.fallback.as_deref()),
+        (Strategy::Full, Some("budget"))
+    );
+    assert_eq!(report.blocking, 1);
+    assert_eq!(
+        report.blocking as usize,
+        nonconformant(&verdicts(&guard, &store.snapshot())).len()
+    );
+    assert_eq!(typing_commit(&guard), Some(store.snapshot().commit));
+    let fixed = summary(&upd(&store, "INSERT DATA { ex:x ex:ok 2 }").unwrap());
+    assert_eq!((fixed.strategy, fixed.blocking), (Strategy::Incremental, 0));
 }

@@ -675,9 +675,13 @@ impl NcPlan {
         if let Some(v) = cache.and_then(|c| c.get(node)) {
             return Ok(v);
         }
-        let ok = plan
-            .first_failure(&Node::stored(&self.snap, node))
-            .is_none();
+        let stored = Node::stored(&self.snap, node);
+        let ok = plan.first_failure(&stored).is_none();
+        // A failed lazy decode must never become a cached negative verdict.
+        // Tag and id-only tests can also reject a missing vocabulary slot.
+        if stored.term.get().is_some_and(Option::is_none) || stored.kind() == TermKind::Other {
+            return Err(sparkles_core::Error::invalid("missing ShEx node constraint term").into());
+        }
         if let Some(c) = cache {
             c.put(node, ok);
         }
@@ -697,12 +701,9 @@ impl NcPlan {
     /// Why `node` fails `nc` (`None` if it does not).
     pub fn explain(&self, nc: NcId, node: Id) -> anyhow::Result<Option<ShexFailure>> {
         let root = crate::shapemap::output_root(&self.snap, &Default::default(), None)?;
-        let value = match root.term(node)? {
-            Some(value) => value,
-            None => root
-                .budget()
-                .copy_term(oxrdf::NamedNodeRef::new_unchecked("urn:x-sparkles:unknown").into())?,
-        };
+        let value = root
+            .term(node)?
+            .ok_or_else(|| sparkles_core::Error::invalid("missing ShEx node constraint term"))?;
         Ok(self.failure(nc, &Node::stored(&self.snap, node), value))
     }
 

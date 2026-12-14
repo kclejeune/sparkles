@@ -42,7 +42,7 @@
 
 use crate::ast::Schema;
 use crate::engine::PairValues;
-use crate::ir::{Ir, PairKind};
+use crate::ir::PairKind;
 use crate::resolve::Resolver;
 use crate::typing::Verdict;
 use crate::{
@@ -246,11 +246,13 @@ mod persist;
 const MAX_FOCUS: usize = 50_000;
 /// Independent scan allowance across predicates, snapshots and propagation rounds.
 const MAX_READER_EDGES: usize = 16 * MAX_FOCUS;
+/// One write may retain many shape labels per node across both states.
+const MAX_DEPENDENCIES: usize = 16 * MAX_FOCUS;
 
 /// The outcome of propagating the typings a write changes.
 enum Propagation {
     Done(Box<Checked>),
-    /// reader discovery reached its node or edge allowance
+    /// reader discovery reached its node, edge or dependency allowance
     Budget,
     /// the typing of the head is not known (or misses a pair it should have)
     Unknown,
@@ -297,8 +299,6 @@ pub(crate) struct Model {
     pub(crate) schema: Arc<CompiledSchema>,
     pub(crate) map: ShapeMap,
     shape_count: usize,
-    /// the predicates a validation can read (see [`read_predicates`])
-    pub(crate) reads: Option<Vec<String>>,
     /// what a write can affect
     plan: incremental::Plan,
     /// the SHA-256 of the schema copy's text, which identifies the schema the typing
@@ -307,20 +307,21 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    fn new(loaded: Loaded, map: ShapeMap) -> Model {
-        Model {
-            reads: read_predicates(loaded.compiled.ir(), &map),
-            plan: incremental::Plan::new(loaded.compiled.ir(), &map),
+    fn new(loaded: Loaded, map: ShapeMap, opts: &WriteOptions) -> sparkles_core::Result<Model> {
+        Ok(Model {
+            plan: incremental::Plan::new(loaded.compiled.ir(), &map, opts)?,
             digest: sha256_hex(loaded.source.as_ref().map_or(&[], |s| s.text.as_bytes())),
             schema: Arc::new(loaded.compiled),
             map,
             shape_count: loaded.shape_count,
-        }
+        })
     }
 
     /// Whether the guard keeps the typing of the head: when references follow arcs.
     fn keeps_typing(&self) -> bool {
-        self.plan.refers()
+        // A failing schema start action changes association results independently
+        // of their pair verdicts. Those results cannot be reconstructed from typing.
+        self.plan.refers() && self.schema.ir().start_acts.is_empty()
     }
 }
 
@@ -352,6 +353,11 @@ impl HeadTyping {
 
     fn apply(&mut self, values: PairValues) {
         for ((n, k), v) in values {
+            // Missing term selectors get call-local ids. They can never key a
+            // later validation, even when the same slot is assigned again.
+            if n.tag() == sparkles_core::id::Tag::Local {
+                continue;
+            }
             if self.values.insert((n, k), v).is_none() {
                 self.by_node.entry(n).or_default().push(k);
             }
@@ -400,14 +406,14 @@ impl ShexGuard {
         loaded: Loaded,
         map: ShapeMap,
         persist: Option<(PathBuf, String)>,
-    ) -> ShexGuard {
+    ) -> Result<ShexGuard> {
         let graph_file = cfg
             .schema
             .graphs
             .as_ref()
             .and(loaded.source.as_ref())
             .map(|s| Arc::new(s.schema.clone()));
-        let model = Arc::new(Model::new(loaded, map));
+        let model = Arc::new(Model::new(loaded, map, &WriteOptions::default())?);
         let engine = ShexEngine {
             cfg,
             typing: Mutex::new(None),
@@ -418,9 +424,9 @@ impl ShexGuard {
             graph_file,
             graph_dirty: AtomicBool::new(false),
         };
-        ShexGuard {
+        Ok(ShexGuard {
             inner: GenericCommitGuard::new(engine, model, persist),
-        }
+        })
     }
 
     /// An independent guard for a memory branch with its own validation state.
@@ -552,7 +558,7 @@ impl ShexEngine {
         let merged = compose_config(&self.cfg, self.graph_file.as_deref(), Some(schema))?;
         let loaded = compile_schema(&merged, None)?;
         let map = parse_map(&self.cfg.shape_map, &loaded.compiled)?;
-        Ok(Model::new(loaded, map))
+        Ok(Model::new(loaded, map, opts)?)
     }
 
     fn grandfather(&self) -> bool {
@@ -789,8 +795,22 @@ impl ShexEngine {
         };
         let output = crate::shapemap::output_root(&c.view, vo, vo.deadline)?;
         let check = || c.opts.check();
-        let mut queue = direct.to_vec();
-        let mut seeds: Vec<(Id, PairKind)> = Vec::new();
+        // A negative reader may change when a previously absent match appears.
+        // Invalidate its potential readers in both states before fixing pairs.
+        let mut queue = Vec::with_capacity(direct.len());
+        let invalidate = m.plan.negative;
+        for &n in direct {
+            check()?;
+            queue.push(n);
+        }
+        if invalidate
+            && !walk.expand(r, [Some(post_data), Some(pre_data)], direct.to_vec(), |n| {
+                queue.push(n)
+            })?
+        {
+            return Ok(Propagation::Budget);
+        }
+        let mut seeds = crate::typing::AdmittedVec::default();
         // each member is decoded and associated once, when it joins the region
         let mut members = incremental::Region::new();
         let (after, values) = loop {
@@ -798,12 +818,26 @@ impl ShexEngine {
             if !members.join(&m.map, &c.view, post_data, queue.iter().copied(), walk)? {
                 return Ok(Propagation::Budget);
             }
+            let mut roots = FxHashSet::default();
+            let mut stack = Vec::new();
             for n in queue.drain(..) {
+                check()?;
                 if let Some(ks) = t.by_node.get(&n) {
-                    seeds.extend(ks.iter().map(|&k| (n, k)));
+                    for &k in ks {
+                        check()?;
+                        if !walk.take_pair() {
+                            return Ok(Propagation::Budget);
+                        }
+                        seeds.push((n, k), |bytes| output.budget().reserve(bytes))?;
+                    }
+                } else if !invalidate {
+                    // No old verdict exists to compare. Even an unselected node
+                    // can have readers through a previously inactive branch.
+                    roots.insert(n);
+                    stack.push(n);
                 }
             }
-            let map = members.map(&m.map);
+            let map = members.map(&m.map, walk)?;
             // outside the region: what conformed, and what fails whatever it reads
             let admitted = walk.admitted();
             let fixed = |n: Id, k: PairKind| -> Option<bool> {
@@ -822,15 +856,17 @@ impl ShexEngine {
                 &map,
                 vo,
                 Some(&fixed),
-                &seeds,
+                &seeds.values,
                 Some(&output),
             )
             .map_err(engine_error)?;
+            if invalidate {
+                // The region already includes the transitive closure of readers.
+                break (after, values);
+            }
             // a changed value is read by the pair's node and the nodes that refer to it;
             // those reached from them backwards join at once, so a change that runs
             // along a chain takes one more typing, not one per link
-            let mut roots = FxHashSet::default();
-            let mut stack = Vec::new();
             for &((n, k), v) in &values {
                 check()?;
                 if t.values
@@ -847,14 +883,16 @@ impl ShexEngine {
                     stack.push(n);
                 }
             }
-            if !walk.expand(r, [Some(post_data), None], stack, |n| queue.push(n))? {
+            if !walk.expand(r, [Some(post_data), Some(pre_data)], stack, |n| {
+                queue.push(n)
+            })? {
                 return Ok(Propagation::Budget);
             }
             if queue.is_empty() {
                 break (after, values);
             }
         };
-        let nodes = members.nodes();
+        let nodes = members.nodes(walk)?;
         // the results before the write at the region's nodes, from the head's typing
         let Some(before_map) =
             incremental::associations(&m.map, &c.view, Some(pre_data), &nodes, walk)?
@@ -983,7 +1021,7 @@ impl ShexEngine {
             // the report must show the associations that block every write
             return full("baseline");
         }
-        let r = m.plan.resolve(&c.view);
+        let r = m.plan.resolve(&c.view, &check)?;
         let max_focus = MAX_FOCUS;
         #[cfg(test)]
         let max_focus = tests::walk_focus_limit(max_focus);
@@ -1026,7 +1064,9 @@ impl ShexEngine {
             Propagation::Budget => return full("budget"),
             Propagation::Unknown => {}
         }
-        let mut walk = incremental::Walk::new(max_focus, MAX_READER_EDGES, &check);
+        // Keep spent edge and association credit when the typing was incomplete.
+        // Rebuild the conservative region from the direct seeds alone.
+        walk.restart();
         let affected = walk.affected(
             &r,
             [post.as_ref().map(|s| &s.1), pre.as_ref().map(|s| &s.1)],
@@ -1038,9 +1078,7 @@ impl ShexEngine {
         let mut nodes = Vec::with_capacity(affected.len());
         for id in affected {
             check()?;
-            if let Some(term) = c.view.term(id) {
-                nodes.push((id, term));
-            }
+            nodes.push((id, incremental::decode(&c.view, id)?));
         }
         let mut run = |snap: &Arc<Snapshot>,
                        st: &Option<(ValidateOptions, DataGraph)>|
@@ -1192,21 +1230,29 @@ impl ShexEngine {
         changes: &Changes<'_>,
         o: &WriteOptions,
     ) -> sparkles_core::Result<(bool, bool)> {
-        let schema_graphs: Vec<u64> = self
-            .cfg
-            .schema_graphs()
-            .iter()
-            .filter_map(|g| view.lookup_iri(g).map(|i| i.0))
-            .collect();
+        let mut schema_graphs = FxHashSet::default();
+        for g in self.cfg.schema_graphs() {
+            o.check()?;
+            if let Some(id) = view.lookup_iri(g) {
+                schema_graphs.insert(id.0);
+            }
+        }
         let (log, bulk) = match changes {
             Changes::Log(log) => (*log, &[][..]),
             Changes::Rebuilt { log, bulk } => (*log, *bulk),
             Changes::Unknown => return Ok((true, !self.cfg.schema_graphs().is_empty())),
         };
-        let preds: Option<FxHashSet<Id>> = m
-            .reads
-            .as_ref()
-            .map(|ps| ps.iter().filter_map(|p| view.lookup_iri(p)).collect());
+        let mut preds = FxHashSet::default();
+        let reads = m.plan.reads();
+        let restricted = reads.is_some();
+        if let Some(ps) = reads {
+            for p in ps {
+                o.check()?;
+                if let Some(id) = view.lookup_iri(p) {
+                    preds.insert(id);
+                }
+            }
+        }
         let (mut data, mut schema) = (false, false);
         for q in log.iter().map(|(_, q)| q).chain(bulk) {
             o.check()?;
@@ -1215,7 +1261,7 @@ impl ShexEngine {
                 schema = true;
                 continue;
             }
-            if data || preds.as_ref().is_some_and(|ps| !ps.contains(&q[1])) {
+            if data || (restricted && !preds.contains(&q[1])) {
                 continue;
             }
             data |= self.touches_data(view, g);
@@ -1225,31 +1271,6 @@ impl ShexEngine {
         }
         Ok((data, schema))
     }
-}
-
-/// The predicates a validation reads: those of the schema's triple constraints and of
-/// the map's `{FOCUS p …}` selectors; `None` when it may read any (a CLOSED shape reads
-/// every outgoing arc of its nodes, a SPARQL selector anything).
-fn read_predicates(ir: &Ir, map: &ShapeMap) -> Option<Vec<String>> {
-    // a shape that extends others reads every outgoing arc of its nodes
-    if ir.shapes.iter().any(|s| s.closed || s.ext.is_some()) {
-        return None;
-    }
-    let mut ps: Vec<String> = ir
-        .shapes
-        .iter()
-        .flat_map(|s| s.tcs.iter().map(|t| t.pred.clone()))
-        .collect();
-    for a in &map.0 {
-        match &a.node {
-            NodeSelector::Term(_) => {}
-            NodeSelector::Focus { predicate, .. } => ps.push(predicate.as_str().to_string()),
-            NodeSelector::Sparql(_) => return None,
-        }
-    }
-    ps.sort_unstable();
-    ps.dedup();
-    Some(ps)
 }
 
 /// An error of the validation engine as a store error: timeouts, cancellation and
@@ -1789,7 +1810,7 @@ pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<Sh
         loaded,
         map,
         Some((dir.to_path_buf(), hash)),
-    ));
+    )?);
     if legacy_copy {
         let model = g.model();
         g.validate_baseline(&model, snap)?;
@@ -1830,7 +1851,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
         loaded,
         map,
         Some((root.to_path_buf(), hash.clone())),
-    ));
+    )?);
     // the state of the head, when the status file records it for this configuration
     // The transaction already owns the writer. Read metadata for its exact
     // committed view without reentering Store::head_commit's writer lock.
@@ -2031,7 +2052,7 @@ fn prepare(
         }
         source.text.clone()
     });
-    let mut guard = ShexGuard::new(cfg, loaded, map, None);
+    let mut guard = ShexGuard::new(cfg, loaded, map, None)?;
     guard.inner.engine_mut().copy = copy;
     let summary = if establish {
         let model = guard.model();

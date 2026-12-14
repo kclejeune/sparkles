@@ -911,9 +911,8 @@ pub(crate) fn expand_in(
                     continue;
                 };
                 root.scan_focus(data, p, fixed, *focus_is_subject, |id| -> anyhow::Result<()> {
-                    if let Some(t) = root.term(id)? {
-                        push(&mut out, t, Some(id), a, kind)?;
-                    }
+                    let t = root.term(id)?.ok_or_else(|| sparkles_core::Error::invalid("missing ShEx selector term"))?;
+                    push(&mut out, t, Some(id), a, kind)?;
                     Ok(())
                 })?;
             }
