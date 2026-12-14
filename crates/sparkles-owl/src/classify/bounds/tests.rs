@@ -2953,6 +2953,29 @@ fn pure_complement_transitive_existential_sweep_matches_whole_dl() {
 }
 
 #[test]
+fn seeded_root_cannot_witness_its_own_universal_filler() {
+    use std::fmt::Write;
+    // A can have one r-successor in A and B with no outgoing edges.
+    // Returning to the root instead gives that successor C and the root E.
+    let mut body = String::from(
+        "SubClassOf(:A ObjectAllValuesFrom(:r :A))
+         SubClassOf(ObjectSomeValuesFrom(:r :B) :C)
+         SubClassOf(ObjectSomeValuesFrom(:r :C) :E)
+         DisjointClasses(:A :E)
+         EquivalentClasses(:D ObjectComplementOf(ObjectSomeValuesFrom(:r :B)))
+         EquivalentClasses(:Other ObjectComplementOf(ObjectSomeValuesFrom(:t :B)))",
+    );
+    for i in 0..32 {
+        writeln!(body, "SubClassOf(:X{i} ObjectSomeValuesFrom(:s :X{i}))").unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(&rows, &tight());
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(!out.taxonomy.is_subclass(&class("A"), &class("D")));
+}
+
+#[test]
 fn complement_batches_seed_inverse_roles_and_both_sides_of_a_clash() {
     use std::fmt::Write;
     let mut body = String::from(

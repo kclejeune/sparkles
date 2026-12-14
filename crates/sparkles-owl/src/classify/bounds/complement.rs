@@ -325,7 +325,9 @@ impl<'m> CoreIndex<'m> {
             if links.is_empty() {
                 roots.push(tid);
             } else {
-                let mut todo = dynamic.ctx(tid).todo.lock();
+                let ctx = dynamic.ctx(tid);
+                ctx.st.lock().r3.mark_seeded();
+                let mut todo = ctx.todo.lock();
                 held.reserve_vec(&mut todo, links.len(), s)?;
                 for &(r, to) in &links {
                     scan.step()?;

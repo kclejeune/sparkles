@@ -2158,7 +2158,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
     let hi = ix.horn.as_deref();
-    let mut scan_work = usize::from(st.r3_reads);
+    let mut scan_work = st.r3.reads();
     let collect_fillers =
         |r: Role, scan_work: &mut usize, scratch: &mut Scratch<'_, S>| -> Option<Vec<Ex>> {
             // Collect the common case on the stack. Charge one exact allocation
@@ -2439,6 +2439,9 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             &many[&r]
         };
         if !fs.is_empty()
+            // Returning to a seeded query would import existential constraints
+            // that the recursive witness proof cannot see in the named core.
+            && !st.r3.seeded()
             && hi.is_some_and(|h| h.share_successors)
             && scratch.out.proven(TOP).is_some()
         {
@@ -2472,7 +2475,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             return false;
         }
     }
-    st.r3_reads = (scan_work % POLL) as u8;
+    st.r3.carry(scan_work);
     if use_nom_fast && was_dirty && !dominates(ix) && !scratch.out.stopped() {
         h.flushed_alls = h.alls.len() as u32;
         h.flushed_holders = h.holders.len() as u32;
@@ -3209,6 +3212,32 @@ pub fn spread<S: Sink>(st: &State, c: Concl, noms: bool, members: bool, out: &mu
 /// The messages or scanned pairs between two polls of the run's bounds in the rules of
 /// individuals, whose one inference can send many messages.
 pub(super) const POLL: usize = 32;
+
+/// The poll remainder needs only five bits. Keep the query flag here
+/// so ordinary contexts stay the same size.
+#[derive(Default, Clone, Copy)]
+pub(super) struct R3Progress(u8);
+
+impl R3Progress {
+    const SEEDED: u8 = 1 << 7;
+
+    pub(super) fn mark_seeded(&mut self) {
+        self.0 |= Self::SEEDED;
+    }
+
+    fn seeded(self) -> bool {
+        self.0 & Self::SEEDED != 0
+    }
+
+    fn reads(self) -> usize {
+        usize::from(self.0 & !Self::SEEDED)
+    }
+
+    fn carry(&mut self, work: usize) {
+        const { assert!(POLL <= R3Progress::SEEDED as usize) };
+        self.0 = (self.0 & Self::SEEDED) | (work % POLL) as u8;
+    }
+}
 
 /// A new subsumer goes to the partners R7 identified; the rules of individuals give it
 /// to the context's individuals and the contexts that stand for them.
