@@ -3446,7 +3446,31 @@ pub(super) fn classify(
     } else {
         initial_retained
     };
-    let result = classify_inner(sat, rows, session, retained, fallback_consistent, effort);
+    // A plain upper bound turns every negative universal into Thing. Many
+    // definitions of that form put every element into many named classes and
+    // can make even a rejected pick expensive. Try the assigned, guarded
+    // certificate first. Its failure leaves the usual sequence available.
+    let try_assigned = fallback_consistent && prefers_assigned(rows, limits)?;
+    let mut result = classify_inner(
+        sat,
+        rows,
+        session,
+        retained,
+        fallback_consistent,
+        effort,
+        try_assigned,
+    );
+    if try_assigned && matches!(result, Ok(None) | Err(Error::Memory { .. })) {
+        result = classify_inner(
+            sat,
+            rows,
+            session,
+            retained,
+            fallback_consistent,
+            effort,
+            false,
+        );
+    }
     if local_shed
         && matches!(
             result,
@@ -3485,6 +3509,27 @@ pub(super) fn classify(
     result
 }
 
+fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
+    const MANY_UNIVERSALS: usize = 64;
+    let mut count = 0;
+    for (i, &ax) in rows.iter().enumerate() {
+        if i.is_multiple_of(32) {
+            poll(limits)?;
+        }
+        if let K::EquivalentClasses(cs) = ax
+            && cs.len() == 2
+            && matches!(cs.first(), Some(C::Class(_)))
+            && matches!(cs.last(), Some(C::ObjectAllValuesFrom(..)))
+        {
+            count += 1;
+            if count == MANY_UNIVERSALS {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn classify_inner(
     sat: &mut Saturation,
     rows: &[&K],
@@ -3492,6 +3537,7 @@ fn classify_inner(
     retained: usize,
     fallback_consistent: bool,
     effort: &mut Effort,
+    assigned_only: bool,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let limits = session.limits;
     let start = Instant::now();
@@ -3868,7 +3914,7 @@ fn classify_inner(
     // same property, since plain bounds (`≤n` → `≤1`) collapse those classes and split
     // bounds below handle them directly.
     let mut uppers: Vec<Upper> = Vec::new();
-    let skip_plain_uppers = guardable && split::has_counted_pair(&triggers);
+    let skip_plain_uppers = assigned_only || (guardable && split::has_counted_pair(&triggers));
     let mut picks = usize::from(!skip_plain_uppers);
     let mut pick = 0;
     let mut seen_plain = SeenUppers::new(&meter);
@@ -4095,7 +4141,7 @@ fn classify_inner(
     // Split bounds, when the bounds leave a class open or the types of an individual
     // apart and an at-most restriction of two or more stands in a positive position.
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
-    if guardable && (cap.count == 0 || cap.apart() || cap.has_open()) {
+    if !assigned_only && guardable && (cap.count == 0 || cap.apart() || cap.has_open()) {
         let mark = meter.mark();
         let cap_before = cap.bytes;
         let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
@@ -5891,6 +5937,16 @@ fn classify_inner(
             cap.settle_meter(mark, cap_before, &meter);
             Ok(cap.count > before)
         };
+
+    if assigned_only
+        && (!guardable
+            || !guard(2, true, &mut cap, &mut effort.runs)?
+            || cap.broken
+            || cap.apart()
+            || cap.has_open())
+    {
+        return Ok(None);
+    }
 
     const FULL_TABLEAU_CAP: usize = 3500;
     const SMALL_OPEN: usize = 64;

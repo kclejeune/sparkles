@@ -5668,3 +5668,63 @@ fn batched_class_queries_keep_individual_types_and_nominal_dependencies() {
         );
     }
 }
+
+#[test]
+fn assigned_guards_preserve_independent_universal_definitions() {
+    use std::fmt::Write;
+
+    let mut body = String::new();
+    for i in 0..64 {
+        write!(
+            body,
+            " EquivalentClasses(:D{i} ObjectAllValuesFrom(:r :F{i}))"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    assert!(prefers_assigned(&rows, &tight()).unwrap());
+    assert!(!prefers_assigned(&rows[1..], &tight()).unwrap());
+    let (out, _) = classify(&rows, &tight());
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(out.stats.bounds_guarded > 0);
+    // Each definition and each filler can hold independently of every other
+    // name. A single r-successor can witness every falsified definition.
+    assert_eq!(out.taxonomy.nodes().len(), 130);
+    for name in (0..64).flat_map(|i| [format!("D{i}"), format!("F{i}")]) {
+        let node = out.taxonomy.node_of(&class(&name)).unwrap();
+        assert_eq!(out.taxonomy.node(node).parents.len(), 1);
+        assert_eq!(
+            out.taxonomy.node(node).parents[0],
+            out.taxonomy.node_of(&Class::thing()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn unavailable_guard_retries_the_ordinary_upper_bounds() {
+    use std::fmt::Write;
+
+    // The reserved name precludes fresh guards. The ordinary upper bound is
+    // exact here because every defined class is already universal.
+    let mut body = String::from("SubClassOf(<urn:sparkles:bounds:p0> :Ordinary)");
+    for i in 0..64 {
+        write!(
+            body,
+            " EquivalentClasses(:D{i} ObjectAllValuesFrom(:r :F{i})) SubClassOf(owl:Thing :D{i})"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    assert!(prefers_assigned(&rows, &tight()).unwrap());
+    let (out, _) = classify(&rows, &tight());
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert_eq!(out.stats.bounds_guarded, 0);
+    for i in 0..64 {
+        assert!(
+            out.taxonomy
+                .is_subclass(&Class::thing(), &class(&format!("D{i}")))
+        );
+    }
+}
