@@ -161,7 +161,7 @@ impl<'a> Input<'a> {
         })
     }
 
-    fn part(self) -> Result<multipart::Part> {
+    fn part(self, bases: &mut std::collections::HashSet<url::Url>) -> Result<multipart::Part> {
         let extension = match self.source.format {
             RdfSyntax::Rdf(f) => f.file_extension(),
             RdfSyntax::Jena(f) => f.file_extension(),
@@ -182,6 +182,10 @@ impl<'a> Input<'a> {
         headers.insert(
             reqwest::header::CONTENT_LOCATION,
             location.as_str().parse()?,
+        );
+        ensure!(
+            bases.insert(location),
+            "duplicate multipart document base for {original:?}. Use distinct filenames"
         );
         let name = if RdfSyntax::from_path(original.as_ref()) == Some(self.source.format) {
             format!(
@@ -291,8 +295,9 @@ pub fn load_sources(
     let atomic = sources.len() > 1 && advertises(&remote, "/{ds}/upload", "multipart/form-data")?;
     let requests = if atomic {
         let mut form = multipart::Form::new();
+        let mut bases = std::collections::HashSet::new();
         for input in inputs {
-            form = form.part("file", input.part()?);
+            form = form.part("file", input.part(&mut bases)?);
         }
         let mut path = format!("/{}/upload?receipt=true", ds_path(dataset));
         if let Some(graph) = &first.graph {

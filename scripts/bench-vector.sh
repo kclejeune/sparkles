@@ -98,7 +98,7 @@ EOF
 if [ -z "${SKIP_LOAD:-}" ] || [ ! -d db ]; then
   rm -rf db
   echo "-- loading"
-  run_measured results/load.json "$SPARKLES" load --loc db data.nt
+  run_measured results/load.json "$SPARKLES" load --create --loc db data.nt
   echo "-- building the index (M=$M, efConstruction=$EFC)"
   run_measured results/build.json "$SPARKLES" --vector-memory-mb 65536 vector create --loc db \
     --name emb --predicate "$PRED" --dim "$DIM" --m "$M" --ef-construction "$EFC"

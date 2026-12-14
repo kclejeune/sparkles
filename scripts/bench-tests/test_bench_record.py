@@ -622,7 +622,7 @@ class SuiteTests(unittest.TestCase):
         stub = os.path.join(d, "sparkles")
         write_text(stub, """#!/bin/sh
 case $1 in
-  load) mkdir -p "$3" ;;
+  load) [ "$2" = --create ] && mkdir -p "$4" ;;
   query) printf '?n\n"1"^^<http://www.w3.org/2001/XMLSchema#integer>\n' ;;
   infer) for a; do [ "$a" = --status ] && { echo '{"run": {"peakBytes": 5, "threads": 2}}'; exit 0; }; done
          echo "2 inferred triples" ;;

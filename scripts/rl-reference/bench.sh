@@ -218,7 +218,7 @@ if [ ! -f data/base.nt ]; then
 fi
 if [ ! -f base.nt ]; then
   rm -rf base.db
-  "$SPARKLES" load --loc base.db data/base.nt > logs/load.log 2>&1 || die "loading failed, see logs/load.log"
+  "$SPARKLES" load --create --loc base.db data/base.nt > logs/load.log 2>&1 || die "loading failed, see logs/load.log"
   "$SPARKLES" dump --loc base.db --graph default --format nt --out base.nt > logs/dump-base.log 2>&1 ||
     die "dumping the base failed, see logs/dump-base.log"
 fi

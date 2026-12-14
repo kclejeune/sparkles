@@ -111,7 +111,7 @@ seed() { # <file>: 2,000 triples to start from
 }
 
 load_store() { # <store>: the seed, then the index of --index
-  "$BIN" load --loc "$1" "$WORK/seed.nt" > "$WORK/load.log" 2>&1
+  "$BIN" load --create --loc "$1" "$WORK/seed.nt" > "$WORK/load.log" 2>&1
   case $INDEX in
     text) "$BIN" text-index --loc "$1" >> "$WORK/load.log" 2>&1 ;;
     geo) "$BIN" geo-index --loc "$1" >> "$WORK/load.log" 2>&1 ;;
@@ -313,7 +313,7 @@ case $MODE in
     db=$(readlink -f "$FS")/x09-selftest-$$
     mkdir -p "$WORK/srv"
     seed "$WORK/seed.nt"
-    "$BIN" load --loc "$db" "$WORK/seed.nt" > "$WORK/load.log" 2>&1
+    "$BIN" load --create --loc "$db" "$WORK/seed.nt" > "$WORK/load.log" 2>&1
     MIN_FREE_MB=1000000000 start_server "$db"
     drc=0
     timeout 60 "$HARNESS" drive --addr "$SERVER_ADDR" --ds ds --receipts "$WORK/selftest-refused.txt" \

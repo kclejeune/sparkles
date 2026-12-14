@@ -86,7 +86,7 @@ This walkthrough loads a one-triple dataset, queries it in process, serves it ov
    cat > books.ttl <<'EOF'
    <https://example.org/book> <https://example.org/title> "A book" .
    EOF
-   sparkles load --loc ./books books.ttl
+   sparkles load --create --loc ./books books.ttl
    ```
 
 2. Query the dataset directly in process. The command outputs the CSV header `n` and one row containing `1`.
@@ -147,7 +147,7 @@ ex:Person a owl:Class .
 ex:Staff a owl:Class ; rdfs:subClassOf ex:Person .
 ex:Professor a owl:Class ; rdfs:subClassOf ex:Staff .
 EOF
-sparkles load --loc ./uni university.ttl
+sparkles load --create --loc ./uni university.ttl
 sparkles ontology classify --loc ./uni --el-only --about https://example.org/Professor --format json
 ```
 

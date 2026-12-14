@@ -245,8 +245,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 17125,
-      "sha256": "sha256:24187c4b0377f1fe7727b1b84971489cab49cfdbf2d5cf49d09dcd8c0b0b4327"
+      "bytes": 17145,
+      "sha256": "sha256:84fc1aabc6c17b74cbe291f17046c8f6359d52a95846244aaedf9e83eb1965c3"
     },
     {
       "path": "data/claims-dataset.trig",
@@ -345,13 +345,13 @@
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 86905,
-      "sha256": "sha256:11b84432dedab281756fa13179ed689bd332f6cef9c2f24febae68161ae5a8f0"
+      "bytes": 86941,
+      "sha256": "sha256:50990d75ee308d9c9a65a9f244c1ae8eba4e1caa18678f4377854cfce6023374"
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 24464,
-      "sha256": "sha256:15366179bff4280c230183167b34e9be6c0387d5468f97dc3f6f8c91c020c46b"
+      "bytes": 24473,
+      "sha256": "sha256:da96edf425e705037343b371af51c8a67f7ab2dc5fc5a72ca3339ecaeb15edaf"
     },
     {
       "path": "migration/failing-candidate.ttl",

@@ -87,7 +87,9 @@ async function download(name) {
 
 function load(dir, ds, file) {
   const t = Date.now();
-  const r = spawnSync(BIN, ['load', '--loc', join(dir, ds), file], { encoding: 'utf8' });
+  const r = spawnSync(BIN, ['load', '--create', '--loc', join(dir, ds), file], {
+    encoding: 'utf8',
+  });
   if (r.status !== 0) throw new Error(`sparkles load ${file} failed:\n${r.stderr}`);
   console.log(`loaded ${file} into ${ds} in ${((Date.now() - t) / 1000).toFixed(1)} s`);
 }

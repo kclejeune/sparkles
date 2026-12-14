@@ -173,7 +173,7 @@ if [ -z "${SKIP_LOAD:-}" ]; then
   # the stores themselves are not timed (scripts/bench.sh measures loading)
   if has sparkles; then
     rm -rf sparkles.db
-    "$SPARKLES" load --loc sparkles.db data.nt > sparkles-load.log 2>&1
+    "$SPARKLES" load --create --loc sparkles.db data.nt > sparkles-load.log 2>&1
   fi
   if has jena; then
     rm -rf jena.db

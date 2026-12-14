@@ -65,8 +65,12 @@ for v in $VARIANTS; do
   if [ -z "${LOADED[$b]:-}" ]; then
     LOADED[$b]=1
     rm -rf "stores/$b"
+    # Older comparison arms have no --create flag.
+    create=()
     # shellcheck disable=SC2046 # the loader is a command line
-    taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") load --loc "stores/$b" data.nt > "$R/load-$b.log" 2>&1 || fail "load $b, see load-$b.log"
+    if $(loader "${!d}" "$b/sparkles") load --help | grep -w -- --create > /dev/null; then create=(--create); fi
+    # shellcheck disable=SC2046 # the loader is a command line
+    taskset -c "$ALL" $(loader "${!d}" "$b/sparkles") load "${create[@]}" --loc "stores/$b" data.nt > "$R/load-$b.log" 2>&1 || fail "load $b, see load-$b.log"
     # shellcheck disable=SC2046 # the loader is a command line
     case ${INDEX:-none} in
       none) ;;

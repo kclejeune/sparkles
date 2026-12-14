@@ -324,7 +324,7 @@ def run(args, bench, out):
         ttl = tmp / f"ontologies-{i}.ttl"
         ttl.write_text("".join(turtle(oid, v["ontology"]) for oid, v in bench.items()))
         db = tmp / f"t2k{i}"
-        subprocess.run([args.sparkles, "load", "--loc", str(db), str(ttl)], check=True,
+        subprocess.run([args.sparkles, "load", "--create", "--loc", str(db), str(ttl)], check=True,
                        stdout=subprocess.DEVNULL)
         dbs[f"t2k{i}"] = db
     proc, client = serve(args, dbs, tmp)

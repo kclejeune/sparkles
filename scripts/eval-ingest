@@ -479,7 +479,7 @@ def self_test(args):
     sample_path = pathlib.Path(args.set)
     data = (sample_path.parent / json.loads(sample_path.read_text())["data"]).resolve()
     db = tmp / "org"
-    subprocess.run([str(sparkles), "load", "--loc", str(db), str(data)], check=True,
+    subprocess.run([str(sparkles), "load", "--create", "--loc", str(db), str(data)], check=True,
                    stdout=subprocess.DEVNULL)
     log_path = tmp / "serve.log"
     with log_path.open("w") as log_file:

@@ -59,7 +59,7 @@ merge() {
 
 if [ -z "${SKIP_LOAD:-}" ]; then
   rm -rf "$DB"
-  hyperfine --shell=sh --runs 1 --style basic --command-name load "$SPARKLES load --loc $DB geo.nt" \
+  hyperfine --shell=sh --runs 1 --style basic --command-name load "$SPARKLES load --create --loc $DB geo.nt" \
     --export-json results/geo-load.new.json
   merge results/geo-load.new.json results/geo-load.json
   # the index build, from a disabled index each time

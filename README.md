@@ -162,7 +162,7 @@ The last command opens a fresh directory. In the same terminal, load and query t
 cat > books.ttl <<'EOF'
 <https://example.org/book> <https://example.org/title> "A book" .
 EOF
-sparkles load --loc ./books books.ttl
+sparkles load --create --loc ./books books.ttl
 sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 

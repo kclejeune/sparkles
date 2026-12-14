@@ -74,6 +74,24 @@ fn a2_tdb2_with_union_default_graph() {
 }
 
 #[test]
+fn generated_loads_create_the_destination_database() {
+    for (config, count) in [
+        ("examples/config-tdb2.ttl", 1),
+        ("examples/config-inference-1.ttl", 1),
+        ("examples/config-inference-2.ttl", 2),
+    ] {
+        let script = write::load_script_text(&plan(config));
+        assert_eq!(
+            script
+                .matches(r#""$SPARKLES" load --create --loc "#)
+                .count(),
+            count,
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn a3_text_index() {
     let p = plan("examples/config-text-tdb2.ttl");
     assert!(!p.report.has_unsupported(), "{}", p.report.text());

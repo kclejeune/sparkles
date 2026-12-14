@@ -739,6 +739,7 @@ pub(super) async fn upload(
         let mut mp = Multipart::from_request(request, &())
             .await
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let mut documents = std::collections::HashSet::new();
         while let Some(mut field) = mp.next_field().await.map_err(mp_err)? {
             match field.name() {
                 Some("graph") => {
@@ -786,6 +787,14 @@ pub(super) async fn upload(
                             base
                         }
                     };
+                    // Resolving <> or <#name> discards the base fragment but keeps its query.
+                    let document = &base[..url::Position::AfterQuery];
+                    if !documents.insert(document.to_owned()) {
+                        return Err(err(
+                            StatusCode::BAD_REQUEST,
+                            "duplicate multipart document base",
+                        ));
+                    }
                     bases.insert(path.clone(), (fname, base.to_string()));
                     let io =
                         |e: std::io::Error| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

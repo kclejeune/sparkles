@@ -161,7 +161,10 @@ fn help_and_unknown_option_exit_codes() {
         assert_eq!(output.status.code(), Some(0), "{flag}");
         assert!(output.stderr.is_empty(), "{flag}");
         let help = out(&output);
-        assert!(help.contains("sparkles load --loc ./db data.ttl"), "{help}");
+        assert!(
+            help.contains("sparkles load --create --loc ./db data.ttl"),
+            "{help}"
+        );
         assert!(help.contains("Server and SPARQL:"), "{help}");
         assert!(help.contains("Load and export data:"), "{help}");
         assert!(help.contains("Datasets and history:"), "{help}");

@@ -63,7 +63,7 @@ fi
 
 cd "$work"
 rm -rf db enc nemo-aligned nemo-core
-"$SPARKLES" load --loc db "$input" > load.log 2>&1 || fail "sparkles load failed, see $work/load.log"
+"$SPARKLES" load --create --loc db "$input" > load.log 2>&1 || fail "sparkles load failed, see $work/load.log"
 "$SPARKLES" infer --loc db --profile "$PROFILE" --max-inferred "$MAX_INFERRED" > infer.log 2>&1 || fail "sparkles infer failed, see $work/infer.log"
 "$SPARKLES" dump --loc db --format nq --out all.nq > dump.log 2>&1 || fail "sparkles dump failed, see $work/dump.log"
 rm -rf db

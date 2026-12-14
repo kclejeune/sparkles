@@ -41,7 +41,7 @@ const repo = config.github ?? "https://github.com/kclejeune/sparkles";
 const quickstart = {
   cli: `# Start in an empty directory with sparkles on PATH.
 echo '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
-sparkles load --loc ./books books.ttl
+sparkles load --create --loc ./books books.ttl
 sparkles query --loc ./books --results csv \\
   'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 # The CSV header is n and the count is 1.`,

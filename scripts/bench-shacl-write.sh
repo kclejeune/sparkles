@@ -201,7 +201,7 @@ declare -A FULL_MS
 for delta in "${DELTAS[@]}"; do
   db=$WORK/db-$delta
   rm -rf "$db"
-  "$SPARKLES" load --loc "$db" "$DATA"
+  "$SPARKLES" load --create --loc "$db" "$DATA"
   if [ "$delta" -gt 0 ]; then
     {
       echo 'INSERT DATA {'

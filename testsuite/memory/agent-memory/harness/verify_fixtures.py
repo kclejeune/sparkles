@@ -1036,8 +1036,8 @@ def run_cli_checks(
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-axioms-") as tmpdir:
         d1 = Path(tmpdir) / "v1"
         d2 = Path(tmpdir) / "v2"
-        _run_cmd([sparkles_bin, "load", "--loc", str(d1), str(ROOT / "ontology/v1/ops-memory.ttl")])
-        _run_cmd([sparkles_bin, "load", "--loc", str(d2), str(ROOT / "ontology/v2/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--create", "--loc", str(d1), str(ROOT / "ontology/v1/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--create", "--loc", str(d2), str(ROOT / "ontology/v2/ops-memory.ttl")])
         a1 = _run_cmd([sparkles_bin, "ontology", "axioms", "--loc", str(d1), "--limit", "500"]).stdout
         a2 = _run_cmd([sparkles_bin, "ontology", "axioms", "--loc", str(d2), "--limit", "500"]).stdout
 
@@ -1117,7 +1117,7 @@ def run_cli_checks(
     # 6. Execute forward migration + atomic inverse RDF Patch rollback in a scratch DB with all 10 managed evidence graphs
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-rollback-") as tmpdir:
         db = Path(tmpdir) / "db"
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v1/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--create", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v1/ops-memory.ttl")])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "shapes", str(v1_shapes)])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "entities", str(entities)])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), str(claims_trig)])  # commit 4: pre-migration baseline

@@ -100,7 +100,7 @@ if [ "${MODE}" = "dry-run" ]; then
   echo ""
   echo "==> Step 1 [CLI, runnable today]: Check OWL 2 EL/RL profiles, load v1 assets, and validate entities graph"
   echo "    sparkles ontology check $(shell_quote "${DEMO_DIR}/ontology/v1/ops-memory.ttl") --profile el,rl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:ontology $(shell_quote "${DEMO_DIR}/ontology/v1/ops-memory.ttl")"
+  echo "    sparkles load --create --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:ontology $(shell_quote "${DEMO_DIR}/ontology/v1/ops-memory.ttl")"
   echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:shapes $(shell_quote "${DEMO_DIR}/ontology/v1/shapes.ttl")"
   echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities $(shell_quote "${DEMO_DIR}/data/entities.ttl")"
   echo "    sparkles shacl --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities --shapes $(shell_quote "${DEMO_DIR}/ontology/v1/shapes.ttl")"

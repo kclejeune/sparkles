@@ -86,7 +86,7 @@ LUCENE=(en=english-lucene fr=french-light es=spanish-light it=italian-light
   pt=portuguese-light de=german-light nl=dutch-lucene ru=russian-lucene sv=swedish-lucene)
 for ds in lucene snowball; do
   rm -rf "$WORK/$ds.db"
-  "$SPARKLES" load --loc "$WORK/$ds.db" "$WORK/corpus.nt" > "$WORK/$ds-load.log" 2>&1
+  "$SPARKLES" load --create --loc "$WORK/$ds.db" "$WORK/corpus.nt" > "$WORK/$ds-load.log" 2>&1
   args=()
   if [ "$ds" = lucene ]; then
     for l in "${LUCENE[@]}"; do args+=(--language "$l"); done

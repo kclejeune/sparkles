@@ -374,6 +374,26 @@ mod remote {
     }
 
     #[test]
+    fn duplicate_multipart_bases_fail_before_post() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["a", "b"] {
+            let path = d.path().join(dir);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("data.ttl"), "<> <urn:p> <#obj> .").unwrap();
+        }
+        let probe = HttpProbe::new(Some(("200 OK", DISCOVERY)));
+        let out = run(
+            d.path(),
+            Some(&probe.url),
+            &["load", "--dataset", "ds", "a/data.ttl", "b/data.ttl"],
+        );
+        assert!(expect(&out, 1).contains("duplicate multipart document base"));
+        let requests = probe.finish();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].line.starts_with("GET "));
+    }
+
+    #[test]
     fn multipart_is_one_request_and_legacy_failures_never_replay() {
         let d = tempfile::tempdir().unwrap();
         let load = |server: &HttpProbe| {

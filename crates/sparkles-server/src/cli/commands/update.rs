@@ -92,7 +92,22 @@ fn single_statement(text: &str) -> Option<&str> {
                         i = j;
                         break;
                     }
-                    // Validated IRIREFs can include Unicode escapes.
+                    // Match spargebra's IRIREF_token. Only UCHAR escapes
+                    // belong to an IRI. A string to the right of a comparison
+                    // can contain other escapes followed by '>' and '#'.
+                    if c == b'\\' {
+                        let digits = match bytes.get(j + 1) {
+                            Some(b'u') => 4,
+                            Some(b'U') => 8,
+                            _ => break,
+                        };
+                        if !bytes
+                            .get(j + 2..j + 2 + digits)
+                            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                        {
+                            break;
+                        }
+                    }
                     if c <= b' ' || b"<>\"{}|^\x60".contains(&c) {
                         break;
                     }
@@ -415,6 +430,8 @@ mod tests {
     fn batch_counts_source_statements_before_lowering() {
         let operations = [
             r"MOVE DEFAULT TO GRAPH <urn:\u0061;#b>; # trailing comment",
+            r"MOVE DEFAULT TO GRAPH <urn:\U00000061;#b>",
+            r"INSERT {} WHERE { FILTER(1<'\t>#') }",
             "COPY GRAPH <urn:a> TO DEFAULT",
             "ADD DEFAULT TO DEFAULT",
             "MOVE GRAPH <urn:x> TO GRAPH <urn:x>",
@@ -428,11 +445,28 @@ mod tests {
             "PREFIX p: <urn:x>",
             "# comment only",
             "ADD DEFAULT TO DEFAULT; CLEAR ALL",
+            r"INSERT {} WHERE { FILTER(1<'\t>#') }; CLEAR ALL",
             "CLEAR ALL; # comment\nCOPY DEFAULT TO DEFAULT",
             "MOVE DEFAULT TO DEFAULT; ADD DEFAULT TO DEFAULT",
             r"ADD <urn:\u0061#b> TO <urn:a#b>; CLEAR ALL",
         ] {
             assert!(batch(&[bad.into()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn batch_rejects_signed_unicode_escapes_in_iris() {
+        for escape in [r"\u+061", r"\u-061", r"\U+0000061", r"\U-0000061"] {
+            let transfer = format!("ADD <urn:{escape}#b> TO <urn:a#b>");
+            assert!(
+                batch(std::slice::from_ref(&transfer)).is_err(),
+                "{transfer}"
+            );
+            let multiple = format!("{transfer}; CLEAR ALL");
+            assert!(
+                batch(std::slice::from_ref(&multiple)).is_err(),
+                "{multiple}"
+            );
         }
     }
 

@@ -35,7 +35,7 @@ if [ -n "${LOAD:-}" ]; then
     python3 - "$SPARKLES" << 'EOF'
 import resource, subprocess, sys, time
 t = time.monotonic()
-subprocess.run([sys.argv[1], "load", "--loc", "probe-load.db", "data.nt"], check=True,
+subprocess.run([sys.argv[1], "load", "--create", "--loc", "probe-load.db", "data.nt"], check=True,
                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 # ru_maxrss is in KiB on Linux
 print(f"{time.monotonic() - t:.2f}", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)

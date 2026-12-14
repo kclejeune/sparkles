@@ -299,6 +299,49 @@ async fn sparql_load_uses_bulk_plan_over_http_update() {
 }
 
 #[tokio::test]
+async fn duplicate_multipart_bases_fail_before_loading() {
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
+    let parts = [
+        ("file", Some("a/data.ttl"), "<> <urn:p> <#obj> ."),
+        ("file", Some("b/data.ttl"), "<> <urn:p> <#obj> ."),
+    ];
+    let result = send(&s.app, super::multipart("/ds/upload", &parts)).await;
+    assert_eq!(result.status, StatusCode::BAD_REQUEST, "{}", result.text());
+    assert!(result.text().contains("duplicate multipart document base"));
+    assert_eq!(s.state.get("ds").unwrap().store.snapshot().len(), 0);
+}
+
+#[tokio::test]
+async fn multipart_document_identity_ignores_fragments_but_keeps_queries() {
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
+    for (separator, expected) in [("#", StatusCode::BAD_REQUEST), ("?", StatusCode::OK)] {
+        let mut body = String::new();
+        for id in ["a", "b"] {
+            body.push_str(&format!(
+                "--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{id}.ttl\"\r\n\
+                 Content-Location: file:///data.ttl{separator}{id}\r\n\r\n<> <urn:p> <#obj> .\r\n"
+            ));
+        }
+        body.push_str("--boundary--\r\n");
+        let request = Request::post("/ds/upload")
+            .header(
+                header::CONTENT_TYPE,
+                "multipart/form-data; boundary=boundary",
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let result = send(&s.app, request).await;
+        assert_eq!(result.status, expected, "{}", result.text());
+        if expected == StatusCode::BAD_REQUEST {
+            assert!(result.text().contains("duplicate multipart document base"));
+            assert_eq!(s.state.get("ds").unwrap().store.snapshot().len(), 0);
+        } else {
+            assert_eq!(result.json()["count"], 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn multipart_bases_fall_back_to_the_original_filenames() {
     let s = server();
     let parts = [

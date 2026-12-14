@@ -377,7 +377,7 @@ load_all() {
   gtime=$(gnu_time)
   for e in $ENGINES; do
     case $e in
-      sparkles) cmd="'$SPARKLES' load --loc sparkles.db $df" ;;
+      sparkles) cmd="'$SPARKLES' load --create --loc sparkles.db $df" ;;
       jena) cmd="env -u JAVA_HOME '$TDBLOADER' --loc jena.db $df" ;;
       qlever)
         cmd="mkdir -p qlever-index && cd qlever-index && echo '{\"num-triples-per-batch\": 1000000}' > settings.json &&

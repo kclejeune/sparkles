@@ -203,7 +203,7 @@ class BenchScaleTests(unittest.TestCase):
                 scale_classic.build_runner_command("watdiv", "10m", bad_point, "sparkles", ok_args)
             watdiv_sh = (ROOT / "scripts" / "bench-watdiv.sh").read_text()
             self.assertIn("sh_quote()", watdiv_sh)
-            self.assertIn('$(sh_quote "$SPARKLES") load --loc sparkles.db data.nt', watdiv_sh)
+            self.assertIn('$(sh_quote "$SPARKLES") load --create --loc sparkles.db data.nt', watdiv_sh)
 
     def test_engine_server_stop_never_kills_by_port(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)

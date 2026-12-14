@@ -21,7 +21,7 @@ O=$W/a1
 mkdir -p "$O/stores"
 if [ ! -d "$O/stores/s0" ]; then
   zstd -q -d -f "$W/data.nt.zst" -o "$O/data.nt"
-  "$BIN" load --loc "$O/stores/s0" "$O/data.nt" > "$O/load.log" 2>&1
+  "$BIN" load --create --loc "$O/stores/s0" "$O/data.nt" > "$O/load.log" 2>&1
   for i in 1 2 3 4 5 6 7 8 9; do cp -a "$O/stores/s0" "$O/stores/s$i"; done
   rm -f "$O/data.nt"
 fi

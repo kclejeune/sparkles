@@ -1237,7 +1237,7 @@ def prepare(args, root, index, people):
     lines = generate(root, people, index)
     triples = unique_triples(root)
     run_command(
-        [args.binary, "load", "--loc", str(seed), str(root / "data.nt")],
+        [args.binary, "load", "--create", "--loc", str(seed), str(root / "data.nt")],
         root / "load.log",
     )
     if index in ("text", "geo"):

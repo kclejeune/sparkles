@@ -71,7 +71,7 @@ function load(ds) {
   }
   rmSync(join(DIR, ds), { recursive: true, force: true });
   const t = Date.now();
-  const [cmd, args] = scoped(BIN, ['load', '--loc', join(DIR, ds), src.file]);
+  const [cmd, args] = scoped(BIN, ['load', '--create', '--loc', join(DIR, ds), src.file]);
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(`sparkles load ${src.file} failed:\n${r.stderr}`);
   writeFileSync(marker, `${new Date().toISOString()}\n`);

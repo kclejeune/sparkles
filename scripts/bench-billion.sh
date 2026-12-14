@@ -273,7 +273,7 @@ step_load() {
     [ -x "$SPARKLES" ] || die "no $SPARKLES (mise run build)"
     # some DBpedia IRIs are not valid RFC 3987 IRIs (U+FFFD in them): QLever, Jena and
     # Oxigraph (--lenient below) keep them, and so does Sparkles with --lenient
-    timed sparkles "$S/sparkles.db" "$SPARKLES" load --lenient --loc "$S/sparkles.db" "${FILES[@]}"
+    timed sparkles "$S/sparkles.db" "$SPARKLES" load --create --lenient --loc "$S/sparkles.db" "${FILES[@]}"
   fi
   if has qlever; then
     local qindex

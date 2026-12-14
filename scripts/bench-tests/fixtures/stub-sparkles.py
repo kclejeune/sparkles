@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for the sparkles binary in tests of the benchmark runners.
 
-It answers `--version`, `load --loc DIR FILE` and `serve ... --loc NAME=DIR --port P`. The
+It answers `--version`, `load --create --loc DIR FILE` and `serve ... --loc NAME=DIR --port P`. The
 server answers /$/ready and POST /NAME/sparql with one row, as TSV or as the native JSON
 format with `meta.timing.execMs`, and appends one line per query request to requests.tsv
 in its working directory: the binary's IDENTITY, the store it serves, the execution field
@@ -32,7 +32,12 @@ def main():
         return
     while args and args[0].startswith("--") and args[0] != "--version":
         args = args[2:]
+    if args == ["load", "--help"]:
+        print("load --create --loc DIR FILE")
+        return
     if args[0] == "load":
+        if "--create" not in args:
+            sys.exit("stub: fresh store requires --create")
         loc = args[args.index("--loc") + 1]
         os.makedirs(loc, exist_ok=True)
         with open(os.path.join(loc, "owner"), "w") as f:

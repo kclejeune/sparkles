@@ -191,9 +191,13 @@ for v in "${VARIANT_LIST[@]}"; do
     cp -al "stores/${STORE_OF[$v]}" "stores/$v"
     continue
   fi
+  # Older comparison arms have no --create flag. Probe before timing.
+  create=()
+  # shellcheck disable=SC2086 # BIN is a command line
+  if ${BIN[$v]} load --help | grep -w -- --create > /dev/null; then create=(--create); fi
   t0=$EPOCHREALTIME
   # shellcheck disable=SC2086 # BIN is a command line
-  taskset -c "$ALL" ${BIN[$v]} load --loc "stores/$v" data.nt > "$R/load-$v.log" 2>&1 || fail "load $v, see load-$v.log"
+  taskset -c "$ALL" ${BIN[$v]} load "${create[@]}" --loc "stores/$v" data.nt > "$R/load-$v.log" 2>&1 || fail "load $v, see load-$v.log"
   t1=$EPOCHREALTIME
   printf '%s\t%s\t%s\n' "$v" "$(awk "BEGIN {print $t1 - $t0}")" "$(du -sk "stores/$v" | cut -f1)" >> "$R/load.tsv"
   log "$v loaded in $(awk "BEGIN {printf \"%.2f\", $t1 - $t0}") s"

@@ -401,7 +401,10 @@ def load_store(bin_, data, store, log):
         tmp = store + ".nt"
         subprocess.run(["zstd", "-q", "-d", "-f", data, "-o", tmp], check=True)
         src = tmp
-    subprocess.run([bin_, "load", "--loc", store, src], check=True, stdout=log, stderr=subprocess.STDOUT)
+    # Either arm can predate explicit creation. Probe before the only load.
+    help_text = subprocess.check_output([bin_, "load", "--help"], stderr=log)
+    create = ["--create"] if b"--create" in help_text.split() else []
+    subprocess.run([bin_, "load", *create, "--loc", store, src], check=True, stdout=log, stderr=subprocess.STDOUT)
     if tmp:
         os.remove(tmp)
 

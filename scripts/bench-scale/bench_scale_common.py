@@ -1045,7 +1045,7 @@ def load_engines(
             lenient = ["--lenient"] if spec.sparkles_lenient else []
             if spec.sparkles_geo_index:
                 shell_cmd = (
-                    f"{shlex.quote(sp_bin)} load {' '.join(lenient)} --loc {shlex.quote(str(idx_path))} {files_q} && "
+                    f"{shlex.quote(sp_bin)} load --create {' '.join(lenient)} --loc {shlex.quote(str(idx_path))} {files_q} && "
                     f"{shlex.quote(sp_bin)} geo-index --loc {shlex.quote(str(idx_path))}"
                 )
                 run_timed_load(
@@ -1054,7 +1054,7 @@ def load_engines(
                     expected_stamp=stamp, dry_run=dry_run,
                 )
             else:
-                cmd = [sp_bin, "load", *lenient, "--loc", str(idx_path), *[str(f) for f in spec.data_files]]
+                cmd = [sp_bin, "load", "--create", *lenient, "--loc", str(idx_path), *[str(f) for f in spec.data_files]]
                 run_timed_load(
                     workdir, results_dir, logs_dir, engine, idx_path, cmd,
                     reload_index=reload_index, load_timeout=load_timeout,

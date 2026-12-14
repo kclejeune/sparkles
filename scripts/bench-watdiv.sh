@@ -183,7 +183,7 @@ sh_quote() {
 # the same commands as scripts/bench.sh
 if [ -z "${SKIP_LOAD:-}" ]; then
   LOAD=()
-  if has sparkles; then LOAD+=(--prepare 'rm -rf sparkles.db' --command-name sparkles "$(sh_quote "$SPARKLES") load --loc sparkles.db data.nt"); fi
+  if has sparkles; then LOAD+=(--prepare 'rm -rf sparkles.db' --command-name sparkles "$(sh_quote "$SPARKLES") load --create --loc sparkles.db data.nt"); fi
   if has jena; then LOAD+=(--prepare 'rm -rf jena.db' --command-name jena-tdb2 "env -u JAVA_HOME $(sh_quote "$TDBLOADER") --loc jena.db data.nt"); fi
   if has qlever; then
     mkdir -p qlever-index

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("request_insn", os.path.join(SCRIPTS, "request-insn.py"))
@@ -40,6 +41,18 @@ def write_samples(d, per_round):
                 epoch += 1
                 f.write("\t".join(map(str, [rnd, epoch, v, "q", "streaming", 10, x * 10, "", x * 20, 1000, 5, 0, 0, 1, "1.0", "0.01", "0.1", 1000, "1.0"])) + "\n")
                 f.write("\t".join(map(str, [rnd, epoch, v, "_idle", "-", 1, 100, "", 200, 10, 1, 0, 0, 1, "1.0", "nan", "nan", 10, "1.0"])) + "\n")
+
+
+class StoreCreation(unittest.TestCase):
+    def test_load_probes_each_binary_before_its_only_write(self):
+        for options, flags in [(b"  --create  Create if missing", ["--create"]), (b"--loc DIR", [])]:
+            with (self.subTest(options=options),
+                  mock.patch.object(ri.subprocess, "check_output", return_value=options) as probe,
+                  mock.patch.object(ri.subprocess, "run") as run):
+                ri.load_store("sparkles", "data.nt", "store", None)
+                probe.assert_called_once_with(["sparkles", "load", "--help"], stderr=None)
+                run.assert_called_once_with(["sparkles", "load", *flags, "--loc", "store", "data.nt"],
+                                            check=True, stdout=None, stderr=subprocess.STDOUT)
 
 
 class Statistics(unittest.TestCase):

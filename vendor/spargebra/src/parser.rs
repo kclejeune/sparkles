@@ -2296,9 +2296,11 @@ fn unescape_string(mut input: &str) -> Result<String, &'static str> {
 
 fn read_hex_char<const SIZE: usize>(input: &str) -> Result<(char, &str), &'static str> {
     if let Some(escape) = input.get(..SIZE) {
-        if let Some(char) = u32::from_str_radix(escape, 16)
-            .ok()
-            .and_then(char::from_u32)
+        // UCHAR requires HEX in every position. from_str_radix also accepts a leading '+'.
+        if escape.as_bytes().iter().all(u8::is_ascii_hexdigit)
+            && let Some(char) = u32::from_str_radix(escape, 16)
+                .ok()
+                .and_then(char::from_u32)
         {
             Ok((char, &input[SIZE..]))
         } else {

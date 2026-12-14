@@ -45,9 +45,13 @@ export default async function globalSetup(_config: FullConfig) {
     .filter((f) => f.endsWith('.ttl'))
     .sort((a, b) => Number(b === 'vocab.ttl') - Number(a === 'vocab.ttl') || a.localeCompare(b));
   for (const f of files) {
-    const loaded = spawnSync(bin, ['load', '--loc', join(dir, DATASET), join(DEMO, f)], {
-      encoding: 'utf8',
-    });
+    const loaded = spawnSync(
+      bin,
+      ['load', '--create', '--loc', join(dir, DATASET), join(DEMO, f)],
+      {
+        encoding: 'utf8',
+      },
+    );
     if (loaded.status !== 0) throw new Error(`sparkles load ${f} failed:\n${loaded.stderr}`);
   }
 

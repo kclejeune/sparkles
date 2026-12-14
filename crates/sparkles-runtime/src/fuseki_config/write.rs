@@ -197,7 +197,7 @@ fn load_script(plan: &Plan) -> String {
                 sh(&dump)
             ));
             lines.push(format!(
-                "\"$SPARKLES\" load --loc {} {}",
+                "\"$SPARKLES\" load --create --loc {} {}",
                 sh(&db),
                 sh(&dump)
             ));
@@ -208,7 +208,7 @@ fn load_script(plan: &Plan) -> String {
                 None => String::new(),
             };
             lines.push(format!(
-                "\"$SPARKLES\" load --loc {}{graph} {}",
+                "\"$SPARKLES\" load --create --loc {}{graph} {}",
                 sh(&db),
                 sh(&f.path.to_string_lossy())
             ));
@@ -216,7 +216,7 @@ fn load_script(plan: &Plan) -> String {
         if let Some(r) = &ds.reasoning {
             for f in &r.schema {
                 lines.push(format!(
-                    "\"$SPARKLES\" load --loc {} --graph {} {}",
+                    "\"$SPARKLES\" load --create --loc {} --graph {} {}",
                     sh(&db),
                     SCHEMA_GRAPH,
                     sh(&f.to_string_lossy())

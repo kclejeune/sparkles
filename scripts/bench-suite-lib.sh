@@ -41,7 +41,7 @@ suite_infer() {
   local p=$1 gtime derived t0 t1 status digest=null threads=()
   gtime=$(gnu_time)
   [ -n "${INFER_THREADS:-}" ] && threads=(--threads "$INFER_THREADS")
-  [ -d base.db ] || "$SPARKLES" load --loc base.db base.nt > logs/load-base.log 2>&1 || die "loading base.nt failed, see logs/load-base.log"
+  [ -d base.db ] || "$SPARKLES" load --create --loc base.db base.nt > logs/load-base.log 2>&1 || die "loading base.nt failed, see logs/load-base.log"
   rm -rf "infer-$p.db"
   cp -a --reflink=auto base.db "infer-$p.db"
   sync

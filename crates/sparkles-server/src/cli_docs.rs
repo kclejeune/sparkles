@@ -105,7 +105,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
 pub(crate) fn group_root_help(cmd: Command) -> Command {
     const EXAMPLES: &str = "Start a server or load and query a local Turtle file:\n  \
         sparkles serve --mem demo\n  \
-        sparkles load --loc ./db data.ttl\n  \
+        sparkles load --create --loc ./db data.ttl\n  \
         sparkles query --loc ./db 'SELECT * WHERE { ?s ?p ?o } LIMIT 10'\n\n";
 
     let mut help = String::from(EXAMPLES);

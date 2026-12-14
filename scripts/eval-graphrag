@@ -174,7 +174,7 @@ class Harness:
         return value, record
 
     def load(self, db, path, graph=None):
-        argv = ["load", "--loc", str(db)]
+        argv = ["load", "--create", "--loc", str(db)]
         if graph:
             argv += ["--graph", graph]
         self.must(argv + [str(path)], "load")
