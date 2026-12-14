@@ -15,6 +15,7 @@ use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{Key, Perm};
 use rayon::prelude::*;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
@@ -702,20 +703,15 @@ impl SortedQuadSpooler {
                     Some(r.len),
                 )?);
             }
-            let mut merge = DedupMerge::new(cursors)?;
+            let poll = RunPoll::new(check);
+            let mut merge = DedupMerge::new(cursors, Some(&poll))?;
             let mut writer = RunWriter::create(
                 &out_path,
                 self.merge_io_buf_bytes,
                 self.max_block_rows,
                 disk_budget,
             )?;
-            let mut since_check = 0usize;
-            while let Some(k) = merge.next_key()? {
-                since_check += 1;
-                if since_check >= super::INTERRUPT_EVERY as usize {
-                    since_check = 0;
-                    check()?;
-                }
+            while let Some(k) = merge.next_key(Some(&poll))? {
                 writer.push(k)?;
             }
             writer.finish()
@@ -918,6 +914,20 @@ impl SortedQuadRuns {
     /// Open a replayable iterator yielding deduplicated [`Perm::Gspo`] keys (`[g, s, p, o]`)
     /// in strictly ascending order.
     pub fn iter_keys(&self) -> Result<SortedKeyIter<'_>> {
+        self.open_keys(None)
+    }
+
+    pub(crate) fn iter_keys_checked<'a>(
+        &'a self,
+        poll: &'a RunPoll<'_>,
+    ) -> Result<CheckedKeys<'a>> {
+        Ok(CheckedKeys {
+            keys: self.open_keys(Some(poll))?,
+            poll,
+        })
+    }
+
+    fn open_keys(&self, poll: Option<&RunPoll<'_>>) -> Result<SortedKeyIter<'_>> {
         match &self.storage {
             Storage::Memory(keys) => Ok(SortedKeyIter {
                 inner: KeyIterInner::Memory(keys.iter()),
@@ -938,7 +948,7 @@ impl SortedQuadRuns {
                     )?);
                 }
                 Ok(SortedKeyIter {
-                    inner: KeyIterInner::Disk(DedupMerge::new(cursors)?),
+                    inner: KeyIterInner::Disk(DedupMerge::new(cursors, poll)?),
                 })
             }
         }
@@ -953,6 +963,50 @@ impl SortedQuadRuns {
     }
 }
 
+/// All sides of a replacement share one counter. Charge rows on read, including
+/// the initial heap heads and every duplicate consumed to produce a single key.
+pub(crate) struct RunPoll<'a> {
+    since_check: Cell<u64>,
+    check: &'a dyn Fn() -> Result<()>,
+}
+
+impl<'a> RunPoll<'a> {
+    pub(crate) fn new(check: &'a dyn Fn() -> Result<()>) -> Self {
+        Self {
+            since_check: Cell::new(0),
+            check,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step(&self) -> Result<()> {
+        let n = self.since_check.get() + 1;
+        if n == super::INTERRUPT_EVERY {
+            self.since_check.set(0);
+            (self.check)()
+        } else {
+            self.since_check.set(n);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) struct CheckedKeys<'a> {
+    keys: SortedKeyIter<'a>,
+    poll: &'a RunPoll<'a>,
+}
+
+impl Iterator for CheckedKeys<'_> {
+    type Item = Result<Key>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.keys.inner {
+            KeyIterInner::Memory(it) => it.next().map(|&k| self.poll.step().map(|()| k)),
+            KeyIterInner::Disk(merge) => merge.next_key(Some(self.poll)).transpose(),
+        }
+    }
+}
+
 struct DedupMerge {
     cursors: Vec<Cursor>,
     /// Single scoped block decoder shared by every inline cursor in this merge so
@@ -964,7 +1018,22 @@ struct DedupMerge {
 }
 
 impl DedupMerge {
-    fn new(mut cursors: Vec<Cursor>) -> Result<Self> {
+    #[inline]
+    fn read_key(
+        cursor: &mut Cursor,
+        decoder: &mut codec::BlockDecoder,
+        poll: Option<&RunPoll<'_>>,
+    ) -> Result<Option<Key>> {
+        let key = cursor.next_with_decoder(decoder)?;
+        if key.is_some()
+            && let Some(poll) = poll
+        {
+            poll.step()?;
+        }
+        Ok(key)
+    }
+
+    fn new(mut cursors: Vec<Cursor>, poll: Option<&RunPoll<'_>>) -> Result<Self> {
         if cursors.is_empty() {
             return Ok(Self {
                 cursors,
@@ -978,7 +1047,7 @@ impl DedupMerge {
         if cursors.len() > 1 {
             heap.reserve(cursors.len());
             for (i, c) in cursors.iter_mut().enumerate() {
-                if let Some(k) = c.next_with_decoder(&mut decoder)? {
+                if let Some(k) = Self::read_key(c, &mut decoder, poll)? {
                     heap.push(Reverse((k, i)));
                 }
             }
@@ -1000,7 +1069,7 @@ impl DedupMerge {
     }
 
     #[inline]
-    fn next_key(&mut self) -> Result<Option<Key>> {
+    fn next_key(&mut self, poll: Option<&RunPoll<'_>>) -> Result<Option<Key>> {
         if self.failed || self.cursors.is_empty() {
             return Ok(None);
         }
@@ -1008,7 +1077,7 @@ impl DedupMerge {
             return Ok(None);
         };
         if self.cursors.len() == 1 {
-            return match self.cursors[0].next_with_decoder(decoder) {
+            return match Self::read_key(&mut self.cursors[0], decoder, poll) {
                 Ok(Some(v)) => Ok(Some(v)),
                 Ok(None) => {
                     self.decoder = None;
@@ -1027,7 +1096,7 @@ impl DedupMerge {
                 return Ok(None);
             };
             let Reverse((k, i)) = *top;
-            match self.cursors[i].next_with_decoder(decoder) {
+            match Self::read_key(&mut self.cursors[i], decoder, poll) {
                 Ok(Some(n)) => *top = Reverse((n, i)),
                 Ok(None) => {
                     PeekMut::pop(top);
@@ -1046,7 +1115,7 @@ impl DedupMerge {
                 break;
             }
             let j = next_top.0.1;
-            match self.cursors[j].next_with_decoder(decoder) {
+            match Self::read_key(&mut self.cursors[j], decoder, poll) {
                 Ok(Some(n)) => *next_top = Reverse((n, j)),
                 Ok(None) => {
                     PeekMut::pop(next_top);
@@ -1083,7 +1152,7 @@ impl Iterator for SortedKeyIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             KeyIterInner::Memory(it) => it.next().copied().map(Ok),
-            KeyIterInner::Disk(merge) => merge.next_key().transpose(),
+            KeyIterInner::Disk(merge) => merge.next_key(None).transpose(),
         }
     }
 }
@@ -1447,6 +1516,34 @@ mod tests {
         assert!(spooler.is_poisoned());
         assert!(matches!(spooler.finish(), Err(Error::Invalid(_))));
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapping_runs_poll_during_compaction_before_32_distinct_keys() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 16,
+            max_merge_fan_in: 2,
+            temp_dir: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        });
+        let batch: Vec<_> = (0..16).map(|i| make_quad(1, i, 2, 3)).collect();
+        spooler.push_slice(&batch).unwrap();
+        assert_eq!(spooler.spilled_runs(), 1);
+        // Allow the second spill. Merging the two runs consumes exactly 32
+        // input rows but only produces 16 distinct keys.
+        let spilled = std::cell::Cell::new(false);
+        let result = spooler.push_slice_checked(&batch, || {
+            if spilled.replace(true) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(spooler.is_poisoned());
+        drop(spooler);
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]

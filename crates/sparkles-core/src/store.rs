@@ -196,6 +196,7 @@ pub use partial::PartialMode;
 pub use patch_apply::{PatchOptions, PatchOutcome, parse_commit_iri};
 pub use quota::{QUOTA_FILE, QuotaSource, QuotaStatus};
 
+use crate::builder::quad_runs::{CheckedKeys, RunPoll};
 use crate::builder::{BuildOptions, Builder, INTERRUPT_EVERY, IndexMeta, Slot, Stats};
 use crate::codec::{Codec, Level};
 use crate::commit::{
@@ -3296,34 +3297,24 @@ impl Snapshot {
                 old_count,
             ));
         }
+        let poll = RunPoll::new(&check);
         let mut appended = appends
-            .map(SortedQuadRuns::iter_keys)
+            .map(|runs| runs.iter_keys_checked(&poll))
             .transpose()?
             .into_iter()
             .flatten();
         let mut next_append = appended.next().transpose()?;
-        let mut new_iter = runs.iter_keys()?;
+        let mut new_iter = runs.iter_keys_checked(&poll)?;
         let mut next_new = new_iter.next().transpose()?;
         let mut new_seen = u64::from(next_new.is_some());
         let mut old_scanned = 0u64;
         let mut overlap = 0u64;
-        let mut since_check = 0usize;
         let mut snapshot_overlap = 0u64;
         let mut visit_old = |key: Key, in_snapshot: bool| -> Result<()> {
             old_scanned += 1;
-            since_check += 1;
-            if since_check >= INTERRUPT_EVERY as usize {
-                since_check = 0;
-                check()?;
-            }
             while let Some(nk) = next_new
                 && nk <= key
             {
-                since_check += 1;
-                if since_check >= INTERRUPT_EVERY as usize {
-                    since_check = 0;
-                    check()?;
-                }
                 if nk == key {
                     overlap += 1;
                     snapshot_overlap += u64::from(in_snapshot);
@@ -3335,6 +3326,7 @@ impl Snapshot {
         };
         self.scan_checked(Perm::Gspo, &[graph.0], &check, |chunk| {
             let mut visit_snapshot = |key: Key| -> Result<()> {
+                poll.step()?;
                 while let Some(k) = next_append
                     && k <= key
                 {
@@ -3364,11 +3356,6 @@ impl Snapshot {
         } else {
             while new_iter.next().transpose()?.is_some() {
                 new_seen += 1;
-                since_check += 1;
-                if since_check >= INTERRUPT_EVERY as usize {
-                    since_check = 0;
-                    check()?;
-                }
             }
             runs.set_exact_len(new_seen);
             new_seen
@@ -3389,9 +3376,9 @@ impl Snapshot {
 /// Streaming deduplicated `Perm::Gspo` key iterator merging two optional staged
 /// [`SortedQuadRuns`] sources.
 struct StagedGraphKeyIter<'a> {
-    bulk: Option<SortedKeyIter<'a>>,
+    bulk: Option<CheckedKeys<'a>>,
     next_bulk: Option<Key>,
-    runs: Option<SortedKeyIter<'a>>,
+    runs: Option<CheckedKeys<'a>>,
     next_run: Option<Key>,
 }
 
@@ -3399,9 +3386,10 @@ impl<'a> StagedGraphKeyIter<'a> {
     fn new(
         bulk_runs: Option<&'a SortedQuadRuns>,
         runs: Option<&'a SortedQuadRuns>,
+        poll: &'a RunPoll<'_>,
     ) -> Result<Self> {
         let mut bulk_iter = match bulk_runs {
-            Some(r) => Some(r.iter_keys()?),
+            Some(r) => Some(r.iter_keys_checked(poll)?),
             None => None,
         };
         let next_bulk = match bulk_iter.as_mut() {
@@ -3409,7 +3397,7 @@ impl<'a> StagedGraphKeyIter<'a> {
             None => None,
         };
         let mut iter = match runs {
-            Some(r) => Some(r.iter_keys()?),
+            Some(r) => Some(r.iter_keys_checked(poll)?),
             None => None,
         };
         let next_run = match iter.as_mut() {
@@ -3488,15 +3476,10 @@ fn count_runs_checked(runs: &SortedQuadRuns, check: &impl Fn() -> Result<()>) ->
         return Ok(n);
     }
     let mut n = 0u64;
-    let mut since_check = 0usize;
-    for k in runs.iter_keys()? {
+    let poll = RunPoll::new(check);
+    for k in runs.iter_keys_checked(&poll)? {
         let _ = k?;
         n += 1;
-        since_check += 1;
-        if since_check >= INTERRUPT_EVERY as usize {
-            since_check = 0;
-            check()?;
-        }
     }
     runs.set_exact_len(n);
     Ok(n)
@@ -3543,21 +3526,16 @@ fn diff_staged_runs_checked(
             removed: old_count,
         });
     }
-    let mut old_iter = StagedGraphKeyIter::new(old_bulk_runs, old_runs)?;
-    let mut new_iter = new_runs.iter_keys()?;
+    let poll = RunPoll::new(&check);
+    let mut old_iter = StagedGraphKeyIter::new(old_bulk_runs, old_runs, &poll)?;
+    let mut new_iter = new_runs.iter_keys_checked(&poll)?;
     let mut next_old = old_iter.next_key()?;
     let mut next_new = new_iter.next().transpose()?;
     let mut old_count = 0u64;
     let mut new_count = 0u64;
     let mut added = 0u64;
     let mut removed = 0u64;
-    let mut since_check = 0usize;
     loop {
-        since_check += 1;
-        if since_check >= INTERRUPT_EVERY as usize {
-            since_check = 0;
-            check()?;
-        }
         match (next_old, next_new) {
             (Some(ok), Some(nk)) => {
                 if ok < nk {
@@ -11450,15 +11428,11 @@ fn write_snapshot_with_runs(
         }
         Ok(())
     };
-    let mut since_check = 0usize;
+    let inputs = RunPoll::new(&poll);
     let mut each = |q: &[Id; 4]| -> Result<()> {
         #[cfg(test)]
         tests::SNAPSHOT_ROWS_READ.with(|n| n.set(n.get() + 1));
-        since_check += 1;
-        if since_check >= INTERRUPT_EVERY as usize {
-            since_check = 0;
-            poll()?;
-        }
+        inputs.step()?;
         if keep(q)? { push(q) } else { Ok(()) }
     };
     let mut scan_prefix = |prefix: &[u64]| -> Result<()> {
@@ -11483,24 +11457,14 @@ fn write_snapshot_with_runs(
         }
     }
     for q in extra {
-        since_check += 1;
-        if since_check >= INTERRUPT_EVERY as usize {
-            since_check = 0;
-            poll()?;
-        }
+        inputs.step()?;
         push(q)?;
     }
     let mut runs_total = 0u64;
     for runs in extra_runs {
         let mut run_count = 0u64;
-        for q in runs.iter()? {
-            since_check += 1;
-            if since_check >= INTERRUPT_EVERY as usize {
-                since_check = 0;
-                poll()?;
-            }
-            let q = q?;
-            push(&q)?;
+        for key in runs.iter_keys_checked(&inputs)? {
+            push(&Perm::Gspo.to_quad(&key?))?;
             run_count = run_count
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid("bulk run count overflow"))?;
@@ -13186,15 +13150,11 @@ impl WriteTxn<'_> {
         old_count: u64,
     ) -> Result<()> {
         let opts = self.opts.clone();
+        let check = || opts.check();
+        let poll = RunPoll::new(&check);
         if old_count == 0 {
-            let mut since_check = 0usize;
-            for q in runs.iter()? {
-                since_check += 1;
-                if since_check >= INTERRUPT_EVERY as usize {
-                    since_check = 0;
-                    opts.check()?;
-                }
-                self.insert(q?)?;
+            for key in runs.iter_keys_checked(&poll)? {
+                self.insert(Perm::Gspo.to_quad(&key?))?;
             }
             return Ok(());
         }
@@ -13204,7 +13164,6 @@ impl WriteTxn<'_> {
             Arc::new(self.view())
         };
         if runs.is_empty() {
-            let mut since_check = 0usize;
             snap.scan_checked(
                 Perm::Gspo,
                 &[graph.0],
@@ -13213,21 +13172,13 @@ impl WriteTxn<'_> {
                     match chunk {
                         Chunk::Block(b, s, e) => {
                             for i in s..e {
-                                since_check += 1;
-                                if since_check >= INTERRUPT_EVERY as usize {
-                                    since_check = 0;
-                                    opts.check()?;
-                                }
+                                poll.step()?;
                                 let k = [b.cols[0][i], b.cols[1][i], b.cols[2][i], b.cols[3][i]];
                                 self.delete(Perm::Gspo.to_quad(&k))?;
                             }
                         }
                         Chunk::Row(k) => {
-                            since_check += 1;
-                            if since_check >= INTERRUPT_EVERY as usize {
-                                since_check = 0;
-                                opts.check()?;
-                            }
+                            poll.step()?;
                             self.delete(Perm::Gspo.to_quad(&k))?;
                         }
                     }
@@ -13236,28 +13187,18 @@ impl WriteTxn<'_> {
             )?;
             return Ok(());
         }
-        let mut new_iter = runs.iter_keys()?;
+        let mut new_iter = runs.iter_keys_checked(&poll)?;
         let mut next_new = new_iter.next().transpose()?;
-        let mut since_check = 0usize;
         snap.scan_checked(
             Perm::Gspo,
             &[graph.0],
             || opts.check(),
             |chunk| {
                 let mut apply_old = |old_k: Key| -> Result<()> {
-                    since_check += 1;
-                    if since_check >= INTERRUPT_EVERY as usize {
-                        since_check = 0;
-                        opts.check()?;
-                    }
+                    poll.step()?;
                     let mut matched = false;
                     while let Some(nk) = next_new {
                         if nk < old_k {
-                            since_check += 1;
-                            if since_check >= INTERRUPT_EVERY as usize {
-                                since_check = 0;
-                                opts.check()?;
-                            }
                             self.insert(Perm::Gspo.to_quad(&nk))?;
                             next_new = new_iter.next().transpose()?;
                         } else if nk == old_k {
@@ -13287,11 +13228,6 @@ impl WriteTxn<'_> {
             },
         )?;
         while let Some(nk) = next_new {
-            since_check += 1;
-            if since_check >= INTERRUPT_EVERY as usize {
-                since_check = 0;
-                opts.check()?;
-            }
             self.insert(Perm::Gspo.to_quad(&nk))?;
             next_new = new_iter.next().transpose()?;
         }
@@ -16476,8 +16412,6 @@ mod tests {
         assert_eq!(store.snapshot().len(), 211);
     }
 
-    /// Per-quad edits of a graph staged for bulk replacement cost a lookup each, and
-    /// give the answers of a scan of the staged quads, repeats included.
     #[test]
     fn bulk_limits_replacement_polls_within_32_merge_steps() {
         let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
@@ -16498,6 +16432,51 @@ mod tests {
         assert!(matches!(result, Err(Error::Cancelled)));
     }
 
+    #[test]
+    fn bulk_limits_replacement_polls_overlapping_runs_before_deduplication() {
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 16,
+            max_merge_fan_in: 3,
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            for i in 0..16 {
+                spooler
+                    .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                    .unwrap();
+            }
+        }
+        let runs = spooler.finish().unwrap();
+        assert_eq!(runs.run_count(), 2);
+        assert_eq!(runs.exact_len(), None);
+        let mut old = SortedQuadSpooler::new(QuadRunOptions::default());
+        old.push([Id::bnode(0), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+            .unwrap();
+        let old = old.finish().unwrap();
+        for old in [None, Some(&old)] {
+            let started = std::cell::Cell::new(false);
+            let result = diff_staged_runs_checked(old, None, &runs, || {
+                if started.replace(true) {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(runs.exact_len(), None);
+        }
+        assert_eq!(
+            runs.iter_keys()
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+                .len(),
+            16
+        );
+    }
+
+    /// Per-quad edits of a graph staged for bulk replacement cost a lookup each, and
+    /// give the answers of a scan of the staged quads, repeats included.
     #[test]
     fn edits_of_a_graph_staged_for_bulk_replacement_use_an_index() {
         let store = Store::in_memory(StoreOptions {
