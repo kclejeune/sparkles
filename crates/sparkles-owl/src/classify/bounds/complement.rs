@@ -34,10 +34,12 @@
 
 use super::super::horn::HornIx;
 use super::super::index::{BOTTOM, Ex, Node, Role, RoleName, TOP};
+use super::super::saturate::{self, Concl, Contexts, Dynamic, Stop};
 use super::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_ontology::SubObjectPropertyExpression;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Prefixes for internal proxy, sentinel, and test classes during pure-complement reduction.
 const POS_PROXY_PREFIX: &str = "urn:sparkles:bounds:cpp";
@@ -49,8 +51,10 @@ pub(in crate::classify) const TEST_PREFIX: &str = "urn:sparkles:bounds:ct";
 
 /// Maximum number of group-testing Horn rounds before declining to ordinary bounds.
 const MAX_GROUP_ROUNDS: usize = 128;
-/// Maximum number of simultaneous group tests per Horn batch.
+/// Maximum number of simultaneous group tests per Horn batch when rebuilding axioms.
 const MAX_BATCH_TESTS: usize = 2048;
+/// Maximum number of simultaneous group tests when reusing the clean `O_core` Horn index.
+const CORE_BATCH_TESTS: usize = 16_384;
 
 #[cfg(test)]
 thread_local! {
@@ -80,6 +84,334 @@ type FastPhase1<'m> = (
     Held<'m>,
 );
 
+fn core_role_of(sat: &Saturation, prop: &ObjectPropertyExpression) -> Option<Role> {
+    let roles = &sat.index.as_ref()?.roles;
+    match prop {
+        ObjectPropertyExpression::Property(p) => sat.interner.role_id(&RoleName::Object(p.clone())),
+        ObjectPropertyExpression::InverseOf(p) => sat
+            .interner
+            .role_id(&RoleName::Inverse(p.clone()))
+            .or_else(|| {
+                let r = sat.interner.role_id(&RoleName::Object(p.clone()))?;
+                roles.inv(r)
+            }),
+    }
+}
+
+fn core_class_ex(sat: &Saturation, cls: &Class) -> Option<Ex> {
+    if cls.as_str() == crate::vocab::OWL_THING {
+        Some(TOP)
+    } else if cls.as_str() == crate::vocab::OWL_NOTHING {
+        Some(BOTTOM)
+    } else {
+        sat.interner.class_ex(cls)
+    }
+}
+
+fn core_sat_eligible(sat: &Saturation) -> bool {
+    let Some(ix) = sat.index.as_ref() else {
+        return false;
+    };
+    ix.horn.is_some()
+        && saturate::plain(ix)
+        && ix.dl.is_none()
+        && ix.dt.is_none()
+        && ix.top_chain.is_none()
+        && ix.universal.is_empty()
+        && ix.horn.as_ref().is_none_or(|h| h.defer.is_none())
+}
+
+/// Borrow the two sides of each clash test. With a shared inverse role,
+/// the filler conjunction is the root and the class bucket is its target.
+type Clash<'a> = (&'a [usize], &'a [usize]);
+
+struct CoreIndex<'m> {
+    live: Live<'m>,
+    classes: Vec<Option<Ex>>,
+    proxies: Vec<(Role, Ex)>,
+    _held: Held<'m>,
+}
+
+struct QueryBudget<'a, 'm> {
+    held: &'a mut Held<'m>,
+    s: &'a Scratch<'m>,
+    error: Option<Error>,
+}
+impl saturate::DynamicBudget for QueryBudget<'_, '_> {
+    fn admit(&mut self, bytes: usize) -> bool {
+        self.error = self.held.grow(bytes, self.s).err();
+        self.error.is_none()
+    }
+    fn credit(&mut self, bytes: usize) {
+        self.held.bytes -= bytes;
+        self.held.meter.free(bytes);
+    }
+    fn on_overflow(&mut self) {}
+}
+
+impl QueryBudget<'_, '_> {
+    fn intern(
+        &mut self,
+        dynamic: &Dynamic,
+        core: &[Ex],
+        unique: bool,
+    ) -> Result<Option<Ex>, Error> {
+        let id = if unique {
+            dynamic.alloc_unique_with_budget(core, self)
+        } else {
+            match core {
+                [] => Some(TOP),
+                [only] => Some(*only),
+                _ => dynamic.intern_with_budget(core, self),
+            }
+        };
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        Ok(id)
+    }
+}
+
+impl<'m> CoreIndex<'m> {
+    /// Saturate only TOP and the requested roots. A root with link seeds
+    /// must be unique, even if another test uses the same named classes.
+    fn run_core_queries<'q>(
+        &self,
+        queries: impl ExactSizeIterator<Item = Clash<'q>>,
+        inverse: Option<&ObjectPropertyExpression>,
+        session: &Session<'_>,
+        retained: usize,
+        s: &Scratch<'m>,
+        runs: &mut usize,
+    ) -> Result<Option<(Vec<bool>, Held<'m>)>, Error> {
+        let sat = &self.live.sat;
+        let ix = sat.index.as_ref().unwrap();
+        let hi = ix.horn.as_deref().unwrap();
+        let limits = session.limits;
+        let mut scan = TerminologyScan { limits, steps: 0 };
+        let mut held = Held::new(s.meter);
+        let mut output = Held::new(s.meter);
+        let mut flags = Vec::new();
+        output.reserve_vec(&mut flags, queries.len(), s)?;
+        let n_static = ix.head_len();
+        held.grow(Dynamic::empty_bytes(), s)?;
+        let dynamic = Dynamic::new(n_static as Ex);
+        let mut ctx = Contexts::new();
+        held.reserve_vec(&mut ctx, n_static, s)?;
+        for _ in 0..n_static {
+            scan.step()?;
+            ctx.push(OnceLock::new());
+        }
+        let mut roots = Vec::new();
+        let mut seeds = Vec::new();
+        let mut test_ids = Vec::new();
+        held.reserve_vec(&mut roots, queries.len() + 1, s)?;
+        held.reserve_vec(&mut test_ids, queries.len(), s)?;
+        roots.push(TOP);
+        let mut seed_count = 0usize;
+        let mut items = 0usize;
+        let mut temporary = Held::new(s.meter);
+        let mut core = Vec::new();
+        let mut links = Vec::new();
+        let mut target = Vec::new();
+        let mut stack = Vec::new();
+        let mut targets = FxHashMap::default();
+        for (ab, pb) in queries {
+            scan.step()?;
+            items = items.saturating_add(ab.len()).saturating_add(pb.len());
+            core.clear();
+            links.clear();
+            let reverse = if let Some(prop) = inverse {
+                let Some(r) = core_role_of(sat, prop) else {
+                    return Ok(None);
+                };
+                for &g in pb {
+                    scan.step()?;
+                    temporary.push_vec(&mut core, self.proxies[g].1, s)?;
+                }
+                Some(r)
+            } else {
+                for &a in ab {
+                    scan.step()?;
+                    let Some(e) = self.classes[a] else {
+                        return Ok(None);
+                    };
+                    temporary.push_vec(&mut core, e, s)?;
+                }
+                None
+            };
+            let fill = reverse.iter().map(|&r| (r, ab, None)).chain(
+                pb.iter()
+                    .take(if reverse.is_some() { 0 } else { pb.len() })
+                    .map(|&g| {
+                        let (r, f) = self.proxies[g];
+                        (r, &[][..], Some(f))
+                    }),
+            );
+            for (r, fillers, one) in fill {
+                scan.step()?;
+                for role in std::iter::once(r)
+                    .chain(ix.roles.sup.get(r as usize).into_iter().flatten().copied())
+                {
+                    scan.step()?;
+                    if hi.dead.binary_search(&role).is_ok()
+                        || ix
+                            .roles
+                            .inv(role)
+                            .is_some_and(|inv| hi.dead.binary_search(&inv).is_ok())
+                    {
+                        return Ok(None);
+                    }
+                }
+                let key = (r, fillers, one);
+                let to = if let Some(&id) = targets.get(&key) {
+                    id
+                } else {
+                    target.clear();
+                    for &a in fillers {
+                        scan.step()?;
+                        let Some(e) = self.classes[a] else {
+                            return Ok(None);
+                        };
+                        temporary.push_vec(&mut target, e, s)?;
+                    }
+                    if let Some(f) = one {
+                        temporary.push_vec(&mut target, f, s)?;
+                    }
+                    if let Some(&Some(range)) = ix.roles.range.get(r as usize) {
+                        temporary.push_vec(&mut stack, range, s)?;
+                    }
+                    while let Some(x) = stack.pop() {
+                        scan.step()?;
+                        match ix.head(x).node {
+                            Node::Conj(a, b) => {
+                                temporary.push_vec(&mut stack, a, s)?;
+                                temporary.push_vec(&mut stack, b, s)?;
+                            }
+                            Node::Top => (),
+                            _ => temporary.push_vec(&mut target, x, s)?,
+                        }
+                    }
+                    scan.sort_unique(&mut target)?;
+                    if target.first() == Some(&TOP) {
+                        target.remove(0);
+                    }
+                    let mut budget = QueryBudget {
+                        held: &mut held,
+                        s,
+                        error: None,
+                    };
+                    let Some(id) = budget.intern(&dynamic, &target, false)? else {
+                        return Ok(None);
+                    };
+                    *temporary.map_entry(&mut targets, key, s)? = id;
+                    id
+                };
+                temporary.push_vec(&mut links, (r, to), s)?;
+            }
+            scan.sort_unique(&mut core)?;
+            if core.first() == Some(&TOP) {
+                core.remove(0);
+            }
+            scan.sort_unique(&mut links)?;
+            let mut budget = QueryBudget {
+                held: &mut held,
+                s,
+                error: None,
+            };
+            let Some(tid) = budget.intern(&dynamic, &core, !links.is_empty())? else {
+                return Ok(None);
+            };
+            if links.is_empty() {
+                roots.push(tid);
+            } else {
+                let mut todo = dynamic.ctx(tid).todo.lock();
+                held.reserve_vec(&mut todo, links.len(), s)?;
+                for &(r, to) in &links {
+                    scan.step()?;
+                    todo.push(Concl::Succ(r, to));
+                }
+                seed_count += links.len();
+                held.push_vec(&mut seeds, tid, s)?;
+            }
+            test_ids.push(tid);
+        }
+        drop((core, links, target, stack, targets, temporary));
+        scan.sort_unique(&mut roots)?;
+        // Transfer waiting messages to the saturation ledger. Any spare
+        // capacity stays on the scratch meter for the duration of the run.
+        let base_memory = retained
+            .saturating_add(s.meter.mark())
+            .saturating_sub(seed_count * size_of::<Concl>());
+        let paid_before = session.admitted.load(Ordering::Relaxed);
+        let threads = if roots.len() + seeds.len() <= 16 && items <= 256 {
+            1
+        } else if limits.threads == 0 {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        } else {
+            limits.threads
+        };
+        let max_memory = limits
+            .max_memory
+            .into_iter()
+            .chain(limits.horn_memory)
+            .min();
+        if max_memory.is_some_and(|m| retained.saturating_add(s.meter.mark()) > m) {
+            return Ok(None);
+        }
+        let bounds = saturate::Bounds {
+            threads,
+            deadline: limits.deadline,
+            max_memory,
+            cancelled: limits
+                .cancelled
+                .as_deref()
+                .map(|f| f as &(dyn Fn() -> bool + Sync)),
+            charge: limits
+                .charge
+                .as_deref()
+                .map(|f| f as &(dyn Fn(usize) -> bool + Sync)),
+            base_memory,
+            base_queued: seed_count,
+            paid_memory: paid_before,
+            peak_memory: session.peak.get(),
+            dynamic: Some(&dynamic),
+            dl: None,
+            steps: false,
+            partial: false,
+        };
+        *runs += 1;
+        let _trace = saturate::trace_scope("complement_query");
+        let (totals, stop) =
+            saturate::saturate_counted_tracked(ix, &ctx, &roots, &seeds, &[], &bounds, None, None);
+        session.admitted.fetch_max(totals.paid, Ordering::Relaxed);
+        session.peak.set(session.peak.get().max(totals.peak));
+        match stop {
+            None => (),
+            Some(Stop::Cancelled) => return Err(Error::Cancelled),
+            Some(Stop::Timeout) => return Err(Error::Timeout),
+            Some(_) => return Ok(None),
+        }
+        for tid in test_ids {
+            scan.step()?;
+            let c = if (tid as usize) < n_static {
+                ctx[tid as usize].get().map(Box::as_ref)
+            } else {
+                dynamic.get_ctx(tid)
+            };
+            let Some(c) = c else {
+                return Ok(None);
+            };
+            let st = c.st.lock();
+            if !st.init {
+                return Ok(None);
+            }
+            flags.push(st.bottom);
+        }
+        Ok(Some((flags, output)))
+    }
+}
+
 struct Detected<'a, 'm> {
     core: Vec<&'a K>,
     defs: Vec<(&'a Class, &'a C)>,
@@ -97,16 +429,36 @@ pub(super) fn absorb_tested_buckets(
     (pending, pending_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
     s: &Scratch<'_>,
 ) -> Result<bool, Error> {
-    let limits = s.limits;
-    let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
+    let Some(bottom) = b_tax.node_of_iri(crate::vocab::OWL_NOTHING) else {
+        return Ok(false);
+    };
+    absorb_results(
+        to_test,
+        |i| Some(b_tax.node_of(test_classes.get(i)?)? == bottom),
+        (consistent_buckets, out_held),
+        (pending, pending_held),
+        s,
+    )
+}
+
+fn absorb_results(
+    to_test: Vec<Vec<usize>>,
+    unsat: impl Fn(usize) -> Option<bool>,
+    (consistent_buckets, out_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
+    (pending, pending_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
     let to_test_len = to_test.len();
-    let mut scan = TerminologyScan { limits, steps: 0 };
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
     for (bi, bucket) in to_test.into_iter().enumerate() {
         scan.step()?;
-        let Some(nid) = b_tax.node_of(&test_classes[bi]) else {
+        let Some(clash) = unsat(bi) else {
             return Ok(false);
         };
-        let sat_ok = Some(nid) != b_bot;
+        let sat_ok = !clash;
         if sat_ok {
             out_held.grow(vec_bytes(&bucket), s)?;
             out_held.push_vec(consistent_buckets, bucket, s)?;
@@ -587,9 +939,11 @@ fn classify_inner<'m>(
         let mut refs: Vec<&K> = Vec::new();
         refs_held.reserve_vec(&mut refs, len, s)?;
         refs_held.grow(Interner::EMPTY_INIT_BYTES + size_of::<Saturation>(), s)?;
-        refs.extend(base_refs.iter().copied());
-        refs.extend(extra1.iter());
-        refs.extend(extra2.iter());
+        let mut scan = TerminologyScan { limits, steps: 0 };
+        for ax in base_refs.iter().copied().chain(extra1).chain(extra2) {
+            scan.step()?;
+            refs.push(ax);
+        }
         let with = beside(meter);
         let answer = if tests_only {
             *runs += 1;
@@ -1341,6 +1695,92 @@ fn classify_inner<'m>(
                 }
             }
 
+            // Anchor both directions without the Phase 1 proxies. Their
+            // sentinel conjunctions would otherwise inhibit Horn absorption.
+            let mut build_core = || -> Result<Option<CoreIndex<'m>>, Error> {
+                if !all_exist_named || limits.max_memory.is_some_and(|m| beside(meter) > m / 2) {
+                    return Ok(None);
+                }
+                let mut scan = TerminologyScan { limits, steps: 0 };
+                let mut anchors = MeteredAxioms::new(meter);
+                let mut seen = FxHashSet::default();
+                let mut seen_held = Held::new(meter);
+                for &(_, inner) in &det.defs {
+                    scan.step()?;
+                    let C::ObjectSomeValuesFrom(prop, _) = inner else {
+                        return Ok(None);
+                    };
+                    if seen_held.insert_set(&mut seen, prop, s)? {
+                        for (dir, r) in [("f", prop.clone()), ("i", prop.inverse())] {
+                            let name = Class::new(format!("{SENTINEL_PREFIX}r{dir}{}", seen.len()));
+                            anchors.push(
+                                K::SubClassOf(
+                                    C::Class(name),
+                                    C::ObjectSomeValuesFrom(r, Box::new(thing())),
+                                ),
+                                s,
+                            )?;
+                        }
+                    }
+                }
+                drop((seen, seen_held));
+                let Some((mut live, true, tax, tax_held, _, _)) =
+                    run_horn(&det.core, anchors.as_slice(), &[], false, &mut effort.runs)?
+                else {
+                    return Ok(None);
+                };
+                drop((anchors, tax, tax_held));
+                if !core_sat_eligible(&live.sat) {
+                    return Ok(None);
+                }
+                live.sat.ctx = Vec::new();
+                live.sat.dynamic = None;
+                live.sat.kept = None;
+                let retained = live
+                    .sat
+                    .pre_plan_live_bytes_with_tick(size_of::<Saturation>(), &mut |_| scan.step())?;
+                if retained < live.held.bytes {
+                    meter.free(live.held.bytes - retained);
+                    live.held.bytes = retained;
+                } else {
+                    live.held.grow(retained - live.held.bytes, s)?;
+                }
+                let mut held = Held::new(meter);
+                let mut classes = Vec::new();
+                let mut proxies = Vec::new();
+                held.reserve_vec(&mut classes, node_core_rep.len(), s)?;
+                held.reserve_vec(&mut proxies, groups.len(), s)?;
+                for c in &node_core_rep {
+                    scan.step()?;
+                    classes.push(c.as_ref().and_then(|c| core_class_ex(&live.sat, c)));
+                }
+                for group in &groups {
+                    scan.step()?;
+                    let C::ObjectSomeValuesFrom(prop, filler) = det.defs[group[0]].1 else {
+                        return Ok(None);
+                    };
+                    let C::Class(fc) = filler.as_ref() else {
+                        return Ok(None);
+                    };
+                    let (Some(r), Some(f)) =
+                        (core_role_of(&live.sat, prop), core_class_ex(&live.sat, fc))
+                    else {
+                        return Ok(None);
+                    };
+                    proxies.push((r, f));
+                }
+                Ok(Some(CoreIndex {
+                    live,
+                    classes,
+                    proxies,
+                    _held: held,
+                }))
+            };
+            let core_live = match build_core() {
+                Err(Error::Memory { .. }) => None,
+                other => other?,
+            };
+            let mut scan = TerminologyScan { limits, steps: 0 };
             // A batch asks only whether its own test classes are empty. A
             // bottom-locality module preserving every symbol of the batch
             // gives exactly that answer. Each model of the module extends
@@ -1350,7 +1790,7 @@ fn classify_inner<'m>(
             let stopped = OnceCell::new();
             let stop = || record_stop(limits, &stopped);
             let mark = meter.mark();
-            let modules = if g_count >= 1024 {
+            let modules = if core_live.is_none() && g_count >= 1024 {
                 match LocalityIndex::build(&det.core, &stop, meter) {
                     Ok(index) => Some(RefCell::new(index)),
                     Err(Stopped::Memory) => None,
@@ -1404,6 +1844,31 @@ fn classify_inner<'m>(
                 result
             };
 
+            let test_flags = |batch: &[K],
+                              tests: &[Class],
+                              runs: &mut usize|
+             -> Result<Option<(Vec<bool>, Held<'m>)>, Error> {
+                let Some((live, true, tax, _tax_held, _, _)) = test_batch(batch, runs)? else {
+                    return Ok(None);
+                };
+                drop(live);
+                let Some(bot) = tax.node_of_iri(crate::vocab::OWL_NOTHING) else {
+                    return Ok(None);
+                };
+                let mut flags = Vec::new();
+                let mut held = Held::new(meter);
+                held.reserve_vec(&mut flags, tests.len(), s)?;
+                let mut scan = TerminologyScan { limits, steps: 0 };
+                for tc in tests {
+                    scan.step()?;
+                    let Some(node) = tax.node_of(tc) else {
+                        return Ok(None);
+                    };
+                    flags.push(node == bot);
+                }
+                Ok(Some((flags, held)))
+            };
+
             // Step 3a-extended: test `disj_nodes` against maximal existential proxy groups
             // whose filler lies under a `disj_node`. This immediately captures top-level
             // inverse-role clashes (e.g., `GO_0008150` vs `∃has_part.GO_0005575`) in one
@@ -1451,32 +1916,50 @@ fn classify_inner<'m>(
                         }
                     }
                     if !cand_pairs.is_empty() {
-                        let mut batch_ax = MeteredAxioms::with_capacity(cand_pairs.len() * 2, s)?;
-                        let mut test_classes: Vec<Class> = Vec::new();
-                        ext_held.reserve_vec(&mut test_classes, cand_pairs.len(), s)?;
-                        for (ti, &(u, g)) in cand_pairs.iter().enumerate() {
-                            let tc = Class::new(format!("{TEST_PREFIX}d{ti}"));
-                            let u_cls = node_core_rep[u].clone().unwrap();
-                            batch_ax
-                                .push(K::SubClassOf(C::Class(tc.clone()), C::Class(u_cls)), s)?;
-                            batch_ax.push(
-                                K::SubClassOf(
-                                    C::Class(tc.clone()),
-                                    det.defs[groups[g][0]].1.clone(),
-                                ),
+                        let result = if let Some(core) = &core_live {
+                            core.run_core_queries(
+                                cand_pairs.iter().map(|(a, p)| {
+                                    (std::slice::from_ref(a), std::slice::from_ref(p))
+                                }),
+                                None,
+                                session,
+                                retained,
                                 s,
-                            )?;
-                            ext_held.grow(tc.as_str().len(), s)?;
-                            test_classes.push(tc);
-                        }
-                        let run = test_batch(batch_ax.as_slice(), &mut effort.runs)?;
-                        drop(batch_ax);
-                        if let Some((b_live, true, b_tax, b_tax_held, _, _)) = run {
-                            let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
+                                &mut effort.runs,
+                            )?
+                        } else {
+                            None
+                        };
+                        let result = if result.is_some() {
+                            result
+                        } else {
+                            let mut batch_ax =
+                                MeteredAxioms::with_capacity(cand_pairs.len() * 2, s)?;
+                            let mut test_classes: Vec<Class> = Vec::new();
+                            ext_held.reserve_vec(&mut test_classes, cand_pairs.len(), s)?;
                             for (ti, &(u, g)) in cand_pairs.iter().enumerate() {
-                                let unsat = b_tax
-                                    .node_of(&test_classes[ti])
-                                    .is_some_and(|nid| Some(nid) == b_bot);
+                                let tc = Class::new(format!("{TEST_PREFIX}d{ti}"));
+                                let u_cls = node_core_rep[u].clone().unwrap();
+                                batch_ax.push(
+                                    K::SubClassOf(C::Class(tc.clone()), C::Class(u_cls)),
+                                    s,
+                                )?;
+                                batch_ax.push(
+                                    K::SubClassOf(
+                                        C::Class(tc.clone()),
+                                        det.defs[groups[g][0]].1.clone(),
+                                    ),
+                                    s,
+                                )?;
+                                ext_held.grow(tc.as_str().len(), s)?;
+                                test_classes.push(tc);
+                            }
+                            test_flags(batch_ax.as_slice(), &test_classes, &mut effort.runs)?
+                        };
+                        if let Some((flags, _held)) = result {
+                            for (ti, &(u, g)) in cand_pairs.iter().enumerate() {
+                                scan.step()?;
+                                let unsat = flags[ti];
                                 if unsat {
                                     let u_cls = node_core_rep[u].as_ref().unwrap();
                                     let dg = det.defs[groups[g][0]].0;
@@ -1497,7 +1980,6 @@ fn classify_inner<'m>(
                                     )?;
                                 }
                             }
-                            drop((b_live, b_tax, b_tax_held));
                         }
                     }
                 }
@@ -1701,6 +2183,33 @@ fn classify_inner<'m>(
                     }
                     if to_test.len() > MAX_BATCH_TESTS {
                         return Ok(None);
+                    }
+                    if let Some(core) = &core_live
+                        && let Some((flags, _held)) = core.run_core_queries(
+                            to_test.iter().map(|b| {
+                                if is_proxy {
+                                    (&[][..], b.as_slice())
+                                } else {
+                                    (b.as_slice(), &[][..])
+                                }
+                            }),
+                            None,
+                            session,
+                            retained,
+                            s,
+                            runs,
+                        )?
+                    {
+                        if !absorb_results(
+                            to_test,
+                            |i| flags.get(i).copied(),
+                            (&mut consistent_buckets, &mut out_held),
+                            (&mut pending, &mut pending_held),
+                            s,
+                        )? {
+                            return Ok(None);
+                        }
+                        continue;
                     }
                     let mut batch_ax = MeteredAxioms::new(meter);
                     let mut test_classes: Vec<Class> = Vec::new();
@@ -2378,7 +2887,18 @@ fn classify_inner<'m>(
                 let mut assemble_held = Held::new(meter);
                 let mut batch: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
                 let mut bucket_ax_est = 0usize;
-                let max_bucket_ax = if inv_work_prop.is_some() {
+                let max_batch_tests = if core_live.is_some() {
+                    CORE_BATCH_TESTS
+                } else {
+                    MAX_BATCH_TESTS
+                };
+                let max_bucket_ax = if core_live.is_some() {
+                    if inv_work_prop.is_some() {
+                        524_288usize
+                    } else {
+                        65_536usize
+                    }
+                } else if inv_work_prop.is_some() {
                     131_072usize
                 } else {
                     16_384usize
@@ -2394,6 +2914,7 @@ fn classify_inner<'m>(
                     let items = std::mem::take(queue);
                     let mut iter = items.into_iter();
                     for item in iter.by_ref() {
+                        scan.step()?;
                         if item.0.len() == 1
                             && item.1.len() == 1
                             && is_covered_clash(item.0[0], item.1[0], &covered_by_u)
@@ -2419,7 +2940,7 @@ fn classify_inner<'m>(
                             0
                         };
                         if !batch.is_empty()
-                            && (batch.len() >= MAX_BATCH_TESTS
+                            && (batch.len() >= max_batch_tests
                                 || bucket_ax_est + extra_a + extra_p > max_bucket_ax)
                         {
                             queue.push(item);
@@ -2474,149 +2995,148 @@ fn classify_inner<'m>(
                     }
                     break;
                 }
-                let mut a_map: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
-                let mut p_map: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
-                let mut a_list: Vec<Vec<usize>> = Vec::new();
-                let mut p_list: Vec<Vec<usize>> = Vec::new();
-                let mut pair_ids: Vec<(usize, usize)> = Vec::new();
-                assemble_held.reserve_vec(&mut pair_ids, batch.len(), s)?;
-                for (ab, pb) in &batch {
-                    let ai = match a_map.get(ab) {
-                        Some(&id) => id,
-                        None => {
-                            let id = a_list.len();
-                            assemble_held.grow(
-                                size_of::<(Vec<usize>, usize)>()
-                                    .saturating_mul(2)
-                                    .saturating_add(vec_bytes(ab).saturating_mul(2)),
-                                s,
-                            )?;
-                            assemble_held.push_vec(&mut a_list, ab.clone(), s)?;
-                            a_map.insert(ab.clone(), id);
-                            id
-                        }
-                    };
-                    let pi = match p_map.get(pb) {
-                        Some(&id) => id,
-                        None => {
-                            let id = p_list.len();
-                            assemble_held.grow(
-                                size_of::<(Vec<usize>, usize)>()
-                                    .saturating_mul(2)
-                                    .saturating_add(vec_bytes(pb).saturating_mul(2)),
-                                s,
-                            )?;
-                            assemble_held.push_vec(&mut p_list, pb.clone(), s)?;
-                            p_map.insert(pb.clone(), id);
-                            id
-                        }
-                    };
-                    pair_ids.push((ai, pi));
-                }
+                let fast = if let Some(core) = &core_live {
+                    core.run_core_queries(
+                        batch.iter().map(|(a, p)| (a.as_slice(), p.as_slice())),
+                        inv_work_prop.as_ref(),
+                        session,
+                        retained,
+                        s,
+                        &mut effort.runs,
+                    )?
+                } else {
+                    None
+                };
+                let (flags, _flags_held) = if let Some(result) = fast {
+                    result
+                } else {
+                    let mut a_map: FxHashMap<&[usize], usize> = FxHashMap::default();
+                    let mut p_map: FxHashMap<&[usize], usize> = FxHashMap::default();
+                    let mut a_list: Vec<&[usize]> = Vec::new();
+                    let mut p_list: Vec<&[usize]> = Vec::new();
+                    let mut pair_ids: Vec<(usize, usize)> = Vec::new();
+                    assemble_held.reserve_vec(&mut pair_ids, batch.len(), s)?;
+                    for (ab, pb) in &batch {
+                        scan.step()?;
+                        let ab_slice = ab.as_slice();
+                        let pb_slice = pb.as_slice();
+                        let ai = match a_map.get(ab_slice) {
+                            Some(&id) => id,
+                            None => {
+                                let id = a_list.len();
 
-                let mut batch_ax = MeteredAxioms::new(meter);
-                for (ai, ab) in a_list.iter().enumerate() {
-                    if ab.len() > 1 {
-                        let bc = Class::new(format!("{BUCKET_A_PREFIX}{ai}"));
-                        for &x in ab {
-                            batch_ax.push(
-                                K::SubClassOf(
-                                    C::Class(bc.clone()),
-                                    C::Class(node_core_rep[x].clone().unwrap()),
-                                ),
-                                s,
-                            )?;
+                                assemble_held.push_vec(&mut a_list, ab_slice, s)?;
+                                *assemble_held.map_entry(&mut a_map, ab_slice, s)? = id;
+                                id
+                            }
+                        };
+                        let pi = match p_map.get(pb_slice) {
+                            Some(&id) => id,
+                            None => {
+                                let id = p_list.len();
+
+                                assemble_held.push_vec(&mut p_list, pb_slice, s)?;
+                                *assemble_held.map_entry(&mut p_map, pb_slice, s)? = id;
+                                id
+                            }
+                        };
+                        pair_ids.push((ai, pi));
+                    }
+
+                    let mut batch_ax = MeteredAxioms::new(meter);
+                    for (ai, ab) in a_list.iter().enumerate() {
+                        if ab.len() > 1 {
+                            let bc = Class::new(format!("{BUCKET_A_PREFIX}{ai}"));
+                            for &x in *ab {
+                                scan.step()?;
+                                batch_ax.push(
+                                    K::SubClassOf(
+                                        C::Class(bc.clone()),
+                                        C::Class(node_core_rep[x].clone().unwrap()),
+                                    ),
+                                    s,
+                                )?;
+                            }
                         }
                     }
-                }
-                for (pi, pb) in p_list.iter().enumerate() {
-                    if pb.len() > 1 {
-                        let bc = Class::new(format!("{BUCKET_P_PREFIX}{pi}"));
-                        for &g in pb {
-                            let rhs = if inv_work_prop.is_some() {
-                                let C::ObjectSomeValuesFrom(_, filler) = det.defs[groups[g][0]].1
+                    for (pi, pb) in p_list.iter().enumerate() {
+                        if pb.len() > 1 {
+                            let bc = Class::new(format!("{BUCKET_P_PREFIX}{pi}"));
+                            for &g in *pb {
+                                scan.step()?;
+                                let rhs = if inv_work_prop.is_some() {
+                                    let C::ObjectSomeValuesFrom(_, filler) =
+                                        det.defs[groups[g][0]].1
+                                    else {
+                                        unreachable!()
+                                    };
+                                    filler.as_ref().clone()
+                                } else {
+                                    det.defs[groups[g][0]].1.clone()
+                                };
+                                batch_ax.push(K::SubClassOf(C::Class(bc.clone()), rhs), s)?;
+                            }
+                        }
+                    }
+                    let mut test_classes: Vec<Class> = Vec::new();
+                    round_held.reserve_vec(&mut test_classes, pair_ids.len(), s)?;
+                    for (ti, &(ai, pi)) in pair_ids.iter().enumerate() {
+                        scan.step()?;
+                        let tc = Class::new(format!("{TEST_PREFIX}p{ti}"));
+                        let a_cls = if a_list[ai].len() == 1 {
+                            node_core_rep[a_list[ai][0]].clone().unwrap()
+                        } else {
+                            Class::new(format!("{BUCKET_A_PREFIX}{ai}"))
+                        };
+                        let (ax1, ax2) = if let Some(inv_prop) = &inv_work_prop {
+                            let f_rhs = if p_list[pi].len() == 1 {
+                                let C::ObjectSomeValuesFrom(_, filler) =
+                                    det.defs[groups[p_list[pi][0]][0]].1
                                 else {
                                     unreachable!()
                                 };
                                 filler.as_ref().clone()
                             } else {
-                                det.defs[groups[g][0]].1.clone()
+                                C::Class(Class::new(format!("{BUCKET_P_PREFIX}{pi}")))
                             };
-                            batch_ax.push(K::SubClassOf(C::Class(bc.clone()), rhs), s)?;
-                        }
-                    }
-                }
-                let mut test_classes: Vec<Class> = Vec::new();
-                round_held.reserve_vec(&mut test_classes, pair_ids.len(), s)?;
-                for (ti, &(ai, pi)) in pair_ids.iter().enumerate() {
-                    let tc = Class::new(format!("{TEST_PREFIX}p{ti}"));
-                    let a_cls = if a_list[ai].len() == 1 {
-                        node_core_rep[a_list[ai][0]].clone().unwrap()
-                    } else {
-                        Class::new(format!("{BUCKET_A_PREFIX}{ai}"))
-                    };
-                    let (ax1, ax2) = if let Some(inv_prop) = &inv_work_prop {
-                        let f_rhs = if p_list[pi].len() == 1 {
-                            let C::ObjectSomeValuesFrom(_, filler) =
-                                det.defs[groups[p_list[pi][0]][0]].1
-                            else {
-                                unreachable!()
-                            };
-                            filler.as_ref().clone()
-                        } else {
-                            C::Class(Class::new(format!("{BUCKET_P_PREFIX}{pi}")))
-                        };
-                        (
-                            K::SubClassOf(C::Class(tc.clone()), f_rhs),
-                            K::SubClassOf(
-                                C::Class(tc.clone()),
-                                C::ObjectSomeValuesFrom(
-                                    inv_prop.clone(),
-                                    Box::new(C::Class(a_cls)),
+                            (
+                                K::SubClassOf(C::Class(tc.clone()), f_rhs),
+                                K::SubClassOf(
+                                    C::Class(tc.clone()),
+                                    C::ObjectSomeValuesFrom(
+                                        inv_prop.clone(),
+                                        Box::new(C::Class(a_cls)),
+                                    ),
                                 ),
-                            ),
-                        )
-                    } else {
-                        let p_rhs = if p_list[pi].len() == 1 {
-                            det.defs[groups[p_list[pi][0]][0]].1.clone()
+                            )
                         } else {
-                            C::Class(Class::new(format!("{BUCKET_P_PREFIX}{pi}")))
+                            let p_rhs = if p_list[pi].len() == 1 {
+                                det.defs[groups[p_list[pi][0]][0]].1.clone()
+                            } else {
+                                C::Class(Class::new(format!("{BUCKET_P_PREFIX}{pi}")))
+                            };
+                            (
+                                K::SubClassOf(C::Class(tc.clone()), C::Class(a_cls)),
+                                K::SubClassOf(C::Class(tc.clone()), p_rhs),
+                            )
                         };
-                        (
-                            K::SubClassOf(C::Class(tc.clone()), C::Class(a_cls)),
-                            K::SubClassOf(C::Class(tc.clone()), p_rhs),
-                        )
-                    };
-                    batch_ax.push(ax1, s)?;
-                    batch_ax.push(ax2, s)?;
-                    round_held.grow(tc.as_str().len(), s)?;
-                    test_classes.push(tc);
-                }
-                drop((
-                    seen_a,
-                    seen_p,
-                    seen_pair,
-                    a_map,
-                    p_map,
-                    a_list,
-                    p_list,
-                    pair_ids,
-                    assemble_held,
-                ));
-
-                let batch_run = test_batch(batch_ax.as_slice(), &mut effort.runs)?;
-                drop(batch_ax);
-                let Some((b_live, true, b_tax, b_tax_held, _, _)) = batch_run else {
-                    return Ok(None);
-                };
-
-                let b_bot = b_tax.node_of_iri(crate::vocab::OWL_NOTHING);
-                let mut unsat_items: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-                for (ti, (ab, pb)) in batch.into_iter().enumerate() {
-                    let Some(nid) = b_tax.node_of(&test_classes[ti]) else {
+                        batch_ax.push(ax1, s)?;
+                        batch_ax.push(ax2, s)?;
+                        round_held.grow(tc.as_str().len(), s)?;
+                        test_classes.push(tc);
+                    }
+                    let Some(result) =
+                        test_flags(batch_ax.as_slice(), &test_classes, &mut effort.runs)?
+                    else {
                         return Ok(None);
                     };
-                    let sat_ok = Some(nid) != b_bot;
+                    result
+                };
+                drop((seen_a, seen_p, seen_pair, assemble_held));
+                let mut unsat_items: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+                for (ti, (ab, pb)) in batch.into_iter().enumerate() {
+                    scan.step()?;
+                    let sat_ok = !flags[ti];
                     if sat_ok {
                         if sat_witnesses.len() < MAX_SAT_WITNESSES
                             && (ab.len() >= 4 || pb.len() >= 4 || sat_witnesses.len() < 64)
@@ -2629,25 +3149,29 @@ fn classify_inner<'m>(
                                     plus_rows.above[al].len(),
                                     s,
                                 )?;
-                                a_ancs.extend(plus_rows.above[al].iter().map(|&x| x as usize));
+                                for &x in &plus_rows.above[al] {
+                                    scan.step()?;
+                                    a_ancs.push(x as usize);
+                                }
                             }
-                            a_ancs.sort_unstable();
-                            a_ancs.dedup();
+                            scan.sort_unique(&mut a_ancs)?;
                             let mut g_ancs: Vec<usize> = Vec::new();
                             for &gl in &pb {
                                 phase3_held.push_vec(&mut g_ancs, gl, s)?;
                                 phase3_held.reserve_vec(&mut g_ancs, g_above[gl].len(), s)?;
-                                g_ancs.extend_from_slice(&g_above[gl]);
+                                for &x in &g_above[gl] {
+                                    scan.step()?;
+                                    g_ancs.push(x);
+                                }
                             }
-                            g_ancs.sort_unstable();
-                            g_ancs.dedup();
+                            scan.sort_unique(&mut g_ancs)?;
                             phase3_held.push_vec(&mut sat_witnesses, (a_ancs, g_ancs), s)?;
                         }
                     } else {
                         round_held.push_vec(&mut unsat_items, (ab, pb), s)?;
                     }
                 }
-                drop((b_live, b_tax, b_tax_held));
+
                 // Process singletons highest-in-DAG first (fewest ancestors first), then
                 // smallest non-singleton buckets first so maximal clashes are found and
                 // pruned before large buckets fragment.
@@ -2716,9 +3240,13 @@ fn classify_inner<'m>(
                         // inverse encoding the root is the filler bucket instead.
                         let ways = if pb.len() > 512 && inv_work_prop.is_none() {
                             4
-                        } else if ab.len() >= 32 && work.len() < 512 {
+                        } else if ab.len() >= 32
+                            && work.len() < if core_live.is_some() { 1024 } else { 512 }
+                        {
                             8
-                        } else if ab.len() >= 8 && work.len() < 1024 {
+                        } else if ab.len() >= 8
+                            && work.len() < if core_live.is_some() { 4096 } else { 1024 }
+                        {
                             4
                         } else {
                             2
@@ -2734,9 +3262,13 @@ fn classify_inner<'m>(
                         split_budget -= 1;
                         let ways = if pb.len() > 512 && inv_work_prop.is_none() {
                             4
-                        } else if pb.len() >= 32 && work.len() < 512 {
+                        } else if pb.len() >= 32
+                            && work.len() < if core_live.is_some() { 1024 } else { 512 }
+                        {
                             8
-                        } else if pb.len() >= 8 && work.len() < 1024 {
+                        } else if pb.len() >= 8
+                            && work.len() < if core_live.is_some() { 4096 } else { 1024 }
+                        {
                             4
                         } else {
                             2
@@ -3359,4 +3891,84 @@ fn extract_func_disj_sigs<'m>(
         v.dedup();
     }
     Ok((sigs, out_held))
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::super::tests::{class, classify, ontology};
+    use super::*;
+
+    #[test]
+    fn seeded_queries_isolate_equal_roots_and_release_their_grants() {
+        let axioms = ontology(
+            "SubClassOf(:A ObjectAllValuesFrom(:r :B))
+            DisjointClasses(:B :C)
+            SubClassOf(:Anchor ObjectSomeValuesFrom(:r owl:Thing))
+            SubClassOf(:Back ObjectSomeValuesFrom(ObjectInverseOf(:r) owl:Thing))",
+        );
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits {
+            threads: 2,
+            ..Limits::default()
+        };
+        let (_, sat) = classify(&rows, &limits);
+        assert!(core_sat_eligible(&sat));
+        let prop = rows
+            .iter()
+            .find_map(|row| match row {
+                K::SubClassOf(_, C::ObjectAllValuesFrom(p, _)) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        let r = core_role_of(&sat, prop).unwrap();
+        let meter = Meter::new(None);
+        let core = CoreIndex {
+            classes: vec![core_class_ex(&sat, &class("A"))],
+            proxies: vec![
+                (r, core_class_ex(&sat, &class("B")).unwrap()),
+                (r, core_class_ex(&sat, &class("C")).unwrap()),
+            ],
+            live: Live {
+                sat,
+                held: Held::new(&meter),
+            },
+            _held: Held::new(&meter),
+        };
+        let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+        let session = Session {
+            limits: &limits,
+            admitted: &admitted,
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        for inverse in [None, Some(prop.inverse())] {
+            let tests: [Clash<'_>; 2] = [(&[0], &[0]), (&[0], &[1])];
+            let (flags, held) = core
+                .run_core_queries(
+                    tests
+                        .into_iter()
+                        .cycle()
+                        .take(40)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    inverse.as_ref(),
+                    &session,
+                    0,
+                    &s,
+                    &mut 0,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(flags, [false, true].repeat(20));
+            assert_eq!(meter.mark(), vec_bytes(&flags));
+            drop((flags, held));
+            assert_eq!(meter.mark(), 0);
+        }
+    }
 }

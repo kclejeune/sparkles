@@ -5207,6 +5207,10 @@ impl<B: DynamicBudget> Drop for DynamicCredit<'_, B> {
 }
 
 impl Dynamic {
+    pub(super) fn empty_bytes() -> usize {
+        SHARDS * size_of::<Shard>() + 32 * size_of::<OnceLock<Box<[Slot]>>>()
+    }
+
     pub fn new(base: Ex) -> Dynamic {
         Dynamic {
             base,
@@ -5368,6 +5372,71 @@ impl Dynamic {
             };
             match step {
                 Step::Hit(e) | Step::Done(e) => return Some(e),
+                Step::Overflow => {
+                    if guard.held > 0 {
+                        let back = std::mem::take(&mut guard.held);
+                        guard.budget.credit(back);
+                    }
+                    guard.budget.on_overflow();
+                    return None;
+                }
+                Step::Need(needed) => {
+                    if !guard.budget.admit(needed) {
+                        return None;
+                    }
+                    guard.held += needed;
+                }
+            }
+        }
+    }
+
+    /// Allocates a fresh dynamic context ID with `core` without inserting it into the
+    /// deduplication shards, pre-admitting segment and payload bytes through `budget`
+    /// before allocating.
+    pub(super) fn alloc_unique_with_budget<B: DynamicBudget>(
+        &self,
+        core: &[Ex],
+        budget: &mut B,
+    ) -> Option<Ex> {
+        debug_assert!(core.is_sorted());
+        let Some(entry_bytes) = std::mem::size_of_val(core)
+            .checked_add(64)
+            .and_then(|n| n.checked_add(std::mem::size_of::<Ctx>()))
+        else {
+            budget.on_overflow();
+            return None;
+        };
+        let mut guard = DynamicCredit { held: 0, budget };
+        loop {
+            enum Step {
+                Done(Ex),
+                Need(usize),
+                Overflow,
+            }
+            let step = {
+                let _alloc = self.alloc_lock.lock();
+                let next_off = self.next.load(Ordering::Relaxed);
+                let id_ok = self.base.checked_add(next_off);
+                let seg_bytes = self.next_seg_bytes(next_off as usize);
+                match (id_ok, seg_bytes.and_then(|s| entry_bytes.checked_add(s))) {
+                    (Some(e), Some(total)) if total <= guard.held => {
+                        let actual_off = self.next.fetch_add(1, Ordering::Relaxed);
+                        debug_assert_eq!(actual_off, next_off);
+                        let (slot, seg_grown) = self.slot_with_delta(e);
+                        let b: Box<[Ex]> = core.into();
+                        assert!(slot.core.set(b).is_ok());
+                        let actual_used = entry_bytes + seg_grown;
+                        debug_assert!(actual_used <= guard.held);
+                        self.bytes.fetch_add(actual_used, Ordering::Relaxed);
+                        guard.held -= actual_used;
+                        Step::Done(e)
+                    }
+                    (Some(_), Some(total)) => Step::Need(total - guard.held),
+                    _ => Step::Overflow,
+                }
+            };
+            match step {
+                Step::Done(e) => return Some(e),
                 Step::Overflow => {
                     if guard.held > 0 {
                         let back = std::mem::take(&mut guard.held);
