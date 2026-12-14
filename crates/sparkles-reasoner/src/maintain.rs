@@ -702,7 +702,7 @@ impl Kept {
         let gen_plan = if Arc::ptr_eq(&gen_source, budget) {
             None
         } else {
-            let bytes = set_bytes(&self.generalized);
+            let bytes = self.generalized_held.bytes();
             if bytes != 0
                 && gen_source.parent().is_some()
                 && budget.parent().is_some()
@@ -799,8 +799,9 @@ pub(crate) struct Previous {
     pub source: &'static str,
     /// the generalized facts as the dataset keeps them, when read from it
     pub saved: Option<Arc<SavedMeta>>,
-    /// the charge of the changes and the generalized facts
-    pub held: Held,
+    /// The table can outlive the input changes through publication.
+    pub generalized_held: Held,
+    _changes_held: Held,
     /// rollback receipt when the closure was taken from an in-memory [`Cache`]
     pub prior_receipt: Option<PriorCacheReceipt>,
 }
@@ -969,6 +970,36 @@ fn set_bytes(s: &FxHashSet<Triple>) -> usize {
     table_bytes(s.capacity(), size_of::<Triple>())
 }
 
+/// Keep the old table charged until its replacement is live. Deletions can
+/// lower the reported capacity without releasing any of its buckets.
+pub(crate) fn insert_generalized(
+    set: &mut FxHashSet<Triple>,
+    held: &mut Held,
+    t: Triple,
+) -> Result<bool, BudgetFailure> {
+    if set.len() < set.capacity() {
+        return Ok(set.insert(t));
+    }
+    if set.contains(&t) {
+        return Ok(false);
+    }
+    let needed = set
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+    let bytes = table_bytes(table_capacity(needed), size_of::<Triple>());
+    let next = Held::try_new_exact(held.budget(), bytes)?;
+    // An implicit resize after deletions can double the physical table.
+    // Build at the admitted capacity even when the old table has tombstones.
+    let mut fresh = FxHashSet::with_capacity_and_hasher(needed, Default::default());
+    fresh.extend(set.drain());
+    fresh.insert(t);
+    *set = fresh;
+    *held = next;
+    debug_assert_eq!(held.bytes(), set_bytes(set));
+    Ok(true)
+}
+
 impl Changes {
     fn heap_bytes(&self) -> usize {
         (self.base_added.capacity()
@@ -1043,7 +1074,7 @@ pub(crate) fn previous(
         // The working copy drops before this guard on every error, including
         // any temporary reference it holds to the original base tier.
         let mut guard = crate::CacheRestoreGuard::new(cache);
-        let (mut closure, mut witnesses, mut generalized, mut held, saved) =
+        let (mut closure, mut witnesses, mut generalized_held, mut generalized, saved) =
             if preserve_cache_on_mismatch {
                 let k = &mut guard.receipt.insert(PriorCacheReceipt(taken)).0.kept;
                 let closure = k.closure.try_copy_for_update(budget, opts)?;
@@ -1065,14 +1096,14 @@ pub(crate) fn previous(
                     .as_ref()
                     .map(|w| w.try_clone_with_budget(budget))
                     .transpose()?;
-                (closure, witnesses, generalized, held, k.saved.clone())
+                (closure, witnesses, held, generalized, k.saved.clone())
             } else {
                 let k = taken.kept;
                 (
                     k.closure,
                     k.witnesses,
-                    k.generalized,
                     k.generalized_held,
+                    k.generalized,
                     k.saved,
                 )
             };
@@ -1083,9 +1114,9 @@ pub(crate) fn previous(
             w.remap(&moved);
         }
         let old_lookups = closure.set_inputs(snap.clone(), run_ids)?;
-        remap_set(&mut generalized, &moved, &mut held)?;
-        held.try_set(set_bytes(&generalized))?;
-        let changes = raw.resolve(&closure.terms, snap, &ids, &mut held)?;
+        remap_set(&mut generalized, &moved, &mut generalized_held)?;
+        let mut changes_held = Held::new(budget);
+        let changes = raw.resolve(&closure.terms, snap, &ids, &mut changes_held)?;
         // the remembered lookups follow the changes: with one input graph they take them
         // in, and with several the answers they touch are dropped
         if let Some(mut l) = old_lookups {
@@ -1116,7 +1147,8 @@ pub(crate) fn previous(
             changes,
             source: "memory",
             saved,
-            held,
+            generalized_held,
+            _changes_held: changes_held,
             prior_receipt: guard.receipt.take(),
         });
     }
@@ -1144,17 +1176,17 @@ pub(crate) fn previous(
     let raw = raw
         .map_err(|reason| Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }))?;
     let terms = Terms::new_in(snap.clone(), budget)?;
-    let mut held = Held::new(budget);
-    let changes = raw.resolve(&terms, snap, &ids, &mut held)?;
-    held.try_grow(table_bytes(table_capacity(keys.len()), size_of::<Triple>()))?;
-    let generalized: FxHashSet<Triple> = keys
-        .iter()
-        .map(|k| {
-            let id = |b: &[u8]| terms.try_id_for_key(b);
-            Ok([id(&k[0])?, id(&k[1])?, id(&k[2])?])
-        })
-        .collect::<Result<_, BudgetFailure>>()?;
-    held.set(changes.heap_bytes() + set_bytes(&generalized))?;
+    let mut changes_held = Held::new(budget);
+    let changes = raw.resolve(&terms, snap, &ids, &mut changes_held)?;
+    let generalized_held = Held::try_new_exact(
+        budget,
+        table_bytes(table_capacity(keys.len()), size_of::<Triple>()),
+    )?;
+    let mut generalized = FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
+    for k in &keys {
+        let id = |b: &[u8]| terms.try_id_for_key(b);
+        generalized.insert([id(&k[0])?, id(&k[1])?, id(&k[2])?]);
+    }
     budget.check()?;
     let closure = reconstruct(snap, terms, &changes, &generalized, run_ids, budget)?;
     Ok(Previous {
@@ -1164,13 +1196,14 @@ pub(crate) fn previous(
         changes,
         source: "store",
         saved: Some(Arc::new(meta)),
-        held,
+        generalized_held,
+        _changes_held: changes_held,
         prior_receipt: None,
     })
 }
 
-/// Replace ids that moved in `s`. The rebuilt set is charged to `held` before it is
-/// built, beside the old one, and released once the old one is dropped.
+/// Rebuild the set beside the original. Transfer the replacement charge
+/// to the caller after the old table has been freed.
 fn remap_set(
     s: &mut FxHashSet<Triple>,
     moved: &FxHashMap<u64, u64>,
@@ -1180,10 +1213,10 @@ fn remap_set(
         return Ok(());
     }
     let bytes = table_bytes(table_capacity(s.len()), size_of::<Triple>());
-    held.try_grow(bytes)?;
+    let next = Held::try_new_exact(held.budget(), bytes)?;
     let m = |x: u64| moved.get(&x).copied().unwrap_or(x);
     *s = s.iter().map(|t| [m(t[0]), m(t[1]), m(t[2])]).collect();
-    held.shrink(bytes);
+    *held = next;
     Ok(())
 }
 
@@ -1790,6 +1823,7 @@ pub(crate) fn keep(
     mut closure: Closure,
     mut witnesses: Option<Witnesses>,
     mut generalized: FxHashSet<Triple>,
+    generalized_held: &mut Held,
     stored: &FxHashMap<u64, Id>,
     saved: Option<SavedMeta>,
 ) -> anyhow::Result<bool> {
@@ -1831,9 +1865,7 @@ pub(crate) fn keep(
     {
         closure.put_lookups(l);
     }
-    let mut held = Held::new(&budget);
-    remap_set(&mut generalized, &moved, &mut held)?;
-    drop(held);
+    remap_set(&mut generalized, &moved, generalized_held)?;
     closure.try_settle()?;
     budget.check_peak()?;
     closure.compact_if_needed(true)?;
@@ -1874,7 +1906,7 @@ pub(crate) fn keep(
         },
         None => None,
     };
-    let gen_bytes = set_bytes(&generalized);
+    let gen_bytes = generalized_held.bytes();
     let Some(total) = closure_plan
         .total
         .checked_add(witness_plan.unwrap_or(0))

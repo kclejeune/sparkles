@@ -182,6 +182,132 @@ fn corrupt_saved_files_are_refused() {
 }
 
 #[test]
+fn generalized_growth_admits_both_tables_before_inserting() {
+    let old = table_bytes(table_capacity(3), size_of::<Triple>());
+    let new = table_bytes(table_capacity(4), size_of::<Triple>());
+    let budget = Budget::new(Some(old + new));
+    let mut held = Held::try_new_exact(&budget, old).unwrap();
+    let mut set = FxHashSet::with_capacity_and_hasher(3, Default::default());
+    set.extend((0..3).map(|i| [i, 1, 2]));
+    assert_eq!(set.len(), set.capacity());
+    let last = Held::try_new_exact(&budget, 1).unwrap();
+    assert!(!insert_generalized(&mut set, &mut held, [0, 1, 2]).unwrap());
+    assert!(insert_generalized(&mut set, &mut held, [3, 1, 2]).is_err());
+    assert_eq!(set.len(), 3);
+    assert_eq!(set_bytes(&set), old);
+    assert_eq!(budget.used(), old + 1);
+    drop(last);
+    assert!(insert_generalized(&mut set, &mut held, [3, 1, 2]).unwrap());
+    assert_eq!(budget.peak(), old + new);
+    assert_eq!(set_bytes(&set), new);
+    assert_eq!(held.bytes(), new);
+    drop((set, held));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn generalized_growth_after_deletion_keeps_the_physical_charge() {
+    let bytes = table_bytes(table_capacity(56), size_of::<Triple>());
+    let budget = Budget::new(Some(2 * bytes));
+    let mut held = Held::try_new_exact(&budget, bytes).unwrap();
+    let mut set = FxHashSet::with_capacity_and_hasher(56, Default::default());
+    // Fill one probe sequence so removing its first key leaves a tombstone.
+    use std::hash::BuildHasher;
+    set.extend(
+        (0_u64..100_000)
+            .map(|i| [i, 1, 2])
+            .filter(|t| rustc_hash::FxBuildHasher.hash_one(t) & 63 == 0)
+            .take(56),
+    );
+    assert_eq!(set.len(), 56);
+    let removed = *set.iter().next().unwrap();
+    assert!(set.remove(&removed));
+    assert_eq!(set.capacity(), 55);
+    assert!(insert_generalized(&mut set, &mut held, [100_000, 1, 2]).unwrap());
+    assert!(!set.contains(&removed));
+    assert_eq!(set.len(), 56);
+    assert_eq!(set_bytes(&set), bytes);
+    assert_eq!(held.bytes(), bytes);
+    assert_eq!(budget.peak(), 2 * bytes);
+}
+
+#[test]
+fn generalized_work_credit_survives_until_finish_or_rollback() {
+    let store = delta_store();
+    run(&store, "INSERT DATA { <urn:s> <urn:p> 1, 2, 3 }");
+    let profile = crate::Profile::Rules("[g: (?x <urn:p> ?v) -> (?v <urn:mark> <urn:yes>)]".into());
+    let extras = crate::Extras::default();
+    let cache = Cache::default();
+    let opts = crate::ReasonOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        ..Default::default()
+    };
+    let mut inc = crate::Incremental {
+        since: None,
+        cache: Some(&cache),
+    };
+    let since = crate::materialize_incremental(&store, &profile, &extras, inc, &opts)
+        .unwrap()
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    inc.since = Some(since);
+    run(&store, "INSERT DATA { <urn:s> <urn:p> 4 }");
+    let budget = Budget::new(Some(8 << 20));
+    crate::with_permit(&opts, |exec| {
+        let mut laps = crate::Laps::new(std::time::Instant::now());
+        let (mut txn, raw, resolved, _) =
+            crate::lock_with_changes(&store, inc, &opts, &budget, None, &mut laps)?;
+        let snap = txn.base().clone();
+        let mut guard = crate::CacheRestoreGuard::new(inc.cache);
+        let (done, _) = crate::update_closure(
+            exec,
+            &store,
+            &mut txn,
+            &snap,
+            &profile,
+            &extras,
+            since,
+            crate::rules_digest(&profile, &extras),
+            &resolved,
+            inc,
+            raw.unwrap(),
+            &[],
+            &opts,
+            &Default::default(),
+            &mut laps,
+            &mut Default::default(),
+            &mut guard.receipt,
+        )?;
+        assert!(guard.receipt.is_some());
+        assert_eq!(done.generalized.len(), 4);
+        let held = &done.generalized_held;
+        assert!(Arc::ptr_eq(held.budget(), &budget));
+        assert_eq!(held.bytes(), set_bytes(&done.generalized));
+        // Pre-commit preparation can exhaust the remaining budget. Only
+        // dropping the table and then its owner makes those bytes available.
+        let bytes = held.bytes();
+        let fill = Held::try_new_exact(&budget, budget.available())?;
+        drop(done.generalized);
+        assert_eq!(budget.available(), 0);
+        drop(done.generalized_held);
+        assert_eq!(budget.available(), bytes);
+        drop(fill);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(budget.used(), 0);
+    assert_eq!(cache.kept(), Some((3, since)));
+    let report = crate::materialize_incremental(&store, &profile, &extras, inc, &opts).unwrap();
+    assert_eq!(report.method, crate::Method::Incremental);
+    let slot = cache.kept.lock();
+    let kept = slot.kept.as_ref().unwrap();
+    assert_eq!(kept.generalized.len(), 4);
+    assert_eq!(kept.generalized_held.bytes(), set_bytes(&kept.generalized));
+}
+
+#[test]
 fn rollback_refusal_preserves_the_admitted_cache_and_returns_work_credit() {
     use sparkles_core::sparql::pool::QueryPool;
 

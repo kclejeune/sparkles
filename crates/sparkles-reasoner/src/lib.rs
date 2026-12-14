@@ -3381,13 +3381,13 @@ fn materialize_admitted(
             rule_groups: groups,
             rules,
             iterations,
+            generalized_held: Held::new(&budget),
             budget,
             base_scans,
             threads,
             closure: state.map(|s| ClosureState::ShaclAf(Box::new(s), terms)),
             witnesses: None,
             generalized: FxHashSet::default(),
-            generalized_held: None,
             generalized_saved: None,
             written: w,
             warnings,
@@ -3613,7 +3613,7 @@ fn materialize_admitted(
                 closure: Some(closure),
                 witnesses,
                 generalized,
-                generalized_held: Some(generalized_held),
+                generalized_held,
                 generalized_saved: None,
                 written: w,
                 warnings,
@@ -4202,7 +4202,7 @@ struct Done {
     threads: usize,
     generalized: FxHashSet<[u64; 3]>,
     /// budget guard for `generalized`
-    generalized_held: Option<Held>,
+    generalized_held: Held,
     /// the saved generalized facts the run started from, and its changes to them
     generalized_saved: Option<(Arc<maintain::SavedMeta>, maintain::GeneralizedChanges)>,
     written: Written,
@@ -4753,6 +4753,7 @@ fn finish(
                 closure,
                 done.witnesses,
                 done.generalized,
+                &mut done.generalized_held,
                 &done.written.stored,
                 saved,
             ) {
@@ -4764,7 +4765,6 @@ fn finish(
     if !kept && let Some(c) = inc.cache {
         c.clear();
     }
-    drop(done.generalized_held.take());
     laps.lap("keep");
     let report = ReasonReport {
         profile: profile.name().to_string(),
@@ -5621,7 +5621,6 @@ fn update_closure(
     laps.lap("closure");
     let mut closure = prev.closure;
     let mut ch = prev.changes;
-    let _prev_held = prev.held;
     // the input graphs now, the closure's base tier, whose scans the run reports
     let Some(base) = closure.graph.base_arc() else {
         anyhow::bail!("a closure without a base tier");
@@ -5711,6 +5710,7 @@ fn update_closure(
         laps.lap("update");
         let mut base_scans = base.scans();
         drop(base);
+        let mut generalized_held = prev.generalized_held;
         let mut generalized = prev.generalized;
         let mut gen_changes = maintain::GeneralizedChanges::default();
         for t in &up.deleted {
@@ -5727,7 +5727,7 @@ fn update_closure(
             if !closure.explicit_held(t)
                 && !closure.terms.valid(t)
                 && !ir::lower::is_key(t[1])
-                && generalized.insert(*t)
+                && maintain::insert_generalized(&mut generalized, &mut generalized_held, *t)?
             {
                 gen_changes.added.push(*t);
             }
@@ -5849,7 +5849,7 @@ fn update_closure(
                 witnesses,
                 generalized_saved: prev.saved.map(|m| (m, gen_changes)),
                 generalized,
-                generalized_held: None,
+                generalized_held,
                 written,
                 rules: compiled.len(),
                 iterations: up.iterations,

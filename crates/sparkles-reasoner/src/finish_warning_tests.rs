@@ -86,7 +86,7 @@ fn invoke_finish(
             base_scans: 0,
             threads: 1,
             generalized: FxHashSet::default(),
-            generalized_held: None,
+            generalized_held: Held::new(budget),
             generalized_saved: None,
             written: Written {
                 added: 1,
