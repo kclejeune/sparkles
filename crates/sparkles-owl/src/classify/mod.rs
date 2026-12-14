@@ -5419,6 +5419,9 @@ fn interchangeable<'a>(
     interchangeable_scan(axioms, held, limits, &mut RouteShapes::default())
 }
 
+const PRE_DL_BOUNDS_AXIOMS: usize = 512;
+const PRE_DL_BOUNDS_NON_HORN: usize = 8;
+
 #[derive(Default, Clone, Copy)]
 struct RouteShapes {
     palette: bool,
@@ -5430,6 +5433,41 @@ struct RouteShapes {
     has_swrl: bool,
     def_projection_candidates: usize,
     pure_complements: usize,
+    non_horn_triggers: usize,
+}
+
+fn may_be_non_horn(k: &AxiomKind) -> bool {
+    !matches!(
+        k,
+        AxiomKind::Declaration(_)
+            | AxiomKind::AnnotationAssertion { .. }
+            | AxiomKind::SubAnnotationPropertyOf(_, _)
+            | AxiomKind::AnnotationPropertyDomain(_, _)
+            | AxiomKind::AnnotationPropertyRange(_, _)
+            | AxiomKind::SubClassOf(ClassExpression::Class(_), ClassExpression::Class(_))
+            | AxiomKind::ClassAssertion(ClassExpression::Class(_), _)
+            | AxiomKind::ObjectPropertyAssertion(..)
+            | AxiomKind::NegativeObjectPropertyAssertion(..)
+            | AxiomKind::DataPropertyAssertion(..)
+            | AxiomKind::NegativeDataPropertyAssertion(..)
+            | AxiomKind::SubObjectPropertyOf(..)
+            | AxiomKind::SubDataPropertyOf(..)
+            | AxiomKind::EquivalentObjectProperties(_)
+            | AxiomKind::EquivalentDataProperties(_)
+            | AxiomKind::DisjointObjectProperties(_)
+            | AxiomKind::DisjointDataProperties(_)
+            | AxiomKind::InverseObjectProperties(..)
+            | AxiomKind::FunctionalObjectProperty(_)
+            | AxiomKind::InverseFunctionalObjectProperty(_)
+            | AxiomKind::ReflexiveObjectProperty(_)
+            | AxiomKind::IrreflexiveObjectProperty(_)
+            | AxiomKind::SymmetricObjectProperty(_)
+            | AxiomKind::AsymmetricObjectProperty(_)
+            | AxiomKind::TransitiveObjectProperty(_)
+            | AxiomKind::FunctionalDataProperty(_)
+            | AxiomKind::SameIndividual(_)
+            | AxiomKind::DifferentIndividuals(_)
+    )
 }
 
 fn interchangeable_scan<'a>(
@@ -5456,6 +5494,7 @@ fn interchangeable_scan<'a>(
         return Ok((None, 0));
     }
     let mut n = 0usize;
+    let mut horn_poll_steps = 0usize;
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
@@ -5463,6 +5502,21 @@ fn interchangeable_scan<'a>(
         shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
         shapes.def_projection_candidates += usize::from(definition_projection::trigger(k));
         shapes.pure_complements += usize::from(bounds::complement::is_pure_complement_def(k));
+        if !limits.partial
+            && !limits.el_only
+            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
+            && shapes.non_horn_triggers < PRE_DL_BOUNDS_NON_HORN
+            && may_be_non_horn(k)
+            && !dl::is_horn_polled(k, &mut || {
+                horn_poll_steps += 1;
+                if horn_poll_steps.is_multiple_of(POLL_AXIOMS) {
+                    poll(limits)?;
+                }
+                Ok(())
+            })?
+        {
+            shapes.non_horn_triggers += 1;
+        }
         shapes.island |= locality::trigger(k);
         shapes.named_assertions += usize::from(matches!(
             k,
@@ -5787,6 +5841,10 @@ fn threads_of(limits: &Limits) -> usize {
 
 /// The classes below which a parallel step over classes or nodes runs on one thread.
 pub(crate) const MIN_CLASSES: usize = 1024;
+/// Minimum reaching classes before Phase 3 conditional worlds fan out across worker
+/// threads. Each world runs a full conditional saturation, so even small nominal
+/// ontologies benefit from parallelizing at a much lower threshold than [`MIN_CLASSES`].
+const MIN_WORLD_CLASSES: usize = 16;
 /// The axioms below which a parallel step over axioms runs on one thread, more than
 /// [`MIN_CLASSES`] since an axiom costs less than a class's step (roadmap item 709).
 // Tests keep the smaller chunks so that their few thousand axioms still split across
@@ -10908,6 +10966,80 @@ impl Saturation {
                 }
             }
         }
+        // Large non-Horn ontologies frequently blow up Tier D conclusion/memory budgets
+        // before falling back to bounds certification. Try certified Horn bounds + tableau
+        // directly before Tier D when default budgets are active and no kept incremental
+        // state is being reused; any decline resets cleanly and falls through to Tier D.
+        let mut bounds_effort = bounds::Effort::default();
+        let mut tried_pre_bounds = false;
+        if !shapes.has_swrl
+            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
+            && shapes.non_horn_triggers >= PRE_DL_BOUNDS_NON_HORN
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && changes.is_none()
+            && !self.reused
+            && !self.incremental_intent
+            && self.partial.is_none()
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none()
+        {
+            tried_pre_bounds = true;
+            let now = Instant::now();
+            let default_cap = call_peak.max(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING));
+            let bounded = Limits {
+                deadline: limits
+                    .deadline
+                    .map(|d| now + d.saturating_duration_since(now) / 2),
+                max_memory: limits.max_memory.or(Some(default_cap)),
+                ..limits.clone()
+            };
+            let session = certified::Session {
+                limits: &bounded,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = bounds::classify(self, axioms, &session, 0, true, &mut bounds_effort);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.bounds_certified = true;
+                    stats.bounds_runs = bounds_effort.runs;
+                    stats.bounds_settled = bounds_effort.settled;
+                    stats.bounds_guarded = bounds_effort.guarded;
+                    stats.bounds_split = bounds_effort.split;
+                    stats.bounds_tableau = bounds_effort.tableau;
+                    stats.horn_deferred |= session.defer.get();
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    stats.shape_runs = shape_effort.runs;
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    stats.abox_work = abox_effort.planning;
+                    stats.abox_discarded_dl_work = abox_effort.discarded;
+                    stats.hybrid_work = hybrid_work;
+                    stats.hybrid_evidence = hybrid_evidence;
+                    return Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                    self.kept = None;
+                    self.reset_empty();
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let pre_attempt_peak = call_peak;
         let mut r = self.run_attempt(
             axioms,
@@ -11134,6 +11266,85 @@ impl Saturation {
             #[cfg(test)]
             retry_res?;
             per_holder_over = Some(over_used);
+        }
+        // If Tier D hit its work/memory budget on a default-budget run that skipped the
+        // pre-DL bounds fast path (e.g. a smaller ontology with <512 axioms or <8 non-Horn
+        // triggers), try certified bounds before paying the counting/rooted/Horn retry chain.
+        if !tried_pre_bounds
+            && let Err(Error::Memory { used: dl_used, .. }) = r
+            && self.dl_tried
+            && !limits.el_only
+            && !self.partial_over
+            && !self.numeric_halt
+            && self.dl_worked.load(Ordering::Relaxed)
+            && with_taxonomy
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && self.partial.is_none()
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none()
+        {
+            self.kept = None;
+            self.reset_empty();
+            let now = Instant::now();
+            let default_cap = call_peak
+                .max(dl_used)
+                .max(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING));
+            let bounded = Limits {
+                deadline: limits
+                    .deadline
+                    .map(|d| now + d.saturating_duration_since(now) / 2),
+                max_memory: limits.max_memory.or(Some(default_cap)),
+                ..limits.clone()
+            };
+            let session = certified::Session {
+                limits: &bounded,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = bounds::classify(self, axioms, &session, 0, true, &mut bounds_effort);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.dl_over_budget = true;
+                    stats.dl_attempt_over = self.dl_attempt;
+                    stats.bounds_certified = true;
+                    stats.bounds_runs = bounds_effort.runs;
+                    stats.bounds_settled = bounds_effort.settled;
+                    stats.bounds_guarded = bounds_effort.guarded;
+                    stats.bounds_split = bounds_effort.split;
+                    stats.bounds_tableau = bounds_effort.tableau;
+                    stats.horn_deferred |= session.defer.get();
+                    stats.peak_memory = stats.peak_memory.max(call_peak).max(dl_used);
+                    stats.shape_runs = shape_effort.runs;
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    stats.abox_work = abox_effort.planning;
+                    stats.abox_discarded_dl_work = abox_effort.discarded;
+                    stats.hybrid_work = hybrid_work;
+                    stats.hybrid_evidence = hybrid_evidence;
+                    return Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                    self.kept = None;
+                    self.reset_empty();
+                    // Restore `dl_tried` / `dl_worked` so the existing fallback chain still runs.
+                    self.dl_tried = true;
+                    self.dl_worked.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
         }
         let mut counting_over = None;
         if let Err(Error::Memory { used: counted, .. }) = r
@@ -11409,7 +11620,6 @@ impl Saturation {
         // An answer of a fallback that left axioms out can still be settled in full by
         // Horn bounds of the ontology. The fallback's answer stays the run's when the
         // bounds decline, pass a memory budget or meet the deadline.
-        let mut bounds_effort = bounds::Effort::default();
         if (per_holder_over.is_some()
             || counting_over.is_some()
             || rooted_over.is_some()
@@ -19890,7 +20100,7 @@ impl Saturation {
                         let classes_ref = classes.as_ref().expect("reaching classes");
                         let bound = |delta: isize| budget.tell(delta);
                         let mut chunks: Vec<(FoundWorldChunk<'_, '_>, Option<index::Halt>)> =
-                            par_map(classes_ref, threads, MIN_CLASSES, |_offset, chunk| {
+                            par_map(classes_ref, threads, MIN_WORLD_CLASSES, |_offset, chunk| {
                                 #[cfg(test)]
                                 let _probe_guard = el_test_hooks::install_probe(test_probe.clone());
                                 let mut out = FoundWorldChunk {
@@ -20237,136 +20447,136 @@ impl Saturation {
                             )
                         });
                         let bound = |delta: isize| budget.tell(delta);
-                        let found = par_map(classes_ref, threads, MIN_CLASSES, |_offset, chunk| {
-                            #[cfg(test)]
-                            let _probe_guard = el_test_hooks::install_probe(test_probe.clone());
-                            #[cfg(test)]
-                            let mixed_worker = mixed_test
-                                .as_ref()
-                                .map(|test| test.worker(_offset, chunk, &budget));
-                            #[cfg(test)]
-                            let _row_worker =
-                                row_test.as_deref().map(|test| test.worker(_offset, chunk));
-                            let mut out = FoundWorldChunk {
-                                rows: Vec::new(),
-                                deps: Vec::new(),
-                                deps_debit: OptionalDebit::new(&budget, 0),
-                                debit: FoundWorldDebit {
-                                    budget: &budget,
-                                    outstanding: 0,
-                                    rows_cap_bytes: 0,
-                                },
-                            };
-                            for &d in chunk {
-                                if dep_budget.is_some()
-                                    && !el_track_active.load(Ordering::Relaxed)
-                                    && !out.deps.is_empty()
-                                {
-                                    out.clear_deps();
-                                }
+                        let found =
+                            par_map(classes_ref, threads, MIN_WORLD_CLASSES, |_offset, chunk| {
                                 #[cfg(test)]
-                                if let Some(test) = row_test.as_deref() {
-                                    test.before_world(_offset, out.rows.len())?;
-                                }
+                                let _probe_guard = el_test_hooks::install_probe(test_probe.clone());
                                 #[cfg(test)]
-                                if let Some(worker) = &mixed_worker {
-                                    worker.before_world(out.rows.len())?;
-                                }
-                                let w = world::World::new_with_budget(
-                                    &ix,
-                                    &self.ctx,
-                                    dynamic.as_ref(),
-                                    &universal,
-                                    &real,
-                                    &bound,
-                                    &budget,
-                                );
-                                let (row, mut dep) =
-                                    w.classify_with_dep(d, dep_budget, Some(&budget))?;
-                                if dep_budget.is_some() && !el_track_active.load(Ordering::Relaxed)
-                                {
-                                    drop(dep.take());
-                                    if !out.deps.is_empty() {
+                                let mixed_worker = mixed_test
+                                    .as_ref()
+                                    .map(|test| test.worker(_offset, chunk, &budget));
+                                #[cfg(test)]
+                                let _row_worker =
+                                    row_test.as_deref().map(|test| test.worker(_offset, chunk));
+                                let mut out = FoundWorldChunk {
+                                    rows: Vec::new(),
+                                    deps: Vec::new(),
+                                    deps_debit: OptionalDebit::new(&budget, 0),
+                                    debit: FoundWorldDebit {
+                                        budget: &budget,
+                                        outstanding: 0,
+                                        rows_cap_bytes: 0,
+                                    },
+                                };
+                                for &d in chunk {
+                                    if dep_budget.is_some()
+                                        && !el_track_active.load(Ordering::Relaxed)
+                                        && !out.deps.is_empty()
+                                    {
                                         out.clear_deps();
                                     }
-                                }
-                                #[cfg(test)]
-                                if let Some(worker) = &mixed_worker {
-                                    worker.after_world(
-                                        d,
-                                        row.debit.as_ref().map_or(0, |x| x.bytes),
-                                    )?;
-                                }
-                                #[cfg(test)]
-                                let row_subs_bytes =
-                                    row.debit.as_ref().map_or(0, |x| x.bytes.max(0) as usize);
-                                #[cfg(test)]
-                                let row_dep_bytes = dep.as_ref().map_or(0, |x| x.dep.heap_bytes());
-                                #[cfg(test)]
-                                let old_rows_cap_bytes = out.debit.rows_cap_bytes;
-                                #[cfg(test)]
-                                let next_grow_bytes = out.next_rows_grow_bytes(chunk.len());
-                                #[cfg(test)]
-                                if let Some(test) = row_test.as_deref() {
-                                    test.before_report(
+                                    #[cfg(test)]
+                                    if let Some(test) = row_test.as_deref() {
+                                        test.before_world(_offset, out.rows.len())?;
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(worker) = &mixed_worker {
+                                        worker.before_world(out.rows.len())?;
+                                    }
+                                    let w = world::World::new_with_budget(
+                                        &ix,
+                                        &self.ctx,
+                                        dynamic.as_ref(),
+                                        &universal,
+                                        &real,
+                                        &bound,
                                         &budget,
-                                        _offset,
-                                        d,
-                                        &row.found,
-                                        row_dep_bytes,
-                                        out.deps.capacity().saturating_mul(std::mem::size_of::<(
-                                            Ex,
-                                            world::WorldDep,
-                                        )>(
-                                        )),
-                                        row_subs_bytes,
-                                        next_grow_bytes,
                                     );
-                                }
-                                #[cfg(test)]
-                                let push_res = out.push_row_observed(
-                                    d,
-                                    row,
-                                    chunk.len(),
-                                    row_test.as_deref(),
-                                    mixed_worker.as_ref(),
-                                );
-                                #[cfg(not(test))]
-                                let push_res = out.push_row(d, row, chunk.len());
-                                if let Err(h) = push_res {
-                                    drop(dep);
-                                    return Err(h);
-                                }
-                                if let Some(dep) = dep {
-                                    out.push_dep(d, dep, chunk.len(), &el_track_active)?;
-                                }
-                                #[cfg(test)]
-                                let net_row_delta = (out.debit.rows_cap_bytes - old_rows_cap_bytes
-                                    + row_subs_bytes)
-                                    as isize;
-                                #[cfg(test)]
-                                if let Some(test) = row_test.as_deref() {
-                                    test.admitted(
-                                        &budget,
-                                        _offset,
+                                    let (row, mut dep) =
+                                        w.classify_with_dep(d, dep_budget, Some(&budget))?;
+                                    if dep_budget.is_some()
+                                        && !el_track_active.load(Ordering::Relaxed)
+                                    {
+                                        drop(dep.take());
+                                        if !out.deps.is_empty() {
+                                            out.clear_deps();
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(worker) = &mixed_worker {
+                                        worker.after_world(
+                                            d,
+                                            row.debit.as_ref().map_or(0, |x| x.bytes),
+                                        )?;
+                                    }
+                                    #[cfg(test)]
+                                    let row_subs_bytes =
+                                        row.debit.as_ref().map_or(0, |x| x.bytes.max(0) as usize);
+                                    #[cfg(test)]
+                                    let row_dep_bytes =
+                                        dep.as_ref().map_or(0, |x| x.dep.heap_bytes());
+                                    #[cfg(test)]
+                                    let old_rows_cap_bytes = out.debit.rows_cap_bytes;
+                                    #[cfg(test)]
+                                    let next_grow_bytes = out.next_rows_grow_bytes(chunk.len());
+                                    #[cfg(test)]
+                                    if let Some(test) = row_test.as_deref() {
+                                        test.before_report(
+                                            &budget,
+                                            _offset,
+                                            d,
+                                            &row.found,
+                                            row_dep_bytes,
+                                            out.deps.capacity().saturating_mul(
+                                                std::mem::size_of::<(Ex, world::WorldDep)>(),
+                                            ),
+                                            row_subs_bytes,
+                                            next_grow_bytes,
+                                        );
+                                    }
+                                    #[cfg(test)]
+                                    let push_res = out.push_row_observed(
                                         d,
-                                        out.debit.rows_cap_bytes,
-                                        out.deps.capacity().saturating_mul(std::mem::size_of::<(
-                                            Ex,
-                                            world::WorldDep,
-                                        )>(
-                                        )),
+                                        row,
+                                        chunk.len(),
+                                        row_test.as_deref(),
+                                        mixed_worker.as_ref(),
                                     );
+                                    #[cfg(not(test))]
+                                    let push_res = out.push_row(d, row, chunk.len());
+                                    if let Err(h) = push_res {
+                                        drop(dep);
+                                        return Err(h);
+                                    }
+                                    if let Some(dep) = dep {
+                                        out.push_dep(d, dep, chunk.len(), &el_track_active)?;
+                                    }
+                                    #[cfg(test)]
+                                    let net_row_delta = (out.debit.rows_cap_bytes
+                                        - old_rows_cap_bytes
+                                        + row_subs_bytes)
+                                        as isize;
+                                    #[cfg(test)]
+                                    if let Some(test) = row_test.as_deref() {
+                                        test.admitted(
+                                            &budget,
+                                            _offset,
+                                            d,
+                                            out.debit.rows_cap_bytes,
+                                            out.deps.capacity().saturating_mul(
+                                                std::mem::size_of::<(Ex, world::WorldDep)>(),
+                                            ),
+                                        );
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(worker) = &mixed_worker {
+                                        worker.admitted(d, net_row_delta);
+                                    }
                                 }
-                                #[cfg(test)]
-                                if let Some(worker) = &mixed_worker {
-                                    worker.admitted(d, net_row_delta);
-                                }
-                            }
-                            Ok(out)
-                        })
-                        .into_iter()
-                        .collect::<Result<Vec<_>, index::Halt>>();
+                                Ok(out)
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>, index::Halt>>();
                         #[cfg(test)]
                         if let Some(test) = row_test.as_deref() {
                             test.collected(
@@ -24413,7 +24623,7 @@ impl Saturation {
     }
 
     /// Whether a saturated context is marked unsatisfiable, without copying its row.
-    fn is_bottom(&self, e: Ex) -> bool {
+    pub(super) fn is_bottom(&self, e: Ex) -> bool {
         if let Some((bottom, _)) = self.worlds.get(&e) {
             return *bottom;
         }
@@ -24421,6 +24631,19 @@ impl Saturation {
             .get(e as usize)
             .and_then(|c| c.get())
             .is_some_and(|c| c.st.lock().bottom)
+    }
+
+    /// Expression id of a class IRI that the run's normalization met, or `index::TOP` for
+    /// `owl:Thing`.
+    pub(super) fn met_class_ex(&self, iri: &str) -> Option<Ex> {
+        if iri == crate::vocab::OWL_THING {
+            return Some(index::TOP);
+        }
+        let id = self.interner.classes.get_iri(iri)?;
+        if !self.interner.met.get(id as usize).copied().unwrap_or(false) {
+            return None;
+        }
+        self.interner.get(&index::Node::Class(id))
     }
 
     /// Number of stored subsumers in `a`'s saturated row, for candidate ordering in

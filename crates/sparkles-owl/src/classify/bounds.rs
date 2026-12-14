@@ -345,6 +345,128 @@ impl Closure {
     }
 }
 
+/// Read parent usage at dispatch, when the KB and all shared inputs are live.
+/// The coordinator does not mutate its meter while the workers are running.
+struct ParallelAdmit<'a> {
+    limits: &'a Limits,
+    admitted: &'a AtomicUsize,
+    retained: usize,
+    shared_peak: AtomicUsize,
+    threads: usize,
+}
+
+type WorkerResult<R> = Result<Option<R>, Error>;
+
+impl<'a> ParallelAdmit<'a> {
+    fn new(session: &'a Session<'a>, retained: usize) -> Self {
+        Self {
+            limits: session.limits,
+            admitted: session.admitted,
+            retained,
+            shared_peak: AtomicUsize::new(session.peak.get()),
+            threads: if session.limits.charge.is_some() {
+                1
+            } else {
+                threads_of(session.limits).clamp(1, 8)
+            },
+        }
+    }
+
+    fn dispatch<'m, R: Send>(
+        &self,
+        n: usize,
+        work: &mut usize,
+        s: &Scratch<'m>,
+        f: impl Fn(usize, &Scratch<'_>, &mut usize) -> WorkerResult<R> + Sync,
+    ) -> Result<(Vec<WorkerResult<R>>, Held<'m>), Error> {
+        debug_assert!(n > 0 && n <= self.threads);
+        let mut held = Held::new(s.meter);
+        let mut results = Vec::new();
+        held.reserve_vec(&mut results, n, s)?;
+        held.grow(
+            n.saturating_mul(size_of::<std::thread::ScopedJoinHandle<'_, WorkerResult<R>>>()),
+            s,
+        )?;
+        let base = self.retained.saturating_add(s.meter.mark());
+        let live = AtomicUsize::new(base);
+        let steps = AtomicUsize::new(0);
+        let scans = AtomicUsize::new(0);
+        let available = *work;
+        let rows = ROW_WORK.saturating_sub(s.work.get());
+        let run = |i: usize| {
+            let peak = Cell::new(0usize);
+            let accept = |used: usize| {
+                let delta = used.saturating_sub(peak.get());
+                let Ok(old) = live.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    v.checked_add(delta)
+                        .filter(|&total| self.limits.max_memory.is_none_or(|m| total <= m))
+                }) else {
+                    return false;
+                };
+                peak.set(used);
+                self.shared_peak.fetch_max(old + delta, Ordering::Relaxed);
+                self.admitted.fetch_max(old + delta, Ordering::Relaxed);
+                true
+            };
+            let meter = Meter::new(Some(&accept));
+            let share = |total: usize| total / n + usize::from(i < total % n);
+            let start = ROW_WORK - share(rows);
+            let ws = Scratch {
+                meter: &meter,
+                limits: self.limits,
+                work: Cell::new(start),
+            };
+            let mut left = share(available);
+            let result = f(i, &ws, &mut left);
+            steps.fetch_add(share(available) - left, Ordering::Relaxed);
+            scans.fetch_add(
+                ws.work.get().saturating_sub(start).min(share(rows)),
+                Ordering::Relaxed,
+            );
+            // Successful workers leave only returned buffers on their ledger.
+            let kept = if matches!(result, Ok(Some(_))) {
+                meter.mark()
+            } else {
+                0
+            };
+            live.fetch_sub(peak.get() - kept, Ordering::Relaxed);
+            result
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n);
+            for i in 0..n {
+                let run = &run;
+                handles.push(scope.spawn(move || run(i)));
+            }
+            for handle in handles {
+                results.push(handle.join().expect("tableau worker panicked"));
+            }
+        });
+        *work -= steps.into_inner();
+        s.work.set(s.work.get().saturating_add(scans.into_inner()));
+        held.grow(live.into_inner() - base, s)?;
+        Ok((results, held))
+    }
+
+    fn sync_peak(&self, session: &Session<'_>) {
+        session.peak.set(
+            session
+                .peak
+                .get()
+                .max(self.shared_peak.load(Ordering::Relaxed)),
+        );
+    }
+}
+
+/// Debit attempts even if they decline or return a caller error.
+fn with_work<R>(spent: &Cell<usize>, limit: usize, f: impl FnOnce(&mut usize) -> R) -> R {
+    let start = limit.saturating_sub(spent.get());
+    let mut left = start;
+    let result = f(&mut left);
+    spent.set(spent.get() + (start - left));
+    result
+}
+
 struct Scratch<'a> {
     meter: &'a Meter<'a>,
     limits: &'a Limits,
@@ -1095,6 +1217,18 @@ impl<'m> Held<'m> {
         entry
     }
 
+    fn insert_set<T: Eq + std::hash::Hash>(
+        &mut self,
+        set: &mut FxHashSet<T>,
+        value: T,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        let before = self.meter.mark();
+        let result = s.hash_set_insert(set, value);
+        self.bytes += self.meter.mark() - before;
+        result
+    }
+
     fn push_vec<T>(&mut self, v: &mut Vec<T>, x: T, s: &Scratch<'_>) -> Result<(), Error> {
         let old = vec_bytes(v);
         s.push(v, x)?;
@@ -1219,10 +1353,47 @@ enum ComponentOutcome {
 }
 
 #[allow(clippy::large_enum_variant)]
+enum ComponentSatOutcome {
+    Done(Saturation, bool, Stats),
+    Declined,
+    Memory,
+}
+
+#[allow(clippy::large_enum_variant)]
 enum RunOutcome<'m> {
     Done(Ran<'m>),
     Declined,
     Memory,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum RunSatOutcome<'m> {
+    Done(Live<'m>, bool),
+    Declined,
+    Memory,
+}
+
+fn component_sat_outcome(
+    session: &Session<'_>,
+    rows: &[&K],
+    beside: usize,
+    horn: bool,
+    counting: bool,
+    runs: &mut usize,
+) -> Result<ComponentSatOutcome, Error> {
+    *runs += 1;
+    let mut sat = Saturation::new();
+    sat.settling = !horn;
+    sat.no_counting = !counting;
+    let answer = session.exact_without_taxonomy(&mut sat, rows, beside, horn);
+    sat.settling = false;
+    sat.no_counting = false;
+    match answer {
+        Ok(Some((ok, stats))) => Ok(ComponentSatOutcome::Done(sat, ok, stats)),
+        Ok(None) => Ok(ComponentSatOutcome::Declined),
+        Err(Error::Memory { .. }) => Ok(ComponentSatOutcome::Memory),
+        Err(e) => Err(e),
+    }
 }
 
 fn component_outcome(
@@ -2322,6 +2493,361 @@ impl Cap {
         Ok(true)
     }
 
+    /// Folds a consistent complete upper-bound `Saturation` directly into this `Cap`
+    /// without constructing a transitively reduced `Taxonomy` or its `Closure`.
+    /// Returns `Ok(Some(this_unsat))` on success, or `Ok(None)` when the bound breaks
+    /// invariants or hits the scratch work limit.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_sat(
+        &mut self,
+        up: &Saturation,
+        low: &Taxonomy,
+        rows: &Closure,
+        individuals: &[&NamedIndividual],
+        low_types: &[u64],
+        probed: bool,
+        own: bool,
+        direct_low: Option<&[bool]>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<usize>, Error> {
+        let mark = s.meter.mark();
+        let before = self.bytes;
+        let res = self.fold_sat_rows(
+            up,
+            low,
+            rows,
+            individuals,
+            low_types,
+            probed,
+            own,
+            direct_low,
+            s,
+        );
+        self.settle_meter(mark, before, s.meter);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_sat_rows(
+        &mut self,
+        up: &Saturation,
+        low: &Taxonomy,
+        rows: &Closure,
+        individuals: &[&NamedIndividual],
+        low_types: &[u64],
+        probed: bool,
+        own: bool,
+        direct_low: Option<&[bool]>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<usize>, Error> {
+        let n_low = low.nodes().len();
+        let n_expr = up.interner.nodes.len();
+        s.grow(
+            n_expr
+                .saturating_add(n_low.saturating_mul(2))
+                .saturating_mul(size_of::<u32>()),
+        )?;
+        let mut expr_to_low: Vec<u32> = vec![u32::MAX; n_expr];
+        if (super::index::TOP as usize) < n_expr {
+            expr_to_low[super::index::TOP as usize] = rows.top;
+        }
+        let mut this_unsat = 1usize; // owl:Nothing
+        for (id, &is_met) in up.interner.met.iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                self.broken = true;
+                return Ok(None);
+            }
+            if !is_met {
+                continue;
+            }
+            let c = &up.interner.classes[id];
+            let Some(e) = up.interner.get(&super::index::Node::Class(id as u32)) else {
+                continue;
+            };
+            if up.is_bottom(e) {
+                this_unsat += 1;
+            }
+            if let Some(l) = low.node_of(c) {
+                if (e as usize) < n_expr {
+                    expr_to_low[e as usize] = l as u32;
+                }
+            } else if !(probed && guarded::ours(c.as_str())) {
+                self.broken = true;
+                return Ok(None);
+            }
+        }
+        let mut class_ex_of: Vec<u32> = vec![u32::MAX; n_low];
+        let mut answer_ex_of: Vec<u32> = vec![u32::MAX; n_low];
+        for (x, node) in low.nodes().iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                self.broken = true;
+                return Ok(None);
+            }
+            let x_u32 = x as u32;
+            let Some(c) = node.classes.first() else {
+                continue;
+            };
+            if x_u32 == rows.bottom {
+                continue;
+            }
+            let Some(e) = up.met_class_ex(c.as_str()) else {
+                self.broken = true;
+                return Ok(None);
+            };
+            class_ex_of[x] = e;
+            answer_ex_of[x] = if probed {
+                if let Some(p) = up.met_class_ex(&guarded::probe(c.as_str())) {
+                    p
+                } else if own || direct_low.is_some_and(|d| d.get(x).copied().unwrap_or(false)) {
+                    e
+                } else {
+                    u32::MAX
+                }
+            } else {
+                e
+            };
+        }
+        // Compute all `low` nodes equivalent to `owl:Thing` in `up` (transitively through
+        // hidden internal classes, matching `taxonomy::lift_top`).
+        let mut top_low: Vec<u32> = Vec::new();
+        s.push(&mut top_low, rows.top)?;
+        let mut top_queue: Vec<u32> = Vec::new();
+        s.push(&mut top_queue, super::index::TOP)?;
+        let mut top_seen: FxHashSet<u32> = FxHashSet::default();
+        top_seen.insert(super::index::TOP);
+        let mut top_steps = 0usize;
+        while let Some(u) = top_queue.pop() {
+            let res = up.visit_satisfiable_named_subsumers(
+                u,
+                || {
+                    top_steps += 1;
+                    if top_steps.is_multiple_of(32) {
+                        poll(s.limits)?;
+                    }
+                    Ok(())
+                },
+                |ex| {
+                    if top_seen.insert(ex) {
+                        s.push(&mut top_queue, ex)?;
+                        if let Some(&l) = expr_to_low.get(ex as usize)
+                            && l != u32::MAX
+                        {
+                            s.push(&mut top_low, l)?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if res? == Some(true) {
+                self.broken = true;
+                return Ok(None);
+            }
+        }
+        sort(&mut top_low, s.limits)?;
+        top_low.dedup();
+        drop(top_queue);
+        drop(top_seen);
+
+        // Read individual types directly into `low` node coordinates.
+        let mut mine: Vec<u64> = Vec::new();
+        let mut failed: Option<Error> = None;
+        let mut declined = false;
+        let visited = up.visit_realization(&mut |ind, classes| {
+            let Ok(i) = individuals.binary_search_by(|n| n.as_str().cmp(ind)) else {
+                declined = true;
+                return false;
+            };
+            let hi = (i as u64) << 32;
+            for (at, c) in classes.enumerate() {
+                if probed && guarded::ours(c) {
+                    if at % RANGE_POLL_STEP == RANGE_POLL_STEP - 1
+                        && let Err(e) = poll(s.limits)
+                    {
+                        failed = Some(e);
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(l) = low.node_of_iri(c) else {
+                    declined = true;
+                    return false;
+                };
+                match s.spend(1) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        declined = true;
+                        return false;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        return false;
+                    }
+                }
+                if let Err(e) = s.push(&mut mine, hi | l as u64) {
+                    failed = Some(e);
+                    return false;
+                }
+            }
+            for &tl in &top_low {
+                if let Err(e) = s.push(&mut mine, hi | tl as u64) {
+                    failed = Some(e);
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if declined || visited != Some(Some(true)) {
+            self.broken = true;
+            return Ok(None);
+        }
+        sort(&mut mine, s.limits)?;
+        mine.dedup();
+        if !s.spend(low_types.len())? {
+            self.broken = true;
+            return Ok(None);
+        }
+        if low_types.iter().any(|p| mine.binary_search(p).is_err()) {
+            self.broken = true;
+            return Ok(None);
+        }
+        let next_extra_types = match &self.extra_types {
+            None => {
+                let mut v = Vec::new();
+                for &p in &mine {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        self.broken = true;
+                        return Ok(None);
+                    }
+                    if low_types.binary_search(&p).is_err() {
+                        s.push(&mut v, p)?;
+                    }
+                }
+                v.shrink_to_fit();
+                v
+            }
+            Some(cur) => {
+                let mut v = Vec::new();
+                for &p in cur {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        self.broken = true;
+                        return Ok(None);
+                    }
+                    if mine.binary_search(&p).is_ok() {
+                        s.push(&mut v, p)?;
+                    }
+                }
+                v.shrink_to_fit();
+                v
+            }
+        };
+        drop(mine);
+
+        let mut open = OpenRows::default();
+        let mut visit_steps = 0usize;
+        for (x, node) in low.nodes().iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                self.broken = true;
+                return Ok(None);
+            }
+            let x_u32 = x as u32;
+            if x_u32 == rows.bottom || node.classes.is_empty() {
+                continue;
+            }
+            let ans_ex = answer_ex_of[x];
+            let extra = &mut self.extras[x];
+            match extra {
+                _ if ans_ex == u32::MAX || up.is_bottom(ans_ex) => {}
+                None => {
+                    let mut row: Vec<u32> = Vec::new();
+                    if let Some(&self_l) = expr_to_low.get(ans_ex as usize)
+                        && self_l != u32::MAX
+                        && !rows.has(x_u32, self_l)
+                    {
+                        s.push(&mut row, self_l)?;
+                    }
+                    for &tl in &top_low {
+                        if !rows.has(x_u32, tl) {
+                            s.push(&mut row, tl)?;
+                        }
+                    }
+                    let mut work_exhausted = false;
+                    let visited_sat = up.visit_satisfiable_named_subsumers(
+                        ans_ex,
+                        || {
+                            visit_steps += 1;
+                            if visit_steps.is_multiple_of(32) && !s.spend(32)? {
+                                work_exhausted = true;
+                            }
+                            Ok::<(), Error>(())
+                        },
+                        |ex| {
+                            if let Some(&l) = expr_to_low.get(ex as usize)
+                                && l != u32::MAX
+                                && !rows.has(x_u32, l)
+                            {
+                                s.push(&mut row, l)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if work_exhausted {
+                        self.broken = true;
+                        return Ok(None);
+                    }
+                    if visited_sat != Some(true) {
+                        sort(&mut row, s.limits)?;
+                        row.dedup();
+                        row.shrink_to_fit();
+                        self.bytes = self.bytes.saturating_add(vec_bytes(&row));
+                        *extra = Some(row);
+                    }
+                }
+                Some(cur) => {
+                    let mut kept = 0;
+                    for i in 0..cur.len() {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            self.broken = true;
+                            return Ok(None);
+                        }
+                        let l = cur[i];
+                        let theirs = class_ex_of[l as usize];
+                        if (theirs != u32::MAX && up.raw_has_subsumer(ans_ex, theirs))
+                            || top_low.binary_search(&l).is_ok()
+                        {
+                            cur[kept] = l;
+                            kept += 1;
+                        }
+                    }
+                    cur.truncate(kept);
+                    if cur.is_empty() {
+                        let old = vec_bytes(cur);
+                        *cur = Vec::new();
+                        self.bytes = self.bytes.saturating_sub(old);
+                    }
+                }
+            }
+            match extra {
+                None => open.unsat += 1,
+                Some(v) if !v.is_empty() => {
+                    open.satisfiable += 1;
+                    open.pairs = open.pairs.saturating_add(v.len());
+                }
+                Some(_) => {}
+            }
+        }
+        self.open_rows = open;
+
+        let old_et = self.extra_types.as_ref().map_or(0, vec_bytes);
+        let new_et = vec_bytes(&next_extra_types);
+        self.bytes = self.bytes.saturating_sub(old_et).saturating_add(new_et);
+        self.extra_types = Some(next_extra_types);
+        self.count += 1;
+        Ok(Some(this_unsat))
+    }
+
     fn apart(&self) -> bool {
         self.extra_types.as_ref().is_none_or(|v| !v.is_empty())
     }
@@ -2696,6 +3222,8 @@ fn enumerated(ax: &K) -> Option<(&C, &C)> {
 pub(super) struct Effort {
     /// Row work spent across the assigned attempt and its ordinary retry.
     row_work: usize,
+    tableau_work: Cell<usize>,
+    batch_work: Cell<usize>,
     /// the complete runs of components that the call started
     pub(super) runs: usize,
     /// the classes whose rows the module's run of Tier D settled
@@ -3573,6 +4101,86 @@ fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// A filler of an exact cardinality occurs in both polarities. Carry both
+/// bits on one stack entry so nested cardinalities still take linear work.
+fn has_many_neg_universals(
+    triggers: &[&K],
+    threshold: usize,
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    const POS: u8 = 1;
+    const NEG: u8 = 2;
+    let mut held = Held::new(s.meter);
+    let mut stack = Vec::new();
+    let mut count = 0;
+    for &ax in triggers {
+        s.scan_step()?;
+        stack.clear();
+        match ax {
+            K::SubClassOf(sub, sup) => {
+                held.push_vec(&mut stack, (sub, NEG), s)?;
+                held.push_vec(&mut stack, (sup, POS), s)?;
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    s.scan_step()?;
+                    held.push_vec(&mut stack, (c, POS | NEG), s)?;
+                }
+            }
+            K::DisjointUnion(_, cs) | K::DisjointClasses(cs) => {
+                let mask = if matches!(ax, K::DisjointClasses(_)) {
+                    NEG
+                } else {
+                    POS | NEG
+                };
+                for c in cs {
+                    s.scan_step()?;
+                    held.push_vec(&mut stack, (c, mask), s)?;
+                }
+            }
+            K::ClassAssertion(c, _)
+            | K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c) => held.push_vec(&mut stack, (c, POS), s)?,
+            _ => continue,
+        }
+        while let Some((ce, mask)) = stack.pop() {
+            s.scan_step()?;
+            match ce {
+                C::ObjectAllValuesFrom(..) if mask & NEG != 0 => {
+                    count += 1;
+                    if count >= threshold {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                    for child in cs {
+                        s.scan_step()?;
+                        held.push_vec(&mut stack, (child, mask), s)?;
+                    }
+                }
+                C::ObjectAllValuesFrom(_, f)
+                | C::ObjectSomeValuesFrom(_, f)
+                | C::ObjectMinCardinality(_, _, Some(f)) => {
+                    held.push_vec(&mut stack, (f.as_ref(), mask), s)?
+                }
+                C::ObjectComplementOf(f) | C::ObjectMaxCardinality(_, _, Some(f)) => held
+                    .push_vec(
+                        &mut stack,
+                        (f.as_ref(), ((mask & POS) << 1) | (mask >> 1)),
+                        s,
+                    )?,
+                C::ObjectExactCardinality(_, _, Some(f)) => {
+                    held.push_vec(&mut stack, (f.as_ref(), POS | NEG), s)?
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Carry the charge through every exit from an attempt, including a refusal
 /// inside a nested scan. Its allocations drop before the next attempt.
 struct SaveRowWork<'a> {
@@ -3825,6 +4433,41 @@ fn classify_inner(
         };
         Ok(RunOutcome::Done((Live { sat, held }, ok, tax, stats, with)))
     };
+    let run_on_sat_outcome = |first: &[&K],
+                              owned: &[K],
+                              extra: &[K],
+                              horn: bool,
+                              runs: &mut usize|
+     -> Result<RunSatOutcome<'_>, Error> {
+        let len = first.len() + owned.len() + extra.len();
+        let bytes = len * size_of::<&K>();
+        s.grow(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
+        let mut refs: Vec<&K> = Vec::with_capacity(len);
+        refs.extend(first.iter().copied());
+        refs.extend(owned.iter());
+        refs.extend(extra.iter());
+        let with = beside(&meter);
+        let answer = component_sat_outcome(session, &refs, with, horn, counting.get(), runs);
+        drop(refs);
+        meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
+        let (sat, ok, stats) = match answer? {
+            ComponentSatOutcome::Done(sat, ok, stats) => (sat, ok, stats),
+            ComponentSatOutcome::Declined => return Ok(RunSatOutcome::Declined),
+            ComponentSatOutcome::Memory => return Ok(RunSatOutcome::Memory),
+        };
+        debug_assert!(stats.memory >= session.held.saturating_add(with));
+        let state = stats
+            .memory
+            .saturating_sub(session.held.saturating_add(with))
+            .saturating_sub(stats.taxonomy_memory)
+            .saturating_add(size_of::<Saturation>());
+        s.grow(state)?;
+        let held = Held {
+            meter: s.meter,
+            bytes: state,
+        };
+        Ok(RunSatOutcome::Done(Live { sat, held }, ok))
+    };
     let run_on = |first: &[&K],
                   owned: &[K],
                   extra: &[K],
@@ -3957,25 +4600,174 @@ fn classify_inner(
         return finish(sat, run, false, tax, stats, with);
     }
     // The types are read while the saturation lives, and the rows are closed after it
-    // drops, so that the two are not held at once.
+    // drops, so that the two are not held at once. When generous memory headroom is
+    // available and the lower-bound saturation is compact, retain it so that if no
+    // further axioms are proved by bounds/tableau we can return it directly without a
+    // redundant final Horn run.
+    const KEEP_LOW_MAX_BYTES: usize = 32 * 1024 * 1024;
+    let can_keep_low = |bytes: usize, meter: &Meter<'_>| {
+        limits.charge.is_none()
+            && bytes <= KEEP_LOW_MAX_BYTES
+            && limits.max_memory.is_none_or(|m| {
+                m >= 256 * 1024 * 1024 && beside(meter).saturating_add(bytes) <= m / 4
+            })
+    };
     s.grow(low_tax.estimated_bytes())?;
     let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, false, &s)? else {
         return Ok(None);
     };
-    drop((low, low_stats));
+    let mut saved_low = if can_keep_low(low.held.bytes, &meter) {
+        Some((low, low_stats, low_with))
+    } else {
+        drop((low, low_stats));
+        None
+    };
     let Some(mut low_rows) = closure(&low_tax, false, &s)? else {
         return Ok(None);
     };
+
+    const FULL_TABLEAU_CAP: usize = 3500;
+    const SMALL_OPEN: usize = 64;
+    const EARLY_TABLEAU_MIN_AXIOMS: usize = 256;
+    const EARLY_TABLEAU_WORK: usize = 24_000_000;
+    const EARLY_TABLEAU_IND_PAIR_CAP: usize = 500_000;
+    let large_ontology = rows.len() > FULL_TABLEAU_CAP;
+    let max_batch_module: usize = if rows.len() <= 200_000 { 32_768 } else { 8_192 };
+
+    // Fast path for medium ontologies: when default DL budgets are active, the non-declaration
+    // logical axioms sit in `EARLY_TABLEAU_MIN_AXIOMS..=FULL_TABLEAU_CAP`, and individual-class
+    // pairs are bounded, try settling directly via the SROIQ(D) tableau (with CompleteAbox,
+    // pseudo-model merging, model caching, and multi-threading) under a bounded work cap before
+    // spending dozens of Horn upper-bound runs. Any decline falls straight through below.
+    if !assigned_only
+        && limits.dl_work.is_none()
+        && limits.dl_attempt_work.is_none()
+        && limits.dl_attempt_width.is_none()
+        && rows.len() >= EARLY_TABLEAU_MIN_AXIOMS
+        && individuals.len().saturating_mul(low_tax.nodes().len()) <= EARLY_TABLEAU_IND_PAIR_CAP
+    {
+        let mut logical_rows: Vec<&K> = Vec::new();
+        let mut non_decl_count = 0usize;
+        let mut over_cap = false;
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if logical(ax) && !eliminated_datatypes.contains(&i) {
+                if !matches!(ax, K::Declaration(_)) {
+                    non_decl_count += 1;
+                    if non_decl_count > FULL_TABLEAU_CAP {
+                        over_cap = true;
+                        break;
+                    }
+                }
+                s.push(&mut logical_rows, ax)?;
+            }
+        }
+        if !over_cap && non_decl_count >= EARLY_TABLEAU_MIN_AXIOMS {
+            let par = ParallelAdmit::new(session, retained);
+            let early_ans = match with_work(&effort.tableau_work, EARLY_TABLEAU_WORK, |work| {
+                tableau::settle_full_par(
+                    &logical_rows,
+                    &low_tax,
+                    &low_rows,
+                    &individuals,
+                    &low_types,
+                    None,
+                    None,
+                    work,
+                    (par.threads > 1).then_some(&par),
+                    &s,
+                )
+            }) {
+                Ok(ans) => {
+                    par.sync_peak(session);
+                    ans
+                }
+                Err(Error::Memory { .. }) => {
+                    par.sync_peak(session);
+                    None
+                }
+                Err(e) => {
+                    par.sync_peak(session);
+                    meter.free(vec_bytes(&logical_rows));
+                    return Err(e);
+                }
+            };
+            meter.free(vec_bytes(&logical_rows));
+            drop(logical_rows);
+            match early_ans {
+                Some(tableau::FullAnswer::Inconsistent(tests)) => {
+                    effort.tableau = tests;
+                    drop(saved_low);
+                    meter.free(
+                        low_tax
+                            .estimated_bytes()
+                            .saturating_add(closure_bytes(&low_rows))
+                            .saturating_add(vec_bytes(&low_types)),
+                    );
+                    drop((low_tax, low_rows, low_types));
+                    let unsat_ax = [K::SubClassOf(thing(), nothing())];
+                    let Some((answer, false, tax, stats, with)) =
+                        run(&lower, &unsat_ax, true, &mut effort.runs)?
+                    else {
+                        return Ok(None);
+                    };
+                    return finish(sat, answer, false, tax, stats, with);
+                }
+                Some(tableau::FullAnswer::Consistent(mut proved, tests)) => {
+                    effort.tableau = tests;
+                    let before_heap = heap(&proved);
+                    sort(&mut proved, limits)?;
+                    proved.dedup();
+                    let after_heap = heap(&proved);
+                    meter.free(before_heap.saturating_sub(after_heap));
+                    meter.free(
+                        low_tax
+                            .estimated_bytes()
+                            .saturating_add(closure_bytes(&low_rows))
+                            .saturating_add(vec_bytes(&low_types)),
+                    );
+                    if proved.is_empty()
+                        && let Some((answer, stats, with)) = saved_low.take()
+                    {
+                        drop((low_rows, low_types));
+                        return finish(sat, answer, true, low_tax, stats, with);
+                    }
+                    drop(saved_low);
+                    drop((low_tax, low_rows, low_types));
+                    let Some((answer, true, tax, stats, with)) =
+                        run(&lower, &proved, true, &mut effort.runs)?
+                    else {
+                        return Ok(None);
+                    };
+                    return finish(sat, answer, true, tax, stats, with);
+                }
+                None => {}
+            }
+        } else {
+            meter.free(vec_bytes(&logical_rows));
+            drop(logical_rows);
+        }
+    }
+
+    // Many negative universal restrictions (e.g. `A ≡ ∀r.B`) interact with non-functional
+    // Horn existentials so plain/split/mode-0/1 upper bounds consistently collapse; skip
+    // directly to mode-2 guarded bounds (which guard all Horn existentials) first.
+    let neg_univ_heavy =
+        guardable && ScanStop::finish(has_many_neg_universals(&triggers, 16, &s))?.unwrap_or(false);
 
     // the upper bounds, one for each pick until the picks repeat. Skip plain upper
     // bounds when the ontology is guardable and carries a positive at-most restriction
     // of two or more alongside an exact or at-least restriction of two or more on the
     // same property, since plain bounds (`≤n` → `≤1`) collapse those classes and split
-    // bounds below handle them directly.
+    // bounds below handle them directly, or when negative universals dominate.
     let mut uppers: Vec<Upper> = Vec::new();
-    let skip_plain_uppers = assigned_only || (guardable && split::has_counted_pair(&triggers));
+    let skip_plain_uppers =
+        assigned_only || (guardable && (split::has_counted_pair(&triggers) || neg_univ_heavy));
     let mut picks = usize::from(!skip_plain_uppers);
     let mut pick = 0;
+    let mut plain_consec_rejected = 0usize;
     let mut seen_plain = SeenUppers::new(&meter);
     while pick < picks {
         let Some((mut owned, width)) = variant(&triggers, true, pick, None, None, &s)? else {
@@ -3998,8 +4790,17 @@ fn classify_inner(
         meter.free(owned_after_heap + owned_before_vec);
         drop(owned);
         let (up, _, tax, _, _) = match outcome {
-            RunOutcome::Done(ran) if ran.1 => ran,
-            RunOutcome::Done(_) | RunOutcome::Declined => continue,
+            RunOutcome::Done(ran) if ran.1 => {
+                plain_consec_rejected = 0;
+                ran
+            }
+            RunOutcome::Done(_) | RunOutcome::Declined => {
+                plain_consec_rejected += 1;
+                if large_ontology && uppers.is_empty() && plain_consec_rejected >= 2 {
+                    break;
+                }
+                continue;
+            }
             RunOutcome::Memory => break,
         };
         let from = meter.mark();
@@ -4114,6 +4915,7 @@ fn classify_inner(
         }
         // a refinement whose run gives no answer is left out, and the bounds go on from
         // the lower bound in hand
+        drop(saved_low.take());
         let Some((next, consistent, tax, stats, with)) =
             run(&lower, &more, true, &mut effort.runs)?
         else {
@@ -4136,7 +4938,12 @@ fn classify_inner(
         let Some(next_types) = types(&next.sat, &tax, &individuals, false, &s)? else {
             return Ok(None);
         };
-        drop(next);
+        saved_low = if can_keep_low(next.held.bytes, &meter) {
+            Some((next, stats, with))
+        } else {
+            drop(next);
+            None
+        };
         let Some(rows) = closure(&tax, false, &s)? else {
             return Ok(None);
         };
@@ -4207,6 +5014,15 @@ fn classify_inner(
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
+            if slots.is_empty()
+                && (neg_univ_heavy
+                    || (large_ontology
+                        && cap.count == 0
+                        && ScanStop::finish(has_many_neg_universals(&triggers, 4, &s))?
+                            .unwrap_or(false)))
+            {
+                return Ok(None);
+            }
             let mut expanded = MeteredAxioms::new(&meter);
             let guarded;
             let trigger_count = triggers.len();
@@ -4405,15 +5221,15 @@ fn classify_inner(
                     meter.free(owned_after_heap + owned_before_vec);
                     return Ok(SplitRun::Stop);
                 };
-                let outcome = run_on_outcome(&marked.kept, &marked.owned, &[], true, runs)?;
+                let outcome = run_on_sat_outcome(&marked.kept, &marked.owned, &[], true, runs)?;
                 meter
                     .free(heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept));
                 drop(marked);
                 meter.free(owned_after_heap + owned_before_vec);
                 drop(owned);
-                let (up, _, tax, _, _) = match outcome {
-                    RunOutcome::Done(ran) if ran.1 => ran,
-                    RunOutcome::Done(_) => {
+                let up = match outcome {
+                    RunSatOutcome::Done(up, true) => up,
+                    RunSatOutcome::Done(_, false) | RunSatOutcome::Declined => {
                         return Ok(SplitRun::Ran {
                             width,
                             folded: false,
@@ -4421,22 +5237,16 @@ fn classify_inner(
                             this_unsat: usize::MAX,
                         });
                     }
-                    RunOutcome::Declined => {
-                        return Ok(SplitRun::Ran {
-                            width,
-                            folded: false,
-                            shrunk: false,
-                            this_unsat: usize::MAX,
-                        });
-                    }
-                    RunOutcome::Memory => {
+                    RunSatOutcome::Memory => {
                         return Ok(SplitRun::Stop);
                     }
                 };
                 // the bound proves the ontology consistent from a model with an element
                 // of a probe, which an ontology without an individual needs
-                if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
-                    == tax.node_of_iri(crate::vocab::OWL_NOTHING)
+                if up
+                    .sat
+                    .met_class_ex(&guarded::probe(crate::vocab::OWL_THING))
+                    .is_some_and(|e| up.sat.is_bottom(e))
                 {
                     return Ok(SplitRun::Ran {
                         width,
@@ -4447,33 +5257,21 @@ fn classify_inner(
                 }
                 let before_count = cap.count;
                 let before_work = cap.open_work();
-                let state = up.held.bytes;
-                let base_mark = meter.mark().saturating_sub(state);
-                s.grow(tax.estimated_bytes())?;
-                let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
-                    return Ok(SplitRun::Stop);
-                };
+                let this_unsat = cap.fold_sat(
+                    &up.sat,
+                    &low_tax,
+                    &low_rows,
+                    &individuals,
+                    &low_types,
+                    true,
+                    true,
+                    None,
+                    &s,
+                )?;
                 drop(up);
-                let Some(rows) = closure(&tax, true, &s)? else {
+                let Some(this_unsat) = this_unsat else {
                     return Ok(SplitRun::Stop);
                 };
-                let upper = Upper {
-                    tax,
-                    rows,
-                    types,
-                    probed: true,
-                    own: true,
-                    direct: Box::default(),
-                    bytes: 0,
-                };
-                let cap_at = cap.bytes;
-                let this_unsat = upper.tax.node(upper.rows.bottom as usize).classes.len();
-                let folded = cap.fold(&upper, &low_tax, &low_rows, &low_types, &s)?;
-                drop(upper);
-                cap.settle_meter(base_mark, cap_at, &meter);
-                if !folded {
-                    return Ok(SplitRun::Stop);
-                }
                 cap.split += 1;
                 let after_work = cap.open_work();
                 let shrunk = before_count == 0
@@ -4501,6 +5299,7 @@ fn classify_inner(
             let mut best_unsat = usize::MAX;
             let mut best_width = 1usize;
             let mut unsat_no_shrink = 0usize;
+            let mut consec_unfolded = 0usize;
             // First run `0..initial_picks`, and if many classes remain `unsat_in_all`,
             // advance through phase-breaking cover picks (`pick >= 2`) until `unsat_in_all`
             // drops to 0 or plateaus, tracking `best_pick` (the pick with the fewest
@@ -4526,6 +5325,16 @@ fn classify_inner(
                     false
                 };
                 if !retry && pick >= initial_picks && (!need_unsat_break || unsat_no_shrink >= 1) {
+                    break;
+                }
+                if large_ontology
+                    && plain_roles
+                    && slots.is_empty()
+                    && paired.is_none()
+                    && !cap.apart()
+                    && cap.split >= 2
+                {
+                    stalled_split = true;
                     break;
                 }
                 let prev_unsat = cap.open_work().0;
@@ -4580,6 +5389,15 @@ fn classify_inner(
                         if folded && (retry || this_unsat < best_unsat) {
                             best_unsat = this_unsat;
                             best_pick = cur_pick;
+                        }
+                        if folded {
+                            consec_unfolded = 0;
+                        } else if cap.count == 0 && paired.is_none() {
+                            consec_unfolded += 1;
+                            if consec_unfolded >= 2 {
+                                stalled_split = true;
+                                break;
+                            }
                         }
                         #[cfg(test)]
                         if pick == UPPERS + 1 && paired.is_some() && global.is_none() {
@@ -5026,9 +5844,30 @@ fn classify_inner(
                     }
                     let mut shun_runs = 0usize;
                     let mut no_shrink_runs = 0usize;
+                    if large_ontology
+                        && plain_roles
+                        && slots.is_empty()
+                        && paired.is_none()
+                        && !cap.apart()
+                        && cap.split >= 2
+                    {
+                        for b in shun_queue.drain(..) {
+                            meter.free(vec_bytes(&b));
+                        }
+                    }
                     while let Some(mut batch) = shun_queue.pop_front() {
                         const MAX_SHUN_RUNS: usize = 12;
-                        if closed(cap) || shun_runs >= MAX_SHUN_RUNS {
+                        let max_shun = if large_ontology
+                            && plain_roles
+                            && slots.is_empty()
+                            && !cap.apart()
+                            && cap.open_work().0 == 0
+                        {
+                            2
+                        } else {
+                            MAX_SHUN_RUNS
+                        };
+                        if closed(cap) || shun_runs >= max_shun {
                             meter.free(vec_bytes(&batch));
                             break;
                         }
@@ -5456,6 +6295,27 @@ fn classify_inner(
                     Memory,
                     Stop,
                 }
+                let direct_low: Vec<bool> = if profiles.direct.iter().any(|&d| d) {
+                    s.grow(low_tax.nodes().len())?;
+                    let mut flags = vec![false; low_tax.nodes().len()];
+                    for (x, &is_dir) in profiles.direct.iter().enumerate() {
+                        if !is_dir {
+                            continue;
+                        }
+                        for c in &plus_tax.node(x).classes {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if let Some(l) = low_tax.node_of(c) {
+                                flags[l] = true;
+                            }
+                        }
+                    }
+                    flags
+                } else {
+                    Vec::new()
+                };
+                let direct_low_ref = (!direct_low.is_empty()).then_some(direct_low.as_slice());
                 let mut seen_guard = SeenUppers::new(&meter);
                 // One bound from the axioms of a pick, memoized against prior normalized picks
                 // in this round and stopping immediately on memory refusal.
@@ -5481,74 +6341,41 @@ fn classify_inner(
                         drop(owned);
                         return Ok(BoundRun::Duplicate);
                     }
-                    let outcome = run_on_outcome(&fixed.kept, &fixed.owned, &owned, true, runs)?;
+                    let outcome =
+                        run_on_sat_outcome(&fixed.kept, &fixed.owned, &owned, true, runs)?;
                     meter.free(owned_after_heap + owned_before_vec);
                     drop(owned);
-                    let (up, _, tax, _, _) = match outcome {
-                        RunOutcome::Done(ran) if ran.1 => ran,
-                        RunOutcome::Done(_) | RunOutcome::Declined => {
+                    let up = match outcome {
+                        RunSatOutcome::Done(up, true) => up,
+                        RunSatOutcome::Done(_, false) | RunSatOutcome::Declined => {
                             return Ok(BoundRun::Rejected);
                         }
-                        RunOutcome::Memory => return Ok(BoundRun::Memory),
+                        RunSatOutcome::Memory => return Ok(BoundRun::Memory),
                     };
                     // the bound proves the ontology consistent from a model with an element
                     // that takes every pick, which an ontology without an individual needs
-                    if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
-                        == tax.node_of_iri(crate::vocab::OWL_NOTHING)
+                    if up
+                        .sat
+                        .met_class_ex(&guarded::probe(crate::vocab::OWL_THING))
+                        .is_some_and(|e| up.sat.is_bottom(e))
                     {
                         return Ok(BoundRun::Rejected);
                     }
                     let before_count = cap.count;
                     let before_work = cap.open_work();
-                    let state = up.held.bytes;
-                    let base_mark = meter.mark().saturating_sub(state);
-                    s.grow(tax.estimated_bytes())?;
-                    let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
-                        return Ok(BoundRun::Stop);
-                    };
+                    let folded = cap.fold_sat(
+                        &up.sat,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &low_types,
+                        true,
+                        false,
+                        direct_low_ref,
+                        &s,
+                    )?;
                     drop(up);
-                    let Some(rows) = closure(&tax, true, &s)? else {
-                        return Ok(BoundRun::Stop);
-                    };
-                    let direct_words = if profiles.direct.iter().any(|&d| d) {
-                        tax.nodes().len().div_ceil(64)
-                    } else {
-                        0
-                    };
-                    let direct = if direct_words > 0 {
-                        s.grow(direct_words * size_of::<u64>())?;
-                        let mut bits = vec![0u64; direct_words];
-                        for (x, &is_dir) in profiles.direct.iter().enumerate() {
-                            if !is_dir {
-                                continue;
-                            }
-                            for c in &plus_tax.node(x).classes {
-                                if !s.spend(1)? {
-                                    return Ok(BoundRun::Stop);
-                                }
-                                if let Some(m) = tax.node_of(c) {
-                                    bits[m / 64] |= 1 << (m % 64);
-                                }
-                            }
-                        }
-                        bits.into_boxed_slice()
-                    } else {
-                        Box::default()
-                    };
-                    let upper = Upper {
-                        tax,
-                        rows,
-                        types,
-                        probed: true,
-                        own: false,
-                        direct,
-                        bytes: 0,
-                    };
-                    let cap_at = cap.bytes;
-                    let folded = cap.fold(&upper, &low_tax, &low_rows, &low_types, &s)?;
-                    drop(upper);
-                    cap.settle_meter(base_mark, cap_at, &meter);
-                    if !folded {
+                    if folded.is_none() {
                         return Ok(BoundRun::Stop);
                     }
                     cap.guarded += 1;
@@ -5564,7 +6391,21 @@ fn classify_inner(
                 let mut pick = 0;
                 let mut base_pick: Option<usize> = None;
                 let mut guard_mem_over = false;
+                let mut consec_rejected = 0usize;
                 while pick < picks {
+                    // On negative-universal-heavy ontologies (`A ≡ ∀r.B`), pick 1 enables
+                    // `follow = true` and selects the coalesced `∃r.¬B` witness branch
+                    // instead of forcing `⊤ ⊑ A` globally (pick 0), avoiding catastrophic
+                    // Horn conclusion blowup before pick 1 closes the bounds.
+                    let actual_pick = if neg_univ_heavy && assign {
+                        match pick {
+                            0 => 1,
+                            1 => 0,
+                            other => other,
+                        }
+                    } else {
+                        pick
+                    };
                     let made = if let Some(plus_rows) = &plus_rows {
                         guarded::assigned(
                             &plain,
@@ -5576,7 +6417,7 @@ fn classify_inner(
                             &individuals,
                             &plus_types,
                             sites.as_ref(),
-                            pick,
+                            actual_pick,
                             None,
                             None,
                             &s,
@@ -5589,7 +6430,7 @@ fn classify_inner(
                             &plus_tax,
                             bottom,
                             &individuals,
-                            pick,
+                            actual_pick,
                             &s,
                         )?
                     };
@@ -5605,7 +6446,7 @@ fn classify_inner(
                     if guard_restrictions && assign && cap.count == 0 && picks < limit {
                         picks = limit;
                     }
-                    let cur_pick = pick;
+                    let cur_pick = actual_pick;
                     pick += 1;
                     match bound(owned, cur_pick, cap, runs)? {
                         BoundRun::Stop => return Ok(None),
@@ -5614,15 +6455,27 @@ fn classify_inner(
                             break;
                         }
                         BoundRun::Folded { shrunk } => {
+                            consec_rejected = 0;
                             base_pick.get_or_insert(cur_pick);
+                            let small_residual = large_ontology && {
+                                let w = cap.open_work();
+                                w.0 <= 256 && w.2.saturating_add(w.3) <= 512
+                            };
                             if pick >= GUARDED
                                 || (!cap.apart() && !cap.has_open())
                                 || (cap.count > 1 && !shrunk)
+                                || small_residual
                             {
                                 break;
                             }
                         }
-                        BoundRun::Rejected | BoundRun::Duplicate => {}
+                        BoundRun::Rejected => {
+                            consec_rejected += 1;
+                            if large_ontology && cap.count == 0 && !assign && consec_rejected >= 2 {
+                                break;
+                            }
+                        }
+                        BoundRun::Duplicate => {}
                     }
                 }
                 if guard_mem_over {
@@ -5830,6 +6683,12 @@ fn classify_inner(
                     if !cap.apart() && !cap.has_open() {
                         break;
                     }
+                    if large_ontology && !cap.apart() {
+                        let w = cap.open_work();
+                        if w.0 <= 256 && w.2.saturating_add(w.3) <= 512 {
+                            break;
+                        }
+                    }
                     let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
                         return Ok(None);
                     };
@@ -6006,11 +6865,6 @@ fn classify_inner(
     {
         return Ok(None);
     }
-
-    const FULL_TABLEAU_CAP: usize = 3500;
-    const SMALL_OPEN: usize = 64;
-    let large_ontology = rows.len() > FULL_TABLEAU_CAP;
-    let max_batch_module: usize = if rows.len() <= 200_000 { 32_768 } else { 8_192 };
 
     // The rows that a run of Tier D on the module of the classes left gives them, or
     // `None` when the module does not settle them.
@@ -6190,7 +7044,11 @@ fn classify_inner(
                 }
             };
             if let Some(m) = m_star {
-                if m.len() <= FULL_MODULE_CAP {
+                let prefer_bottom = !unsat_open.is_empty()
+                    && m_full_backup
+                        .as_ref()
+                        .is_some_and(|b| b.vec.len() <= m.len() * 3 / 2 + 256);
+                if m.len() <= FULL_MODULE_CAP && !prefer_bottom {
                     module = Some(m);
                     star_mode = true;
                     full_fallback = true;
@@ -6229,7 +7087,22 @@ fn classify_inner(
         let candidates = (!cap.extras.is_empty()).then_some(cap.extras.as_slice());
         let mut tried_backup_tableau = false;
         let settle_with_tableau = |m: &[&K]| -> Result<Option<(Vec<K>, usize)>, Error> {
-            match tableau::settle(m, &seed, top_open, &low_tax, &low_rows, candidates, &s) {
+            let par = ParallelAdmit::new(session, retained);
+            let res = with_work(&effort.tableau_work, tableau::WORK, |work| {
+                tableau::settle_par(
+                    m,
+                    &seed,
+                    top_open,
+                    &low_tax,
+                    &low_rows,
+                    candidates,
+                    work,
+                    (par.threads > 1).then_some(&par),
+                    &s,
+                )
+            });
+            par.sync_peak(session);
+            match res {
                 Ok(found) => Ok(found),
                 Err(Error::Memory { .. }) => Ok(None),
                 Err(e) => Err(e),
@@ -6267,8 +7140,9 @@ fn classify_inner(
                 Ok(found)
             };
         let tried_tableau_first = limits.dl_attempt_work.is_none()
-            && (DIRECT_TABLEAU_MODULE_MIN..=DIRECT_TABLEAU_MODULE_CAP).contains(&module.len())
-            && seed.len() <= DIRECT_TABLEAU_SEED_CAP;
+            && (((DIRECT_TABLEAU_MODULE_MIN..=DIRECT_TABLEAU_MODULE_CAP).contains(&module.len())
+                && seed.len() <= DIRECT_TABLEAU_SEED_CAP)
+                || wide);
         if tried_tableau_first {
             let direct = run_tableau(&module, m_full_backup.as_ref().map(|b| b.vec.as_slice()))?;
             if let Some((mut proved, tests)) = direct {
@@ -6440,14 +7314,7 @@ fn classify_inner(
             return Ok(None);
         }
         let mark = meter.mark();
-        // Give batched module settlement its own row-work counter while sharing the same
-        // memory meter, cancellation/deadline limits, and one shared tableau work budget.
-        let s = Scratch {
-            meter: &meter,
-            limits,
-            work: Cell::new(0),
-        };
-        let res = (|| -> Result<Option<Rows>, Error> {
+        let run_batches = |shared_work: &mut usize| -> Result<Option<Rows>, Error> {
             // Keep the wider module budget for ordinary batches. Counted probes
             // share a tableau work bound and need smaller multi-seed modules.
             let Some(large) = counted_gap(&s)? else {
@@ -6523,7 +7390,7 @@ fn classify_inner(
             };
 
             let mut proved_all: Vec<K> = Vec::new();
-            let mut shared_work = tableau::BATCH_WORK;
+
             let mut total_tests = 0usize;
             let mut total_settled = 0usize;
 
@@ -6563,13 +7430,306 @@ fn classify_inner(
                 .rev()
                 .map(|c| c.to_vec())
                 .collect();
-            while let Some(mut batch) = unsat_queue.pop() {
+            let par_threads = if limits.charge.is_some() {
+                1
+            } else {
+                threads_of(limits).clamp(1, 8)
+            };
+            let mut no_parallel_singleton: FxHashSet<u32> = FxHashSet::default();
+            while !unsat_queue.is_empty() {
                 poll(limits)?;
+                // Parallel wave when 2+ batches are ready in `unsat_queue`.
+                if par_threads > 1
+                    && unsat_queue.len() >= 2
+                    && limits.dl_attempt_work.is_none()
+                    && *shared_work > 0
+                {
+                    struct UnsatTask<'a> {
+                        batch: Vec<u32>,
+                        module: crate::transform::ExtractedModule<'a>,
+                        pruned: Option<Vec<&'a K>>,
+                        is_bottom: bool,
+                        slice_cap: usize,
+                    }
+                    struct UnsatWaveOut {
+                        proved: Vec<K>,
+                        proved_unsat: Vec<u32>,
+                        sat_unsat_open: Vec<u32>,
+                        settled_unsat: Vec<u32>,
+                        complete: bool,
+                        tests: usize,
+                    }
+                    let mut wave_buffers = Held::new(s.meter);
+                    let mut wave: Vec<UnsatTask<'_>> = Vec::new();
+                    wave_buffers.reserve_vec(&mut wave, par_threads, &s)?;
+                    let mut deferred_serial: Vec<Vec<u32>> = Vec::new();
+                    while wave.len() < par_threads {
+                        let Some(mut batch) = unsat_queue.pop() else {
+                            break;
+                        };
+                        batch.retain(|&x| !proved_unsat[x as usize]);
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        if batch.len() == 1 && no_parallel_singleton.contains(&batch[0]) {
+                            wave_buffers.push_vec(&mut deferred_serial, batch, &s)?;
+                            continue;
+                        }
+                        let seed_iris: Vec<&str> = batch
+                            .iter()
+                            .filter_map(|&x| {
+                                low_tax.node(x as usize).classes.first().map(Class::as_str)
+                            })
+                            .collect();
+                        let cap_limit = if batch.len() > 1 {
+                            Some(max_batch_module)
+                        } else {
+                            Some(SINGLETON_MODULE_CAP)
+                        };
+                        let stopped = OnceCell::new();
+                        let stop = || record_stop(limits, &stopped);
+                        let mut is_bottom = true;
+                        let extracted =
+                            match loc.bottom_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                                Ok(m) => m,
+                                Err(Stopped::Memory) => None,
+                                Err(Stopped::Caller) => {
+                                    for mut t in wave {
+                                        if let Some(p) = t.pruned {
+                                            meter.free(vec_bytes(&p));
+                                        }
+                                        t.module.free(&meter);
+                                    }
+                                    loc.free(&meter);
+                                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                                }
+                            };
+                        let extracted = match extracted {
+                            Some(m) => Some(m),
+                            None if batch.len() > 1 => {
+                                let mid = batch.len() / 2;
+                                let right = batch.split_off(mid);
+                                unsat_queue.push(right);
+                                unsat_queue.push(batch);
+                                continue;
+                            }
+                            None => {
+                                is_bottom = false;
+                                match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                                    Ok(m) => m,
+                                    Err(Stopped::Memory) => None,
+                                    Err(Stopped::Caller) => {
+                                        for mut t in wave {
+                                            if let Some(p) = t.pruned {
+                                                meter.free(vec_bytes(&p));
+                                            }
+                                            t.module.free(&meter);
+                                        }
+                                        loc.free(&meter);
+                                        return Err(stopped
+                                            .into_inner()
+                                            .unwrap_or(Error::Cancelled));
+                                    }
+                                }
+                            }
+                        };
+                        let Some(mut m) = extracted else {
+                            for mut t in wave {
+                                if let Some(p) = t.pruned {
+                                    meter.free(vec_bytes(&p));
+                                }
+                                t.module.free(&meter);
+                            }
+                            loc.free(&meter);
+                            return Ok(None);
+                        };
+                        let pruned = if is_bottom {
+                            match prune_disconnected_abox(&m.axioms, &s) {
+                                Ok(p) => p.map(HeldVec::into_vec),
+                                Err(e) => {
+                                    m.free(&meter);
+                                    for mut t in wave {
+                                        if let Some(p) = t.pruned {
+                                            meter.free(vec_bytes(&p));
+                                        }
+                                        t.module.free(&meter);
+                                    }
+                                    loc.free(&meter);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let slice_cap = if batch.len() > 1 {
+                            PER_BATCH_WORK
+                                .max(batch.len().saturating_mul(1_500_000))
+                                .min(48_000_000)
+                        } else {
+                            PER_SINGLETON_WORK
+                        };
+                        wave.push(UnsatTask {
+                            batch,
+                            module: m,
+                            pruned,
+                            is_bottom,
+                            slice_cap,
+                        });
+                    }
+                    for b in deferred_serial {
+                        unsat_queue.push(b);
+                    }
+                    if wave.len() >= 2 {
+                        let par = ParallelAdmit::new(session, retained);
+                        let dispatched =
+                            par.dispatch(wave.len(), shared_work, &s, |i, ws, budget| {
+                                let task = &wave[i];
+                                let low_tax = &low_tax;
+                                let low_rows = &low_rows;
+                                let individuals = &individuals;
+
+                                let mod_axioms: &[&K] =
+                                    task.pruned.as_deref().unwrap_or(&task.module.axioms);
+                                let bq = tableau::BatchQueries {
+                                    top_candidates: &[],
+                                    class_pairs: &[],
+                                    unsat_nodes: &task.batch,
+                                    ind_pairs: &[],
+                                    is_bottom_module: task.is_bottom,
+                                };
+                                let mut slice = (*budget).min(task.slice_cap);
+                                let before_slice = slice;
+                                let answer = tableau::settle_batch(
+                                    mod_axioms,
+                                    &bq,
+                                    low_tax,
+                                    low_rows,
+                                    individuals,
+                                    &mut slice,
+                                    ws,
+                                );
+                                *budget -= before_slice - slice;
+                                match answer {
+                                    Ok(Some(mut res)) => {
+                                        let proved = res.take_proof();
+                                        Ok(Some(UnsatWaveOut {
+                                            proved,
+                                            proved_unsat: res.proved_unsat,
+                                            sat_unsat_open: res.sat_unsat_open,
+                                            settled_unsat: res.settled_unsat,
+                                            complete: res.complete,
+                                            tests: res.tests,
+                                        }))
+                                    }
+                                    Ok(None) | Err(Error::Memory { .. }) => Ok(None),
+                                    Err(e) => Err(e),
+                                }
+                            });
+                        par.sync_peak(session);
+                        let (results, _outputs) = dispatched?;
+                        let mut wave_err: Option<Error> = None;
+                        let mut fallback_singletons: Vec<Vec<u32>> = Vec::new();
+                        for (mut task, res) in wave.into_iter().zip(results) {
+                            let mut batch = task.batch;
+                            let is_bottom = task.is_bottom;
+                            if let Some(p) = task.pruned {
+                                meter.free(vec_bytes(&p));
+                            }
+                            task.module.free(&meter);
+                            if wave_err.is_some() {
+                                continue;
+                            }
+                            let tab_res = match res {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    wave_err = Some(e);
+                                    continue;
+                                }
+                            };
+                            if let Some(res) = tab_res {
+                                total_tests += res.tests;
+                                for u in res.proved_unsat {
+                                    mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                                }
+                                if !is_bottom {
+                                    for u in res.sat_unsat_open {
+                                        if !proved_unsat[u as usize]
+                                            && let Err(e) = s.push(&mut need_bottom_backup, u)
+                                        {
+                                            wave_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if wave_err.is_none()
+                                    && let Err(e) = push_proved(&mut proved_all, res.proved)
+                                {
+                                    wave_err = Some(e);
+                                    continue;
+                                }
+                                if res.complete {
+                                    total_settled += batch.len();
+                                    continue;
+                                }
+                                let mut settled_unsat = res.settled_unsat;
+                                settled_unsat.sort_unstable();
+                                let before_len = batch.len();
+                                batch.retain(|x| {
+                                    !proved_unsat[*x as usize]
+                                        && settled_unsat.binary_search(x).is_err()
+                                });
+                                total_settled += before_len.saturating_sub(batch.len());
+                                if batch.is_empty() {
+                                    continue;
+                                }
+                                if batch.len() < before_len {
+                                    if batch.len() <= 8 {
+                                        for x in batch.into_iter().rev() {
+                                            unsat_queue.push(vec![x]);
+                                        }
+                                    } else {
+                                        let mid = batch.len() / 2;
+                                        let right = batch.split_off(mid);
+                                        unsat_queue.push(right);
+                                        unsat_queue.push(batch);
+                                    }
+                                    continue;
+                                }
+                            }
+                            if batch.len() > 1 {
+                                let mid = batch.len() / 2;
+                                let right = batch.split_off(mid);
+                                unsat_queue.push(right);
+                                unsat_queue.push(batch);
+                            } else {
+                                no_parallel_singleton.insert(batch[0]);
+                                wave_buffers.push_vec(&mut fallback_singletons, batch, &s)?;
+                            }
+                        }
+                        if let Some(e) = wave_err {
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                        for batch in fallback_singletons {
+                            unsat_queue.push(batch);
+                        }
+                        continue;
+                    } else if let Some(mut task) = wave.pop() {
+                        if let Some(p) = task.pruned {
+                            meter.free(vec_bytes(&p));
+                        }
+                        task.module.free(&meter);
+                        unsat_queue.push(task.batch);
+                    }
+                }
+                let Some(mut batch) = unsat_queue.pop() else {
+                    break;
+                };
                 batch.retain(|&x| !proved_unsat[x as usize]);
                 if batch.is_empty() {
                     continue;
                 }
-                if shared_work == 0 && limits.dl_attempt_work.is_none() {
+                if *shared_work == 0 && limits.dl_attempt_work.is_none() {
                     loc.free(&meter);
                     return Ok(None);
                 }
@@ -6646,7 +7806,7 @@ fn classify_inner(
                     } else {
                         PER_SINGLETON_WORK
                     };
-                    let mut slice = shared_work.min(slice_cap);
+                    let mut slice = (*shared_work).min(slice_cap);
                     let before_slice = slice;
                     let r = tableau::settle_batch(
                         mod_axioms,
@@ -6657,7 +7817,7 @@ fn classify_inner(
                         &mut slice,
                         &s,
                     );
-                    shared_work = shared_work.saturating_sub(before_slice - slice);
+                    *shared_work = shared_work.saturating_sub(before_slice - slice);
                     match r {
                         Ok(r) => r,
                         Err(Error::Memory { .. }) => None,
@@ -6770,7 +7930,7 @@ fn classify_inner(
                 if batch.is_empty() {
                     continue;
                 }
-                if shared_work == 0 && limits.dl_attempt_work.is_none() {
+                if *shared_work == 0 && limits.dl_attempt_work.is_none() {
                     loc.free(&meter);
                     return Ok(None);
                 }
@@ -6828,7 +7988,7 @@ fn classify_inner(
                     } else {
                         PER_SINGLETON_WORK
                     };
-                    let mut slice = shared_work.min(slice_cap);
+                    let mut slice = (*shared_work).min(slice_cap);
                     let before_slice = slice;
                     let r = tableau::settle_batch(
                         backup_axioms,
@@ -6839,7 +7999,7 @@ fn classify_inner(
                         &mut slice,
                         &s,
                     );
-                    shared_work = shared_work.saturating_sub(before_slice - slice);
+                    *shared_work = shared_work.saturating_sub(before_slice - slice);
                     match r {
                         Ok(r) => r,
                         Err(Error::Memory { .. }) => None,
@@ -7035,8 +8195,305 @@ fn classify_inner(
             worklist.reverse();
 
             let mut next_scan = 0usize;
-            while let Some(mut batch_idxs) = worklist.pop() {
+            let mut no_parallel_obl: FxHashSet<usize> = FxHashSet::default();
+            while !worklist.is_empty() {
                 poll(limits)?;
+                if par_threads > 1
+                    && worklist.len() >= 2
+                    && limits.dl_attempt_work.is_none()
+                    && *shared_work > 0
+                {
+                    struct QueryTask<'a> {
+                        batch_idxs: Vec<usize>,
+                        module: crate::transform::ExtractedModule<'a>,
+                        top_cands: Vec<u32>,
+                        class_pairs: Vec<(u32, Vec<u32>)>,
+                        ind_pairs: Vec<(usize, Vec<u32>)>,
+                        slice_cap: usize,
+                    }
+                    struct QueryWaveOut {
+                        proved: Vec<K>,
+                        proved_unsat: Vec<u32>,
+                        settled_class_pairs: Vec<(u32, u32)>,
+                        complete: bool,
+                        tests: usize,
+                    }
+                    let mut wave_buffers = Held::new(s.meter);
+                    let mut wave: Vec<QueryTask<'_>> = Vec::new();
+                    wave_buffers.reserve_vec(&mut wave, par_threads, &s)?;
+                    let mut deferred_serial: Vec<Vec<usize>> = Vec::new();
+                    while wave.len() < par_threads {
+                        let Some(mut batch_idxs) = worklist.pop() else {
+                            break;
+                        };
+                        batch_idxs.retain(|&idx| {
+                            if obl_settled[idx] {
+                                return false;
+                            }
+                            if let Obl::Sub(x, d) = obls[idx]
+                                && (proved_unsat[x as usize] || proved_sub.contains(&(x, d)))
+                            {
+                                obl_settled[idx] = true;
+                                return false;
+                            }
+                            true
+                        });
+                        if batch_idxs.is_empty() {
+                            continue;
+                        }
+                        if batch_idxs.len() == 1 && no_parallel_obl.contains(&batch_idxs[0]) {
+                            wave_buffers.push_vec(&mut deferred_serial, batch_idxs, &s)?;
+                            continue;
+                        }
+                        let mut seed_iris: Vec<&str> = Vec::new();
+                        for &idx in &batch_idxs {
+                            match obls[idx] {
+                                Obl::Top(d) => {
+                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                        seed_iris.push(c.as_str());
+                                    }
+                                }
+                                Obl::Sub(x, d) => {
+                                    if let Some(c) = low_tax.node(x as usize).classes.first() {
+                                        seed_iris.push(c.as_str());
+                                    }
+                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                        seed_iris.push(c.as_str());
+                                    }
+                                }
+                                Obl::Ind(i, d) => {
+                                    seed_iris.push(individuals[i].as_str());
+                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                        seed_iris.push(c.as_str());
+                                    }
+                                }
+                            }
+                        }
+                        let cap_limit = if batch_idxs.len() > 1 {
+                            Some(max_batch_module)
+                        } else {
+                            Some(SINGLETON_MODULE_CAP)
+                        };
+                        let stopped = OnceCell::new();
+                        let stop = || record_stop(limits, &stopped);
+                        let extracted =
+                            match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                                Ok(m) => m,
+                                Err(Stopped::Memory) => None,
+                                Err(Stopped::Caller) => {
+                                    for mut t in wave {
+                                        t.module.free(&meter);
+                                    }
+                                    loc.free(&meter);
+                                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                                }
+                            };
+                        let Some(m) = extracted else {
+                            if batch_idxs.len() > 1 {
+                                let mid = batch_idxs.len() / 2;
+                                let right = batch_idxs.split_off(mid);
+                                worklist.push(right);
+                                worklist.push(batch_idxs);
+                                continue;
+                            }
+                            for mut t in wave {
+                                t.module.free(&meter);
+                            }
+                            loc.free(&meter);
+                            return Ok(None);
+                        };
+                        let mut top_cands: Vec<u32> = Vec::new();
+                        let mut class_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                        let mut ind_map: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+                        for &idx in &batch_idxs {
+                            match obls[idx] {
+                                Obl::Top(d) => wave_buffers.push_vec(&mut top_cands, d, &s)?,
+                                Obl::Sub(x, d) => {
+                                    let entry = wave_buffers.map_entry(&mut class_map, x, &s)?;
+                                    wave_buffers.push_vec(entry, d, &s)?;
+                                }
+                                Obl::Ind(i, d) => {
+                                    let entry = wave_buffers.map_entry(&mut ind_map, i, &s)?;
+                                    wave_buffers.push_vec(entry, d, &s)?;
+                                }
+                            }
+                        }
+                        top_cands.sort_unstable();
+                        top_cands.dedup();
+                        let mut class_pairs: Vec<(u32, Vec<u32>)> = Vec::new();
+                        wave_buffers.reserve_vec(&mut class_pairs, class_map.len(), &s)?;
+                        class_pairs.extend(class_map);
+                        class_pairs
+                            .sort_unstable_by_key(|&(x, _)| (low_rows.above[x as usize].len(), x));
+                        for (_, v) in &mut class_pairs {
+                            v.sort_unstable();
+                            v.dedup();
+                        }
+                        let mut ind_pairs: Vec<(usize, Vec<u32>)> = Vec::new();
+                        wave_buffers.reserve_vec(&mut ind_pairs, ind_map.len(), &s)?;
+                        ind_pairs.extend(ind_map);
+                        ind_pairs.sort_unstable_by_key(|&(i, _)| i);
+                        for (_, v) in &mut ind_pairs {
+                            v.sort_unstable();
+                            v.dedup();
+                        }
+                        let slice_cap = if batch_idxs.len() > 1 {
+                            PER_BATCH_WORK
+                                .max(batch_idxs.len().saturating_mul(250_000))
+                                .min(128_000_000)
+                        } else {
+                            PER_SINGLETON_WORK
+                        };
+                        wave.push(QueryTask {
+                            batch_idxs,
+                            module: m,
+                            top_cands,
+                            class_pairs,
+                            ind_pairs,
+                            slice_cap,
+                        });
+                    }
+                    for b in deferred_serial {
+                        worklist.push(b);
+                    }
+                    if wave.len() >= 2 {
+                        let par = ParallelAdmit::new(session, retained);
+                        let dispatched =
+                            par.dispatch(wave.len(), shared_work, &s, |i, ws, budget| {
+                                let task = &wave[i];
+                                let low_tax = &low_tax;
+                                let low_rows = &low_rows;
+                                let individuals = &individuals;
+
+                                let bq = tableau::BatchQueries {
+                                    top_candidates: &task.top_cands,
+                                    class_pairs: &task.class_pairs,
+                                    unsat_nodes: &[],
+                                    ind_pairs: &task.ind_pairs,
+                                    is_bottom_module: false,
+                                };
+                                let mut slice = (*budget).min(task.slice_cap);
+                                let before_slice = slice;
+                                let answer = tableau::settle_batch(
+                                    &task.module.axioms,
+                                    &bq,
+                                    low_tax,
+                                    low_rows,
+                                    individuals,
+                                    &mut slice,
+                                    ws,
+                                );
+                                *budget -= before_slice - slice;
+                                match answer {
+                                    Ok(Some(mut res)) => {
+                                        let proved = res.take_proof();
+                                        Ok(Some(QueryWaveOut {
+                                            proved,
+                                            proved_unsat: res.proved_unsat,
+                                            settled_class_pairs: res.settled_class_pairs,
+                                            complete: res.complete,
+                                            tests: res.tests,
+                                        }))
+                                    }
+                                    Ok(None) | Err(Error::Memory { .. }) => Ok(None),
+                                    Err(e) => Err(e),
+                                }
+                            });
+                        par.sync_peak(session);
+                        let (results, _outputs) = dispatched?;
+                        let mut wave_err: Option<Error> = None;
+                        let mut fallback_singletons: Vec<Vec<usize>> = Vec::new();
+                        for (mut task, res) in wave.into_iter().zip(results) {
+                            task.module.free(&meter);
+                            if wave_err.is_some() {
+                                continue;
+                            }
+                            let tab_res = match res {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    wave_err = Some(e);
+                                    continue;
+                                }
+                            };
+                            if let Some(res) = tab_res {
+                                total_tests += res.tests;
+                                for u in res.proved_unsat {
+                                    mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                                }
+                                record_proved_subs(
+                                    res.proved.as_slice(),
+                                    &low_tax,
+                                    &kids,
+                                    &mut proved_sub,
+                                );
+                                if let Err(e) = push_proved(&mut proved_all, res.proved) {
+                                    wave_err = Some(e);
+                                    continue;
+                                }
+                                if res.complete {
+                                    total_settled += task.batch_idxs.len();
+                                    for &idx in &task.batch_idxs {
+                                        obl_settled[idx] = true;
+                                    }
+                                    continue;
+                                }
+                                if !res.settled_class_pairs.is_empty() {
+                                    let mut settled_set = FxHashSet::default();
+                                    for pair in res.settled_class_pairs {
+                                        wave_buffers.insert_set(&mut settled_set, pair, &s)?;
+                                    }
+                                    for &idx in &task.batch_idxs {
+                                        if !obl_settled[idx]
+                                            && let Obl::Sub(x, d) = obls[idx]
+                                            && (proved_unsat[x as usize]
+                                                || proved_sub.contains(&(x, d))
+                                                || settled_set.contains(&(x, d)))
+                                        {
+                                            obl_settled[idx] = true;
+                                            total_settled += 1;
+                                        }
+                                    }
+                                }
+                                let before_len = task.batch_idxs.len();
+                                task.batch_idxs.retain(|&idx| !obl_settled[idx]);
+                                if task.batch_idxs.is_empty() {
+                                    continue;
+                                }
+                                if task.batch_idxs.len() < before_len {
+                                    worklist.push(task.batch_idxs);
+                                    continue;
+                                }
+                            }
+                            if task.batch_idxs.len() > 1 {
+                                let mid = task.batch_idxs.len() / 2;
+                                let right = task.batch_idxs.split_off(mid);
+                                worklist.push(right);
+                                worklist.push(task.batch_idxs);
+                            } else {
+                                no_parallel_obl.insert(task.batch_idxs[0]);
+                                wave_buffers.push_vec(
+                                    &mut fallback_singletons,
+                                    task.batch_idxs,
+                                    &s,
+                                )?;
+                            }
+                        }
+                        if let Some(e) = wave_err {
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                        for b in fallback_singletons {
+                            worklist.push(b);
+                        }
+                        continue;
+                    } else if let Some(mut task) = wave.pop() {
+                        task.module.free(&meter);
+                        worklist.push(task.batch_idxs);
+                    }
+                }
+                let Some(mut batch_idxs) = worklist.pop() else {
+                    break;
+                };
                 batch_idxs.retain(|&idx| {
                     if obl_settled[idx] {
                         return false;
@@ -7221,7 +8678,7 @@ fn classify_inner(
                 let mut combined = Vec::with_capacity(batch_idxs.len() + extra_idxs.len());
                 combined.extend_from_slice(&batch_idxs);
                 combined.extend_from_slice(&extra_idxs);
-                let tab_res = match run_query_slice(&combined, &m.axioms, &mut shared_work) {
+                let tab_res = match run_query_slice(&combined, &m.axioms, shared_work) {
                     Ok(r) => r,
                     Err(e) => {
                         m.free(&meter);
@@ -7276,7 +8733,7 @@ fn classify_inner(
                 }
                 if !extra_idxs.is_empty() {
                     // Retry the core batch without opportunistically pulled obligations.
-                    let retry = match run_query_slice(&batch_idxs, &m.axioms, &mut shared_work) {
+                    let retry = match run_query_slice(&batch_idxs, &m.axioms, shared_work) {
                         Ok(r) => r,
                         Err(e) => {
                             m.free(&meter);
@@ -7417,7 +8874,8 @@ fn classify_inner(
             proved_all.dedup();
             let after_heap = heap(&proved_all);
             Ok(Some(Rows::proved(proved_all, after_heap)))
-        })();
+        };
+        let res = with_work(&effort.batch_work, tableau::BATCH_WORK, run_batches);
         let kept = res
             .as_ref()
             .ok()
@@ -7430,8 +8888,10 @@ fn classify_inner(
     // The rounds of guarded bounds, each made once: while no bound is consistent or
     // the bounds leave the types of an individual apart, and once more for the classes
     // that a module does not settle.
-    let rounds = if large_ontology {
-        [(0u8, false), (1u8, true), (2u8, true)]
+    let rounds = if neg_univ_heavy {
+        [(2u8, true), (1u8, true), (0u8, false)]
+    } else if large_ontology {
+        [(1u8, true), (2u8, true), (0u8, false)]
     } else {
         [(0u8, false), (2u8, false), (2u8, true)]
     };
@@ -7519,25 +8979,36 @@ fn classify_inner(
             // When Horn upper bounds leave consistency or individual types unsettled, try
             // settling the full logical ontology directly via the SROIQ(D) tableau if small.
             let mut logical_rows: Vec<&K> = Vec::new();
+            let mut non_decl_count = 0usize;
             for (i, &ax) in rows.iter().enumerate() {
                 if i.is_multiple_of(RANGE_POLL_STEP) {
                     poll(limits)?;
                 }
                 if logical(ax) && !eliminated_datatypes.contains(&i) {
+                    if !matches!(ax, K::Declaration(_)) {
+                        non_decl_count += 1;
+                    }
                     s.push(&mut logical_rows, ax)?;
                 }
             }
-            let full_ans = if logical_rows.len() <= FULL_TABLEAU_CAP {
-                match tableau::settle_full(
-                    &logical_rows,
-                    &low_tax,
-                    &low_rows,
-                    &individuals,
-                    &low_types,
-                    (cap.count > 0).then_some(cap.extras.as_slice()),
-                    cap.extra_types.as_deref(),
-                    &s,
-                ) {
+            let full_ans = if non_decl_count <= FULL_TABLEAU_CAP {
+                let par = ParallelAdmit::new(session, retained);
+                let res = with_work(&effort.tableau_work, tableau::WORK, |work| {
+                    tableau::settle_full_par(
+                        &logical_rows,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &low_types,
+                        (cap.count > 0).then_some(cap.extras.as_slice()),
+                        cap.extra_types.as_deref(),
+                        work,
+                        (par.threads > 1).then_some(&par),
+                        &s,
+                    )
+                });
+                par.sync_peak(session);
+                match res {
                     Ok(ans) => ans,
                     Err(Error::Memory { .. }) => None,
                     Err(e) => {
@@ -7555,6 +9026,7 @@ fn classify_inner(
                     effort.tableau = tests;
                     effort.guarded = cap.guarded;
                     cap.free(&meter);
+                    drop(saved_low);
                     meter.free(
                         low_tax
                             .estimated_bytes()
@@ -7624,28 +9096,11 @@ fn classify_inner(
         }
         effort.settled = 0;
         effort.tableau = 0;
-        if large_ontology || round >= rounds.len() {
-            let cur_work = cap.open_work();
-            if last_batched_work != Some(cur_work) {
-                last_batched_work = Some(cur_work);
-                if let Some(rows) = settle_batched(
-                    &cap,
-                    &mut effort.runs,
-                    &mut effort.settled,
-                    &mut effort.tableau,
-                )? {
-                    meter.free(vec_bytes(&open));
-                    generators = rows;
-                    break;
-                }
-            }
-        }
-        effort.settled = 0;
-        effort.tableau = 0;
-        // A batch can decline even when one bottom module of the terminology
-        // settles every open class. Consistency and all individual types are
-        // settled here. Retry once, without a full-ontology fallback or any
-        // partial batch answers, while the folded bounds are still live.
+        // On large ontologies with plain roles and many open classes, try the single
+        // individual-free terminology bottom module (`O \ A`) BEFORE batched star modules:
+        // consistency and individual types are already settled here, so when the terminology
+        // module mentions no individual, one ABox-free tableau pass settles every open class
+        // without paying star-module ABox overhead.
         if large_ontology && open.len() > SMALL_OPEN && plain_roles && !tried_wide_terminology {
             tried_wide_terminology = true;
             if s.spend_and_poll(rows.len().saturating_mul(2))? {
@@ -7678,6 +9133,24 @@ fn classify_inner(
                 }
             }
         }
+        if large_ontology || round >= rounds.len() {
+            let cur_work = cap.open_work();
+            if last_batched_work != Some(cur_work) {
+                last_batched_work = Some(cur_work);
+                if let Some(rows) = settle_batched(
+                    &cap,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )? {
+                    meter.free(vec_bytes(&open));
+                    generators = rows;
+                    break;
+                }
+            }
+        }
+        effort.settled = 0;
+        effort.tableau = 0;
         let before = open.len();
         meter.free(vec_bytes(&open));
         drop(open);
@@ -7739,6 +9212,13 @@ fn classify_inner(
             .saturating_add(closure_bytes(&low_rows))
             .saturating_add(vec_bytes(&low_types)),
     );
+    if generators.axioms.is_empty()
+        && let Some((answer, stats, with)) = saved_low.take()
+    {
+        drop((cap, low_rows, low_types));
+        return finish(sat, answer, true, low_tax, stats, with);
+    }
+    drop(saved_low);
     drop((cap, low_tax, low_rows, low_types));
 
     let Some((answer, true, tax, stats, with)) =

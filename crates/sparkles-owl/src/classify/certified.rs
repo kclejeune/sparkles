@@ -41,6 +41,20 @@ impl Session<'_> {
         self.component(sat, rows, changes, beside, horn, None)
     }
 
+    /// Like [`Session::exact`], but skips building the transitively reduced [`Taxonomy`]
+    /// when the caller only reads saturated subsumptions and realizations directly from `sat`.
+    pub(super) fn exact_without_taxonomy(
+        &self,
+        sat: &mut Saturation,
+        rows: &[&AxiomKind],
+        beside: usize,
+        horn: bool,
+    ) -> Result<Option<(bool, Stats)>, Error> {
+        Ok(self
+            .run_component(sat, rows, None, beside, horn, false)?
+            .map(|(consistent, _, stats)| (consistent, stats)))
+    }
+
     pub(super) fn component(
         &self,
         sat: &mut Saturation,
@@ -50,6 +64,29 @@ impl Session<'_> {
         horn: bool,
         certified_taxonomy: Option<Taxonomy>,
     ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+        let Some((consistent, t, stats)) = self.run_component(
+            sat,
+            rows,
+            changes,
+            beside,
+            horn,
+            certified_taxonomy.is_none(),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(t.or(certified_taxonomy).map(|t| (consistent, t, stats)))
+    }
+
+    fn run_component(
+        &self,
+        sat: &mut Saturation,
+        rows: &[&AxiomKind],
+        changes: Option<Changes<'_>>,
+        beside: usize,
+        horn: bool,
+        with_taxonomy: bool,
+    ) -> Result<Option<(bool, Option<Taxonomy>, Stats)>, Error> {
         let mut peak = self.peak.get();
         sat.skip_dl = horn;
         // A Horn run of a session whose earlier Horn run passed its memory budget starts
@@ -66,7 +103,7 @@ impl Session<'_> {
             self.limits,
             self.admitted,
             &mut peak,
-            certified_taxonomy.is_none(),
+            with_taxonomy,
             AttemptProvenance::Ineligible,
         );
         sat.horn_defer = false;
@@ -96,7 +133,7 @@ impl Session<'_> {
                 self.limits,
                 self.admitted,
                 &mut peak,
-                certified_taxonomy.is_none(),
+                with_taxonomy,
                 AttemptProvenance::Ineligible,
             );
             sat.horn_defer = false;
@@ -123,7 +160,7 @@ impl Session<'_> {
             {
                 self.peak.set(self.peak.get().max(stats.peak_memory));
                 stats.horn_deferred |= deferred;
-                Ok(t.or(certified_taxonomy).map(|t| (consistent, t, stats)))
+                Ok(Some((consistent, t, stats)))
             }
             Ok(_) | Err(Error::Incomplete(_)) => Ok(None),
             Err(e) => Err(e),

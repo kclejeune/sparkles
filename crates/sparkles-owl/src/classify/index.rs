@@ -134,9 +134,13 @@ impl<T> std::ops::Deref for Names<T> {
 
 impl<T: Named> Names<T> {
     pub fn get(&self, x: &T) -> Option<u32> {
-        let h = name_hash(x.name());
+        self.get_iri(x.name())
+    }
+
+    pub fn get_iri(&self, iri: &str) -> Option<u32> {
+        let h = name_hash(iri);
         self.table
-            .find(h, |&i| self.items[i as usize].name() == x.name())
+            .find(h, |&i| self.items[i as usize].name() == iri)
             .copied()
     }
 

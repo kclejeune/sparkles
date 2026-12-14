@@ -81,13 +81,13 @@ use super::super::dtcheck::solve::{
     Prop as DataProp, check_bounded as check_data_bounded,
 };
 use super::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// The most steps of the tests of one call.
-const WORK: usize = 1 << 26;
+pub(super) const WORK: usize = 1 << 26;
 /// The most nodes of one completion tree.
 const NODES: usize = 1 << 14;
 /// The most members of a property disjointness that is read as its pairs.
@@ -417,7 +417,44 @@ struct Kb {
     data_cache: HashMap<Box<[u32]>, bool>,
     /// Symbolic counted-proxy profile built before absorption.
     counted: CountedProfile,
+    /// Whether any TBox/RBox concept expression in the module mentions a nominal
+    /// (`ObjectOneOf` or `ObjectHasValue`). When false and consistency is known,
+    /// class satisfiability / subsumption tests can skip ABox initialization by
+    /// the disjoint-union model property of SRIQ(D).
+    has_nominals: bool,
+    /// Cached deterministic pre-completion of the ABox (`dep = 0`), shared COW via `Rc<Node>`.
+    base_abox: BaseAboxState,
+    /// Cached complete clash-free model of the ABox (`dep = 0`), used as a one-sided SAT
+    /// witness seed for class tests on nominal KBs.
+    complete_abox: CompleteAboxState,
     mem: Reserve,
+}
+
+struct BaseAbox {
+    st: State,
+    /// Shared live-byte cell referenced by `Rc<Node>` inside `st.nodes`.
+    _live: Rc<Cell<usize>>,
+}
+
+enum BaseAboxState {
+    Unbuilt,
+    Ready(Box<BaseAbox>),
+    Unavailable,
+}
+
+struct CompleteAbox {
+    st: State,
+    /// True when the ABox completed with zero nondeterministic branches and no learned
+    /// anchor cuts, making UNSAT results from this state exact too.
+    deterministic: bool,
+    /// Shared live-byte cell referenced by `Rc<Node>` inside `st.nodes`.
+    _live: Rc<Cell<usize>>,
+}
+
+enum CompleteAboxState {
+    Unbuilt,
+    Ready(Box<CompleteAbox>),
+    Unavailable,
 }
 
 fn data_atom_key(a: DataAtom) -> (u8, usize, u64, Rid) {
@@ -828,6 +865,7 @@ impl Kb {
                 self.not(c, s)?
             }
             C::ObjectOneOf(ns) => {
+                self.has_nominals = true;
                 let mut parts = Vec::with_capacity(ns.len());
                 for ind in ns {
                     if matches!(ind, Individual::Anonymous(_)) {
@@ -841,6 +879,7 @@ impl Kb {
                 self.or(parts, s)?
             }
             C::ObjectHasValue(p, ind) => {
+                self.has_nominals = true;
                 if matches!(ind, Individual::Anonymous(_)) {
                     return Ok(None);
                 }
@@ -1514,6 +1553,9 @@ impl Kb {
             data_atom_of: HashMap::new(),
             data_cache: HashMap::new(),
             counted: CountedProfile::default(),
+            has_nominals: false,
+            base_abox: BaseAboxState::Unbuilt,
+            complete_abox: CompleteAboxState::Unbuilt,
             mem: Reserve {
                 used: 0,
                 reserved: 0,
@@ -4290,6 +4332,19 @@ impl Deps {
     }
 }
 
+fn shares_sorted_polled(a: &[u32], b: &[u32], s: &Scratch<'_>) -> Result<bool, ScanStop> {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        s.scan_step()?;
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => return Ok(true),
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    Ok(false)
+}
+
 fn shares_sorted(a: &[u32], b: &[u32]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -4473,7 +4528,7 @@ enum BlockState {
 
 /// Runtime state for counted-proxy solving, stored inside [`State`] so existing `Search`
 /// constructors inherit `Default`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CountRuntime {
     /// Pending `(source_node, comp_id)` pairs needing counted-proxy resolution.
     dirty: Vec<(u32, u32)>,
@@ -4943,12 +4998,114 @@ impl Search<'_, '_, '_> {
         self.push_or_undo(VecUndo::Push)
     }
 
+    fn set_or(&mut self, i: usize, item: (u32, u32)) -> Result<(), Stop> {
+        let old = self.st.ors[i];
+        self.st.ors[i] = item;
+        self.push_or_undo(VecUndo::Set(i, old))
+    }
+
     fn pop_or(&mut self) -> Result<Option<(u32, u32)>, Stop> {
         let Some(item) = self.st.ors.pop() else {
             return Ok(None);
         };
         self.push_or_undo(VecUndo::Pop(item))?;
         Ok(Some(item))
+    }
+
+    /// Fast O(|ds|) count of unrefuted disjuncts for `Con::Or(ds)` on `x`.
+    /// Returns `None` if the disjunction is already satisfied, pruned, or absent.
+    fn peek_or_open_count(&self, x: u32, c: u32) -> Result<Option<usize>, Stop> {
+        self.s.scan_step()?;
+        let node = &self.st.nodes[x as usize];
+        if node.pruned || self.dep_of(x, c).is_none() {
+            return Ok(None);
+        }
+        let Con::Or(ref ds) = self.kb.cons[c as usize] else {
+            return Ok(None);
+        };
+        let mut open = 0usize;
+        for &d in ds.iter() {
+            self.s.scan_step()?;
+            if self.has(x, d) {
+                return Ok(None);
+            }
+            let neg = self.kb.neg[d as usize];
+            if neg != u32::MAX && neg != NO_NEG && self.has(x, neg) {
+                continue;
+            }
+            let mut refuted = false;
+            match self.kb.cons[d as usize] {
+                Con::Atom(a) => {
+                    for &g in &self.kb.atom_disj_groups[a as usize] {
+                        self.s.scan_step()?;
+                        if let Ok(pos) = node.disj_hit.binary_search_by_key(&g, |e| e.0)
+                            && node.disj_hit[pos].1 != a
+                        {
+                            refuted = true;
+                            break;
+                        }
+                    }
+                }
+                Con::Nom(i) if !self.kb.ind_diff_groups[i as usize].is_empty() => {
+                    for &(j, _) in &node.noms {
+                        self.s.scan_step()?;
+                        if j != i
+                            && shares_sorted_polled(
+                                &self.kb.ind_diff_groups[i as usize],
+                                &self.kb.ind_diff_groups[j as usize],
+                                self.s,
+                            )?
+                        {
+                            refuted = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !refuted {
+                open += 1;
+            }
+        }
+        Ok(Some(open))
+    }
+
+    /// Unit-propagation + MRV + non-nominal-first selection over the top window of `st.ors`.
+    /// Preserves exact `or_trail` undo semantics via `set_or` + `pop_or`.
+    fn pop_best_or(&mut self) -> Result<Option<(u32, u32)>, Stop> {
+        let len = self.st.ors.len();
+        if len <= 1 {
+            return self.pop_or();
+        }
+        const WINDOW: usize = 32;
+        let start = len.saturating_sub(WINDOW);
+        let mut best_idx = len - 1;
+        let mut best_key = (3u8, true, usize::MAX);
+        for i in (start..len).rev() {
+            let (x, c) = self.st.ors[i];
+            let key = match self.peek_or_open_count(x, c)? {
+                None => (0u8, false, 0usize),
+                Some(open) => {
+                    let is_nom = self.st.nodes[x as usize].is_nominal;
+                    let tier = if open <= 1 { 1u8 } else { 2u8 };
+                    (tier, is_nom, open)
+                }
+            };
+            if key < best_key {
+                best_key = key;
+                best_idx = i;
+                if key.0 == 0 || (key.0 == 1 && key.2 == 0) {
+                    break;
+                }
+            }
+        }
+        if best_idx != len - 1 {
+            let picked = self.st.ors[best_idx];
+            let last = self.st.ors[len - 1];
+            self.set_or(best_idx, last)?;
+            self.set_or(len - 1, picked)?;
+        }
+        self.pop_or()
     }
 
     fn push_least_undo(&mut self, u: VecUndo<(u32, u32)>) -> Result<(), Stop> {
@@ -5114,13 +5271,21 @@ impl Search<'_, '_, '_> {
         if node.is_nominal {
             self.st.count.nom_mutations = self.st.count.nom_mutations.wrapping_add(1);
         }
-        let copy = if Rc::strong_count(node) > 1 {
-            node.bytes
-        } else {
-            0
-        };
+        let shared = Rc::strong_count(node) > 1;
+        let copy = if shared { node.bytes } else { 0 };
         self.mem.room(copy + more, self.s)?;
-        let node = Rc::make_mut(&mut self.st.nodes[x as usize]);
+        let node = if shared && !Rc::ptr_eq(&self.st.nodes[x as usize].live, &self.mem.nodes) {
+            let mut cloned = (*self.st.nodes[x as usize]).clone();
+            cloned
+                .live
+                .set(cloned.live.get().saturating_sub(cloned.bytes));
+            cloned.live = Rc::clone(&self.mem.nodes);
+            cloned.live.set(cloned.live.get() + cloned.bytes);
+            self.st.nodes[x as usize] = Rc::new(cloned);
+            Rc::get_mut(&mut self.st.nodes[x as usize]).expect("fresh Rc")
+        } else {
+            Rc::make_mut(&mut self.st.nodes[x as usize])
+        };
         node.bytes += more;
         node.live.set(node.live.get() + more);
         Ok(node)
@@ -10908,7 +11073,7 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
-        while let Some((x, c)) = self.pop_or()? {
+        while let Some((x, c)) = self.pop_best_or()? {
             if self.st.nodes[x as usize].pruned {
                 continue;
             }
@@ -11180,13 +11345,27 @@ impl Search<'_, '_, '_> {
 
     /// Whether the query holds in some model of `kb`. `None` past a bound of the call.
     /// On `Some(true)` the state holds a complete clash-free completion graph.
+    #[cfg(test)]
     fn run(
         &mut self,
         root: &[u32],
         with_root: bool,
         ind_assert: Option<(u32, u32)>,
     ) -> Result<Option<bool>, Error> {
-        let mut pending = self.start(root, with_root, ind_assert).err();
+        self.run_with(root, with_root, ind_assert, false, false)
+    }
+
+    fn run_with(
+        &mut self,
+        root: &[u32],
+        with_root: bool,
+        ind_assert: Option<(u32, u32)>,
+        skip_abox: bool,
+        from_base: bool,
+    ) -> Result<Option<bool>, Error> {
+        let mut pending = self
+            .start_with(root, with_root, ind_assert, skip_abox, from_base)
+            .err();
         loop {
             let stop = match pending.take() {
                 Some(stop) => stop,
@@ -11208,59 +11387,320 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    fn init_from_state(&mut self, src: &State) -> Result<(), Stop> {
+        let bytes =
+            state_vec_bytes(src).saturating_add(src.nodes.len().saturating_mul(size_of::<u32>()));
+        self.mem.take(bytes, self.s)?;
+        self.st.nodes = src.nodes.clone();
+        self.st.nom_node = src.nom_node.clone();
+        self.st.test_root = u32::MAX;
+        self.st.ors = src.ors.clone();
+        self.st.dirty = src.dirty.clone();
+        self.st.leasts = src.leasts.clone();
+        self.st.leasts_head = src.leasts_head;
+        self.st.early_leasts = src.early_leasts.clone();
+        self.st.early_leasts_head = src.early_leasts_head;
+        self.st.count = src.count.clone();
+        self.node_stamp = vec![0; self.st.nodes.len()];
+        Ok(())
+    }
+
+    fn start_abox_only(&mut self) -> Result<(), Stop> {
+        if self.kb.inconsistent {
+            return Err(Stop::Clash(0));
+        }
+        let n_inds = self.kb.individuals.len();
+        if n_inds == 0 {
+            return Ok(());
+        }
+        let (len, cap) = (self.st.nom_node.len(), self.st.nom_node.capacity());
+        if n_inds > cap {
+            let grown = n_inds.max(4);
+            self.mem.room(grown * size_of::<u32>(), self.s)?;
+            self.mem.other += (grown - cap) * size_of::<u32>();
+            self.st.nom_node.reserve_exact(grown - len);
+        }
+        // Allocate and index all initial nominal roots before adding labels so
+        // global axioms naming any individual always find `st.nom_node[i]`.
+        for _ in 0..n_inds {
+            let x = self.alloc_node(u32::MAX, true, 0)?;
+            self.st.nom_node.push(x);
+        }
+        for i in 0..n_inds as u32 {
+            let x = self.rep(self.st.nom_node[i as usize]);
+            let nom_c = self.kb.intern(Con::Nom(i), self.s)?;
+            self.add(x, nom_c, 0)?;
+        }
+        for i in 0..n_inds {
+            let x = self.st.nom_node[i];
+            self.apply_global(x)?;
+        }
+        for i in 0..n_inds {
+            for at in 0..self.kb.ind_assertions[i].len() {
+                let c = self.kb.ind_assertions[i][at];
+                let x = self.rep(self.st.nom_node[i]);
+                self.add(x, c, 0)?;
+            }
+        }
+        for at in 0..self.kb.obj_assertions.len() {
+            let (a, b, r) = self.kb.obj_assertions[at];
+            let xa = self.rep(self.st.nom_node[a as usize]);
+            let xb = self.rep(self.st.nom_node[b as usize]);
+            self.add_edge(xa, xb, r, 0)?;
+        }
+        for at in 0..self.kb.same_ind.len() {
+            let (a, b) = self.kb.same_ind[at];
+            let xa = self.rep(self.st.nom_node[a as usize]);
+            let xb = self.rep(self.st.nom_node[b as usize]);
+            if xa != xb {
+                self.merge(xb, xa, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_deterministic(&mut self) -> Result<(), Stop> {
+        loop {
+            let mut progressed = false;
+            while let Some((x, c)) = self.st.agenda.pop() {
+                self.s.scan_step()?;
+                if !self.st.nodes[x as usize].pruned {
+                    self.expand(x, c)?;
+                    progressed = true;
+                }
+            }
+            while let Some((x, i)) = self.st.o_queue.pop() {
+                self.s.scan_step()?;
+                let x = self.rep(x);
+                let z = self.rep(self.st.nom_node[i as usize]);
+                if x != z && !self.st.nodes[x as usize].pruned && !self.st.nodes[z as usize].pruned
+                {
+                    let nom_c = self.kb.intern(Con::Nom(i), self.s)?;
+                    let d1 = self.dep_of(x, nom_c).unwrap_or(0);
+                    let d2 = self.dep_of(z, nom_c).unwrap_or(0);
+                    let dep = self.union(d1, d2)?;
+                    self.merge(x, z, dep)?;
+                    progressed = true;
+                }
+            }
+            while let Some(x) = self.st.data_dirty.pop() {
+                self.s.scan_step()?;
+                if !self.st.nodes[x as usize].pruned {
+                    self.check_data(x)?;
+                    progressed = true;
+                }
+            }
+            if self.kb.counted.has_non_counted_roles() {
+                while let Some(x) = self.st.dirty_det.pop() {
+                    self.s.scan_step()?;
+                    if !self.st.nodes[x as usize].pruned && self.most_det(x)? {
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn start(
         &mut self,
         root: &[u32],
         with_root: bool,
         ind_assert: Option<(u32, u32)>,
     ) -> Result<(), Stop> {
+        self.start_with(root, with_root, ind_assert, false, false)
+    }
+
+    /// Deterministic pre-completion of the ABox at `dep = 0`: drains deterministic rules,
+    /// fires unconditional (`dep == 0`) root/nominal `early_leasts`, and unit-propagates
+    /// any 0-open (clash) or 1-open disjunctions without ever branching (`next_epoch == 0`).
+    fn drain_base_abox_det(&mut self) -> Result<(), Stop> {
+        self.drain_deterministic()?;
+        loop {
+            let mut progressed = false;
+            if self.kb.counted.has_non_counted_roles()
+                && self.st.early_leasts_head < self.st.early_leasts.len()
+            {
+                let mut ei = self.st.early_leasts_head;
+                let mut can_adv = true;
+                while ei < self.st.early_leasts.len() {
+                    self.s.scan_step()?;
+                    let i = self.st.early_leasts[ei];
+                    let (x, c) = self.st.leasts[i];
+                    if x == u32::MAX {
+                        ei += 1;
+                        if can_adv {
+                            self.st.early_leasts_head = ei;
+                        }
+                        continue;
+                    }
+                    if self.st.nodes[x as usize].pruned {
+                        self.tombstone_least(i)?;
+                        ei += 1;
+                        if can_adv {
+                            self.st.early_leasts_head = ei;
+                        }
+                        continue;
+                    }
+                    let p = self.st.nodes[x as usize].parent;
+                    if let Con::Least(1, r, q) = self.kb.cons[c as usize]
+                        && (p == u32::MAX
+                            || (q == TOP && self.st.nodes[p as usize].parent == u32::MAX))
+                        && self.dep_of(x, c) == Some(0)
+                    {
+                        self.tick()?;
+                        let (sat, perm) = self.satisfied_status(x, 1, r, q, true)?;
+                        if sat {
+                            if perm {
+                                self.tombstone_least(i)?;
+                                ei += 1;
+                                if can_adv {
+                                    self.st.early_leasts_head = ei;
+                                }
+                            } else {
+                                can_adv = false;
+                                ei += 1;
+                            }
+                            continue;
+                        }
+                        self.tombstone_least(i)?;
+                        if can_adv {
+                            self.st.early_leasts_head = ei + 1;
+                        }
+                        let dep = if self.kb.counted.active {
+                            self.proxy_chain_dep(x, 0)?
+                        } else {
+                            0
+                        };
+                        let y = self.alloc_node(x, false, 0)?;
+                        self.apply_global_with_dep(y, dep)?;
+                        self.add(y, q, dep)?;
+                        self.link(y, r, dep)?;
+                        self.drain_deterministic()?;
+                        progressed = true;
+                        break;
+                    }
+                    ei += 1;
+                    if can_adv {
+                        self.st.early_leasts_head = ei;
+                    }
+                }
+            }
+            if progressed {
+                continue;
+            }
+            // Scan `st.ors` for any satisfied/dead entry or 0/1-open unit clause at `dep = 0`.
+            let mut i = self.st.ors.len();
+            while i > 0 {
+                self.s.scan_step()?;
+                i -= 1;
+                self.tick()?;
+                let (x, c) = self.st.ors[i];
+                if self.st.nodes[x as usize].pruned || self.dep_of(x, c).is_none() {
+                    self.st.ors.swap_remove(i);
+                    continue;
+                }
+                let Con::Or(ds) = self.kb.cons[c as usize].clone() else {
+                    self.st.ors.swap_remove(i);
+                    continue;
+                };
+                if self.s.scan_any(ds.iter(), |&d| Ok(self.has(x, d)))? {
+                    self.st.ors.swap_remove(i);
+                    continue;
+                }
+                let mut only: Option<u32> = None;
+                let mut count = 0usize;
+                for &d in ds.iter() {
+                    self.s.scan_step()?;
+                    if let Some(not) = self.kb.try_not(d, self.s)?
+                        && self.has(x, not)
+                    {
+                        continue;
+                    }
+                    let mut refuted = false;
+                    match self.kb.cons[d as usize] {
+                        Con::Atom(a) => {
+                            for gi in 0..self.kb.atom_disj_groups[a as usize].len() {
+                                self.s.scan_step()?;
+                                let g = self.kb.atom_disj_groups[a as usize][gi];
+                                if let Ok(pos) = self.st.nodes[x as usize]
+                                    .disj_hit
+                                    .binary_search_by_key(&g, |e| e.0)
+                                    && self.st.nodes[x as usize].disj_hit[pos].1 != a
+                                {
+                                    refuted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Con::Nom(ni_id) if !self.kb.ind_diff_groups[ni_id as usize].is_empty() => {
+                            for ni in 0..self.st.nodes[x as usize].noms.len() {
+                                self.s.scan_step()?;
+                                let (j, _) = self.st.nodes[x as usize].noms[ni];
+                                if j != ni_id
+                                    && shares_sorted_polled(
+                                        &self.kb.ind_diff_groups[ni_id as usize],
+                                        &self.kb.ind_diff_groups[j as usize],
+                                        self.s,
+                                    )?
+                                {
+                                    refuted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !refuted {
+                        only = Some(d);
+                        count += 1;
+                        if count >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if count == 0 {
+                    return Err(Stop::Clash(0));
+                }
+                if count == 1 {
+                    self.st.ors.swap_remove(i);
+                    let d = only.unwrap();
+                    let xr = self.rep(x);
+                    self.add(xr, d, 0)?;
+                    self.drain_deterministic()?;
+                    progressed = true;
+                    break;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_with(
+        &mut self,
+        root: &[u32],
+        with_root: bool,
+        ind_assert: Option<(u32, u32)>,
+        skip_abox: bool,
+        from_base: bool,
+    ) -> Result<(), Stop> {
         if self.kb.inconsistent {
             return Err(Stop::Clash(0));
         }
-        let n_inds = self.kb.individuals.len();
+        let n_inds = if skip_abox {
+            0
+        } else {
+            self.kb.individuals.len()
+        };
         if n_inds > 0 {
-            let (len, cap) = (self.st.nom_node.len(), self.st.nom_node.capacity());
-            if n_inds > cap {
-                let grown = n_inds.max(4);
-                self.mem.room(grown * size_of::<u32>(), self.s)?;
-                self.mem.other += (grown - cap) * size_of::<u32>();
-                self.st.nom_node.reserve_exact(grown - len);
-            }
-            // Allocate and index all initial nominal roots before adding labels so
-            // global axioms naming any individual always find `st.nom_node[i]`.
-            for _ in 0..n_inds {
-                let x = self.alloc_node(u32::MAX, true, 0)?;
-                self.st.nom_node.push(x);
-            }
-            for i in 0..n_inds as u32 {
-                let x = self.rep(self.st.nom_node[i as usize]);
-                let nom_c = self.kb.intern(Con::Nom(i), self.s)?;
-                self.add(x, nom_c, 0)?;
-            }
-            for i in 0..n_inds {
-                let x = self.st.nom_node[i];
-                self.apply_global(x)?;
-            }
-            for i in 0..n_inds {
-                for at in 0..self.kb.ind_assertions[i].len() {
-                    let c = self.kb.ind_assertions[i][at];
-                    let x = self.rep(self.st.nom_node[i]);
-                    self.add(x, c, 0)?;
-                }
-            }
-            for at in 0..self.kb.obj_assertions.len() {
-                let (a, b, r) = self.kb.obj_assertions[at];
-                let xa = self.rep(self.st.nom_node[a as usize]);
-                let xb = self.rep(self.st.nom_node[b as usize]);
-                self.add_edge(xa, xb, r, 0)?;
-            }
-            for at in 0..self.kb.same_ind.len() {
-                let (a, b) = self.kb.same_ind[at];
-                let xa = self.rep(self.st.nom_node[a as usize]);
-                let xb = self.rep(self.st.nom_node[b as usize]);
-                if xa != xb {
-                    self.merge(xb, xa, 0)?;
-                }
+            if !from_base {
+                self.start_abox_only()?;
             }
             if let Some((ind, con)) = ind_assert {
                 let x = self.rep(self.st.nom_node[ind as usize]);
@@ -11280,6 +11720,145 @@ impl Search<'_, '_, '_> {
         Ok(())
     }
 
+    /// Extracts a sound pseudo-model summary for root node `root` of a complete,
+    /// clash-free, nominal-free, non-counted tree completion graph.
+    fn extract_pseudo_model(&self, root: u32) -> Result<Option<PseudoModel>, ScanStop> {
+        let r = self.rep(root);
+        let rnode = &self.st.nodes[r as usize];
+        if rnode.pruned || !rnode.links.is_empty() || rnode.is_nominal {
+            return Ok(None);
+        }
+        let mut atoms: Vec<u32> = Vec::new();
+        let mut nots: Vec<u32> = Vec::new();
+        let mut if_cons: Vec<(u32, u32)> = Vec::new();
+        let mut all_cons: Vec<(u32, u32)> = Vec::new();
+        let mut some_guard_keys: Vec<(u32, u32, u32)> = Vec::new();
+        let mut most_cons: Vec<(u32, u32)> = Vec::new();
+        let mut out_roles: Vec<u32> = Vec::new();
+        let mut self_roles: Vec<u32> = Vec::new();
+        let mut not_self_roles: Vec<u32> = Vec::new();
+        let mut has_data = false;
+        let mut child_sensitive = false;
+
+        for &(c, _) in &rnode.label {
+            self.s.scan_step()?;
+            match self.kb.cons[c as usize] {
+                Con::Atom(a) => atoms.push(a),
+                Con::Not(a) => nots.push(a),
+                Con::Nom(_) | Con::NotNom(_) => return Ok(None),
+                Con::All(role, _) => all_cons.push((role, c)),
+                Con::AllNfa(q, _) => {
+                    for &(role, _) in self.kb.nfa_trans[q as usize].iter() {
+                        self.s.scan_step()?;
+                        all_cons.push((role, c));
+                    }
+                }
+                Con::IfAtom(a, rest) => if_cons.push((a, rest)),
+                Con::IfSome(role, atom_b, rest) => some_guard_keys.push((role, atom_b, rest)),
+                Con::Most(_, role, _) => most_cons.push((role, c)),
+                Con::SelfRole(role) => {
+                    self_roles.push(role);
+                    out_roles.push(role);
+                }
+                Con::NotSelfRole(role) => not_self_roles.push(role),
+                Con::Data(_) => has_data = true,
+                Con::Top | Con::Bot | Con::And(_) | Con::Or(_) | Con::Least(..) => {}
+            }
+        }
+        for &(role, _) in &rnode.self_roles {
+            self.s.scan_step()?;
+            self_roles.push(role);
+            out_roles.push(role);
+        }
+        for (role, &is_refl) in self.kb.reflexive.iter().enumerate() {
+            if is_refl {
+                self_roles.push(role as u32);
+                out_roles.push(role as u32);
+            }
+        }
+        for &(a, rest, _) in &rnode.guards {
+            self.s.scan_step()?;
+            if_cons.push((a, rest));
+        }
+        for &(role, atom_b, rest, _) in &rnode.some_guards {
+            self.s.scan_step()?;
+            some_guard_keys.push((role, atom_b, rest));
+        }
+        for &child_raw in &rnode.children {
+            self.s.scan_step()?;
+            let child = self.rep(child_raw);
+            let cnode = &self.st.nodes[child as usize];
+            if cnode.pruned {
+                continue;
+            }
+            for &(up_r, _) in &cnode.up {
+                self.s.scan_step()?;
+                out_roles.push(up_r);
+            }
+            if !child_sensitive {
+                if !cnode.some_guards.is_empty() {
+                    for &(sr, _, _, _) in &cnode.some_guards {
+                        self.s.scan_step()?;
+                        let inv_sr = inv(sr);
+                        if cnode.up.binary_search_by_key(&inv_sr, |e| e.0).is_ok() {
+                            child_sensitive = true;
+                            break;
+                        }
+                    }
+                }
+                if !child_sensitive {
+                    for &(cc, _) in &cnode.label {
+                        self.s.scan_step()?;
+                        if let Con::Most(_, mr, _) = self.kb.cons[cc as usize] {
+                            let inv_mr = inv(mr);
+                            if cnode.up.binary_search_by_key(&inv_mr, |e| e.0).is_ok() {
+                                child_sensitive = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut disj_hit: Vec<(u32, u32)> = Vec::with_capacity(rnode.disj_hit.len());
+        for &(g, a, _) in &rnode.disj_hit {
+            self.s.scan_step()?;
+            disj_hit.push((g, a));
+        }
+
+        for v in [
+            &mut atoms,
+            &mut nots,
+            &mut out_roles,
+            &mut self_roles,
+            &mut not_self_roles,
+        ] {
+            dl_rules::sort_polled(v, &mut |_| self.s.scan_step())?;
+            v.dedup();
+        }
+        for v in [&mut if_cons, &mut all_cons, &mut most_cons] {
+            dl_rules::sort_polled(v, &mut |_| self.s.scan_step())?;
+            v.dedup();
+        }
+        dl_rules::sort_polled(&mut some_guard_keys, &mut |_| self.s.scan_step())?;
+        some_guard_keys.dedup();
+
+        Ok(Some(PseudoModel {
+            atoms: atoms.into_boxed_slice(),
+            nots: nots.into_boxed_slice(),
+            disj_hit: disj_hit.into_boxed_slice(),
+            if_cons: if_cons.into_boxed_slice(),
+            all_cons: all_cons.into_boxed_slice(),
+            some_guard_keys: some_guard_keys.into_boxed_slice(),
+            most_cons: most_cons.into_boxed_slice(),
+            out_roles: out_roles.into_boxed_slice(),
+            self_roles: self_roles.into_boxed_slice(),
+            not_self_roles: not_self_roles.into_boxed_slice(),
+            has_data,
+            child_sensitive,
+        }))
+    }
+
     /// Collects real named class IDs in the label of `rep(node_id)`.
     fn node_atoms(&self, node_id: u32, out: &mut Vec<u32>) -> Result<(), ScanStop> {
         out.clear();
@@ -11297,23 +11876,512 @@ impl Search<'_, '_, '_> {
     }
 }
 
-/// Small cache of live-node atom labels harvested from complete clash-free models,
-/// used to refute non-entailed class subsumptions without extra tableau tests.
-const MAX_HARVESTED: usize = 1024;
+fn state_vec_bytes(st: &State) -> usize {
+    vec_bytes(&st.nodes)
+        .saturating_add(vec_bytes(&st.nom_node))
+        .saturating_add(vec_bytes(&st.agenda))
+        .saturating_add(vec_bytes(&st.o_queue))
+        .saturating_add(vec_bytes(&st.data_dirty))
+        .saturating_add(vec_bytes(&st.dirty_det))
+        .saturating_add(vec_bytes(&st.ors))
+        .saturating_add(vec_bytes(&st.dirty))
+        .saturating_add(vec_bytes(&st.leasts))
+        .saturating_add(vec_bytes(&st.early_leasts))
+        .saturating_add(vec_bytes(&st.count.dirty))
+        .saturating_add(vec_bytes(&st.count.nom_hints))
+}
+
+fn clear_state_deps(st: &mut State, s: &Scratch<'_>) -> Result<bool, ScanStop> {
+    for node_rc in &mut st.nodes {
+        s.scan_step()?;
+        let Some(node) = Rc::get_mut(node_rc) else {
+            return Ok(false);
+        };
+        for e in &mut node.up {
+            s.scan_step()?;
+            e.1 = 0;
+        }
+        for e in &mut node.links {
+            s.scan_step()?;
+            e.2 = 0;
+        }
+        for e in &mut node.self_roles {
+            s.scan_step()?;
+            e.1 = 0;
+        }
+        for e in &mut node.label {
+            s.scan_step()?;
+            e.1 = 0;
+        }
+        for e in &mut node.distinct {
+            s.scan_step()?;
+            e.1 = 0;
+        }
+        for e in &mut node.disj_hit {
+            s.scan_step()?;
+            e.2 = 0;
+        }
+        for e in &mut node.noms {
+            s.scan_step()?;
+            e.1 = 0;
+        }
+        for e in &mut node.guards {
+            s.scan_step()?;
+            e.2 = 0;
+        }
+        for e in &mut node.some_guards {
+            s.scan_step()?;
+            e.3 = 0;
+        }
+        for e in &mut node.count_assumptions {
+            s.scan_step()?;
+            e.4 = 0;
+        }
+        if let Some(proxy) = &mut node.proxy {
+            proxy.existence_dep = 0;
+        }
+        for plan_rc in &mut node.count_plans {
+            s.scan_step()?;
+            let Some(plan) = Rc::get_mut(plan_rc) else {
+                return Ok(false);
+            };
+            plan.plan_dep = 0;
+            for slot in &mut plan.anchor_slots {
+                s.scan_step()?;
+                slot.dep = 0;
+            }
+        }
+    }
+    st.count.dirty_trail.clear();
+    st.count.last_clash_node = None;
+    Ok(true)
+}
+
+impl Kb {
+    /// Builds a complete, clash-free ABox completion graph once per `Kb` when individuals are
+    /// present, zeroing all dependencies so class tests can try a COW fast-witness search
+    /// without re-solving ABox disjunctions and existentials on every query.
+    fn ensure_complete_abox(&mut self, work: &mut usize, s: &Scratch<'_>) -> Result<(), Error> {
+        if self.individuals.is_empty()
+            || self.inconsistent
+            || !matches!(self.complete_abox, CompleteAboxState::Unbuilt)
+        {
+            return Ok(());
+        }
+        const COMPLETE_WORK: usize = 1 << 22;
+        let mut local_work = (*work).min(COMPLETE_WORK);
+        let before_work = local_work;
+        let mut search = Search::new(self, s, &mut local_work);
+        let verdict = search.run_with(&[], false, None, false, false);
+        let outcome = match verdict {
+            Ok(Some(true)) => {
+                let st = std::mem::take(&mut search.st);
+                let live = Rc::clone(&search.mem.nodes);
+                let branched = search.next_epoch > 0;
+                Ok(Some((st, live, branched)))
+            }
+            Ok(Some(false)) => Ok(None),
+            Ok(None) | Err(Error::Memory { .. }) => Err(None),
+            Err(e) => Err(Some(e)),
+        };
+        drop(search);
+        *work = (*work).saturating_sub(before_work - local_work);
+        match outcome {
+            Ok(Some((mut st, live, branched))) => {
+                let forbidden = s.scan_any(&st.nodes, |n| Ok(!n.forbidden_anchor_edges.is_empty()));
+                let Some(has_forbidden) = ScanStop::finish(forbidden)? else {
+                    self.complete_abox = CompleteAboxState::Unavailable;
+                    return Ok(());
+                };
+                if ScanStop::finish(clear_state_deps(&mut st, s))? != Some(true) {
+                    drop(st);
+                    self.complete_abox = CompleteAboxState::Unavailable;
+                    return Ok(());
+                }
+                let bytes = live.get().saturating_add(state_vec_bytes(&st));
+                match self.mem.need(bytes, s) {
+                    Ok(()) => {
+                        self.complete_abox = CompleteAboxState::Ready(Box::new(CompleteAbox {
+                            st,
+                            deterministic: !branched && !has_forbidden,
+                            _live: live,
+                        }));
+                    }
+                    Err(Error::Memory { .. }) => {
+                        drop(st);
+                        self.complete_abox = CompleteAboxState::Unavailable;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(None) => {
+                self.inconsistent = true;
+                self.complete_abox = CompleteAboxState::Unavailable;
+            }
+            Err(None) => {
+                self.complete_abox = CompleteAboxState::Unavailable;
+            }
+            Err(Some(e)) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Builds the deterministic ABox pre-completion snapshot once per `Kb` when individuals
+    /// are present. If deterministic closure clashes at `dep = 0`, marks `kb.inconsistent`.
+    fn ensure_base_abox(&mut self, work: &mut usize, s: &Scratch<'_>) -> Result<(), Error> {
+        if self.individuals.is_empty()
+            || self.inconsistent
+            || !matches!(self.base_abox, BaseAboxState::Unbuilt)
+        {
+            return Ok(());
+        }
+        const BASE_WORK: usize = 1 << 22;
+        let mut local_work = (*work).min(BASE_WORK);
+        let before_work = local_work;
+        let mut search = Search::new(self, s, &mut local_work);
+        let built = search
+            .start_abox_only()
+            .and_then(|()| search.drain_base_abox_det());
+        let outcome = match built {
+            Ok(()) => {
+                let st = std::mem::take(&mut search.st);
+                let live = Rc::clone(&search.mem.nodes);
+                Ok(Some((st, live)))
+            }
+            Err(Stop::Clash(_)) => Ok(None),
+            Err(Stop::Over) | Err(Stop::Fail(Error::Memory { .. })) => Err(None),
+            Err(Stop::Fail(e)) => Err(Some(e)),
+        };
+        drop(search);
+        *work = (*work).saturating_sub(before_work - local_work);
+        match outcome {
+            Ok(Some((st, live))) => {
+                let bytes = live.get().saturating_add(state_vec_bytes(&st));
+                match self.mem.need(bytes, s) {
+                    Ok(()) => {
+                        self.base_abox =
+                            BaseAboxState::Ready(Box::new(BaseAbox { st, _live: live }));
+                    }
+                    Err(Error::Memory { .. }) => {
+                        drop(st);
+                        self.base_abox = BaseAboxState::Unavailable;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(None) => {
+                self.inconsistent = true;
+                self.base_abox = BaseAboxState::Unavailable;
+            }
+            Err(None) => {
+                self.base_abox = BaseAboxState::Unavailable;
+            }
+            Err(Some(e)) => return Err(e),
+        }
+        Ok(())
+    }
+}
+
+/// Compact root pseudo-model summary for sound O(label) non-subsumption merging
+/// (Horrocks & Patel-Schneider 1999) on nominal-free, non-counted tree models.
+struct PseudoModel {
+    atoms: Box<[u32]>,
+    nots: Box<[u32]>,
+    disj_hit: Box<[(u32, u32)]>,
+    if_cons: Box<[(u32, u32)]>,
+    all_cons: Box<[(u32, u32)]>,
+    some_guard_keys: Box<[(u32, u32, u32)]>,
+    most_cons: Box<[(u32, u32)]>,
+    out_roles: Box<[u32]>,
+    self_roles: Box<[u32]>,
+    not_self_roles: Box<[u32]>,
+    has_data: bool,
+    child_sensitive: bool,
+}
+
+impl PseudoModel {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.atoms.len()
+                + self.nots.len()
+                + self.out_roles.len()
+                + self.self_roles.len()
+                + self.not_self_roles.len())
+                * size_of::<u32>()
+            + (self.disj_hit.len()
+                + self.if_cons.len()
+                + self.all_cons.len()
+                + self.most_cons.len())
+                * size_of::<(u32, u32)>()
+            + self.some_guard_keys.len() * size_of::<(u32, u32, u32)>()
+    }
+}
+
+fn sorted_disjoint(a: &[u32], b: &[u32]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return false,
+        }
+    }
+    true
+}
+
+fn disj_groups_compatible(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                if a[i].1 != b[j].1 {
+                    return false;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    true
+}
+
+fn pseudo_mergeable(a: &PseudoModel, b: &PseudoModel, kb: &Kb) -> bool {
+    if a.child_sensitive || b.child_sensitive || (a.has_data && b.has_data) {
+        return false;
+    }
+    if !sorted_disjoint(&a.atoms, &b.nots) || !sorted_disjoint(&b.atoms, &a.nots) {
+        return false;
+    }
+    if !disj_groups_compatible(&a.disj_hit, &b.disj_hit) {
+        return false;
+    }
+    for &(atom, rest) in &b.if_cons {
+        if a.atoms.binary_search(&atom).is_ok() && a.if_cons.binary_search(&(atom, rest)).is_err() {
+            return false;
+        }
+    }
+    for &(atom, rest) in &a.if_cons {
+        if b.atoms.binary_search(&atom).is_ok() && b.if_cons.binary_search(&(atom, rest)).is_err() {
+            return false;
+        }
+    }
+    for &(role, con) in &b.all_cons {
+        if a.out_roles.binary_search(&role).is_ok()
+            && a.all_cons.binary_search(&(role, con)).is_err()
+        {
+            return false;
+        }
+    }
+    for &(role, con) in &a.all_cons {
+        if b.out_roles.binary_search(&role).is_ok()
+            && b.all_cons.binary_search(&(role, con)).is_err()
+        {
+            return false;
+        }
+    }
+    for &(role, atom_b, rest) in &b.some_guard_keys {
+        if a.out_roles.binary_search(&role).is_ok()
+            && a.some_guard_keys
+                .binary_search(&(role, atom_b, rest))
+                .is_err()
+        {
+            return false;
+        }
+    }
+    for &(role, atom_b, rest) in &a.some_guard_keys {
+        if b.out_roles.binary_search(&role).is_ok()
+            && b.some_guard_keys
+                .binary_search(&(role, atom_b, rest))
+                .is_err()
+        {
+            return false;
+        }
+    }
+    for &(role, con) in &b.most_cons {
+        if a.out_roles.binary_search(&role).is_ok()
+            && (a.most_cons.binary_search(&(role, con)).is_err()
+                || b.out_roles.binary_search(&role).is_ok())
+        {
+            return false;
+        }
+    }
+    for &(role, con) in &a.most_cons {
+        if b.out_roles.binary_search(&role).is_ok()
+            && (b.most_cons.binary_search(&(role, con)).is_err()
+                || a.out_roles.binary_search(&role).is_ok())
+        {
+            return false;
+        }
+    }
+    if !sorted_disjoint(&a.self_roles, &b.not_self_roles)
+        || !sorted_disjoint(&b.self_roles, &a.not_self_roles)
+    {
+        return false;
+    }
+    for &r1 in &a.self_roles {
+        let disj = &kb.disjoint_roles[r1 as usize];
+        if !disj.is_empty() && !sorted_disjoint(disj, &b.self_roles) {
+            return false;
+        }
+    }
+    true
+}
+
+const MAX_PSEUDO_MODELS: usize = 4096;
+
+struct PseudoCache {
+    pos: FxHashMap<u32, PseudoModel>,
+    /// `Some(pm)` when `¬D` is satisfiable with pseudo-model `pm`; `None` when `¬D` is UNSAT (`⊤ ⊑ D`).
+    neg: FxHashMap<u32, Option<PseudoModel>>,
+    bytes: usize,
+}
+
+impl PseudoCache {
+    fn new() -> Self {
+        Self {
+            pos: FxHashMap::default(),
+            neg: FxHashMap::default(),
+            bytes: 0,
+        }
+    }
+
+    fn insert_pos(&mut self, a: u32, pm: PseudoModel, s: &Scratch<'_>) -> Result<(), Error> {
+        if self.pos.len() >= MAX_PSEUDO_MODELS || self.pos.contains_key(&a) {
+            return Ok(());
+        }
+        let add = pm.bytes().saturating_add(64);
+        s.grow(add)?;
+        self.bytes = self.bytes.saturating_add(add);
+        self.pos.insert(a, pm);
+        Ok(())
+    }
+
+    fn insert_neg(
+        &mut self,
+        d: u32,
+        sat: bool,
+        pm: Option<PseudoModel>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        // A model without an extractable summary gives no reusable decision.
+        // Only a proved contradiction can populate the UNSAT entry.
+        if sat && pm.is_none() {
+            return Ok(());
+        }
+        let pm = if sat { pm } else { None };
+        if self.neg.len() >= MAX_PSEUDO_MODELS || self.neg.contains_key(&d) {
+            return Ok(());
+        }
+        let add = pm.as_ref().map_or(0, PseudoModel::bytes).saturating_add(64);
+        s.grow(add)?;
+        self.bytes = self.bytes.saturating_add(add);
+        self.neg.insert(d, pm);
+        Ok(())
+    }
+
+    fn free(&mut self, meter: &Meter<'_>) {
+        self.pos.clear();
+        self.neg.clear();
+        meter.free(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+struct PseudoGuard<'a> {
+    meter: &'a Meter<'a>,
+    cache: PseudoCache,
+}
+impl Drop for PseudoGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.free(self.meter);
+    }
+}
+
+/// Cache of live-node atom labels harvested from complete clash-free models,
+/// indexed by atom so refutation checks only scan models containing the subject atom.
+const MAX_HARVESTED: usize = 4096;
 
 struct ModelCache {
     labels: Vec<Box<[u32]>>,
-    seen: HashMap<u64, ()>,
+    by_atom: Vec<Vec<u32>>,
+    seen: FxHashSet<u64>,
     bytes: usize,
 }
 
 impl ModelCache {
+    #[cfg(test)]
     fn new() -> Self {
         ModelCache {
             labels: Vec::new(),
-            seen: HashMap::new(),
+            by_atom: Vec::new(),
+            seen: FxHashSet::default(),
             bytes: 0,
         }
+    }
+
+    fn with_atoms(n_atoms: usize, s: &Scratch<'_>) -> Result<Self, Error> {
+        let base = n_atoms.saturating_mul(size_of::<Vec<u32>>());
+        s.grow(base)?;
+        Ok(ModelCache {
+            labels: Vec::new(),
+            by_atom: vec![Vec::new(); n_atoms],
+            seen: FxHashSet::default(),
+            bytes: base,
+        })
+    }
+
+    fn take_labels(&mut self) -> Vec<Box<[u32]>> {
+        let labels = std::mem::take(&mut self.labels);
+        self.bytes -= vec_bytes(&labels)
+            + labels
+                .iter()
+                .map(|l| size_of_val(l.as_ref()))
+                .sum::<usize>();
+        labels
+    }
+
+    fn insert_label(&mut self, h: u64, label: &[u32], s: &Scratch<'_>) -> Result<(), Error> {
+        let before = s.meter.mark();
+        let result = (|| {
+            if !s.hash_set_insert(&mut self.seen, h)? {
+                return Ok(());
+            }
+            s.reserve(&mut self.labels, 1)?;
+            s.grow(size_of_val(label))?;
+            let idx = self.labels.len() as u32;
+            for (i, &a) in label.iter().enumerate() {
+                if i.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
+                if let Some(slot) = self.by_atom.get_mut(a as usize) {
+                    s.push(slot, idx)?;
+                }
+            }
+            self.labels.push(label.into());
+            Ok(())
+        })();
+        self.bytes += s.meter.mark() - before;
+        result
+    }
+
+    fn seed_from(&mut self, seed_labels: &[Box<[u32]>], s: &Scratch<'_>) -> Result<(), Error> {
+        for label in seed_labels {
+            if self.labels.len() >= MAX_HARVESTED {
+                break;
+            }
+            poll(s.limits)?;
+            let mut h = 0u64;
+            for (i, &a) in label.iter().enumerate() {
+                if i.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
+                h = h.wrapping_add(mix(a));
+            }
+            self.insert_label(h, label, s)?;
+        }
+        Ok(())
     }
 
     fn harvest(
@@ -11351,20 +12419,14 @@ impl ModelCache {
                 continue;
             }
             dl_rules::sort_polled(&mut buf, &mut |_| s.scan_step())?;
-            if self.seen.contains_key(&h) {
-                continue;
-            }
-            let add = buf.len() * size_of::<u32>() + size_of::<Box<[u32]>>() + 32;
-            s.grow(add)?;
-            self.bytes = self.bytes.saturating_add(add);
-            self.seen.insert(h, ());
-            self.labels.push(buf.as_slice().into());
+            self.insert_label(h, &buf, s)?;
         }
         Ok(())
     }
 
     fn free(&mut self, meter: &Meter<'_>) {
         self.labels.clear();
+        self.by_atom.clear();
         self.seen.clear();
         meter.free(self.bytes);
         self.bytes = 0;
@@ -11388,12 +12450,154 @@ fn run_test(
     tests: &mut usize,
     s: &Scratch<'_>,
 ) -> Result<Option<bool>, Error> {
+    run_test_ex(
+        kb, root, with_root, ind_assert, false, atoms, harvest, ind_models, None, work, tests, s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_test_ex(
+    kb: &mut Kb,
+    root: &[u32],
+    with_root: bool,
+    ind_assert: Option<(u32, u32)>,
+    skip_abox: bool,
+    atoms: &mut Vec<u32>,
+    mut harvest: Option<&mut ModelCache>,
+    mut ind_models: Option<&mut [Vec<u32>]>,
+    pseudo_out: Option<&mut Option<PseudoModel>>,
+    work: &mut usize,
+    tests: &mut usize,
+    s: &Scratch<'_>,
+) -> Result<Option<bool>, Error> {
     *tests += 1;
+    let use_abox = !skip_abox && !kb.individuals.is_empty();
     const PER_TEST_WORK: usize = 1 << 23;
+    // One-sided fast-witness path for class tests on nominal KBs: seed from a complete
+    // clash-free ABox model (`dep = 0`) so SAT queries only expand the test root instead of
+    // re-solving ABox disjunctions and existentials on every test. Any clash against a
+    // nondeterministic ABox choice falls through cleanly to the exact `base_abox` search.
+    if use_abox && with_root && ind_assert.is_none() {
+        kb.ensure_complete_abox(work, s)?;
+        if kb.inconsistent {
+            atoms.clear();
+            return Ok(Some(false));
+        }
+        if matches!(kb.complete_abox, CompleteAboxState::Ready(_)) {
+            let ca = match std::mem::replace(&mut kb.complete_abox, CompleteAboxState::Unbuilt) {
+                CompleteAboxState::Ready(c) => c,
+                _ => unreachable!(),
+            };
+            let det = ca.deterministic;
+            let witness_cap = if det {
+                (*work).min(PER_TEST_WORK)
+            } else {
+                (*work).min(1 << 20)
+            };
+            let mut local_work = witness_cap;
+            let before_work = local_work;
+            let mut search = Search::new(kb, s, &mut local_work);
+            let verdict = match search.init_from_state(&ca.st) {
+                Ok(()) => search.run_with(root, true, None, false, true),
+                Err(Stop::Over) => Ok(None),
+                Err(Stop::Clash(_)) => Ok(Some(false)),
+                Err(Stop::Fail(e)) => Err(e),
+            };
+            let mut resolved: Option<Result<Option<bool>, Error>> = None;
+            match verdict {
+                Ok(Some(true)) => {
+                    atoms.clear();
+                    let mut capture = || -> Result<(), ScanStop> {
+                        if search.st.test_root != u32::MAX {
+                            search.node_atoms(search.st.test_root, atoms)?;
+                        }
+                        if !search.st.count.used_blocking {
+                            if let Some(cache) = harvest.as_deref_mut() {
+                                match search.ensure_blocking() {
+                                    Ok(()) => cache.harvest(&search, &search.blocked_cache, s)?,
+                                    Err(Stop::Fail(e)) => return Err(e.into()),
+                                    Err(Stop::Over | Stop::Clash(_)) => {}
+                                }
+                            }
+                            if let Some(ind_open) = ind_models.as_deref_mut() {
+                                let mut buf = Vec::new();
+                                let mut scratch = Held::new(s.meter);
+                                scratch.reserve_vec(&mut buf, search.kb.atoms.len(), s)?;
+                                for (i, open) in ind_open.iter_mut().enumerate() {
+                                    s.scan_step()?;
+                                    if open.is_empty() {
+                                        continue;
+                                    }
+                                    let x = search.st.nom_node[i];
+                                    search.node_atoms(x, &mut buf)?;
+                                    if !filter_candidates(
+                                        open,
+                                        0,
+                                        |d| buf.binary_search(&d).is_ok(),
+                                        s,
+                                    )? {
+                                        return Err(ScanStop::Over);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    let captured = ScanStop::finish(capture());
+                    resolved = Some(match captured {
+                        Ok(Some(())) => Ok(Some(true)),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    });
+                }
+                Ok(Some(false)) if det => {
+                    atoms.clear();
+                    resolved = Some(Ok(Some(false)));
+                }
+                Err(e) => {
+                    resolved = Some(Err(e));
+                }
+                Ok(Some(false)) | Ok(None) => {}
+            }
+            drop(search);
+            kb.complete_abox = CompleteAboxState::Ready(ca);
+            *work = (*work).saturating_sub(before_work - local_work);
+            if let Some(res) = resolved {
+                return res;
+            }
+        }
+    }
+    if use_abox {
+        kb.ensure_base_abox(work, s)?;
+        if kb.inconsistent {
+            atoms.clear();
+            return Ok(Some(false));
+        }
+    }
     let mut local_work = (*work).min(PER_TEST_WORK);
     let before_work = local_work;
+    let base_taken = if use_abox && matches!(kb.base_abox, BaseAboxState::Ready(_)) {
+        match std::mem::replace(&mut kb.base_abox, BaseAboxState::Unbuilt) {
+            BaseAboxState::Ready(b) => Some(b),
+            other => {
+                kb.base_abox = other;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut search = Search::new(kb, s, &mut local_work);
-    let verdict = search.run(root, with_root, ind_assert);
+    let verdict = if let Some(ref base) = base_taken {
+        match search.init_from_state(&base.st) {
+            Ok(()) => search.run_with(root, with_root, ind_assert, skip_abox, true),
+            Err(Stop::Over) => Ok(None),
+            Err(Stop::Clash(_)) => Ok(Some(false)),
+            Err(Stop::Fail(e)) => Err(e),
+        }
+    } else {
+        search.run_with(root, with_root, ind_assert, skip_abox, false)
+    };
     atoms.clear();
     let capture = || -> Result<(), ScanStop> {
         if !matches!(verdict, Ok(Some(true))) {
@@ -11405,6 +12609,15 @@ fn run_test(
         } else if search.st.test_root != u32::MAX {
             search.node_atoms(search.st.test_root, atoms)?;
         }
+        if let Some(slot) = pseudo_out
+            && !search.kb.has_nominals
+            && !search.kb.counted.active
+            && !search.st.count.used_blocking
+            && (skip_abox || search.kb.individuals.is_empty())
+            && search.st.test_root != u32::MAX
+        {
+            *slot = search.extract_pseudo_model(search.st.test_root)?;
+        }
         if !search.st.count.used_blocking {
             if let Some(cache) = harvest {
                 match search.ensure_blocking() {
@@ -11415,6 +12628,8 @@ fn run_test(
             }
             if let Some(ind_open) = ind_models {
                 let mut buf = Vec::new();
+                let mut scratch = Held::new(s.meter);
+                scratch.reserve_vec(&mut buf, search.kb.atoms.len(), s)?;
                 for (i, open) in ind_open.iter_mut().enumerate() {
                     s.scan_step()?;
                     if open.is_empty() {
@@ -11432,6 +12647,9 @@ fn run_test(
     };
     let captured = ScanStop::finish(capture());
     drop(search);
+    if let Some(base) = base_taken {
+        kb.base_abox = BaseAboxState::Ready(base);
+    }
     *work = (*work).saturating_sub(before_work - local_work);
     if captured?.is_none() {
         return Ok(None);
@@ -11459,6 +12677,7 @@ fn test(
 /// extras indexed by lower-bound node), each satisfiable open class tests only those
 /// candidate superclasses. `None` when the module is outside the fragment or has no
 /// model, and past the call's bounds.
+#[cfg(test)]
 pub(super) fn settle(
     module: &[&K],
     seed: &[&Class],
@@ -11468,15 +12687,246 @@ pub(super) fn settle(
     candidates: Option<&[Option<Vec<u32>>]>,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
+    settle_par(
+        module,
+        seed,
+        top,
+        low,
+        rows,
+        candidates,
+        &mut { WORK },
+        None,
+        s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_par(
+    module: &[&K],
+    seed: &[&Class],
+    top: bool,
+    low: &Taxonomy,
+    rows: &Closure,
+    candidates: Option<&[Option<Vec<u32>>]>,
+    work: &mut usize,
+    par: Option<&ParallelAdmit<'_>>,
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<K>, usize)>, Error> {
     let mark = s.meter.mark();
+    if let Some(pool) = par
+        && pool.threads > 1
+        && seed.len() >= 16
+    {
+        // Validate fragment eligibility and (if needed) ABox consistency once before fanning out.
+        let Some(mut probe_kb) = Kb::read(module, s)? else {
+            debug_assert_eq!(s.meter.mark(), mark);
+            return Ok(None);
+        };
+        let mut init_tests = 0usize;
+        let mut seed_labels: Vec<Box<[u32]>> = Vec::new();
+        if !probe_kb.has_nominals && !probe_kb.individuals.is_empty() && candidates.is_none() {
+            let mut atoms = Vec::new();
+            let sat = run_test(
+                &mut probe_kb,
+                &[],
+                false,
+                None,
+                &mut atoms,
+                None,
+                None,
+                work,
+                &mut init_tests,
+                s,
+            );
+            let ok = match sat {
+                Ok(Some(true)) => true,
+                Ok(Some(false)) | Ok(None) => false,
+                Err(e) => {
+                    probe_kb.mem.free(s);
+                    return Err(e);
+                }
+            };
+            if !ok {
+                probe_kb.mem.free(s);
+                debug_assert_eq!(s.meter.mark(), mark);
+                return Ok(None);
+            }
+        }
+        probe_kb.mem.free(s);
+        debug_assert_eq!(s.meter.mark(), mark);
+
+        drop(probe_kb);
+        let mut held = Held::new(s.meter);
+        // Sort seed classes top-down (ancestors before descendants) across up to 3 waves
+        // so later waves inherit all proved subsumptions, unsatisfiable ancestors, and
+        // harvested countermodels without repeating descendant tableau tests.
+        let mut ordered_seed = Vec::new();
+        held.reserve_vec(&mut ordered_seed, seed.len(), s)?;
+        ordered_seed.extend_from_slice(seed);
+        ordered_seed
+            .sort_unstable_by_key(|c| low.node_of(c).map_or(usize::MAX, |n| rows.above[n].len()));
+        let mut waves: Vec<&[&Class]> = Vec::new();
+        held.reserve_vec(&mut waves, 3, s)?;
+        if ordered_seed.len() >= 128 {
+            let s1 = (ordered_seed.len() / 8).max(16);
+            let s2 = (s1 + ordered_seed.len() / 4).min(ordered_seed.len());
+            waves.push(&ordered_seed[..s1]);
+            if s2 > s1 {
+                waves.push(&ordered_seed[s1..s2]);
+            }
+            if s2 < ordered_seed.len() {
+                waves.push(&ordered_seed[s2..]);
+            }
+        } else if ordered_seed.len() >= 64 {
+            let s1 = (ordered_seed.len() / 4).max(16);
+            waves.push(&ordered_seed[..s1]);
+            waves.push(&ordered_seed[s1..]);
+        } else {
+            waves.push(&ordered_seed[..]);
+        }
+        let mut out = OwnedAxioms {
+            meter: s.meter,
+            axioms: Vec::new(),
+            heap: 0,
+        };
+        let mut total_tests = init_tests;
+        let mut wave_unsat: FxHashSet<u32> = FxHashSet::default();
+        let mut wave_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
+        let label_hash = |lbl: &[u32]| -> Result<u64, Error> {
+            let mut h = 0u64;
+            for (i, &a) in lbl.iter().enumerate() {
+                if i.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
+                h = h.wrapping_add(mix(a));
+            }
+            Ok(h)
+        };
+        let mut seen_label_hashes: FxHashSet<u64> = FxHashSet::default();
+        const MAX_WAVE_LABELS: usize = 2048;
+        for (wi, wave_seed) in waves.iter().enumerate() {
+            let is_last = wi + 1 == waves.len();
+            let harvest = !is_last && seed_labels.len() < MAX_WAVE_LABELS;
+            let n = pool.threads.min((wave_seed.len() / 4).max(1));
+            let next_item = AtomicUsize::new(0);
+            let (results, _outputs) = pool.dispatch(n, work, s, |_, ws, budget| {
+                let Some(mut kb) = Kb::read(module, ws)? else {
+                    return Ok(None);
+                };
+                let result = rows_of_shard(
+                    &mut kb,
+                    wave_seed,
+                    wi == 0 && top,
+                    Some(&next_item),
+                    low,
+                    rows,
+                    candidates,
+                    &seed_labels,
+                    harvest,
+                    &wave_unsat,
+                    &wave_sub,
+                    budget,
+                    false,
+                    ws,
+                );
+                kb.mem.free(ws);
+                result
+            })?;
+            for result in results {
+                let Some((w_items, w_tests, w_labels)) = result? else {
+                    return Ok(None);
+                };
+                total_tests += w_tests;
+                for (i, ax) in w_items.into_iter().enumerate() {
+                    if i.is_multiple_of(32) {
+                        poll(s.limits)?;
+                    }
+                    if !is_last
+                        && let K::SubClassOf(C::Class(sub), sup) = &ax
+                        && let Some(sn) = low.node_of(sub)
+                    {
+                        let sn = sn as u32;
+                        match sup {
+                            C::Class(dc) if dc.as_str() == crate::vocab::OWL_NOTHING => {
+                                held.insert_set(&mut wave_unsat, sn, s)?;
+                            }
+                            C::Class(dc) => {
+                                if let Some(dn) = low.node_of(dc) {
+                                    held.insert_set(&mut wave_sub, (sn, dn as u32), s)?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(ax, s)?;
+                }
+                if harvest {
+                    for (i, lbl) in w_labels.into_iter().enumerate() {
+                        if i.is_multiple_of(32) {
+                            poll(s.limits)?;
+                        }
+                        if seed_labels.len() >= MAX_WAVE_LABELS {
+                            break;
+                        }
+                        if held.insert_set(&mut seen_label_hashes, label_hash(&lbl)?, s)? {
+                            held.grow(size_of_val(lbl.as_ref()), s)?;
+                            held.push_vec(&mut seed_labels, lbl, s)?;
+                        }
+                    }
+                }
+            }
+        }
+        drop((
+            ordered_seed,
+            seed_labels,
+            wave_unsat,
+            wave_sub,
+            seen_label_hashes,
+            held,
+        ));
+        let vec = out.into_vec();
+        debug_assert_eq!(
+            s.meter.mark(),
+            mark.saturating_add(vec_bytes(&vec))
+                .saturating_add(heap(&vec))
+        );
+        return Ok(Some((vec, total_tests)));
+    }
     let Some(mut kb) = Kb::read(module, s)? else {
         debug_assert_eq!(s.meter.mark(), mark);
         return Ok(None);
     };
-    let found = rows_of(&mut kb, seed, top, low, rows, candidates, s);
+    let mut held = Held::new(s.meter);
+    let mut ordered_seed = Vec::new();
+    if let Err(e) = held.reserve_vec(&mut ordered_seed, seed.len(), s) {
+        kb.mem.free(s);
+        return Err(e);
+    }
+    ordered_seed.extend_from_slice(seed);
+    ordered_seed
+        .sort_unstable_by_key(|c| low.node_of(c).map_or(usize::MAX, |n| rows.above[n].len()));
+    let empty_unsat = FxHashSet::default();
+    let empty_sub = FxHashSet::default();
+    let found = rows_of_shard(
+        &mut kb,
+        &ordered_seed,
+        top,
+        None,
+        low,
+        rows,
+        candidates,
+        &[],
+        false,
+        &empty_unsat,
+        &empty_sub,
+        work,
+        true,
+        s,
+    );
+    drop((ordered_seed, held));
     kb.mem.free(s);
     match &found {
-        Ok(Some((out, _))) => {
+        Ok(Some((out, _, _))) => {
             debug_assert_eq!(
                 s.meter.mark(),
                 mark.saturating_add(vec_bytes(out))
@@ -11487,7 +12937,7 @@ pub(super) fn settle(
             debug_assert_eq!(s.meter.mark(), mark);
         }
     }
-    found
+    found.map(|opt| opt.map(|(v, t, _)| (v, t)))
 }
 
 /// Verdict of [`settle_full`] on a full logical ontology.
@@ -11498,6 +12948,7 @@ pub(super) enum FullAnswer {
 
 /// Decides consistency, all open class subsumptions, and all open named-individual types
 /// of a full logical ontology directly via the SROIQ(D) tableau.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_full(
     ontology: &[&K],
@@ -11509,6 +12960,61 @@ pub(super) fn settle_full(
     cap_extra_types: Option<&[u64]>,
     s: &Scratch<'_>,
 ) -> Result<Option<FullAnswer>, Error> {
+    settle_full_bounded(
+        ontology,
+        low,
+        rows,
+        individuals,
+        low_types,
+        cap_extras,
+        cap_extra_types,
+        WORK,
+        s,
+    )
+}
+
+/// Like [`settle_full`], but caps tableau work at `work_cap` and optionally shards Step 3
+/// class checks across `par` worker threads.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_full_bounded(
+    ontology: &[&K],
+    low: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    low_types: &[u64],
+    cap_extras: Option<&[Option<Vec<u32>>]>,
+    cap_extra_types: Option<&[u64]>,
+    work_cap: usize,
+    s: &Scratch<'_>,
+) -> Result<Option<FullAnswer>, Error> {
+    settle_full_par(
+        ontology,
+        low,
+        rows,
+        individuals,
+        low_types,
+        cap_extras,
+        cap_extra_types,
+        &mut { work_cap },
+        None,
+        s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_full_par(
+    ontology: &[&K],
+    low: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    low_types: &[u64],
+    cap_extras: Option<&[Option<Vec<u32>>]>,
+    cap_extra_types: Option<&[u64]>,
+    work: &mut usize,
+    par: Option<&ParallelAdmit<'_>>,
+    s: &Scratch<'_>,
+) -> Result<Option<FullAnswer>, Error> {
     let mark = s.meter.mark();
     let Some(mut kb) = Kb::read(ontology, s)? else {
         debug_assert_eq!(s.meter.mark(), mark);
@@ -11516,12 +13022,15 @@ pub(super) fn settle_full(
     };
     let found = full_of(
         &mut kb,
+        ontology,
         low,
         rows,
         individuals,
         low_types,
         cap_extras,
         cap_extra_types,
+        work,
+        par,
         s,
     );
     kb.mem.free(s);
@@ -11616,6 +13125,9 @@ fn retain_scanned<T: Copy>(
     Ok(())
 }
 
+type ShardWaveResult = Result<Option<(Vec<K>, usize, Vec<Box<[u32]>>)>, Error>;
+
+#[cfg(test)]
 fn rows_of(
     kb: &mut Kb,
     seed: &[&Class],
@@ -11625,13 +13137,50 @@ fn rows_of(
     candidates: Option<&[Option<Vec<u32>>]>,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
+    let empty_unsat = FxHashSet::default();
+    let empty_sub = FxHashSet::default();
+    rows_of_shard(
+        kb,
+        seed,
+        top,
+        None,
+        low,
+        rows,
+        candidates,
+        &[],
+        false,
+        &empty_unsat,
+        &empty_sub,
+        &mut { WORK },
+        true,
+        s,
+    )
+    .map(|opt| opt.map(|(v, t, _)| (v, t)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rows_of_shard(
+    kb: &mut Kb,
+    seed: &[&Class],
+    top: bool,
+    next_item: Option<&std::sync::atomic::AtomicUsize>,
+    low: &Taxonomy,
+    rows: &Closure,
+    candidates: Option<&[Option<Vec<u32>>]>,
+    seed_labels: &[Box<[u32]>],
+    harvest: bool,
+    prior_unsat: &FxHashSet<u32>,
+    prior_sub: &FxHashSet<(u32, u32)>,
+    work: &mut usize,
+    check_abox_consistency: bool,
+    s: &Scratch<'_>,
+) -> ShardWaveResult {
     poll(s.limits)?;
     let mut out = OwnedAxioms {
         meter: s.meter,
         axioms: Vec::new(),
         heap: 0,
     };
-    let mut work = WORK;
     let mut tests = 0usize;
     let node_bytes = kb.atoms.len().saturating_mul(size_of::<u32>());
     s.grow(node_bytes)?;
@@ -11644,21 +13193,76 @@ fn rows_of(
         if !s.spend_with_poll_interval(1, 32)? {
             return Ok(None);
         }
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
         node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::new(),
+        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+    };
+    if !seed_labels.is_empty() {
+        cache_guard.cache.seed_from(seed_labels, s)?;
+    }
+    let mut pseudo_guard = PseudoGuard {
+        meter: s.meter,
+        cache: PseudoCache::new(),
     };
     let mut held = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
+    held.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
     let mut open: Vec<u32> = Vec::new();
+    held.reserve_vec(&mut open, kb.atoms.len(), s)?;
     let mut proved: Vec<u32> = Vec::new();
-    let things = top.then_some(None);
-    for subject in things
-        .into_iter()
-        .chain(seed.iter().map(|&class| Some(class)))
+    held.reserve_vec(&mut proved, kb.atoms.len(), s)?;
+    if check_abox_consistency
+        && !kb.has_nominals
+        && !kb.individuals.is_empty()
+        && candidates.is_none()
     {
+        let Some(sat) = run_test(
+            kb,
+            &[],
+            false,
+            None,
+            &mut atoms,
+            Some(&mut cache_guard.cache),
+            None,
+            work,
+            &mut tests,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !sat {
+            return Ok(None);
+        }
+    }
+    let skip_abox = !kb.has_nominals;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let mut local_unsat: FxHashSet<u32> = FxHashSet::default();
+    let mut local_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
+    let total_items = usize::from(top) + seed.len();
+    let mut serial_idx = 0usize;
+    loop {
+        let seq_idx = match next_item {
+            Some(counter) => counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            None => {
+                let i = serial_idx;
+                serial_idx += 1;
+                i
+            }
+        };
+        if seq_idx >= total_items {
+            break;
+        }
+        let subject = if top && seq_idx == 0 {
+            None
+        } else {
+            Some(seed[seq_idx - usize::from(top)])
+        };
         if !s.spend_with_poll_interval(1, 32)? {
             return Ok(None);
         }
@@ -11675,6 +13279,29 @@ fn rows_of(
                 (Some(a), mine, C::Class(class.clone()))
             }
         };
+        // If an ancestor of `mine` was already proved unsatisfiable in an earlier wave or
+        // earlier in this shard, `mine ⊑ ⊥` is already entailed — emit directly without testing.
+        if me.is_some()
+            && (!prior_unsat.is_empty() || !local_unsat.is_empty())
+            && (prior_unsat.contains(&mine)
+                || local_unsat.contains(&mine)
+                || rows.above[mine as usize]
+                    .iter()
+                    .any(|anc| prior_unsat.contains(anc) || local_unsat.contains(anc)))
+        {
+            out.push(K::SubClassOf(below, nothing()), s)?;
+            continue;
+        }
+        let inherited_sup = |dn: u32, local_sub: &FxHashSet<(u32, u32)>| -> bool {
+            if prior_sub.is_empty() && local_sub.is_empty() {
+                return false;
+            }
+            prior_sub.contains(&(mine, dn))
+                || local_sub.contains(&(mine, dn))
+                || rows.above[mine as usize]
+                    .iter()
+                    .any(|&anc| prior_sub.contains(&(anc, dn)) || local_sub.contains(&(anc, dn)))
+        };
         let known = |d: u32| {
             let n = node_of[d as usize];
             n != u32::MAX && rows.has(mine, n)
@@ -11682,14 +13309,16 @@ fn rows_of(
         let extra_slice: Option<&[u32]> = candidates
             .and_then(|c| c.get(mine as usize))
             .and_then(|o| o.as_deref());
-        let mut root = Vec::with_capacity(2);
+        let mut root = [0u32; 2];
+        let base_len = usize::from(me.is_some());
         if let Some(a) = me {
-            root.push(kb.intern(Con::Atom(a), s)?);
+            root[0] = kb.intern(Con::Atom(a), s)?;
         }
         open.clear();
         if let Some(extras) = extra_slice {
             // An upper bound left this class satisfiable, and every possible superclass
-            // outside `low_rows` lies in `extras`.
+            // outside `low_rows` lies in `extras`. Emit any subsumption already inherited
+            // from an ancestor before running plain satisfiability tests.
             for (d, &dn) in node_of.iter().enumerate() {
                 if !s.spend_with_poll_interval(1, 32)? {
                     return Ok(None);
@@ -11697,37 +13326,62 @@ fn rows_of(
                 let d = d as u32;
                 if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
                 {
-                    held.push_vec(&mut open, d, s)?;
+                    if inherited_sup(dn, &local_sub) {
+                        local_sub.insert((mine, dn));
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                    } else {
+                        held.push_vec(&mut open, d, s)?;
+                    }
                 }
             }
-            // Refute against already-harvested models.
-            for label in &cache_guard.cache.labels {
-                if open.is_empty() {
-                    break;
+            // Refute against already-harvested models (indexed by atom when `me` is named).
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if open.is_empty() {
+                        break;
+                    }
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
                 }
-                if !s.spend_with_poll_interval(1, 32)? {
-                    return Ok(None);
-                }
-                if me.is_none_or(|a| label.binary_search(&a).is_ok())
-                    && !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
-                {
-                    return Ok(None);
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if open.is_empty() {
+                        break;
+                    }
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
                 }
             }
             if open.is_empty() {
                 continue;
             }
-            // When 2+ candidates remain, one plain model of `C` often refutes most of them.
+            // When 2+ candidates remain, one plain model of `C` often refutes most of them
+            // and seeds `PseudoCache` for O(label) pseudo-model merging.
             if open.len() >= 2 {
-                let Some(sat) = run_test(
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
                     kb,
-                    &root,
+                    &root[..base_len],
                     true,
                     None,
+                    skip_abox,
                     &mut atoms,
                     Some(&mut cache_guard.cache),
                     None,
-                    &mut work,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
                     &mut tests,
                     s,
                 )?
@@ -11738,8 +13392,12 @@ fn rows_of(
                     if me.is_none() {
                         return Ok(None);
                     }
+                    local_unsat.insert(mine);
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
+                }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
                 }
                 if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
                     return Ok(None);
@@ -11758,11 +13416,34 @@ fn rows_of(
                 Ok(true)
             };
             let mut seen_sat = false;
-            for label in &cache_guard.cache.labels {
-                if !s.spend_with_poll_interval(1, 32)? {
-                    return Ok(None);
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
+                    if !seen_sat {
+                        seen_sat = true;
+                        if !seed_from(label, &mut open)? {
+                            return Ok(None);
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
                 }
-                if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
                     if !seen_sat {
                         seen_sat = true;
                         if !seed_from(label, &mut open)? {
@@ -11782,15 +13463,18 @@ fn rows_of(
                 }
             }
             if !seen_sat {
-                let Some(sat) = run_test(
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
                     kb,
-                    &root,
+                    &root[..base_len],
                     true,
                     None,
+                    skip_abox,
                     &mut atoms,
                     Some(&mut cache_guard.cache),
                     None,
-                    &mut work,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
                     &mut tests,
                     s,
                 )?
@@ -11801,8 +13485,12 @@ fn rows_of(
                     if me.is_none() {
                         return Ok(None);
                     }
+                    local_unsat.insert(mine);
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
+                }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
                 }
                 if !seed_from(&atoms, &mut open)? {
                     return Ok(None);
@@ -11825,17 +13513,81 @@ fn rows_of(
                     continue 'candidate;
                 }
             }
-            root.truncate(usize::from(me.is_some()));
-            root.push(kb.intern(Con::Not(d), s)?);
-            let Some(sat) = run_test(
+            let dn = node_of[d as usize];
+            if dn != u32::MAX && inherited_sup(dn, &local_sub) {
+                out.push(
+                    K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                    s,
+                )?;
+                held.push_vec(&mut proved, d, s)?;
+                continue 'candidate;
+            }
+            let not_d = kb.intern(Con::Not(d), s)?;
+            if use_pseudo
+                && let Some(a) = me
+                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && !pm_pos.child_sensitive
+            {
+                if !pseudo_guard.cache.neg.contains_key(&d) {
+                    let mut neg_pm = None;
+                    let Some(neg_sat) = run_test_ex(
+                        kb,
+                        &[not_d],
+                        true,
+                        None,
+                        true,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        Some(&mut neg_pm),
+                        work,
+                        &mut tests,
+                        s,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    if !neg_sat {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        held.push_vec(&mut proved, d, s)?;
+                        continue 'candidate;
+                    }
+                }
+                match pseudo_guard.cache.neg.get(&d) {
+                    Some(None) => {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        held.push_vec(&mut proved, d, s)?;
+                        continue 'candidate;
+                    }
+                    Some(Some(pm_neg)) => {
+                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                        {
+                            continue 'candidate;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            root[base_len] = not_d;
+            let Some(sat) = run_test_ex(
                 kb,
-                &root,
+                &root[..=base_len],
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
-                &mut work,
+                None,
+                work,
                 &mut tests,
                 s,
             )?
@@ -11852,6 +13604,9 @@ fn rows_of(
                     return Ok(None);
                 }
             } else {
+                if dn != u32::MAX {
+                    local_sub.insert((mine, dn));
+                }
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
@@ -11860,18 +13615,48 @@ fn rows_of(
             }
         }
     }
-    Ok(Some((out.into_vec(), tests)))
+    let harvested = if harvest {
+        cache_guard.cache.take_labels()
+    } else {
+        Vec::new()
+    };
+    Ok(Some((out.into_vec(), tests, harvested)))
+}
+
+fn clone_candidates<'m>(
+    rows: &[Vec<u32>],
+    s: &Scratch<'m>,
+) -> Result<(Vec<Vec<u32>>, Held<'m>), Error> {
+    let mut held = Held::new(s.meter);
+    let mut copy = Vec::new();
+    held.reserve_vec(&mut copy, rows.len(), s)?;
+    for (i, row) in rows.iter().enumerate() {
+        if i.is_multiple_of(32) {
+            poll(s.limits)?;
+        }
+        let mut v = Vec::new();
+        held.reserve_vec(&mut v, row.len(), s)?;
+        for chunk in row.chunks(32) {
+            poll(s.limits)?;
+            v.extend_from_slice(chunk);
+        }
+        copy.push(v);
+    }
+    Ok((copy, held))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn full_of(
     kb: &mut Kb,
+    ontology: &[&K],
     low: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
     low_types: &[u64],
     cap_extras: Option<&[Option<Vec<u32>>]>,
     cap_extra_types: Option<&[u64]>,
+    work: &mut usize,
+    par: Option<&ParallelAdmit<'_>>,
     s: &Scratch<'_>,
 ) -> Result<Option<FullAnswer>, Error> {
     let mut out = OwnedAxioms {
@@ -11879,7 +13664,6 @@ fn full_of(
         axioms: Vec::new(),
         heap: 0,
     };
-    let mut work = WORK;
     let mut tests = 0usize;
     let node_bytes = kb.atoms.len().saturating_mul(size_of::<u32>());
     s.grow(node_bytes)?;
@@ -11889,14 +13673,23 @@ fn full_of(
     };
     let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
     for class in &kb.atoms {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
         node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::new(),
+        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+    };
+    let mut pseudo_guard = PseudoGuard {
+        meter: s.meter,
+        cache: PseudoCache::new(),
     };
     // Step 1: consistency check + initial model harvesting (for both classes and individuals)
+    let mut buffers = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
     let ind_open_bytes = kb.individuals.len().saturating_mul(size_of::<Vec<u32>>());
     s.grow(ind_open_bytes)?;
     let mut ind_open_guard = MeterFree {
@@ -11962,7 +13755,7 @@ fn full_of(
         &mut atoms,
         Some(&mut cache_guard.cache),
         Some(&mut ind_open),
-        &mut work,
+        work,
         &mut tests,
         s,
     )?
@@ -11972,54 +13765,209 @@ fn full_of(
     if !sat {
         return Ok(Some(FullAnswer::Inconsistent(tests)));
     }
-    // Step 2: settle named individual types
-    let mut proved: Vec<u32> = Vec::new();
-    for (low_idx, ind_id) in named_map {
-        proved.clear();
-        let ind = Individual::Named(individuals[low_idx].clone());
-        while let Some(&d) = ind_open[ind_id as usize].first() {
-            let follows = proved.iter().any(|&p| {
-                let (n, m) = (node_of[p as usize], node_of[d as usize]);
-                n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
-            });
-            if follows {
-                ind_open[ind_id as usize].remove(0);
-                continue;
-            }
-            let not_d = kb.intern(Con::Not(d), s)?;
-            let Some(sat) = run_test(
-                kb,
-                &[],
-                false,
-                Some((ind_id, not_d)),
-                &mut atoms,
-                Some(&mut cache_guard.cache),
-                Some(&mut ind_open),
-                &mut work,
-                &mut tests,
-                s,
-            )?
-            else {
+    // Step 2: settle named individual types. When multiple threads are available and enough
+    // open `(ind, d)` pairs remain after the Step 1 model harvest, fan out Step 2 across
+    // worker threads; otherwise run sequentially with live cross-individual model filtering.
+    let open_ind_pairs: usize = named_map
+        .iter()
+        .map(|&(_, ind_id)| ind_open[ind_id as usize].len())
+        .sum();
+    if let Some(pool) = par
+        && pool.threads > 1
+        && named_map.len() >= 16
+        && open_ind_pairs >= 16
+    {
+        let n_threads = pool.threads.min(named_map.len() / 4).max(2);
+        let ind_open_ref: &[Vec<u32>] = &ind_open;
+        let named_map_ref: &[(usize, u32)] = &named_map;
+        let node_of_ref: &[u32] = &node_of;
+        let next_ind = std::sync::atomic::AtomicUsize::new(0);
+        let (step2_res, _outputs) = pool.dispatch(n_threads, work, s, |_, ws, w_work| {
+            let Some(mut wkb) = Kb::read(ontology, ws)? else {
                 return Ok(None);
             };
-            if sat {
-                ind_open[ind_id as usize].retain(|&c| c != d);
-            } else {
-                out.push(
-                    K::ClassAssertion(C::Class(kb.atoms[d as usize].clone()), ind.clone()),
+            let mut w_out = OwnedAxioms {
+                meter: ws.meter,
+                axioms: Vec::new(),
+                heap: 0,
+            };
+            let mut w_tests = 0usize;
+            let mut w_atoms: Vec<u32> = Vec::new();
+            let mut w_cg = CacheGuard {
+                meter: ws.meter,
+                cache: ModelCache::with_atoms(wkb.atoms.len(), ws)?,
+            };
+            let (mut w_ind_open, mut held) = clone_candidates(ind_open_ref, ws)?;
+            held.reserve_vec(&mut w_atoms, wkb.atoms.len(), ws)?;
+            let mut w_proved: Vec<u32> = Vec::new();
+            loop {
+                let seq = next_ind.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seq >= named_map_ref.len() {
+                    break;
+                }
+                let (low_idx, ind_id) = named_map_ref[seq];
+                w_proved.clear();
+                let ind = Individual::Named(individuals[low_idx].clone());
+                while let Some(&d) = w_ind_open[ind_id as usize].first() {
+                    let Some(follows) = ScanStop::finish(ws.scan_any(&w_proved, |&p| {
+                        let (n, m) = (node_of_ref[p as usize], node_of_ref[d as usize]);
+                        Ok(n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m))
+                    }))?
+                    else {
+                        return Ok(None);
+                    };
+                    if follows {
+                        w_ind_open[ind_id as usize].remove(0);
+                        continue;
+                    }
+                    let not_d = wkb.intern(Con::Not(d), ws)?;
+                    let Some(sat) = run_test(
+                        &mut wkb,
+                        &[],
+                        false,
+                        Some((ind_id, not_d)),
+                        &mut w_atoms,
+                        Some(&mut w_cg.cache),
+                        Some(&mut w_ind_open),
+                        w_work,
+                        &mut w_tests,
+                        ws,
+                    )?
+                    else {
+                        drop(w_cg);
+                        wkb.mem.free(ws);
+                        return Ok(None);
+                    };
+                    if sat {
+                        if !filter_candidates(&mut w_ind_open[ind_id as usize], 0, |c| c != d, ws)?
+                        {
+                            return Ok(None);
+                        }
+                    } else {
+                        w_out.push(
+                            K::ClassAssertion(C::Class(wkb.atoms[d as usize].clone()), ind.clone()),
+                            ws,
+                        )?;
+                        held.push_vec(&mut w_proved, d, ws)?;
+                        w_ind_open[ind_id as usize].remove(0);
+                    }
+                }
+            }
+            let labels = w_cg.cache.take_labels();
+            drop(w_cg);
+            wkb.mem.free(ws);
+            Ok(Some((w_out.into_vec(), labels, w_tests)))
+        })?;
+        for res in step2_res {
+            let Some((items, labels, t)) = res? else {
+                return Ok(None);
+            };
+            tests += t;
+            for ax in items {
+                out.push(ax, s)?;
+            }
+            cache_guard.cache.seed_from(&labels, s)?;
+        }
+    } else {
+        let mut proved: Vec<u32> = Vec::new();
+        buffers.reserve_vec(&mut proved, kb.atoms.len(), s)?;
+        for (low_idx, ind_id) in named_map {
+            proved.clear();
+            let ind = Individual::Named(individuals[low_idx].clone());
+            while let Some(&d) = ind_open[ind_id as usize].first() {
+                let follows = proved.iter().any(|&p| {
+                    let (n, m) = (node_of[p as usize], node_of[d as usize]);
+                    n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
+                });
+                if follows {
+                    ind_open[ind_id as usize].remove(0);
+                    continue;
+                }
+                let not_d = kb.intern(Con::Not(d), s)?;
+                let Some(sat) = run_test(
+                    kb,
+                    &[],
+                    false,
+                    Some((ind_id, not_d)),
+                    &mut atoms,
+                    Some(&mut cache_guard.cache),
+                    Some(&mut ind_open),
+                    work,
+                    &mut tests,
                     s,
-                )?;
-                proved.push(d);
-                ind_open[ind_id as usize].remove(0);
+                )?
+                else {
+                    return Ok(None);
+                };
+                if sat {
+                    ind_open[ind_id as usize].retain(|&c| c != d);
+                } else {
+                    out.push(
+                        K::ClassAssertion(C::Class(kb.atoms[d as usize].clone()), ind.clone()),
+                        s,
+                    )?;
+                    proved.push(d);
+                    ind_open[ind_id as usize].remove(0);
+                }
             }
         }
     }
     drop(ind_open);
     drop(ind_open_guard);
-    // Step 3: settle `owl:Thing` and all classes in `kb.atoms` (filtering by `cap_extras` when known)
-    let mut open: Vec<u32> = Vec::new();
+    // Step 3: settle `owl:Thing` and all classes in `kb.atoms` (filtering by `cap_extras` when known).
+    // When multiple threads are available and enough classes exist, fan out Step 3 across worker
+    // threads pre-warmed with the Step 1+2 harvested models.
     let total_real = kb.atoms.len();
+    if let Some(pool) = par
+        && pool.threads > 1
+        && total_real >= 32
+    {
+        let n_threads = pool.threads.min(total_real / 8).max(2);
+        let seed_labels: &[Box<[u32]>] = &cache_guard.cache.labels;
+        let next_cls = std::sync::atomic::AtomicUsize::new(0);
+        let (results, _outputs) = pool.dispatch(n_threads, work, s, |_, ws, budget| {
+            let Some(mut wkb) = Kb::read(ontology, ws)? else {
+                return Ok(None);
+            };
+            let result = full_of_classes(
+                &mut wkb,
+                low,
+                rows,
+                cap_extras,
+                seed_labels,
+                &next_cls,
+                budget,
+                ws,
+            );
+            wkb.mem.free(ws);
+            result
+        })?;
+        for res in results {
+            match res? {
+                Some(FullAnswer::Inconsistent(t)) => {
+                    return Ok(Some(FullAnswer::Inconsistent(tests + t)));
+                }
+                Some(FullAnswer::Consistent(items, t)) => {
+                    tests += t;
+                    for ax in items {
+                        out.push(ax, s)?;
+                    }
+                }
+                None => return Ok(None),
+            }
+        }
+        return Ok(Some(FullAnswer::Consistent(out.into_vec(), tests)));
+    }
+    let skip_abox = !kb.has_nominals;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let mut proved: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut proved, kb.atoms.len(), s)?;
+    let mut open: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut open, kb.atoms.len(), s)?;
     for idx in 0..=total_real {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
         let (me, mine, below) = if idx == 0 {
             (None, rows.top, thing())
         } else {
@@ -12044,9 +13992,10 @@ fn full_of(
         let extra_slice: Option<&[u32]> = cap_extras
             .and_then(|c| c.get(mine as usize))
             .and_then(|o| o.as_deref());
-        let mut root = Vec::with_capacity(2);
+        let mut root = [0u32; 2];
+        let base_len = usize::from(me.is_some());
         if let Some(a) = me {
-            root.push(kb.intern(Con::Atom(a), s)?);
+            root[0] = kb.intern(Con::Atom(a), s)?;
         }
         open.clear();
         if let Some(extras) = extra_slice {
@@ -12062,11 +14011,24 @@ fn full_of(
             }
             #[cfg(test)]
             tests::SCAN_PHASE.set(Some(("cache extras", s.work.get())));
-            for label in &cache_guard.cache.labels {
-                if !s.spend_with_poll_interval(1, 32)? {
-                    return Ok(None);
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
                 }
-                if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
                     if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
                         return Ok(None);
                     }
@@ -12081,15 +14043,18 @@ fn full_of(
                 continue;
             }
             if open.len() >= 2 {
-                let Some(sat) = run_test(
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
                     kb,
-                    &root,
+                    &root[..base_len],
                     true,
                     None,
+                    skip_abox,
                     &mut atoms,
                     Some(&mut cache_guard.cache),
                     None,
-                    &mut work,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
                     &mut tests,
                     s,
                 )?
@@ -12103,17 +14068,21 @@ fn full_of(
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                }
                 open.retain(|d| atoms.binary_search(d).is_ok());
             }
         } else {
             let mut seen_sat = false;
             #[cfg(test)]
             tests::SCAN_PHASE.set(Some(("cache seed", s.work.get())));
-            for label in &cache_guard.cache.labels {
-                if !s.spend_with_poll_interval(1, 32)? {
-                    return Ok(None);
-                }
-                if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
                     if !seen_sat {
                         seen_sat = true;
                         for &d in label.iter() {
@@ -12132,20 +14101,53 @@ fn full_of(
                     )? {
                         return Ok(None);
                     }
+                    if open.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if !seen_sat {
+                        seen_sat = true;
+                        for &d in label.iter() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if Some(d) != me && !known(d) {
+                                open.push(d);
+                            }
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
                 }
             }
             #[cfg(test)]
             tests::SCAN_PHASE.set(None);
             if !seen_sat {
-                let Some(sat) = run_test(
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
                     kb,
-                    &root,
+                    &root[..base_len],
                     true,
                     None,
+                    skip_abox,
                     &mut atoms,
                     Some(&mut cache_guard.cache),
                     None,
-                    &mut work,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
                     &mut tests,
                     s,
                 )?
@@ -12159,6 +14161,9 @@ fn full_of(
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                }
                 open.extend(
                     atoms
                         .iter()
@@ -12168,26 +14173,85 @@ fn full_of(
             }
         }
         proved.clear();
-        while let Some(&d) = open.first() {
+        let mut cursor = 0;
+        'cand_full: while let Some(&d) = open.get(cursor) {
+            cursor += 1;
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
             let follows = proved.iter().any(|&p| {
                 let (n, m) = (node_of[p as usize], node_of[d as usize]);
                 n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
             });
             if follows {
-                open.remove(0);
                 continue;
             }
-            root.truncate(usize::from(me.is_some()));
-            root.push(kb.intern(Con::Not(d), s)?);
-            let Some(sat) = run_test(
+            let not_d = kb.intern(Con::Not(d), s)?;
+            if use_pseudo
+                && let Some(a) = me
+                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && !pm_pos.child_sensitive
+            {
+                if !pseudo_guard.cache.neg.contains_key(&d) {
+                    let mut neg_pm = None;
+                    let Some(neg_sat) = run_test_ex(
+                        kb,
+                        &[not_d],
+                        true,
+                        None,
+                        true,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        Some(&mut neg_pm),
+                        work,
+                        &mut tests,
+                        s,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    if !neg_sat {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        proved.push(d);
+                        continue 'cand_full;
+                    }
+                }
+                match pseudo_guard.cache.neg.get(&d) {
+                    Some(None) => {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        proved.push(d);
+                        continue 'cand_full;
+                    }
+                    Some(Some(pm_neg)) => {
+                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                        {
+                            continue 'cand_full;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            root[base_len] = not_d;
+            let Some(sat) = run_test_ex(
                 kb,
-                &root,
+                &root[..=base_len],
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
-                &mut work,
+                None,
+                work,
                 &mut tests,
                 s,
             )?
@@ -12195,15 +14259,380 @@ fn full_of(
                 return Ok(None);
             };
             if sat {
-                open.retain(|c| atoms.binary_search(c).is_ok());
-                open.retain(|&c| c != d);
+                if !filter_candidates(
+                    &mut open,
+                    cursor,
+                    |c| c != d && atoms.binary_search(&c).is_ok(),
+                    s,
+                )? {
+                    return Ok(None);
+                }
             } else {
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
                 )?;
                 proved.push(d);
-                open.remove(0);
+            }
+        }
+    }
+    Ok(Some(FullAnswer::Consistent(out.into_vec(), tests)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_of_classes(
+    kb: &mut Kb,
+    low: &Taxonomy,
+    rows: &Closure,
+    cap_extras: Option<&[Option<Vec<u32>>]>,
+    seed_labels: &[Box<[u32]>],
+    next_cls: &std::sync::atomic::AtomicUsize,
+    work: &mut usize,
+    s: &Scratch<'_>,
+) -> Result<Option<FullAnswer>, Error> {
+    let mut out = OwnedAxioms {
+        meter: s.meter,
+        axioms: Vec::new(),
+        heap: 0,
+    };
+    let mut tests = 0usize;
+    let node_bytes = kb.atoms.len().saturating_mul(size_of::<u32>());
+    s.grow(node_bytes)?;
+    let _node_guard = MeterFree {
+        meter: s.meter,
+        bytes: node_bytes,
+    };
+    let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
+    for class in &kb.atoms {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
+        node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
+    }
+    let mut cache_guard = CacheGuard {
+        meter: s.meter,
+        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
+    };
+    if !seed_labels.is_empty() {
+        cache_guard.cache.seed_from(seed_labels, s)?;
+    }
+    let mut pseudo_guard = PseudoGuard {
+        meter: s.meter,
+        cache: PseudoCache::new(),
+    };
+    let mut buffers = Held::new(s.meter);
+    let mut atoms: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
+    let mut proved: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut proved, kb.atoms.len(), s)?;
+    let mut open: Vec<u32> = Vec::new();
+    buffers.reserve_vec(&mut open, kb.atoms.len(), s)?;
+    let skip_abox = !kb.has_nominals;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active;
+    let total_real = kb.atoms.len();
+    loop {
+        let idx = next_cls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx > total_real {
+            break;
+        }
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
+        let (me, mine, below) = if idx == 0 {
+            (None, rows.top, thing())
+        } else {
+            let a = (idx - 1) as u32;
+            let mine = node_of[a as usize];
+            if mine == u32::MAX || mine == rows.bottom {
+                continue;
+            }
+            if let Some(extras) = cap_extras
+                && let Some(Some(v)) = extras.get(mine as usize)
+                && v.is_empty()
+            {
+                continue;
+            }
+            (Some(a), mine, C::Class(kb.atoms[a as usize].clone()))
+        };
+        let known = |d: u32| {
+            let n = node_of[d as usize];
+            n != u32::MAX && rows.has(mine, n)
+        };
+        let extra_slice: Option<&[u32]> = cap_extras
+            .and_then(|c| c.get(mine as usize))
+            .and_then(|o| o.as_deref());
+        let mut root = [0u32; 2];
+        let base_len = usize::from(me.is_some());
+        if let Some(a) = me {
+            root[0] = kb.intern(Con::Atom(a), s)?;
+        }
+        open.clear();
+        if let Some(extras) = extra_slice {
+            for (d, &dn) in node_of.iter().enumerate() {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
+                let d = d as u32;
+                if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
+                {
+                    open.push(d);
+                }
+            }
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if open.is_empty() {
+                continue;
+            }
+            if open.len() >= 2 {
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
+                    kb,
+                    &root[..base_len],
+                    true,
+                    None,
+                    skip_abox,
+                    &mut atoms,
+                    Some(&mut cache_guard.cache),
+                    None,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
+                    &mut tests,
+                    s,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !sat {
+                    if me.is_none() {
+                        return Ok(Some(FullAnswer::Inconsistent(tests)));
+                    }
+                    out.push(K::SubClassOf(below.clone(), nothing()), s)?;
+                    continue;
+                }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                }
+                open.retain(|d| atoms.binary_search(d).is_ok());
+            }
+        } else {
+            let mut seen_sat = false;
+            if let Some(a) = me {
+                for &li in &cache_guard.cache.by_atom[a as usize] {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let label = &cache_guard.cache.labels[li as usize];
+                    if !seen_sat {
+                        seen_sat = true;
+                        for &d in label.iter() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if Some(d) != me && !known(d) {
+                                open.push(d);
+                            }
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                for label in &cache_guard.cache.labels {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if !seen_sat {
+                        seen_sat = true;
+                        for &d in label.iter() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if Some(d) != me && !known(d) {
+                                open.push(d);
+                            }
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if !seen_sat {
+                let mut pm_slot = None;
+                let Some(sat) = run_test_ex(
+                    kb,
+                    &root[..base_len],
+                    true,
+                    None,
+                    skip_abox,
+                    &mut atoms,
+                    Some(&mut cache_guard.cache),
+                    None,
+                    (use_pseudo && me.is_some()).then_some(&mut pm_slot),
+                    work,
+                    &mut tests,
+                    s,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !sat {
+                    if me.is_none() {
+                        return Ok(Some(FullAnswer::Inconsistent(tests)));
+                    }
+                    out.push(K::SubClassOf(below.clone(), nothing()), s)?;
+                    continue;
+                }
+                if let (Some(a), Some(pm)) = (me, pm_slot) {
+                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                }
+                for &d in &atoms {
+                    if Some(d) != me && !known(d) {
+                        open.push(d);
+                    }
+                }
+            }
+        }
+        proved.clear();
+        let mut cursor = 0;
+        'cand_full: while let Some(&d) = open.get(cursor) {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
+            cursor += 1;
+            let follows = proved.iter().any(|&p| {
+                let (n, m) = (node_of[p as usize], node_of[d as usize]);
+                n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
+            });
+            if follows {
+                continue;
+            }
+            let not_d = kb.intern(Con::Not(d), s)?;
+            if use_pseudo
+                && let Some(a) = me
+                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && !pm_pos.child_sensitive
+            {
+                if !pseudo_guard.cache.neg.contains_key(&d) {
+                    let mut neg_pm = None;
+                    let Some(neg_sat) = run_test_ex(
+                        kb,
+                        &[not_d],
+                        true,
+                        None,
+                        true,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        Some(&mut neg_pm),
+                        work,
+                        &mut tests,
+                        s,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    if !neg_sat {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        proved.push(d);
+                        continue 'cand_full;
+                    }
+                }
+                match pseudo_guard.cache.neg.get(&d) {
+                    Some(None) => {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        proved.push(d);
+                        continue 'cand_full;
+                    }
+                    Some(Some(pm_neg)) => {
+                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                        {
+                            continue 'cand_full;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            root[base_len] = not_d;
+            let Some(sat) = run_test_ex(
+                kb,
+                &root[..=base_len],
+                true,
+                None,
+                skip_abox,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                None,
+                None,
+                work,
+                &mut tests,
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
+            if sat {
+                if !filter_candidates(
+                    &mut open,
+                    cursor,
+                    |c| c != d && atoms.binary_search(&c).is_ok(),
+                    s,
+                )? {
+                    return Ok(None);
+                }
+            } else {
+                out.push(
+                    K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                    s,
+                )?;
+                proved.push(d);
             }
         }
     }
@@ -12245,6 +14674,15 @@ pub(super) struct BatchResult<'m> {
     pub(super) complete: bool,
     /// Number of tableau satisfiability tests run.
     pub(super) tests: usize,
+}
+
+impl BatchResult<'_> {
+    /// Transfer the proof and decision buffers to the wave's output reservation.
+    pub(super) fn take_proof(&mut self) -> Vec<K> {
+        self.decisions.bytes = 0;
+        self.proved.heap = 0;
+        std::mem::take(&mut self.proved.axioms)
+    }
 }
 
 type PrunedModule<'a> = (Vec<&'a K>, Vec<K>, usize);
@@ -12985,11 +15423,19 @@ fn batch_of<'m>(
 
     let mut cache_guard = CacheGuard {
         meter: s.meter,
-        cache: ModelCache::new(),
+        cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
     };
+    let mut pseudo_guard = PseudoGuard {
+        meter: s.meter,
+        cache: PseudoCache::new(),
+    };
+    let skip_abox = !kb.has_nominals;
+    let use_pseudo = !kb.has_nominals && !kb.counted.active;
     let mut atoms: Vec<u32> = Vec::new();
     let mut open: Vec<u32> = Vec::new();
     let mut proved: Vec<u32> = Vec::new();
+    let mut buffers = Held::new(s.meter);
+    buffers.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
     let mut top_cache: FxHashMap<u32, bool> = FxHashMap::default();
 
     let mut entails_top = |kb: &mut Kb,
@@ -13008,13 +15454,15 @@ fn batch_of<'m>(
             return Ok(Some(false));
         }
         let not_d = kb.intern(Con::Not(d), s)?;
-        let Some(sat) = run_test(
+        let Some(sat) = run_test_ex(
             kb,
             &[not_d],
             true,
             None,
+            skip_abox,
             atoms,
             Some(cache),
+            None,
             None,
             work,
             tests,
@@ -13123,8 +15571,9 @@ fn batch_of<'m>(
                             &mut atoms,
                             &mut sub_work,
                             &mut tests,
-                        )?;
+                        );
                         *work = work.saturating_sub(cap - sub_work);
+                        let ans = ans?;
                         let Some(holds) = ans else {
                             complete = false;
                             node_done = false;
@@ -13155,46 +15604,49 @@ fn batch_of<'m>(
         };
         let mut seen_sat = false;
         open.clear();
-        for label in &cache_guard.cache.labels {
+        for &li in &cache_guard.cache.by_atom[a as usize] {
             s.scan_step()?;
-            if label.binary_search(&a).is_ok() {
-                if !seen_sat {
-                    seen_sat = true;
-                    if queries.is_bottom_module {
-                        for &d in label.iter() {
-                            s.scan_step()?;
-                            let dn = node_of[d as usize];
-                            if d != a && (dn == u32::MAX || !rows.has(x, dn)) {
-                                s.push(&mut open, d)?;
-                            }
+            let label = &cache_guard.cache.labels[li as usize];
+            if !seen_sat {
+                seen_sat = true;
+                if queries.is_bottom_module {
+                    for &d in label.iter() {
+                        s.scan_step()?;
+                        let dn = node_of[d as usize];
+                        if d != a && (dn == u32::MAX || !rows.has(x, dn)) {
+                            s.push(&mut open, d)?;
                         }
-                    } else {
-                        break;
                     }
-                } else if queries.is_bottom_module
-                    && !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
-                {
-                    return Ok(None);
+                } else {
+                    break;
                 }
+            } else if queries.is_bottom_module
+                && !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
+            {
+                return Ok(None);
             }
         }
         let atom_a = kb.intern(Con::Atom(a), s)?;
         if !seen_sat {
             let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
             let mut sub_work = cap;
-            let ans = run_test(
+            let mut pm_slot = None;
+            let ans = run_test_ex(
                 kb,
                 &[atom_a],
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
+                (use_pseudo && queries.is_bottom_module).then_some(&mut pm_slot),
                 &mut sub_work,
                 &mut tests,
                 s,
-            )?;
+            );
             *work = work.saturating_sub(cap - sub_work);
+            let ans = ans?;
             let Some(sat) = ans else {
                 complete = false;
                 if !allow_partial_unsat {
@@ -13212,6 +15664,9 @@ fn batch_of<'m>(
                     decisions.push_vec(&mut settled_unsat, x, s)?;
                 }
                 continue;
+            }
+            if let Some(pm) = pm_slot {
+                pseudo_guard.cache.insert_pos(a, pm, s)?;
             }
             if queries.is_bottom_module {
                 for &d in atoms.iter() {
@@ -13250,22 +15705,73 @@ fn batch_of<'m>(
             if follows {
                 continue;
             }
-            root[1] = kb.intern(Con::Not(d), s)?;
+            let not_d = kb.intern(Con::Not(d), s)?;
+            if use_pseudo
+                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && !pm_pos.child_sensitive
+            {
+                if !pseudo_guard.cache.neg.contains_key(&d) {
+                    let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
+                    let mut sub_work = cap;
+                    let mut neg_pm = None;
+                    let ans = run_test_ex(
+                        kb,
+                        &[not_d],
+                        true,
+                        None,
+                        true,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        Some(&mut neg_pm),
+                        &mut sub_work,
+                        &mut tests,
+                        s,
+                    );
+                    *work = work.saturating_sub(cap - sub_work);
+                    let ans = ans?;
+                    if let Some(neg_sat) = ans {
+                        pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    }
+                }
+                match pseudo_guard.cache.neg.get(&d) {
+                    Some(None) => {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        s.push(&mut proved, d)?;
+                        continue;
+                    }
+                    Some(Some(pm_neg)) => {
+                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                        {
+                            continue;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            root[1] = not_d;
             let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
             let mut sub_work = cap;
-            let ans = run_test(
+            let ans = run_test_ex(
                 kb,
                 &root,
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
+                None,
                 None,
                 &mut sub_work,
                 &mut tests,
                 s,
-            )?;
+            );
             *work = work.saturating_sub(cap - sub_work);
+            let ans = ans?;
             let Some(sat) = ans else {
                 complete = false;
                 node_done = false;
@@ -13422,6 +15928,7 @@ fn batch_of<'m>(
     // Phase 3: `owl:Thing` and open satisfiable class subsumption obligations.
     if cache_guard.cache.labels.is_empty()
         && !kb.individuals.is_empty()
+        && !skip_abox
         && queries.class_pairs.len() >= 4
     {
         let Some(sat) = run_test(
@@ -13520,9 +16027,10 @@ fn batch_of<'m>(
                 (Some(a), x, C::Class(c_cls.clone()))
             }
         };
-        let mut root = Vec::with_capacity(2);
+        let mut root = [0u32; 2];
+        let base_len = usize::from(me.is_some());
         if let Some(a) = me {
-            root.push(kb.intern(Con::Atom(a), s)?);
+            root[0] = kb.intern(Con::Atom(a), s)?;
         }
         open.clear();
         let mut missing_target_dns: Vec<u32> = Vec::new();
@@ -13552,9 +16060,10 @@ fn batch_of<'m>(
         dl_rules::sort_polled(&mut open, &mut |_| s.scan_step())?;
         open.dedup();
         let mut seen_subj_sat = false;
-        for label in &cache_guard.cache.labels {
-            s.scan_step()?;
-            if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
+        if let Some(a) = me {
+            for &li in &cache_guard.cache.by_atom[a as usize] {
+                s.scan_step()?;
+                let label = &cache_guard.cache.labels[li as usize];
                 seen_subj_sat = true;
                 if allow_partial && let Some(x) = subj_opt {
                     for &d in &open {
@@ -13569,6 +16078,31 @@ fn batch_of<'m>(
                 }
                 if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
                     return Ok(None);
+                }
+                if open.is_empty() {
+                    break;
+                }
+            }
+        } else {
+            for label in &cache_guard.cache.labels {
+                s.scan_step()?;
+                seen_subj_sat = true;
+                if allow_partial && let Some(x) = subj_opt {
+                    for &d in &open {
+                        s.scan_step()?;
+                        if label.binary_search(&d).is_err() {
+                            let dn = node_of[d as usize];
+                            if dn != u32::MAX {
+                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
+                            }
+                        }
+                    }
+                }
+                if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                    return Ok(None);
+                }
+                if open.is_empty() {
+                    break;
                 }
             }
         }
@@ -13585,14 +16119,17 @@ fn batch_of<'m>(
         // witnessed satisfiable), `C ⊑ D` holds iff `C ⊑ ⊥`; test `C` once to settle all
         // missing targets simultaneously.
         if (has_missing_target && me.is_some() && !seen_subj_sat) || open.len() >= 2 {
-            let pre = run_test(
+            let mut pm_slot = None;
+            let pre = run_test_ex(
                 kb,
-                &root,
+                &root[..base_len],
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
+                (use_pseudo && me.is_some()).then_some(&mut pm_slot),
                 work,
                 &mut tests,
                 s,
@@ -13613,6 +16150,9 @@ fn batch_of<'m>(
                     return Ok(None);
                 }
                 Some(true) => {
+                    if let (Some(a), Some(pm)) = (me, pm_slot) {
+                        pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    }
                     if allow_partial && let Some(x) = subj_opt {
                         if !seen_subj_sat {
                             for &dn in &missing_target_dns {
@@ -13677,15 +16217,72 @@ fn batch_of<'m>(
                 }
                 continue;
             }
-            root.truncate(usize::from(me.is_some()));
-            root.push(kb.intern(Con::Not(d), s)?);
-            let Some(sat) = run_test(
+            let not_d = kb.intern(Con::Not(d), s)?;
+            if use_pseudo
+                && let Some(a) = me
+                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && !pm_pos.child_sensitive
+            {
+                if !pseudo_guard.cache.neg.contains_key(&d) {
+                    let mut neg_pm = None;
+                    if let Some(neg_sat) = run_test_ex(
+                        kb,
+                        &[not_d],
+                        true,
+                        None,
+                        true,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        Some(&mut neg_pm),
+                        work,
+                        &mut tests,
+                        s,
+                    )? {
+                        pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    }
+                }
+                match pseudo_guard.cache.neg.get(&d) {
+                    Some(None) => {
+                        out.push(
+                            K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                            s,
+                        )?;
+                        s.push(&mut proved, d)?;
+                        if allow_partial
+                            && let Some(x) = subj_opt
+                            && dn != u32::MAX
+                        {
+                            decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
+                        }
+                        continue;
+                    }
+                    Some(Some(pm_neg)) => {
+                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                        {
+                            if allow_partial
+                                && let Some(x) = subj_opt
+                                && dn != u32::MAX
+                            {
+                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
+                            }
+                            continue;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            root[base_len] = not_d;
+            let Some(sat) = run_test_ex(
                 kb,
-                &root,
+                &root[..=base_len],
                 true,
                 None,
+                skip_abox,
                 &mut atoms,
                 Some(&mut cache_guard.cache),
+                None,
                 None,
                 work,
                 &mut tests,
@@ -13808,12 +16405,15 @@ fn settle_full_with_mode(
     };
     let found = full_of(
         &mut kb,
+        ontology,
         low,
         rows,
         individuals,
         low_types,
         cap_extras,
         cap_extra_types,
+        &mut { WORK },
+        None,
         s,
     );
     kb.mem.free(s);

@@ -2926,3 +2926,98 @@ fn lazy_inverse_blocker_bucket_polls_with_counted_nominals() {
     remaining.store(usize::MAX, Ordering::Relaxed);
     assert!(search.is_blocked(last).unwrap());
 }
+
+#[test]
+fn worker_candidate_and_model_buffers_release_partial_admission() {
+    let cap = Cell::new(512);
+    let admit = |n| n <= cap.get();
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let rows = [vec![1; 16], vec![2; 512]];
+    assert!(matches!(
+        clone_candidates(&rows, &s),
+        Err(Error::Memory { .. })
+    ));
+    assert_eq!(meter.live(), 0);
+    cap.set(4096);
+    let (copy, held) = clone_candidates(&rows, &s).unwrap();
+    assert_eq!(copy, rows);
+    assert!(meter.live() >= vec_bytes(&copy) + copy.iter().map(vec_bytes).sum::<usize>());
+    drop((copy, held));
+    assert_eq!(meter.live(), 0);
+    // A meter retains its admitted high-water mark. Start a separate
+    // admission for the cache so it cannot reuse the clone's peak.
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut cache = ModelCache::with_atoms(32, &s).unwrap();
+    cap.set(meter.live() + 128);
+    assert!(matches!(
+        cache.insert_label(1, &[0; 32], &s),
+        Err(Error::Memory { .. })
+    ));
+    cache.free(&meter);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn sat_without_summary_leaves_negative_candidate_for_exact_testing() {
+    scratch(|s| {
+        let mut cache = PseudoCache::new();
+        cache.insert_neg(1, true, None, s).unwrap();
+        assert!(!cache.neg.contains_key(&1));
+        assert_eq!(s.meter.live(), 0);
+        cache.insert_neg(1, false, None, s).unwrap();
+        assert!(matches!(cache.neg.get(&1), Some(None)));
+        cache.free(s.meter);
+        assert_eq!(s.meter.live(), 0);
+    });
+}
+
+#[test]
+fn mrv_and_snapshot_poll_inside_a_single_node() {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || flag.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let axioms = ontology("Declaration(Class(:A))");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s).unwrap();
+    let disj = kb.intern(Con::Or(vec![a; 80].into()), &s).unwrap();
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    let root = search.node(u32::MAX).unwrap();
+    search.add(root, disj, 0).unwrap();
+    cancel.store(true, Ordering::Relaxed);
+    s.work.set(0);
+    assert!(matches!(
+        search.peek_or_open_count(root, disj),
+        Err(Stop::Fail(Error::Cancelled))
+    ));
+    assert_eq!(s.work.get(), 32);
+    Rc::get_mut(&mut search.st.nodes[root as usize])
+        .unwrap()
+        .label
+        .extend([(a, 1); 80]);
+    assert!(matches!(
+        clear_state_deps(&mut search.st, &s),
+        Err(ScanStop::Caller(Error::Cancelled))
+    ));
+    assert_eq!(s.work.get(), 64);
+}

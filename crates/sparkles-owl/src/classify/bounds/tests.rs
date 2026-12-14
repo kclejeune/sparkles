@@ -5851,3 +5851,135 @@ fn terminology_secondary_keeps_the_interval_across_short_lists_and_expressions()
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(scan.steps, 32);
 }
+
+#[test]
+fn parallel_waves_recheck_live_memory_and_share_declined_work() {
+    let limits = Limits {
+        threads: 4,
+        max_memory: Some(8192),
+        ..Limits::default()
+    };
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits: &limits,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let pool = ParallelAdmit::new(&session, 512);
+    s.grow(4096).unwrap();
+    let spent = Cell::new(0);
+    with_work(&spent, 3, |budget| {
+        let (results, held) = pool
+            .dispatch(4, budget, &s, |i, ws, left| {
+                assert!(*left <= 1);
+                *left = 0;
+                if i == 0 {
+                    ws.grow(4096)?;
+                }
+                if i == 1 {
+                    return Ok(None);
+                }
+                ws.grow(512)?;
+                Ok(Some(vec![0u8; 512]))
+            })
+            .unwrap();
+        assert!(matches!(results[0], Err(Error::Memory { .. })));
+        assert!(matches!(results[1], Ok(None)));
+        assert!(results[2..].iter().all(|r| matches!(r, Ok(Some(_)))));
+        assert!(meter.live() >= 4096 + 1024);
+        drop((results, held));
+        assert_eq!(meter.live(), 4096);
+        assert_eq!(*budget, 0);
+    });
+    with_work(&spent, 3, |retry| assert_eq!(*retry, 0));
+    with_work(&spent, 5, |retry| assert_eq!(*retry, 2));
+    meter.free(4096);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn nested_exact_fillers_are_linear_and_poll_across_both_polarities() {
+    let mut expr = "ObjectAllValuesFrom(:r :B)".to_owned();
+    for _ in 0..40 {
+        expr = format!("ObjectExactCardinality(1 :r {expr})");
+    }
+    let axioms = ontology(&format!("SubClassOf(:A {expr})"));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let meter = Meter::new(None);
+    let limits = Limits::default();
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    assert!(has_many_neg_universals(&rows, 1, &s).unwrap());
+    assert!((41..=44).contains(&s.work.get()));
+    assert!(!has_many_neg_universals(&rows, 2, &s).unwrap());
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..limits
+    };
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    assert!(matches!(
+        has_many_neg_universals(&rows, 1, &s),
+        Err(ScanStop::Caller(Error::Cancelled))
+    ));
+    assert_eq!(s.work.get(), 32);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn inverse_sweep_keeps_taxonomies_charged_through_consumption() {
+    let axioms = ontology("SubClassOf(:A :B)");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    for consistent in [true, false] {
+        let (out, sat) = classify(&rows, &Limits::default());
+        let bytes = out.taxonomy.estimated_bytes();
+        assert!(bytes > 0);
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let mut state = Held::new(&meter);
+        state.grow(1024, &s).unwrap();
+        let mut held = Held::new(&meter);
+        held.grow(bytes, &s).unwrap();
+        let run = (
+            Live { sat, held: state },
+            consistent,
+            out.taxonomy,
+            held,
+            out.stats,
+            0,
+        );
+        let result = complement::sweep_taxonomy(run);
+        if consistent {
+            assert_eq!(meter.live(), bytes);
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .is_subclass(&class("A"), &class("B"))
+            );
+        } else {
+            assert!(result.is_none());
+        }
+        drop(result);
+        assert_eq!(meter.live(), 0);
+    }
+}
