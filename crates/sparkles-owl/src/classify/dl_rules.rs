@@ -419,6 +419,89 @@ pub(super) fn sort_polled<T: Ord, E>(
     Ok(())
 }
 
+/// In-place, zero-allocation sort of small copyable keys for the lists a rule sorts on
+/// every application. It polls `tick` on every element step, as [`sort_polled`] does on
+/// every sift step, so a long list still observes cancellation and deadlines, and a
+/// poll that stops it leaves the keys permuted and none lost. The sort
+/// partitions three ways around a median of three, which takes a run of equal keys out
+/// in one pass, and sorts short ranges by insertion. A range that keeps partitioning
+/// unevenly goes to the heapsort, so the worst case stays `O(n log n)`.
+pub(super) fn sort_polled_keys<T: Ord + Copy, E>(
+    slice: &mut [T],
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    /// the longest range that insertion sorts
+    const SHORT: usize = 16;
+    // The ranges left to sort. The smaller side of a partition is sorted first, so a
+    // pushed range is at least as long as the one in hand, and the stack holds at most
+    // one range for each halving of the slice.
+    let mut stack = [(0usize, 0usize); usize::BITS as usize];
+    let mut top = 0;
+    let (mut lo, mut hi) = (0, slice.len());
+    // the uneven partitions the sort accepts before the heapsort takes a range
+    let mut uneven = 2 * (usize::BITS - slice.len().leading_zeros()) as usize;
+    loop {
+        if hi - lo <= SHORT {
+            // by swaps, so that a poll that stops the sort leaves every key in the slice
+            for i in lo + 1..hi {
+                tick(1)?;
+                let mut j = i;
+                while j > lo && slice[j - 1] > slice[j] {
+                    tick(1)?;
+                    slice.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            let (a, b, c) = (slice[lo], slice[lo + (hi - lo) / 2], slice[hi - 1]);
+            let pivot = a.max(b).min(a.min(b).max(c));
+            // `[lo, lt)` is below the pivot, `[lt, i)` equals it and `[gt, hi)` is above
+            let (mut lt, mut i, mut gt) = (lo, lo, hi);
+            while i < gt {
+                tick(1)?;
+                match slice[i].cmp(&pivot) {
+                    std::cmp::Ordering::Less => {
+                        slice.swap(lt, i);
+                        lt += 1;
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        gt -= 1;
+                        slice.swap(i, gt);
+                    }
+                    std::cmp::Ordering::Equal => i += 1,
+                }
+            }
+            let (small, mut large) = if lt - lo <= hi - gt {
+                ((lo, lt), (gt, hi))
+            } else {
+                ((gt, hi), (lo, lt))
+            };
+            if small.1 - small.0 < (hi - lo) / 8 {
+                if uneven == 0 {
+                    sort_polled(&mut slice[large.0..large.1], tick)?;
+                    large = (large.1, large.1);
+                } else {
+                    uneven -= 1;
+                }
+            }
+            if large.1 - large.0 > 1 {
+                stack[top] = large;
+                top += 1;
+            }
+            if small.1 - small.0 > 1 {
+                (lo, hi) = small;
+                continue;
+            }
+        }
+        if top == 0 {
+            return Ok(());
+        }
+        top -= 1;
+        (lo, hi) = stack[top];
+    }
+}
+
 impl NomIx {
     /// Constructs a `NomIx` from `(role, bound)` pairs, enforcing [`NOM_DEPTH_MAX`],
     /// pre-admitting temporary and retained buffers through `admit` before allocating, and
@@ -19832,6 +19915,80 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// Lists that stress the partition: random keys with few and many repeats, sorted,
+    /// reversed, constant and organ-pipe runs, at lengths around the insertion cutoff
+    /// and well past it.
+    fn key_lists() -> Vec<Vec<u32>> {
+        let mut lists = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 64, 100, 257, 1000, 4097] {
+            lists.push((0..n as u32).collect());
+            lists.push((0..n as u32).rev().collect());
+            lists.push(vec![7; n]);
+            lists.push((0..n as u32).map(|i| i.min(n as u32 - 1 - i)).collect());
+            for span in [2, 16, u64::from(u32::MAX)] {
+                lists.push((0..n).map(|_| (next() % span) as u32).collect());
+            }
+        }
+        lists
+    }
+
+    #[test]
+    fn sort_polled_keys_sorts_as_the_standard_sort_does() {
+        for list in key_lists() {
+            let mut want = list.clone();
+            want.sort_unstable();
+            let mut got = list.clone();
+            let mut ticks = 0usize;
+            let done = sort_polled_keys(&mut got, &mut |n| {
+                ticks += n;
+                Ok::<(), ()>(())
+            });
+            assert_eq!(done, Ok(()));
+            assert_eq!(got, want, "{list:?}");
+            // every step polls, and the fallback keeps the work within n log n
+            let n = list.len().max(2);
+            let bound = 16 * n * (usize::BITS - n.leading_zeros()) as usize;
+            assert!(ticks <= bound, "{} ticks for {} keys", ticks, list.len());
+            assert!(list.len() < 2 || ticks >= list.len() - 1);
+        }
+    }
+
+    #[test]
+    fn sort_polled_keys_stops_at_the_failing_poll_and_loses_no_key() {
+        for list in key_lists() {
+            let mut total = 0usize;
+            sort_polled_keys(&mut list.clone(), &mut |n| {
+                total += n;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            let mut want = list.clone();
+            want.sort_unstable();
+            for stop_at in [1, 2, total / 2, total] {
+                if stop_at == 0 || stop_at > total {
+                    continue;
+                }
+                let mut got = list.clone();
+                let mut ticks = 0usize;
+                let stopped = sort_polled_keys(&mut got, &mut |n| {
+                    ticks += n;
+                    if ticks >= stop_at { Err(()) } else { Ok(()) }
+                });
+                assert_eq!(stopped, Err(()));
+                assert_eq!(ticks, stop_at, "no step runs after the poll that stops");
+                got.sort_unstable();
+                assert_eq!(got, want, "a stopped sort keeps every key");
+            }
+        }
+    }
 
     fn stop_during_first_clause_key(old: &DlIx, new: &DlIx, stop_at: usize) {
         let built = Rc::new(Cell::new(false));
