@@ -14221,6 +14221,9 @@ impl Saturation {
                     .filter(|(_, t)| *t)
                     .map(|(k, _)| *k),
             );
+            if let Some(h) = ax.horn.as_deref_mut() {
+                h.defer_requested = self.horn_defer || horn::defer_always();
+            }
         }
         self.interner.ranges.check()?;
         // a datatype conversion that the run's deadline, cancellation or memory budget

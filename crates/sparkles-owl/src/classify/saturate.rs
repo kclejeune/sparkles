@@ -1849,7 +1849,12 @@ impl Run<'_> {
         true
     }
 
+    #[cfg(test)]
     fn freeze_proofs(&self) -> Option<SuccessorProofs> {
+        self.freeze_proofs_inner(false)
+    }
+
+    fn freeze_proofs_inner(&self, optional: bool) -> Option<SuccessorProofs> {
         let mut steps = 0usize;
         let mut tick = |_: usize| {
             steps = steps.wrapping_add(1);
@@ -1869,6 +1874,120 @@ impl Run<'_> {
             }
         }
         let slots = self.ctx.len() + 1;
+        let base = slots
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(len.saturating_mul(size_of::<Ex>()));
+        let available = self.bounds.max_memory.map_or(usize::MAX, |cap| {
+            // The committed balance includes the initial base memory.
+            let held = self.memory.load(Ordering::Relaxed);
+            let queued = self.queued.load(Ordering::Relaxed);
+            cap.saturating_sub(self.estimate_memory(held, queued).unwrap_or(usize::MAX))
+        });
+        if optional && available <= base.saturating_mul(4) {
+            return Some(SuccessorProofs::default());
+        }
+        // Unstarted automaton states have no frozen context. Follow their
+        // told edges and conjunctions, ending at any already saturated row.
+        // Count first so the immutable proof table needs a single admission.
+        let n = self.ctx.len();
+        let scratch_bytes = n.saturating_mul(size_of::<Ex>() + size_of::<usize>());
+        let mut expand = self
+            .ix
+            .horn
+            .as_ref()
+            .is_some_and(|h| h.has_fresh_subsumptions() && h.defer.is_none())
+            && available.saturating_sub(base) > scratch_bytes.saturating_mul(4);
+        let mut scratch = ReservationDebit {
+            run: self,
+            bytes: 0,
+        };
+        let mut seen = Vec::new();
+        let mut stack = Vec::new();
+        if expand {
+            let (debited, ok) = self.check_debit(0, scratch_bytes, 0);
+            if debited {
+                scratch.bytes = scratch_bytes;
+            }
+            if !ok {
+                return None;
+            }
+            seen = Vec::with_capacity(n);
+            stack = Vec::with_capacity(n);
+            for _ in 0..n {
+                tick(1).ok()?;
+                seen.push(0usize);
+            }
+        }
+        let mut stamp = 0usize;
+        let mut visit = |root: Ex,
+                         tick: &mut dyn FnMut(usize) -> Result<(), ()>,
+                         emit: &mut dyn FnMut(Ex)|
+         -> Result<(), ()> {
+            stamp += 1;
+            seen[root as usize] = stamp;
+            stack.push(root);
+            while let Some(x) = stack.pop() {
+                tick(1)?;
+                if let Some(c) = self.ctx[x as usize].get() {
+                    for &e in &c.st.lock().subs {
+                        tick(1)?;
+                        if (e as usize) < n
+                            && seen[e as usize] != stamp
+                            && matches!(self.ix.head(e).node, Node::Fresh(_) | Node::Class(_))
+                        {
+                            seen[e as usize] = stamp;
+                            emit(e);
+                        }
+                    }
+                    continue;
+                }
+                let head = self.ix.head(x);
+                let parts = match head.node {
+                    Node::Conj(a, b) => Some([a, b]),
+                    _ => None,
+                };
+                for e in self
+                    .ix
+                    .told_of(head)
+                    .iter()
+                    .copied()
+                    .chain(parts.into_iter().flatten())
+                {
+                    tick(1)?;
+                    if (e as usize) >= n || seen[e as usize] == stamp {
+                        continue;
+                    }
+                    match self.ix.head(e).node {
+                        Node::Fresh(_) | Node::Class(_) => emit(e),
+                        Node::Conj(..) => (),
+                        _ => continue,
+                    }
+                    seen[e as usize] = stamp;
+                    stack.push(e);
+                }
+            }
+            Ok(())
+        };
+        if expand {
+            let cap = (available.saturating_sub(base).saturating_sub(scratch_bytes)
+                / 8
+                / size_of::<Ex>())
+            .min(16_000_000);
+            let mut extra = 0;
+            for (i, slot) in self.ctx.iter().enumerate() {
+                tick(1).ok()?;
+                if slot.get().is_none() && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
+                    visit(i as Ex, &mut tick, &mut |_| extra += 1).ok()?;
+                    if extra > cap {
+                        expand = false;
+                        break;
+                    }
+                }
+            }
+            if expand {
+                len = len.saturating_add(extra);
+            }
+        }
         let bytes = slots
             .saturating_mul(size_of::<usize>())
             .saturating_add(len.saturating_mul(size_of::<Ex>()));
@@ -1897,8 +2016,10 @@ impl Run<'_> {
                     proofs.labels.push(e);
                 }
                 drop(st);
-                super::dl_rules::sort_polled(&mut proofs.labels[start..], &mut tick).ok()?;
+            } else if expand && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
+                visit(i as Ex, &mut tick, &mut |e| proofs.labels.push(e)).ok()?;
             }
+            super::dl_rules::sort_polled(&mut proofs.labels[start..], &mut tick).ok()?;
         }
         proofs.at.push(proofs.labels.len());
         held.bytes = 0;
@@ -1952,6 +2073,8 @@ struct Run<'a> {
     /// whether committed memory and queued updates serialize through `admission`
     /// (true on bounded, pooled, or Tier D runs; false preserves lock-free EL/Horn fast path)
     serialized_admission: bool,
+    /// per-worker pre-admitted memory slab on multi-threaded Horn/EL runs (0 disables caching)
+    credit_slab: usize,
     /// single-serialized memory/queue/paid ledger for bounded, pooled, and Tier D runs
     admission: Mutex<MemLedger>,
     applied: AtomicUsize,
@@ -2206,6 +2329,10 @@ struct OutboxRetirement<'r, 'a> {
 
 impl Drop for OutboxRetirement<'_, '_> {
     fn drop(&mut self) {
+        let credit = std::mem::take(&mut self.outbox.local_credit);
+        if credit > 0 {
+            self.run.credit(credit);
+        }
         let comp = std::mem::take(&mut self.marks.comp_charged);
         if comp > 0 {
             self.run.credit(comp);
@@ -3100,6 +3227,24 @@ pub fn saturate_counted_tracked(
     let initial_batch = initial_batch || horn_accounting_tests::MIXED_OUTBOX.get();
     let serialized_admission =
         bounds.max_memory.is_some() || bounds.charge.is_some() || bounds.dl.is_some();
+    let credit_slab = if serialized_admission
+        && bounds.threads > 1
+        && bounds.dl.is_none()
+        && bounds.charge.is_none()
+        && bounds.max_memory.is_none_or(|m| m >= WORKER_CREDIT_MIN_CAP)
+    {
+        #[cfg(test)]
+        let slab = if super::admission_test::has_hook() {
+            0
+        } else {
+            WORKER_CREDIT_SLAB
+        };
+        #[cfg(not(test))]
+        let slab = WORKER_CREDIT_SLAB;
+        slab
+    } else {
+        0
+    };
     let init_live = live_memory(
         bounds.base_memory,
         bounds.base_queued,
@@ -3142,6 +3287,7 @@ pub fn saturate_counted_tracked(
         admitted_peak: AtomicUsize::new(bounds.peak_memory),
         track_admitted_peak,
         serialized_admission,
+        credit_slab,
         admission: Mutex::new(MemLedger {
             committed: bounds.base_memory,
             queued: bounds.base_queued as isize,
@@ -3468,6 +3614,14 @@ pub(super) struct Out<'r, 'a> {
 
 /// The bytes an activation keeps uncharged ([`Sink::keep_data`]) before it charges them.
 const KEEP_BATCH: usize = 16 << 10;
+/// Pre-admitted memory slab pulled per worker on multi-threaded Horn/EL runs.
+const WORKER_CREDIT_SLAB: usize = 64 << 10;
+/// Maximum cached pre-admitted bytes kept locally by one worker before returning excess.
+const WORKER_CREDIT_MAX: usize = 256 << 10;
+/// Minimum `max_memory` cap for enabling worker-local pre-admitted slabs.
+const WORKER_CREDIT_MIN_CAP: usize = 32 << 20;
+/// Headroom below `max_memory` required before pulling a speculative slab instead of exact bytes.
+const WORKER_CREDIT_HEADROOM: usize = 8 << 20;
 
 impl Drop for Out<'_, '_> {
     /// An activation charges what it kept and has not charged yet as it ends.
@@ -3709,6 +3863,10 @@ struct Outbox {
     /// the step delivers at its end. Their places are `usize`, since a worker holds the
     /// messages of a whole step here.
     steps: Vec<(Ex, Concl)>,
+    /// pre-admitted bytes held locally by this worker (already debited from `Run::admission`)
+    local_credit: usize,
+    /// whether this outbox is owned by `worker_body` under `OutboxRetirement` and may cache slabs
+    use_credit_slab: bool,
 }
 
 /// The bits of a destination that one pass of the outbox's radix sort reads.
@@ -4070,7 +4228,59 @@ impl<'r, 'a> Out<'r, 'a> {
             self.retained_overflow();
             return;
         }
+        if self.outbox.use_credit_slab {
+            if bytes <= self.outbox.local_credit {
+                self.outbox.local_credit -= bytes;
+                return;
+            }
+            if self.outbox.local_credit > 0 {
+                let take = std::mem::take(&mut self.outbox.local_credit);
+                let _ = self.run.check_debit(0, bytes - take, 0);
+                return;
+            }
+        }
         let _ = self.run.check_debit(0, bytes, 0);
+    }
+
+    #[inline]
+    fn refund_local(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if self.outbox.use_credit_slab
+            && let Some(next) = self.outbox.local_credit.checked_add(bytes)
+        {
+            if next <= WORKER_CREDIT_MAX {
+                self.outbox.local_credit = next;
+                return;
+            }
+            let keep = self.run.credit_slab.min(WORKER_CREDIT_MAX);
+            self.outbox.local_credit = keep;
+            self.run.credit(next - keep);
+            return;
+        }
+        self.run.credit(bytes);
+    }
+
+    #[inline]
+    fn poll_non_memory_bounds(&self) -> bool {
+        if !self.run.batch.load(Ordering::Relaxed) {
+            self.run.batch_if_congested();
+        }
+        let b = self.run.bounds;
+        if !self.run.steps && b.dl.is_some_and(|d| d.over_work()) {
+            self.run.halt(STOP_WORK);
+            return false;
+        }
+        if b.deadline.is_some_and(super::deadline_passed) {
+            self.run.halt(STOP_TIMEOUT);
+            return false;
+        }
+        if b.cancelled.is_some_and(|f| f()) {
+            self.run.halt(STOP_CANCEL);
+            return false;
+        }
+        !(self.run.stopped() || (self.run.steps && self.dl().past(self.work)))
     }
 
     #[inline]
@@ -4115,6 +4325,17 @@ impl<'r, 'a> Out<'r, 'a> {
             debit.bytes = 0;
             return true;
         }
+        if self.outbox.use_credit_slab && bytes <= self.outbox.local_credit {
+            if memory_only {
+                if self.run.stopped() {
+                    return false;
+                }
+            } else if !self.poll_non_memory_bounds() {
+                return false;
+            }
+            self.outbox.local_credit -= bytes;
+            return true;
+        }
         #[cfg(test)]
         {
             before_debit();
@@ -4129,10 +4350,36 @@ impl<'r, 'a> Out<'r, 'a> {
         if self.run.stopped() {
             return false;
         }
-        let (next_committed, used) = {
+        let cached = if self.outbox.use_credit_slab {
+            self.outbox.local_credit
+        } else {
+            0
+        };
+        let need = bytes.saturating_sub(cached);
+        let slab_want = if self.outbox.use_credit_slab {
+            need.max(self.run.credit_slab)
+        } else {
+            need
+        };
+        let (debit_bytes, next_committed, used) = {
             let ledger = guard.ledger.as_mut().unwrap();
             loop {
-                let Some(next_committed) = ledger.committed.checked_add(bytes) else {
+                let want = if slab_want > need {
+                    let fits_headroom = ledger
+                        .committed
+                        .checked_add(slab_want)
+                        .and_then(|nc| self.run.estimate_memory(nc, ledger.queued))
+                        .is_some_and(|u| {
+                            self.run
+                                .bounds
+                                .max_memory
+                                .is_none_or(|m| u.saturating_add(WORKER_CREDIT_HEADROOM) <= m)
+                        });
+                    if fits_headroom { slab_want } else { need }
+                } else {
+                    need
+                };
+                let Some(next_committed) = ledger.committed.checked_add(want) else {
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
                         self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
@@ -4170,8 +4417,7 @@ impl<'r, 'a> Out<'r, 'a> {
                 if let Some(charge) = self.run.bounds.charge {
                     let more = used.saturating_sub(ledger.paid);
                     if more > 0 {
-                        // Record diagnostic attempted peak before entering callback while
-                        // keeping `ledger.committed_peak` untouched until atomic commit.
+                        debug_assert_eq!(want, need);
                         self.run.peak.fetch_max(used, Ordering::Relaxed);
                         if !charge(more) {
                             let won = self.run.publish_stop(STOP_MEMORY);
@@ -4185,7 +4431,7 @@ impl<'r, 'a> Out<'r, 'a> {
                     }
                 }
                 if self.run.estimate_memory(next_committed, ledger.queued) == Some(used) {
-                    break (next_committed, used);
+                    break (want, next_committed, used);
                 }
             }
         };
@@ -4230,6 +4476,9 @@ impl<'r, 'a> Out<'r, 'a> {
             self.run.admitted_peak.fetch_max(used, Ordering::Relaxed);
         }
         self.run.peak.fetch_max(used, Ordering::Relaxed);
+        if self.outbox.use_credit_slab {
+            self.outbox.local_credit = cached + debit_bytes - bytes;
+        }
         true
     }
 }
@@ -4289,7 +4538,7 @@ impl Sink for Out<'_, '_> {
         let waiting = bytes.min(self.kept);
         self.kept -= waiting;
         let bytes = bytes - waiting;
-        self.run.credit(bytes);
+        self.refund_local(bytes);
     }
     fn admit_dl(&mut self, bytes: usize) -> bool {
         if bytes == 0 {
@@ -4306,11 +4555,11 @@ impl Sink for Out<'_, '_> {
         // memory moves monotonically in one atomic update with no two-ledger double count.
         let release = admitted.saturating_sub(kept);
         if release > 0 {
-            self.run.credit(release);
+            self.refund_local(release);
         }
     }
     fn credit_dl(&mut self, bytes: usize) {
-        self.run.credit(bytes);
+        self.refund_local(bytes);
     }
 
     fn top_chain_sub(
@@ -4492,6 +4741,29 @@ impl Sink for Out<'_, '_> {
         // The activation decides it from its own count, so no schedule changes it.
         if self.run.steps && self.dl().past(self.work) {
             return false;
+        }
+        #[cfg(test)]
+        if super::admission_test::has_hook() {
+            return self.run.check(0, 0, 0);
+        }
+        // Fast lock-free poll when no memory or queued delta is being charged: initial
+        // memory and every allocation/queue increment have already been admitted through
+        // `self.run.admission`, so polling deadline/cancellation/work does not need the
+        // global admission mutex.
+        if self.run.serialized_admission
+            && self.run.bounds.dl.is_none()
+            && self.run.bounds.charge.is_none()
+            && self
+                .run
+                .bounds
+                .dynamic
+                .is_none_or(|d| d.unadmitted_bytes.load(Ordering::Relaxed) == 0)
+        {
+            if self.run.stopped() {
+                return false;
+            }
+            let _halt = HaltOnPanic::new(self.run);
+            return self.poll_non_memory_bounds();
         }
         self.run.check(0, 0, 0)
     }
@@ -5387,9 +5659,16 @@ impl<'a> Run<'a> {
                 && self.held_n.load(Ordering::SeqCst) != 0
                 && self.assembly_work.is_none()
                 && !self.bounds.partial
-                && self.ix.horn.as_ref().is_some_and(|h| h.share_successors)
+                && let Some(h) = self.ix.horn.as_ref()
+                // Freezing every context for a sparse set of universals
+                // can cost more than the few conjunctions it eliminates.
+                // Keep the mandatory recursive-successor proofs independent.
+                && (h.share_successors
+                    || (h.has_fresh_subsumptions()
+                        && h.defer.is_none()
+                        && h.blocks.all.len().saturating_mul(256) >= self.ctx.len()))
             {
-                let proofs = self.freeze_proofs()?;
+                let proofs = self.freeze_proofs_inner(!h.share_successors)?;
                 assert!(self.proofs.set(proofs).is_ok());
             }
             let q = self.queue.lock();
@@ -5473,12 +5752,28 @@ impl<'a> Run<'a> {
         let filter = self.congested();
         let (msgs, runs) = (&outbox.msgs, &outbox.runs);
         let mut at = 0;
+        let mut total_dropped = 0usize;
         while at < runs.len() {
             let to = runs[at].to;
             let end = at + runs[at..].iter().take_while(|d| d.to == to).count();
             let ctx = self.get(to);
-            let filtered = filter && self.deliver_new(ctx, &runs[at..end], msgs);
-            if !filtered {
+            let dropped = if filter {
+                self.deliver_new_counted(ctx, &runs[at..end], msgs)
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let filtered = dropped.is_some();
+            if let Some(d) = dropped {
+                // An external ledger observes every queue decrement.
+                if self.ix.top_chain.is_some() || self.bounds.charge.is_some() {
+                    if d > 0 {
+                        self.sub_queued(d as isize);
+                    }
+                } else {
+                    total_dropped += d;
+                }
+            } else {
                 let mut t = ctx.todo.lock();
                 if end - at > 1 {
                     let add: usize = runs[at..end]
@@ -5511,22 +5806,23 @@ impl<'a> Run<'a> {
             }
             at = end;
         }
+        if total_dropped > 0 {
+            self.sub_queued(total_dropped as isize);
+        }
         outbox.clear();
     }
 
-    /// Delivers to a context the messages it does not already hold, and says whether it
-    /// could look, which it cannot while another worker holds the context (roadmap item
+    /// Delivers to a context the messages it does not already hold, and returns `Some(dropped)`
+    /// when it could look, or `None` while another worker holds the context (roadmap item
     /// 695). A held conclusion is one the rules have applied, and applying it again does
     /// nothing, so dropping it here is the same as applying it later, for every kind that
     /// [`State::holds`] answers, forward links and loops included (roadmap item 818).
     #[cold]
     #[inline(never)]
-    fn deliver_new(&self, ctx: &Ctx, runs: &[Dest], msgs: &[Concl]) -> bool {
-        let Some(st) = ctx.st.try_lock() else {
-            return false;
-        };
+    fn deliver_new_counted(&self, ctx: &Ctx, runs: &[Dest], msgs: &[Concl]) -> Option<usize> {
+        let st = ctx.st.try_lock()?;
         if !st.init {
-            return false;
+            return None;
         }
         let dropped = {
             let mut t = ctx.todo.lock();
@@ -5540,6 +5836,14 @@ impl<'a> Run<'a> {
             total - (t.len() - before)
         };
         drop(st);
+        Some(dropped)
+    }
+
+    #[cfg(test)]
+    fn deliver_new(&self, ctx: &Ctx, runs: &[Dest], msgs: &[Concl]) -> bool {
+        let Some(dropped) = self.deliver_new_counted(ctx, runs, msgs) else {
+            return false;
+        };
         if dropped > 0 {
             self.sub_queued(dropped as isize);
         }
@@ -6260,7 +6564,10 @@ impl<'a> Run<'a> {
         let mut tally = Tally::default();
         // the buffer of a context's conclusions, kept across contexts
         let mut local: Vec<Concl> = Vec::new();
-        let mut outbox = Outbox::default();
+        let mut outbox = Outbox {
+            use_credit_slab: self.credit_slab > 0,
+            ..Outbox::default()
+        };
         let mut marks = Marks::default();
         let retirement = OutboxRetirement {
             run: self,
@@ -6300,6 +6607,10 @@ impl<'a> Run<'a> {
                 // no roots are left: what the worker counted goes to the totals before
                 // it waits for the others
                 round = 0;
+                if outbox.local_credit > 0 {
+                    let back = std::mem::take(&mut outbox.local_credit);
+                    self.credit(back);
+                }
                 if tally.applied > 0 || tally.stored > 0 || tally.queued != 0 {
                     self.flush(tally);
                 }
@@ -8636,6 +8947,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         admitted_peak: AtomicUsize::new(base),
         track_admitted_peak: false,
         serialized_admission: true,
+        credit_slab: 0,
         admission: Mutex::new(MemLedger {
             committed: base,
             queued: 0,
@@ -9497,6 +9809,7 @@ mod horn_accounting_tests {
             admitted_peak: AtomicUsize::new(bounds.peak_memory),
             track_admitted_peak: false,
             serialized_admission,
+            credit_slab: 0,
             admission: Mutex::new(MemLedger {
                 committed: bounds.base_memory,
                 queued: 1,

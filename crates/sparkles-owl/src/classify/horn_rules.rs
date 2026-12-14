@@ -986,6 +986,16 @@ fn extend<S: Sink, const DEFER: bool>(
     if !scratch.admit(len.saturating_mul(size_of::<Ex>())) {
         return false;
     }
+    let proofs = scratch.out.proven(n).is_some();
+    let prune = proofs && !DEFER && ix.horn.as_ref().is_some_and(|h| h.has_fresh_subsumptions());
+    let mut added = if prune {
+        if !scratch.admit(std::mem::size_of_val(fs)) {
+            return false;
+        }
+        Vec::with_capacity(fs.len())
+    } else {
+        Vec::new()
+    };
     let out = &mut *scratch.out;
     let before = target.get(out);
     let mut core = Vec::with_capacity(len);
@@ -993,7 +1003,6 @@ fn extend<S: Sink, const DEFER: bool>(
     // deduplicated once per flush. Deferral only removes entries. Merge
     // the two runs instead of sorting their union for each successor.
     let mut rest = before;
-    let proofs = out.proven(n).is_some();
     'new: for &v in fs {
         if proof_step(work, out).is_err() {
             return false;
@@ -1010,8 +1019,8 @@ fn extend<S: Sink, const DEFER: bool>(
         if v == TOP || rest.first() == Some(&v) {
             continue;
         }
-        if proofs {
-            if proves(out, n, v) {
+        if proofs && !matches!(ix.head(v).node, Node::Nominal(_)) {
+            if proves(out, n, v) || (prune && proves(out, TOP, v)) {
                 continue;
             }
             for &b in before {
@@ -1023,6 +1032,9 @@ fn extend<S: Sink, const DEFER: bool>(
                 }
             }
         }
+        if prune {
+            added.push(v);
+        }
         core.push(v);
     }
     for &e in rest {
@@ -1033,6 +1045,33 @@ fn extend<S: Sink, const DEFER: bool>(
     }
     if core.len() == before.len() {
         return DEFER && gave;
+    }
+    // Only new fillers can displace existing core members. Keep the
+    // additions themselves, even when two of them imply each other.
+    if prune {
+        let mut kept = 0;
+        let mut next = 0;
+        'member: for i in 0..core.len() {
+            if proof_step(work, out).is_err() {
+                return false;
+            }
+            let e = core[i];
+            if added.get(next) == Some(&e) {
+                next += 1;
+            } else if !matches!(ix.head(e).node, Node::Nominal(_)) {
+                for &a in &added {
+                    if proof_step(work, out).is_err() {
+                        return false;
+                    }
+                    if proves(out, a, e) {
+                        continue 'member;
+                    }
+                }
+            }
+            core[kept] = e;
+            kept += 1;
+        }
+        core.truncate(kept);
     }
     let m = match named(ix, real, &core) {
         Some(a) => {
@@ -2226,6 +2265,43 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                     }
                 }
             }
+            if end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some() {
+                let mut out_len = 0usize;
+                'antichain: for i in 0..end {
+                    let v = fs[i];
+                    proof_step(scan_work, scratch.out).ok()?;
+                    let is_nom = matches!(ix.head(v).node, Node::Nominal(_));
+                    if v == TOP || (!is_nom && proves(scratch.out, TOP, v)) {
+                        continue;
+                    }
+                    if !is_nom {
+                        for &prev in &fs[..out_len] {
+                            proof_step(scan_work, scratch.out).ok()?;
+                            if proves(scratch.out, prev, v) {
+                                continue 'antichain;
+                            }
+                        }
+                    }
+                    if scratch.out.proven(v).is_some_and(|r| !r.is_empty()) {
+                        let mut w = 0usize;
+                        for j in 0..out_len {
+                            proof_step(scan_work, scratch.out).ok()?;
+                            let prev = fs[j];
+                            if !matches!(ix.head(prev).node, Node::Nominal(_))
+                                && proves(scratch.out, v, prev)
+                            {
+                                continue;
+                            }
+                            fs[w] = prev;
+                            w += 1;
+                        }
+                        out_len = w;
+                    }
+                    fs[out_len] = v;
+                    out_len += 1;
+                }
+                end = out_len;
+            }
             if !spill.is_empty() {
                 spill.truncate(end);
                 return Some(spill);
@@ -2362,7 +2438,10 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             }
             &many[&r]
         };
-        if !fs.is_empty() && scratch.out.proven(TOP).is_some() {
+        if !fs.is_empty()
+            && hi.is_some_and(|h| h.share_successors)
+            && scratch.out.proven(TOP).is_some()
+        {
             if selected.is_empty() {
                 let count = prefix.len() + tail.len();
                 if !scratch.admit(count) {

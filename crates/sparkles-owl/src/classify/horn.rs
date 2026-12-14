@@ -62,6 +62,9 @@ pub struct HornAx {
     /// leaves out, since the ranges of the links that end their paths give it
     /// ([`ends_in_range`])
     pub ranges_covered: usize,
+    /// whether this run intends to run [`defer_states`] after `Index::build`, in which case
+    /// automaton states keep their original transitions-only `told` shape
+    pub defer_requested: bool,
 }
 
 impl HornAx {
@@ -709,10 +712,18 @@ impl HornIx {
     /// real context holds it, as a fact of a universal role (F24, "The Horn rules with
     /// individuals"), so that R3 and R4 pass over it.
     pub const GLOBAL: u8 = 8;
+    /// Set on `TOP` when automaton-state or body-marker subsumption edges were emitted,
+    /// enabling `SuccessorProofs` antichain pruning in R3/extend even without `share_successors`.
+    pub const FRESH_SUB: u8 = 16;
 
     #[inline]
     pub fn is(&self, e: Ex, flag: u8) -> bool {
         self.flags.get(e as usize).is_some_and(|&f| f & flag != 0)
+    }
+
+    #[inline]
+    pub fn has_fresh_subsumptions(&self) -> bool {
+        self.is(super::index::TOP, Self::FRESH_SUB)
     }
 
     pub fn bytes(&self) -> usize {

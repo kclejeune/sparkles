@@ -6885,6 +6885,7 @@ impl Index {
                 &mut ix,
                 &mut b,
                 &mut told,
+                &mut |t, n| reserve_told(t, n, &mut storage),
                 body_exist_markers,
                 body_exist_scratch
                     .as_mut()
@@ -8815,6 +8816,7 @@ fn horn_index(
     ix: &mut Index,
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
+    reserve: &mut impl FnMut(&mut Vec<(Ex, Ex)>, usize) -> Result<(), Halt>,
     mut body_exist: Vec<(Ex, (Role, Ex, Ex))>,
     exist_scratch: &mut IndexScratch<'_>,
     limit: Option<usize>,
@@ -9013,6 +9015,20 @@ fn horn_index(
     };
     let mut unfold: Vec<(Ex, Role, Ex)> = Vec::new();
     let mut alls: Vec<(Ex, Ex)> = Vec::new();
+    // These extra implications are optional. Discard the entire scratch
+    // graph on a refusal, before publishing any edge into the index.
+    let mut scratch = IndexScratch::new(ax, it, limit);
+    let mut entries = Vec::new();
+    let mut collect = !h.defer_requested && assembly.is_none() && ax.dl.is_none();
+    let work = Cell::new(0usize);
+    let poll_edges = || {
+        work.set(work.get().wrapping_add(1));
+        if work.get().is_multiple_of(32) && stop() {
+            Err(Halt::Stopped)
+        } else {
+            Ok(())
+        }
+    };
     let mut direct_gone: Vec<Ex> = Vec::new();
     let drop_direct = ax.dl.is_none();
     for &(f, (r, e)) in &b.exist {
@@ -9033,6 +9049,13 @@ fn horn_index(
             None if linked(i) => {
                 let fa = it.node(Node::Forall(i, e));
                 alls.push((f, fa));
+                if collect && matches!(it.nodes[e as usize], Node::Fresh(_)) {
+                    poll_edges()?;
+                    match scratch.push_vec(&mut entries, (false, i, f, e as usize), it) {
+                        Err(Halt::Memory(_)) => collect = false,
+                        result => result?,
+                    }
+                }
                 // `fa = ∀i.e` is neither unfolded nor global and `inv(i) == r`, so R4
                 // on `fa` pushes the same `(r, e)` propagation that `b.exist` did
                 // (roadmap item 1620, level 7).
@@ -9231,6 +9254,8 @@ fn horn_index(
     // entry repeats what the universal sends, at the first holder and at each later link.
     let drop_exist = super::horn::unfolded_exist() == super::horn::UnfoldedExist::Dropped;
     let mut gone: Vec<Ex> = Vec::new();
+    let pre_unfold_nodes = it.nodes.len();
+    let mut unfold_states = Vec::new();
     for (k, (holder, r, f)) in unfold.into_iter().enumerate() {
         let a = autos.entry(r).or_insert_with(|| {
             // R3 reads a universal on `l` at the links under `l`, and R4 at the links
@@ -9307,7 +9332,42 @@ fn horn_index(
                 told.push((states[p as usize], x));
             }
         }
+        if collect && k < unfolded {
+            poll_edges()?;
+            let idx = unfold_states.len();
+            // The state vector would normally die here. Hold its storage
+            // against the same budget as the lookup tables until emission.
+            let keep = scratch
+                .grow(states.capacity() * size_of::<Ex>(), it)
+                .and_then(|()| scratch.push_vec(&mut unfold_states, states, it))
+                .and_then(|()| scratch.push_vec(&mut entries, (true, r, holder, idx), it));
+            match keep {
+                Err(Halt::Memory(_)) => collect = false,
+                result => result?,
+            }
+        }
     }
+    let emitted_fresh_subs = if collect && !entries.is_empty() {
+        match emit_automaton_subsumptions(
+            it,
+            &ix.roles,
+            &autos,
+            told,
+            pre_unfold_nodes,
+            &unfold_states,
+            &mut entries,
+            &mut scratch,
+            reserve,
+            &poll_edges,
+            limit.map_or(4_000_000, |l| l / 16 / size_of::<(Ex, Ex)>()),
+        ) {
+            Err(Halt::Memory(_)) => false,
+            result => result?,
+        }
+    } else {
+        false
+    };
+    drop((entries, unfold_states, scratch));
     gone.extend(direct_gone);
     if !gone.is_empty() {
         gone.sort_unstable();
@@ -9316,6 +9376,9 @@ fn horn_index(
             .retain(|&(_, (_, e))| gone.binary_search(&e).is_err());
     }
     flags.resize(it.nodes.len(), 0);
+    if emitted_fresh_subs && !flags.is_empty() {
+        flags[TOP as usize] |= super::horn::HornIx::FRESH_SUB;
+    }
     let mut added_global_univ = false;
     for x in made {
         flags[x as usize] &= !super::horn::HornIx::UNFOLDED;
@@ -9463,6 +9526,210 @@ fn horn_index(
         blocks: super::horn::HolderBlocks::default(),
         defer: None,
     })
+}
+
+/// A negative existential on r gives its filler the initial state of the
+/// inverse automaton. A subclass therefore implies the corresponding states
+/// along every nonempty path. The same argument applies after an existential
+/// step whose destination simulates all transitions out of the start.
+/// Stop at the first matching ancestor on each branch to keep the graph sparse.
+#[allow(clippy::too_many_arguments)]
+fn emit_automaton_subsumptions(
+    it: &Interner,
+    roles: &Roles,
+    autos: &FxHashMap<Role, (super::horn::EpsFree, Option<bool>)>,
+    told: &mut Vec<(Ex, Ex)>,
+    base_n: usize,
+    states: &[Vec<Ex>],
+    entries: &mut [(bool, Role, Ex, usize)],
+    scratch: &mut IndexScratch<'_>,
+    reserve: &mut impl FnMut(&mut Vec<(Ex, Ex)>, usize) -> Result<(), Halt>,
+    tick: &impl Fn() -> Result<(), Halt>,
+    max_edges: usize,
+) -> Result<bool, Halt> {
+    super::dl_rules::sort_polled_keys(entries, &mut |_| tick())?;
+    let named = |x: Ex| {
+        (x as usize) < base_n && matches!(it.nodes[x as usize], Node::Class(_) | Node::Fresh(_))
+    };
+    // Keep the two kinds of edge together. A walk from a positive
+    // existential's filler follows only ordinary subclass edges.
+    let mut edges = Vec::new();
+    for &(u, v) in told.iter() {
+        tick()?;
+        if u == v || !named(u) {
+            continue;
+        }
+        if named(v) {
+            scratch.push_vec(&mut edges, (u, None, v), it)?;
+        } else if let Node::Exist(r, f) = it.nodes[v as usize]
+            && named(f)
+        {
+            scratch.push_vec(&mut edges, (u, Some(r), f), it)?;
+        }
+    }
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    super::dl_rules::sort_polled_keys(&mut edges, &mut |_| tick())?;
+    let mut seen = Vec::new();
+    for _ in 0..base_n {
+        tick()?;
+        scratch.push_vec(&mut seen, 0usize, it)?;
+    }
+    let mut stack = Vec::new();
+    let mut generation = 0usize;
+    let mut added = Vec::new();
+    let mut transitions = Vec::new();
+    let mut first = 0;
+    while first < entries.len() {
+        tick()?;
+        let (unfolded, role, _, _) = entries[first];
+        let mut end = first + 1;
+        while end < entries.len() && (entries[end].0, entries[end].1) == (unfolded, role) {
+            tick()?;
+            end += 1;
+        }
+        let group = &entries[first..end];
+        first = end;
+        transitions.clear();
+        let start = if unfolded {
+            let a = &autos[&role].0;
+            for s in 0..roles.inv.len().max(roles.sup.len()) as Role {
+                tick()?;
+                let mut dest = None;
+                if let Some(inv) = roles.inv(s) {
+                    for &(p, l, q) in &a.trans {
+                        tick()?;
+                        if p != a.start || !roles.sub(inv, l) {
+                            continue;
+                        }
+                        let mut covers = true;
+                        for &(x, via, y) in &a.trans {
+                            tick()?;
+                            if x != a.start {
+                                continue;
+                            }
+                            let mut matched = false;
+                            for &(u, r, v) in &a.trans {
+                                tick()?;
+                                if u == q && v == y && roles.sub(via, r) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            if !matched {
+                                covers = false;
+                                break;
+                            }
+                        }
+                        dest = Some((q as usize, covers));
+                        if covers {
+                            break;
+                        }
+                    }
+                }
+                scratch.push_vec(&mut transitions, dest, it)?;
+            }
+            a.start as usize
+        } else {
+            usize::MAX
+        };
+        // For a source marker, link its corresponding states. For a
+        // positive existential u ⊑ ∃s.F the inverse transition proves
+        // u ⊑ Q(F,q) directly, also for told ancestors of F.
+        let mut walk =
+            |root: Ex, source: Option<usize>, direct: Option<(Ex, usize)>| -> Result<(), Halt> {
+                generation += 1;
+                seen[root as usize] = generation;
+                stack.clear();
+                scratch.push_vec(&mut stack, root, it)?;
+                while let Some(u) = stack.pop() {
+                    tick()?;
+                    if u != root || direct.is_some() {
+                        let at = group.partition_point(|e| e.2 < u);
+                        if group.get(at).is_some_and(|e| e.2 == u) {
+                            for &(_, _, z, j) in &group[at..] {
+                                tick()?;
+                                if z != u {
+                                    break;
+                                }
+                                let mut emit = |x: Ex, y: Ex| -> Result<(), Halt> {
+                                    if x != y && matches!(it.nodes[y as usize], Node::Fresh(_)) {
+                                        if added.len() >= max_edges {
+                                            return Err(Halt::Memory(usize::MAX));
+                                        }
+                                        scratch.push_vec(&mut added, (x, y), it)?;
+                                    }
+                                    Ok(())
+                                };
+                                if let Some((x, q)) = direct {
+                                    emit(x, states[j][q])?;
+                                } else if let Some(i) = source {
+                                    if unfolded {
+                                        for (k, (&x, &y)) in
+                                            states[i].iter().zip(&states[j]).enumerate()
+                                        {
+                                            tick()?;
+                                            if k != start
+                                                && matches!(it.nodes[x as usize], Node::Fresh(_))
+                                            {
+                                                emit(x, y)?;
+                                            }
+                                        }
+                                    } else {
+                                        emit(i as Ex, j as Ex)?;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let at = edges.partition_point(|e| e.0 < u);
+                    for &(x, r, v) in &edges[at..] {
+                        tick()?;
+                        if x != u {
+                            break;
+                        }
+                        if let Some(r) = r
+                            && (direct.is_some()
+                                || !matches!(transitions.get(r as usize), Some(Some((_, true)))))
+                        {
+                            continue;
+                        }
+                        if seen[v as usize] != generation {
+                            seen[v as usize] = generation;
+                            scratch.push_vec(&mut stack, v, it)?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+        if group.len() > 1 {
+            for &(_, _, holder, i) in group {
+                tick()?;
+                walk(holder, Some(i), None)?;
+            }
+        }
+        if unfolded {
+            for &(u, r, f) in &edges {
+                tick()?;
+                if let Some(r) = r
+                    && let Some(Some((q, _))) = transitions.get(r as usize)
+                {
+                    walk(f, None, Some((u, *q)))?;
+                }
+            }
+        }
+    }
+    if added.is_empty() {
+        return Ok(false);
+    }
+    reserve(told, added.len())?;
+    for pair in added {
+        tick()?;
+        told.push(pair);
+    }
+    Ok(true)
 }
 
 /// For each role, whether no at-most restriction counts a predecessor linked by it
