@@ -105,7 +105,7 @@ record when the claim held, which can differ from when the database stored it.
 [MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
 opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a
 configured model to propose SPARQL. Review the query and sources in the
-[payments team example](visualization/README.md#who-is-on-the-payments-team).
+[payments team example](visualization/README.md#team-membership-queries).
 [Stage diagnostics](ai/README.md#ask-stage-diagnostics) separate model calls from execution.
 
 [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts

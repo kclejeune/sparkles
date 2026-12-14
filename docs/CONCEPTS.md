@@ -4,25 +4,15 @@ description: Datasets, 64-bit term IDs, commits, index generations, snapshots, b
 
 # Core concepts
 
-When comparing query results, first check the graph and the revision.
-A **graph** groups facts, and a **commit** identifies a version of the
-dataset. The same query can return different answers when either changes.
-
-The examples below follow one catalog entry through a correction. They
-show how to select the graph, keep an earlier version and read it again.
+Every Sparkles query evaluates against one **graph** scope and one **commit** revision. Graphs partition facts inside a dataset; commits identify immutable dataset versions.
 
 ## Datasets and graphs
 
-A dataset contains a default graph and any number of named graphs. This line
-of N-Quads records the work, the relationship, the artist and the graph, in
-that order.
+A dataset contains one default graph and any number of named graphs. Each N-Quad records subject, predicate, object, and graph:
 
 ```text
 <urn:work:7> <urn:artist> <urn:artist:1> <urn:catalog> .
 ```
-
-The fourth term makes this a **quad**. A query can select just the catalog,
-even when another graph in the same dataset gives a different attribution.
 
 ```sparql
 SELECT ?artist WHERE {
@@ -30,43 +20,25 @@ SELECT ?artist WHERE {
 }
 ```
 
-A server mounts each named dataset at `/{name}`. Embedded applications use
-`Dataset::open` or manage several datasets through a `Catalog`. A persistent
-dataset has a durable UUID and a [process lock](integrations/README.md#runtime-ownership-locking-and-recovery).
-Jena’s `urn:x-arq:DefaultGraph` selects the stored default graph and
-`urn:x-arq:UnionGraph` selects the union of all named graphs.
+The server mounts datasets at `/{name}`. Embedded code opens stores with `Dataset::open` or manages multiple datasets via `Catalog`. Persistent datasets have a durable UUID and an exclusive [process lock](integrations/README.md#runtime-ownership-locking-and-recovery). Jena's `urn:x-arq:DefaultGraph` selects the default graph; `urn:x-arq:UnionGraph` selects the union of all named graphs.
 
 ## Writes, snapshots and history
 
-Suppose commit 5 contains the quad above. A curator pins that state as
-`before`, then replaces the artist with `urn:artist:2` in one update at commit 6.
-The query now returns `urn:artist:2`. The same query with
-`?at=snapshot:before` still returns `urn:artist:1`, as does a reader that
-started at commit 5 and is still running.
+Sparkles uses MVCC so concurrent readers see a stable snapshot while one writer commits. Pinning commit 5 as `before` and updating `<urn:artist:1>` to `<urn:artist:2>` produces commit 6: head returns `<urn:artist:2>`, while `?at=snapshot:before` and in-flight commit 5 readers see `<urn:artist:1>`.
 
-![The pinned snapshot keeps the original attribution at commit 5 while the current catalog shows the correction at commit 6](images/term-id-mvcc.svg)
+![Pinned snapshot keeps commit 5 while head shows commit 6](images/term-id-mvcc.svg)
 
-[Open the full-size timeline](images/term-id-mvcc.svg) or
-[try a two-commit example](storage/versioning.md#time-travel-and-snapshots).
+[Full-size timeline](images/term-id-mvcc.svg) · [Two-commit example](storage/versioning.md#time-travel-and-snapshots).
 
 ### Commits and receipts
 
-Each commit records a sequence number, timestamp and net counts of inserted and
-deleted quads. The correction above inserts one quad and deletes one. A commit
-can also carry a message and a change digest. The write receipt and the HTTP
-`Sparkles-Commit` header identify the commit. An ordinary update with no net
-change returns the current head and consumes no sequence number.
+Each commit records a sequence number, UTC timestamp, net inserted/deleted quad counts, and optional message and digest, returned in write receipts and `Sparkles-Commit`. No-op updates return head without advancing the sequence.
 
-A single writer per persistent store serializes ordinary commits through a checksummed write-ahead log. Concurrent readers each see one consistent snapshot. [The commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews) details write guards, dry-run previews and durability fences.
+One writer serializes commits through a checksummed WAL ([commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)).
 
 ### Generations and compaction
 
-A generation holds the immutable base indexes. Ordinary writes add a delta
-backed by the write-ahead log. Compaction builds a replacement while writers
-continue, then briefly takes the writer lock to catch up and switch generations.
-A [bulk load](storage/README.md#transactions-and-durability) can build a generation
-directly. A reader keeps its snapshot through either switch, and superseded
-generations remain on disk until active readers and retention holds release them.
+An immutable **generation** stores base permutation indexes; ordinary writes append to a WAL-backed delta overlay. Online compaction builds a replacement generation while writers continue, briefly locking the writer to catch up and switch. [Bulk loads](storage/README.md#transactions-and-durability) publish generations directly. Superseded generations stay on disk until active readers and retention holds release them.
 
 ```mermaid
 stateDiagram-v2
@@ -81,71 +53,50 @@ stateDiagram-v2
 
 ### History and branches
 
-A named snapshot pins a commit. A branch starts at a readable commit and
-accepts its own changes. For example, a curator could try the new attribution
-on a branch while the main catalog still lists the original artist. Branches
-share immutable base files and merge through a conflict-checked three-way merge.
+Named snapshots pin commits across compaction. Branches fork from readable commits, share base files, accept independent commits, and merge via conflict-checked three-way merges.
 
-The HTTP `at` parameter and CLI `--at` option select a readable state.
+Select historical states with HTTP `at` or CLI `--at`:
 
 | Selector | Selected state |
 |---|---|
-| `commit:5` | The catalog at commit 5, while that commit remains readable. |
-| `snapshot:before` | The pinned commit, even after compaction, until the pin expires or is removed. |
-| `time:2026-09-30T14:03:11Z` | The latest commit at or before the specified UTC time. |
+| `commit:5` | Dataset at commit 5 while retained. |
+| `snapshot:before` | Pinned commit until expiry or removal. |
+| `time:2026-09-30T14:03:11Z` | Latest commit at or before the UTC time. |
 
-Without a pin or retention window, a generation switch can make older commits
-unreadable. An HTTP request for expired history returns `410 History Gone`.
-[Versioning and history](storage/versioning.md) explains retention and merges.
+Reclaimed history returns `410 History Gone`. See [Versioning and history](storage/versioning.md).
 
 ## Terms and indexes
 
-Sparkles encodes the four terms of a quad as 64-bit IDs. Seven sorted orders
-let the engine look up a range by the terms a query supplies. In the catalog
-query, the graph, subject and predicate are known, so a graph-first index can
-locate matching objects.
+Sparkles encodes RDF terms as 64-bit tagged IDs across seven sorted permutations. Canonical values (`"1"^^xsd:integer`) store inline; non-canonical spellings (`"01"^^xsd:integer`) stay in the vocabulary so numeric equality holds while `sameTerm` returns false.
 
-Two literals can represent the same number and still be different RDF terms.
-Sparkles stores the canonical integer `"1"^^xsd:integer` inline. A vocabulary
-entry preserves the leading zero in `"01"^^xsd:integer`. A numeric comparison
-finds them equal, while SPARQL `sameTerm` returns false.
+![Inline vs vocabulary term IDs for integer one](images/term-id-encoding.svg)
 
-![Two spellings of the integer one get distinct term IDs, one inline and one pointing to the vocabulary](images/term-id-encoding.svg)
-
-[Open the full-size encoding diagram](images/term-id-encoding.svg) or see the
-[index layout](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)
-for tags, vocabulary domains and compression.
+[Full-size diagram](images/term-id-encoding.svg) · [Index layout](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays).
 
 ## Queries, reasoning and access views
 
-The catalog query reads a single snapshot through the caller’s access view.
-A reader without access to the catalog graph cannot see its attribution.
-The [query planner](querying/README.md#planning-and-execution) uses statistics
-to choose how to evaluate a query. The caller and result format help determine
-whether the engine streams rows or collects them first.
+The [query planner](querying/README.md#planning-and-execution) evaluates one snapshot through the caller's access view using index statistics.
 
 ### Derived indexes
 
-A query can read a new commit before the reasoner has processed it. The table shows how search indexes and stored inferences relate to the snapshot a query reads.
-
 | Facility | Snapshot alignment | Historical and staleness behavior |
 |---|---|---|
-| Vector and spatial indexes | Answers reflect the exact snapshot bound by the query. | Follow generation snapshots with exact or unindexed fallback when an index is absent. |
-| Full-text index | Answers reconcile candidates against the query's snapshot. | Live-generation commits stay searchable within the adjustment budget; older generations require a named snapshot created with `text: true` ([full-text search](search/README.md#full-text-search)). |
-| Materialized inferences | Reads stored results of the most recent reasoning run. | Can lag after deletes until manual or automatic reasoning reruns; stale reads emit `Sparkles-Inferences` such as `stale; commits-since=3` for the queried commit, whereas `GET /$/reason/{ds}` reports head freshness. |
+| Vector / spatial | Exact query snapshot. | Follows generation snapshots; falls back to exact or unindexed scan when absent. |
+| Full-text | Reconciles candidates against snapshot. | Live-generation commits stay searchable within budget; older generations need a `text: true` snapshot ([full-text](search/README.md#full-text-search)). |
+| Inferences | Latest reasoning run. | Can lag after deletes; stale reads emit `Sparkles-Inferences` (`stale; commits-since=3`), while `GET /$/reason/{ds}` reports head freshness. |
 
-[Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) details how each facility tracks commits, and [reasoning](reasoning/README.md) documents the reasoners.
+See [Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) and [reasoning](reasoning/README.md).
 
 ### Access views
 
-When authentication is enabled, grants restrict callers to selected graphs and triple protections hide individual triples. Every read path, including derived search and schema statistics, executes against that filtered view, and writes touching forbidden quads fail before commit. [Access control](server/README.md#access-control-and-security) covers grant configuration and triple protections.
+With auth enabled, grants restrict graphs and triple protections mask individual quads across reads, search, and schema stats; writes touching forbidden quads fail before commit ([access control](server/README.md#access-control-and-security)).
 
 ### Execution modes and budgets
 
-| Mechanism | Default behavior | Bounds and spill |
+| Mode | Default behavior | Bounds and spill |
 |---|---|---|
-| Eager execution | Collects tables by default for the local CLI text format, initial bindings and write transactions. | Bounded by per-query memory, row and time limits. |
-| Streaming cursors | Automatic execution normally pulls batches regardless of estimated plan size. | With disk spill enabled, oversized sorts, groupings and joins spill to disk instead of failing. |
-| Caller overrides | Clients can tighten query limits per request. | Callers can never raise limits above server-configured ceilings. |
+| Eager | CLI text output, initial bindings, write transactions. | Bounded by memory, row, and time limits. |
+| Cursors | Default for automatic reads. | Spills oversized sorts, groups, and joins when enabled. |
+| Overrides | Callers can tighten per-request limits. | Cannot exceed server ceilings. |
 
-[Query execution](ARCHITECTURE.md#query-execution-and-where-optimizations-live) covers join planning, eager tables, cursors and disk spill in detail.
+See [Query execution](ARCHITECTURE.md#query-execution-and-where-optimizations-live).

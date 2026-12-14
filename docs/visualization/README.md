@@ -4,58 +4,43 @@ description: Verify an answer against cited rows, compare team membership across
 
 # Visualization and editing capabilities
 
-Open `/ui/` on a Sparkles server with the browser interface enabled.
-Choose a dataset and check the branch in the top bar before making changes.
-For screenshots of every workflow across the browser interface, open the
-[Web UI tour and screenshot gallery](ui-tour.md).
+Open `/ui/` on a server built with UI assets, then select a dataset and branch in the top bar. See the [UI tour and gallery](ui-tour.md) for full screenshots.
 
 ## Web UI tour
 
-### Who is on the payments team?
+The workbench links answers, commit history, and ontology reasoning to the active snapshot.
 
-In this example, **Ask** returns two rows at commit 4. Select the first citation.
-The highlighted row names Ana Lima. The query above it shows exactly what counted
-as membership. A note about Ana’s start date appears separately under **Memory and documents**.
+### Team membership queries
 
-![Ask shows the team query, Ana Lima and Kai Ito at commit 4, and a citation highlighting Ana’s row.](../images/ask-answer.png)
+In **Ask**, selecting a citation highlights its backing row (Ana Lima at commit 4) beneath the executed SPARQL query. Notes about Ana’s start date appear under **Memory and documents**.
 
-### Did Lea join payments?
+![Ask query, Ana Lima and Kai Ito at commit 4, and highlighted citation.](../images/ask-answer.png)
 
-Open **Query** and compare the team memberships at commits 2 and 4 in **History**.
-The answer depends on the branch. A proposal on `reorg-2027` would move Lea
-Brandt to payments. On `main`, the comparison shows that she moved from
-checkout to platform. [Review the conflict](../storage/versioning.md#branches-and-merges)
-before merging the proposal.
+### Commit and branch comparisons
 
-![Query history marks Lea’s checkout row as removed and her platform row as added. Kai and Noor are unchanged.](../images/time-slider.png)
+In **Query**, **History** compares commits 2 and 4. On `reorg-2027`, Lea Brandt moves to payments; on `main`, she moves from checkout to platform. [Review conflicts](../storage/versioning.md#branches-and-merges) before merging.
 
-[Compare retained commits](explore-and-query.md#history-and-time-travel) or
-[trace a citation after a correction](../examples/museum/README.md#cite-a-retained-attribution)
-in the offline museum tutorial.
+![Query history diff for Lea’s checkout and platform rows.](../images/time-slider.png)
 
-### Where did a relationship come from?
+See [history](explore-and-query.md#history-and-time-travel) or the [museum tutorial](../examples/museum/README.md#cite-a-retained-attribution).
 
-A class can have a parent that nobody entered directly. In the
-[ontology editor](ontology-workbench.md#ontology-editor), compare the asserted
-and inferred trees to see why a professor also counts as a teacher.
-For an individual fact, [follow the proof in Explore](explore-and-query.md#explore).
+### Inferred relationships
+
+The [ontology editor](ontology-workbench.md#ontology-editor) compares asserted and inferred trees, showing why `Professor` classifies under `Teacher`. For individual triples, [inspect proofs in Explore](explore-and-query.md#explore).
 
 ## Web UI
 
+The shell provides global search, term display modes, and admin views.
+
 ### App shell
 
-Press `Ctrl+K` or `Cmd+K` to search. Outside text fields, `/` also opens the palette.
-Start with `@` for an entity, `#` for a dataset or branch, `?` for a saved query
-or `>` for a command. On a phone, open the menu to switch workspaces.
-
-The top bar switches between labels, prefixed names and full IRIs. Copying a
-term preserves its IRI even when the screen shows a translated label.
+Press `Ctrl+K`, `Cmd+K`, or `/` outside inputs to search: `@` entity, `#` dataset/branch, `?` saved query, `>` command. The top bar switches labels, prefixes, and full IRIs; copying preserves the full IRI.
 
 ### Administration, validation, and schema
 
-- **Datasets** manages indexes, uploads, quotas and compaction. Check [deployment settings](../operations/README.md#deployment) before changing limits.
-- **Schema** shows observed counts beside constraints. **Validate** checks [shapes and data](../reasoning/validation.md).
-- **Admin** covers server readiness, backups, access tokens, notifications and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
+- **Datasets:** Indexes, uploads, quotas, compaction ([deployment](../operations/README.md#deployment)).
+- **Schema / Validate:** Observed counts and [SHACL/ShEx validation](../reasoning/validation.md).
+- **Admin:** Readiness, backups, tokens, notifications, [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 
 ## Configuration and usage
 
@@ -65,6 +50,4 @@ term preserves its IRI even when the screen shows a translated label.
 
 ### Web UI
 
-Some operations depend on the active branch, access rights or graph size.
-Check the limits for [editing](ontology-workbench.md#known-gaps) and
-[exploration and queries](explore-and-query.md#known-gaps).
+Actions depend on branch, grants, and graph size ([editing](ontology-workbench.md#known-gaps), [query](explore-and-query.md#known-gaps) limits).

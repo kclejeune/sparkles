@@ -4,23 +4,22 @@ description: Numbered commits, point-in-time AS OF queries, retention and named 
 
 # Versioning and history
 
-Each committed write advances a gap-free commit sequence. A commit number identifies a revision, but reading that revision requires retained data. See the [storage guide](README.md) for columnar indexes, WAL durability, compaction, and quotas, and the [capability matrix](../CAPABILITIES.md#capability-status) for support by feature.
+Every committed write advances a gap-free commit sequence; reading older revisions requires retained data. See [storage](README.md) and [capability status](../CAPABILITIES.md#capability-status).
 
 ## Commits
 
-| Capability | Behavior |
-|---|---|
-| Receipts and metadata | Assigns every dataset a durable UUID and monotonic commits with timestamps, net counts, optional commit messages (`--message`), and chained SHA-256 digests (`--commit-digests`) via `/$/commits` and `sparkles log`. |
-| Optimistic concurrency | Graph Store `GET`/`HEAD` return commit-based ETags. `If-None-Match` returns `304`, `If-Match` verifies the head under the writer lock (`412` on mismatch), and transactional `PUT` logs only net changed quads. |
-| Dry-run write previews | `dryRun=true` or `Sparkles-Dry-Run: true` runs writes up to commit and rolls back without consuming a commit number, reporting counts, validation, quota impact, and `If-Match` results ([API.md](../API.md#write-previews)). |
-| Catalog pruning | Setting a `catalog` horizon via `PUT /$/history/{ds}` or `sparkles snapshot catalog` prunes commit metadata, messages, and digests older than readable history and the horizon. |
+Sparkles assigns each dataset a durable UUID and monotonic commit numbers:
+
+- **Receipts and metadata:** Timestamps, net quad counts, `--message`, and chained SHA-256 digests (`--commit-digests`) via `/$/commits` and `sparkles log`.
+- **Optimistic concurrency:** Graph Store `GET`/`HEAD` return commit ETags; `If-None-Match` returns `304`, `If-Match` checks head under the writer lock (`412` on mismatch), and `PUT` logs net changes only.
+- **Dry-run previews:** `dryRun=true` or `Sparkles-Dry-Run: true` runs validation, quota, and `If-Match` checks, then rolls back without advancing commits ([API.md](../API.md#write-previews)).
+- **Catalog pruning:** `PUT /$/history/{ds}` or `sparkles snapshot catalog` prunes metadata older than readable history and the `catalog` horizon.
 
 ## Time travel and snapshots
 
-Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery accept point-in-time `AS OF` selectors (`?at=commit:N`, `time:…`, or `snapshot:NAME`), alongside Memento headers and `Accept-Datetime` on Graph Store routes. The CLI supports `--at` on `query`, `dump`, and `clone`.
+Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery accept `?at=commit:N`, `time:…`, or `snapshot:NAME`, plus Memento headers and `Accept-Datetime`. CLI supports `--at` on `query`, `dump`, and `clone`.
 
-In a fresh directory, pin the first version before adding a second title. The
-historical query returns one triple and the current query returns two.
+Pin commit 1 before inserting a second triple (`--at snapshot:first` returns `1`, head returns `2`):
 
 ```sh
 sparkles update --loc ./books-history 'INSERT DATA { <urn:a> <urn:title> "A book" }'
@@ -30,72 +29,65 @@ sparkles query --loc ./books-history --at snapshot:first 'SELECT (COUNT(*) AS ?n
 sparkles query --loc ./books-history 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
-Named snapshots pin commits across compaction with optional expiry, schedules, and materialization. Retention windows keep recent commits readable within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). Historical states reconstruct from sparse WAL anchors (or expiry-ordered in-memory windows), branch timestamp reads inherit parent history strictly before the fork timestamp, and pruned metadata returns `HistoryGone`. In Rust, `Dataset::history()` prepares historical snapshots under memory, cancellation, and deadline limits.
+Named snapshots pin commits across compaction (optional expiry, schedules, materialization); retention windows keep recent commits within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and pruned metadata returns `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
 
-The web UI time slider steps queries across retained commits and highlights added or removed rows in compare mode ([USAGE.md](../USAGE.md#the-time-slider)); see the [Query history example](../visualization/README.md#did-lea-join-payments).
+The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/README.md#commit-and-branch-comparisons)).
 
 ## Diffs, change feeds and history queries
 
-| Surface | Capabilities |
-|---|---|
-| Commit and branch diffs | `GET /{ds}/diff`, `sparkles diff`, and `Store::diff` compare any two readable commits (including cross-branch) as JSON, `+`/`-` N-Quads, or text/Thrift RDF Patch ([API.md](../API.md#diffs-between-commits)). |
-| Timelines and query diffs | `GET /$/commits/{ds}/timeline` buckets commit activity, and `POST /{ds}/sparql/diff` compares `SELECT` results across two states using 128-bit row hashes within query memory budgets ([API.md](../API.md#comparing-a-query-between-two-states)). |
-| Change feed | `GET /{ds}/changes` and `Store::changes` stream commits as JSON or per-commit RDF Patch in bounded pages with long-polling (`wait=`) and SSE resume via `Last-Event-ID`. |
-| History queries | `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad additions and removals with commit metadata, matching RDF 1.2 reifiers over an off-commit-path S/P/O/G change log that survives compaction and enforces access grants ([API.md](../API.md#history-queries)). |
+Sparkles exposes commit deltas via diffs, change feeds, and SPARQL history queries:
 
-Per-entity history views page the commits that touched a resource, expand individual diffs, and offer single-commit revert controls for branch writers.
+- **Diffs:** `GET /{ds}/diff`, `sparkles diff`, and `Store::diff` compare two readable commits (including cross-branch) as JSON, `+`/`-` N-Quads, or text/Thrift RDF Patch ([API.md](../API.md#diffs-between-commits)).
+- **Timelines and query diffs:** `GET /$/commits/{ds}/timeline` buckets activity; `POST /{ds}/sparql/diff` diffs `SELECT` results via 128-bit row hashes within query budgets ([API.md](../API.md#comparing-a-query-between-two-states)).
+- **Change feed:** `GET /{ds}/changes` and `Store::changes` stream JSON or RDF Patch pages with `wait=` long-polling and SSE `Last-Event-ID` resume.
+- **History queries:** `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad changes and RDF 1.2 reifiers over a compaction-safe S/P/O/G log honoring grants ([API.md](../API.md#history-queries)).
 
-![The entity history view listing commits that modified Professor with an expanded annotation diff and a button to revert commit 2](../images/entity-history.png)
+Per-entity history views page commits, expand diffs, and support single-commit revert.
+
+![Entity history view for Professor with diff and revert button](../images/entity-history.png)
 
 ## Branches and merges
 
-[Branches](../API.md#branches-and-merges) isolate changes until a [merge](../specs/F09-branches-and-merges.md) publishes them on the target branch.
+[Branches](../API.md#branches-and-merges) isolate writes until a [merge](../specs/F09-branches-and-merges.md) publishes them:
 
-| Capability | Behavior |
-|---|---|
-| Zero-copy isolation | Persistent branches fork from any readable commit and share base index files until compacted, writing only a few kilobytes. Each branch keeps independent commits, history, snapshots, write guards, and locks (`?branch=`, `/{ds}@{branch}/…`, `--branch`) with stable blank-node labels. |
-| Three-way merges and replays | Computes merge bases for fast-forward or three-way quad merges with cell- or subject-level conflict reports (`base`, `ours`, `theirs`), resolution policies, squashes, commit replays, exempt predicates, dry runs, and validation. Reverts and cherry-picks run as single-commit merges. |
-| Administration and governance | Managed via `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch`, `sparkles merge`, and the UI. Protected branches enforce pinned SHACL, ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus editor/reviewer/approver [change requests](../API.md#change-requests). |
+- **Zero-copy isolation:** Persistent branches fork from any readable commit, sharing base files until compacted (a few KB overhead), with independent commits, history, snapshots, guards, locks (`?branch=`, `/{ds}@{branch}/…`, `--branch`), and stable blank-node labels.
+- **Three-way merges:** Fast-forward or three-way quad merges with cell/subject conflicts (`base`, `ours`, `theirs`), resolution policies, squashes, replays, exempt predicates, dry runs, and validation. Reverts and cherry-picks run as single-commit merges.
+- **Governance:** Managed via `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch`, `sparkles merge`, and `/ui/`. Protected branches enforce SHACL, ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus [change requests](../API.md#change-requests).
 
-![A dataset page listing its branches above a commit history graph that includes a merge](../images/branches.png)
+![Dataset branches and commit history graph](../images/branches.png)
 
-Direct Rust branch mutations refuse with a conflict if the calling thread holds a conflicting write transaction. Governance metadata in `governance.json` tracks branch identities across renames and deletions and records slot-bound merge intents for crash reconciliation.
+Direct Rust branch mutations reject if the calling thread holds a conflicting write transaction. `governance.json` tracks branch IDs across renames/deletions and records slot-bound merge intents for crash recovery.
 
-![The merge page previewing a merge of one branch into main, with two conflicts and a choice of which side to take for each](../images/merge.png)
+![Merge preview showing two conflicts](../images/merge.png)
 
 ## RDF Patch
 
-Text and binary (Thrift) RDF Patches apply atomically as one `patch` commit through `POST`/`PATCH /{ds}/patch`, `sparkles patch`, `Store::apply_patch`, and Python `Dataset.apply_patch` ([replication design](../specs/F10-replication.md), [API.md](../API.md#applying-rdf-patch)). `TA` aborts the patch, `PA`/`PD` update prefixes, `prev` enforces optimistic head checking, and write guards, quotas, grants, and dry runs apply uniformly.
+Text and Thrift RDF Patches commit atomically via `POST`/`PATCH /{ds}/patch`, `sparkles patch`, `Store::apply_patch`, and Python `Dataset.apply_patch` ([replication](../specs/F10-replication.md), [API.md](../API.md#applying-rdf-patch)). `TA` aborts, `PA`/`PD` update prefixes, `prev` checks head, and guards, quotas, grants, and dry runs apply.
 
 ## Git serialization and export
 
-Sparkles serializes datasets to a canonical Git directory layout (`sparkles-git-v1`) and syncs branches with standalone Git repositories ([Git serialization format](../specs/F25-git-sync-and-remotes/SPEC.md)).
+Sparkles serializes datasets to `sparkles-git-v1` layout and syncs with Git repositories ([spec](../specs/F25-git-sync-and-remotes/SPEC.md)):
 
-| Command or API | Behavior |
-|---|---|
-| `sparkles git write-tree` / `verify` | Writes `.sparkles-git/manifest.json` and sorted per-graph Turtle or N-Quads with dataset-wide RDFC-1.0 blank-node labels (byte-identical across feature builds); `verify` stream-checks manifests, digests, counts, and syntax. |
-| `sparkles git export` / `import` | Exports a branch commit-by-commit or squashed to a non-bare Git repo with provenance trailers and a commit-to-SHA map. Import creates or updates a `git/<remote>/<ref>` tracking branch without touching the working tree. A [merge](#branches-and-merges) is optional. |
-| `/$/git-sync` routes | Configures remotes under `--git-sync-root` and executes webhook or manual imports as durable jobs ([API.md](../API.md#git-sync)). |
+- **`sparkles git write-tree` / `verify`:** Writes `.sparkles-git/manifest.json` and sorted per-graph Turtle/N-Quads with dataset-wide RDFC-1.0 blank nodes (byte-identical across builds); `verify` stream-checks manifests, digests, counts, and syntax.
+- **`sparkles git export` / `import`:** Exports commits individually or squashed to a non-bare repo with provenance trailers and commit-to-SHA map. Import updates `git/<remote>/<ref>` without modifying the working tree; [merging](#branches-and-merges) is optional.
+- **`/$/git-sync`:** Configures remotes under `--git-sync-root` and runs webhook/manual imports as durable jobs ([API.md](../API.md#git-sync)).
 
-Canonical serialization preserves cross-graph blank-node links (including inside `cdt:List`/`cdt:Map` literals; RDF 1.2 triple terms keep oxrdf labels). Exports refuse bare repos, linked worktrees, and dirty tracked files, staging through an isolated temporary index and a version 5 publication journal for crash-safe checkout recovery. Tracking branches require a readable empty genesis commit.
+Serialization preserves cross-graph blank nodes (including `cdt:List`/`cdt:Map`; RDF 1.2 triple terms keep oxrdf labels). Exports refuse bare repos, linked worktrees, and dirty tracked files, staging via a temporary index and v5 journal. Tracking branches need a readable empty genesis commit.
 
 ## Configuration and usage
 
-CLI workflows for the time slider, branches, and Git sync live in [USAGE.md](../USAGE.md#branches-and-merges). HTTP endpoints for previews, snapshots, diffs, history queries, merges, gate suites, change requests, RDF Patch, and Git sync live in [API.md](../API.md#branches-and-merges).
+See [USAGE.md](../USAGE.md#branches-and-merges) and [API.md](../API.md#branches-and-merges).
 
 ## Known gaps
 
-| Area | Current limitation |
-|---|---|
-| Historical reads | Point-in-time reads require a retained generation. Historical full-text search requires a `text: true` snapshot. Backups and clones omit derived snapshot text files, and pins do not rebase automatically. |
-| Change log | Bulk commits above 1,000,000 quads into non-empty datasets log counts only. A crash immediately after the load can leave the entry out of the log. |
-| Guarded reads | Guarded `Dataset` queries do not share the [preparation limits](../server/README.md#read-view-preparation-limits) used for bounded historical reads. |
-| Transaction ownership | Direct Rust branch changes detect conflicting transactions on the calling thread. Operations delegated to a worker may miss a conflict with the caller’s transaction. |
-| RDF Patch and replication | Multiple `TX … TC` blocks commit together. Patches lack cross-dataset blank-node targeting, rotating logs and two-way server remotes. [Read replicas](../operations/README.md#replication) cover `main` only. |
-| Git imports | Import holds both the tracking branch and the repository tree in memory, using about three times the size of the larger. Clones and restores omit `git-sync.json`. |
-| Git sync access | Dataset administrators share one `--git-sync-root`. Webhook submissions have no rate limit. A lease can expire between the final check and publication. |
-| Merge reviews | [Change requests](../API.md#change-requests) cover governed vocabularies. Other protected branches have no general merge proposal that records check results before merging. |
+- **Historical reads:** Need retained generations; historical full-text needs `text: true` snapshots. Backups/clones omit snapshot text; pins do not auto-rebase.
+- **Change log:** Bulk commits > 1,000,000 quads into populated stores log counts only; immediate post-load crashes can omit entries.
+- **Guarded reads:** Guarded `Dataset` queries lack [preparation limits](../server/README.md#read-view-preparation-limits).
+- **Transactions:** Direct Rust branch mutations detect conflicts on the calling thread only.
+- **RDF Patch / replication:** Multiple `TX … TC` blocks commit together; no cross-dataset blank-node targeting, rotating logs, or two-way remotes. [Replicas](../operations/README.md#replication) follow `main` only.
+- **Git sync:** Imports hold tracking branch and repo tree in memory (~3× the larger). Clones/restores omit `git-sync.json`. Shared `--git-sync-root`, unthrottled webhooks, and pre-publication lease expiry window.
+- **Merge reviews:** [Change requests](../API.md#change-requests) cover governed vocabularies only.
 
 ## Roadmap
 
-The [roadmap](../ROADMAP.md) covers history retention, replication and Git remotes.
+See [roadmap](../ROADMAP.md) for history retention, replication, and Git remotes.

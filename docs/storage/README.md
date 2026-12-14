@@ -4,72 +4,50 @@ description: Compressed columnar permutation indexes, MVCC write-ahead log and g
 
 # Storage and history
 
-A persistent dataset needs a writable local filesystem. NFS and read-only mounts are unsupported. One process holds
-`sparkles.lock` across the main store and its branches. While a server owns the
-directory, other processes use [HTTP](../integrations/README.md). Within a store,
-one writer serializes changes and concurrent readers keep their snapshots.
+Persistent datasets require a writable local filesystem (NFS and read-only mounts are unsupported). One process holds `sparkles.lock` across the main store and its branches; other processes access a server-owned dataset over [HTTP](../integrations/README.md). One writer serializes commits while concurrent readers hold consistent snapshots.
 
-Ordinary writes add a delta to an immutable base. The write-ahead log (WAL)
-protects that delta across restarts. On open, Sparkles trims a torn tail and
-refuses corruption in the middle of the log. Compaction folds the delta into a
-new base. [Snapshots and branches](versioning.md) can keep older versions readable.
+Ordinary writes append to a WAL-backed delta overlay on an immutable base. On open, Sparkles trims torn WAL tails and refuses mid-log corruption. Compaction folds deltas into a new base generation; [snapshots and branches](versioning.md) retain older versions.
 
-![An ordinary write publishes a snapshot after the WAL is durable. Compaction builds a replacement base in the background.](../images/storage-write-path.svg)
+![Write path and background compaction](../images/storage-write-path.svg)
 
-The [capability matrix](../CAPABILITIES.md#capability-status) tracks storage features.
-[Architecture](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)
-describes the index layout and commit protocol.
+See [capability status](../CAPABILITIES.md#capability-status) and [Architecture](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays).
 
 ## Storage and indexes
 
+Sparkles stores quads across seven compressed columnar permutations with a front-coded vocabulary and per-generation statistics.
+
 ### Indexes and vocabulary
 
-| Component | Design and behavior |
-|---|---|
-| Term encoding | Maps every RDF term to a 64-bit tagged id. Canonical integers, decimals, doubles, booleans, dates, and dateTimes store inline; all other terms stay in the vocabulary to preserve exact lexical identity. |
-| Seven framed permutations | Stores SPO, SOP, PSO, POS, OSP, OPS, and GSPO in 32,768-row blocks split into 2,048-row frames so lookups decode only touched frames, with versions tracked in `meta.json`. |
-| Vocabulary and numeric column | Memory-maps a front-coded base vocabulary with an append-only delta, optional FSST (`--vocab-codec fsst`, ~30% smaller, off by default), and an 8-byte numeric side column (`vocab.num`) for range filters and aggregates. |
-| Statistics and predicate patterns | Sparkles counts predicates, classes and graphs. It adjusts [per-subject predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md#outcome) for changes in the default and union graphs to accelerate `GROUP BY ?p` and `spk:hasPredicate`. |
-
-Readers reject overflowing tenth-byte varints as corruption, and predicate patterns fall back to ordinary permutations under triple protections, RDFS on read, specific named graphs, or large deltas.
+- **Term encoding:** 64-bit tagged IDs; canonical integers, decimals, doubles, booleans, dates, and dateTimes store inline, while other terms stay in the vocabulary to preserve lexical identity.
+- **Seven permutations:** SPO, SOP, PSO, POS, OSP, OPS, and GSPO in 32,768-row blocks split into 2,048-row frames (`meta.json` tracks versions). Overflowing tenth-byte varints fail as corruption.
+- **Vocabulary and numeric column:** Memory-mapped front-coded base with append-only delta, optional FSST (`--vocab-codec fsst`, ~30% smaller, off by default), and 8-byte `vocab.num` side column for numeric filters and aggregates.
+- **Statistics and patterns:** Tracks predicate, class, and graph counts plus [predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md#outcome) for default/union graphs (`GROUP BY ?p`, `spk:hasPredicate`), falling back under triple protections, RDFS on read, specific named graphs, or large deltas.
 
 ### Dataset index settings
 
-The `index` settings kind selects `vocabCodec` (`front` or `fsst`) and `patterns` (`true` or `false`) for future generations, merging server flags, `serve --settings` locks, and runtime overrides in `index-settings.json` ([API.md](../API.md#index-settings)). Inspect or update these settings for a dataset from the CLI.
+`index` settings select `vocabCodec` (`front` or `fsst`) and `patterns` (`true` or `false`) for future generations, merging server flags, `serve --settings` locks, and `index-settings.json` ([API.md](../API.md#index-settings)):
 
 ```sh
 sparkles settings get org index
 sparkles settings set org index.vocabCodec=fsst index.patterns=false
 ```
 
-Bulk loads and compactions capture active settings when starting a generation. Codec changes require full compaction, partial compaction can omit pattern tables, and `sparkles stats --loc DIR --patterns` reports the active generation.
+Bulk loads and compactions capture active settings. Codec changes require full compaction; partial compaction can omit pattern tables. Inspect via `sparkles stats --loc DIR --patterns`.
 
 ### Dataset storage quotas
 
-A persistent dataset and its branches share one pre-commit storage quota counting live WAL, delta vocabulary, annotation, change-log, and sealed-index data while excluding unused preallocated space. Configure quotas via `--max-dataset-mb`, `sparkles quota`, or the [storage quota API](../API.md#storage-quotas).
+A dataset and its branches share one pre-commit quota counting live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes (excluding unused preallocated space), set via `--max-dataset-mb`, `sparkles quota`, or [storage quotas](../API.md#storage-quotas).
 
 ### Cold reads
 
-For [cold reads](../specs/X07-cold-sparse-reads.md), Sparkles batches vocabulary
-prefetches for constants, grows scan read-ahead from 1 MiB to 4 MiB and decodes
-join columns in parallel. [Point lookups](../internals/OPTIMIZATIONS.md#cold-reads)
-read individual 2,048-row frames. Wider joins read full blocks.
+For [cold reads](../specs/X07-cold-sparse-reads.md), Sparkles batches constant vocabulary prefetches, grows read-ahead from 1 MiB to 4 MiB, and decodes join columns in parallel. [Point lookups](../internals/OPTIMIZATIONS.md#cold-reads) decode 2,048-row frames; wider joins decode full blocks.
 
-`serve --prewarm` records up to 4 GiB of cached blocks and resident pages in
-`prewarm.json` for low-priority reload after restart. At 10.5M triples, prewarming
-cut cold `star-lookup` from 11.4 ms to 3.3 ms and `star-join` from 78 ms to 33 ms.
-[Startup warm-up](../USAGE.md#memory-and-caches) maps executable pages before
-readiness. [`profile=io`](../API.md#the-io-profile) reports I/O counters for each
-query phase.
+`serve --prewarm` saves up to 4 GiB of cached blocks and resident pages in `prewarm.json` for reload after restart (at 10.5M triples: cold `star-lookup` 11.4 ms → 3.3 ms, `star-join` 78 ms → 33 ms). [Startup warm-up](../USAGE.md#memory-and-caches) maps executable pages before readiness; [`profile=io`](../API.md#the-io-profile) reports per-phase I/O counters.
 
 ### Loading data
 
-| Ingest path | Behavior and reference |
-|---|---|
-| Bulk loader and threshold | `sparkles load` accepts [RDF files](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams. The [write path](#transactions-and-durability) depends on the operation, its restrictions and the input size. |
-| Tabular and RML mappings | Imports CSV/TSV via default keys, W3C CSVW (270/270 tests pass), or Tarql templates, and runs R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)). |
-
-Load a compressed N-Quads dump or preview a stored mapping import from the CLI.
+- **Bulk loader:** `sparkles load` reads [RDF formats](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams, choosing delta or bulk rebuild by input size and restrictions.
+- **Tabular and RML mappings:** Imports CSV/TSV (default keys, W3C CSVW with 270/270 tests passing, Tarql) and runs R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)).
 
 ```sh
 sparkles load --loc ./data/org dataset.nq.zst
@@ -78,10 +56,7 @@ sparkles map apply org-import --loc ./data/org --dry-run
 
 ## Transactions and durability
 
-A large input alone does not guarantee a bulk rebuild. A SPARQL `LOAD` inside a
-multi-operation update or an open write transaction stays in that transaction.
-For example, a `LOAD` followed by a `DELETE` in one request must succeed or fail
-as a unit.
+The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes between transactional delta staging and bulk generation rebuilds. Multi-operation updates, open write transactions, per-quad graph checks, and patches containing any delete row stay transactional.
 
 ```mermaid
 flowchart TD
@@ -97,89 +72,52 @@ flowchart TD
     guard -->|Allow| publish["Commit change"]
 ```
 
-The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes
-inputs onto the bulk rebuild path under these conditions.
-
-| Input | When Sparkles rebuilds |
+| Input | Rebuild condition |
 |---|---|
-| Ordinary load into an empty store | Sparkles rebuilds unless all sources are streams with at most 8 MiB of decompressed input in total. |
-| Load into a populated store, replacement or standalone SPARQL `LOAD` | The file estimate exceeds 250,000 quads or the streams exceed 20,000,000 decompressed bytes at the default threshold. |
-| Staged bulk insert or patch | The batch exceeds 250,000 quads by default and has no triple protections, permission to change managed graphs, control records or patch delete row. |
+| Empty store load | Rebuilds unless all sources are streams totaling ≤ 8 MiB decompressed. |
+| Populated store, replacement, standalone `LOAD` | File estimate > 250,000 quads or streams > 20,000,000 decompressed bytes. |
+| Staged bulk insert or patch | Batch > 250,000 quads with no triple protections, managed-graph edits, control records, or deletes. |
 
-A source load restricted to particular graphs needs per-quad checks in a
-transaction. A staged batch has already checked graph membership. A patch stays
-transactional once it encounters a delete row, even if the triple was absent.
+Write guards inspect either candidate before publication; rejections keep the prior head. Rebuilds swap `CURRENT` atomically; ordinary commits sync WAL and new terms before publishing ([commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)). Readers and the writer share [persistent delta and control maps](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome).
 
-A validation guard can inspect either candidate, including a newly built generation.
-A refusal leaves the old head in place. For a successful rebuild, Sparkles switches
-`CURRENT` atomically. For an ordinary persistent change, it synchronizes the WAL and
-new terms before publishing the snapshot and acknowledging the commit. Concurrent
-writers can share that synchronization. The [commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)
-also covers previews and unchanged data. Readers and the writer share
-[persistent delta and control maps](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome).
+[Group commit](../specs/X09-group-commit-by-default.md) shares one durability fence across updates, Graph Store writes, uploads, and patches, including datasets with SHACL guards or secondary indexes (disable with `--no-group-commit` or `SPARKLES_GROUP_COMMIT=off`). Preallocated writes ≤ 64 KiB use FUA write-through handles with `fdatasync` fallback. Each dataset queues up to 64 commits or 4 MiB ([write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency): 15–21 MiB RSS with 16 writers at 10.5M triples).
 
-[Group commit](../specs/X09-group-commit-by-default.md) lets updates, Graph Store
-writes, uploads and patches share a durability fence, including on datasets with
-SHACL guards or secondary indexes. Disable it with `--no-group-commit` or
-`SPARKLES_GROUP_COMMIT=off`. Writes up to 64 KiB within preallocated space use
-write-through handles on FUA drives and fall back to `fdatasync`. Each dataset
-queues up to 64 commits or 4 MiB. The [write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency)
-measured 15–21 MiB RSS with 16 concurrent writers at 10.5M triples.
-
-[Durable jobs](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility)
-checkpoint a control keyspace to `control.bin` alongside WAL v3 and `control.log`.
-The default limit on the keyspace is 256 MiB.
+[Durable jobs](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility) checkpoint a control keyspace (default cap 256 MiB) to `control.bin` alongside WAL v3 and `control.log`.
 
 ## Encryption at rest
 
-`--spill encrypted` encrypts temporary query spill files. Operators can encrypt
-[backup repositories](../operations/README.md#backups) with keys or passphrases
-and seal [write-only runtime secrets](../operations/README.md#settings-and-notifications)
-with `--secrets-key`. [Encryption at rest](../specs/F11-encryption-at-rest.md)
-does not cover live RDF indexes, vocabulary files or the WAL. Use filesystem or
-volume encryption to protect those files.
+Sparkles encrypts query spill files (`--spill encrypted`), [backup repositories](../operations/README.md#backups), and [runtime secrets](../operations/README.md#settings-and-notifications) (`--secrets-key`). [Encryption at rest](../specs/F11-encryption-at-rest.md) excludes live indexes, vocabulary, and WAL; use host volume encryption.
 
 ## Compaction, clones and integrity
 
-| Operation | Behavior and reference |
-|---|---|
-| Online and auto compaction | Builds `gen-NNNN` from a snapshot while writes continue, running partial block rewrites when no new vocabulary terms arrive and swapping `CURRENT` atomically. Automatic compaction triggers on delta, WAL, age, or idle thresholds while deferring to loads and backups ([API.md](../API.md#automatic-compaction)). |
-| Clones, dumps, and audits | `sparkles clone` and `POST /$/datasets/{ds}/clone` fork snapshots with fresh UUIDs sharing base files via reflink or copy. `sparkles dump` exports compressed N-Quads ([backups](../operations/README.md#backups)), and `sparkles check` audits indexes, vocabulary, WAL, and derived indexes read-only ([USAGE.md](../USAGE.md#checking-a-database)). |
+Sparkles compacts generations online and supports copy-on-write cloning and read-only auditing:
 
-After power loss, opening removes incomplete build directories, renames stray generations above `CURRENT`, and refuses directories lacking `CURRENT`.
+- **Online and auto compaction:** Builds `gen-NNNN` while writes continue, rewriting only changed blocks when no new vocabulary terms arrive and swapping `CURRENT` atomically. Auto compaction triggers on delta, WAL, age, or idle thresholds while deferring to loads and backups ([API.md](../API.md#automatic-compaction)).
+- **Clones, dumps, audits:** `sparkles clone` and `POST /$/datasets/{ds}/clone` fork snapshots with fresh UUIDs via reflink or copy. `sparkles dump` exports compressed N-Quads ([backups](../operations/README.md#backups)); `sparkles check` audits indexes, vocabulary, WAL, and derived indexes read-only ([USAGE.md](../USAGE.md#checking-a-database)).
+
+Crash recovery removes incomplete build directories, renames stray generations above `CURRENT`, and refuses directories missing `CURRENT`.
 
 ## Versioning and history
 
-Every committed write advances a gap-free commit sequence powering point-in-time `AS OF` (`?at=`) queries, named snapshots, retention windows, diffs, change feeds, history queries, zero-copy branches, three-way merges, RDF Patch, and canonical Git export and import. See [Versioning, time travel, branches, and Git sync](versioning.md).
+Monotonic commits power `AS OF` queries, snapshots, retention, diffs, change feeds, branches, merges, RDF Patch, and Git sync ([versioning.md](versioning.md)).
 
 ## Configuration and usage
 
-CLI loading, tabular imports, mappings, and integrity checks live in [USAGE.md](../USAGE.md#command-line-tools). Index settings, quotas, compaction, and I/O profiling live in [API.md](../API.md#index-settings), environment switches in [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), and engine internals in [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays).
+See [USAGE.md](../USAGE.md#command-line-tools), [API.md](../API.md#index-settings), [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), and [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays).
 
 ## Known gaps
 
-Versioning and history gaps live in [versioning.md](versioning.md#known-gaps).
+Versioning gaps live in [versioning.md](versioning.md#known-gaps).
 
 ### Storage and execution
 
-| Area | Current limitation |
-|---|---|
-| Scale and format compatibility | The largest measured dataset is English DBpedia at 1.24 billion triples. Run `sparkles migrate --check` before changing builds. Databases outside the [format cutoff](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) require a dump and reload. |
-| Codecs and cold reads | FSST is off by default. String-heavy queries measured 4–12% slower with it. Prewarming covers at most 4 GiB. |
-| Read latency | An idle start can delay the first query. Check [dense exports](../specs/X07-cold-sparse-reads.md#dense-reads-at-101b) and [warm point lookups](../specs/X07-cold-sparse-reads.md#phase-4-and-the-join-read) separately. |
-| Writes and encryption | Even a small initial file load can rebuild the index. Check [serial WAL latency](../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path) and [spatial write costs](../benchmarks/writes/RESULTS.md#spatial-index-commit-cost). Live data files are unencrypted. |
-| Execution | Some queries fall back to eager execution. Plans [nest at most 4,000 levels](../API.md#nesting-limits), and some order-dependent `DISTINCT` operations [cannot spill](../API.md#disk-spill). Public incremental views support table results only. |
-| Memory | Allow for allocator overhead of roughly 1.16–1.2× the counted bytes. Caller-owned snapshot getters bypass the memory budget. Use `WriteTxn::prepare_read_view` for checked reads. |
+- **Scale and format:** Largest measured dataset is English DBpedia (1.24B triples). Run `sparkles migrate --check` before upgrading; stores outside the [format cutoff](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) need dump/reload.
+- **Codecs and prewarm:** FSST is off by default (4–12% slower on string-heavy queries). Prewarm caps at 4 GiB.
+- **Latency:** Idle starts can delay first queries ([dense exports](../specs/X07-cold-sparse-reads.md#dense-reads-at-101b), [warm lookups](../specs/X07-cold-sparse-reads.md#phase-4-and-the-join-read)).
+- **Writes and encryption:** Small initial loads can rebuild indexes ([WAL latency](../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path), [spatial commits](../benchmarks/writes/RESULTS.md#spatial-index-commit-cost)). Live files are unencrypted.
+- **Execution:** Plans [nest ≤ 4,000 levels](../API.md#nesting-limits), some order-dependent `DISTINCT` queries [cannot spill](../API.md#disk-spill), and public incremental views support tables only.
+- **Memory:** Allocator overhead is ~1.16–1.2× counted bytes. Caller-owned snapshot getters bypass budgets; use `WriteTxn::prepare_read_view`.
 
 ## Roadmap
 
-The storage designs cover [tabular imports](../specs/C05-tabular-imports.md),
-[mappings and virtual graphs](../specs/F19-mappings-and-virtual-graphs/README.md),
-[automatic compaction](../specs/C13-automatic-compaction.md) and
-[storage consolidation](../specs/X16-storage-consolidation/SPEC.md). The
-[read path](../specs/X07-cold-sparse-reads.md) uses
-[compressed indexes and predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md).
-The write path includes [group commit](../specs/X09-group-commit-by-default.md)
-and [durable jobs](../specs/C26-durable-jobs-and-delivery.md). The
-[encryption design](../specs/F11-encryption-at-rest.md) describes which files
-Sparkles protects.
+Designs: [tabular imports](../specs/C05-tabular-imports.md), [mappings](../specs/F19-mappings-and-virtual-graphs/README.md), [auto compaction](../specs/C13-automatic-compaction.md), [storage consolidation](../specs/X16-storage-consolidation/SPEC.md), [cold reads](../specs/X07-cold-sparse-reads.md), [compression/patterns](../specs/X11-index-compression-and-predicate-patterns.md), [group commit](../specs/X09-group-commit-by-default.md), [durable jobs](../specs/C26-durable-jobs-and-delivery.md), [encryption](../specs/F11-encryption-at-rest.md).

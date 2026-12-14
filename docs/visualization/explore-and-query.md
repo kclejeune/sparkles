@@ -98,14 +98,14 @@ GeoSPARQL results open a **Map** tab rendered with MapLibre GL JS over a bundled
 A time slider moves Query, Explore, Schema, and Memory across retained commits, compares two commits or branch heads, plays history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider), [Storage guide](../storage/README.md#versioning-and-history)). Commit diffs render as graphs and time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph)), while History plots branch graphs alongside conflict-checked merge previews.
 
 To distinguish a proposed edit from a committed one, compare branch heads
-before merging. The [payments team example](README.md#did-lea-join-payments)
+before merging. The [payments team example](README.md#commit-and-branch-comparisons)
 shows how a change in membership appears in the results.
 
 ## Ask, GraphRAG, and agent memory
 
 Grounded **Ask** threads, agent query handoffs, GraphRAG community views, and cited agent memory integrate into Query and Explore ([AI guide](../ai/README.md#ai-and-agents)). The Ask bar supports **Preview first**, **Run, then show**, `[n]` row citations, and follow-ups ([USAGE.md](../USAGE.md#the-ask-bar)).
 
-Follow a citation to its row in the [Ask example](README.md#who-is-on-the-payments-team).
+Follow a citation to its row in the [Ask example](README.md#team-membership-queries).
 Open the resource’s **Memory** tab to check the source of a claim and whether
 another claim has superseded it. [Review memory and evidence](../ai/README.md).
 

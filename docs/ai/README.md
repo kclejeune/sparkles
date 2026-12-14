@@ -41,7 +41,7 @@ The server supports Ollama, OpenAI-compatible, and Anthropic providers configure
 
 Ask balances common and question-matched schema budget, links mentions using popularity, kind hints, and sampled predicates, supplies undeclared standard prefixes, and checks drafts before running. Four repair switches (`explore` default on, plus `shapeCheck`, `drafts`, and `typeHints`) control repair and multi-draft voting ([repair results](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating to stronger roles only on verified signals (`why_empty`, failed repairs, errors, or **Try harder**). `assistant.json` (`/$/assistant/{ds}`) governs egress, budgets, deadlines, and thread retention in `/$/asks/{ds}`.
 
-[Check an answer against its cited rows](../visualization/README.md#who-is-on-the-payments-team).
+[Check an answer against its cited rows](../visualization/README.md#team-membership-queries).
 
 ### The Ask thread
 
