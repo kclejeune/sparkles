@@ -62,11 +62,16 @@ with Tokio async support and the default `blocking` feature (`sparkles_client::b
 
 ### Cross-binding features
 
-Embedded `Dataset::open` automatically loads persisted write guards (`validation.json`),
-RDFS-on-read settings, stored queries, GraphQL schemas, and reasoning records. Start from
-`ds.query_options()` to override dataset defaults for a single query. `sparkles` also
-supports custom scalar functions, aggregates, and property functions, plus `ds.reasoning().run`
-(with the `reasoning` feature), `sparkles_shacl::validate`, and `sparkles_shex::validate`.
+The `sparkles` crate enables no optional Cargo features by default. Embedded
+`Dataset::open` automatically loads RDFS-on-read settings, stored queries, and reasoning
+records; loading persisted write-time validation guards (`validation.json`) or GraphQL
+schemas requires enabling the matching Cargo features (`shacl`, `shex`, `graphql`, or
+`full`). If a database configures a validation guard whose feature is not enabled (or
+whose guard is missing), writes are blocked with `Error::GuardMissing` (`guard-missing`).
+Start from `ds.query_options()` to override dataset defaults for a single query.
+`sparkles` also supports custom scalar functions, aggregates, and property functions, plus
+`ds.reasoning().run` (with the `reasoning` feature), `sparkles_shacl::validate`, and
+`sparkles_shex::validate`.
 `sparkles-client` supports `At::Commit(n)` point-in-time reads, ETag preconditions
 (`WriteOptions::new().if_match`), `client.wait_for_task`, and `client.call_json` for any
 admin route.

@@ -24,7 +24,7 @@ non-loopback address without `--auth-config` unless `--allow-open-network` (or
 
 | Option | Default | Behaviour |
 |---|---|---|
-| `--data DIR` | required for persistent catalog | Server data directory holding the dataset registry, persistent databases, and sealed state. |
+| `--data DIR` | `./data` | Server data directory holding the dataset registry, persistent databases, and sealed state. |
 | `--host ADDR`, `--port N` | `127.0.0.1`, `3030` | TCP listener (`--port 0` lets the OS choose an ephemeral port). |
 | `--unix-socket PATH` | unset | Listens on a Unix domain socket instead of TCP, suitable behind a local reverse proxy. |
 | `--auth-config FILE` | unset (open) | Enables authentication and per-dataset RBAC from TOML; reloaded on SIGHUP or `--watch-config`. |
@@ -145,8 +145,8 @@ a hardened systemd service storing state in `/var/lib/sparkles`.
 | `listenAddress`, `port`, `openFirewall`, `unixSocket` | `127.0.0.1`, `3030`, `false`, `null` | Network binding; non-loopback `listenAddress` asserts `auth.configFile` or `allowOpenNetwork = true`. |
 | `datasets.<name>` | `{}` | Declares persistent (`/var/lib/sparkles/declarative/<name>`), `type = "mem"`, or existing `path` datasets (protected from API deletion with `409 declared-dataset`). |
 | `auth.configFile`, `tls.certFile`, `tls.keyFile` | `null` | External secret paths outside the Nix store; reloaded via `systemctl reload sparkles` (SIGHUP). |
-| `nginx.enable`, `nginx.virtualHost`, `nginx.clientMaxBodySize` | `false`, `null`, `"4g"` | Configures an nginx virtual host with streaming proxy settings, `--public-host`, and trusted `X-Forwarded-For`. |
-| `queryTimeout`, `resultCacheMb`, `readOnly`, `allowService`, `unionDefaultGraph` | server defaults | Typed server tuning flags; `extraArgs` passes any additional `serve` options. |
+| `nginx.enable`, `nginx.virtualHost`, `nginx.clientMaxBodySize` | `false`, none (required when enabled), `"4g"` | Configures an nginx virtual host with streaming proxy settings, `--public-host`, and trusted `X-Forwarded-For`. |
+| `queryTimeout`, `resultCacheMb`, `readOnly`, `allowService`, `unionDefaultGraph` | `60`, `512` MiB, `false`, `true`, `false` | Typed server tuning flags (`resultCacheMb` defaults to `512` MiB); `extraArgs` passes any additional `serve` options. |
 | `loadDir`, `maxTasks`, `maxClones`, `shutdownGrace` | `null`, defaults, `20` | Read-only `LOAD <file:...>` root, task caps, and graceful stop (`TimeoutStopSec = shutdownGrace + 15`). |
 | `backup.configFile`, `backup.fsRoots`, `backup.maxTasks` | `null`, `[]`, default | Configures `--backup-config` and creates writable directories for filesystem repositories. |
 | `secretsKeyFile` | `null` | Passes a root-owned sealing key via systemd `LoadCredential` (`--secrets-key credential:secrets-key`). |

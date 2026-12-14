@@ -35,14 +35,14 @@ Each operation includes `operationId`, `tags`, `x-sparkles-permission`, and
 
 Dataset endpoints accept standard SPARQL Query, SPARQL Update, Graph Store, and RDF Patch
 requests. Queries accept `at=` for point-in-time reads, `timeout=` up to `--max-timeout`,
-`execution=auto|eager`, and per-request budget caps (`memory-mb`, `spill-mb`, `max-rows`,
+`execution=auto|eager|streaming`, and per-request budget caps (`memory-mb`, `spill-mb`, `max-rows`,
 `max-rows-produced`, `max-result-mb`). Conditional writes honor `If-Match` and
 `If-None-Match` against dataset entity tags.
 
 | Route | Methods | Permission | Purpose |
 |---|---|---|---|
 | `/{ds}/sparql`, `/{ds}/query` | `GET`, `POST` | `read` | Execute SPARQL SELECT, ASK, CONSTRUCT, or DESCRIBE queries. |
-| `/{ds}/update` | `POST` | `write` | Execute SPARQL Update operations; supports `dry-run=true` previews and commit messages. |
+| `/{ds}/update` | `POST` | `write` | Execute SPARQL Update operations; supports `dryRun=true` (or `Sparkles-Dry-Run: true`) previews and commit messages. |
 | `/{ds}/data` | `GET`, `HEAD`, `PUT`, `POST`, `DELETE` | `read` / `write` | SPARQL 1.1 Graph Store Protocol for default (`?default`) and named (`?graph=IRI`) graphs. |
 | `/{ds}/get` | `GET`, `HEAD` | `read` | Read-only Graph Store alias. |
 | `/{ds}/{graph}` | `GET`, `HEAD`, `PUT`, `POST`, `DELETE` | `read` / `write` | Direct-naming Graph Store route when `--gsp-direct-naming` is enabled. |
@@ -98,11 +98,11 @@ backup, and replication routes operate on these revisions.
 | `/$/snapshots/{ds}`, `/$/snapshots/{ds}/{name}`, `/$/history/{ds}` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Create, list, or delete named snapshots and configure history retention. |
 | `/$/branches/{ds}`, `/$/branches/{ds}/{name}` | `GET`, `POST`, `PATCH`, `DELETE` | `read` | List, create, update protection on, or delete branches (branch permissions enforced per action). |
 | `/$/merge/{ds}`, `/$/cherry-pick/{ds}`, `/$/commit-graph/{ds}` | `GET`, `POST` | `read` | Preview or execute branch merges and cherry-picks, or inspect the commit DAG. |
-| `/$/change-requests/{ds}`, `/$/change-requests/{ds}/{id}/merge` | `GET`, `POST`, `PATCH` | `read` | Manage branch change requests, reviews, and merges. |
+| `/$/change-requests/{ds}`, `/$/change-requests/{ds}/{id}`, `/$/change-requests/{ds}/{id}/reviews`, `/$/change-requests/{ds}/{id}/merge` | `GET`, `POST`, `PATCH` | `read` / branch roles | Manage branch change requests, record reviews, and merge approved requests. |
 | `/$/backup/{ds}`, `/$/backups-list` | `GET`, `POST` | `admin` / `any caller` | Write Fuseki-style N-Quads backup files and list generated dump files. |
-| `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}` | `GET`, `POST`, `DELETE` | `read` / `admin` | Create, list, inspect, verify, restore, or delete repository backups. |
-| `/$/repositories`, `/$/repositories/{repo}` | `GET`, `PUT`, `POST`, `DELETE` | `any caller` / `server-admin` | Register, test, verify, garbage-collect, and inspect backup repositories and locks. |
-| `/$/backup-policies`, `/$/backup-policies/{policy}` | `GET`, `PUT`, `POST`, `DELETE` | `server-admin` | Manage scheduled backup policies, retention previews, and manual runs. |
+| `/$/backups/{ds}`, `/$/backups/{ds}/{repo}/{backup}`, `/$/backups/{ds}/{repo}/{backup}/verify`, `/$/backups/{ds}/{repo}/{backup}/restore` | `GET`, `POST`, `DELETE` | `read` / `admin` | Create, list, inspect, verify, restore, or delete repository backups. |
+| `/$/repositories`, `/$/repositories/{repo}`, `/$/repositories/{repo}/test`, `/$/repositories/{repo}/verify`, `/$/repositories/{repo}/gc`, `/$/repositories/{repo}/backups`, `/$/repositories/{repo}/locks` | `GET`, `PUT`, `POST`, `DELETE` | `any caller` / `server-admin` | Register, test, verify, garbage-collect, and inspect backup repositories and locks (including `DELETE /$/repositories/{repo}/locks/{id}`). |
+| `/$/backup-policies`, `/$/backup-policies/preview`, `/$/backup-policies/{policy}`, `/$/backup-policies/{policy}/run`, `/$/backup-policies/{policy}/retention`, `/$/backup-policies/{policy}/runs` | `GET`, `PUT`, `POST`, `DELETE` | `server-admin` | Manage scheduled backup policies, schedule previews, retention runs, and manual executions. |
 | `/$/replication/{ds}`, `/$/replication/{ds}/{action}` | `GET`, `POST` | `read` / `server-admin` | Inspect replication status or run `promote`, `demote`, `pause`, `resume`, `reseed`, and `follow`. |
 
 See [Commits](../API.md#commits), [Branches and merges](../API.md#branches-and-merges),
@@ -117,7 +117,7 @@ hybrid retrieval outside SPARQL queries.
 | Route | Methods | Permission | Purpose |
 |---|---|---|---|
 | `/$/text/{ds}`, `/$/text/{ds}/rebuild`, `/{ds}/text` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Configure or rebuild full-text BM25 indexes and run standalone text or entity search. |
-| `/$/vector/{ds}`, `/$/vector/{ds}/{name}`, `/$/vector/{ds}/{name}/rebuild` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage HNSW vector indexes, quantization settings, re-embedding, recall checks, and 2D projections. |
+| `/$/vector/{ds}`, `/$/vector/{ds}/{name}`, `/$/vector/{ds}/{name}/rebuild`, `/$/vector/{ds}/{name}/reembed`, `/$/vector/{ds}/{name}/recall`, `/$/vector/{ds}/{name}/projection` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Manage HNSW vector indexes, quantization settings, rebuilds, re-embedding, recall checks (`read`), and 2D projections (`read`). |
 | `/$/geo/{ds}`, `/$/geo/{ds}/rebuild`, `/{ds}/geo`, `/$/geo/convert` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / `any caller` | Configure or rebuild GeoSPARQL spatial indexes, query spatial bounds, or convert geometry formats. |
 | `/$/algo/{ds}/projections`, `/$/algo/{ds}/projections/{name}`, `/$/algo/{ds}/run` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` / by operation | Manage named graph projections and run PageRank, community detection, centrality, similarity, or embeddings. |
 
@@ -140,7 +140,7 @@ facts, and validate RDF against SHACL or ShEx schemas.
 | `/$/ontology/{ds}/classify`, `/$/ontology/{ds}/classification`, `/$/ontology/{ds}/auto` | `GET`, `PUT`, `POST`, `DELETE` | `read` / `admin` | Run OWL 2 EL/Horn-SHIQ/DL classification, read kept classifications, or schedule automatic classification. |
 | `/$/validation/{ds}` | `GET`, `PUT`, `DELETE` | `read` / `admin` | Configure or disable the dataset write-time SHACL or ShEx validation guard. |
 | `/{ds}/shacl`, `/{ds}/shex` | `POST` | `read` | Run on-demand SHACL or ShEx validation against submitted shapes or schemas. |
-| `/$/forms/{ds}`, `/$/forms/{ds}/check`, `/$/forms/{ds}/save` | `GET`, `POST` | `read` | Fetch SHACL-derived editing forms, validate form drafts, and apply form edits. |
+| `/$/forms/{ds}`, `/$/forms/{ds}/check`, `/$/forms/{ds}/save` | `GET`, `POST` | `read` / branch `write` | Fetch SHACL-derived editing forms (`read`), validate form drafts, and apply form edits (branch `write` permission required for `/check` and `/save`). |
 
 See [Ontology](../API.md#ontology), [Reasoning status and diagnostics](../API.md#reasoning-status-and-diagnostics),
 [Write-time validation](../API.md#write-time-validation), [SHACL validation](../API.md#shacl-validation),
@@ -170,9 +170,12 @@ See [Authentication and access control](../API.md#authentication-and-access-cont
 
 ## Error envelope and status codes
 
-Every non-2xx HTTP response returns a JSON object containing at least `error` and
+Most non-2xx HTTP error responses return a JSON object containing at least `error` and
 `requestId`, where `requestId` matches the `X-Request-Id` response header for log
-correlation:
+correlation. Redirects (`302`, `303`), `304 Not Modified` and `HEAD` responses carry no
+JSON error body, `422` validation rejections return `text/turtle` when `Accept: text/turtle`
+is sent, and protocol-specific routes such as `/{ds}/graphql` and `/$/mcp` use GraphQL
+`errors` and JSON-RPC error payloads:
 
 ```json
 {
@@ -194,7 +197,7 @@ correlation:
 | `408` | Query, update, or format request exceeded its timeout. | |
 | `409` | Conflict with current state, such as a duplicate name, locked setting, or declared dataset deletion. | `locked-by-config`, `declared-dataset`. |
 | `410` | Requested commit existed but its historical data is no longer retained. | `history-gone`. |
-| `412` | Failed `If-Match` or `If-None-Match` precondition, or RDF Patch `prev` mismatch. | `precondition-failed`. |
+| `412` | Failed `If-Match` or `If-None-Match` precondition, or RDF Patch `prev` mismatch. | `precondition-failed`, `prev-mismatch`. |
 | `413` | Request body or decompressed RDF source exceeded its configured limit. | |
 | `415` | Unsupported `Content-Type` or `Content-Encoding`. | |
 | `421` | Unrecognized `Host` header on a server without authentication. | |
