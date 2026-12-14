@@ -57,7 +57,7 @@ pub struct ShaclValidateArgs {
     #[arg(long)]
     pub loc: Option<PathBuf>,
     /// Data files to validate (loaded into memory)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "loc")]
     pub data: Vec<PathBuf>,
     /// Shapes graph file (Turtle, N-Triples, RDF/XML, JSON-LD, ..., or SHACLC as
     /// `.shaclc` or `.shc`; `.gz` allowed)
@@ -104,6 +104,7 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
         no_inferences,
         timeout,
     } = args;
+    crate::cli::common::single_stdin(data.iter().chain(&shapes))?;
     let timeout = validation_timeout(timeout);
     let fmt = shacl::ReportFormat::from_name(&format)
         .with_context(|| format!("unknown report format '{format}'"))?;
@@ -181,6 +182,7 @@ fn shacl_parse(
 ) -> Result<()> {
     use sparkles_shacl::ShapesSyntax;
     use sparkles_shacl::syntax::{read_document, to_turtle};
+    crate::cli::common::single_stdin(files)?;
     let to = ShapesSyntax::from_name(out).with_context(|| {
         format!("unknown output syntax '{out}' (shaclc, turtle, nt, jsonld or rdfxml)")
     })?;

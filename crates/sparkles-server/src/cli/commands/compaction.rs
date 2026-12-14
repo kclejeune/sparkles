@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 pub struct CompactionArgs {
     /// Database directory
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// Set a setting: enabled, minDeltaQuads, deltaRatio, maxDeltaQuads, maxDeltaMb,
     /// maxWalMb, idleSeconds, maxAgeSeconds, minIntervalSeconds or partial (repeatable)

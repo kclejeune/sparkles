@@ -60,7 +60,7 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
     if !matches!(a.format.as_str(), "text" | "json") {
         bail!("unknown format {:?}: use text or json", a.format);
     }
-    let store = Store::open(&a.loc, opts)?;
+    let store = Store::open_existing(&a.loc, opts, None)?;
     let terms = |v: &[String]| v.iter().map(|t| term_arg(t)).collect::<Result<Vec<_>>>();
     let predicates = terms(&a.predicate)?
         .into_iter()

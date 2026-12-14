@@ -181,7 +181,13 @@ pub(crate) fn open_for_write(
     opts: StoreOptions,
     no_validate: bool,
 ) -> Result<branch::Db> {
-    open_local_write(opts, no_validate, |opts| branch::open_db(loc, opts))
+    open_local_write(opts, no_validate, |opts| {
+        if branch::branch().is_some() {
+            branch::open_existing_db(loc, opts)
+        } else {
+            Ok(Store::open(loc, opts)?.into())
+        }
+    })
 }
 
 pub(crate) fn open_local_write(
@@ -205,12 +211,16 @@ pub(crate) fn open_local_write(
 
 /// The dataset of a `--server` command, with the global `--branch` in the path form
 /// (`ds@branch`) that every dataset endpoint takes.
-pub(crate) fn remote_dataset(server: Option<&str>, dataset: Option<&str>) -> Result<String> {
+pub(crate) fn remote_dataset(
+    command: &str,
+    server: Option<&str>,
+    dataset: Option<&str>,
+) -> Result<String> {
     if server.is_none() {
         bail!("give --loc (a local database) or --server URL --dataset NAME");
     }
     let ds = dataset.context("--dataset NAME is required with --server")?;
-    Ok(branch::remote_name(ds))
+    super::target::qualified_dataset(ds, branch::branch(), command)
 }
 
 #[cfg(not(feature = "auth"))]
@@ -469,6 +479,28 @@ pub(crate) fn group_commit_setting(no_flag: bool, env: Option<String>) -> (bool,
         }
     };
     (on && !no_flag, warning)
+}
+
+/// Check all input selectors before any of them can consume stdin.
+pub(crate) fn single_stdin<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    if paths
+        .into_iter()
+        .filter(|p| p.as_os_str() == "-")
+        .nth(1)
+        .is_some()
+    {
+        bail!("stdin can only be read once");
+    }
+    Ok(())
+}
+
+/// Read a text input, including an explicit stdin selector.
+pub(crate) fn read_text(path: &Path) -> Result<String> {
+    if path.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin().lock()).context("reading stdin")
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    }
 }
 
 #[cfg(test)]

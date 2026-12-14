@@ -62,7 +62,7 @@ fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
 }
 
 #[test]
-fn repeated_jena_data_uses_both_files_and_prefers_the_query_file() {
+fn repeated_jena_data_uses_both_files_and_a_single_query_source() {
     let dir = tempfile::tempdir().unwrap();
     let server = HttpProbe::new(None);
     std::fs::write(dir.path().join("one.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
@@ -87,7 +87,6 @@ fn repeated_jena_data_uses_both_files_and_prefers_the_query_file() {
             "json",
             "--query",
             "ask.rq",
-            "ASK { <urn:absent> ?p ?o }",
         ],
     );
     assert_ask(&output, true);

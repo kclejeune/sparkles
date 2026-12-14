@@ -172,12 +172,7 @@ pub fn run_text(args: TextIndexArgs, opts: StoreOptions) -> Result<()> {
     }
     #[cfg(not(feature = "text-cjk-dict"))]
     let _ = text_dicts;
-    // status and disable read or change an existing database, and never create one
-    let store = if status || disable {
-        crate::cli::common::open_store(&loc, opts)?
-    } else {
-        sparkles::store::Store::open(&loc, opts)?
-    };
+    let store = crate::cli::common::open_store(&loc, opts)?;
     if disable {
         store.disable_text()?;
         eprintln!("full-text search disabled");

@@ -17,9 +17,12 @@ pub(crate) struct Args {
     /// Local database directory
     #[arg(long)]
     loc: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, visible_alias = "file", conflicts_with = "text")]
     update: Option<PathBuf>,
     text: Option<String>,
+    /// One self-contained SPARQL operation. Repeat to commit the batch atomically (1 MiB total).
+    #[arg(long, conflicts_with_all = ["text", "update"])]
+    statement: Vec<String>,
     /// A message recorded with the commit (shown by `log` and in /$/commits)
     #[arg(long)]
     message: Option<String>,
@@ -33,7 +36,7 @@ pub(crate) struct Args {
     /// Allow plain http to a --server other than localhost
     #[arg(long)]
     insecure_http: bool,
-    /// Preview an update on an existing local database and discard its changes.
+    /// Preview an update locally or on a server advertising update previews.
     /// Opening the database runs normal startup recovery and takes its writer lock.
     #[arg(long)]
     dry_run: bool,
@@ -46,6 +49,47 @@ pub(crate) struct Args {
     // where SERVICE and LOAD may connect in a local run (a --server applies its own)
     #[command(flatten)]
     outbound: crate::outbound::OutboundArgs,
+}
+
+fn batch(statements: &[String]) -> Result<String> {
+    const MAX: usize = 1 << 20;
+    let mut text = String::new();
+    for (index, statement) in statements.iter().enumerate() {
+        if text
+            .len()
+            .saturating_add(statement.len())
+            .saturating_add(if index == 0 { 0 } else { 3 })
+            > MAX
+        {
+            bail!("update batch exceeds {MAX} bytes");
+        }
+        let statement = statement.trim();
+        let parsed = sparkles::sparql::update::parse_update(statement, &QueryOptions::default())?;
+        if parsed.operations.len() != 1 {
+            bail!(
+                "--statement {} must contain exactly one operation",
+                index + 1
+            );
+        }
+        // A BASE would also change the meaning of later IRI() expressions.
+        if parsed.base_iri.is_some() {
+            bail!("BASE cannot be scoped to one --statement");
+        }
+        if index != 0 {
+            text.push_str("\n;\n");
+        }
+        text.push_str(statement.strip_suffix(';').unwrap_or(statement));
+    }
+    // Reparse the exact wire text to catch boundaries involving comments,
+    // conflicting prologues and blank node labels shared between operations.
+    if sparkles::sparql::update::parse_update(&text, &QueryOptions::default())?
+        .operations
+        .len()
+        != statements.len()
+    {
+        bail!("invalid statement boundary");
+    }
+    Ok(text)
 }
 
 impl Args {
@@ -82,8 +126,9 @@ impl Args {
         aggregate_errors: Option<&str>,
     ) -> Result<ExitCode> {
         let update = match (self.update, self.text) {
-            (Some(file), _) => std::fs::read_to_string(file)?,
+            (Some(file), _) => crate::cli::common::read_text(&file)?,
             (None, Some(text)) => text,
+            _ if !self.statement.is_empty() => batch(&self.statement)?,
             _ => bail!("no update given"),
         };
         let message = self
@@ -96,6 +141,24 @@ impl Args {
             Target::Local(loc) => loc,
             #[cfg(feature = "auth")]
             Target::Remote(target) => {
+                if no_validate {
+                    bail!("--no-validate requires --loc");
+                }
+                if self.dry_run {
+                    let ok = crate::remote::client::preview_update(
+                        target,
+                        &update,
+                        message.as_deref(),
+                        aggregate_errors,
+                        self.changes.unwrap_or_default(),
+                        self.format.is_some(),
+                    )?;
+                    return Ok(if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
                 return crate::remote::client::update(
                     target.base,
                     &target.dataset,
@@ -138,7 +201,7 @@ impl Args {
             let mut out = io::stdout().lock();
             let branch = store.branch_name();
             if self.format.is_some() {
-                let mut doc = crate::http::preview_json(
+                let doc = crate::http::preview_json(
                     &loc.to_string_lossy(),
                     report.dataset_id,
                     &store,
@@ -146,8 +209,6 @@ impl Args {
                     changes,
                     false,
                 );
-                doc["branch"] = serde_json::json!(branch);
-                doc["branchId"] = serde_json::json!(report.branch_id);
                 serde_json::to_writer(&mut out, &doc)?;
                 writeln!(out)?;
             } else {
@@ -168,7 +229,9 @@ impl Args {
             None => String::new(),
         };
         eprintln!(
-            "inserted {} · deleted {} · {commit} · {:.2} ms{}",
+            "{} @ {} · inserted {} · deleted {} · {commit} · {:.2} ms{}",
+            loc.display(),
+            store.branch_name(),
             s.inserted,
             s.deleted,
             s.timing.total_ms,
@@ -280,6 +343,19 @@ mod tests {
             unreachable!()
         };
         args
+    }
+
+    #[test]
+    fn batch_bounds_the_complete_request_including_separators() {
+        let mut operation = "CLEAR ALL #".to_owned();
+        operation.push_str(&"x".repeat((1 << 20) - operation.len()));
+        assert!(batch(std::slice::from_ref(&operation)).is_ok());
+        assert!(
+            batch(&[operation, "CLEAR ALL".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
     }
 
     #[test]

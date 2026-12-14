@@ -93,7 +93,9 @@ impl Remote {
         if status.is_success() {
             return Ok(r);
         }
-        let body = r.text().unwrap_or_default();
+        use std::io::Read;
+        let mut body = String::new();
+        let _ = r.take(64 << 10).read_to_string(&mut body);
         let msg = serde_json::from_str::<J>(&body)
             .ok()
             .and_then(|j| j["error"].as_str().map(str::to_string))
@@ -120,6 +122,8 @@ pub fn client() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(None)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }

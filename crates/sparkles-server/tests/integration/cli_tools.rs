@@ -688,13 +688,13 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
         ],
     );
     assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).is_empty());
+    assert_eq!(err(&o).matches("input quads").count(), 1, "{}", err(&o));
     assert!(
-        out(&o).contains("loaded 3 quads from 3 input quads"),
+        err(&o).contains("people.csv") && err(&o).contains("data.ttl"),
         "{}",
-        out(&o)
+        err(&o)
     );
-    assert_eq!(out(&o).matches("input quads").count(), 2, "{}", out(&o));
-    assert!(out(&o).contains("people.csv"), "{}", out(&o));
 }
 
 #[test]

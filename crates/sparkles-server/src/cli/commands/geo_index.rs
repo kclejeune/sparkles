@@ -124,12 +124,7 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
             })
             .transpose()?
     };
-    // status and disable read or change an existing database, and never create one
-    let ds = if a.status || a.disable {
-        crate::cli::common::open_dataset(&a.loc, opts)?
-    } else {
-        sparkles::Dataset::open_with(&a.loc, opts)?
-    };
+    let ds = crate::cli::common::open_dataset(&a.loc, opts)?;
     let geo = ds.indexes().geo();
     if a.disable {
         geo.disable()?;

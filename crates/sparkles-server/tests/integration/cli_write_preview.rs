@@ -279,7 +279,7 @@ fn explicit_local_preview_ignores_ambient_and_reports_rollback_in_text() {
 }
 
 #[test]
-fn remote_previews_refuse_before_files_credentials_and_connections() {
+fn missing_preview_file_precedes_credentials_and_connections() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let server = HttpProbe::new(None);
@@ -300,11 +300,11 @@ fn remote_previews_refuse_before_files_credentials_and_connections() {
             "missing.rq",
         ];
         let output = run(d, ambient, &[args.as_slice(), flags].concat());
-        let stderr = expect(&output, 2);
-        assert!(
-            stderr.contains("--dry-run") && stderr.contains("--loc"),
-            "{stderr}"
-        );
+        let stderr = expect(&output, 1);
+        #[cfg(feature = "auth")]
+        assert!(stderr.contains("missing.rq"), "{stderr}");
+        #[cfg(not(feature = "auth"))]
+        assert!(stderr.contains("remote client"), "{stderr}");
         assert!(output.stdout.is_empty());
     }
     assert!(server.finish().is_empty());

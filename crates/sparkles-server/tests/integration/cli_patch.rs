@@ -25,7 +25,7 @@ fn patch_applies_files_to_a_local_database() {
     let o = run(dir, &["patch", "--loc", "db", "p.rdfp"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
-        err(&o).starts_with("inserted 2 · deleted 0 · commit 1"),
+        err(&o).starts_with("db @ main · inserted 2 · deleted 0 · commit 1"),
         "{}",
         err(&o)
     );
@@ -49,12 +49,12 @@ fn patch_applies_files_to_a_local_database() {
     );
     assert!(o.status.success(), "{}", err(&o));
     assert!(
-        err(&o).contains("j.trp: inserted 10 · deleted 1 · commit 2"),
+        err(&o).contains("j.trp: db @ main · inserted 10 · deleted 1 · commit 2"),
         "{}",
         err(&o)
     );
     assert!(
-        err(&o).contains("d.rdfp: inserted 0 · deleted 1 · commit 3"),
+        err(&o).contains("d.rdfp: db @ main · inserted 0 · deleted 1 · commit 3"),
         "{}",
         err(&o)
     );
@@ -136,7 +136,7 @@ fn patch_through_a_server() {
     let _ = child.wait();
     assert!(o.status.success(), "{}", err(&o));
     assert!(
-        err(&o).starts_with("inserted 2 · deleted 0 · commit 1"),
+        err(&o).contains("/ds @ main · inserted 2 · deleted 0 · commit 1"),
         "{}",
         err(&o)
     );

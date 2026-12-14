@@ -10,7 +10,7 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 pub struct QuotaArgs {
     /// Database directory
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// Give the dataset this quota, in MiB of its directory on disk (0: unlimited)
     #[arg(long, value_name = "MIB", conflicts_with = "default")]

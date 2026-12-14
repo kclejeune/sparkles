@@ -314,7 +314,8 @@ fn device_login_status_tokens_and_logout() {
         .args(["load", "--server", &s.url, "--dataset", "wiki"])
         .arg(&gz));
     assert!(l.status.success(), "{}", stderr(&l));
-    assert!(stdout(&l).contains("loaded 3 quads"), "{}", stdout(&l));
+    assert!(stdout(&l).is_empty());
+    assert!(stderr(&l).contains("loaded 3 quads"), "{}", stderr(&l));
     let bad = run(sparkles(s.home.path()).env("SPARKLES_TOKEN", "bad").args([
         "query",
         "--server",

@@ -67,28 +67,21 @@ impl Db {
 
 /// Open the database `loc` and choose the global `--branch` in it.
 pub fn open_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
-    select_branch(Store::open(loc, opts)?, false)
+    open_existing_db(loc, opts)
 }
 
 /// Open the database `loc` and select any named global `--branch` without
 /// creating missing branch storage.
 pub(crate) fn open_query_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
-    select_branch(Store::open(loc, opts)?, true)
+    open_existing_db(loc, opts)
 }
 
 /// Recover an existing family and the selected member under their writer locks.
 pub(crate) fn open_existing_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
-    select_branch(Store::open_existing(loc, opts, None)?, true)
-}
-
-fn select_branch(main: Store, existing_only: bool) -> Result<Db> {
+    let main = Store::open_existing(loc, opts, None)?;
     let branch = match branch() {
         Some(name) => {
-            let selected = if existing_only {
-                main.branch_existing(name)?
-            } else {
-                main.branch(name)?
-            };
+            let selected = main.branch_existing(name)?;
             Some(selected.shared().expect("a named branch has its own store"))
         }
         None => None,
@@ -109,21 +102,12 @@ pub fn branch_dir(loc: &Path, name: &str) -> Result<PathBuf> {
     Ok(loc.join(sparkles::store::BRANCHES_DIR).join(id))
 }
 
-/// A dataset name with the global `--branch`, in the path form (`ds@branch`) that
-/// every dataset endpoint of a server takes.
-pub fn remote_name(ds: &str) -> String {
-    match branch() {
-        Some(b) => format!("{ds}@{b}"),
-        None => ds.to_string(),
-    }
-}
-
 // ------------------------------------------------------------------ branch ------
 
 #[derive(Args, Debug)]
 pub struct Target {
     /// Database directory
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// A server to ask instead of a local database (with --dataset)
     #[arg(long, env = "SPARKLES_SERVER")]
@@ -278,7 +262,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         }
         BranchCmd::List { target, format } => {
             let list = match &target.loc {
-                Some(loc) => match Store::open(loc, opts) {
+                Some(loc) => match Store::open_existing(loc, opts, None) {
                     Ok(s) => s.branches()?.iter().map(branch_json).collect(),
                     // held by a server: read the files
                     Err(sparkles::Error::Locked { .. }) => offline_list(loc)?,
@@ -301,7 +285,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         } => {
             let b = match &target.loc {
                 Some(loc) => {
-                    let s = Store::open(loc, opts)?;
+                    let s = Store::open_existing(loc, opts, None)?;
                     let o = BranchOptions {
                         from: from.unwrap_or_else(|| MAIN.to_string()),
                         at: at.as_deref().unwrap_or("head").parse()?,
@@ -358,7 +342,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         } => {
             let b = match &target.loc {
                 Some(loc) => {
-                    let s = Store::open(loc, opts)?;
+                    let s = Store::open_existing(loc, opts, None)?;
                     branch_json(&s.branch_info(&name)?)
                 }
                 None => remote_get(&target, &format!("/{name}"))?,
@@ -379,7 +363,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         } => {
             match &target.loc {
                 Some(loc) => {
-                    let store = Store::open(loc, opts)?;
+                    let store = Store::open_existing(loc, opts, None)?;
                     store.delete_branch_with(
                         &name,
                         &sparkles::branch::DeleteOptions {
@@ -427,7 +411,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
             let set = clear || !predicates.is_empty();
             let list: Vec<String> = match &target.loc {
                 Some(loc) => {
-                    let s = Store::open(loc, opts)?;
+                    let s = Store::open_existing(loc, opts, None)?;
                     let ps = if set {
                         let ps = predicates
                             .iter()
@@ -476,7 +460,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         } => {
             match &target.loc {
                 Some(loc) => {
-                    Store::open(loc, opts)?.rename_branch(&name, &new_name)?;
+                    Store::open_existing(loc, opts, None)?.rename_branch(&name, &new_name)?;
                 }
                 None => {
                     let j = remote_send(
@@ -499,7 +483,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
         BranchCmd::Protect { target, name, off } => {
             match &target.loc {
                 Some(loc) => {
-                    Store::open(loc, opts)?.set_branch_protected(&name, !off)?;
+                    Store::open_existing(loc, opts, None)?.set_branch_protected(&name, !off)?;
                 }
                 None => {
                     remote_send(
@@ -527,7 +511,7 @@ fn relink_local(
 ) -> Result<sparkles::store::CompactReport> {
     relink_controlled(move |control| {
         control.check()?;
-        let dataset = sparkles::Dataset::from_store(Store::open(&loc, opts)?);
+        let dataset = sparkles::Dataset::from_store(Store::open_existing(&loc, opts, None)?);
         Ok(dataset.relink_branch_with(&name, &Default::default(), &control)?)
     })
 }
@@ -969,7 +953,7 @@ fn conflicts_json(c: &ConflictReport) -> J {
 }
 
 fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -> Result<Out> {
-    let s = Store::open(loc, opts)?;
+    let s = Store::open_existing(loc, opts, None)?;
     // The merge gate reads the dataset's stored queries, which live at the owner's root
     // whatever the target, as on a server. Core prefers the gate of the store the merge
     // runs on, so the gate goes there, with the catalog opened before the merge takes a
@@ -1425,7 +1409,7 @@ fn local_pick(
     res: Option<&J>,
     opts: StoreOptions,
 ) -> Result<Out> {
-    let s = Store::open(loc, opts)?;
+    let s = Store::open_existing(loc, opts, None)?;
     // the branch's write-time validation, as for any write
     if branch == MAIN {
         crate::write_validation::install(&s)?;

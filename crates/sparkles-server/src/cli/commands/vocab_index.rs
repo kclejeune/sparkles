@@ -11,7 +11,7 @@ pub struct VocabIndexArgs {
 }
 
 pub fn run(args: VocabIndexArgs, opts: StoreOptions) -> Result<()> {
-    let store = Store::open(&args.loc, opts)?;
+    let store = Store::open_existing(&args.loc, opts, None)?;
     match store.add_numeric_column()? {
         Some(0) => println!("the vocabulary holds no numeric literals, no vocab.num"),
         Some(n) => println!("wrote vocab.num ({n} values)"),

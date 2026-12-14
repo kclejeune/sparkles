@@ -82,7 +82,7 @@ fn ordinary_local_update_keeps_its_stderr_receipt() {
     let stderr = expect(&output, 0);
     assert!(output.stdout.is_empty());
     let millis = stderr
-        .strip_prefix("inserted 1 · deleted 0 · commit 1 · ")
+        .strip_prefix("db @ main · inserted 1 · deleted 0 · commit 1 · ")
         .and_then(|line| line.strip_suffix(" ms\n"))
         .unwrap_or_else(|| panic!("{stderr}"));
     assert!(millis.parse::<f64>().unwrap() >= 0.0);
@@ -109,7 +109,7 @@ fn ordinary_remote_update_keeps_its_wire_and_output_contract() {
             INSERT,
         ],
     );
-    assert_eq!(expect(&output, 0), "");
+    assert!(expect(&output, 0).contains("/ds @ review"));
     assert_eq!(output.stdout, format!("{body}\n").as_bytes());
     assert!(ambient.finish().is_empty());
     let requests = selected.finish();

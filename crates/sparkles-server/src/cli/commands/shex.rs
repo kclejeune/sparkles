@@ -220,6 +220,13 @@ mod enabled {
     }
 
     pub(super) fn validate(a: ValidateArgs, opts: StoreOptions) -> Result<()> {
+        crate::cli::common::single_stdin(
+            a.data
+                .iter()
+                .chain([&a.schema])
+                .chain(&a.map)
+                .chain(&a.externs),
+        )?;
         let schema = read_schema(&a.schema, None, a.schema_format.as_deref());
         let externs = a.externs.as_deref().map(|x| read_schema(x, None, None));
         // imports: relative IRIs against the schema's directory, any readable file, and
@@ -315,6 +322,7 @@ mod enabled {
     }
 
     pub(super) fn parse(a: ParseArgs) -> Result<()> {
+        crate::cli::common::single_stdin(&a.files)?;
         let mut out = std::io::stdout().lock();
         let several = a.files.len() > 1;
         for f in &a.files {

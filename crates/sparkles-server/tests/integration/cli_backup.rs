@@ -716,7 +716,11 @@ fn the_legacy_dump_is_unchanged() {
     let out = dir.path().join("out");
     let o = run(&["backup", "--loc", &db, "--out", out.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert!(stderr(&o).contains("backup written to"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("N-Quads archive written to"),
+        "{}",
+        stderr(&o)
+    );
     let files: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
     assert_eq!(files.len(), 1);
     // zstd by default

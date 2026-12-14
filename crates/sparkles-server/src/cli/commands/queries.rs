@@ -240,10 +240,9 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
         } => {
             let def: Definition = match json {
                 Some(f) => {
-                    let mut j: Value = serde_json::from_slice(
-                        &std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?,
-                    )
-                    .with_context(|| format!("{}: not JSON", f.display()))?;
+                    let mut j: Value =
+                        serde_json::from_slice(crate::cli::common::read_text(&f)?.as_bytes())
+                            .with_context(|| format!("{}: not JSON", f.display()))?;
                     if let Some(o) = j.as_object_mut() {
                         for k in ["name", "dataset", "version", "message"] {
                             o.remove(k);
@@ -264,7 +263,7 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                 }
                 None => {
                     let f = query.context("--query or --json is required")?;
-                    let text = std::fs::read_to_string(&f)
+                    let text = crate::cli::common::read_text(&f)
                         .with_context(|| format!("reading {}", f.display()))?;
                     Definition {
                         query: text,
@@ -410,9 +409,7 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
 /// The catalog of `loc`, read without the database's lock, so that `list`, `get` and
 /// `versions` work beside a server that has the database open.
 fn open_catalog(loc: &Path) -> Result<Catalog> {
-    if !loc.is_dir() {
-        bail!("{} is not a database directory", loc.display());
-    }
+    crate::cli::common::require_database(loc)?;
     Ok(Catalog::open(Some(loc))?)
 }
 
@@ -420,7 +417,7 @@ fn open_catalog(loc: &Path) -> Result<Catalog> {
 /// which keeps a server from changing the catalog meanwhile. A `queries.json` that
 /// cannot be read is an error, as it is for the commands that only read it.
 fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::Dataset> {
-    let ds = sparkles::Dataset::open_with(loc, opts)?;
+    let ds = crate::cli::common::open_dataset(loc, opts)?;
     if let Some(e) = ds.queries().error() {
         bail!("{e}");
     }

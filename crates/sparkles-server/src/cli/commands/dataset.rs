@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 pub struct Target {
     /// A stopped server's data directory (takes its catalog lock)
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     data_dir: Option<PathBuf>,
     /// Manage a running server instead
     #[arg(long, env = "SPARKLES_SERVER")]

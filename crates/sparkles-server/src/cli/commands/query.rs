@@ -26,7 +26,7 @@ pub struct QueryArgs {
     #[arg(long)]
     pub data: Vec<PathBuf>,
     /// File containing the query
-    #[arg(long)]
+    #[arg(long, visible_alias = "file", conflicts_with = "text")]
     pub query: Option<PathBuf>,
     /// Output format: text, json, xml, csv, tsv, sparkles (graphs: ttl, nt, nq, trig, jsonld,
     /// rdfxml, trix, rt, rpb, rj)
@@ -161,7 +161,7 @@ pub fn run(
         }),
     )?;
     let read_query = || match (query, text) {
-        (Some(f), _) => Ok(std::fs::read_to_string(f)?),
+        (Some(f), _) => crate::cli::common::read_text(&f),
         (None, Some(t)) => Ok(t),
         _ => bail!("no query given"),
     };
@@ -330,19 +330,7 @@ pub fn run(
                             .context("unknown result format")?;
                             results::write_solutions(result, format, &mut out, None)?;
                         }
-                        _ => {
-                            if let Some(format) = if fmt == "text" {
-                                Some(oxrdfio::RdfFormat::Turtle)
-                            } else {
-                                results::rdf_format_from_name(&fmt)
-                            } {
-                                results::write_graph(result, format, &store.prefixes(), &mut out)?;
-                            } else {
-                                let format = http::jena_formats::JenaFormat::from_name(&fmt)
-                                    .context("unknown RDF format")?;
-                                results::write_jena_graph(result, format, &mut out)?;
-                            }
-                        }
+                        _ => write_graph(result, &fmt, store, &mut out)?,
                     }
                 }
                 QueryExecution::Select(c) => {
@@ -363,11 +351,7 @@ pub fn run(
                     results::write_cursor_graph_native_json(c, &mut out, None, None)?;
                 }
                 QueryExecution::Graph(c) => {
-                    let format = if fmt == "text" {
-                        Some(oxrdfio::RdfFormat::Turtle)
-                    } else {
-                        results::rdf_format_from_name(&fmt)
-                    };
+                    let format = graph_syntax(&fmt);
                     if let Some(format) = format {
                         let prefixes = store.prefixes().into_iter().collect::<Vec<_>>();
                         sparkles::sparql::cursor::graph::write_cursor_graph(
@@ -383,6 +367,7 @@ pub fn run(
             if solutions {
                 writeln!(out)?;
             }
+            out.flush()?;
             if time {
                 let stats = cursor.stats();
                 eprintln!(
@@ -416,34 +401,41 @@ pub fn run(
             results::write_solutions(&r, f, &mut out, None)?;
             writeln!(out)?;
         }
-        _ => {
-            let f = if fmt == "text" {
-                Some(oxrdfio::RdfFormat::Turtle)
-            } else {
-                results::rdf_format_from_name(&fmt)
-            };
-            // Jena's TriX, RDF Thrift, RDF Protobuf and RDF/JSON
-            let jena = f
-                .is_none()
-                .then(|| http::jena_formats::JenaFormat::from_name(&fmt))
-                .flatten();
-            match jena {
-                Some(j) => results::write_jena_graph(&r, j, &mut out)?,
-                None => results::write_graph(
-                    &r,
-                    f.context("unknown RDF format")?,
-                    &store.prefixes(),
-                    &mut out,
-                )?,
-            }
-        }
+        _ => write_graph(&r, &fmt, store, &mut out)?,
     }
+    out.flush()?;
     if time {
         eprintln!(
             "\nparse {:.2} ms · plan {:.2} ms · exec {:.2} ms · total {:.2} ms",
             r.timing.parse_ms, r.timing.plan_ms, r.timing.exec_ms, r.timing.total_ms
         );
         print_plan_stderr(r.plan());
+    }
+    Ok(())
+}
+
+fn graph_syntax(name: &str) -> Option<oxrdfio::RdfFormat> {
+    results::rdf_format_from_name(match name {
+        "text" => "turtle",
+        "json" => "jsonld",
+        "xml" => "rdfxml",
+        other => other,
+    })
+}
+
+fn write_graph(
+    r: &sparkles::sparql::QueryResult,
+    fmt: &str,
+    store: &Store,
+    out: &mut impl Write,
+) -> Result<()> {
+    if SolutionsFormat::from_name(fmt) == Some(SolutionsFormat::Sparkles) {
+        results::write_native_json(r, out, None, None)?;
+    } else if let Some(f) = graph_syntax(fmt) {
+        results::write_graph(r, f, &store.prefixes(), out)?;
+    } else {
+        let j = http::jena_formats::JenaFormat::from_name(fmt).context("unknown RDF format")?;
+        results::write_jena_graph(r, j, out)?;
     }
     Ok(())
 }

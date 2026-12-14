@@ -40,7 +40,7 @@ impl<'a> Selectors<'a> {
                 return Err(usage(
                     "update",
                     ErrorKind::ArgumentConflict,
-                    "give either --loc PATH or --server URL --dataset NAME.                      --server, --dataset and --insecure-http cannot be used with --loc",
+                    "give either --loc PATH or --server URL --dataset NAME. --server, --dataset and --insecure-http cannot be used with --loc",
                 ));
             }
             if dry_run && commit_digests {
@@ -53,11 +53,11 @@ impl<'a> Selectors<'a> {
             return Ok(Target::Local(loc.to_owned()));
         }
 
-        if dry_run {
+        if commit_digests {
             return Err(usage(
                 "update",
                 ErrorKind::ArgumentConflict,
-                "--dry-run requires an existing local database. Use sparkles update --loc PATH --dry-run UPDATE",
+                "--commit-digests requires --loc",
             ));
         }
         let server = self.server_with("update", ambient)?.ok_or_else(|| {
@@ -158,7 +158,24 @@ fn non_main_branch(branch: Option<&str>) -> Option<&str> {
     branch.filter(|branch| *branch != sparkles::branch::MAIN)
 }
 
-fn qualified_dataset(dataset: &str, branch: Option<&str>, command: &str) -> Result<String> {
+pub(crate) fn qualified_dataset(
+    dataset: &str,
+    branch: Option<&str>,
+    command: &str,
+) -> Result<String> {
+    let (name, qualified) = dataset
+        .split_once('@')
+        .map_or((dataset, None), |(n, b)| (n, Some(b)));
+    if name.trim().is_empty() || matches!(name, "." | "..") || name.contains('/') {
+        bail!("invalid --dataset name");
+    }
+    if qualified
+        .into_iter()
+        .chain(branch)
+        .any(|b| !sparkles::branch::valid_name(b))
+    {
+        bail!("invalid branch name");
+    }
     match (dataset.split_once('@'), non_main_branch(branch)) {
         (Some((_, qualified)), Some(branch)) if qualified != branch => Err(usage(
             command,
@@ -276,6 +293,97 @@ impl RemoteQueryFlags {
             ));
         }
         Ok(())
+    }
+}
+
+/// Mixed commands inherit the server from the environment. Only explicit
+/// selectors compete with a local target. Check the source before deriving
+/// typed arguments, including options inherited by nested commands.
+pub(crate) struct CheckTargets;
+
+impl clap::Args for CheckTargets {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd
+    }
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        cmd
+    }
+}
+
+impl clap::FromArgMatches for CheckTargets {
+    fn from_arg_matches(root: &clap::ArgMatches) -> clap::error::Result<Self> {
+        use clap::parser::ValueSource::CommandLine;
+        let Some((name, mut args)) = root.subcommand() else {
+            return Ok(Self);
+        };
+        if !matches!(
+            name,
+            "load"
+                | "patch"
+                | "dump"
+                | "dataset"
+                | "branch"
+                | "index"
+                | "vector"
+                | "memory"
+                | "graphrag"
+                | "views"
+                | "describe-settings"
+                | "quota"
+                | "compaction"
+                | "ontology"
+                | "merge"
+                | "revert"
+                | "cherry-pick"
+        ) {
+            return Ok(Self);
+        }
+        while let Some((_, child)) = args.subcommand() {
+            args = child;
+        }
+        let explicit = |id| {
+            args.try_contains_id(id).unwrap_or(false) && args.value_source(id) == Some(CommandLine)
+        };
+        let local = match name {
+            "dataset" => "data_dir",
+            "ontology" if explicit("file") => "file",
+            _ => "loc",
+        };
+        let local_label = matches!(name, "memory" | "graphrag");
+        if !local_label
+            && !args.try_contains_id("server").unwrap_or(false)
+            && (explicit("dataset") || explicit("insecure_http"))
+            && !explicit(local)
+        {
+            return Err(clap::Error::raw(
+                ErrorKind::MissingRequiredArgument,
+                "--dataset and --insecure-http require --server",
+            ));
+        }
+        if explicit(local) {
+            for (id, flag) in [
+                ("server", "--server"),
+                ("insecure_http", "--insecure-http"),
+                ("dataset", "--dataset"),
+                ("if_reachable", "--if-reachable"),
+            ] {
+                if explicit(id) && !(local_label && id == "dataset") {
+                    return Err(clap::Error::raw(
+                        ErrorKind::ArgumentConflict,
+                        format!("--{} conflicts with {flag}", local.replace('_', "-")),
+                    ));
+                }
+            }
+            if local_label && let Some(loc) = args.get_one::<std::path::PathBuf>("loc") {
+                super::common::require_database(loc)
+                    .map_err(|e| clap::Error::raw(ErrorKind::ValueValidation, e.to_string()))?;
+            }
+        }
+        Ok(Self)
+    }
+
+    fn update_from_arg_matches(&mut self, args: &clap::ArgMatches) -> clap::error::Result<()> {
+        Self::from_arg_matches(args).map(drop)
     }
 }
 

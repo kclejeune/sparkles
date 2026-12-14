@@ -88,6 +88,16 @@ pub fn run(
         dataset,
         insecure_http,
     } = args;
+    if files.is_empty() && csv.mapping.is_none() {
+        bail!("no files given");
+    }
+    if loc.is_none() && (csv.lookup || no_validate) {
+        bail!("--lookup and --no-validate require --loc");
+    }
+    let remote_target = loc
+        .is_none()
+        .then(|| remote_dataset("load", server.as_deref(), dataset.as_deref()))
+        .transpose()?;
     let explicit = match compression.as_str() {
         "auto" => None,
         c => Some(sparkles::codec::Codec::parse(c)?),
@@ -99,7 +109,11 @@ pub fn run(
         .flatten();
     // a template with --lookup reads the database's head before the load
     let early = match (&loc, csv.lookup) {
-        (Some(loc), true) => Some(open_for_write(loc, opts.clone(), no_validate)?),
+        (Some(loc), true) => Some(crate::cli::common::open_local_write(
+            opts.clone(),
+            no_validate,
+            |opts| super::branch::open_existing_db(loc, opts),
+        )?),
         _ => None,
     };
     let lookup = early.as_ref().map(|db| {
@@ -125,6 +139,7 @@ pub fn run(
         .map(|((f, name), &converted)| -> Result<Source> {
             let mut s = Source::from_path(f, g.clone())?;
             s.name = name.clone();
+            s.triples_only = g.is_some();
             // Table conversion writes plain RDF, even when the original inputs
             // require an explicit codec.
             s.compression = if converted {
@@ -146,6 +161,9 @@ pub fn run(
             Ok(s)
         })
         .collect::<Result<Vec<_>>>()?;
+    if sources.is_empty() {
+        bail!("no files given");
+    }
     if check {
         tools::convert::precheck(&sources, strict)?;
     }
@@ -161,7 +179,7 @@ pub fn run(
         if lenient {
             bail!("--lenient applies to a local database (--loc) only");
         }
-        let ds = remote_dataset(server.as_deref(), dataset.as_deref())?;
+        let ds = remote_target.expect("a remote target without --loc");
         #[cfg(feature = "auth")]
         return remote::client::load_sources(
             server.as_deref(),
@@ -173,9 +191,6 @@ pub fn run(
         #[cfg(not(feature = "auth"))]
         return no_remote(&ds, insecure_http);
     };
-    if files.is_empty() {
-        bail!("no files given");
-    }
     let store = match early {
         Some(db) => db,
         None => open_for_write(&loc, opts, no_validate)?,
@@ -192,7 +207,9 @@ pub fn run(
     let after = store.snapshot().len();
     let secs = t.elapsed().as_secs_f64();
     eprintln!(
-        "loaded {added} quads from {input} input quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
+        "{} @ {} · loaded {added} quads from {input} input quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
+        loc.display(),
+        store.branch_name(),
         secs,
         input as f64 / secs.max(1e-9),
         r.commit.seq,

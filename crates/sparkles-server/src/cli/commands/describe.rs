@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[derive(Args, Debug)]
 pub struct DescribeArgs {
     /// Database directory
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// Set an option: mode (cbd, scbd or outgoing), labels, reifiers, maxTriples or
     /// maxDepth (repeatable; a limit of 0 removes it)

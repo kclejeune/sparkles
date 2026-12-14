@@ -318,7 +318,7 @@ pub enum OntologyCmd {
 #[derive(Args, Debug, Clone)]
 pub struct Target {
     /// Database directory
-    #[arg(long, conflicts_with = "server")]
+    #[arg(long)]
     pub loc: Option<PathBuf>,
     /// A server to ask instead of a local database (with --dataset)
     #[arg(long, env = "SPARKLES_SERVER")]
@@ -673,7 +673,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 assertions: !no_assertions,
                 max_violations: max_violations.max(1),
             };
-            let loc = if file.is_some() && at.server.is_none() {
+            let loc = if file.is_some() {
                 at.loc.as_deref()
             } else {
                 local(&at)?
@@ -682,9 +682,6 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 (Some(f), Some(_)) => {
                     not_a_chain(&f)?;
                     bail!("check a FILE or a database (--loc), not both")
-                }
-                (Some(_), None) if at.server.is_some() => {
-                    bail!("check a FILE or a dataset on --server, not both")
                 }
                 (Some(f), None) => check_file(&f, &read, &check)?,
                 (None, Some(loc)) => {
@@ -799,7 +796,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 limit: MAX_LIMIT,
                 offset: 0,
             };
-            let loc = if file.is_some() && at.server.is_none() {
+            let loc = if file.is_some() {
                 at.loc.as_deref()
             } else {
                 local(&at)?
@@ -825,9 +822,6 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 (Some(f), Some(_)) => {
                     not_a_chain(&f)?;
                     bail!("classify a FILE or a database (--loc), not both")
-                }
-                (Some(_), None) if at.server.is_some() => {
-                    bail!("classify a FILE or a dataset on --server, not both")
                 }
                 (Some(_), None) if c.target.is_some() => {
                     bail!("--target writes to a database: name --loc or --server, not a FILE")

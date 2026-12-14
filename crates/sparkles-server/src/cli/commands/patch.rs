@@ -56,6 +56,7 @@ fn summary(o: &sparkles::store::PatchOutcome, ms: f64) -> String {
 }
 
 pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
+    crate::cli::common::single_stdin(&a.files)?;
     let message = a
         .message
         .as_deref()
@@ -63,7 +64,8 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
         .transpose()?
         .flatten();
     let Some(loc) = a.loc else {
-        let ds = crate::cli::common::remote_dataset(a.server.as_deref(), a.dataset.as_deref())?;
+        let ds =
+            crate::cli::common::remote_dataset("patch", a.server.as_deref(), a.dataset.as_deref())?;
         #[cfg(feature = "auth")]
         return crate::remote::client::patch(
             a.server.as_deref(),
@@ -91,7 +93,12 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
             },
         );
         let o = o.map_err(|e| anyhow::anyhow!("{}: {e}", name(path)))?;
-        let line = summary(&o, t0.elapsed().as_secs_f64() * 1000.0);
+        let line = format!(
+            "{} @ {} · {}",
+            loc.display(),
+            store.branch_name(),
+            summary(&o, t0.elapsed().as_secs_f64() * 1000.0)
+        );
         if many {
             eprintln!("{}: {line}", name(path));
         } else {

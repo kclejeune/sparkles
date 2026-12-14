@@ -15,7 +15,7 @@ pub struct ViewsArgs {
     #[command(subcommand)]
     pub cmd: ViewsCmd,
     /// Database directory
-    #[arg(long, global = true, conflicts_with = "server")]
+    #[arg(long, global = true)]
     pub loc: Option<PathBuf>,
     /// text or json
     #[arg(long, global = true, default_value = "text")]
@@ -44,7 +44,12 @@ pub enum ViewsCmd {
         /// The query (or use --query-file or --def)
         query: Option<String>,
         /// A file holding the query
-        #[arg(long, value_name = "FILE")]
+        #[arg(
+            long,
+            visible_alias = "file",
+            value_name = "FILE",
+            conflicts_with = "query"
+        )]
         query_file: Option<PathBuf>,
         /// A file holding the view's JSON definition
         #[arg(long, value_name = "FILE", conflicts_with_all = ["query", "query_file"])]
@@ -64,7 +69,12 @@ pub enum ViewsCmd {
     Explain {
         /// The query (or use --query-file)
         query: Option<String>,
-        #[arg(long, value_name = "FILE")]
+        #[arg(
+            long,
+            visible_alias = "file",
+            value_name = "FILE",
+            conflicts_with = "query"
+        )]
         query_file: Option<PathBuf>,
     },
 }
@@ -72,7 +82,7 @@ pub enum ViewsCmd {
 fn query_text(q: &Option<String>, f: &Option<PathBuf>) -> Result<String> {
     match (q, f) {
         (Some(q), _) => Ok(q.clone()),
-        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.display().to_string()),
+        (None, Some(f)) => crate::cli::common::read_text(f),
         (None, None) => bail!("give the query, or --query-file FILE"),
     }
 }
@@ -89,7 +99,7 @@ fn definition(cmd: &ViewsCmd) -> Result<Option<ViewDef>> {
         return Ok(None);
     };
     let mut d: ViewDef = match def {
-        Some(f) => serde_json::from_slice(&std::fs::read(f)?)
+        Some(f) => serde_json::from_str(&crate::cli::common::read_text(f)?)
             .with_context(|| format!("{}: not a view definition", f.display()))?,
         None => ViewDef::table(query_text(query, query_file)?),
     };

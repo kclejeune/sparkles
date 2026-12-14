@@ -125,13 +125,7 @@ impl EmbedRun {
 
 /// `sparkles vector …` on a local database (`--loc`).
 fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Result<()> {
-    // only create with --dim makes a database where there is none; without it the
-    // dimension comes from the database's vectors
-    let ds = if matches!(action, Action::Create { dim: Some(_), .. }) {
-        sparkles::Dataset::open_with(loc, opts)?
-    } else {
-        crate::cli::common::open_dataset(loc, opts)?
-    };
+    let ds = crate::cli::common::open_dataset(loc, opts)?;
     let vector = ds.indexes().vector();
     match action {
         Action::Create {
@@ -311,7 +305,7 @@ struct CreateArgs {
     #[arg(long)]
     exact_threshold: Option<usize>,
     /// Pack the vectors without an HNSW graph (exact search only)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["m", "ef_search", "ef_construction"])]
     no_hnsw: bool,
     /// Compute the vectors with this OpenAI-compatible embeddings endpoint (e.g.
     /// http://127.0.0.1:11434/v1/embeddings for Ollama)
@@ -330,7 +324,7 @@ struct CreateArgs {
     #[arg(long, value_name = "IRI")]
     embed_class: Vec<String>,
     /// A SELECT query binding ?s and ?text (and optionally ?g), instead of --embed-from
-    #[arg(long, value_name = "SPARQL")]
+    #[arg(long, value_name = "SPARQL", conflicts_with = "embed_from")]
     embed_query: Option<String>,
     /// The API key: the environment variable holding it (local use)
     #[arg(long, value_name = "VAR", group = "embed_key")]
@@ -356,7 +350,8 @@ impl CreateArgs {
                 let text = if c.trim_start().starts_with('{') {
                     c.clone()
                 } else {
-                    std::fs::read_to_string(c).with_context(|| format!("--embed-config {c}"))?
+                    crate::cli::common::read_text(c.as_ref())
+                        .with_context(|| format!("--embed-config {c}"))?
                 };
                 Some(serde_json::from_str(&text).context("--embed-config")?)
             }
@@ -367,6 +362,14 @@ impl CreateArgs {
             || !self.embed_from.is_empty()
             || self.embed_query.is_some();
         if e.is_none() && !any {
+            if !self.embed_lang.is_empty()
+                || !self.embed_class.is_empty()
+                || self.embed_api_key_env.is_some()
+                || self.embed_api_key_file.is_some()
+                || self.embed_secret.is_some()
+            {
+                bail!("embedding filters and credentials require an embedding configuration");
+            }
             return Ok(None);
         }
         let e = e.get_or_insert_with(|| EmbeddingConfig::new("", ""));

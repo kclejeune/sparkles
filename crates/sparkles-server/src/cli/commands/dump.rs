@@ -14,12 +14,17 @@ use oxrdfio::RdfFormat;
 use sparkles::codec::{Codec, FinishWrite};
 use sparkles::id::Id;
 use sparkles::store::StoreOptions;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(clap::Args)]
 pub struct DumpArgs {
     /// Database directory
-    #[arg(long, required_unless_present = "server", conflicts_with = "server")]
+    #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
     /// A past state: N, commit:N, time:<RFC 3339>, snapshot:NAME
     #[arg(long)]
@@ -30,12 +35,15 @@ pub struct DumpArgs {
     out: Option<PathBuf>,
     /// Output syntax: nq, trig, nt, ttl, jsonld, rdfxml, trix, rt (RDF Thrift), rpb (RDF
     /// Protobuf), rj (RDF/JSON), or a media type (default: from --out's extension, else
-    /// N-Quads). A triple syntax writes the default graph, or every graph with --merge.
+    /// N-Quads). A triple syntax requires --graph or --merge.
     #[arg(long, value_name = "LANG")]
     format: Option<String>,
     /// Write only this graph (repeatable): an IRI, or `default` for the default graph
     #[arg(long, value_name = "IRI")]
     graph: Vec<String>,
+    /// Maximum output bytes after compression. Exceeding this aborts publication.
+    #[arg(long)]
+    max_bytes: Option<u64>,
     /// Write the quads of named graphs into the default graph
     #[arg(long)]
     merge: bool,
@@ -76,6 +84,7 @@ struct Plan {
     syntax: Syntax,
     graphs: Vec<GraphSel>,
     merge: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Plan {
@@ -94,12 +103,16 @@ impl Plan {
                 graphs.push(g);
             }
         }
+        if !syntax.quads() && !a.merge && graphs.len() != 1 {
+            bail!("a triple syntax requires --graph default, one --graph IRI, or --merge");
+        }
         // the graphs named for a triple syntax are written as one graph
         let merge = a.merge || (!syntax.quads() && !graphs.is_empty());
         Ok(Plan {
             syntax,
             graphs,
             merge,
+            cancelled: Arc::default(),
         })
     }
 
@@ -109,19 +122,55 @@ impl Plan {
     }
 }
 
-pub fn run(a: DumpArgs, opts: StoreOptions) -> Result<()> {
+pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
+    if a.loc.is_none() {
+        a.dataset = Some(crate::cli::common::remote_dataset(
+            "dump",
+            a.server.as_deref(),
+            a.dataset.as_deref(),
+        )?);
+    }
     let plan = Plan::new(&a)?;
-    let local = a
-        .loc
-        .as_deref()
-        .map(|loc| open_local(loc, &a, &plan, opts))
-        .transpose()?;
     let codec = a.compress.codec(
         a.out
             .as_deref()
             .and_then(Codec::from_extension)
             .unwrap_or_default(),
     )?;
+    if a.out.is_none()
+        && std::io::stdout().is_terminal()
+        && (codec != Codec::None
+            || matches!(
+                plan.syntax,
+                Syntax::Jena(
+                    sparkles::jena_formats::JenaFormat::Thrift
+                        | sparkles::jena_formats::JenaFormat::Protobuf
+                )
+            ))
+    {
+        bail!("binary output requires --out or redirected stdout");
+    }
+    if let Some(path) = &a.out
+        && let Ok(metadata) = path.metadata()
+        && !metadata.is_file()
+    {
+        bail!("{} is not a regular output file", path.display());
+    }
+    let signals = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let cancelled = plan.cancelled.clone();
+    signals.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    });
+    let local = a
+        .loc
+        .as_deref()
+        .map(|loc| open_local(loc, &a, &plan, opts))
+        .transpose()?;
     // written through a temporary file that replaces the output when the dump is done
     let staged = match &a.out {
         Some(p) => Some(crate::tools::out_file::OutFile::create(
@@ -134,18 +183,113 @@ pub fn run(a: DumpArgs, opts: StoreOptions) -> Result<()> {
         Some(o) => Box::new(o.file()?),
         None => Box::new(std::io::stdout().lock()),
     };
+    let bytes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let sink = Destination {
+        failed: failed.clone(),
+        inner: sink,
+        bytes: bytes.clone(),
+        limit: a.max_bytes,
+        cancelled: plan.cancelled.clone(),
+    };
     let w = codec.writer(
         std::io::BufWriter::with_capacity(1 << 16, sink),
         a.compress.level(),
         a.compress.threads(),
     )?;
-    match local {
+    let result = match local {
         Some((store, snap)) => write_local(&store, &snap, &plan, w),
         None => remote(&a, &plan, w),
-    }?;
+    }
+    .and_then(|()| {
+        check_cancelled(&plan.cancelled)?;
+        // Some encoders can only report errors while finishing through
+        // their underlying writer. Never publish after such an error.
+        if failed.get() {
+            bail!("failed to finish export");
+        }
+        Ok(())
+    });
+    if staged.is_none() && bytes.get() > 0 {
+        result.with_context(|| format!("partial output on stdout ({} bytes)", bytes.get()))?;
+    } else {
+        result?;
+    }
     match staged {
         Some(o) => o.commit(),
         None => Ok(()),
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        // Interrupted is retryable by write_all.
+        return Err(std::io::Error::other("export cancelled"));
+    }
+    Ok(())
+}
+
+struct Destination<W> {
+    inner: W,
+    failed: std::rc::Rc<std::cell::Cell<bool>>,
+    bytes: std::rc::Rc<std::cell::Cell<u64>>,
+    limit: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<W: Write> Write for Destination<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        check_cancelled(&self.cancelled)?;
+        if self
+            .limit
+            .is_some_and(|limit| self.bytes.get().saturating_add(buf.len() as u64) > limit)
+        {
+            self.failed.set(true);
+            return Err(std::io::Error::other("export exceeds --max-bytes"));
+        }
+        let n = self
+            .inner
+            .write(buf)
+            .inspect_err(|_| self.failed.set(true))?;
+        if n == 0 && !buf.is_empty() {
+            self.failed.set(true);
+        }
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        check_cancelled(&self.cancelled)?;
+        self.inner.flush().inspect_err(|_| self.failed.set(true))
+    }
+}
+
+// RDF/JSON groups triples by subject and predicate before it writes.
+// Bound the input retained by that writer independently of compression.
+struct GraphWriter<'a> {
+    plan: &'a Plan,
+    inner: Output,
+    remaining: u64,
+}
+
+impl<'a> GraphWriter<'a> {
+    fn new(plan: &'a Plan, w: Box<dyn FinishWrite>) -> Self {
+        Self {
+            plan,
+            inner: Output::new(plan.syntax, w, plan.merge),
+            remaining: 64 << 20,
+        }
+    }
+
+    fn write(&mut self, quad: oxrdf::Quad) -> Result<()> {
+        check_cancelled(&self.plan.cancelled)?;
+        if self.plan.syntax == Syntax::Jena(sparkles::jena_formats::JenaFormat::RdfJson) {
+            self.remaining = self
+                .remaining
+                .checked_sub(sparkles::jena_formats::nquads_len(&quad))
+                .context("RDF/JSON input exceeds 64 MiB, use a streaming syntax")?;
+        }
+        self.inner.write(quad)
     }
 }
 
@@ -222,8 +366,8 @@ fn write_local(
         w.finish()?;
         return Ok(());
     }
-    let mut out = Output::new(plan.syntax, w, plan.merge);
-    out.start(store.prefixes());
+    let mut out = GraphWriter::new(plan, w);
+    out.inner.start(store.prefixes());
     let mut failed: Option<anyhow::Error> = None;
     let mut write = |k: &[Id; 4]| -> sparkles::Result<()> {
         if let Some(q) = snap.quad_to_terms(k)
@@ -260,7 +404,7 @@ fn write_local(
         return Err(e);
     }
     r?;
-    out.finish()
+    out.inner.finish()
 }
 
 #[cfg(feature = "auth")]
@@ -273,7 +417,8 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
         bail!("--license-catalog and --license-dataset require --loc");
     }
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
-    let path = format!("/{ds}/data");
+    let encoded = crate::cli::common::percent_encode(ds);
+    let path = format!("/{encoded}/data");
     let request = |method, query: &[(&str, String)], media: &str| {
         let mut request = r
             .req(method, &with_query(&path, query))
@@ -341,7 +486,7 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
     }
     let prefixes = r
         .check(
-            r.req(reqwest::Method::GET, &format!("/{ds}/prefixes"))
+            r.req(reqwest::Method::GET, &format!("/{encoded}/prefixes"))
                 .send(),
             Some(ds),
         )?
@@ -354,7 +499,7 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
                 .collect()
         })
         .unwrap_or_default();
-    let mut out = Output::new(plan.syntax, w, plan.merge);
+    let mut out = GraphWriter::new(plan, w);
     let selected = if plan.graphs.is_empty() && !plan.syntax.quads() && !plan.merge {
         &[GraphSel::Default][..]
     } else {
@@ -409,7 +554,7 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
             graphs.push((target, name));
         }
         a.license.check(blocked)?;
-        out.start(prefixes);
+        out.inner.start(prefixes);
         let mut logged = blocked;
         for (target, graph) in graphs {
             let response = get(&target, "application/n-triples")?;
@@ -424,16 +569,16 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
                 out.write(quad)?;
             }
         }
-        return out.finish();
+        return out.inner.finish();
     }
     let resp = get(&query, "application/n-quads")?;
     a.license.check(warned(&resp))?;
-    out.start(prefixes);
+    out.inner.start(prefixes);
     let reader = std::io::BufReader::with_capacity(1 << 16, resp);
     for q in oxrdfio::RdfParser::from_format(RdfFormat::NQuads).for_reader(reader) {
         out.write(q.context("reading the server's N-Quads")?)?;
     }
-    out.finish()
+    out.inner.finish()
 }
 
 /// `path?k=v&…`, the values percent-encoded (an empty value: the key alone).
@@ -516,8 +661,45 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_and_failed_writes_cannot_publish() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+        }
+        let mut output = Destination {
+            inner: Full,
+            failed: Default::default(),
+            bytes: Default::default(),
+            limit: None,
+            cancelled: Arc::default(),
+        };
+        output.cancelled.store(true, Ordering::Relaxed);
+        assert!(
+            output
+                .write_all(b"data")
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        output.cancelled.store(false, Ordering::Relaxed);
+        assert_eq!(
+            output.write_all(b"data").unwrap_err().kind(),
+            std::io::ErrorKind::StorageFull
+        );
+        assert!(output.failed.replace(false));
+        assert!(output.flush().is_err());
+        assert!(output.failed.get());
+        assert_eq!(output.bytes.get(), 0);
+    }
+
+    #[test]
     fn formats_from_the_flag_and_the_extension() {
-        let a = args(&["--loc", "x", "--out", "d.ttl.gz"]);
+        let a = args(&["--loc", "x", "--graph", "default", "--out", "d.ttl.gz"]);
         assert_eq!(
             Plan::new(&a).unwrap().syntax,
             Syntax::Rdf(RdfFormat::Turtle)
@@ -542,7 +724,7 @@ mod tests {
         let (_dir, loc) = db();
         let nq = dump(&loc, &[], "all.nq.zst");
         assert_eq!(nq.lines().count(), 3, "{nq}");
-        let ttl = dump(&loc, &[], "d.ttl");
+        let ttl = dump(&loc, &["--graph", "default"], "d.ttl");
         assert!(ttl.contains("@prefix ex: <http://e/>"), "{ttl}");
         assert!(ttl.contains("ex:a ex:p 1"), "{ttl}");
         assert!(!ttl.contains("ex:b"), "named graphs are left out: {ttl}");
@@ -562,11 +744,11 @@ mod tests {
         assert!(two.contains("<http://e/h>"), "{two}");
         let trig = dump(&loc, &[], "d.trig");
         assert!(trig.contains("ex:g {"), "{trig}");
-        let xml = dump(&loc, &[], "d.rdf");
+        let xml = dump(&loc, &["--graph", "default"], "d.rdf");
         assert!(xml.contains("xmlns:ex=\"http://e/\""), "{xml}");
         let trix = dump(&loc, &[], "d.trix");
         assert_eq!(trix.matches("<graph>").count(), 3, "{trix}");
-        let rj = dump(&loc, &[], "d.rj");
+        let rj = dump(&loc, &["--graph", "default"], "d.rj");
         assert!(rj.contains("\"http://e/a\""), "{rj}");
         let jsonld = dump(&loc, &[], "d.jsonld");
         assert!(jsonld.contains("http://e/g"), "{jsonld}");

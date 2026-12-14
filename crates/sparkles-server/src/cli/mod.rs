@@ -115,6 +115,40 @@ fn scoped(mut cmd: clap::Command) -> clap::Command {
     // changed afterwards. Building also runs the root's deferred help layout. The
     // changes map in place (`mut_args`, `mut_subcommands`), which keeps the lookup
     // tables that building made valid.
+    #[cfg(feature = "memory")]
+    {
+        cmd = cmd.mut_subcommand("memory", |c| {
+            c.mut_subcommand("query", |c| {
+                c.mut_arg("sparql", |a| {
+                    a.visible_alias("file").conflicts_with_all([
+                        "question",
+                        "try_harder",
+                        "preview",
+                        "reviewed_only",
+                    ])
+                })
+                .mut_arg("results", |a| a.requires("sparql"))
+            })
+            .mut_subcommand("assert", |c| {
+                c.mut_arg("file", |a| {
+                    // The memory client accepts a path. Keep stdin lazy until it
+                    // opens the input, after validating the complete command.
+                    #[cfg(unix)]
+                    let a = a.value_parser(clap::builder::TypedValueParser::map(
+                        clap::builder::PathBufValueParser::new(),
+                        |path| {
+                            if path.as_os_str() == "-" {
+                                PathBuf::from("/dev/stdin")
+                            } else {
+                                path
+                            }
+                        },
+                    ));
+                    a.conflicts_with_all(["facts", "retract", "graph", "source"])
+                })
+            })
+        });
+    }
     cmd.build();
     cmd.mut_args(|a| {
         if STORE_FLAGS.contains(&a.get_id().as_str()) {
@@ -176,6 +210,9 @@ fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
     about = "High-performance RDF/SPARQL database (Jena/Fuseki compatible)"
 )]
 pub(crate) struct Cli {
+    // Inspect argument origins before clap consumes the subcommand.
+    #[command(flatten)]
+    _targets: target::CheckTargets,
     /// Defaults for the cache sizes (and, with `serve`, the query memory limits): `default`
     /// or `small` for constrained hosts. A flag given on the command line overrides it.
     /// The `default` caches shrink, down to the `small` sizes, when they would take more

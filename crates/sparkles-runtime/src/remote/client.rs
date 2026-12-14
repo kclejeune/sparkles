@@ -303,7 +303,9 @@ pub fn accept_for(results: &str) -> Result<&'static str> {
         "trig" => "application/trig",
         "jsonld" => "application/ld+json",
         "rdfxml" => "application/rdf+xml",
-        other => bail!("unknown result format '{other}'"),
+        other => sparkles::jena_formats::JenaFormat::from_name(other)
+            .map(|format| format.media_type())
+            .with_context(|| format!("unknown result format '{other}'"))?,
     })
 }
 
@@ -356,7 +358,30 @@ pub fn query(
         writeln!(out, "{}", j["algebra"].as_str().unwrap_or_default())?;
         writeln!(out, "{}", serde_json::to_string_pretty(&j["plan"])?)?;
     } else {
-        resp.copy_to(&mut out)?;
+        let media = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        let permitted = accept.unwrap_or_default().split(',').any(|item| {
+            let offer = item.split(';').next().unwrap_or_default().trim();
+            offer.eq_ignore_ascii_case(media)
+                || matches!(
+                    (offer, media),
+                    ("application/sparql-results+json", "application/json")
+                        | (
+                            "application/sparql-results+xml",
+                            "application/xml" | "text/xml"
+                        )
+                )
+        });
+        if !permitted {
+            bail!("unexpected result media type {media:?}");
+        }
+        resp.copy_to(&mut out)
+            .context("query interrupted, stdout may contain partial output")?;
     }
     out.flush()?;
     Ok(())
@@ -413,12 +438,13 @@ pub fn update(
         with_message(req, message).body(update.to_string()).send(),
         Some(dataset),
     )?;
+    let (name, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
+    eprintln!("{} /{name} @ {branch}", r.base);
     println!("{}", resp.text()?);
     Ok(())
 }
 
-/// `sparkles load --server URL --dataset DS FILES…`: each file streamed to the Graph
-/// Store endpoint (`.gz` decompressed on the way).
+/// `sparkles load --server URL --dataset DS FILES…`: stream prepared documents to the selected dataset.
 pub fn load(
     server: Option<&str>,
     insecure: bool,
@@ -435,86 +461,9 @@ pub fn load(
     load_sources(server, insecure, dataset, &sources, message)
 }
 
-/// Send prepared file sources with their selected codec and target graph.
-pub fn load_sources(
-    server: Option<&str>,
-    insecure: bool,
-    dataset: &str,
-    sources: &[sparkles::io::Source],
-    message: Option<&str>,
-) -> Result<()> {
-    if sources.is_empty() {
-        bail!("no files given");
-    }
-    let r = Remote::open(server, insecure)?;
-    for src in sources {
-        let sparkles::io::SourceData::File(f) = &src.data else {
-            bail!("{}: remote load requires a file", src.name);
-        };
-        let format = src
-            .format
-            .rdf()
-            .with_context(|| format!("{}: unknown RDF format", src.name))?;
-        let codec = src.codec()?;
-        let quads = matches!(
-            format,
-            oxrdfio::RdfFormat::NQuads | oxrdfio::RdfFormat::TriG
-        );
-        let target = match src.graph.as_ref().map(|g| g.as_str()) {
-            Some(g) => format!(
-                "graph={}",
-                percent_encoding::utf8_percent_encode(g, percent_encoding::NON_ALPHANUMERIC)
-            ),
-            None if quads => String::new(),
-            None => "default".into(),
-        };
-        let path = format!(
-            "/{}/data{}{target}",
-            ds_path(dataset),
-            if target.is_empty() { "" } else { "?" }
-        );
-        let file = std::fs::File::open(f).with_context(|| format!("opening {}", f.display()))?;
-        // gzip, zstd and brotli travel compressed (`Content-Encoding`); LZ4 has no HTTP
-        // encoding and is decompressed here
-        let (body, encoding) = match codec.content_encoding() {
-            Some(e) => (reqwest::blocking::Body::new(file), Some(e)),
-            None if codec == sparkles::codec::Codec::None => {
-                (reqwest::blocking::Body::new(file), None)
-            }
-            None => {
-                let mut tmp = tempfile::tempfile()?;
-                std::io::copy(&mut codec.reader(file, None)?, &mut tmp)?;
-                std::io::Seek::rewind(&mut tmp)?;
-                (reqwest::blocking::Body::new(tmp), None)
-            }
-        };
-        let mut req = with_message(r.req(Method::POST, &path), message);
-        if let Some(e) = encoding {
-            req = req.header("content-encoding", e);
-        }
-        let resp = r.check(
-            req.header("content-type", format.media_type())
-                .header("accept", "application/json")
-                .body(body)
-                .send(),
-            Some(dataset),
-        )?;
-        let j = resp.json_value().unwrap_or(J::Null);
-        let Some(added) = j["count"].as_u64() else {
-            println!("loaded {}", src.name);
-            continue;
-        };
-        if let Some(input) = j["inputCount"].as_u64() {
-            println!(
-                "loaded {added} quads from {input} input quads in {}",
-                src.name
-            );
-        } else {
-            println!("loaded {added} quads from {}", src.name);
-        }
-    }
-    Ok(())
-}
+#[path = "writes.rs"]
+mod writes;
+pub use writes::{load_sources, preview_update};
 
 /// `sparkles patch --server URL --dataset DS FILES…`: each patch sent to the dataset's
 /// patch endpoint, one commit per file.
@@ -549,7 +498,10 @@ pub fn patch(
         .header("accept", "application/json")
         .body(body);
         let j = r.check(req.send(), Some(dataset))?.json_value()?;
-        let seq = j["commit"]["seq"].as_u64().unwrap_or(0);
+        let seq = j["commit"]["seq"]
+            .as_u64()
+            .context("patch receipt unknown")?;
+        let (name, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
         let outcome = if j["aborted"] == true {
             format!("aborted · head {seq}")
         } else if j["committed"] == true {
@@ -558,7 +510,8 @@ pub fn patch(
             format!("no change · head {seq}")
         };
         let line = format!(
-            "inserted {} · deleted {} · {outcome}",
+            "{} /{name} @ {branch} · inserted {} · deleted {} · {outcome}",
+            r.base,
             j["inserted"].as_u64().unwrap_or(0),
             j["deleted"].as_u64().unwrap_or(0)
         );
