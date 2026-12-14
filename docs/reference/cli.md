@@ -18,11 +18,12 @@ For complete flag descriptions, worked workflows, and subcommand examples, see t
 ## Target selection and ownership
 
 Most data and administration commands accept either a local database path or a remote
-server target. Local and remote flags are mutually exclusive on a single invocation.
+server target. Most commands reject mixing local and remote flags on one invocation, while
+subcommands such as `load` and `index vector` prioritize `--loc` when both are supplied.
 
 | Target mode | Flags and environment | Ownership and locking |
 |---|---|---|
-| Local persistent store | `--loc PATH` (and optional `--branch NAME`) | Opens `PATH` directly and holds `sparkles.lock` for the duration of the command. |
+| Local persistent store | `--loc PATH` (and optional `--branch NAME`) | Opens `PATH` directly and holds `sparkles.lock` for the duration of the command, except metadata-only read commands that bypass the writer lock. |
 | Local in-memory files | `--data FILE...` (on `query`, `schema`, `shacl`, `shex`) | Reads input files into a transient in-memory store with no directory lock. |
 | Remote server | `--server URL` (or `SPARKLES_SERVER`) and `--dataset NAME` | Sends HTTP requests to a running server. Uses `SPARKLES_TOKEN` or saved credentials from `sparkles auth login`. |
 | Catalog directory | `--data DIR` (on `serve`, `migrate`, `secrets`) or `--data-dir DIR` (on `dataset`) | Targets a server data directory holding the dataset registry and persistent stores. |
@@ -81,7 +82,7 @@ on-disk storage integrity and upgrades.
 | `quota` | Inspect, set, or reset a persistent dataset's storage quota. | `--loc PATH` or `--server URL --dataset NAME`, `--max-mb N`, `--default`. | Local lock on `--loc`; remote HTTP otherwise. |
 | `stats` | Print dataset quad counts, generation metadata, and disk usage. | `--loc PATH`, `--patterns`, `--branch NAME`. | Local lock on `--loc`. |
 | `vocab-index` | Add the numeric column (`vocab.num`) to an existing generation built without it. | `--loc PATH`. | Exclusive local lock. |
-| `replication` | Manage dataset replication (`status`, `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`). | `--server URL --dataset NAME` (and offline `--loc PATH` for `status` and `promote`). | Remote HTTP; local lock on offline `--loc`. |
+| `replication` | Manage dataset replication (`status`, `promote`, `demote`, `pause`, `resume`, `reseed`, `follow`). | `--server URL --dataset NAME` (and offline `--loc PATH` for `status` and `promote`). | Remote HTTP; `status --loc` inspects metadata directly without acquiring the writer lock, while `promote --loc` acquires the local lock. |
 | `notify` | Inspect outbound notification delivery status or send a test event. | `--server URL`. | Remote HTTP only. |
 | `config` | Convert or check external server configurations such as Fuseki `config.ttl` and `shiro.ini` (`import fuseki`, `check fuseki`). | Input `PATH...`, `--out DIR`, `--check`, `--force`, `--shiro FILE`, `--passwd FILE`, `--format text\|json`. | Read-only on config files; no database lock. |
 
@@ -99,7 +100,7 @@ mappings.
 | `dump` | Export a database or named graph in any supported RDF syntax. | `--loc PATH` or `--server URL --dataset NAME`, `--format nq` (default), `--compress`, `--at REV`. | Local lock on `--loc`; remote HTTP on `--server`. |
 | `queries` | Manage and execute stored parameterized SPARQL queries (`list`, `get`, `versions`, `put`, `delete`, `run`). | `--loc PATH`. | `list`, `get`, and `versions` read without acquiring the database writer lock; `put`, `delete`, and `run` acquire the local lock. |
 | `views` | Create, list, inspect, or remove incremental materialized views. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
-| `graphql` | Execute GraphQL queries or manage the dataset's GraphQL mapping schema (`run`, `schema`). | `--loc PATH`. | Local lock on `--loc`. |
+| `graphql` | Execute GraphQL queries or manage the dataset's GraphQL mapping schema (`run`, `schema`). | `--loc PATH`. | `schema get` and `schema versions` inspect metadata directly without acquiring the database writer lock; other subcommands acquire the local lock. |
 | `describe-settings` | Show or change DESCRIBE expansion mode (`cbd`, `scbd`, `outgoing`) and limits. | `--loc PATH` or `--server URL --dataset NAME`. | Local lock on `--loc`; remote HTTP on `--server`. |
 | `source` | Browse, register, and load checksum-pinned catalog sources on a server. | `--server URL`, `--dataset NAME`. | Remote HTTP only. |
 | `csv` | Convert CSV or TSV tables to RDF without loading (`convert`), or emit CSVW metadata (`mapping`). | Input file(s), `--base IRI`, `--key COLUMN`, `--format nt\|nq\|ttl`. | Read-only on input files; no database lock. |
@@ -138,8 +139,8 @@ SHACL and ShEx constraints, and build search or graph-analytics indexes.
 | `shacl` | Validate data against SHACL shapes or parse and convert shapes between syntaxes (`validate`, `parse`). | `--loc PATH` or `--data FILE`, `--shapes FILE`. | Local lock on `--loc`; no lock on `--data` or `parse`. |
 | `shex` | Validate data against ShEx schemas and shape maps or parse and print schemas (`validate`, `parse`). | `--loc PATH` or `--data FILE`, `--schema FILE`, `--shex-max-imports 64`, `--shex-max-import-mb 16`. | Local lock on `--loc`; no lock on `--data` or `parse`. |
 | `validation` | Inspect, configure, or disable the dataset write-time SHACL or ShEx guard. | `--loc PATH`, `--lang shacl\|shex\|combined`, `--mode reject\|warn`, `--status`, `--off`. | Local lock on `--loc`. |
-| `index` | Manage full-text (`text`), spatial (`geo`), and vector (`vector`) indexes. | `--loc PATH` (`text`, `geo`, `vector`) or `--server URL --dataset NAME` (`vector`). | Local write lock on `--loc`; background task on `--server` for `vector`. |
-| `algo` | Run graph algorithms (PageRank, communities, similarity, embeddings) and manage named projections (`run`, `projections`). | `--loc PATH`. | Local lock on `--loc`. |
+| `index` | Manage full-text (`text`), spatial (`geo`), and vector (`vector`) indexes. | `--loc PATH` (`text`, `geo`, and all `vector` subcommands, including local-only `vector embed`) or `--server URL --dataset NAME` (other `vector` subcommands). | Local write lock on `--loc`; background task on `--server` for remote `vector` subcommands. |
+| `algo` | Run graph algorithms (PageRank, communities, similarity, embeddings) and manage named projections (`run`, `projections`). | `--loc PATH`. | `projections list` and `projections get` inspect metadata directly without acquiring the database writer lock; other subcommands acquire the local lock. |
 
 The `--iri-mode` option on `sparkles ontology` controls IRI validation when reading
 functional-style and OWL/XML ontology files. It defaults to `strict` and reads
