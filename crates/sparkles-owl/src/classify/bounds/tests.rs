@@ -2383,6 +2383,24 @@ fn a_split_bound_keeps_a_slot_filler_under_a_guarded_union_satisfiable() {
 }
 
 #[test]
+fn early_split_detects_repeated_counts_but_not_unrelated_bounds() {
+    use std::fmt::Write;
+    let mut body = String::new();
+    for i in 0..7 {
+        writeln!(body, "SubClassOf(:A{i} ObjectExactCardinality(2 :r :F))").unwrap();
+    }
+    let eligible = |body: &str| {
+        let axioms = ontology(body);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        prefers_split(&rows, &tight()).unwrap()
+    };
+    body.push_str("EquivalentClasses(:X ObjectIntersectionOf(ObjectMinCardinality(2 :r :F) ObjectMaxCardinality(2 :s :F)))");
+    assert!(!eligible(&body));
+    body.push_str("EquivalentClasses(:Y ObjectIntersectionOf(:Holder ObjectIntersectionOf(ObjectMinCardinality(2 :r :F) ObjectMaxCardinality(2 :r :F))))");
+    assert!(eligible(&body));
+}
+
+#[test]
 fn later_split_bounds_preserve_open_probes_and_settled_individuals() {
     use std::fmt::Write;
     let mut body = String::from(
@@ -6028,4 +6046,36 @@ fn inverse_sweep_keeps_taxonomies_charged_through_consumption() {
         drop(result);
         assert_eq!(meter.live(), 0);
     }
+}
+
+#[test]
+fn early_counts_respect_explicit_work_limits() {
+    use std::fmt::Write;
+    let mut body = String::new();
+    for i in 0..8 {
+        writeln!(body, "SubClassOf(:A{i} ObjectExactCardinality(2 :r :F))").unwrap();
+    }
+    let axioms = ontology(&body);
+    let mut rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let padding = K::Declaration(Entity::Class(class("Pad")));
+    rows.resize(16_384, &padding);
+    let limits = Limits {
+        bounds: true,
+        threads: 1,
+        ..Limits::default()
+    };
+    work_limits();
+    let (direct, _) = classify(&rows, &limits);
+    assert!(direct.complete && direct.stats.bounds_certified);
+    assert!(work_limits().is_empty());
+    let (bounded, _) = classify(
+        &rows,
+        &Limits {
+            threads: 1,
+            ..tight()
+        },
+    );
+    assert!(work_limits().contains(&(false, true, 1)));
+    assert!(bounded.complete);
+    assert_eq!(lines(&direct.taxonomy), lines(&bounded.taxonomy));
 }

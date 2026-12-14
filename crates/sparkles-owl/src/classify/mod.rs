@@ -10898,12 +10898,44 @@ impl Saturation {
                 }
             }
         }
+        let eligible = !shapes.has_swrl
+            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.rooted()
+            && limits.counting()
+            && bounds::enabled(limits)
+            && changes.is_none()
+            && !self.reused
+            && !self.incremental_intent
+            && self.partial.is_none()
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none();
+        // A cold split proof can reuse space released by its own completed
+        // lower bound. Keep the caller's explicit memory and work limits.
+        let early_split = eligible
+            && self.index.is_none()
+            && axioms.len() >= 16_384
+            && match bounds::prefers_split(axioms, limits) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            };
+        // The general certificate tries pure complements first. Only enter
+        // the standalone complement path if the general one will not run.
+        let tried_pre_bounds =
+            eligible && (early_split || shapes.non_horn_triggers >= PRE_DL_BOUNDS_NON_HORN);
         // Large ontologies whose only non-Horn axioms are pure complement definitions
         // `D_i ≡ ¬E_i` beside a Horn, individual-free, nominal-free core settle directly
         // via dualized Horn classification and group-tested clash isolation, avoiding
         // disjunctive blowup in Tier D.
         const PRE_DL_PURE_COMPLEMENTS: usize = 64;
-        if !shapes.has_swrl
+        if !tried_pre_bounds
+            && !shapes.has_swrl
             && shapes.pure_complements >= PRE_DL_PURE_COMPLEMENTS
             && with_taxonomy
             && !limits.el_only
@@ -10970,32 +11002,15 @@ impl Saturation {
                 }
             }
         }
-        // Large non-Horn ontologies frequently blow up Tier D conclusion/memory budgets
-        // before falling back to bounds certification. Try certified Horn bounds + tableau
-        // directly before Tier D when default budgets are active and no kept incremental
-        // state is being reused; any decline resets cleanly and falls through to Tier D.
         let mut bounds_effort = bounds::Effort::default();
-        let mut tried_pre_bounds = false;
-        if !shapes.has_swrl
-            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
-            && shapes.non_horn_triggers >= PRE_DL_BOUNDS_NON_HORN
-            && with_taxonomy
-            && !limits.el_only
-            && !limits.partial
-            && limits.rooted()
-            && limits.counting()
-            && bounds::enabled(limits)
-            && changes.is_none()
-            && !self.reused
-            && !self.incremental_intent
-            && self.partial.is_none()
-            && limits.dl_work.is_none()
-            && limits.dl_attempt_work.is_none()
-            && limits.dl_attempt_width.is_none()
-        {
-            tried_pre_bounds = true;
+        if tried_pre_bounds {
             let now = Instant::now();
             let default_cap = call_peak.max(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING));
+            let default_cap = if early_split {
+                default_cap.max(HORN_MEMORY_CEILING.saturating_mul(2))
+            } else {
+                default_cap
+            };
             let bounded = Limits {
                 deadline: limits
                     .deadline

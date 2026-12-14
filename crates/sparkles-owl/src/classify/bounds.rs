@@ -1373,6 +1373,41 @@ enum RunSatOutcome<'m> {
     Memory,
 }
 
+fn with_released_lower<T>(
+    session: &Session<'_>,
+    released: usize,
+    horn: bool,
+    run: impl FnOnce(&Session<'_>) -> T,
+) -> T {
+    let limits = session.limits;
+    if horn && released > super::HORN_MEMORY_CEILING && limits.horn_memory.is_none() {
+        // The first completed lower bound can release the same space
+        // as a completed Horn fallback. Only reuse its dropped state,
+        // never the live taxonomy or a speculative high-water mark.
+        let bounded = Limits {
+            horn_memory: super::bounds_horn_memory(
+                None,
+                released,
+                limits.max_memory.unwrap_or(usize::MAX),
+            ),
+            ..limits.clone()
+        };
+        let larger = Session {
+            limits: &bounded,
+            admitted: session.admitted,
+            held: session.held,
+            peak: session.peak.clone(),
+            defer: session.defer.clone(),
+        };
+        let answer = run(&larger);
+        session.peak.set(larger.peak.get());
+        session.defer.set(larger.defer.get());
+        answer
+    } else {
+        run(session)
+    }
+}
+
 fn component_sat_outcome(
     session: &Session<'_>,
     rows: &[&K],
@@ -3060,6 +3095,51 @@ impl TerminologyScan<'_> {
     }
 }
 
+/// A cheap routing hint for repeated exact restrictions or paired counts.
+/// General recognition and proof remain with the split planner.
+pub(super) fn prefers_split(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
+    fn pair(c: &C) -> bool {
+        let C::ObjectIntersectionOf(xs) = c else {
+            return false;
+        };
+        xs.len() == 2
+            && matches!((xs.first(), xs.last()),
+            (Some(C::ObjectMinCardinality(2..=8, r, _)), Some(C::ObjectMaxCardinality(2..=8, s, _)))
+            | (Some(C::ObjectMaxCardinality(2..=8, r, _)), Some(C::ObjectMinCardinality(2..=8, s, _))) if r == s)
+    }
+    let mut scan = TerminologyScan { limits, steps: 0 };
+    let mut counts = 0;
+    for &ax in rows {
+        scan.step()?;
+        match ax {
+            K::SubClassOf(_, C::ObjectExactCardinality(2..=8, ..)) => counts += 1,
+            K::EquivalentClasses(es) if es.len() == 2 => {
+                'operands: for e in es {
+                    scan.step()?;
+                    if pair(e) {
+                        counts += 1;
+                        break;
+                    }
+                    if let C::ObjectIntersectionOf(xs) = e {
+                        for x in xs {
+                            scan.step()?;
+                            if pair(x) {
+                                counts += 1;
+                                break 'operands;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if counts >= 8 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a disjoint union of two interpretations moves the extension of `e` on each
 /// part only as the position allows, for its restrictions over the top object property:
 /// in a positive position an element of a part that has `e` in the part has it in the
@@ -4500,6 +4580,7 @@ fn classify_inner(
 
     // whether a run of Tier D counts, which only the run on a fallback's axioms does not
     let counting = Cell::new(true);
+    let released_lower = Cell::new(0);
     let run_on_outcome = |first: &[&K],
                           owned: &[K],
                           extra: &[K],
@@ -4514,7 +4595,9 @@ fn classify_inner(
         refs.extend(owned.iter());
         refs.extend(extra.iter());
         let with = beside(&meter);
-        let answer = component_outcome(session, &refs, with, horn, counting.get(), runs);
+        let answer = with_released_lower(session, released_lower.get(), horn, |session| {
+            component_outcome(session, &refs, with, horn, counting.get(), runs)
+        });
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
         let (sat, ok, tax, stats) = match answer? {
@@ -4551,7 +4634,9 @@ fn classify_inner(
         refs.extend(owned.iter());
         refs.extend(extra.iter());
         let with = beside(&meter);
-        let answer = component_sat_outcome(session, &refs, with, horn, counting.get(), runs);
+        let answer = with_released_lower(session, released_lower.get(), horn, |session| {
+            component_sat_outcome(session, &refs, with, horn, counting.get(), runs)
+        });
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
         let (sat, ok, stats) = match answer? {
@@ -4723,7 +4808,9 @@ fn classify_inner(
     let mut saved_low = if can_keep_low(low.held.bytes, &meter) {
         Some((low, low_stats, low_with))
     } else {
+        let released = low.held.bytes;
         drop((low, low_stats));
+        released_lower.set(released);
         None
     };
     let Some(mut low_rows) = closure(&low_tax, false, &s)? else {
