@@ -143,7 +143,7 @@ fn swrl_late_union_rekeys_both_endpoints_types_literals_and_disjointness() {
         );
         assert!(facts.has_obj_edge(&role("hit"), 6, 5));
         assert!(facts.has_obj_edge(&role("left"), 5, 3));
-        assert_eq!(facts.data_for("urn:e", 3).len(), 1);
+        assert_eq!(facts.data_for("urn:e", 3, &s).unwrap().len(), 1);
         for (lex, dt, equal) in [("1.0", "decimal", true), ("1.0", "double", false)] {
             let lit = Literal::typed(lex, &format!("http://www.w3.org/2001/XMLSchema#{dt}"));
             assert_eq!(
@@ -336,4 +336,140 @@ fn swrl_closure_runs_past_old_round_limits() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn swrl_alias_types_release_discarded_storage() {
+    let inds = names(2);
+    let limits = Limits::default();
+    let meter = Meter::new_with_live(None, 17);
+    let mut rows = vec![K::SameIndividual(BTreeSet::from([
+        individual(0),
+        individual(1),
+    ]))];
+    for i in 0..128 {
+        rows.push(K::ClassAssertion(
+            C::Class(Class::new(format!("urn:C{i}"))),
+            individual(0),
+        ));
+    }
+    let retained = |rows: &[K]| {
+        let s = scratch(&meter, &limits);
+        let refs = rows.iter().collect::<Vec<_>>();
+        let facts = Facts::build(&inds, &Saturation::new(), &refs, &s)
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.types[0].len(), 128);
+        assert!(facts.types[1].is_empty());
+        (meter.live(), s.work.get())
+    };
+    let (before, work) = retained(&rows);
+    for i in 0..128 {
+        rows.push(K::ClassAssertion(
+            C::Class(Class::new(format!("urn:C{i}"))),
+            individual(1),
+        ));
+    }
+    let (after, with_alias) = retained(&rows);
+    assert_eq!(meter.live(), 17);
+    assert_eq!(after, before);
+    // Two axiom passes, registration, RHS visit, and both discarded type collections.
+    assert!(with_alias - work >= 6 * 128);
+    // Move the classes solely from the alias. Both IRI copies stay charged.
+    rows.drain(1..=128);
+    assert_eq!(retained(&rows).0, before);
+    assert_eq!(meter.live(), 17);
+}
+
+#[test]
+fn swrl_missing_data_subject_polls_across_lookups() {
+    let inds = names(2);
+    let meter = Meter::new(None);
+    let limits = Limits::default();
+    let rows: Vec<_> = (0..64)
+        .map(|i| {
+            K::DataPropertyAssertion(
+                DataProperty::new("urn:d"),
+                individual(0),
+                Literal::simple(i.to_string()),
+            )
+        })
+        .collect();
+    let refs = rows.iter().collect::<Vec<_>>();
+    let facts = Facts::build(&inds, &Saturation::new(), &refs, &scratch(&meter, &limits))
+        .unwrap()
+        .unwrap();
+    let lookup = |s: &Scratch<'_>| facts.has_data_edge("urn:d", 1, &Literal::simple("miss"), s);
+    let s = scratch(&meter, &limits);
+    s.work.set(SWRL_WORK_BUDGET - 1);
+    assert_eq!(lookup(&s).unwrap(), None);
+    let cancelled = Limits {
+        cancelled: Some(Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let s = scratch(&meter, &cancelled);
+    let mut stopped = false;
+    for _ in 0..8 {
+        match lookup(&s) {
+            Err(Error::Cancelled) => {
+                stopped = true;
+                break;
+            }
+            Ok(Some(false)) => {}
+            other => panic!("unexpected lookup result {other:?}"),
+        }
+    }
+    assert!(stopped);
+    assert_eq!(s.work.get(), SWRL_POLL_STEP);
+}
+
+#[test]
+fn swrl_split_realization_polls_empty_nodes_and_visits_postings() {
+    let inds = names(2);
+    let nodes: Vec<_> = (0..130)
+        .map(|i| taxonomy::Node {
+            classes: vec![Class::new(format!("urn:C{i}"))],
+            parents: vec![],
+            children: vec![],
+        })
+        .collect();
+    let mut sat = Saturation::new();
+    sat.dirty = false;
+    sat.split_answer = Some(Box::new(SplitAnswer {
+        consistent: true,
+        taxonomy: Taxonomy::from_arc(Arc::new(taxonomy::TaxonomyData::from_parts(nodes, vec![]))),
+        individuals: inds.clone(),
+        node_insts: vec![vec![]; 130],
+        role_hierarchy: None,
+    }));
+    let meter = Meter::new_with_live(None, 17);
+    let cancelled = Limits {
+        cancelled: Some(Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let s = scratch(&meter, &cancelled);
+    assert!(matches!(
+        Facts::build(&inds, &sat, &[], &s),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(s.work.get(), SWRL_POLL_STEP);
+    assert_eq!(meter.live(), 17);
+    let limits = Limits::default();
+    let s = scratch(&meter, &limits);
+    s.work.set(SWRL_WORK_BUDGET - 64);
+    assert!(Facts::build(&inds, &sat, &[], &s).unwrap().is_none());
+    assert_eq!(meter.live(), 17);
+    for posts in &mut sat.split_answer.as_mut().unwrap().node_insts[2..] {
+        posts.push(1);
+    }
+    let facts = Facts::build(&inds, &sat, &[], &scratch(&meter, &limits))
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.types[0].len(), 2);
+    assert!(facts.type_sets[0].contains(crate::vocab::OWL_THING));
+    assert!(facts.type_sets[0].contains("urn:C0"));
+    assert_eq!(facts.types[1].len(), 130);
+    assert!(facts.type_sets[1].contains("urn:C129"));
+    drop(facts);
+    assert_eq!(meter.live(), 17);
 }

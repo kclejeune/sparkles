@@ -4387,14 +4387,31 @@ impl<'a, 'm> Facts<'a, 'm> {
         }
     }
 
-    fn data_for(&self, dp: &str, a: usize) -> &[(usize, Literal)] {
+    fn data_for(
+        &self,
+        dp: &str,
+        a: usize,
+        s: &Scratch<'_>,
+    ) -> Result<&[(usize, Literal)], WorkStop> {
         let Some(edges) = self.data_edges.get(dp) else {
-            return &[];
+            return Ok(&[]);
         };
         let rep = self.find(a);
-        let start = edges.partition_point(|(u, _)| *u < rep);
-        let end = edges.partition_point(|(u, _)| *u <= rep);
-        &edges[start..end]
+        let boundary = |inclusive: bool| -> Result<usize, WorkStop> {
+            let (mut lo, mut hi) = (0, edges.len());
+            while lo < hi {
+                s.tick(1)?;
+                let mid = lo + (hi - lo) / 2;
+                let subject = edges[mid].0;
+                if subject < rep || (inclusive && subject == rep) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            Ok(lo)
+        };
+        Ok(&edges[boundary(false)?..boundary(true)?])
     }
 
     fn has_data_edge(
@@ -4404,7 +4421,10 @@ impl<'a, 'm> Facts<'a, 'm> {
         lit: &Literal,
         s: &Scratch<'_>,
     ) -> Result<Option<bool>, Error> {
-        for (_, l) in self.data_for(dp, a) {
+        let Some(edges) = work_result(self.data_for(dp, a, s))? else {
+            return Ok(None);
+        };
+        for (_, l) in edges {
             if !s.spend(1)? {
                 return Ok(None);
             }
@@ -4496,46 +4516,71 @@ impl<'a, 'm> Facts<'a, 'm> {
             type_sets.push(FxHashSet::default());
             same_parent.push(i);
         }
-        let mut status = Ok(());
-        let mut visit_held = Held::new(s.meter);
-        // visit_realization borrows the IRIs. Its unsplit buffers hold only
-        // top names and one context's named subsumers (classes plus Thing).
-        // Include growth overlap without charging copies of individual names.
-        let visit_bytes = if let Some(split) = &sat.split_answer {
-            split.visit_realization_scratch_bytes()
+        let mut add_type = |i: usize, c: &str| -> Result<(), WorkStop> {
+            if !type_sets[i].contains(c) {
+                kept_held.insert_set_with(&mut type_sets[i], c.len(), s.limits, || c.to_owned())?;
+                kept_held.push_with(&mut types[i], c.len(), s.limits, || c.to_owned())?;
+            }
+            Ok(())
+        };
+        if let Some(split) = &sat.split_answer {
+            // Facts sort and deduplicate types themselves. Walk the postings
+            // directly, avoiding a heap merge and a per-individual node buffer.
+            if !sat.dirty && split.consistent {
+                for ind in &split.individuals {
+                    s.tick(1)?;
+                    if let Some(&i) = ind_idx.get(ind.as_str()) {
+                        add_type(i, crate::vocab::OWL_THING)?;
+                        for c in &split.taxonomy.top().classes {
+                            s.tick(1)?;
+                            add_type(i, c.as_str())?;
+                        }
+                    }
+                }
+                for (node, postings) in split.node_insts.iter().enumerate() {
+                    s.tick(1)?;
+                    if matches!(node, taxonomy::TOP_NODE | taxonomy::BOTTOM_NODE) {
+                        continue;
+                    }
+                    for &id in postings {
+                        s.tick(1)?;
+                        if let Some(&i) = ind_idx.get(split.individuals[id as usize].as_str()) {
+                            for c in &split.taxonomy.node(node).classes {
+                                s.tick(1)?;
+                                add_type(i, c.as_str())?;
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            sat.interner
+            let mut status = Ok(());
+            let mut visit_held = Held::new(s.meter);
+            // The unsplit visitor borrows top names and one context's
+            // named subsumers. Include reallocation overlap for both.
+            let visit_bytes = sat
+                .interner
                 .classes
                 .len()
                 .saturating_add(1)
                 .max(4)
-                .saturating_mul(3 * (size_of::<&str>() + size_of::<Ex>()))
-        };
-        visit_held.grow(visit_bytes, s.limits)?;
-        let _ = sat.visit_realization(&mut |ind, classes| {
-            status = (|| -> Result<(), WorkStop> {
-                s.tick(1)?;
-                if let Some(&i) = ind_idx.get(ind) {
-                    for c in classes {
-                        s.tick(1)?;
-                        if !type_sets[i].contains(c) {
-                            kept_held.insert_set_with(
-                                &mut type_sets[i],
-                                c.len(),
-                                s.limits,
-                                || c.to_owned(),
-                            )?;
-                            kept_held
-                                .push_with(&mut types[i], c.len(), s.limits, || c.to_owned())?;
+                .saturating_mul(3 * (size_of::<&str>() + size_of::<Ex>()));
+            visit_held.grow(visit_bytes, s.limits)?;
+            let _ = sat.visit_realization(&mut |ind, classes| {
+                status = (|| -> Result<(), WorkStop> {
+                    s.tick(1)?;
+                    if let Some(&i) = ind_idx.get(ind) {
+                        for c in classes {
+                            s.tick(1)?;
+                            add_type(i, c)?;
                         }
                     }
-                }
-                Ok(())
-            })();
-            status.is_ok()
-        });
-        status?;
-        drop(visit_held);
+                    Ok(())
+                })();
+                status.is_ok()
+            });
+            status?;
+        }
         let mut disjoint_class_groups: FxHashMap<String, Vec<(u32, bool)>> = FxHashMap::default();
         let mut next_class_gid: u32 = 0;
         let mut raw_diff_groups: Vec<Vec<usize>> = Vec::new();
@@ -5004,15 +5049,29 @@ impl<'a, 'm> Facts<'a, 'm> {
                 }
                 continue;
             }
+            // Drain each set in its vector's order. Both copies of a new
+            // class move with their grants. Only duplicates lose their grants.
+            let mut aliases = std::mem::take(&mut type_sets[id]);
+            let storage = vec_bytes(&types[id])
+                + dl_clause::hash_table_bytes(aliases.capacity(), size_of::<String>());
             for c in std::mem::take(&mut types[id]) {
                 s.tick(1)?;
-                if !type_sets[rep].contains(&c) {
-                    kept_held
-                        .insert_set_with(&mut type_sets[rep], c.len(), s.limits, || c.clone())?;
+                let key = aliases
+                    .take(&c)
+                    .expect("each type has a matching set entry");
+                s.tick(1)?;
+                if type_sets[rep].contains(&c) {
+                    let bytes = c.len() + key.len();
+                    drop((c, key));
+                    kept_held.trim_to(kept_held.bytes - bytes);
+                } else {
+                    kept_held.insert_set_with(&mut type_sets[rep], 0, s.limits, || key)?;
                     kept_held.push(&mut types[rep], c, s.limits)?;
                 }
             }
-            type_sets[id].clear();
+            debug_assert!(aliases.is_empty());
+            drop(aliases);
+            kept_held.trim_to(kept_held.bytes - storage);
         }
         for ts in &mut types {
             s.tick(1)?;
@@ -5333,7 +5392,12 @@ impl<'a> JoinFrame<'a> {
                     return Ok(Exhausted);
                 }
                 let edges = match x {
-                    Some(i) => facts.data_for(p.as_str(), i),
+                    Some(i) => {
+                        let Some(edges) = work_result(facts.data_for(p.as_str(), i, s))? else {
+                            return Ok(Stopped);
+                        };
+                        edges
+                    }
                     None => facts
                         .data_edges
                         .get(p.as_str())
@@ -6510,7 +6574,11 @@ fn emit_ground_clause<'a>(
                     Some(false) => {
                         let mut functional_false = false;
                         if facts.functional_dp.contains(dp.as_str()) {
-                            for (_, l) in facts.data_for(dp.as_str(), i1) {
+                            let Some(edges) = work_result(facts.data_for(dp.as_str(), i1, s))?
+                            else {
+                                return Ok(false);
+                            };
+                            for (_, l) in edges {
                                 if !s.spend(1)? {
                                     return Ok(false);
                                 }
@@ -6537,7 +6605,10 @@ fn emit_ground_clause<'a>(
                 let mut already = false;
                 let mut functional_false = false;
                 let is_func = facts.functional_dp.contains(dp.as_str());
-                for (_, l) in facts.data_for(dp.as_str(), i1) {
+                let Some(edges) = work_result(facts.data_for(dp.as_str(), i1, s))? else {
+                    return Ok(false);
+                };
+                for (_, l) in edges {
                     if !s.spend(1)? {
                         return Ok(false);
                     }
@@ -7001,7 +7072,10 @@ fn ground_functional_data_rule<'m>(
             _ => return Ok(None),
         };
         for &u in subjects {
-            if !s.spend(1)? || facts.data_for(dp.as_str(), u).is_empty() {
+            if !s.spend(1)?
+                || work_result(facts.data_for(dp.as_str(), u, s))?
+                    .is_none_or(|edges| edges.is_empty())
+            {
                 return Ok(None);
             }
         }
@@ -7026,7 +7100,10 @@ fn ground_functional_data_rule<'m>(
             if !s.spend(1)? {
                 return Ok(false);
             }
-            let lit = &facts.data_for(dp.as_str(), u)[0].1;
+            let Some(edges) = work_result(facts.data_for(dp.as_str(), u, s))? else {
+                return Ok(false);
+            };
+            let lit = &edges[0].1;
             if let Some(prev) = binding.data.get(dv) {
                 match builtins::metered_eq(&prev.value, lit, s)? {
                     Some(true) => {}
