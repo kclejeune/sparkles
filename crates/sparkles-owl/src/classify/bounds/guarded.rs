@@ -4052,8 +4052,10 @@ fn universal_constraints<'a, 'm>(
         }
         Ok(true)
     };
+    let names = NodeNames::new(tax, s)?;
     let node_of = |k: &Class| {
-        tax.node_of(k)
+        names
+            .node_of(k)
             .map(|n| n as u32)
             .filter(|&n| n != rows.top && n != rows.bottom)
     };
@@ -4530,8 +4532,10 @@ fn cardinality_constraints<'a, 'm>(
             }
             Ok(true)
         };
+    let names = NodeNames::new(tax, s)?;
     let node_of = |k: &Class| {
-        tax.node_of(k)
+        names
+            .node_of(k)
             .map(|n| n as u32)
             .filter(|&n| n != rows.top && n != rows.bottom)
     };

@@ -146,6 +146,95 @@ const GREEDY_MAX: usize = 32;
 const POLL_EVERY: usize = 4096;
 pub const BOTTOM_NODE: usize = 1;
 
+/// A hash table over the names of a taxonomy's classes, for a caller that asks for the
+/// nodes of many names of a large taxonomy. [`Taxonomy::node_of`] searches the sorted
+/// names, and every halving of the search compares two IRIs that share a long prefix and
+/// lie in separate allocations. The table keeps one index into the sorted names in each
+/// slot it uses, at most half of its slots, and answers as the search does.
+pub(super) struct NameIndex {
+    slots: Vec<u32>,
+}
+
+impl NameIndex {
+    const EMPTY: u32 = u32::MAX;
+
+    /// The bytes of the table of `tax`, which the caller admits before it calls
+    /// [`NameIndex::build`]. `None` when the names are too many for the table's indexes.
+    pub(super) fn bytes(tax: &Taxonomy) -> Option<usize> {
+        let names = tax.inner.at.len();
+        if names >= (u32::MAX / 4) as usize {
+            return None;
+        }
+        Some(Self::slot_count(names) * std::mem::size_of::<u32>())
+    }
+
+    fn slot_count(names: usize) -> usize {
+        (2 * names).next_power_of_two().max(16)
+    }
+
+    fn slot_of(iri: &str, slots: usize) -> usize {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write(iri.as_bytes());
+        // the high bits of the product, which every byte of the name reaches
+        (h.finish().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - slots.trailing_zeros())) as usize
+    }
+
+    /// The table of `tax`, polling `poll` between runs of names. `None` when two classes
+    /// of the taxonomy have one name, which the search answers by either.
+    pub(super) fn build<E>(
+        tax: &Taxonomy,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        let inner = &*tax.inner;
+        let count = Self::slot_count(inner.at.len());
+        let mut slots = vec![Self::EMPTY; count];
+        for (i, &(n, k)) in inner.at.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) {
+                poll()?;
+            }
+            let iri = inner.nodes[n as usize].classes[k as usize].as_str();
+            let mut at = Self::slot_of(iri, count);
+            loop {
+                let held = slots[at];
+                if held == Self::EMPTY {
+                    slots[at] = i as u32;
+                    break;
+                }
+                let (hn, hk) = inner.at[held as usize];
+                if inner.nodes[hn as usize].classes[hk as usize].as_str() == iri {
+                    return Ok(None);
+                }
+                at = (at + 1) & (count - 1);
+            }
+        }
+        Ok(Some(Self { slots }))
+    }
+
+    /// [`Taxonomy::node_of`] of the taxonomy the table was built for.
+    pub(super) fn node_of(&self, tax: &Taxonomy, c: &Class) -> Option<usize> {
+        let inner = &*tax.inner;
+        match c.as_str() {
+            vocab::OWL_THING | vocab::OWL_NOTHING => tax.node_of(c),
+            iri => {
+                let count = self.slots.len();
+                let mut at = Self::slot_of(iri, count);
+                loop {
+                    let held = self.slots[at];
+                    if held == Self::EMPTY {
+                        return None;
+                    }
+                    let (n, k) = inner.at[held as usize];
+                    if inner.nodes[n as usize].classes[k as usize].as_str() == iri {
+                        return Some(n as usize);
+                    }
+                    at = (at + 1) & (count - 1);
+                }
+            }
+        }
+    }
+}
+
 impl Taxonomy {
     pub(super) fn from_arc(inner: std::sync::Arc<TaxonomyData>) -> Self {
         Self {

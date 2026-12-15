@@ -1420,6 +1420,40 @@ impl Drop for Held<'_> {
     }
 }
 
+/// The fewest names of a taxonomy that a pass over the axioms keeps a table of.
+const NAMES: usize = 1024;
+
+/// The nodes of a taxonomy's classes by name, for a pass that asks for the node of a
+/// class of every axiom. A long taxonomy answers from a table of its names while the
+/// meter admits one, and the table's bytes are returned when the value drops. Without
+/// the table the answers come from [`Taxonomy::node_of`], which they equal.
+struct NodeNames<'t, 'm> {
+    tax: &'t Taxonomy,
+    table: Option<(super::taxonomy::NameIndex, Held<'m>)>,
+}
+
+impl<'t, 'm> NodeNames<'t, 'm> {
+    fn new(tax: &'t Taxonomy, s: &Scratch<'m>) -> Result<Self, Error> {
+        let mut table = None;
+        if tax.lookup_entries().len() >= NAMES
+            && let Some(bytes) = super::taxonomy::NameIndex::bytes(tax)
+            && s.meter.grow(bytes)
+        {
+            let held = Held::from_bytes(s.meter, bytes);
+            table = super::taxonomy::NameIndex::build(tax, &mut || poll(s.limits))?
+                .map(|index| (index, held));
+        }
+        Ok(Self { tax, table })
+    }
+
+    fn node_of(&self, k: &Class) -> Option<usize> {
+        match &self.table {
+            Some((index, _)) => index.node_of(self.tax, k),
+            None => self.tax.node_of(k),
+        }
+    }
+}
+
 /// Owned axioms whose retained heap bytes and backing vector capacity stay charged to
 /// `meter` until dropped or transferred.
 struct MeteredAxioms<'m> {

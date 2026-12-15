@@ -72,6 +72,7 @@
 //! consistent, every named type of an individual in `O` is one in `U`, and every named
 //! class above `X` in `O` is above the probe of `X` in `U`, or above `X` itself when it
 //! has none.
+use super::super::taxonomy::NameIndex;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -714,9 +715,21 @@ pub(super) struct Plain<'a> {
     /// properties so `made()` is attached only to `r_slot_in` existential/assertion sites
     /// instead of every class, existential, and individual in the ontology.
     made_roles: Option<BTreeSet<ObjectPropertyExpression>>,
+    /// the names of the lower bound's classes, when the taxonomy is long enough for the
+    /// marks of every axiom to pay for a table and the meter admits one
+    names: Option<NameIndex>,
 }
 
 impl Plain<'_> {
+    /// The node of a class in the lower bound's taxonomy, as [`Taxonomy::node_of`]
+    /// gives it.
+    fn node_of(&self, k: &Class) -> Option<usize> {
+        match &self.names {
+            Some(names) => names.node_of(self.tax, k),
+            None => self.tax.node_of(k),
+        }
+    }
+
     /// A result name T in C ⊑ T or ∃R.T ⊑ U never supplies a witness.
     /// Mark its root through a probe. Putting a guard directly on T can
     /// force a second, conflicting choice on elements that already satisfy
@@ -744,9 +757,16 @@ impl Plain<'_> {
             if !s.spend_with_poll_interval(1, 32)? {
                 return Ok(false);
             }
+            let names = self.names.as_ref();
+            let tax = self.tax;
+            let passive = &mut self.passive;
             let mut active = |a: &Class| {
-                if let Some(i) = self.tax.node_of(a) {
-                    self.passive[i] = false;
+                let node = match names {
+                    Some(names) => names.node_of(tax, a),
+                    None => tax.node_of(a),
+                };
+                if let Some(i) = node {
+                    passive[i] = false;
                 }
             };
             match ax {
@@ -781,7 +801,7 @@ impl Plain<'_> {
 
     /// The node of a class that the lower bound leaves satisfiable.
     fn node(&self, k: &Class) -> Option<usize> {
-        self.tax.node_of(k).filter(|&n| n != self.bottom)
+        self.node_of(k).filter(|&n| n != self.bottom)
     }
 
     /// The classes that give an element the guard that `of` names for each guarded
@@ -943,7 +963,7 @@ impl Walk<'_> {
                 self.changed = true;
                 return probe(k);
             }
-            C::Class(k) if !guarded::ours(k.as_str()) => match plain.tax.node_of(k) {
+            C::Class(k) if !guarded::ours(k.as_str()) => match plain.node_of(k) {
                 // a class that the lower bound proved empty makes no element
                 Some(x) if x == plain.bottom => return f,
                 Some(x) if self.root_alt.is_some_and(|ra| ra.open_ancestors[x]) => {
@@ -962,7 +982,7 @@ impl Walk<'_> {
                 for c in cs {
                     if let C::Class(k) = c
                         && !guarded::ours(k.as_str())
-                        && let Some(x) = plain.tax.node_of(k)
+                        && let Some(x) = plain.node_of(k)
                     {
                         if x == plain.bottom {
                             return f;
@@ -1190,7 +1210,7 @@ impl Walk<'_> {
         match f {
             C::Class(k) if k.as_str() == crate::vocab::OWL_NOTHING => false,
             C::Class(k) if k.as_str() == crate::vocab::OWL_THING => true,
-            C::Class(k) if !guarded::ours(k.as_str()) => match plain.tax.node_of(k) {
+            C::Class(k) if !guarded::ours(k.as_str()) => match plain.node_of(k) {
                 Some(x) if x == plain.bottom => false,
                 Some(x) => plain.probed[x] || root_alt.is_some_and(|ra| ra.open_ancestors[x]),
                 None => true,
@@ -3081,7 +3101,24 @@ pub(super) fn plain<'a>(
     let slot_count = slots.list.len();
     s.grow(n * (3 + size_of::<u32>() + size_of::<Vec<u32>>()) + slot_count * slot_count)?;
     let (top, bottom) = (rows.top as usize, rows.bottom as usize);
-    let node = |k: &Class| tax.node_of(k).filter(|&x| x != bottom);
+    // A table of the names when the taxonomy is long. The marks of every axiom ask for
+    // the nodes of its classes, and a refusal of the table's bytes leaves them the search
+    // of the sorted names.
+    let names = match NameIndex::bytes(tax) {
+        Some(bytes) if tax.lookup_entries().len() >= NAMES && s.meter.grow(bytes) => {
+            let built = NameIndex::build(tax, &mut || poll(s.limits))?;
+            if built.is_none() {
+                s.meter.free(bytes);
+            }
+            built
+        }
+        _ => None,
+    };
+    let node_of = |k: &Class| match &names {
+        Some(names) => names.node_of(tax, k),
+        None => tax.node_of(k),
+    };
+    let node = |k: &Class| node_of(k).filter(|&x| x != bottom);
     // the nodes above a node, itself among them
     let up = |x: usize| std::iter::once(x).chain(rows.above[x].iter().map(|&m| m as usize));
     // the children of each node
@@ -3984,6 +4021,7 @@ pub(super) fn plain<'a>(
         aligned,
         extra_parts,
         made_roles,
+        names,
     }))
 }
 
