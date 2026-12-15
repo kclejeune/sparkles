@@ -8890,6 +8890,189 @@ impl CardAx {
     }
 }
 
+/// A slot of a set of two that holds no tagged expression: the top or the bottom class.
+const NO_MEMBER: u32 = u32::MAX;
+
+/// The disjoint sets of the expressions, kept by their members.
+///
+/// A *member* is an expression that a disjoint set, a bottom-reaching binary conjunction
+/// or a binary negative clause names in one of its slots. An expression is in the slot
+/// of every member at or above it by told subsumptions and conjunction projections, and
+/// two expressions in different slots of one set are disjoint.
+///
+/// The index keeps the members above each expression, and for each member what its sets
+/// say. A set of two slots says only that its two members are disjoint, so a member
+/// keeps the members it is paired with, once each. A set of more slots keeps its
+/// memberships `(set, slot)`. A list of memberships for each expression would repeat
+/// the sets of a member under every expression below it: a member of `k` sets of two
+/// slots above `k` expressions takes `k²` entries there and `2k` here.
+#[derive(Default)]
+pub(crate) struct DisjTags {
+    /// the ids of the members at or above each expression, ascending
+    above: FxHashMap<Ex, Vec<u32>>,
+    /// the members that each member shares a set of two slots with, ascending and once
+    /// each; a member in both slots of a set is its own partner
+    partners: Vec<Vec<u32>>,
+    /// how many sets of two slots name each member
+    narrow_sets: Vec<u32>,
+    /// the memberships `(set, slot)` of each member in the sets of more than two
+    /// slots, ascending
+    wide: Vec<Vec<(u32, u32)>>,
+}
+
+impl DisjTags {
+    /// Whether some member is at or above `e`.
+    pub(crate) fn contains_key(&self, e: &Ex) -> bool {
+        self.above.contains_key(e)
+    }
+
+    /// The expressions with a member at or above them.
+    pub(crate) fn len(&self) -> usize {
+        self.above.len()
+    }
+
+    /// The ids of the members at or above `e`, ascending.
+    pub(crate) fn members_above(&self, e: Ex) -> &[u32] {
+        self.above.get(&e).map_or(&[], Vec::as_slice)
+    }
+
+    /// The members that member `m` shares a set of two slots with, ascending.
+    pub(crate) fn partners(&self, m: u32) -> &[u32] {
+        self.partners.get(m as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// The memberships `(set, slot)` of member `m` in the sets of more than two slots.
+    pub(crate) fn wide(&self, m: u32) -> &[(u32, u32)] {
+        self.wide.get(m as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// How many sets name one of the distinct members `ms`, counted up to two.
+    pub(crate) fn sets_up_to_two(&self, ms: &[u32]) -> u32 {
+        // the sets of two slots, each counted at every member of it that is among `ms`
+        let mut narrow = 0u32;
+        let mut named: [u32; 2] = [NO_MEMBER; 2];
+        // the one set of more slots seen so far
+        let mut wide: Option<u32> = None;
+        for &m in ms {
+            let n = self.narrow_sets.get(m as usize).copied().unwrap_or(0);
+            if n > 0 {
+                if narrow < 2 {
+                    named[narrow as usize] = m;
+                }
+                narrow = narrow.saturating_add(n);
+            }
+            let list = self.wide(m);
+            if let (Some(lo), Some(hi)) = (list.first(), list.last()) {
+                // the list is ascending, so its ends bound its sets
+                let one = *wide.get_or_insert(lo.0);
+                if lo.0 != one || hi.0 != one {
+                    return 2;
+                }
+            }
+        }
+        // Two members that one set each names are in the two slots of one set exactly
+        // when each is the other's partner. A member that two sets name, and any three
+        // namings, take two sets.
+        let narrow = match narrow {
+            0 | 1 => narrow,
+            2 if named[1] != NO_MEMBER && self.partners(named[0]) == [named[1]] => 1,
+            _ => 2,
+        };
+        (narrow + u32::from(wide.is_some())).min(2)
+    }
+
+    /// Makes `e` a new member of one set of more than two slots, for a test.
+    #[cfg(test)]
+    pub(crate) fn insert_single(&mut self, e: Ex, set: u32, slot: u32) {
+        let id = self.wide.len() as u32;
+        self.wide.push(vec![(set, slot)]);
+        self.partners.push(Vec::new());
+        self.narrow_sets.push(0);
+        self.above.entry(e).or_default().push(id);
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = hash_table_bytes(self.above.capacity(), size_of::<(Ex, Vec<u32>)>())
+            .saturating_add(
+                self.partners
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u32>>()),
+            )
+            .saturating_add(self.narrow_sets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.wide
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<(u32, u32)>>()),
+            );
+        for v in self.above.values() {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(size_of::<u32>()));
+        }
+        for v in &self.partners {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(size_of::<u32>()));
+        }
+        for v in &self.wide {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(size_of::<(u32, u32)>()));
+        }
+        Ok(total)
+    }
+
+    fn logical_bytes(&self) -> usize {
+        self.above
+            .values()
+            .map(|v| size_of::<(Ex, Vec<u32>)>() + v.len() * size_of::<u32>())
+            .sum::<usize>()
+            + self
+                .partners
+                .iter()
+                .map(|v| size_of::<Vec<u32>>() + v.len() * size_of::<u32>())
+                .sum::<usize>()
+            + self.narrow_sets.len() * size_of::<u32>()
+            + self
+                .wide
+                .iter()
+                .map(|v| size_of::<Vec<(u32, u32)>>() + v.len() * size_of::<(u32, u32)>())
+                .sum::<usize>()
+    }
+
+    fn equals_poll<E>(
+        &self,
+        other: &Self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.above.len() != other.above.len()
+            || self.partners.len() != other.partners.len()
+            || self.wide.len() != other.wide.len()
+        {
+            return Ok(false);
+        }
+        for (k, av) in &self.above {
+            tick(1)?;
+            let Some(bv) = other.above.get(k) else {
+                return Ok(false);
+            };
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        for (av, bv) in self.partners.iter().zip(&other.partners) {
+            tick(1)?;
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        for (av, bv) in self.wide.iter().zip(&other.wide) {
+            tick(1)?;
+            if !slice_eq_poll(av, bv, tick)? {
+                return Ok(false);
+            }
+        }
+        slice_eq_poll(&self.narrow_sets, &other.narrow_sets, tick)
+    }
+}
+
 /// Immutable indexed algebraic cardinality engine attached to `DlIx`.
 #[derive(Default)]
 pub(crate) struct CardIx {
@@ -8911,7 +9094,7 @@ pub(crate) struct CardIx {
     /// Disjoint-set memberships `(set_id, member_slot)` reachable from each `Ex` via told
     /// subsumptions and conjunction projections, preserving proven pairwise distinctness
     /// between untracked existential fillers and `DifferentIndividuals` nominals.
-    pub(crate) filler_disj_tags: FxHashMap<Ex, Vec<(u32, u32)>>,
+    pub(crate) filler_disj_tags: DisjTags,
     pub(crate) bg: QcrBackground,
     /// Set of roles participating in premises/targets, closed BOTH upward (superroles)
     /// and downward (subroles).
@@ -9688,35 +9871,55 @@ impl CardIx {
         // `rev_adj` from every disjoint set, bottom-reaching binary conjunction, and binary
         // negative DL clause so untracked existential fillers and `DifferentIndividuals` nominals
         // preserve pairwise distinctness in O(linear) memory.
-        let mut filler_disj_tags: FxHashMap<Ex, Vec<(u32, u32)>> = FxHashMap::default();
-        {
+        let filler_disj_tags = {
             let mut next_set_id = 0u32;
-            let mut tag_seeds: Vec<(u32, u32, Ex)> = Vec::new();
             let raw_seed_cnt: usize = disjoint_sets
                 .iter()
                 .map(Vec::len)
                 .sum::<usize>()
                 .saturating_add(conj_operands.len().saturating_mul(2))
                 .saturating_add(dl_clauses.len().saturating_mul(2));
+            let raw_set_cnt = disjoint_sets
+                .len()
+                .saturating_add(conj_operands.len())
+                .saturating_add(dl_clauses.len());
+            // the seeds, the id of each member with its three lists and two counts, the
+            // partners and the memberships, and the members of each set of two slots,
+            // each made at the size admitted here
             take_scratch(
                 raw_seed_cnt
-                    .saturating_mul(size_of::<(u32, u32, Ex)>())
-                    .saturating_add(hash_table_bytes(
-                        raw_seed_cnt,
-                        size_of::<(Ex, Vec<(u32, u32)>)>(),
-                    )),
+                    .saturating_mul(
+                        size_of::<(u32, u32, Ex)>()
+                            + size_of::<Ex>()
+                            + 3 * size_of::<u32>()
+                            + size_of::<Vec<u32>>()
+                            + size_of::<Vec<(u32, u32)>>()
+                            + size_of::<(u32, u32)>(),
+                    )
+                    .saturating_add(hash_table_bytes(raw_seed_cnt, size_of::<(Ex, u32)>()))
+                    .saturating_add(raw_set_cnt.saturating_mul(size_of::<Option<[u32; 2]>>())),
                 admit,
             )?;
+            // the seeds `(set, slot, expression)`, and the members of each set of two
+            // slots by slot, absent for a set of another width
+            let mut tag_seeds: Vec<(u32, u32, Ex)> = Vec::with_capacity(raw_seed_cnt);
+            let mut pairs: Vec<Option<[u32; 2]>> = Vec::with_capacity(raw_set_cnt);
             for set in disjoint_sets {
+                tick(1)?;
                 let sid = next_set_id;
                 next_set_id = next_set_id.saturating_add(1);
+                pairs.push((set.len() == 2).then_some([NO_MEMBER; 2]));
                 for (slot, &e) in set.iter().enumerate() {
+                    if slot > 0 && slot.is_multiple_of(32) {
+                        tick(1)?;
+                    }
                     if e != top_ex && e != bottom_ex {
                         tag_seeds.push((sid, slot as u32, e));
                     }
                 }
             }
             for &(c, a, b) in conj_operands {
+                tick(1)?;
                 if bottom_reaching.contains(&c)
                     && a != b
                     && a != top_ex
@@ -9726,11 +9929,13 @@ impl CardIx {
                 {
                     let sid = next_set_id;
                     next_set_id = next_set_id.saturating_add(1);
+                    pairs.push(Some([NO_MEMBER; 2]));
                     tag_seeds.push((sid, 0, a));
                     tag_seeds.push((sid, 1, b));
                 }
             }
             for (body, head) in dl_clauses {
+                tick(1)?;
                 if head.is_empty()
                     && body.len() == 2
                     && body[0] != body[1]
@@ -9741,36 +9946,152 @@ impl CardIx {
                 {
                     let sid = next_set_id;
                     next_set_id = next_set_id.saturating_add(1);
+                    pairs.push(Some([NO_MEMBER; 2]));
                     tag_seeds.push((sid, 0, body[0]));
                     tag_seeds.push((sid, 1, body[1]));
                 }
             }
-            for (sid, slot, seed_ex) in tag_seeds {
-                let mut seen: FxHashSet<Ex> = FxHashSet::default();
-                let mut stack = vec![seed_ex];
-                seen.insert(seed_ex);
-                while let Some(u) = stack.pop() {
-                    tick(1)?;
-                    let entry = filler_disj_tags.entry(u).or_default();
-                    if entry.len() == entry.capacity() {
-                        let next_cap = entry.capacity().saturating_mul(2).max(4);
-                        take_scratch(next_cap.saturating_mul(size_of::<(u32, u32)>()), admit)?;
+            // the members in the order of their first seed, with how many memberships
+            // each has in the sets of more than two slots
+            let mut member_of: FxHashMap<Ex, u32> =
+                FxHashMap::with_capacity_and_hasher(tag_seeds.len(), Default::default());
+            let mut members: Vec<Ex> = Vec::with_capacity(tag_seeds.len());
+            let mut wide_count: Vec<u32> = Vec::with_capacity(tag_seeds.len());
+            for &(sid, slot, e) in &tag_seeds {
+                tick(1)?;
+                let id = *member_of.entry(e).or_insert_with(|| {
+                    members.push(e);
+                    wide_count.push(0);
+                    (members.len() - 1) as u32
+                });
+                match &mut pairs[sid as usize] {
+                    Some(pair) => pair[slot as usize] = id,
+                    None => wide_count[id as usize] += 1,
+                }
+            }
+            // how many sets of two slots name each member, and how many partners they
+            // give it before a partner is counted once
+            let mut narrow_sets: Vec<u32> = vec![0; members.len()];
+            let mut partner_count: Vec<u32> = vec![0; members.len()];
+            for pair in pairs.iter().flatten() {
+                tick(1)?;
+                let [a, b] = *pair;
+                for m in [a, b] {
+                    if m != NO_MEMBER {
+                        narrow_sets[m as usize] += 1;
                     }
-                    entry.push((sid, slot));
-                    if let Some(preds) = rev_adj.get(&u) {
-                        for &p in preds {
-                            if p != top_ex && p != bottom_ex && seen.insert(p) {
-                                stack.push(p);
-                            }
-                        }
+                }
+                if a != NO_MEMBER && b != NO_MEMBER {
+                    partner_count[a as usize] += 1;
+                    if a == b {
+                        // one set names the member in both slots
+                        narrow_sets[a as usize] -= 1;
+                    } else {
+                        partner_count[b as usize] += 1;
                     }
                 }
             }
-            for v in filler_disj_tags.values_mut() {
-                v.sort_unstable();
-                v.dedup();
+            let mut partners: Vec<Vec<u32>> = Vec::with_capacity(members.len());
+            let mut wide: Vec<Vec<(u32, u32)>> = Vec::with_capacity(members.len());
+            for (&np, &nw) in partner_count.iter().zip(&wide_count) {
+                tick(1)?;
+                partners.push(Vec::with_capacity(np as usize));
+                wide.push(Vec::with_capacity(nw as usize));
             }
-        }
+            for pair in pairs.iter().flatten() {
+                tick(1)?;
+                let [a, b] = *pair;
+                if a != NO_MEMBER && b != NO_MEMBER {
+                    partners[a as usize].push(b);
+                    if a != b {
+                        partners[b as usize].push(a);
+                    }
+                }
+            }
+            for list in &mut partners {
+                super::dl_rules::sort_polled(list, tick)?;
+                list.dedup();
+            }
+            // The seeds ascend by set and slot, so the memberships of a member do too.
+            for &(sid, slot, e) in &tag_seeds {
+                tick(1)?;
+                if pairs[sid as usize].is_none() {
+                    wide[member_of[&e] as usize].push((sid, slot));
+                }
+            }
+            drop(tag_seeds);
+            drop(member_of);
+            drop(wide_count);
+            drop(partner_count);
+            drop(pairs);
+            // Each member goes down the told subsumptions and the projections once, and
+            // every expression it reaches keeps its id. `visited` holds the member that
+            // reached an expression last, so one map serves every member.
+            let mut above: FxHashMap<Ex, Vec<u32>> = FxHashMap::default();
+            let mut visited: FxHashMap<Ex, u32> = FxHashMap::default();
+            let mut stack: Vec<Ex> = Vec::new();
+            for (id, &seed_ex) in members.iter().enumerate() {
+                let id = id as u32;
+                if visited.len() == visited.capacity() {
+                    let grown = visited.capacity().saturating_mul(2).max(4);
+                    take_scratch(hash_table_bytes(grown, size_of::<(Ex, u32)>()), admit)?;
+                    visited.reserve(grown - visited.len());
+                }
+                visited.insert(seed_ex, id);
+                if stack.capacity() == 0 {
+                    take_scratch(4 * size_of::<Ex>(), admit)?;
+                    stack.reserve_exact(4);
+                }
+                stack.push(seed_ex);
+                while let Some(u) = stack.pop() {
+                    tick(1)?;
+                    if !above.contains_key(&u) && above.len() == above.capacity() {
+                        let grown = above.capacity().saturating_mul(2).max(4);
+                        take_scratch(hash_table_bytes(grown, size_of::<(Ex, Vec<u32>)>()), admit)?;
+                        above.reserve(grown - above.len());
+                    }
+                    let entry = above.entry(u).or_default();
+                    if entry.len() == entry.capacity() {
+                        let grown = entry.capacity().saturating_mul(2).max(4);
+                        take_scratch(grown.saturating_mul(size_of::<u32>()), admit)?;
+                        entry.reserve_exact(grown - entry.len());
+                    }
+                    entry.push(id);
+                    let Some(preds) = rev_adj.get(&u) else {
+                        continue;
+                    };
+                    for (at, &p) in preds.iter().enumerate() {
+                        if at > 0 && at.is_multiple_of(32) {
+                            tick(1)?;
+                        }
+                        if p == top_ex || p == bottom_ex || visited.get(&p) == Some(&id) {
+                            continue;
+                        }
+                        if visited.len() == visited.capacity() {
+                            let grown = visited.capacity().saturating_mul(2).max(4);
+                            take_scratch(hash_table_bytes(grown, size_of::<(Ex, u32)>()), admit)?;
+                            visited.reserve(grown - visited.len());
+                        }
+                        visited.insert(p, id);
+                        if stack.len() == stack.capacity() {
+                            let grown = stack.capacity().saturating_mul(2).max(4);
+                            take_scratch(grown.saturating_mul(size_of::<Ex>()), admit)?;
+                            stack.reserve_exact(grown - stack.len());
+                        }
+                        stack.push(p);
+                    }
+                }
+            }
+            drop(visited);
+            drop(stack);
+            drop(members);
+            DisjTags {
+                above,
+                partners,
+                narrow_sets,
+                wide,
+            }
+        };
 
         // Finalize `exist_filler` from projected parts (plus `disjoint_with_atom` fallback).
         let mut exist_filler: FxHashMap<Ex, FillerExpr> = FxHashMap::default();
@@ -9914,10 +10235,6 @@ impl CardIx {
                 size_of::<(Ex, Vec<u32>)>(),
             ))
             .saturating_add(hash_table_bytes(
-                self.filler_disj_tags.capacity(),
-                size_of::<(Ex, Vec<(u32, u32)>)>(),
-            ))
-            .saturating_add(hash_table_bytes(
                 self.tracked_roles.capacity(),
                 size_of::<Role>(),
             ));
@@ -9958,10 +10275,7 @@ impl CardIx {
             tick(1)?;
             total = total.saturating_add(v.capacity().saturating_mul(size_of::<u32>()));
         }
-        for v in self.filler_disj_tags.values() {
-            tick(1)?;
-            total = total.saturating_add(v.capacity().saturating_mul(size_of::<(u32, u32)>()));
-        }
+        total = total.saturating_add(self.filler_disj_tags.bytes_poll(tick)?);
         total = total.saturating_add(self.bg.bytes_poll(tick)?);
         Ok(total)
     }
@@ -10011,11 +10325,7 @@ impl CardIx {
                 .values()
                 .map(|v| size_of::<(Ex, Vec<u32>)>() + v.len() * size_of::<u32>())
                 .sum::<usize>()
-            + self
-                .filler_disj_tags
-                .values()
-                .map(|v| size_of::<(Ex, Vec<(u32, u32)>)>() + v.len() * size_of::<(u32, u32)>())
-                .sum::<usize>()
+            + self.filler_disj_tags.logical_bytes()
             + self.tracked_roles.len() * size_of::<Role>()
             + self.bg.logical_bytes()
     }
@@ -10192,14 +10502,11 @@ impl CardIx {
                 return Ok(false);
             }
         }
-        for (k, av) in &self.filler_disj_tags {
-            tick(1)?;
-            let Some(bv) = other.filler_disj_tags.get(k) else {
-                return Ok(false);
-            };
-            if !slice_eq_poll(av, bv, tick)? {
-                return Ok(false);
-            }
+        if !self
+            .filler_disj_tags
+            .equals_poll(&other.filler_disj_tags, tick)?
+        {
+            return Ok(false);
         }
         for r in &self.tracked_roles {
             tick(1)?;
@@ -12201,6 +12508,183 @@ mod tests {
         assert_eq!(
             solve_ilp(3, &even, SolveBudget::default(), &|| false),
             IlpStatus::Sat(vec![u128::MAX / 2; 3])
+        );
+    }
+
+    /// A member of many sets of two slots above many expressions: the index keeps the
+    /// member once above each expression and each of its partners once, where a list of
+    /// memberships for each expression held the square of the sets.
+    #[test]
+    fn card_ix_keeps_a_shared_disjoint_member_in_linear_space() {
+        use crate::classify::index::{BOTTOM, TOP};
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+
+        const K: u32 = 2000;
+        let card = CardAx {
+            premises: vec![CardPremise {
+                holder: 2,
+                role: 0,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 2,
+            }],
+            ..CardAx::default()
+        };
+        let supers: Vec<Vec<Role>> = vec![vec![0]];
+        let nom = FxHashSet::default();
+        let rdis_ix = RoleDisjointIndex::build(
+            &[],
+            &supers,
+            &[],
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        // `shared ⊓ other_i ⊑ ⊥` for every `i`, each conjunction a node told below bottom
+        let shared: Ex = 10;
+        let other = |i: u32| 100 + i;
+        let conj = |i: u32| 100_000 + i;
+        let told: Vec<(Ex, Ex)> = (0..K).map(|i| (conj(i), BOTTOM)).collect();
+        let conjs: Vec<(Ex, Ex, Ex)> = (0..K).map(|i| (conj(i), shared, other(i))).collect();
+        // a set of three slots beside them, one of two slots with the top class, and one
+        // that names an expression twice
+        let sets: Vec<Vec<Ex>> = vec![vec![20, 21, 22], vec![23, TOP], vec![24, 24]];
+
+        // The build with its admissions counted: the answer, the peak of its
+        // allocations, the most it admitted at once and what it allocated past them.
+        let counted = |conjs: &[(Ex, Ex, Ex)]| {
+            let mut held = 0usize;
+            let mut most = 0usize;
+            admit_begin();
+            let (res, peak) = measure(|| {
+                CardIx::build_admitted(
+                    &card,
+                    &supers,
+                    &rdis_ix,
+                    &[],
+                    &told,
+                    &sets,
+                    &[],
+                    conjs,
+                    &[],
+                    &nom,
+                    64,
+                    &mut |_| Ok::<(), ()>(()),
+                    &mut |bytes, grow| {
+                        if grow {
+                            held = held.saturating_add(bytes);
+                            most = most.max(held);
+                            admit_add(bytes as isize);
+                        } else {
+                            held = held.saturating_sub(bytes);
+                            admit_add(-(bytes as isize));
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            let (_admitted, over) = admit_end();
+            let (built, retained) = res.unwrap();
+            (built, retained, peak.peak, most, over)
+        };
+        // The same conjunctions with the top class in place of the shared operand name
+        // no member, and their told subsumptions and projections take the same scratch,
+        // part of which the build does not itemize. That build leaves the admission of
+        // its seeds unused, which covers some of that scratch, so the two builds are
+        // compared within a few bytes for each set. A list of memberships for each
+        // expression would be megabytes apart.
+        let plain: Vec<(Ex, Ex, Ex)> = (0..K).map(|i| (conj(i), TOP, other(i))).collect();
+        let (without, _, _, _, over_without) = counted(&plain);
+        assert!(without.filler_disj_tags.members_above(shared).is_empty());
+        assert!(without.filler_disj_tags.members_above(other(0)).is_empty());
+        let (built, retained, peak, most, over) = counted(&conjs);
+        assert!(
+            over <= over_without + K as usize * 16,
+            "the members allocated {over} past their admissions, {over_without} without them"
+        );
+        // 2000 sets above 2000 conjunctions: a list for each expression holds four
+        // million memberships, 32 MiB or 16 KiB for each set. The whole index with its
+        // background tables stays under 2 KiB for each set, in what it allocates at
+        // once, in what it admits, which no step releases before the end, and in what
+        // it retains.
+        let linear = K as usize * 2048;
+        assert!(peak <= linear, "peak {peak} past {linear}");
+        assert!(most <= linear, "admitted {most} past {linear}");
+        assert!(retained <= linear, "retained {retained} past {linear}");
+
+        let tags = &built.filler_disj_tags;
+        let one = |e: Ex| {
+            let ms = tags.members_above(e);
+            assert_eq!(ms.len(), 1, "{e} is one member");
+            ms[0]
+        };
+        let m_shared = one(shared);
+        assert_eq!(tags.partners(m_shared).len(), K as usize);
+        assert!(tags.partners(m_shared).is_sorted());
+        for i in [0, 1, K / 2, K - 1] {
+            let m_other = one(other(i));
+            assert_eq!(tags.partners(m_other), [m_shared]);
+            assert!(tags.partners(m_shared).binary_search(&m_other).is_ok());
+            // the conjunction is below both members of its set and of no other set
+            let below = tags.members_above(conj(i));
+            assert_eq!(below.len(), 2);
+            assert!(below.contains(&m_shared) && below.contains(&m_other));
+            assert_eq!(tags.sets_up_to_two(&[m_other]), 1);
+            assert_eq!(tags.sets_up_to_two(&[m_other, m_shared]), 2);
+        }
+        assert_eq!(tags.sets_up_to_two(&[]), 0);
+        assert_eq!(tags.sets_up_to_two(&[m_shared]), 2);
+        assert_eq!(tags.sets_up_to_two(&[one(other(0)), one(other(1))]), 2);
+        // the set of three slots keeps its memberships, and its members have no partner
+        let wide: Vec<(u32, u32)> = [20, 21, 22]
+            .iter()
+            .flat_map(|&e| tags.wide(one(e)).to_vec())
+            .collect();
+        assert_eq!(wide, [(0, 0), (0, 1), (0, 2)]);
+        assert!(tags.partners(one(20)).is_empty());
+        assert_eq!(tags.sets_up_to_two(&[one(20), one(21)]), 1);
+        assert_eq!(tags.sets_up_to_two(&[one(20), one(other(0))]), 2);
+        // the top class is no member, and its set still names the other slot
+        assert!(tags.members_above(TOP).is_empty());
+        assert!(tags.partners(one(23)).is_empty());
+        assert_eq!(tags.sets_up_to_two(&[one(23)]), 1);
+        // an expression in both slots of a set is its own partner in one set
+        assert_eq!(tags.partners(one(24)), [one(24)]);
+        assert_eq!(tags.sets_up_to_two(&[one(24)]), 1);
+        // two builds of the same axioms compare equal, and a different one does not
+        let build = |conjs: &[(Ex, Ex, Ex)]| {
+            CardIx::build_admitted(
+                &card,
+                &supers,
+                &rdis_ix,
+                &[],
+                &told,
+                &sets,
+                &[],
+                conjs,
+                &[],
+                &nom,
+                64,
+                &mut |_| Ok::<(), ()>(()),
+                &mut |_, _| Ok(()),
+            )
+            .unwrap()
+            .0
+        };
+        let again = build(&conjs);
+        assert!(
+            built
+                .equals_poll(&again, &mut |_| Ok::<(), ()>(()))
+                .unwrap()
+        );
+        let fewer = build(&conjs[1..]);
+        assert!(
+            !built
+                .equals_poll(&fewer, &mut |_| Ok::<(), ()>(()))
+                .unwrap()
         );
     }
 

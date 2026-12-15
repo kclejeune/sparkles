@@ -14833,6 +14833,74 @@ fn collect_active_card_state<S: Sink>(
             return None;
         }
         witness_bucket.reserve_exact(singles.len());
+        // The members of disjoint sets at or above the tags of each witness, each once
+        // for a witness, and the witnesses of each member in ascending order. The
+        // passes below read the disjoint sets by member, so a member of many sets under
+        // many tags is read once and not once for each tag.
+        let fail = |guard: &mut Guard<'_, S>| -> Option<ActiveCardState> {
+            guard.release_to(state_mark);
+            None
+        };
+        let mut w_members: Vec<u32> = Vec::new();
+        let mut w_span: Vec<(usize, usize)> = Vec::new();
+        let mut hits: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        if !guard.admit_add(
+            singles
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        ) {
+            return fail(guard);
+        }
+        w_span.reserve_exact(singles.len());
+        // the steps of the member passes since the last read of the meter
+        let mut member_steps = 0usize;
+        for (wi, sw) in singles.iter().enumerate() {
+            let from = w_members.len();
+            for &t in &sw.tags {
+                for &m in card.filler_disj_tags.members_above(t) {
+                    member_steps += 1;
+                    if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                        return fail(guard);
+                    }
+                    if !hits.contains_key(&m) && hits.len() == hits.capacity() {
+                        let grown = hits.capacity().saturating_mul(2).max(4);
+                        if !guard.admit_add(hash_table_bytes(
+                            grown,
+                            std::mem::size_of::<(u32, Vec<usize>)>(),
+                        )) {
+                            return fail(guard);
+                        }
+                        hits.reserve(grown - hits.len());
+                    }
+                    let list = hits.entry(m).or_default();
+                    if list.last() == Some(&wi) {
+                        continue;
+                    }
+                    if !guard_admit_vec_push(list, guard) {
+                        return fail(guard);
+                    }
+                    list.push(wi);
+                    if !guard_admit_vec_push(&w_members, guard) {
+                        return fail(guard);
+                    }
+                    w_members.push(m);
+                }
+            }
+            w_span.push((from, w_members.len()));
+        }
+        // the members above the witnesses of the bucket in hand, and the bucket that
+        // marked each member last
+        let mut bucket_members: Vec<u32> = Vec::new();
+        let mut bucket_of: FxHashMap<u32, usize> = FxHashMap::default();
+        if !hits.is_empty() {
+            if !guard.admit_add(hash_table_bytes(
+                hits.len(),
+                std::mem::size_of::<(u32, usize)>(),
+            )) {
+                return fail(guard);
+            }
+            bucket_of.reserve(hits.len());
+        }
         for (idx, sw) in singles.iter().enumerate() {
             if let Some((bi, (_, _, idxs))) = buckets
                 .iter_mut()
@@ -14891,16 +14959,46 @@ fn collect_active_card_state<S: Sink>(
             }
             let mut q = 1u64;
             if idxs.len() >= 2 {
+                // the sets of more than two slots, by the slots that the bucket fills
                 let mut by_set: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
+                bucket_members.clear();
                 for &si in idxs {
-                    for &t in &singles[si].tags {
-                        if let Some(tags) = card.filler_disj_tags.get(&t) {
-                            for &(sid, slot) in tags {
-                                let s_need = hash_table_bytes(
-                                    by_set.len().saturating_add(1),
-                                    std::mem::size_of::<(u32, FxHashSet<u32>)>(),
+                    let (from, to) = w_span[si];
+                    for &m in &w_members[from..to] {
+                        member_steps += 1;
+                        if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                            return fail(guard);
+                        }
+                        if bucket_of.insert(m, bi) != Some(bi) {
+                            if !guard_admit_vec_push(&bucket_members, guard) {
+                                return fail(guard);
+                            }
+                            bucket_members.push(m);
+                        }
+                        for &(sid, slot) in card.filler_disj_tags.wide(m) {
+                            let s_need = hash_table_bytes(
+                                by_set.len().saturating_add(1),
+                                std::mem::size_of::<(u32, FxHashSet<u32>)>(),
+                            );
+                            if !by_set.contains_key(&sid) && !guard.admit_add(s_need) {
+                                drop(by_set);
+                                drop(witness_bucket);
+                                drop(buckets);
+                                drop(unit_ne);
+                                drop(singles);
+                                drop(self_roles);
+                                drop(active_roles);
+                                drop(active_cons);
+                                guard.release_to(state_mark);
+                                return None;
+                            }
+                            let entry = by_set.entry(sid).or_default();
+                            if !entry.contains(&slot) {
+                                let sl_need = hash_table_bytes(
+                                    entry.len().saturating_add(1),
+                                    std::mem::size_of::<u32>(),
                                 );
-                                if !by_set.contains_key(&sid) && !guard.admit_add(s_need) {
+                                if !guard.admit_add(sl_need) {
                                     drop(by_set);
                                     drop(witness_bucket);
                                     drop(buckets);
@@ -14912,26 +15010,7 @@ fn collect_active_card_state<S: Sink>(
                                     guard.release_to(state_mark);
                                     return None;
                                 }
-                                let entry = by_set.entry(sid).or_default();
-                                if !entry.contains(&slot) {
-                                    let sl_need = hash_table_bytes(
-                                        entry.len().saturating_add(1),
-                                        std::mem::size_of::<u32>(),
-                                    );
-                                    if !guard.admit_add(sl_need) {
-                                        drop(by_set);
-                                        drop(witness_bucket);
-                                        drop(buckets);
-                                        drop(unit_ne);
-                                        drop(singles);
-                                        drop(self_roles);
-                                        drop(active_roles);
-                                        drop(active_cons);
-                                        guard.release_to(state_mark);
-                                        return None;
-                                    }
-                                    entry.insert(slot);
-                                }
+                                entry.insert(slot);
                             }
                         }
                     }
@@ -14940,6 +15019,38 @@ fn collect_active_card_state<S: Sink>(
                     q = q.max(slots.len() as u64);
                 }
                 drop(by_set);
+                // A set of two slots fills both when its two members are above
+                // witnesses of the bucket. Each member reads the shorter of its
+                // partners and the members of the bucket.
+                'narrow: for &m in &bucket_members {
+                    if q >= 2 {
+                        break;
+                    }
+                    let partners = card.filler_disj_tags.partners(m);
+                    if partners.len() <= bucket_members.len() {
+                        for p in partners {
+                            member_steps += 1;
+                            if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                                return fail(guard);
+                            }
+                            if bucket_of.get(p) == Some(&bi) {
+                                q = 2;
+                                break 'narrow;
+                            }
+                        }
+                    } else {
+                        for b in &bucket_members {
+                            member_steps += 1;
+                            if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                                return fail(guard);
+                            }
+                            if partners.binary_search(b).is_ok() {
+                                q = 2;
+                                break 'narrow;
+                            }
+                        }
+                    }
+                }
             }
             let already_stronger = active_cons.iter().any(|c| {
                 c.role == *role && c.kind == CardKind::Min && c.n >= q && c.filler == *filler
@@ -15109,71 +15220,52 @@ fn collect_active_card_state<S: Sink>(
             return None;
         }
         witness_sid_count.resize(singles.len(), 0);
-        for (wi, sw) in singles.iter().enumerate() {
-            let mut seen_sids: Vec<u32> = Vec::new();
-            for &t in &sw.tags {
-                if let Some(tags) = card.filler_disj_tags.get(&t) {
-                    for &(sid, slot) in tags {
-                        if !sid_members.contains_key(&sid)
-                            && !guard.admit_add(hash_table_bytes(
-                                sid_members.len().saturating_add(1),
-                                std::mem::size_of::<(u32, Vec<(u32, usize)>)>(),
-                            ))
-                        {
-                            drop(seen_sids);
-                            drop(sid_members);
-                            drop(witness_sid_count);
-                            drop(in_unit_ne);
-                            drop(raw_edges);
-                            drop(witness_bucket);
-                            drop(unit_ne);
-                            drop(singles);
-                            drop(self_roles);
-                            drop(active_roles);
-                            drop(active_cons);
-                            guard.release_to(state_mark);
-                            return None;
-                        }
-                        let entry = sid_members.entry(sid).or_default();
-                        if !guard_admit_vec_push(entry, guard) {
-                            drop(seen_sids);
-                            drop(sid_members);
-                            drop(witness_sid_count);
-                            drop(in_unit_ne);
-                            drop(raw_edges);
-                            drop(witness_bucket);
-                            drop(unit_ne);
-                            drop(singles);
-                            drop(self_roles);
-                            drop(active_roles);
-                            drop(active_cons);
-                            guard.release_to(state_mark);
-                            return None;
-                        }
-                        entry.push((slot, wi));
-                        if !seen_sids.contains(&sid) {
-                            if !guard_admit_vec_push(&seen_sids, guard) {
-                                drop(seen_sids);
-                                drop(sid_members);
-                                drop(witness_sid_count);
-                                drop(in_unit_ne);
-                                drop(raw_edges);
-                                drop(witness_bucket);
-                                drop(unit_ne);
-                                drop(singles);
-                                drop(self_roles);
-                                drop(active_roles);
-                                drop(active_cons);
-                                guard.release_to(state_mark);
-                                return None;
-                            }
-                            seen_sids.push(sid);
-                        }
+        for wi in 0..singles.len() {
+            let (from, to) = w_span[wi];
+            for &m in &w_members[from..to] {
+                member_steps += 1;
+                if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                    return fail(guard);
+                }
+                for &(sid, slot) in card.filler_disj_tags.wide(m) {
+                    if !sid_members.contains_key(&sid)
+                        && !guard.admit_add(hash_table_bytes(
+                            sid_members.len().saturating_add(1),
+                            std::mem::size_of::<(u32, Vec<(u32, usize)>)>(),
+                        ))
+                    {
+                        drop(sid_members);
+                        drop(witness_sid_count);
+                        drop(in_unit_ne);
+                        drop(raw_edges);
+                        drop(witness_bucket);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
                     }
+                    let entry = sid_members.entry(sid).or_default();
+                    if !guard_admit_vec_push(entry, guard) {
+                        drop(sid_members);
+                        drop(witness_sid_count);
+                        drop(in_unit_ne);
+                        drop(raw_edges);
+                        drop(witness_bucket);
+                        drop(unit_ne);
+                        drop(singles);
+                        drop(self_roles);
+                        drop(active_roles);
+                        drop(active_cons);
+                        guard.release_to(state_mark);
+                        return None;
+                    }
+                    entry.push((slot, wi));
                 }
             }
-            witness_sid_count[wi] = seen_sids.len() as u32;
-            drop(seen_sids);
+            witness_sid_count[wi] = card.filler_disj_tags.sets_up_to_two(&w_members[from..to]);
         }
         for members in sid_members.values() {
             if members.len() < 2 {
@@ -15220,6 +15312,74 @@ fn collect_active_card_state<S: Sink>(
                 }
             }
         }
+        // The sets of two slots, read as the pairs of their members: every witness of
+        // one member is apart from every witness of the other. A member reads the
+        // shorter of its partners and the members above some witness, and a pair is
+        // taken at its lesser member.
+        for &e in &w_members {
+            member_steps += 1;
+            if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                return fail(guard);
+            }
+            // each member once, at its first witness
+            if bucket_of.insert(e, usize::MAX) == Some(usize::MAX) {
+                continue;
+            }
+            let partners = card.filler_disj_tags.partners(e);
+            let by_partner = partners.len() <= hits.len();
+            let mut at = 0usize;
+            let mut others = hits.keys();
+            loop {
+                member_steps += 1;
+                if member_steps.is_multiple_of(32) && !meter.read_mut(1, guard) {
+                    return fail(guard);
+                }
+                let p = if by_partner {
+                    let Some(&p) = partners.get(at) else {
+                        break;
+                    };
+                    at += 1;
+                    if !hits.contains_key(&p) {
+                        continue;
+                    }
+                    p
+                } else {
+                    let Some(&p) = others.next() else {
+                        break;
+                    };
+                    if partners.binary_search(&p).is_err() {
+                        continue;
+                    }
+                    p
+                };
+                if p < e {
+                    continue;
+                }
+                let (we, wp) = (&hits[&e], &hits[&p]);
+                let first_b = witness_bucket[we[0]];
+                let pure_single_bucket = we.iter().chain(wp.iter()).all(|&wi| {
+                    witness_bucket[wi] == first_b && !in_unit_ne[wi] && witness_sid_count[wi] <= 1
+                });
+                if pure_single_bucket {
+                    continue;
+                }
+                for (i, &wa) in we.iter().enumerate() {
+                    if i > 0 && i.is_multiple_of(16) && !meter.read_mut(1, guard) {
+                        return fail(guard);
+                    }
+                    for &wb in wp {
+                        if !push_edge(wa, wb, &mut raw_edges, &mut abstracted, guard) {
+                            return fail(guard);
+                        }
+                    }
+                }
+            }
+        }
+        drop(bucket_of);
+        drop(bucket_members);
+        drop(hits);
+        drop(w_span);
+        drop(w_members);
         drop(sid_members);
         drop(witness_sid_count);
         drop(in_unit_ne);
@@ -21029,7 +21189,7 @@ mod tests {
         let b = a + 1;
         let mut card = CardIx::default();
         card.tracked_roles.insert(r);
-        card.filler_disj_tags.insert(n, vec![(0, 0)]);
+        card.filler_disj_tags.insert_single(n, 0, 0);
         let run = DlRun::new(false, Default::default());
         let mut sink = GroundSink::new(&run);
         sink.cap = 0;
