@@ -1,38 +1,17 @@
 ---
-description: Compare OWL 2 QL query answers, RL derived facts and EL and DL class hierarchies.
+description: Overview of OWL 2 EL, OWL 2 DL, OWL 2 RL and OWL 2 QL benchmark reports.
 ---
 
 # Reasoning and classification
 
-A reference check compares the output of a specific task. Two reasoners can
-agree on the class hierarchy while returning different sets of facts about individuals.
+A reference check compares the output of a specific reasoning task. Two reasoners can agree
+on a class hierarchy while differing on individual assertions or query rewrites.
 
-| OWL 2 profile | What the comparison established |
-|---|---|
-| [QL](reasoning/RESULTS.md#owl-2-ql-query-answers) | All 14 LUBM(1) queries matched Sparkles' own materialization of the QL fragment. The benchmark has no independent Ontop result. |
-| [RL](reasoning/RESULTS.md#against-nemo) | All four materialization workloads finished at both thread counts. The first-round graphs matched Nemo triple for triple with aligned rules. |
-| [EL](el-classification/RESULTS.md#agreement) | All 298 ORE EL class hierarchies matched both ELK and Konclude. |
-| [DL](el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) | All 47 Horn ontologies with individuals matched Konclude. HermiT completed 44 and agreed on all 44. |
-
-The [classification checks](el-classification/RESULTS.md#classification-coverage)
-found a complete hierarchy for MONDO and partial hierarchies for both OWL2Bench DL sizes.
-The [RL scale tests](reasoning/RESULTS.md#owl2bench)
-measure how much data fits in memory.
-
-## Class hierarchies and ontology edits
-
-[Classification](el-classification/RESULTS.md#against-elk) builds a class hierarchy.
-The tests compare time, memory and agreement with ELK, Konclude, Whelk and HermiT.
-The ROBOT comparison times the whole workflow, including file I/O. For editing workflows,
-see [incremental EL classification](el-classification/RESULTS.md#incremental-classification-against-elk),
-[incremental native DL](el-classification/RESULTS.md#incremental-native-dl-classification) and
-[restart reload](el-classification/RESULTS.md#kept-classification-reload).
-
-## When queries need inferred facts
-
-[Materialization](reasoning/RESULTS.md#against-nemo) derives facts before queries run.
-[LUBM](reasoning/RESULTS.md#lubm100) tests queries over a university graph with those
-facts stored. [Query-time reasoning](reasoning/RESULTS.md#query-time-reasoning-latency)
-derives facts as queries need them.
+| OWL 2 profile | Published report | What the comparison establishes |
+|---|---|---|
+| OWL 2 EL | [OWL 2 EL classification](owl-el.md) | All 298 ORE 2015 EL hierarchies match ELK 0.6.0 and Konclude; GO, ChEBI lite and ROBOT workflows match axiom for axiom. |
+| OWL 2 DL | [OWL 2 DL classification](owl-dl.md) | Full 591-ontology ORE 2015 DL sweep on `forge` completes 590/591 within 120 s (591/591 total) at 3.80× total wall speedup over Konclude. |
+| OWL 2 RL | [OWL 2 RL and QL](owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | LUBM(10), OWL2Bench(1), LUBM(100) and OWL2Bench(5) match Nemo 0.10.1 triple for triple at 13.7× to 23.6× speedup. |
+| OWL 2 QL | [OWL 2 RL and QL](owl-rl-ql.md#owl-2-ql-query-answering-against-ontop-550) | LUBM (14/14), NPD (30/31 semantic agreement) and OWL2Bench (9/10) run 20.16× to 71.00× faster than Ontop 5.5.0 on `forge`. |
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

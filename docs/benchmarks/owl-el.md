@@ -1,0 +1,60 @@
+---
+description: Published OWL 2 EL classification results on GO, ChEBI lite and ORE 2015 EL against ELK, Konclude, Whelk, HermiT and ROBOT.
+---
+
+# OWL 2 EL classification
+
+Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation engine. Every comparison below ran on the quiet Intel `forge` benchmark host unless noted otherwise.
+
+[Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
+
+## ORE 2015 EL corpus on forge
+
+The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, build `c02d0ffd8`). Sparkles classified all 298 ontologies completely at both thread counts with zero timeouts and zero errors, matching both ELK 0.6.0 and Konclude on every class hierarchy.
+
+| Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) | Reference agreement |
+|---|---:|---:|---:|---:|---|
+| 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 | Exact match against ELK 0.6.0 and Konclude |
+| 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 | Exact match against ELK 0.6.0 and Konclude |
+
+Raw summary record: [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
+
+## Biomedical and large ORE ontologies
+
+Post-parse classification medians on `forge` compare Sparkles against ELK 0.6.0, Konclude, Whelk 1.2.1 and HermiT. Whelk and HermiT run single-threaded. All five reasoners produce identical taxonomies on ChEBI lite and `ore_ont_868`, while Konclude and HermiT derive seven extra direct edges on GO from its single `InverseObjectProperties` axiom.
+
+| Ontology | Classes | Sparkles 8T | ELK 8T | Konclude 8T | Whelk 1T | HermiT 1T |
+|---|---:|---:|---:|---:|---:|---:|
+| GO 2026-07-26 | 51,986 | 77 ms | 579 ms | 1.32 s | 3.37 s | 28.97 s |
+| ChEBI lite 256 | 238,150 | 393 ms | 2,591 ms | 4.16 s | 16.47 s | 111.55 s |
+| `ore_ont_868` | 981,151 | 599 ms | 5,532 ms | 12.23 s | 28.46 s | 39.31 s |
+| `ore_ont_3836` | 58,887 | 225 ms | 4,621 ms | — | — | — |
+
+Peak resident memory on `forge` at 8 threads (1 thread for Whelk and HermiT) reflects JVM fixed heaps of 4 to 10 GiB for the Java reasoners alongside Sparkles' native allocations.
+
+| Ontology | Sparkles (MiB) | ELK (MiB) | Konclude (MiB) | Whelk (MiB) | HermiT (MiB) |
+|---|---:|---:|---:|---:|---:|
+| GO | 295 | 2,398 | 713 | 5,167 | 6,011 |
+| ChEBI lite | 988 | 4,452 | 2,233 | 8,372 | 7,351 |
+| `ore_ont_868` | 1,688 | 9,185 | 5,952 | 11,015 | 10,146 |
+
+Single-threaded timings across eight large ORE ontologies and the full ELK scaling table appear in [reference reasoners](el-classification/RESULTS.md#reference-reasoners) and [against ELK](el-classification/RESULTS.md#against-elk).
+
+## ROBOT 1.9.11 workflows
+
+`sparkles ontology reason`, `reduce`, `relax` and `materialize` mirror ROBOT 1.9.11 defaults and chain in memory without intermediate files. Every command and the `reason relax reduce` pipeline match ROBOT 1.9.11 axiom for axiom on GO and ChEBI lite, including annotations.
+
+| Command | GO time (s) | GO peak RSS (MiB) | ChEBI lite time (s) | ChEBI lite peak RSS (MiB) |
+|---|---:|---:|---:|---:|
+| `robot reason` | 14.04 | 3,597 | 30.63 | 8,287 |
+| `sparkles ontology reason` | 3.45 | 1,525 | 7.74 | 2,516 |
+| `sparkles ontology reason relax reduce` | 3.87 | 1,527 | 10.27 | 2,516 |
+| `sparkles ontology classify` | 2.77 | 1,374 | 5.61 | 2,563 |
+
+All rows are 3-run `forge` medians from RDF/XML input to functional-style output with an 8 GiB heap for ROBOT.
+
+## Incremental EL edits and restart reload
+
+Sparkles tracks inter-context dependencies so small ontology edits clear only affected contexts instead of reclassifying the full hierarchy. Large structural removals remain faster in ELK. Persisted classifications reload with SHA-256 verification instead of re-running saturation on startup.
+
+See [incremental classification against ELK](el-classification/RESULTS.md#incremental-classification-against-elk), [kept classification reload](el-classification/RESULTS.md#kept-classification-reload) and [ROBOT workflows](el-classification/RESULTS.md#robot) for the complete tables and provenance records.

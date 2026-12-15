@@ -8,10 +8,60 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 ## Result index
 
+- [Quiet forge ORE 2015 DL and EL corpus](#quiet-forge-ore-2015-dl-and-el-corpus)
 - [Classification coverage](#classification-coverage), [reference agreement](#agreement), [ELK](#against-elk), [ROBOT](#robot) and [other reasoners](#reference-reasoners)
 - [ORE 2015 DL parity](#ore-2015-dl-held-out-and-final-set), [Horn bounds](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) and [Horn rules against Konclude](#the-horn-rules-with-individuals-against-konclude)
 - [Incremental DL](#incremental-native-dl-classification), [incremental EL](#incremental-classification-against-elk) and [reload](#kept-classification-reload)
 - [Rooted classification](#rooted-classification-by-default), [counting](#counting-by-default-on-ore-2015-dl-development-files) and [object keys](#object-key-encoding-per-key)
+
+## Quiet forge ORE 2015 DL and EL corpus
+
+On quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9), build
+`fae32d79b` completes 590 of 591 ORE 2015 DL ontologies within 120 seconds and 10 GiB
+(587 strict plus 3 lenient IRI mode in 0.62 s; zero partial results and zero OOMs) and
+completes 591 of 591 with `ore_ont_1194.owl` finishing in 156.42 s. Konclude 0.7.0-1138
+completes 583 of 591 at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread.
+HermiT 1.4.5.519 completes 459 of 591 under a 30-second limit (128 timeouts). All 590
+120-second runs produce byte-identical 1-thread and 4-thread SHA-256 taxonomies, 575 of 580
+common completed runs match Konclude via `el-oracle.py`, and all 4 remaining non-OOM files
+(`ore_ont_15516.owl` and `ore_ont_2669.owl` inconsistent; `ore_ont_15682.owl` and
+`ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`).
+
+| Comparison | Common ok | Sparkles total (s) | Peer total (s) | Total speedup | Geomean speedup | Sparkles wins | Sparkles median (ms) | Peer median (ms) | Sparkles p95 (s) | Peer p95 (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| vs Konclude 0.7.0-1138 (4T) | 580 | 237.97 | 904.27 | 3.80× | 2.62× | 539 / 580 (92.9%) | 73.0 | 172.0 | 2.40 | 8.12 |
+| vs Konclude 0.7.0-1138 (1T) | 579 | 356.75 | 1,159.46 | 3.25× | 2.53× | 540 / 579 (93.3%) | 73.1 | 170.7 | 3.48 | 8.94 |
+| vs HermiT 1.4.5.519 (1T, 30 s) | 458 | 91.30 | 1,909.39 | 20.91× | 25.21× | 456 / 458 (99.6%) | 46.4 | 1,136.4 | 0.84 | 24.11 |
+
+Representative hard ORE 2015 DL ontologies from the same `forge` run:
+
+| Ontology | Sparkles 4T (ms) | Sparkles 1T (ms) | Konclude 4T (ms) | Konclude 4T status |
+|---|---:|---:|---:|---|
+| `ore_ont_3215.owl` | 3,436.5 | 7,334.3 | 43,502.7 | ok |
+| `ore_ont_7192.owl` | 7,206.1 | 9,181.3 | 120,379.4 | timeout |
+| `ore_ont_9151.owl` | 2,488.8 | 3,853.9 | 797.9 | ok |
+| `ore_ont_13912.owl` | 31.8 | 41.6 | 108.3 | ok |
+| `ore_ont_15682.owl` | 110.1 | 201.9 | 78.1 | ok |
+| `ore_ont_15803.owl` | 2,220.9 | 2,353.0 | 19,116.0 | ok |
+| `ore_ont_4911.owl` | 5,989.8 | 7,123.6 | 17,210.2 | ok |
+| `ore_ont_13647.owl` | 4,209.0 | 4,672.7 | 15,125.5 | ok |
+| `ore_ont_9899.owl` | 303.0 | 367.6 | 499.3 | ok |
+| `ore_ont_6132.owl` | 297.8 | 350.4 | 542.6 | ok |
+| `ore_ont_7646.owl` | 51,772.2 | 80,515.7 | 42,058.4 | oom |
+| `ore_ont_11553.owl` | 14,361.7 | 48,756.0 | 20,064.5 | oom |
+| `ore_ont_11196.owl` | 13,406.2 | 44,555.7 | 20,961.7 | oom |
+| `ore_ont_10621.owl` | 10,812.9 | 18,627.1 | 8,850.4 | ok |
+
+On the same quiet `forge` host, build `c02d0ffd8` classified all 298 ORE 2015 EL ontologies
+at both thread counts: 73.84 s total (44.7 ms median, 1,542.9 ms p95) at 4 threads and
+87.11 s total (40.8 ms median, 2,035.5 ms p95) at 1 thread.
+
+| Corpus | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
+|---|---:|---:|---:|---:|---:|
+| ORE 2015 EL | 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 |
+| ORE 2015 EL | 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 |
+
+See [summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) for the immutable record.
 
 ## Checked finite models on the rooted wine ablations
 
@@ -805,6 +855,7 @@ The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
 
 | Study | Host | Build | Inputs and digests | Evidence |
 |---|---|---|---|---|
+| [Quiet forge ORE 2015 DL and EL corpus](#quiet-forge-ore-2015-dl-and-el-corpus) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9) | Sparkles DL `fae32d79b401e4793a705a762a028f4abc77a8e2`, EL `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Konclude 0.7.0-1138, HermiT 1.4.5.519 | Full 591-ontology ORE 2015 DL corpus and 298-ontology ORE 2015 EL corpus | [summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) |
 | [ORE 2015 DL held-out and final set](#ore-2015-dl-held-out-and-final-set) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`, release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | [Coverage analysis](../../specs/F24-owl-classification/SPEC.md#outcome) |
 | [Horn bounds on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, heavy lock) | Release `el_classify`, `crates` tree `92d82d78e30d65a47a6f291ee909ca1934b3b090`, Rust 1.99.1, Boxington 2.0.1, Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`, sweep binary SHA-256 `2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624`, input digests in the record | [record.json](runs/2026-12-09-horn-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-horn-bounds-konclude-atlas/compare.jsonl) |
 | [Assigned picks on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, heavy lock) | Release `el_classify`, `crates` tree `721ba6879d9559d9baf96a8cf0453e4a1e0c3e17`, Rust 1.99.1, Boxington 2.0.1, Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`, sweep binary SHA-256 `ca192c4dd6e68480d0f0d7efb24459d4a5af9261f6ad2b691a293c0f4deb1216`, input digests in the record | [record.json](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-assigned-bounds-konclude-atlas/compare.jsonl) |

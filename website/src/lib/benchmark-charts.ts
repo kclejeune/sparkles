@@ -687,6 +687,76 @@ function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T
   };
 }
 
+interface ForgeUnifiedSummary {
+  readonly host: string;
+  readonly dl_commit: string;
+  readonly el_rl_commit: string;
+  readonly dl: {
+    readonly sparkles_t4_120s_complete: number;
+    readonly sparkles_t4_all_complete: number;
+    readonly vs_konclude_t4: {
+      readonly common_ok: number;
+      readonly geomean_speedup: number;
+      readonly a_wins: number;
+      readonly b_wins: number;
+      readonly a_total_s: number;
+      readonly b_total_s: number;
+      readonly total_speedup: number;
+      readonly a_median_ms: number;
+      readonly b_median_ms: number;
+      readonly a_p95_ms: number;
+      readonly b_p95_ms: number;
+    };
+    readonly vs_konclude_t1: {
+      readonly common_ok: number;
+      readonly geomean_speedup: number;
+      readonly a_wins: number;
+      readonly b_wins: number;
+      readonly a_total_s: number;
+      readonly b_total_s: number;
+      readonly total_speedup: number;
+      readonly a_median_ms: number;
+      readonly b_median_ms: number;
+      readonly a_p95_ms: number;
+      readonly b_p95_ms: number;
+    };
+    readonly vs_hermit_t1: {
+      readonly common_ok: number;
+      readonly geomean_speedup: number;
+      readonly a_wins: number;
+      readonly b_wins: number;
+      readonly a_total_s: number;
+      readonly b_total_s: number;
+      readonly total_speedup: number;
+      readonly a_median_ms: number;
+      readonly b_median_ms: number;
+      readonly a_p95_ms: number;
+      readonly b_p95_ms: number;
+    };
+    readonly spotlight: Record<
+      string,
+      {
+        readonly sparkles_t4_ms: number;
+        readonly sparkles_t1_ms: number;
+        readonly konclude_t4_ms: number;
+        readonly konclude_t4_status: string;
+      }
+    >;
+  };
+  readonly el: {
+    readonly ore2015_t4: { readonly ok: number; readonly total: number; readonly total_s: number; readonly median_ms: number; readonly p95_ms: number };
+    readonly ore2015_t1: { readonly ok: number; readonly total: number; readonly total_s: number; readonly median_ms: number; readonly p95_ms: number };
+  };
+}
+
+function readForgeUnifiedSummary(docsDir: string): ForgeUnifiedSummary {
+  const fullPath = path.join(
+    docsDir,
+    "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json",
+  );
+  return JSON.parse(fs.readFileSync(fullPath, "utf8")) as ForgeUnifiedSummary;
+}
+
 /** Build charts for `/benchmarks/` overview from `loading`, `watdiv`, `dbpedia`, `synthetic`, `reasoning`, `el-classification`, `memory`. */
 function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const loadingTables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
@@ -726,9 +796,10 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const lubmQ2Bars = engineBarsFromRow(lubmTable, lubmQ2Row, FIVE_ENGINES, parseLeadingNumber, fmtMs, "lower");
 
   const nemoTable = requireTable(reasonTables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
+  const nemoProfileCol = colIndex(nemoTable, /^Profile$/i);
   const nemoLubm100 = requireRow(
     nemoTable,
-    (r) => r[0] === "LUBM(100)" && /owl-rl/i.test(r[1] ?? ""),
+    (r) => r[0] === "LUBM(100)" && /owl-rl/i.test(r[nemoProfileCol] ?? ""),
     "Nemo LUBM(100) owl-rl",
   );
   const nemoVal = parseLeadingNumber(cell(nemoLubm100, colIndex(nemoTable, /^Nemo$/)));
@@ -739,6 +810,15 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       { label: "Sparkles (20T)", value: sp20Val, display: fmtSec(sp20Val), highlight: true },
       { label: "Sparkles (1T)", value: sp1Val, display: fmtSec(sp1Val), highlight: true },
       { label: "Nemo 0.10.1", value: nemoVal, display: fmtSec(nemoVal), note: "1T" },
+    ],
+    "lower",
+  );
+
+  const forgeSummary = readForgeUnifiedSummary(docsDir);
+  const ore591Kon4Bars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: forgeSummary.dl.vs_konclude_t4.a_total_s, display: fmtSec(forgeSummary.dl.vs_konclude_t4.a_total_s), highlight: true },
+      { label: "Konclude (4T)", value: forgeSummary.dl.vs_konclude_t4.b_total_s, display: fmtSec(forgeSummary.dl.vs_konclude_t4.b_total_s) },
     ],
     "lower",
   );
@@ -848,8 +928,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtMs(spQ2),
             badge: peerBadge(lubmQ2Bars, "lower", { includeSecond: true }),
             bars: lubmQ2Bars,
-            href: "/benchmarks/reasoning/",
-            hrefLabel: "Reasoning report",
+            href: "/benchmarks/owl-rl-ql/",
+            hrefLabel: "OWL 2 RL & QL report",
           },
         ],
       },
@@ -857,15 +937,27 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
         label: "Reasoning & Classification",
         charts: [
           {
+            id: "overview-dl-ore591",
+            title: "OWL 2 DL · ORE 2015 corpus (580 common ok · 4T)",
+            subtitle: "Lower is better · total wall time · quiet forge",
+            direction: "lower",
+            headline: fmtSec(forgeSummary.dl.vs_konclude_t4.a_total_s),
+            badge: peerBadge(ore591Kon4Bars, "lower"),
+            bars: ore591Kon4Bars,
+            caption: `590/591 complete within 120 s (591/591 total) · ${forgeSummary.dl.vs_konclude_t4.geomean_speedup.toFixed(2)}× geomean · ${forgeSummary.dl.vs_konclude_t4.a_wins}/${forgeSummary.dl.vs_konclude_t4.common_ok} wins`,
+            href: "/benchmarks/owl-dl/",
+            hrefLabel: "OWL 2 DL report",
+          },
+          {
             id: "overview-nemo-lubm100",
             title: "OWL 2 RL closure · LUBM(100)",
-            subtitle: "Lower is better · 10.9M derived triples",
+            subtitle: "Lower is better · 10.9M derived triples · quiet forge",
             direction: "lower",
             headline: fmtSec(sp20Val),
             badge: peerBadge(nemoBars, "lower", { featuredValue: sp20Val }),
             bars: nemoBars,
-            href: "/benchmarks/reasoning/",
-            hrefLabel: "Reasoning report",
+            href: "/benchmarks/owl-rl-ql/",
+            hrefLabel: "OWL 2 RL & QL report",
           },
           {
             id: "overview-elk-go",
@@ -877,8 +969,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             badge: peerBadge(el5.goBars, "lower", { includeSecond: true }),
             bars: el5.goBars,
             caption: "Whelk and HermiT are single-threaded; Konclude and HermiT derive 7 extra direct edges from GO's single inverse axiom.",
-            href: "/benchmarks/el-classification/",
-            hrefLabel: "Classification report",
+            href: "/benchmarks/owl-el/",
+            hrefLabel: "OWL 2 EL report",
           },
           {
             id: "overview-elk-chebi",
@@ -890,8 +982,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             badge: peerBadge(el5.chebiBars, "lower", { includeSecond: true }),
             bars: el5.chebiBars,
             caption: "Whelk and HermiT are single-threaded; all five engines derive identical taxonomies.",
-            href: "/benchmarks/el-classification/",
-            hrefLabel: "Classification report",
+            href: "/benchmarks/owl-el/",
+            hrefLabel: "OWL 2 EL report",
           },
           {
             id: "overview-ore-868",
@@ -902,8 +994,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(spOre),
             badge: peerBadge(ore868Bars, "lower", { includeSecond: true }),
             bars: ore868Bars,
-            href: "/benchmarks/el-classification/",
-            hrefLabel: "Classification report",
+            href: "/benchmarks/owl-el/",
+            hrefLabel: "OWL 2 EL report",
           },
           {
             id: "overview-dl-horn-konclude",
@@ -915,8 +1007,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true, featuredValue: dlData.hornGeomean44Sp4Ms }),
             bars: overviewDlHornBars,
             caption: `All 47 files vs Konclude: ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T · HermiT matched all 44 it completed`,
-            href: "/benchmarks/el-classification/",
-            hrefLabel: "Classification report",
+            href: "/benchmarks/owl-dl/",
+            hrefLabel: "OWL 2 DL report",
           },
           {
             id: "overview-dl-incremental",
@@ -936,8 +1028,8 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
               "lower",
             ),
             caption: `150/150 removals & returns exact · kept restart reload ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)}`,
-            href: "/benchmarks/el-classification/",
-            hrefLabel: "Classification report",
+            href: "/benchmarks/owl-dl/",
+            hrefLabel: "OWL 2 DL report",
           },
         ],
       },
@@ -1349,9 +1441,11 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
   };
 }
 
-function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
+function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
   const nemoTable = requireTable(tables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
+  const nemoProfileCol = colIndex(nemoTable, /^Profile$/i);
+  const qlTable = requireTable(tables, (t) => /owl 2 ql query answers/i.test(t.heading), "OWL 2 QL query answers");
   const lubmTable = requireTable(tables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
   const incrTable = requireTable(
     tables,
@@ -1361,7 +1455,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
   const makeNemo = (id: string, input: string, profile: string, title: string, derivedLabel: string): BenchmarkChart => {
     const row = requireRow(
       nemoTable,
-      (r) => r[0] === input && r[1]?.toLowerCase() === profile.toLowerCase(),
+      (r) => r[0] === input && r[nemoProfileCol]?.toLowerCase() === profile.toLowerCase(),
       `${input} ${profile}`,
     );
     const nemo = parseLeadingNumber(cell(row, colIndex(nemoTable, /^Nemo$/)));
@@ -1383,6 +1477,33 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
       headline: fmtSec(sp20),
       badge: peerBadge(bars, "lower", { featuredValue: sp20 }),
       bars,
+    };
+  };
+
+  const makeQl = (id: string, pattern: RegExp, title: string, caption: string): BenchmarkChart => {
+    const row = requireRow(qlTable, (r) => pattern.test(r[0] ?? ""), `QL ${title}`);
+    const spTotal = parseLeadingNumber(cell(row, colIndex(qlTable, /^Sparkles total/i)));
+    const onTotal = parseLeadingNumber(cell(row, colIndex(qlTable, /^Ontop total/i)));
+    const spMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Sparkles median/i)));
+    const onMed = parseLeadingNumber(cell(row, colIndex(qlTable, /^Ontop median/i)));
+    const bars = sortBars(
+      [
+        { label: "Sparkles QL", value: spTotal, display: fmtSec(spTotal), highlight: true },
+        { label: "Ontop 5.5.0", value: onTotal, display: fmtSec(onTotal) },
+      ],
+      "lower",
+    );
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}total cold wall · quiet forge`,
+      direction: "lower",
+      scale,
+      headline: fmtSec(spTotal),
+      badge: peerBadge(bars, "lower"),
+      bars,
+      caption: `${caption} · median ${fmtMs(spMed)} vs ${fmtMs(onMed)}`,
     };
   };
 
@@ -1433,26 +1554,35 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
   };
 
   return {
-    eyebrow: "LUBM & Reasoning",
-    heading: "Materialization speed and materialized query latency",
-    summary: "LUBM models a university. One test derives facts from its schema. Another queries the expanded graph.",
+    eyebrow: "OWL 2 RL & QL",
+    heading: "OWL 2 RL materialization against Nemo and OWL 2 QL rewriting against Ontop",
+    summary: "Compare forward-chaining RL closures, query-time QL rewriting, materialized LUBM queries and incremental updates.",
     tabs: [
       {
         label: "OWL 2 RL Materialization",
         charts: [
-          makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples"),
-          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples"),
-          makeNemo("reas-nemo-lubm10-rl", "LUBM(10)", "owl-rl", "LUBM(10) · OWL 2 RL", "1.04M derived triples"),
-          makeNemo("reas-nemo-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) · OWL 2 RL", "1.4M derived triples"),
+          makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples · quiet forge"),
+          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples · Atlas 24 GiB"),
+          makeNemo("reas-nemo-lubm10-rl", "LUBM(10)", "owl-rl", "LUBM(10) · OWL 2 RL", "1.04M derived triples · quiet forge"),
+          makeNemo("reas-nemo-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) · OWL 2 RL", "1.4M derived triples · quiet forge"),
+        ],
+      },
+      {
+        label: "OWL 2 QL vs Ontop",
+        charts: [
+          makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "25.58× geomean · 14/14 exact bag match"),
+          makeQl("reas-ql-npd", /^NPD/i, "NPD · 30 agreeing queries (excl. q12)", "71.00× geomean · q12 excluded due to Ontop Cartesian product"),
+          makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "39.16× geomean · q20 excluded (known extra reflexive rows)"),
+          makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.16× geomean · q20 excluded (known extra reflexive rows)"),
         ],
       },
       {
         label: "RDFS Materialization",
         charts: [
-          makeNemo("reas-nemo-lubm100-rdfs", "LUBM(100)", "rdfs", "LUBM(100) · RDFS", "5.5M derived triples"),
-          makeNemo("reas-nemo-o2b5-rdfs", "OWL2Bench(5)", "rdfs", "OWL2Bench(5) · RDFS", "148K derived triples"),
-          makeNemo("reas-nemo-lubm10-rdfs", "LUBM(10)", "rdfs", "LUBM(10) · RDFS", "526K derived triples"),
-          makeNemo("reas-nemo-o2b1-rdfs", "OWL2Bench(1)", "rdfs", "OWL2Bench(1) · RDFS", "23K derived triples"),
+          makeNemo("reas-nemo-lubm100-rdfs", "LUBM(100)", "rdfs", "LUBM(100) · RDFS", "5.5M derived triples · Atlas"),
+          makeNemo("reas-nemo-o2b5-rdfs", "OWL2Bench(5)", "rdfs", "OWL2Bench(5) · RDFS", "148K derived triples · Atlas"),
+          makeNemo("reas-nemo-lubm10-rdfs", "LUBM(10)", "rdfs", "LUBM(10) · RDFS", "526K derived triples · Atlas"),
+          makeNemo("reas-nemo-o2b1-rdfs", "OWL2Bench(1)", "rdfs", "OWL2Bench(1) · RDFS", "23K derived triples · Atlas"),
         ],
       },
       {
@@ -1472,13 +1602,13 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Sparkles starts with loaded data. Nemo includes parsing and runs on one thread.",
+    footnote: "RL runs start from a loaded store in Sparkles; Nemo includes parsing and runs single-threaded. QL runs compare cold-process wall time.",
   };
 }
 
-function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
+function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
-  const dlData = extractNativeDlData(docsDir, tables);
+  const forgeSummary = readForgeUnifiedSummary(docsDir);
   const el5 = extractElFiveEngine8T(tables);
   const elkTable = requireTable(tables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
   const refGo = requireTable(
@@ -1580,47 +1710,6 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   const spReasonChebi = parseLeadingNumber(cell(spReasonRow, chebiTimeCol));
   const spClassifyChebi = parseLeadingNumber(cell(spClassifyRow, chebiTimeCol));
 
-  const makeHornKoncludeChart = (
-    id: string,
-    title: string,
-    subtitle: string,
-    row: HornKoncludeRow,
-    caption?: string,
-  ): BenchmarkChart => {
-    const rawBars: BenchmarkBar[] = [
-      { label: "Sparkles (4T)", value: row.sp4, display: fmtMs(row.sp4), highlight: true },
-      { label: "Sparkles (1T)", value: row.sp1, display: fmtMs(row.sp1), highlight: true },
-      { label: "Konclude (4T)", value: row.kon4, display: fmtMs(row.kon4) },
-      { label: "Konclude (1T)", value: row.kon1, display: fmtMs(row.kon1) },
-    ];
-    if (typeof row.hermit1 === "number") {
-      rawBars.push({ label: "HermiT (1T)", value: row.hermit1, display: fmtMs(row.hermit1) });
-    }
-    const bars = sortBars(rawBars, "lower");
-    const scale = autoScale(bars);
-    return {
-      id,
-      title,
-      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}${subtitle}`,
-      direction: "lower",
-      scale,
-      headline: fmtMs(row.sp4),
-      badge: peerBadge(bars, "lower", { includeSecond: true, featuredValue: row.sp4 }),
-      bars,
-      ...(caption ? { caption } : {}),
-    };
-  };
-
-  const dlHornGeomeanBars = sortBars(
-    [
-      { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
-      { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
-      { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
-      { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
-      { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
-    ],
-    "lower",
-  );
   const robotGoBars: BenchmarkBar[] = [
     { label: "sparkles classify", value: spClassifyGo, display: fmtSec(spClassifyGo), highlight: true, note: "taxonomy" },
     { label: "sparkles reason", value: spReasonGo, display: fmtSec(spReasonGo), highlight: true },
@@ -1632,15 +1721,25 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
     { label: "robot reason", value: robotChebiVal, display: fmtSec(robotChebiVal) },
   ];
 
-  const tboxSpd1 = speedupRatio(dlData.incrHornTbox1.keptRemoval, dlData.incrHornTbox1.fresh, "lower");
-  const aboxSpd1 = speedupRatio(dlData.incrHornAbox1.keptRemoval, dlData.incrHornAbox1.fresh, "lower");
-  const alchiqSpd4 = speedupRatio(dlData.incrAlchiq4.keptRemoval, dlData.incrAlchiq4.fresh, "lower");
-  const tierDSpd4 = speedupRatio(dlData.incrTierD4.keptRemoval, dlData.incrTierD4.fresh, "lower");
+  const oreElWallBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: forgeSummary.el.ore2015_t4.total_s, display: fmtSec(forgeSummary.el.ore2015_t4.total_s), highlight: true },
+      { label: "Sparkles (1T)", value: forgeSummary.el.ore2015_t1.total_s, display: fmtSec(forgeSummary.el.ore2015_t1.total_s) },
+    ],
+    "lower",
+  );
+  const oreElP95Bars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: forgeSummary.el.ore2015_t4.p95_ms, display: fmtDurationMs(forgeSummary.el.ore2015_t4.p95_ms), highlight: true },
+      { label: "Sparkles (1T)", value: forgeSummary.el.ore2015_t1.p95_ms, display: fmtDurationMs(forgeSummary.el.ore2015_t1.p95_ms) },
+    ],
+    "lower",
+  );
 
   return {
-    eyebrow: "OWL 2 EL & Native DL Classification",
+    eyebrow: "OWL 2 EL Classification",
     heading: "Classification latency and memory against ELK, Konclude, Whelk, HermiT and ROBOT",
-    summary: "Build a class hierarchy, update it after an edit or reload a saved classification.",
+    summary: "Classify GO, ChEBI lite and all 298 ORE 2015 EL ontologies in memory or through ROBOT-compatible pipelines.",
     tabs: [
       {
         label: "OWL 2 EL (8T)",
@@ -1685,6 +1784,272 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             "58,887 classes",
             "Measured against ELK 0.6.0 on Forge; identical taxonomies.",
           ),
+        ],
+      },
+      {
+        label: "ORE 2015 EL (298)",
+        charts: [
+          {
+            id: "el-ore298-total",
+            title: "ORE 2015 EL corpus · total wall (298/298 ok)",
+            subtitle: "Lower is better · quiet forge · build c02d0ffd8",
+            direction: "lower",
+            headline: fmtSec(forgeSummary.el.ore2015_t4.total_s),
+            badge: `${fmtRatio(speedupRatio(forgeSummary.el.ore2015_t4.total_s, forgeSummary.el.ore2015_t1.total_s, "lower"))} 4T vs 1T`,
+            bars: oreElWallBars,
+            caption: `Median ${fmtMs(forgeSummary.el.ore2015_t4.median_ms)} (4T) and ${fmtMs(forgeSummary.el.ore2015_t1.median_ms)} (1T) · 298/298 exact match against ELK and Konclude`,
+          },
+          {
+            id: "el-ore298-p95",
+            title: "ORE 2015 EL corpus · p95 latency",
+            subtitle: "Lower is better · quiet forge · 298 ontologies",
+            direction: "lower",
+            headline: fmtDurationMs(forgeSummary.el.ore2015_t4.p95_ms),
+            badge: `${fmtRatio(speedupRatio(forgeSummary.el.ore2015_t4.p95_ms, forgeSummary.el.ore2015_t1.p95_ms, "lower"))} 4T vs 1T`,
+            bars: oreElP95Bars,
+            caption: "Zero timeouts and zero errors at both thread counts.",
+          },
+        ],
+      },
+      {
+        label: "Reference Reasoners (1T)",
+        charts: [
+          {
+            id: "el-ref-go",
+            title: "Gene Ontology · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: goRefBars[0]!.display,
+            badge: peerBadge(goRefBars, "lower"),
+            bars: goRefBars,
+          },
+          {
+            id: "el-ref-chebi",
+            title: "ChEBI lite · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: chebiRefBars[0]!.display,
+            badge: peerBadge(chebiRefBars, "lower"),
+            bars: chebiRefBars,
+          },
+          {
+            id: "el-ref-ore868",
+            title: "ore_ont_868 (981k classes) · 1 thread",
+            subtitle: "Lower is better · log scale · classification time",
+            direction: "lower",
+            scale: "log",
+            headline: oreRefBars[0]!.display,
+            badge: peerBadge(oreRefBars, "lower", { includeSecond: true }),
+            bars: oreRefBars,
+          },
+          {
+            id: "el-ref-ore868-mem",
+            title: "ore_ont_868 · peak RSS",
+            subtitle: "Lower is better · MiB (8T where supported)",
+            direction: "lower",
+            headline: oreMemBars[0]!.display,
+            badge: peerBadge(oreMemBars, "lower"),
+            bars: oreMemBars,
+          },
+        ],
+      },
+      {
+        label: "ROBOT CLI Workflows",
+        charts: [
+          {
+            id: "el-robot-go",
+            title: "GO end-to-end RDF/XML pipeline",
+            subtitle: "Lower is better · parse, classify & write OFN",
+            direction: "lower",
+            headline: fmtSec(spReasonGo),
+            badge: peerBadge(robotGoBars, "lower", { featuredValue: spReasonGo }),
+            bars: robotGoBars,
+          },
+          {
+            id: "el-robot-chebi",
+            title: "ChEBI lite end-to-end RDF/XML pipeline",
+            subtitle: "Lower is better · parse, classify & write OFN",
+            direction: "lower",
+            headline: fmtSec(spReasonChebi),
+            badge: peerBadge(robotChebiBars, "lower", { featuredValue: spReasonChebi }),
+            bars: robotChebiBars,
+          },
+        ],
+      },
+    ],
+    footnote: "All ELK, Konclude, Whelk, HermiT, ROBOT and ORE 2015 EL comparisons ran on quiet Forge.",
+  };
+}
+
+function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
+  const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
+  const forgeSummary = readForgeUnifiedSummary(docsDir);
+  const dlData = extractNativeDlData(docsDir, tables);
+
+  const kon4 = forgeSummary.dl.vs_konclude_t4;
+  const kon1 = forgeSummary.dl.vs_konclude_t1;
+  const her1 = forgeSummary.dl.vs_hermit_t1;
+
+  const oreKon4WallBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: kon4.a_total_s, display: fmtSec(kon4.a_total_s), highlight: true },
+      { label: "Konclude (4T)", value: kon4.b_total_s, display: fmtSec(kon4.b_total_s) },
+    ],
+    "lower",
+  );
+  const oreKon1WallBars = sortBars(
+    [
+      { label: "Sparkles (1T)", value: kon1.a_total_s, display: fmtSec(kon1.a_total_s), highlight: true },
+      { label: "Konclude (1T)", value: kon1.b_total_s, display: fmtSec(kon1.b_total_s) },
+    ],
+    "lower",
+  );
+  const oreHer1WallBars = sortBars(
+    [
+      { label: "Sparkles (1T)", value: her1.a_total_s, display: fmtSec(her1.a_total_s), highlight: true },
+      { label: "HermiT (1T)", value: her1.b_total_s, display: fmtSec(her1.b_total_s) },
+    ],
+    "lower",
+  );
+  const oreKon4MedBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: kon4.a_median_ms, display: fmtMs(kon4.a_median_ms), highlight: true },
+      { label: "Konclude (4T)", value: kon4.b_median_ms, display: fmtMs(kon4.b_median_ms) },
+    ],
+    "lower",
+  );
+
+  const makeSpotlight = (id: string, file: string, label: string): BenchmarkChart => {
+    const entry = forgeSummary.dl.spotlight[file];
+    if (!entry) throw new Error(`benchmark-charts: missing DL spotlight entry ${file}`);
+    const bars = sortBars(
+      [
+        { label: "Sparkles (4T)", value: entry.sparkles_t4_ms, display: fmtDurationMs(entry.sparkles_t4_ms), highlight: true },
+        { label: "Sparkles (1T)", value: entry.sparkles_t1_ms, display: fmtDurationMs(entry.sparkles_t1_ms), highlight: true },
+        { label: "Konclude (4T)", value: entry.konclude_t4_ms, display: fmtDurationMs(entry.konclude_t4_ms) },
+      ],
+      "lower",
+    );
+    const scale = autoScale(bars);
+    return {
+      id,
+      title: `${file.replace(/\.owl$/, "")} · ${label}`,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}quiet forge`,
+      direction: "lower",
+      scale,
+      headline: fmtDurationMs(entry.sparkles_t4_ms),
+      badge: peerBadge(bars, "lower", { featuredValue: entry.sparkles_t4_ms }),
+      bars,
+    };
+  };
+
+  const makeHornKoncludeChart = (
+    id: string,
+    title: string,
+    subtitle: string,
+    row: HornKoncludeRow,
+    caption?: string,
+  ): BenchmarkChart => {
+    const rawBars: BenchmarkBar[] = [
+      { label: "Sparkles (4T)", value: row.sp4, display: fmtMs(row.sp4), highlight: true },
+      { label: "Sparkles (1T)", value: row.sp1, display: fmtMs(row.sp1), highlight: true },
+      { label: "Konclude (4T)", value: row.kon4, display: fmtMs(row.kon4) },
+      { label: "Konclude (1T)", value: row.kon1, display: fmtMs(row.kon1) },
+    ];
+    if (typeof row.hermit1 === "number") {
+      rawBars.push({ label: "HermiT (1T)", value: row.hermit1, display: fmtMs(row.hermit1) });
+    }
+    const bars = sortBars(rawBars, "lower");
+    const scale = autoScale(bars);
+    return {
+      id,
+      title,
+      subtitle: `Lower is better · ${scale === "log" ? "log scale · " : ""}${subtitle}`,
+      direction: "lower",
+      scale,
+      headline: fmtMs(row.sp4),
+      badge: peerBadge(bars, "lower", { includeSecond: true, featuredValue: row.sp4 }),
+      bars,
+      ...(caption ? { caption } : {}),
+    };
+  };
+
+  const dlHornGeomeanBars = sortBars(
+    [
+      { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
+      { label: "Sparkles (1T)", value: dlData.hornGeomean44Sp1Ms, display: fmtMs(dlData.hornGeomean44Sp1Ms), highlight: true },
+      { label: "Konclude (4T)", value: dlData.hornGeomean44Kon4Ms, display: fmtMs(dlData.hornGeomean44Kon4Ms) },
+      { label: "Konclude (1T)", value: dlData.hornGeomean44Kon1Ms, display: fmtMs(dlData.hornGeomean44Kon1Ms) },
+      { label: "HermiT 1.4.5 (1T)", value: dlData.hornGeomean44Hermit1Ms, display: fmtMs(dlData.hornGeomean44Hermit1Ms) },
+    ],
+    "lower",
+  );
+
+  const tboxSpd1 = speedupRatio(dlData.incrHornTbox1.keptRemoval, dlData.incrHornTbox1.fresh, "lower");
+  const aboxSpd1 = speedupRatio(dlData.incrHornAbox1.keptRemoval, dlData.incrHornAbox1.fresh, "lower");
+  const alchiqSpd4 = speedupRatio(dlData.incrAlchiq4.keptRemoval, dlData.incrAlchiq4.fresh, "lower");
+  const tierDSpd4 = speedupRatio(dlData.incrTierD4.keptRemoval, dlData.incrTierD4.fresh, "lower");
+
+  return {
+    eyebrow: "OWL 2 DL Classification",
+    heading: "Full 591-ontology ORE 2015 DL classification against Konclude and HermiT",
+    summary: "Compare corpus wall time, hard ontologies, Horn DL profiles, incremental edits and kept-classification reload.",
+    tabs: [
+      {
+        label: "ORE 2015 DL (591)",
+        charts: [
+          {
+            id: "dl-ore591-konclude-4t",
+            title: "ORE 2015 DL vs Konclude 0.7.0 (4T · 580 common ok)",
+            subtitle: "Lower is better · total wall time · quiet forge",
+            direction: "lower",
+            headline: fmtSec(kon4.a_total_s),
+            badge: peerBadge(oreKon4WallBars, "lower"),
+            bars: oreKon4WallBars,
+            caption: `${kon4.geomean_speedup.toFixed(2)}× geomean · ${kon4.a_wins}/${kon4.common_ok} wins (92.9%) · p95 ${fmtDurationMs(kon4.a_p95_ms)} vs ${fmtDurationMs(kon4.b_p95_ms)}`,
+          },
+          {
+            id: "dl-ore591-konclude-1t",
+            title: "ORE 2015 DL vs Konclude 0.7.0 (1T · 579 common ok)",
+            subtitle: "Lower is better · total wall time · quiet forge",
+            direction: "lower",
+            headline: fmtSec(kon1.a_total_s),
+            badge: peerBadge(oreKon1WallBars, "lower"),
+            bars: oreKon1WallBars,
+            caption: `${kon1.geomean_speedup.toFixed(2)}× geomean · ${kon1.a_wins}/${kon1.common_ok} wins (93.3%) · 590/590 byte-identical 1T/4T SHA-256`,
+          },
+          {
+            id: "dl-ore591-hermit-1t",
+            title: "ORE 2015 DL vs HermiT 1.4.5 (1T · 458 common ok)",
+            subtitle: "Lower is better · log scale · total wall time · 30 s cap",
+            direction: "lower",
+            scale: "log",
+            headline: fmtSec(her1.a_total_s),
+            badge: peerBadge(oreHer1WallBars, "lower"),
+            bars: oreHer1WallBars,
+            caption: `${her1.geomean_speedup.toFixed(2)}× geomean · ${her1.a_wins}/${her1.common_ok} wins (99.6%) · HermiT timed out on 128 inputs`,
+          },
+          {
+            id: "dl-ore591-median-4t",
+            title: "ORE 2015 DL median latency (4T · 580 common ok)",
+            subtitle: "Lower is better · per-ontology median · quiet forge",
+            direction: "lower",
+            headline: fmtMs(kon4.a_median_ms),
+            badge: peerBadge(oreKon4MedBars, "lower"),
+            bars: oreKon4MedBars,
+            caption: "590/591 complete within 120 s (0 partials, 0 OOMs); 591/591 complete with ore_ont_1194.owl (156.42 s).",
+          },
+        ],
+      },
+      {
+        label: "Hard-Ontology Spotlight",
+        charts: [
+          makeSpotlight("dl-spot-3215", "ore_ont_3215.owl", "hard ORE DL"),
+          makeSpotlight("dl-spot-15803", "ore_ont_15803.owl", "hard ORE DL"),
+          makeSpotlight("dl-spot-4911", "ore_ont_4911.owl", "hard ORE DL"),
+          makeSpotlight("dl-spot-13647", "ore_ont_13647.owl", "hard ORE DL"),
         ],
       },
       {
@@ -1820,75 +2185,8 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
           },
         ],
       },
-      {
-        label: "Reference Reasoners (1T)",
-        charts: [
-          {
-            id: "el-ref-go",
-            title: "Gene Ontology · 1 thread",
-            subtitle: "Lower is better · log scale · classification time",
-            direction: "lower",
-            scale: "log",
-            headline: goRefBars[0]!.display,
-            badge: peerBadge(goRefBars, "lower"),
-            bars: goRefBars,
-          },
-          {
-            id: "el-ref-chebi",
-            title: "ChEBI lite · 1 thread",
-            subtitle: "Lower is better · log scale · classification time",
-            direction: "lower",
-            scale: "log",
-            headline: chebiRefBars[0]!.display,
-            badge: peerBadge(chebiRefBars, "lower"),
-            bars: chebiRefBars,
-          },
-          {
-            id: "el-ref-ore868",
-            title: "ore_ont_868 (981k classes) · 1 thread",
-            subtitle: "Lower is better · log scale · classification time",
-            direction: "lower",
-            scale: "log",
-            headline: oreRefBars[0]!.display,
-            badge: peerBadge(oreRefBars, "lower", { includeSecond: true }),
-            bars: oreRefBars,
-          },
-          {
-            id: "el-ref-ore868-mem",
-            title: "ore_ont_868 · peak RSS",
-            subtitle: "Lower is better · MiB (8T where supported)",
-            direction: "lower",
-            headline: oreMemBars[0]!.display,
-            badge: peerBadge(oreMemBars, "lower"),
-            bars: oreMemBars,
-          },
-        ],
-      },
-      {
-        label: "ROBOT CLI Workflows",
-        charts: [
-          {
-            id: "el-robot-go",
-            title: "GO end-to-end RDF/XML pipeline",
-            subtitle: "Lower is better · parse, classify & write OFN",
-            direction: "lower",
-            headline: fmtSec(spReasonGo),
-            badge: peerBadge(robotGoBars, "lower", { featuredValue: spReasonGo }),
-            bars: robotGoBars,
-          },
-          {
-            id: "el-robot-chebi",
-            title: "ChEBI lite end-to-end RDF/XML pipeline",
-            subtitle: "Lower is better · parse, classify & write OFN",
-            direction: "lower",
-            headline: fmtSec(spReasonChebi),
-            badge: peerBadge(robotChebiBars, "lower", { featuredValue: spReasonChebi }),
-            bars: robotChebiBars,
-          },
-        ],
-      },
     ],
-    footnote: "ELK and ROBOT comparisons ran on Forge. The Horn, incremental DL and reload tests ran on Atlas.",
+    footnote: "Full 591-ontology ORE 2015 DL comparisons ran on quiet Forge (build fae32d79b). Horn, incremental DL and restart reload studies ran on Atlas.",
   };
 }
 
@@ -2851,8 +3149,9 @@ const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
   "benchmarks/sp2bench": buildSp2benchCharts,
   "benchmarks/dbpedia": buildDbpediaCharts,
   "benchmarks/bsbm": buildBsbmCharts,
-  "benchmarks/reasoning": buildReasoningCharts,
-  "benchmarks/el-classification": buildElClassificationCharts,
+  "benchmarks/owl-el": buildOwlElCharts,
+  "benchmarks/owl-dl": buildOwlDlCharts,
+  "benchmarks/owl-rl-ql": buildOwlRlQlCharts,
   "benchmarks/full-text": buildFullTextCharts,
   "benchmarks/entity-search": buildEntitySearchCharts,
   "benchmarks/vector": buildVectorCharts,

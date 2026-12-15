@@ -22,8 +22,9 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
-| LUBM and reasoning | Materialized OWL 2 RL query times, Nemo materialization comparisons, and query-time reasoning. | [Methodology](reasoning/README.md) | [Results](reasoning/RESULTS.md) |
-| OWL 2 EL and native DL classification | GO, ChEBI lite, ORE 2015, and generated fixtures covering ELK/Konclude parity, incremental edits, and restart reload. | [Methodology](el-classification/README.md) | [Results](el-classification/RESULTS.md) |
+| OWL 2 EL classification | GO, ChEBI lite and 298 ORE 2015 EL ontologies against ELK, Konclude, Whelk, HermiT and ROBOT. | [Methodology](el-classification/README.md) | [OWL 2 EL](owl-el.md) · [Full log](el-classification/RESULTS.md) |
+| OWL 2 DL classification | Full 591-ontology ORE 2015 DL corpus against Konclude and HermiT, plus incremental native DL and reload. | [Methodology](el-classification/README.md) | [OWL 2 DL](owl-dl.md) · [Full log](el-classification/RESULTS.md) |
+| OWL 2 RL and QL | OWL 2 RL materialization against Nemo, OWL 2 QL rewriting against Ontop, LUBM(100) queries and incremental updates. | [Methodology](reasoning/README.md) | [OWL 2 RL and QL](owl-rl-ql.md) · [Full log](reasoning/RESULTS.md) |
 
 ### Search, spatial and graph
 

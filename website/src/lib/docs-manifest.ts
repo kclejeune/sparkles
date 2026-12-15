@@ -201,8 +201,9 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Reasoning and ontologies",
         collapsed: true,
         pages: [
-          workload("reasoning", "LUBM and reasoning"),
-          workload("el-classification", "OWL 2 EL & DL Classification"),
+          page("benchmarks/owl-el", "OWL 2 EL classification", "benchmarks/owl-el.md"),
+          page("benchmarks/owl-dl", "OWL 2 DL classification", "benchmarks/owl-dl.md"),
+          page("benchmarks/owl-rl-ql", "OWL 2 RL and QL", "benchmarks/owl-rl-ql.md"),
         ],
       },
       {

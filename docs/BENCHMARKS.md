@@ -22,9 +22,10 @@ Compare import time, memory and writes across
 
 ### Reasoning and ontology classification
 
-Compare [LUBM and OWL 2 RL/QL reasoning](benchmarks/reasoning/RESULTS.md) alongside
-[OWL 2 EL and DL classification](benchmarks/el-classification/RESULTS.md) across
-biomedical and ORE ontologies.
+Compare [OWL 2 EL classification](benchmarks/owl-el.md),
+[OWL 2 DL classification](benchmarks/owl-dl.md) and
+[OWL 2 RL and QL](benchmarks/owl-rl-ql.md) across ORE 2015, biomedical ontologies, LUBM,
+NPD and OWL2Bench.
 
 ### Search and graph traversal
 
@@ -42,7 +43,7 @@ alongside [natural-language question answering](benchmarks/natural-language/RESU
 ## Known tradeoffs
 
 - [Small Jena lookups](benchmarks/bindings/RESULTS.md#jvm) can finish sooner in Jena’s in-memory store.
-- [Materialization](benchmarks/reasoning/RESULTS.md#against-nemo) used less memory in Nemo on seven of eight inputs.
+- [Materialization](benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) uses less memory in Sparkles on LUBM(100) (`3,085` vs `4,235 MiB`), while Nemo uses less memory on smaller inputs and OWL2Bench(5).
 - [Cache size](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) trades resident memory for query latency.
 - [Write latency](benchmarks/writes/RESULTS.md) depends on whether the store synchronizes each commit.
 
