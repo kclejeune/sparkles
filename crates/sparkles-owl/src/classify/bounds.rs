@@ -6013,7 +6013,22 @@ fn classify_inner(
         let Some(next_types) = types(&next.sat, &tax, &individuals, false, &s)? else {
             return Ok(None);
         };
-        saved_low = if can_keep_low(next.held.bytes, &meter) {
+        // A refined lower bound may already be the final answer. Its
+        // live state is charged in beside(), including while trying a
+        // split. Leave at least three quarters of the budget for those
+        // attempts and avoid changing the schedule of bounded callers.
+        let retain_refined = limits.charge.is_none()
+            && limits.deadline.is_none()
+            && limits.cancelled.is_none()
+            && limits.dl_work.is_none()
+            && limits.dl_attempt_work.is_none()
+            && limits.dl_attempt_width.is_none()
+            && limits.horn_memory.is_none()
+            && next.held.bytes <= 768 << 20
+            && limits.max_memory.is_some_and(|m| {
+                m >= super::HORN_MEMORY_CEILING.saturating_mul(2) && beside(&meter) <= m / 4
+            });
+        saved_low = if retain_refined || can_keep_low(next.held.bytes, &meter) {
             Some((next, stats, with))
         } else {
             drop(next);
@@ -6206,6 +6221,19 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
+                // Once only a handful of class pairs survive several
+                // splits, try the existing exact module settlement. A
+                // refusal leaves every open pair for the fallback.
+                if large_ontology
+                    && cap.split >= 4
+                    && !cap.apart()
+                    && cap.open_work().0 == 0
+                    && cap.open_work().2 <= 3
+                    && triggers.len() > 64
+                    && slots.is_empty()
+                {
+                    return Ok(SplitRun::Stop);
+                }
                 let mut alt_held = Held::new(&meter);
                 let mut alt_zones = Vec::new();
                 if root_alt_mode.is_some() {

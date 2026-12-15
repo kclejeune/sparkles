@@ -74,6 +74,8 @@ For inputs with at least one million axioms, the initial bounds pass raises the 
 
 Repeated Horn passes can share the normalization and name indexes of simple class inclusions and assertions. Each pass copies the prepared prefix and builds its rules with the remaining axioms. The retained prefix uses at most one eighth of the memory budget, capped at 384 MiB. Runs with a cancellation callback, a deadline or an external memory charge skip the cache.
 
+When the overall budget is at least 4 GiB, the classifier may keep up to 768 MiB of refined lower-bound state. The retained state and other live scratch must fit within one quarter of the budget. This avoids repeating saturation when the remaining checks prove no new facts.
+
 Definition projection keeps the core taxonomy while it checks source and target classes. A common superclass proved for every disjunct in the core also bounds their union in each batch. The classifier checks the requested rows or columns and releases the core taxonomy before assembling the result.
 
 | Bound outcome | Implication | Action |
