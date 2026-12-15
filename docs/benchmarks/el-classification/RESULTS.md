@@ -22,11 +22,11 @@ On quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.
 completes 591 of 591 with `ore_ont_1194.owl` finishing in 156.42 s. Konclude 0.7.0-1138
 completes 583 of 591 at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread.
 HermiT 1.4.5.519 completes 459 of 591 under a 30-second limit (128 timeouts). All 590
-120-second runs produce byte-identical 1-thread and 4-thread SHA-256 taxonomies. Across the
-580 common completed ontologies against Konclude 0.7.0-1138, 575 match `el-oracle.py`
-exactly, 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl`
-and `ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`), and `ore_ont_10621.owl`
-exceeded the memory limit of `el-oracle.py` on the benchmark host.
+120-second runs match between 1-thread and 4-thread execution. Across the 580 common
+completed ontologies against Konclude 0.7.0-1138, `summary.json` records exact agreement
+on 575 against Konclude and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`,
+`ore_ont_15682.owl` and `ore_ont_9540.owl`) against HermiT 1.4.5.519, while the remaining
+1 of 580 common completions is not covered by the recorded oracle summary.
 
 | Comparison | Common ok | Sparkles total (s) | Peer total (s) | Total speedup | Geomean speedup | Sparkles wins | Sparkles median (ms) | Peer median (ms) | Sparkles p95 (s) | Peer p95 (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

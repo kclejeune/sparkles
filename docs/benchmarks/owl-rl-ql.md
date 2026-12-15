@@ -36,7 +36,7 @@ Quiet `forge` cold-process wall timings (4 Rayon threads, 12 GiB memory limit, 6
 
 Five NPD queries and one OWL2Bench query fall outside the exact bag-agreement sets above.
 
-- On NPD, `npd.record.json` establishes exact bag agreement on 26 of 31 queries with a 71.35× geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical row counts (892, 36, 76 and 7) with different lexical representations in the raw bag check, and `q12` returns 70 rows in Sparkles (64.4 ms) versus 69,664 rows in Ontop 5.5.0 (47.46 s).
+- On NPD, `npd.record.json` establishes exact bag agreement on 26 of 31 queries with a 71.35× geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical row counts (892, 36, 76 and 7) with different result bags in the record, and `q12` returns 70 rows in Sparkles (64.4 ms) versus 69,664 rows in Ontop 5.5.0 (47.46 s).
 - On OWL2Bench `q20`, Sparkles QL rewriting returns extra reflexive self-pairs under `hasSameHomeTownWith` (6,490 vs 2,825 rows at 1 university and 41,079 vs 17,904 rows at 5 universities). Because this is a known extra-row difference in Sparkles QL rewriting, `q20` is excluded from both OWL2Bench geomeans.
 
 The immutable `forge` run records are [lubm.record.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json), [npd.record.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json), [owl2bench-1.record.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json) and [owl2bench-5.record.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json).

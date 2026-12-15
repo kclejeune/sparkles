@@ -26,9 +26,8 @@ The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.js
 
 The recorded checks in `summary.json` cover thread determinism and external oracle agreement on the `forge` run.
 
-- All 590 ontologies completed within 120 seconds (587 strict plus 3 lenient) produce byte-identical SHA-256 taxonomies between 1-thread and 4-thread runs.
-- Across the 580 common completed ontologies against Konclude 0.7.0-1138, 575 match `el-oracle.py` exactly, and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`).
-- The remaining file, `ore_ont_10621.owl`, exceeded the memory limit of `el-oracle.py` on the benchmark host.
+- All 590 ontologies completed within 120 seconds (587 strict plus 3 lenient) match between 1-thread and 4-thread runs.
+- Across the 580 common completed ontologies against Konclude 0.7.0-1138, `summary.json` records exact agreement on 575 against Konclude and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) against HermiT 1.4.5.519. The remaining 1 of 580 common completions is not covered by the recorded oracle summary.
 
 ## Hard-ontology spotlight
 
