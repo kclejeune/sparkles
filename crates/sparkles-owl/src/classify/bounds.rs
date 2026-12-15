@@ -1231,6 +1231,24 @@ impl Rewrite<'_> {
     }
 }
 
+/// E ≡ ¬F entails a disjoint cover of the domain. The usual upper
+/// rewrite forces E everywhere. For simple existentials the opposite
+/// choice, F everywhere and E nowhere, is also Horn.
+fn existential_cover(ax: &K) -> Option<(&C, &C)> {
+    let K::EquivalentClasses(cs) = ax else {
+        return None;
+    };
+    if cs.len() != 2 {
+        return None;
+    }
+    let (e, f) = match (cs.first()?, cs.last()?) {
+        (C::ObjectComplementOf(f), e) | (e, C::ObjectComplementOf(f)) => (e, f.as_ref()),
+        _ => return None,
+    };
+    let simple = |c: &C| matches!(c, C::ObjectSomeValuesFrom(_, x) if matches!(&**x, C::Class(_)));
+    (simple(e) && simple(f)).then_some((e, f))
+}
+
 /// The Horn axioms that stand for `triggers` in one bound, and the most disjuncts a pick
 /// chose from. `None` when an upper bound cannot cover an axiom. A lower bound leaves
 /// such an axiom out, which only makes it weaker.
@@ -1247,8 +1265,26 @@ fn variant(
     let mut width = 0;
     let mut unions = 0usize;
     for &ax in triggers {
-        if !s.spend(1)? {
+        if !s.spend_with_poll_interval(1, 32)? {
             return Ok(None);
+        }
+        if up && let Some((e, f)) = existential_cover(ax) {
+            width = width.max(2);
+            if pick % 2 == 1 {
+                if !s.spend_with_poll_interval(6, 32)? {
+                    return Ok(None);
+                }
+                s.reserve(&mut owned, 2)?;
+                s.grow(
+                    dl_reduce::ce_retained_bytes(e)
+                        .saturating_add(dl_reduce::ce_retained_bytes(f))
+                        .saturating_add(crate::vocab::OWL_THING.len())
+                        .saturating_add(crate::vocab::OWL_NOTHING.len()),
+                )?;
+                owned.push(K::SubClassOf(thing(), f.clone()));
+                owned.push(K::SubClassOf(e.clone(), nothing()));
+                continue;
+            }
         }
         let mut rw = Rewrite {
             up,
@@ -1266,7 +1302,7 @@ fn variant(
         if let Some(e) = common.and_then(|c| c.stopped.borrow_mut().take()) {
             return Err(e);
         }
-        if !s.spend(EXPR_NODES - rw.left)? {
+        if !s.spend_with_poll_interval(EXPR_NODES - rw.left, 32)? {
             return Ok(None);
         }
         if !covered {
@@ -5675,9 +5711,33 @@ fn classify_inner(
         released_lower.set(released);
         None
     };
+    let before_closure = meter.mark();
     let Some(mut low_rows) = closure(&low_tax, false, &s)? else {
         return Ok(None);
     };
+
+    let first_closure_bytes = meter.mark() - before_closure;
+    if !refined_unions
+        // Both Horn directions must have survived variant's filtering.
+        && lower.len() == triggers.len().saturating_mul(2)
+        && individuals.is_empty()
+        && nameless.is_empty()
+        && let Some(extra) = covered::prove(&triggers, &base, &low_tax, &low_rows, &s)?
+    {
+        drop(saved_low);
+        let bytes = low_tax
+            .estimated_bytes()
+            .saturating_add(first_closure_bytes)
+            .saturating_add(vec_bytes(&low_types));
+        drop((low_tax, low_rows, low_types));
+        meter.free(bytes);
+        let Some((answer, true, tax, stats, with)) =
+            run(&lower, extra.as_slice(), true, &mut effort.runs)?
+        else {
+            return Ok(None);
+        };
+        return finish(sat, answer, true, tax, stats, with);
+    }
 
     const SMALL_OPEN: usize = 64;
     const EARLY_TABLEAU_MIN_AXIOMS: usize = 128;
@@ -10581,6 +10641,14 @@ fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
 }
 
 pub(super) mod complement;
+mod covered;
+
+/// A named conjunctive alternative can close this union in two Horn runs.
+/// Keep its name available until the occurrence check has run.
+pub(super) fn covered_candidate(ax: &K) -> bool {
+    covered::candidate(ax)
+}
+
 pub(super) mod finite;
 mod guarded;
 mod inactive;

@@ -6442,6 +6442,69 @@ fn uncovered_bucket_needs_no_partition_grant() {
 }
 
 #[test]
+fn covered_unions_lift_only_common_superclasses() {
+    let body = "
+        EquivalentClasses(:X ObjectIntersectionOf(:G ObjectUnionOf(:B ObjectSomeValuesFrom(:r :D))))
+        SubClassOf(:B ObjectIntersectionOf(:X :First :Common))
+        EquivalentClasses(:P ObjectIntersectionOf(:X ObjectSomeValuesFrom(:r :D)))
+        SubClassOf(:P ObjectIntersectionOf(:Second :Common))
+        SubClassOf(:Common :Ancestor)";
+    // An additional use of P is harmless. Its interpretation stays fixed
+    // when the lower model loses the unsupported elements of X.
+    for suffix in [
+        "",
+        "SubClassOf(:P owl:Nothing)",
+        "SubClassOf(:B owl:Nothing)",
+        "SubClassOf(:B owl:Nothing) SubClassOf(:P owl:Nothing)",
+    ] {
+        let result = assert_bounds_matches_whole_dl(&format!("{body} {suffix}"), tight());
+        assert_eq!(result.stats.bounds_runs, 2);
+        assert!(result.taxonomy.is_subclass(&class("X"), &class("Common")));
+    }
+}
+
+#[test]
+fn covered_unions_require_independent_alternatives_and_check_all_occurrences() {
+    let body = "
+        EquivalentClasses(:X ObjectIntersectionOf(:G ObjectUnionOf(:B ObjectSomeValuesFrom(:r :D))))
+        SubClassOf(:B :X)
+        EquivalentClasses(:P ObjectIntersectionOf(:X ObjectSomeValuesFrom(:r :D)))";
+    for (suffix, eligible) in [
+        ("", true),
+        ("SubClassOf(:Other :X)", false),
+        ("SubClassOf(:B ObjectSomeValuesFrom(:r :X))", false),
+        ("SubClassOf(:X :Other)", false),
+        (
+            "EquivalentClasses(:D ObjectIntersectionOf(:G ObjectUnionOf(:B ObjectSomeValuesFrom(:r :A))))",
+            false,
+        ),
+    ] {
+        let axioms = ontology(&format!("{body} {suffix}"));
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (triggers, base): (Vec<_>, Vec<_>) =
+            rows.iter().copied().partition(|k| !dl::shape(k).horn);
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&rows, &limits).0.taxonomy;
+        let closure = closure(&tax, false, &s).unwrap().unwrap();
+        let before = meter.mark();
+        assert_eq!(
+            covered::prove(&triggers, &base, &tax, &closure, &s)
+                .unwrap()
+                .is_some(),
+            eligible,
+            "{suffix}"
+        );
+        assert_eq!(meter.mark(), before);
+    }
+}
+
+#[test]
 fn wide_data_choices_prefer_a_horn_inconsistency_proof() {
     let mut body = String::from(
         r#"
@@ -6753,4 +6816,66 @@ fn projection_filters_only_unrequested_answers_in_a_disjunctive_batch() {
             }
         }
     }
+}
+
+#[test]
+fn complementary_existentials_can_choose_either_side_of_the_cover() {
+    let body = "
+        EquivalentClasses(ObjectSomeValuesFrom(:r :A) ObjectComplementOf(ObjectSomeValuesFrom(:s :B)))
+        SubClassOf(ObjectSomeValuesFrom(:r :A) :Left)
+        SubClassOf(ObjectSomeValuesFrom(:s :B) :Right)
+        SubClassOf(:X :Y)";
+    let axioms = ontology(body);
+    let ax = axioms
+        .iter()
+        .find(|a| existential_cover(&a.kind).is_some())
+        .unwrap();
+    let (e, f) = existential_cover(&ax.kind).unwrap();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let (v, width) = variant(&[&ax.kind], true, 1, None, None, &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(width, 2);
+    assert!(v.contains(&K::SubClassOf(thing(), f.clone())));
+    assert!(v.contains(&K::SubClassOf(e.clone(), nothing())));
+    assert_eq!(meter.mark(), heap(&v) + vec_bytes(&v));
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    for target in ["Left", "Right"] {
+        assert!(!out.taxonomy.is_subclass(&class("X"), &class(target)));
+    }
+}
+
+#[test]
+fn sep_triplets_without_named_alternatives_match_whole_dl() {
+    let body = "
+            TransitiveObjectProperty(:partOf)
+            SubClassOf(:Finger :Hand)
+            SubClassOf(:Hand :Arm)
+            EquivalentClasses(:S_Finger ObjectIntersectionOf(ObjectUnionOf(:Finger ObjectSomeValuesFrom(:partOf :Finger)) :Body))
+            EquivalentClasses(:S_Hand ObjectIntersectionOf(ObjectUnionOf(:Hand ObjectSomeValuesFrom(:partOf :Hand)) :Body))
+            EquivalentClasses(:S_Arm ObjectIntersectionOf(ObjectUnionOf(:Arm ObjectSomeValuesFrom(:partOf :Arm)) :Body))
+            SubClassOf(:Finger :Body)
+            SubClassOf(:Hand :Body)
+            SubClassOf(:Arm :Body)
+    ";
+    let out = assert_bounds_matches_whole_dl(body, tight());
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("S_Finger"), &class("S_Hand"))
+    );
+    assert!(out.taxonomy.is_subclass(&class("S_Hand"), &class("S_Arm")));
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("S_Finger"), &class("S_Arm"))
+    );
+    assert!(
+        !out.taxonomy
+            .is_subclass(&class("S_Hand"), &class("S_Finger"))
+    );
 }

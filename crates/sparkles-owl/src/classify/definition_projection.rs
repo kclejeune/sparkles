@@ -1516,9 +1516,13 @@ fn build_plan<'a>(
     let mut has_anonymous = false;
 
     let has_disjunctive = any_disjunctive_polled(rows, limits)?;
+    let mut covered_candidates = 0;
     for (i, &ax) in rows.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
+        if i.is_multiple_of(32) {
             poll(limits)?;
+        }
+        if has_disjunctive && bounds::enabled(limits) && bounds::covered_candidate(ax) {
+            covered_candidates += 1;
         }
         if !logical(ax) {
             continue;
@@ -1791,6 +1795,14 @@ fn build_plan<'a>(
         return Ok(None);
     }
     if !forced(limits) {
+        // Projecting the named intersections away also loses the
+        // two named alternatives used to certify the union rows.
+        if det_count == 0
+            && covered_candidates >= MIN_PROJECTED_DEFS
+            && covered_candidates >= proj_count
+        {
+            return Ok(None);
+        }
         let big_disjunctive = has_disjunctive
             && (proj_count >= MIN_PROJECTED_DEFS || det_count >= MIN_DETACHED_ASSERTIONS);
         let huge_detached = det_count >= 1024;
