@@ -8947,13 +8947,23 @@ impl DisjTags {
     }
 
     /// How many sets name one of the distinct members `ms`, counted up to two.
+    #[cfg(test)]
     pub(crate) fn sets_up_to_two(&self, ms: &[u32]) -> u32 {
+        self.sets_up_to_two_polled(ms, || true).unwrap()
+    }
+
+    pub(crate) fn sets_up_to_two_polled(
+        &self,
+        ms: &[u32],
+        mut step: impl FnMut() -> bool,
+    ) -> Option<u32> {
         // the sets of two slots, each counted at every member of it that is among `ms`
         let mut narrow = 0u32;
         let mut named: [u32; 2] = [NO_MEMBER; 2];
         // the one set of more slots seen so far
         let mut wide: Option<u32> = None;
         for &m in ms {
+            step().then_some(())?;
             let n = self.narrow_sets.get(m as usize).copied().unwrap_or(0);
             if n > 0 {
                 if narrow < 2 {
@@ -8966,7 +8976,7 @@ impl DisjTags {
                 // the list is ascending, so its ends bound its sets
                 let one = *wide.get_or_insert(lo.0);
                 if lo.0 != one || hi.0 != one {
-                    return 2;
+                    return Some(2);
                 }
             }
         }
@@ -8978,7 +8988,7 @@ impl DisjTags {
             2 if named[1] != NO_MEMBER && self.partners(named[0]) == [named[1]] => 1,
             _ => 2,
         };
-        (narrow + u32::from(wide.is_some())).min(2)
+        Some((narrow + u32::from(wide.is_some())).min(2))
     }
 
     /// Makes `e` a new member of one set of more than two slots, for a test.
