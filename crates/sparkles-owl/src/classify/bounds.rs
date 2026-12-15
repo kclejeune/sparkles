@@ -1475,7 +1475,7 @@ type Ran<'m> = (Live<'m>, bool, Taxonomy, Stats, usize);
 #[allow(clippy::large_enum_variant)]
 enum ComponentOutcome {
     Done(Saturation, bool, Taxonomy, Stats),
-    Declined,
+    Declined(Vec<super::Excluded>),
     Memory,
 }
 
@@ -1489,7 +1489,7 @@ enum ComponentSatOutcome {
 #[allow(clippy::large_enum_variant)]
 enum RunOutcome<'m> {
     Done(Ran<'m>),
-    Declined,
+    Declined(Vec<super::Excluded>),
     Memory,
 }
 
@@ -1578,7 +1578,9 @@ fn component_outcome(
     sat.no_counting = false;
     match answer {
         Ok(Some((ok, tax, stats))) => Ok(ComponentOutcome::Done(sat, ok, tax, stats)),
-        Ok(None) => Ok(ComponentOutcome::Declined),
+        Ok(None) => Ok(ComponentOutcome::Declined(std::mem::take(
+            &mut sat.excluded,
+        ))),
         Err(Error::Memory { .. }) => Ok(ComponentOutcome::Memory),
         Err(e) => Err(e),
     }
@@ -1611,7 +1613,7 @@ fn component(
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
     match component_outcome(session, rows, beside, horn, counting, runs)? {
         ComponentOutcome::Done(sat, ok, tax, stats) => Ok(Some((sat, ok, tax, stats))),
-        ComponentOutcome::Declined | ComponentOutcome::Memory => Ok(None),
+        ComponentOutcome::Declined(_) | ComponentOutcome::Memory => Ok(None),
     }
 }
 
@@ -5211,7 +5213,7 @@ fn classify_inner(
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
         let (sat, ok, tax, stats) = match answer? {
             ComponentOutcome::Done(sat, ok, tax, stats) => (sat, ok, tax, stats),
-            ComponentOutcome::Declined => return Ok(RunOutcome::Declined),
+            ComponentOutcome::Declined(excluded) => return Ok(RunOutcome::Declined(excluded)),
             ComponentOutcome::Memory => return Ok(RunOutcome::Memory),
         };
         // The run counts what it keeps above the bytes it was given, the session's and
@@ -5277,7 +5279,7 @@ fn classify_inner(
      -> Result<Option<Ran<'_>>, Error> {
         match run_on_outcome(first, owned, extra, horn, runs)? {
             RunOutcome::Done(ran) => Ok(Some(ran)),
-            RunOutcome::Declined | RunOutcome::Memory => Ok(None),
+            RunOutcome::Declined(_) | RunOutcome::Memory => Ok(None),
         }
     };
     let run = |owned: &[K], extra: &[K], horn: bool, runs: &mut usize| {
@@ -5332,11 +5334,75 @@ fn classify_inner(
     let Some((mut lower, _)) = variant(&triggers, false, 0, None, None, &s)? else {
         return Ok(None);
     };
-    let Some((low, consistent, mut low_tax, low_stats, low_with)) =
-        run(&lower, &[], true, &mut effort.runs)?
-    else {
-        return Ok(None);
-    };
+    let allow_tableau = !assigned_only
+        && limits.dl_work.is_none()
+        && limits.dl_attempt_work.is_none()
+        && limits.dl_attempt_width.is_none();
+    // A Horn exclusion can weaken a lower bound, never an upper bound.
+    // Reclassify the accepted subset exactly and require a full tableau
+    // verdict on the original rows before publishing its consequences.
+    let mut subset = None;
+    let (low, consistent, mut low_tax, low_stats, low_with) =
+        match run_on_outcome(&base, &lower, &[], true, &mut effort.runs)? {
+            RunOutcome::Done(answer) => answer,
+            RunOutcome::Declined(excluded)
+                if !excluded.is_empty()
+                    && allow_tableau
+                    && fallback_consistent
+                    && rows.len() <= FULL_TABLEAU_CAP =>
+            {
+                let mut held = Held::new(&meter);
+                held.grow(super::excluded_copy_bytes(&excluded), &s)?;
+                let mut omitted = Vec::new();
+                let mut accepted = Vec::new();
+                for e in &excluded {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if !matches!(
+                        &e.axiom,
+                        K::SubClassOf(..)
+                            | K::EquivalentClasses(..)
+                            | K::ClassAssertion(..)
+                            | K::DisjointClasses(..)
+                            | K::ObjectPropertyRange(..)
+                            | K::ObjectPropertyDomain(..)
+                    ) {
+                        return Ok(None);
+                    }
+                    held.push_vec(&mut omitted, &e.axiom, &s)?;
+                    visit_axiom_entities(&e.axiom, &mut |entity| {
+                        let declaration = match entity {
+                            EntityRef::Class(c) => K::Declaration(Entity::Class(c.clone())),
+                            EntityRef::NamedIndividual(n) => {
+                                K::ClassAssertion(thing(), Individual::Named(n.clone()))
+                            }
+                            _ => return Ok(()),
+                        };
+                        s.grow(dl_reduce::axiom_retained_heap_bytes(&declaration))?;
+                        s.push(&mut lower, declaration)
+                    })?;
+                }
+                sort(&mut omitted, limits)?;
+                for &ax in &base {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if omitted.binary_search(&ax).is_err() {
+                        s.push(&mut accepted, ax)?;
+                    }
+                }
+                lower.retain(|ax| omitted.binary_search(&ax).is_err());
+                drop(omitted);
+                drop((excluded, held));
+                let Some(answer) = run_on(&accepted, &lower, &[], true, &mut effort.runs)? else {
+                    return Ok(None);
+                };
+                subset = Some(accepted);
+                answer
+            }
+            _ => return Ok(None),
+        };
     if !consistent {
         // the lower bound has no model, so the ontology has none
         return finish(sat, low, false, low_tax, low_stats, low_with);
@@ -5441,14 +5507,10 @@ fn classify_inner(
     // pairs are bounded, try settling directly via the SROIQ(D) tableau (with CompleteAbox,
     // pseudo-model merging, model caching, and multi-threading) under a bounded work cap before
     // spending dozens of Horn upper-bound runs. Any decline falls straight through below.
-    if !assigned_only
-        && limits.dl_work.is_none()
-        && limits.dl_attempt_work.is_none()
-        && limits.dl_attempt_width.is_none()
-        // A short list of choices is often settled by the first few
-        // Horn bounds. Avoid building a tableau for every ABox probe.
-        && triggers.len() > 4
-        && rows.len() >= EARLY_TABLEAU_MIN_AXIOMS
+    if allow_tableau
+        && (subset.is_some()
+            || (triggers.len() > 4
+                && (rows.len() >= EARLY_TABLEAU_MIN_AXIOMS || triggers.len() >= 16)))
         && individuals.len().saturating_mul(low_tax.nodes().len()) <= EARLY_TABLEAU_IND_PAIR_CAP
     {
         let mut logical_rows: Vec<&K> = Vec::new();
@@ -5469,7 +5531,12 @@ fn classify_inner(
                 s.push(&mut logical_rows, ax)?;
             }
         }
-        if !over_cap && non_decl_count >= EARLY_TABLEAU_MIN_AXIOMS {
+        if !over_cap
+            && (subset.is_some()
+                || non_decl_count >= EARLY_TABLEAU_MIN_AXIOMS
+                || triggers.len() >= 16)
+        {
+            let accepted = subset.as_deref().unwrap_or(&base);
             let par = ParallelAdmit::new(session, retained);
             let early_ans = match with_work(&effort.tableau_work, EARLY_TABLEAU_WORK, |work| {
                 tableau::settle_full_par(
@@ -5514,7 +5581,7 @@ fn classify_inner(
                     drop((low_tax, low_rows, low_types));
                     let unsat_ax = [K::SubClassOf(thing(), nothing())];
                     let Some((answer, false, tax, stats, with)) =
-                        run(&lower, &unsat_ax, true, &mut effort.runs)?
+                        run_on(accepted, &lower, &unsat_ax, true, &mut effort.runs)?
                     else {
                         return Ok(None);
                     };
@@ -5542,7 +5609,7 @@ fn classify_inner(
                     drop(saved_low);
                     drop((low_tax, low_rows, low_types));
                     let Some((answer, true, tax, stats, with)) =
-                        run(&lower, &proved, true, &mut effort.runs)?
+                        run_on(accepted, &lower, &proved, true, &mut effort.runs)?
                     else {
                         return Ok(None);
                     };
@@ -5554,6 +5621,11 @@ fn classify_inner(
             meter.free(vec_bytes(&logical_rows));
             drop(logical_rows);
         }
+    }
+
+    // A decline cannot turn a partial lower bound into an exact answer.
+    if subset.is_some() {
+        return Ok(None);
     }
 
     // Many negative universal restrictions (e.g. `A ≡ ∀r.B`) interact with non-functional
@@ -5609,7 +5681,7 @@ fn classify_inner(
                 plain_consec_rejected = 0;
                 ran
             }
-            RunOutcome::Done(_) | RunOutcome::Declined => {
+            RunOutcome::Done(_) | RunOutcome::Declined(_) => {
                 plain_consec_rejected += 1;
                 if large_ontology && uppers.is_empty() && plain_consec_rejected >= 2 {
                     break;
