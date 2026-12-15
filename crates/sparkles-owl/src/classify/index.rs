@@ -18,6 +18,7 @@ use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
 
+pub(super) mod horn_base;
 mod patch;
 pub(super) use patch::{AdditiveDelta, Edit, Miss, Patched};
 #[cfg(test)]

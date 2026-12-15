@@ -72,6 +72,10 @@ Weakening disjunctions gives a lower Horn bound. Picking one disjunct gives an u
 
 For inputs with at least one million axioms, the initial bounds pass raises the default Horn memory allowance from 2 GiB to 4 GiB. This gives large indexes more room during classification. An explicit Horn allowance takes precedence, and the overall memory limit still applies.
 
+Repeated Horn passes can share the normalization and name indexes of simple class inclusions and assertions. Each pass copies the prepared prefix and builds its rules with the remaining axioms. The retained prefix uses at most one eighth of the memory budget, capped at 384 MiB. Runs with a cancellation callback, a deadline or an external memory charge skip the cache.
+
+Definition projection keeps the core taxonomy while it checks source and target classes. A common superclass proved for every disjunct in the core also bounds their union in each batch. The classifier checks the requested rows or columns and releases the core taxonomy before assembling the result.
+
 | Bound outcome | Implication | Action |
 |---|---|---|
 | Lower bound proves relation | Holds in every model | Keep relation |

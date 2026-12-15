@@ -2510,6 +2510,8 @@ pub struct Saturation {
     #[cfg(test)]
     top_chain_probe: Option<std::sync::Arc<top_chain_diagnostic::Probe>>,
     interner: Interner,
+    /// Immutable normalized prefix for this one cold Horn component.
+    horn_base: Option<(usize, std::sync::Arc<index::horn_base::Base>)>,
     index: Option<Index>,
     ctx: Contexts,
     /// the number of the caller's axioms while a run reads fewer, after
@@ -6276,6 +6278,7 @@ impl Saturation {
             #[cfg(test)]
             top_chain_probe: None,
             interner: Interner::new(),
+            horn_base: None,
             index: None,
             ctx: Vec::new(),
             source_len: None,
@@ -13278,7 +13281,44 @@ impl Saturation {
             #[cfg(test)]
             retained_norm::PATCHES.with(|c| c.set(c.get() + 1));
         }
+        // Only the exact slice supplied by the bounds caller can use its
+        // prefix. In particular, never apply it to a rewrite, a retry on
+        // another list, or an axiom that the profile scan excluded.
         let mut merged = patched.is_some();
+        if let Some((slice, seed)) = self.horn_base.take()
+            && !merged
+            && delta.is_none()
+            && reduction.is_none()
+            && self.skip_dl
+            && axioms.as_ptr() as usize == slice
+            && self.interner.nodes.len() == 2
+            && self.interner.classes.is_empty()
+            && self.interner.individuals.is_empty()
+            && self.interner.roles.is_empty()
+            && self.interner.canon.is_none()
+            && is_outside
+                .get(..seed.len)
+                .is_some_and(|prefix| !prefix.contains(&true))
+        {
+            let mut out = Normalized {
+                names_only,
+                ax: seed.install(&mut self.interner)?,
+                ..Normalized::default()
+            };
+            normalize_axioms(
+                &axioms[seed.len..],
+                seed.len,
+                &is_outside,
+                &mut self.interner,
+                &mut out,
+                limits,
+                None,
+            )?;
+            ax = out.ax;
+            partial.extend(out.partial);
+            chains.extend(out.chains);
+            merged = true;
+        }
         let mut peak = 0;
         // A chunk's interner has no checker components, so a run with them normalizes on
         // one thread, where each axiom over a checker property gets its atoms or report.

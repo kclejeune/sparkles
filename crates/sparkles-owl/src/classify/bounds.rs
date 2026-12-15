@@ -1541,13 +1541,16 @@ fn component_sat_outcome(
     beside: usize,
     horn: bool,
     counting: bool,
+    seed: Option<std::sync::Arc<index::horn_base::Base>>,
     runs: &mut usize,
 ) -> Result<ComponentSatOutcome, Error> {
     *runs += 1;
     let mut sat = Saturation::new();
+    sat.horn_base = seed.map(|prefix| (rows.as_ptr() as usize, prefix));
     sat.settling = !horn;
     sat.no_counting = !counting;
     let answer = session.exact_without_taxonomy(&mut sat, rows, beside, horn);
+    sat.horn_base = None;
     sat.settling = false;
     sat.no_counting = false;
     match answer {
@@ -1564,16 +1567,19 @@ fn component_outcome(
     beside: usize,
     horn: bool,
     counting: bool,
+    seed: Option<std::sync::Arc<index::horn_base::Base>>,
     runs: &mut usize,
 ) -> Result<ComponentOutcome, Error> {
     *runs += 1;
     let mut sat = Saturation::new();
+    sat.horn_base = seed.map(|prefix| (rows.as_ptr() as usize, prefix));
     // the run of Tier D on a module is the certificate's last step, with no fallback
     sat.settling = !horn;
     sat.no_counting = !counting;
     let answer = session.exact(&mut sat, rows, None, beside, horn);
     // the switches are this run's, and the saturation can become the caller's, whose next
     // run counts and budgets normally again
+    sat.horn_base = None;
     sat.settling = false;
     sat.no_counting = false;
     match answer {
@@ -1611,7 +1617,7 @@ fn component(
     counting: bool,
     runs: &mut usize,
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
-    match component_outcome(session, rows, beside, horn, counting, runs)? {
+    match component_outcome(session, rows, beside, horn, counting, None, runs)? {
         ComponentOutcome::Done(sat, ok, tax, stats) => Ok(Some((sat, ok, tax, stats))),
         ComponentOutcome::Declined(_) | ComponentOutcome::Memory => Ok(None),
     }
@@ -5292,6 +5298,45 @@ fn classify_inner(
         s.push(&mut base, k)?;
     }
 
+    // Keep the prepared prefix local to this call. Data-dependent
+    // choices and all pass-specific rules still normalize independently.
+    let mut seed_mem = Held::new(&meter);
+    let seed = if !triggers.is_empty()
+        && base.len() >= 100_000
+        && limits.cancelled.is_none()
+        && limits.deadline.is_none()
+        && limits.charge.is_none()
+        && limits
+            .horn_memory
+            .is_none_or(|n| n >= super::HORN_MEMORY_CEILING)
+    {
+        let allowance = (limits.max_memory.unwrap_or(usize::MAX) / 8).min(384 << 20);
+        if allowance >= (32 << 20) && seed_mem.grow(allowance, &s).is_ok() {
+            let made = match index::horn_base::Base::prepare(&mut base, allowance, limits) {
+                Ok(seed) => seed,
+                Err(Error::Memory { .. }) => None,
+                Err(e) => return Err(e),
+            };
+            seed_mem.release(allowance - made.as_ref().map_or(0, |seed| seed.bytes()));
+            made
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let seed_for = |first: &[&K], horn: bool| {
+        seed.as_ref()
+            .filter(|seed| {
+                horn && first.len() >= seed.len
+                    && first[..seed.len]
+                        .iter()
+                        .zip(&base)
+                        .all(|(&a, &b)| std::ptr::eq(a, b))
+            })
+            .cloned()
+    };
+
     // whether a run of Tier D counts, which only the run on a fallback's axioms does not
     let counting = Cell::new(true);
     let released_lower = Cell::new(0);
@@ -5310,7 +5355,15 @@ fn classify_inner(
         refs.extend(extra.iter());
         let with = beside(&meter);
         let answer = with_released_lower(session, released_lower.get(), horn, |session| {
-            component_outcome(session, &refs, with, horn, counting.get(), runs)
+            component_outcome(
+                session,
+                &refs,
+                with,
+                horn,
+                counting.get(),
+                seed_for(first, horn),
+                runs,
+            )
         });
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
@@ -5352,7 +5405,15 @@ fn classify_inner(
         }
         let with = beside(&meter);
         let answer = with_released_lower(session, released_lower.get(), horn, |session| {
-            component_sat_outcome(session, &refs, with, horn, counting.get(), runs)
+            component_sat_outcome(
+                session,
+                &refs,
+                with,
+                horn,
+                counting.get(),
+                seed_for(first, horn),
+                runs,
+            )
         });
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
