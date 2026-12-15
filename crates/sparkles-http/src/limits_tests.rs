@@ -303,7 +303,17 @@ async fn graph_store_reads_have_the_export_budget() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    for uri in ["/c/data", "/c/data?default", "/c/get", "/c?format=nt"] {
+    // An unscoped export must use a dataset syntax, even with only default graph data.
+    let r = send(&app, get("/c?format=nt")).await;
+    assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE);
+    let exports = [
+        "/c/data",
+        "/c/data?default",
+        "/c/get",
+        "/c?format=nq",
+        "/c?default&format=nt",
+    ];
+    for uri in exports {
         let r = send(&app, get(uri)).await;
         assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
     }
@@ -319,7 +329,7 @@ async fn graph_store_reads_have_the_export_budget() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    for uri in ["/c/data", "/c/data?default", "/c/get", "/c?format=nt"] {
+    for uri in exports {
         let r = send(&app, get(uri)).await;
         assert_eq!(
             r.status,
@@ -348,7 +358,11 @@ async fn graph_store_reads_have_the_export_budget() {
     let r = send(&app, post("/c/data", "application/n-triples", big)).await;
     assert!(r.status.is_success(), "{}", r.text());
     assert_eq!(count(&st), 60_000);
-    let res = app.clone().oneshot(get("/c/data?format=nt")).await.unwrap();
+    let res = app
+        .clone()
+        .oneshot(get("/c/data?default&format=nt"))
+        .await
+        .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert!(
         axum::body::to_bytes(res.into_body(), usize::MAX)

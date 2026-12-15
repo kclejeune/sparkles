@@ -239,14 +239,27 @@ async fn small_cursor_exact_parity_across_all_solution_formats() {
             accept,
         )
         .await;
-        assert_eq!(st_auto, StatusCode::OK, "ask auto {fname}");
-        assert_eq!(st_stream, StatusCode::OK, "ask streaming {fname}");
+        // SPARQL Results Thrift represents row sets only.
+        let expected = if *fname == "thrift" {
+            StatusCode::NOT_ACCEPTABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(st_auto, expected, "ask auto {fname}");
+        assert_eq!(st_stream, expected, "ask streaming {fname}");
         assert_eq!(
             h_auto.get(header::CONTENT_TYPE),
             h_stream.get(header::CONTENT_TYPE),
             "ask content-type {fname}"
         );
-        if *fname == "native" {
+        if *fname == "thrift" {
+            let error = |body: &[u8]| {
+                let mut doc = serde_json::from_slice::<J>(body).unwrap();
+                doc.as_object_mut().unwrap().remove("requestId");
+                doc
+            };
+            assert_eq!(error(&body_auto), error(&body_stream));
+        } else if *fname == "native" {
             assert_eq!(
                 scrub_native_meta(&body_auto)["boolean"],
                 scrub_native_meta(&body_stream)["boolean"]

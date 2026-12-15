@@ -94,6 +94,34 @@ async fn negotiation_respects_exclusions_and_form_across_execution_modes() {
 }
 
 #[tokio::test]
+async fn jena_select_protobuf_falls_back_only_for_a_lone_positive_range() {
+    let s = server();
+    const PROTOBUF: &str = "application/sparql-results+protobuf";
+    for mode in ["eager", "auto", "streaming"] {
+        let uri = format!("/ds/sparql?execution={mode}&query=SELECT%20*%20%7B%7D");
+        let r = get_accept(&s.app, &uri, Some(PROTOBUF)).await;
+        assert_eq!(r.status, StatusCode::OK, "{mode} {}", r.text());
+        assert_eq!(r.content_type, SolutionsFormat::Json.media_type());
+        assert_eq!(r.json()["results"]["bindings"], serde_json::json!([{}]));
+
+        let xml = format!("{PROTOBUF}, application/sparql-results+xml;q=.5");
+        let r = get_accept(&s.app, &uri, Some(&xml)).await;
+        assert_eq!(r.content_type, SolutionsFormat::Xml.media_type());
+        let ask = format!("/ds/sparql?execution={mode}&query=ASK%20%7B%7D");
+        let r = get_accept(&s.app, &ask, Some(PROTOBUF)).await;
+        assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE, "{mode} ASK");
+        for accept in [
+            format!("{PROTOBUF};q=0"),
+            format!("{PROTOBUF}, application/sparql-results+json;q=0"),
+            format!("{PROTOBUF}, */*;q=0"),
+        ] {
+            let r = get_accept(&s.app, &uri, Some(&accept)).await;
+            assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE, "{mode} {accept}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn dataset_exports_require_scope_for_triples() {
     let s = server();
     for uri in ["/ds/data", "/ds/data?format=ttl"] {

@@ -3033,7 +3033,10 @@ response `text/plain`, so that a browser shows it.
 * SELECT/ASK: `application/sparql-results+json` (default), `application/sparql-results+xml`,
   `text/csv`, `text/tab-separated-values`, and `application/x-sparkles+json` (see below).
   SELECT also comes in Jena's SPARQL Results Thrift (`application/sparql-results+thrift`),
-  which `RDFConnectionFuseki` asks for. An ASK in CSV or TSV has Jena's header row,
+  which `RDFConnectionFuseki` asks for. For compatibility with Jena, a SELECT request
+  that lists only `application/sparql-results+protobuf` in `Accept` with positive
+  quality falls back to SPARQL Results JSON. An ASK request that accepts only Thrift
+  gets `406`. An ASK in CSV or TSV has Jena's header row,
   `_askResult` or `?_askResult`.
 * CONSTRUCT/DESCRIBE/GSP GET: `text/turtle` (default), `application/n-triples`,
   `application/n-quads`, `application/trig`, `application/ld+json`, `application/rdf+xml`,
@@ -3153,7 +3156,9 @@ Query parameters beyond the standard protocol:
   for one request, and stored-query runs accept the same option. The MCP tools, GraphQL, SPARQL
   diffs and `/{ds}/explain` always run eagerly, because each of them returns one
   document built from the whole result.
-* `send=<n>` caps the number of rows serialized. The UI uses it so that a huge result does
+* `send=<n>` caps the number of rows serialized. For CONSTRUCT and DESCRIBE it applies
+  only to native Sparkles JSON, which can signal truncation. RDF responses keep the
+  whole graph. The UI uses the cap so that a huge result does
   not hang the browser. Its result table leaves the mode to the server's default and
   shows an unknown total for a streamed answer that `send` stopped, and its comparisons
   ask for eager execution, because they compare exact counts.

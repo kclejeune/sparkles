@@ -1,2 +1,2 @@
-200 application/sparql-results+json
-{"head":{},"boolean":true}
+406 application/json
+{"error":"no acceptable result format for this query form"}

@@ -160,6 +160,7 @@ pub(super) struct Formats {
     pub solutions: Option<SolutionsFormat>,
     pub thrift: bool,
     pub graph: Option<(OutFormat, bool)>,
+    select_json_fallback: bool,
     plain: bool,
 }
 
@@ -183,6 +184,7 @@ impl Formats {
                 solutions,
                 thrift: matches!(name.as_str(), "thrift" | jena_formats::RESULTS_THRIFT),
                 graph,
+                select_json_fallback: false,
                 plain,
             };
         }
@@ -202,10 +204,15 @@ impl Formats {
         let thrift = accept
             .rank(jena_formats::RESULTS_THRIFT, &[])
             .is_some_and(|r| best.is_none_or(|b| r > b.0));
+        // Jena's QueryExecHTTP can ask for Results Protobuf alone and read the
+        // default JSON response. Keep normal ranking and exclusions for lists.
+        let select_json_fallback = matches!(accept.0.as_slice(), [(media, q)]
+            if *q > 0 && media.eq_ignore_ascii_case("application/sparql-results+protobuf"));
         Self {
             solutions: best.map(|(_, _, f)| f),
             thrift,
             graph: graph_format(&accept, false, true),
+            select_json_fallback,
             plain,
         }
     }
@@ -213,6 +220,7 @@ impl Formats {
     pub fn check(self, kind: QueryKind) -> ApiResult<()> {
         let supported = match kind {
             QueryKind::Select if self.thrift => !self.plain,
+            QueryKind::Select if self.select_json_fallback => true,
             QueryKind::Select | QueryKind::Ask => self.solutions.is_some(),
             _ => self.graph.is_some_and(|(f, _)| !self.plain || !binary(f)),
         };
