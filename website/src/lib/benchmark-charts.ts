@@ -800,7 +800,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
 
   return {
     eyebrow: "Published results",
-    heading: "Performance at a glance",
+    heading: "Performance highlights",
     summary: "Compare query latency, loading time and reasoning on the same workload within each chart.",
     tabs: [
       {
