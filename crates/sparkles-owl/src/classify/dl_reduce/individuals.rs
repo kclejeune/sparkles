@@ -471,7 +471,7 @@ pub(in crate::classify) fn classify(
         return Ok(None);
     };
     debug_assert!(effort.discarded <= remaining);
-    if stats.dl_work == 0 {
+    if stats.dl_work == 0 && !stats.bounds_certified {
         return Ok(None);
     }
     for (i, ((_, ex), &(_, rep))) in copies.names.iter_mut().zip(&plan.members).enumerate() {

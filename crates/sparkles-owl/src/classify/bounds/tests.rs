@@ -6625,3 +6625,26 @@ fn an_ontology_whose_enumeration_refutes_the_plain_bounds_settles_by_profile() {
     );
     assert!(out.stats.bounds_certified);
 }
+
+#[test]
+fn medium_tableau_handles_a_universal_under_a_negated_existential() {
+    let mut body=String::from("SubClassOf(:A ObjectComplementOf(ObjectSomeValuesFrom(:r
+        ObjectIntersectionOf(:B ObjectAllValuesFrom(:s :C)))))
+        SubClassOf(:X :A)
+        SubClassOf(:X ObjectSomeValuesFrom(:r ObjectIntersectionOf(:B ObjectAllValuesFrom(:s :C))))");
+    for i in 0..6 {
+        body.push_str(&format!(" SubClassOf(:P{i} ObjectUnionOf(:A :B))"));
+    }
+    for i in 0..128 {
+        body.push_str(&format!(" SubClassOf(:D{i} :B)"));
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let (answer, runs) = bounds_after(&mut sat, &rows, &Limits::default(), true);
+    let (true, tax, _) = answer.unwrap() else {
+        panic!()
+    };
+    assert_eq!(runs, 2);
+    assert!(tax.is_subclass(&class("X"), &Class::new(crate::vocab::OWL_NOTHING)));
+}

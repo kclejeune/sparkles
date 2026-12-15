@@ -2932,14 +2932,8 @@ pub(super) fn fixed<'a>(
             if !guarded(c) {
                 continue;
             }
-            if shared {
-                count += 1;
-                keep(
-                    &mut owned,
-                    K::SubClassOf(C::Class(all()), C::Class(guard(c))),
-                    s,
-                )?;
-            } else {
+            // Every profile is already below the common guard.
+            if !shared {
                 s.push(&mut apart, c as u32)?;
             }
         }
@@ -3126,6 +3120,22 @@ pub(super) fn picked(
             }
         }
     }
+    let n_rights = clauses.rights.len();
+    let mut shared_held = Held::new(s.meter);
+    shared_held.grow(n_rights, s)?;
+    let mut shared = vec![true; n_rights];
+    for set in &profiles.sets {
+        for &code in set.iter() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if (code as usize) < n_rights {
+                shared[code as usize] = false;
+            } else if let Some(&(c, _)) = clauses.hints.get(code as usize - n_rights) {
+                shared[c as usize] = false;
+            }
+        }
+    }
     for clause in &clauses.open {
         let c = clause.right as usize;
         if profiles.settled[c] {
@@ -3144,8 +3154,8 @@ pub(super) fn picked(
                 pick = hinted as usize;
             }
         }
-        let Some((k, picks)) = strengthened(clause, &clauses.rights[c], pick, guard(c), None, s)?
-        else {
+        let g = if shared[c] { all() } else { guard(c) };
+        let Some((k, picks)) = strengthened(clause, &clauses.rights[c], pick, g, None, s)? else {
             return Ok(None);
         };
         width = width.max(picks);
@@ -5564,6 +5574,8 @@ struct Picks<'a> {
     named: &'a [u32],
     /// the named individual index of each singleton nominal disjunct, and else [`NONE`]
     nominal: &'a [u32],
+    /// the index into `clauses.refutable` for each disjunct, and else [`NONE`]
+    ref_id: &'a [u32],
     /// the disjuncts of each right side, up to 64, that a pick can strengthen a clause to
     usable: &'a [u64],
     /// the disjuncts of each right side, up to 64, that are below a class to avoid
@@ -5589,10 +5601,18 @@ impl Picks<'_> {
     }
 
     /// Whether the codes of `set` rule disjunct `j` of right side `c` out.
-    fn refuted(&self, set: &[u32], c: u32, j: usize) -> bool {
-        match self.clauses.refutable.binary_search(&(c, j as u32)) {
-            Ok(r) => set.binary_search(&((self.base + r) as u32)).is_ok(),
-            Err(_) => false,
+    fn refuted(&self, set: &[u32], set_bits: &[u64], c: u32, j: usize) -> bool {
+        let r = self.ref_id[self.at[c as usize] as usize + j];
+        if r == NONE {
+            return false;
+        }
+        let code = self.base + r as usize;
+        if !set_bits.is_empty() {
+            set_bits
+                .get(code / 64)
+                .is_some_and(|w| w >> (code % 64) & 1 == 1)
+        } else {
+            set.binary_search(&(code as u32)).is_ok()
         }
     }
 
@@ -5605,10 +5625,12 @@ impl Picks<'_> {
 
     /// Whether the bits of `ruled` rule disjunct `j` of right side `c` out.
     fn ruled(&self, ruled: &[u64], c: u32, j: usize) -> bool {
-        match self.clauses.refutable.binary_search(&(c, j as u32)) {
-            Ok(r) => ruled.get(r / 64).is_some_and(|w| w >> (r % 64) & 1 == 1),
-            Err(_) => false,
+        let r = self.ref_id[self.at[c as usize] as usize + j];
+        if r == NONE {
+            return false;
         }
+        let r = r as usize;
+        ruled.get(r / 64).is_some_and(|w| w >> (r % 64) & 1 == 1)
     }
 
     /// The disjunct of right side `c` that the bound's pick names among those that a
@@ -5616,7 +5638,7 @@ impl Picks<'_> {
     /// below no class to avoid, else among those without the test of `also`, else
     /// among those that `set` does not rule out, and else among those that a pick can
     /// strengthen to. The bounds of a round then take each such disjunct in turn.
-    fn first(&self, profile: u32, set: &[u32], also: &[u64], c: u32) -> u32 {
+    fn first(&self, profile: u32, set: &[u32], set_bits: &[u64], also: &[u64], c: u32) -> u32 {
         let k = self.width(c);
         if k < 2 {
             return 0;
@@ -5624,7 +5646,7 @@ impl Picks<'_> {
         for stage in 0..4 {
             let fits = |j: &usize| {
                 self.usable(c, *j)
-                    && (stage == 3 || !self.refuted(set, c, *j))
+                    && (stage == 3 || !self.refuted(set, set_bits, c, *j))
                     && (stage >= 2 || !self.shunned(profile, c, *j))
                     && (stage >= 1 || !self.ruled(also, c, *j))
             };
@@ -5676,7 +5698,18 @@ impl Picks<'_> {
             ind_list,
             ruled,
             codes: marked,
+            set_bits,
         } = marks;
+        for &code in set.iter() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let idx = code as usize;
+            if let Some(w) = set_bits.get_mut(idx / 64) {
+                *w |= 1 << (idx % 64);
+            }
+        }
+        let has_hints = !self.clauses.hints.is_empty();
         let mut within = true;
         for &c in self.live {
             let k = self.width(c);
@@ -5686,9 +5719,14 @@ impl Picks<'_> {
                 break;
             }
             let from = self.at[c as usize] as usize;
-            let j = if self.profiles.exempt(profile, c as usize) {
+            let is_exempt = set_bits
+                .get(c as usize / 64)
+                .is_some_and(|w| w >> (c as usize % 64) & 1 == 1);
+            let j = if is_exempt {
                 NONE
-            } else if let Some(hint) = self.profiles.hinted(profile, c as usize, self.clauses) {
+            } else if has_hints
+                && let Some(hint) = self.profiles.hinted(profile, c as usize, self.clauses)
+            {
                 hint
             } else if k < 2 {
                 // one disjunct leaves the pick within it, which is the bound's
@@ -5701,13 +5739,13 @@ impl Picks<'_> {
                         || (ind != NONE && chosen_inds[ind as usize / 64] >> (ind % 64) & 1 == 1);
                     already
                         && self.usable(c, i)
-                        && !self.refuted(set, c, i)
+                        && !self.refuted(set, set_bits, c, i)
                         && !self.shunned(profile, c, i)
                         && (!self.follow || !self.ruled(ruled, c, i))
                 });
                 match met {
                     Some(i) => i as u32,
-                    None => self.first(profile, set, ruled, c),
+                    None => self.first(profile, set, set_bits, ruled, c),
                 }
             };
             s.push(cur, j)?;
@@ -5750,6 +5788,12 @@ impl Picks<'_> {
             if d == NONE {
                 continue;
             }
+            // `rows.above` is transitively closed: if `d` is already marked in `above`,
+            // every superclass of `d` (and, when `follow` is active, every refutation of
+            // `d`) was already marked when `d` was first visited.
+            if above[d as usize / 64] >> (d % 64) & 1 == 1 {
+                continue;
+            }
             let row = &self.rows.above[d as usize];
             if !s.spend(1 + row.len())? {
                 within = false;
@@ -5790,6 +5834,15 @@ impl Picks<'_> {
         for r in marked.drain(..) {
             ruled[r as usize / 64] &= !(1 << (r % 64));
         }
+        for &code in set.iter() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let idx = code as usize;
+            if let Some(w) = set_bits.get_mut(idx / 64) {
+                *w &= !(1 << (idx % 64));
+            }
+        }
         Ok(within)
     }
 }
@@ -5816,6 +5869,7 @@ struct Marks {
     ind_list: Vec<u32>,
     ruled: Vec<u64>,
     codes: Vec<u32>,
+    set_bits: Vec<u64>,
 }
 
 /// The axioms of one pick of a bound. The first `placed` of them place the profiles
@@ -5875,6 +5929,71 @@ pub(super) fn assigned(
     };
     s.meter.settle(mark, 0, kept);
     res
+}
+
+/// A balanced tree groups consecutive profiles. A branch is below its
+/// parent, so an inclusion from an interval to a guard says exactly the
+/// same thing about the profiles as one inclusion for each leaf. Conversely
+/// interpret each interval as the union of its leaves. No other axiom
+/// mentions the fresh interval names.
+fn group(order: &[(&[u32], u32)], lo: usize, hi: usize) -> Class {
+    if hi - lo == 1 {
+        profile(order[lo].1)
+    } else {
+        Class::new(format!("{OURS}batch{lo}-{hi}"))
+    }
+}
+
+fn groups(
+    order: &[(&[u32], u32)],
+    lo: usize,
+    hi: usize,
+    owned: &mut Vec<K>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if hi - lo < 2 {
+        return Ok(true);
+    }
+    let mid = (lo + hi) / 2;
+    for (a, b) in [(lo, mid), (mid, hi)] {
+        if !s.spend(1)? || !groups(order, a, b, owned, s)? {
+            return Ok(false);
+        }
+        keep(
+            owned,
+            K::SubClassOf(C::Class(group(order, a, b)), C::Class(group(order, lo, hi))),
+            s,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Cover a run of identical choices with maximal complete subtrees.
+fn emit_run(
+    order: &[(&[u32], u32)],
+    tree: std::ops::Range<usize>,
+    run: &std::ops::Range<usize>,
+    guard: &Class,
+    owned: &mut Vec<K>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    if !s.spend(1)? {
+        return Ok(false);
+    }
+    let (a, b) = (tree.start, tree.end);
+    if run.start <= a && b <= run.end {
+        keep(
+            owned,
+            K::SubClassOf(C::Class(group(order, a, b)), C::Class(guard.clone())),
+            s,
+        )?;
+        return Ok(true);
+    }
+    let mid = (a + b) / 2;
+    Ok(
+        (run.start >= mid || emit_run(order, a..mid, run, guard, owned, s)?)
+            && (run.end <= mid || emit_run(order, mid..b, run, guard, owned, s)?),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6061,6 +6180,19 @@ fn assigned_inner(
             }
         }
     }
+    let mut ref_id: Vec<u32> = Vec::new();
+    s.reserve(&mut ref_id, named.len())?;
+    ref_id.resize(named.len(), NONE);
+    for (r, &(c, j)) in clauses.refutable.iter().enumerate() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let idx = at[c as usize] as usize + j as usize;
+        if idx < ref_id.len() {
+            ref_id[idx] = r as u32;
+        }
+    }
+    let total_codes = n + clauses.hints.len() + clauses.refutable.len();
     let picks = Picks {
         clauses,
         profiles,
@@ -6069,6 +6201,7 @@ fn assigned_inner(
         at: &at,
         named: &named,
         nominal: &nominal,
+        ref_id: &ref_id,
         usable: &usable,
         shunned: &shunned,
         shun_profiles,
@@ -6085,7 +6218,10 @@ fn assigned_inner(
     s.reserve(&mut choice, count * each)?;
     let words = |n: usize| n.div_ceil(64);
     s.grow(
-        (words(tax.nodes().len()) + words(individuals.len()) + words(clauses.refutable.len()))
+        (words(tax.nodes().len())
+            + words(individuals.len())
+            + words(clauses.refutable.len())
+            + words(total_codes))
             * size_of::<u64>(),
     )?;
     let mut marks = Marks {
@@ -6095,6 +6231,7 @@ fn assigned_inner(
         ind_list: Vec::new(),
         ruled: vec![0u64; words(clauses.refutable.len())],
         codes: Vec::new(),
+        set_bits: vec![0u64; words(total_codes)],
     };
     let mut cur = Vec::new();
     for k in 0..count as u32 {
@@ -6882,6 +7019,30 @@ fn assigned_inner(
     let mut chosen: Vec<(u32, u32)> = Vec::new();
     let mut axioms = 0usize;
     let placed_from = owned.len();
+    // Each tree edge costs an inclusion. Only build it for a wide
+    // matrix, and bound the edges and guard inclusions together by
+    // the same work limit as the uncompressed matrix.
+    let grouped = count >= 64 && each >= 64 && count * (each + 2) <= PROFILE_AXIOMS;
+    let mut staging = Held::new(s.meter);
+    let mut order = Vec::new();
+    if grouped {
+        // A group and guard name, including temporary formatting buffers,
+        // stay live until keep charges their retained strings. All indices
+        // fit in u32. Sorting puts similar rows next to each other without
+        // changing the original profile ids that the bound refers to.
+        staging.grow(4 * (OURS.len() + 32), s)?;
+        staging.reserve_vec(&mut order, count, s)?;
+        for (k, row) in choice.chunks_exact(each).enumerate() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            order.push((row, k as u32));
+        }
+        sort(&mut order, s.limits)?;
+        if !groups(&order, 0, count, &mut owned, s)? {
+            return Ok(None);
+        }
+    }
     let mut names = Held::new(s.meter);
     let mut profile_classes: Vec<Class> = Vec::new();
     let mut guards: Vec<(u32, Class)> = Vec::new();
@@ -6899,6 +7060,34 @@ fn assigned_inner(
                 s,
             )?;
             s.push(&mut chosen, (c, first))?;
+            continue;
+        }
+        if grouped {
+            let mut lo = 0;
+            while lo < count {
+                let j = order[lo].0[x];
+                let mut hi = lo + 1;
+                while hi < count && order[hi].0[x] == j {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    hi += 1;
+                }
+                if j != NONE {
+                    if !emit_run(
+                        &order,
+                        0..count,
+                        &(lo..hi),
+                        &guard_of(c as usize, j),
+                        &mut owned,
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    s.push(&mut chosen, (c, j))?;
+                }
+                lo = hi;
+            }
             continue;
         }
         if profile_classes.is_empty() {
@@ -6966,7 +7155,7 @@ fn assigned_inner(
                         if !s.spend(1 + k)? {
                             return Ok(None);
                         }
-                        picks.first(profile, &profiles.sets[profile as usize], &[], c)
+                        picks.first(profile, &profiles.sets[profile as usize], &[], &[], c)
                     }
                 },
             };
@@ -7233,5 +7422,97 @@ fn leaf_optional_domains_leave_the_entire_refinement_and_guard() {
         assert!(s.spend(guard).unwrap(), "{remaining}");
         meter.free(heap(&refined) + vec_bytes(&refined));
         assert_eq!(meter.live(), 0);
+    }
+}
+
+#[test]
+fn profile_intervals_preserve_exactly_the_selected_guards() {
+    // A non-power-of-two tree, with profile ids in a different order
+    // from their rows. Check every possible half-open run.
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let order: Vec<_> = (0..13).map(|i| (&[][..], (7 * i) % 13)).collect();
+    let mut owned = Vec::new();
+    assert!(groups(&order, 0, order.len(), &mut owned, &s).unwrap());
+    for start in 0..order.len() {
+        for end in start + 1..=order.len() {
+            let guard = guard_of(start, end as u32);
+            assert!(
+                emit_run(
+                    &order,
+                    0..order.len(),
+                    &(start..end),
+                    &guard,
+                    &mut owned,
+                    &s
+                )
+                .unwrap()
+            );
+        }
+    }
+    let rows: Vec<_> = owned.iter().collect();
+    let (result, _) = super::tests::classify(&rows, &limits);
+    assert!(result.complete && result.consistent);
+    for (i, &(_, id)) in order.iter().enumerate() {
+        for start in 0..order.len() {
+            for end in start + 1..=order.len() {
+                assert_eq!(
+                    result
+                        .taxonomy
+                        .is_subclass(&profile(id), &guard_of(start, end as u32)),
+                    (start..end).contains(&i)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn assigned_guard_deduplication_preserves_taxonomy_and_realization() {
+    use super::tests::{classify as whole, ontology};
+    let body = "
+        DisjointClasses(:M :F)
+        DisjointClasses(:P :Q)
+        SubClassOf(:Person ObjectUnionOf(:M :F))
+        SubClassOf(:Agent ObjectUnionOf(:P :Q))
+        SubClassOf(:Worker ObjectUnionOf(:X :Y))
+        SubClassOf(:Student ObjectUnionOf(:U :V))
+        SubClassOf(:M :Person)
+        SubClassOf(:F :Person)
+        ClassAssertion(:Person :a)
+        ClassAssertion(:M :a)
+        ClassAssertion(:Person :b)
+        ClassAssertion(:F :b)
+        ClassAssertion(:Agent :c)
+        ClassAssertion(:Worker :c)
+        ClassAssertion(:Student :c)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, orig) = whole(
+        &rows,
+        &Limits {
+            bounds: false,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete);
+    for threads in [1, 4] {
+        let (got, sat) = whole(
+            &rows,
+            &Limits {
+                threads,
+                ..Limits::default()
+            },
+        );
+        assert!(got.complete);
+        assert_eq!(got.taxonomy.nodes(), reference.taxonomy.nodes());
+        assert_eq!(sat.realization(), orig.realization());
     }
 }

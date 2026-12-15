@@ -5025,6 +5025,7 @@ fn classify_inner(
     let mut enum_held = Held::new(&meter);
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
+    let mut role_choices = 0usize;
     let mut nameless: Vec<&Individual> = Vec::new();
     let mut scan = TerminologyScan { limits, steps: 0 };
     for (i, &ax) in rows.iter().enumerate() {
@@ -5033,6 +5034,12 @@ fn classify_inner(
             continue;
         }
         let horn = matches!(ax, K::Declaration(_)) || dl::is_horn_polled(ax, &mut || poll(limits))?;
+        // The Horn shape test counts positive literals. A universal under
+        // a complement can still be outside the Horn normalizer. Rewrite
+        // this axiom with the other choices and check it in the tableau.
+        let horn = horn
+            && !(matches!(ax, K::SubClassOf(_, C::ObjectComplementOf(_)))
+                && ScanStop::finish(has_many_neg_universals(&[ax], 1, &s))?.unwrap_or(false));
         let mut ours = true;
         let named_before = individuals.len();
         let mut unnamed = 0usize;
@@ -5097,11 +5104,27 @@ fn classify_inner(
         if horn {
             s.push(&mut base, ax)?;
         } else {
+            if matches!(
+                ax,
+                K::ObjectPropertyDomain(_, C::ObjectUnionOf(_))
+                    | K::ObjectPropertyRange(_, C::ObjectUnionOf(_))
+            ) {
+                role_choices += 1;
+            }
             s.push(&mut triggers, ax)?;
         }
     }
     if triggers.is_empty() && eliminated_datatypes.is_empty() {
         return Ok(None);
+    }
+    let mut names: Vec<K> = Vec::new();
+    if !triggers.is_empty()
+        && triggers.len() <= 64
+        && rows.len() > FULL_TABLEAU_CAP
+        && inactive::exact(&base, &triggers, &s)?
+    {
+        inactive::project(&triggers, &mut names, &s)?;
+        triggers.clear();
     }
     let fixed = base.len();
     if !closed_unions(rows, &mut triggers, &mut base, &mut made, &s)? {
@@ -5118,7 +5141,6 @@ fn classify_inner(
     classes.dedup();
     // every bound keeps the names of the axioms it rewrites, so that the taxonomies and
     // the realizations of the bounds range over the same classes and individuals
-    let mut names: Vec<K> = Vec::new();
     for &c in &classes {
         s.grow(c.as_str().len())?;
         s.push(&mut names, K::Declaration(Entity::Class(c.clone())))?;
@@ -5296,8 +5318,8 @@ fn classify_inner(
         Ok(Some((consistent, tax, stats)))
     };
 
-    // If unused singly-defined datatype elimination removed every non-Horn axiom, `base`
-    // is already an exact Horn equivalent of the ontology and one Horn run certifies it.
+    // After datatype elimination or a checked projection, one Horn
+    // run may already answer all named hierarchy and type queries.
     if triggers.is_empty() {
         let Some((answer, consistent, tax, stats, with)) = run(&[], &[], true, &mut effort.runs)?
         else {
@@ -5408,7 +5430,7 @@ fn classify_inner(
     };
 
     const SMALL_OPEN: usize = 64;
-    const EARLY_TABLEAU_MIN_AXIOMS: usize = 256;
+    const EARLY_TABLEAU_MIN_AXIOMS: usize = 128;
     const EARLY_TABLEAU_WORK: usize = 24_000_000;
     const EARLY_TABLEAU_IND_PAIR_CAP: usize = 500_000;
     let large_ontology = rows.len() > FULL_TABLEAU_CAP;
@@ -5548,8 +5570,17 @@ fn classify_inner(
     let mut uppers: Vec<Upper> = Vec::new();
     let skip_plain_uppers =
         assigned_only || (guardable && (split::has_counted_pair(&triggers) || neg_univ_heavy));
-    let mut picks =
-        usize::from(!skip_plain_uppers && !enumeration_refutes_plain(rows, &triggers, &s)?);
+    // A global choice for a domain or range constrains every endpoint
+    // alike. With a large ABox and many such choices, first try the
+    // bounds that respect each endpoint's known types.
+    let prefer_profiles = large_ontology
+        && guardable
+        && individuals.len() >= 256
+        && role_choices >= 64
+        && role_choices >= triggers.len().div_ceil(2);
+    let mut picks = usize::from(
+        !skip_plain_uppers && !prefer_profiles && !enumeration_refutes_plain(rows, &triggers, &s)?,
+    );
     let mut pick = 0;
     let mut plain_consec_rejected = 0usize;
     let mut seen_plain = SeenUppers::new(&meter);
@@ -5626,7 +5657,8 @@ fn classify_inner(
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
     let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
-    for round in 0..ROUNDS {
+    let refinements = if prefer_profiles { 1 } else { ROUNDS };
+    for round in 0..refinements {
         if open.is_empty() && !apart {
             break;
         }
@@ -7313,7 +7345,10 @@ fn classify_inner(
                     // `follow = true` and selects the coalesced `∃r.¬B` witness branch
                     // instead of forcing `⊤ ⊑ A` globally (pick 0), avoiding catastrophic
                     // Horn conclusion blowup before pick 1 closes the bounds.
-                    let actual_pick = if neg_univ_heavy && assign {
+                    let actual_pick = if prefer_profiles && assign {
+                        // Follow earlier choices to avoid disjoint picks for the same endpoint.
+                        [1, 3, 0, 2].get(pick).copied().unwrap_or(pick)
+                    } else if neg_univ_heavy && assign {
                         match pick {
                             0 => 1,
                             1 => 0,
@@ -7385,7 +7420,10 @@ fn classify_inner(
                             {
                                 break;
                             }
-                            if early.get() && cap.apart() && settles(cap) {
+                            if early.get()
+                                && (cap.apart() || (prefer_profiles && assign))
+                                && settles(cap)
+                            {
                                 picks_done = false;
                                 break;
                             }
@@ -7407,7 +7445,7 @@ fn classify_inner(
                 // bounds of a large ontology leave. Each further bound costs a Horn run
                 // over every profile's guards and often closes little, so the round stops
                 // here. It goes on from its picks when the settlement gives no answer.
-                if early.get() && cap.apart() && settles(cap) {
+                if early.get() && (cap.apart() || (prefer_profiles && assign)) && settles(cap) {
                     handed.set(Some(Handed {
                         elect_mode,
                         assign,
@@ -10242,6 +10280,7 @@ fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
 pub(super) mod complement;
 pub(super) mod finite;
 mod guarded;
+mod inactive;
 mod split;
 mod tableau;
 #[cfg(test)]
