@@ -6587,17 +6587,21 @@ fn union_definitions_weight_pre_bounds() {
 #[test]
 fn early_terminology_settle_handles_unrelated_nominals() {
     use std::fmt::Write;
-    let mut body = String::from(
-        "SubClassOf(:Open ObjectUnionOf(:Left :Right))
-         SubClassOf(:Left :Common)
-         SubClassOf(:Right :Common)
-         SubClassOf(:NominalHolder ObjectHasValue(:rel :n0))
-         ClassAssertion(:Seed :n0)",
-    );
+    assert!(!prefer_early_terminology(199_999, 63, false));
+    assert!(prefer_early_terminology(199_999, 64, false));
+    assert!(!prefer_early_terminology(199_999, 64, true));
+    assert!(prefer_early_terminology(200_000, 0, true));
+
+    // P and Sub need case analysis. An unrelated nominal in the terminology
+    // and at least 64 individuals select the early single-module settlement.
+    let mut body = String::from("SubClassOf(:NominalHolder ObjectHasValue(:rel :n0))");
+    for i in 0..64 {
+        write!(body, " ClassAssertion(:Seed :n{i})").unwrap();
+    }
     for i in 0..=FULL_TABLEAU_CAP {
         write!(body, " SubClassOf(:Pad{i} :TopPad)").unwrap();
     }
-    let axioms = ontology(&body);
+    let axioms = corner(&body);
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
     let (out, _) = classify(
         &rows,
@@ -6608,11 +6612,62 @@ fn early_terminology_settle_handles_unrelated_nominals() {
         },
     );
     assert!(out.complete && out.consistent && out.stats.bounds_certified);
-    assert!(out.taxonomy.is_subclass(&class("Open"), &class("Common")));
+    assert_eq!(out.stats.bounds_settled, 2);
+    assert!(out.taxonomy.is_subclass(&class("Sub"), &class("S")));
+    assert!(!out.taxonomy.is_subclass(&class("P"), &class("Q")));
 }
 
 #[test]
-fn cached_split_module_matches_exact_classification() {
+fn cached_split_module_reaches_the_same_fixed_point_as_a_fresh_module() {
+    // Exercise the cache directly with a small base. Each pick introduces a
+    // seed for the base, which in turn makes another picked inclusion nonlocal.
+    let mut base = ontology("SubClassOf(:B :C) SubClassOf(:D :E) Declaration(Class(:A))");
+    for i in 0..1024 {
+        base.push(Axiom::sub_class_of(class(&format!("Pad{i}")), class("Pad")));
+    }
+    let rows: Vec<_> = base.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let low = classify(&rows, &limits).0.taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    cap.count = 1;
+    cap.extra_types = Some(Vec::new());
+    cap.extras.fill_with(|| Some(Vec::new()));
+    cap.extras[low.node_of(&class("A")).unwrap()] = None;
+    let mut loc = LocalityIndex::build(&rows, &|| false, &meter).unwrap();
+    let held = meter.mark();
+    for target in ["B", "D"] {
+        let pick = ontology(&format!(
+            "SubClassOf(:C :X) SubClassOf(:E :Y) SubClassOf(:A :{target})"
+        ));
+        let picked: Vec<_> = pick.iter().map(|a| &a.kind).collect();
+        let marked = split::Marked {
+            kept: rows.iter().chain(&picked).copied().collect(),
+            owned: Vec::new(),
+        };
+        let (fresh, names) = open_split_module(&marked, &[], &cap, &low, &s)
+            .unwrap()
+            .unwrap();
+        let (cached, decls) = open_split_module_cached(&mut loc, &picked, &[], &[], &cap, &low, &s)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decls.as_slice(), names.as_slice());
+        assert_eq!(cached.len(), fresh.len());
+        assert!(fresh.iter().all(|ax| cached.contains(ax)));
+        assert!(cached.contains(&picked[usize::from(target == "D")]));
+        assert!(!cached.contains(&picked[usize::from(target == "B")]));
+    }
+    assert_eq!(meter.mark(), held);
+    loc.free(&meter);
+}
+
+#[test]
+fn split_module_matches_exact_classification() {
     use std::fmt::Write;
     let mut extra = String::from(
         "SubClassOf(:U0 ObjectUnionOf(:A0 :B0))

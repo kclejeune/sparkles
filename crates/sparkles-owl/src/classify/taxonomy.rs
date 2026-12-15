@@ -189,13 +189,15 @@ impl NameIndex {
         let inner = &*tax.inner;
         let count = Self::slot_count(inner.at.len());
         let mut slots = vec![Self::EMPTY; count];
+        let mut probes = 0usize;
         for (i, &(n, k)) in inner.at.iter().enumerate() {
-            if i.is_multiple_of(POLL_EVERY) {
-                poll()?;
-            }
             let iri = inner.nodes[n as usize].classes[k as usize].as_str();
             let mut at = Self::slot_of(iri, count);
             loop {
+                if probes.is_multiple_of(POLL_EVERY) {
+                    poll()?;
+                }
+                probes += 1;
                 let held = slots[at];
                 if held == Self::EMPTY {
                     slots[at] = i as u32;
@@ -219,7 +221,9 @@ impl NameIndex {
             iri => {
                 let count = self.slots.len();
                 let mut at = Self::slot_of(iri, count);
-                loop {
+                // Callers poll between lookups. Bound the work of each lookup
+                // even for a cluster of colliding names or a missing key.
+                for _ in 0..32 {
                     let held = self.slots[at];
                     if held == Self::EMPTY {
                         return None;
@@ -230,6 +234,7 @@ impl NameIndex {
                     }
                     at = (at + 1) & (count - 1);
                 }
+                tax.node_of(c)
             }
         }
     }
@@ -2715,6 +2720,39 @@ mod tests {
         let mut k = Saturation::new();
         k.classify(&kinds, None, &Limits::default()).unwrap();
         k
+    }
+
+    #[test]
+    fn colliding_names_poll_during_build_and_lookup_matches_search() {
+        let slots = NameIndex::slot_count(100);
+        let mut classes: Vec<_> = (0..)
+            .map(|i| c(&format!("Name{i}")))
+            .filter(|name| NameIndex::slot_of(name.as_str(), slots) == 0)
+            .take(101)
+            .collect();
+        let missing = classes.pop().unwrap();
+        classes.sort();
+        let at = (0..100).map(|i| (0, i)).collect();
+        let tax = Taxonomy::from_parts_unchecked(
+            vec![Node {
+                classes,
+                parents: Vec::new(),
+                children: Vec::new(),
+            }],
+            at,
+        );
+        let mut polls = 0;
+        let stopped = NameIndex::build(&tax, &mut || {
+            polls += 1;
+            (polls < 2).then_some(()).ok_or(())
+        });
+        assert!(stopped.is_err());
+        let table = NameIndex::build(&tax, &mut || Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap();
+        for name in tax.node(0).classes.iter().chain([&missing]) {
+            assert_eq!(table.node_of(&tax, name), tax.node_of(name));
+        }
     }
 
     #[test]

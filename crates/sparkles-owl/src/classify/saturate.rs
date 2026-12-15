@@ -691,7 +691,7 @@ pub struct Props(PropList);
 #[derive(Clone)]
 enum PropList {
     Own(Vec<(Role, Ex)>),
-    Shared(std::sync::Arc<[(Role, Ex)]>),
+    Shared(std::sync::Arc<super::index::SharedExist>),
 }
 
 // The shared list lies in the spare values of the own list's capacity, so that a context
@@ -733,7 +733,7 @@ impl Props {
 
     /// Reads `list` in place of an own copy. The caller checks [`Props::unheld`].
     #[inline]
-    pub fn share(&mut self, list: &std::sync::Arc<[(Role, Ex)]>) {
+    pub(super) fn share(&mut self, list: &std::sync::Arc<super::index::SharedExist>) {
         debug_assert!(self.unheld());
         self.0 = PropList::Shared(std::sync::Arc::clone(list));
     }
@@ -745,9 +745,13 @@ impl Props {
     }
 
     #[inline]
-    fn own_mut(&mut self) -> &mut Vec<(Role, Ex)> {
+    fn own_mut(&mut self, additional: usize) -> &mut Vec<(Role, Ex)> {
         if let PropList::Shared(list) = &self.0 {
-            self.0 = PropList::Own(list.to_vec());
+            // A shared list has zero private capacity. Both the saturation
+            // debit and the additive edit admit just the final buffer.
+            let mut own = Vec::with_capacity(list.entries.len() + additional);
+            own.extend_from_slice(&list.entries);
+            self.0 = PropList::Own(own);
         }
         match &mut self.0 {
             PropList::Own(own) => own,
@@ -757,22 +761,22 @@ impl Props {
 
     #[inline]
     pub fn push(&mut self, p: (Role, Ex)) {
-        self.own_mut().push(p);
+        self.own_mut(1).push(p);
     }
 
     #[inline]
     pub fn extend_from_slice(&mut self, ps: &[(Role, Ex)]) {
-        self.own_mut().extend_from_slice(ps);
+        self.own_mut(ps.len()).extend_from_slice(ps);
     }
 
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        self.own_mut().reserve(additional);
+        self.own_mut(additional).reserve(additional);
     }
 
     #[inline]
     pub fn reserve_exact(&mut self, additional: usize) {
-        self.own_mut().reserve_exact(additional);
+        self.own_mut(additional).reserve_exact(additional);
     }
 }
 
@@ -782,7 +786,7 @@ impl std::ops::Deref for Props {
     fn deref(&self) -> &[(Role, Ex)] {
         match &self.0 {
             PropList::Own(own) => own,
-            PropList::Shared(list) => list,
+            PropList::Shared(list) => &list.entries,
         }
     }
 }

@@ -499,10 +499,11 @@ pub(in crate::classify) fn classify_horn(
     )?;
     let planning = start.elapsed();
     let mut run_peak = session.peak.get();
+    let trial_held = retained.saturating_add(meter.mark());
     let (ok, tax, mut stats) = match trial.run(
         &refs,
         None,
-        retained.saturating_add(meter.mark()),
+        trial_held,
         limits,
         session.admitted,
         &mut run_peak,
@@ -535,14 +536,19 @@ pub(in crate::classify) fn classify_horn(
             }
             *ex = e;
         }
-    } else {
-        copies = individuals::Copies::default();
     }
+    // An inconsistent answer needs the original names without looking up their
+    // types. The copies also tell the next edit to discard the projected index.
     outside.taken = outside.horn + outside.disjunctive;
     stats.index += planning + assembly.elapsed();
     stats.outside_el = outside;
     stats.tier = outside.tier();
-    stats.memory = stats.memory.saturating_add(copies.bytes);
+    // The trial included the old state and all planning storage in its baseline.
+    // Only the caller's rows and the alias table stay beside the new answer.
+    stats.memory = stats
+        .memory
+        .saturating_sub(trial_held.saturating_sub(session.held))
+        .saturating_add(copies.bytes);
     stats.added = rows.len();
     trial.type_copies = copies;
     trial.query_cache_parent = sat.query_cache_parent.clone();
@@ -661,6 +667,47 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_horn_quotient_keeps_aliases_until_the_next_edit() {
+        use crate::classify::Changes;
+
+        let mut body = String::from("ClassAssertion(:C :a0)");
+        let mut expected = Vec::new();
+        for i in 0..256 {
+            body.push_str(&format!(" SameIndividual(:a{i} :b{i})"));
+            for prefix in ["a", "b"] {
+                expected.push(NamedIndividual::new(format!("urn:bounds:{prefix}{i}")));
+            }
+        }
+        expected.sort();
+        let axioms = ontology(&body);
+        let contradiction = ontology("SubClassOf(:C owl:Nothing)");
+        let mut rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        rows.push(&contradiction[0].kind);
+        let limits = Limits {
+            bounds: true,
+            ..Limits::default()
+        };
+        let (out, mut sat) = whole(&rows, &limits);
+        assert!(out.complete && !out.consistent);
+        let real = sat.realization().unwrap();
+        assert!(!real.consistent);
+        assert_eq!(real.types.len(), 512);
+        assert!(real.types.iter().map(|(name, _)| name).eq(&expected));
+        assert_eq!(sat.type_copies.names.len(), 256);
+
+        let removed = [rows.pop().unwrap()];
+        let changes = Changes {
+            added: &[],
+            removed: &removed,
+        };
+        let edited = sat.classify(&rows, Some(changes), &limits).unwrap();
+        let (fresh, reference) = whole(&rows, &limits);
+        assert!(edited.complete && edited.consistent);
+        assert_eq!(edited.taxonomy, fresh.taxonomy);
+        assert_eq!(sat.realization(), reference.realization());
+    }
+
+    #[test]
     fn horn_equality_quotient_matches_direct_classification_and_realization() {
         let body = "
             FunctionalObjectProperty(:f)
@@ -690,10 +737,16 @@ mod tests {
                 defer: Cell::new(false),
             };
             let mut sat = Saturation::new();
-            let (ok, tax, _) = classify_horn(&mut sat, &rows, &session, 1)
+            let (ok, tax, stats) = classify_horn(&mut sat, &rows, &session, 1)
                 .unwrap()
                 .expect("horn alias quotient should apply");
             assert!(ok);
+            assert_eq!(
+                stats.memory,
+                sat.retained_bytes(session.held, vec_bytes(&sat.last_roots), sat.worlds_bytes())
+                    + stats.taxonomy_memory
+                    + sat.type_copies.bytes
+            );
             assert_eq!(tax.nodes(), reference.taxonomy.nodes());
             assert_eq!(sat.realization(), original.realization());
         }

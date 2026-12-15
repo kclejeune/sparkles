@@ -135,3 +135,100 @@ fn a_shorter_list_is_copied_and_gives_the_same_answers() {
     }
     assert!(below(&tax, "T", "Q") && below(&tax, "T", "D1") && below(&tax, "S", "D0"));
 }
+
+#[test]
+fn shared_propagations_copy_once_into_the_admitted_buffer() {
+    let axioms = domains(SHARED_EXIST);
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    sat.classify(&refs, None, &Limits::default()).unwrap();
+    let list = sat
+        .index
+        .as_ref()
+        .unwrap()
+        .shared_exist(super::index::TOP)
+        .unwrap();
+    for exact in [false, true] {
+        let mut props = super::saturate::Props::default();
+        props.share(list);
+        let (_, sample) = super::numeric::tests::measure(|| {
+            if exact {
+                props.reserve_exact(1);
+            } else {
+                props.reserve(1);
+            }
+            props.push((0, 0));
+        });
+        assert_eq!(sample.peak, (SHARED_EXIST + 1) * size_of::<(u32, u32)>());
+        assert_eq!(props.capacity(), SHARED_EXIST + 1);
+    }
+}
+
+#[test]
+fn incremental_propagation_keeps_shared_lists_charged_across_index_changes() {
+    use super::{Classifier, retained_norm};
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut axioms = domains(SHARED_EXIST);
+    let mut k = Classifier::of(&axioms);
+    assert!(k.classify(&limits).unwrap().complete);
+    let props = |k: &Classifier, name: &str| {
+        let e = k.sat.met_class_ex(class(name).as_str()).unwrap();
+        k.sat.ctx[e as usize].get().unwrap().st.lock().props.clone()
+    };
+    assert!(props(&k, "B").is_shared());
+    let initial = props(&k, "D0").as_ptr();
+    let before = retained_norm::INDEX_PATCHES.with(|n| n.get());
+    let diff = retained_norm::DIFF_ADDITIVE_RUNS.with(|n| n.get());
+    let add = doc("SubClassOf(ObjectSomeValuesFrom(:p0 :B) :Q)");
+    k.add(&add);
+    axioms.extend(add);
+    let out = k.classify(&limits).unwrap();
+    assert!(out.complete && out.stats.incremental);
+    assert_eq!(retained_norm::INDEX_PATCHES.with(|n| n.get()), before + 1);
+    assert_eq!(
+        retained_norm::DIFF_ADDITIVE_RUNS.with(|n| n.get()),
+        diff + 1
+    );
+    assert!(below(&out.taxonomy, "A0", "Q"));
+    assert_eq!(out.taxonomy, run(&axioms, 1).0);
+    let owned = props(&k, "B");
+    assert!(!owned.is_shared());
+    assert_eq!(owned.len(), SHARED_EXIST + 1);
+    assert_eq!(props(&k, "D0").as_ptr(), initial);
+    assert!(
+        k.sat
+            .index
+            .as_ref()
+            .unwrap()
+            .shared_exist(super::index::TOP)
+            .is_none()
+    );
+
+    // A new role rebuilds the index. Unaffected contexts still read the first
+    // list even while the new index offers a different allocation.
+    let add = doc("SubClassOf(:New ObjectSomeValuesFrom(:new :B))");
+    k.add(&add);
+    axioms.extend(add);
+    let out = k.classify(&limits).unwrap();
+    assert!(out.complete && out.stats.incremental);
+    assert_eq!(out.taxonomy, run(&axioms, 1).0);
+    assert_eq!(props(&k, "D0").as_ptr(), initial);
+    let new = k
+        .sat
+        .index
+        .as_ref()
+        .unwrap()
+        .shared_exist(super::index::TOP)
+        .unwrap();
+    assert_ne!(new.entries.as_ptr(), initial);
+    let before = k.sat.interner.bytes();
+    k.sat.ctx.clear();
+    assert_eq!(
+        before - k.sat.interner.bytes(),
+        size_of_val(&*new.entries)
+            + super::index::arc_payload_bytes::<super::index::SharedExist>().unwrap()
+    );
+}

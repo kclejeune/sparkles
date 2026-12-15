@@ -76,6 +76,12 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
+/// Try the terminology module before a small batch would have to include
+/// the assertions of a large input or of many individuals linked to nominals.
+fn prefer_early_terminology(rows: usize, individuals: usize, individual_free: bool) -> bool {
+    (!individual_free && individuals >= 64) || rows >= 200_000
+}
+
 /// Maximum size of a module considered for an early full tableau.
 pub(super) const FULL_TABLEAU_CAP: usize = 3_500;
 
@@ -4219,6 +4225,7 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
     picked_used.resize(picked_given.len(), false);
     let mut picked_sig: FxHashSet<&'a str> = FxHashSet::default();
     let mut extra_seeds: Vec<&'a str> = Vec::new();
+    let mut used_count = 0;
     loop {
         extra_seeds.clear();
         for (i, &ax) in picked_given.iter().enumerate() {
@@ -4233,17 +4240,27 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
                         && !m_base.m.preserves(base_loc, iri)
                         && !picked_sig.contains(iri)
                 }
-                K::SubClassOf(C::ObjectIntersectionOf(cs), _) => cs.iter().any(|c| {
-                    matches!(c, C::Class(a) if a.as_str() != crate::vocab::OWL_THING
-                        && !m_base.m.preserves(base_loc, a.as_str())
-                        && !picked_sig.contains(a.as_str()))
-                }),
+                K::SubClassOf(C::ObjectIntersectionOf(cs), _) => {
+                    let mut local = false;
+                    for c in cs {
+                        scan.step()?;
+                        if matches!(c, C::Class(a) if a.as_str() != crate::vocab::OWL_THING
+                            && !m_base.m.preserves(base_loc, a.as_str())
+                            && !picked_sig.contains(a.as_str()))
+                        {
+                            local = true;
+                            break;
+                        }
+                    }
+                    local
+                }
                 _ => false,
             };
             if bot_local {
                 continue;
             }
             picked_used[i] = true;
+            used_count += 1;
             visit_axiom_entities(ax, &mut |e| {
                 scan.step()?;
                 let iri = match e {
@@ -4264,6 +4281,7 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
             break;
         }
         for &iri in &extra_seeds {
+            scan.step()?;
             seed_held.push_vec(&mut seeds, iri, s)?;
         }
         let stopped2 = OnceCell::new();
@@ -4281,11 +4299,14 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
         };
     }
 
-    let used_count = picked_used.iter().filter(|&&b| b).count();
     let mut rows: Vec<&'a K> = Vec::new();
     s.reserve(&mut rows, m_base.m.axioms.len().saturating_add(used_count))?;
-    rows.extend(m_base.m.axioms.iter().copied());
+    for &ax in &m_base.m.axioms {
+        scan.step()?;
+        rows.push(ax);
+    }
     for (i, &ax) in picked_given.iter().enumerate() {
+        scan.step()?;
         if picked_used[i] {
             rows.push(ax);
         }
@@ -6411,9 +6432,8 @@ fn classify_inner(
     // apart and an at-most restriction of two or more stands in a positive position.
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
     let split_round = |cap: &mut Cap, runs: &mut usize| -> Result<(), Error> {
-        let mark = meter.mark();
-        let cap_before = cap.bytes;
-        let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
+        let retry_uncached = Cell::new(false);
+        let round = |cap: &mut Cap, runs: &mut usize, cache: bool| -> Result<Option<()>, Error> {
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
@@ -6498,7 +6518,8 @@ fn classify_inner(
             // Pre-compute the invariant marked base/class/individual axioms for
             // `plain_roles && only_enumerations` so subsequent `cls_only` split runs
             // can reuse a single `LocalityIndex` instead of rebuilding it on every pick.
-            let pre_base_marked: Option<split::Marked<'_>> = if limits.charge.is_none()
+            let pre_base_marked: Option<split::Marked<'_>> = if cache
+                && limits.charge.is_none()
                 && plain_roles
                 && only_enumerations
                 && held.len() >= 150_000
@@ -6671,6 +6692,9 @@ fn classify_inner(
                     && cache_base_marked
                     && (base_marked.is_some()
                         || limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2));
+                // Only retry while preparing or running a pick, before it
+                // can change the intersection of the upper bounds.
+                retry_uncached.set(pre_base_marked.is_some());
                 let (outcome, classes_only) = loop {
                     if root_alt_cfg.is_none()
                         && let Some(bm) = pre_base_marked.as_ref()
@@ -6744,13 +6768,7 @@ fn classify_inner(
                                     + vec_bytes(&picked.owned)
                                     + vec_bytes(&picked.kept),
                             );
-                            if !matches!(outcome, RunSatOutcome::Memory) {
-                                break (outcome, true);
-                            }
-                            if let Some(mut loc) = pre_base_loc.take() {
-                                loc.free(&meter);
-                            }
-                            continue;
+                            break (outcome, true);
                         }
                         if !want_mod {
                             let outcome = run_on_sat_outcome(
@@ -6766,9 +6784,7 @@ fn classify_inner(
                                     + vec_bytes(&picked.owned)
                                     + vec_bytes(&picked.kept),
                             );
-                            if !matches!(outcome, RunSatOutcome::Memory) {
-                                break (outcome, false);
-                            }
+                            break (outcome, false);
                         } else {
                             meter.free(
                                 heap(&picked.owned)
@@ -6873,6 +6889,10 @@ fn classify_inner(
                 };
                 meter.free(owned_after_heap + owned_before_vec);
                 drop(owned);
+                if retry_uncached.get() {
+                    admit(!matches!(outcome, RunSatOutcome::Memory), limits)?;
+                    retry_uncached.set(false);
+                }
                 let up = match outcome {
                     RunSatOutcome::Done(up, true) => up,
                     RunSatOutcome::Done(_, false) | RunSatOutcome::Declined => {
@@ -7745,13 +7765,20 @@ fn classify_inner(
             drop(seen_split);
             Ok(Some(()))
         };
-        match round(cap, runs) {
-            // a refusal of memory ends the round and keeps the bounds it made
-            Ok(_) | Err(Error::Memory { .. }) => {}
-            Err(e) => return Err(e),
+        // The locality index borrows the marked axioms. Leave their common
+        // scope and release both charges before retrying without the cache.
+        // Keep every completed fold and the work already spent.
+        for cache in [true, false] {
+            let mark = meter.mark();
+            let cap_before = cap.bytes;
+            let result = round(cap, runs, cache);
+            cap.settle_meter(mark, cap_before, &meter);
+            match result {
+                Err(Error::Memory { .. }) if cache && retry_uncached.get() => continue,
+                Ok(_) | Err(Error::Memory { .. }) => break,
+                Err(e) => return Err(e),
+            }
         }
-        // the slots and the axioms of the bounds are dropped
-        cap.settle_meter(mark, cap_before, &meter);
         Ok(())
     };
     // whether the guarded round in hand may stop early for the batched settlement, and
@@ -10693,8 +10720,11 @@ fn classify_inner(
             if last_batched_work != Some(cur_work)
                 && !cap.apart()
                 && plain_roles
-                && ((!individual_free_terminology && individuals.len() >= 64)
-                    || rows.len() >= 200_000)
+                && prefer_early_terminology(
+                    rows.len(),
+                    individuals.len(),
+                    individual_free_terminology,
+                )
                 && unsat_cnt.saturating_add(open_classes) <= SMALL_OPEN
             {
                 let open = cap.open(&low_tax, &low_rows, &s)?;

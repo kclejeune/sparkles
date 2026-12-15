@@ -17,6 +17,8 @@ use crate::model::*;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) mod horn_base;
 mod patch;
@@ -315,6 +317,9 @@ pub enum RoleName {
 /// incremental run can keep contexts by id.
 #[derive(Default)]
 pub struct Interner {
+    /// Lists can survive an index patch or rebuild in retained contexts. Count
+    /// each allocation once for as long as any index or context still reads it.
+    shared_props: Option<Arc<AtomicUsize>>,
     pub nodes: Vec<Node>,
     /// The compound expressions and any nominals outside the dense prefix.
     map: FxHashMap<Node, Ex>,
@@ -394,7 +399,6 @@ pub struct Interner {
 
 /// Exact heap allocation size of an `Arc<T>`'s `ArcInner<T>` control block and payload,
 /// accounting for both atomic reference counts and target alignment.
-#[cfg(test)]
 pub fn arc_payload_bytes<T>() -> Option<usize> {
     let header = std::alloc::Layout::array::<std::sync::atomic::AtomicUsize>(2).ok()?;
     let (layout, _) = header.extend(std::alloc::Layout::new::<T>()).ok()?;
@@ -664,6 +668,10 @@ impl Interner {
     /// O(1) bytes of the interner excluding [`Interner::dt_run`].
     pub fn core_bytes(&self) -> usize {
         self.data_bytes()
+            + self
+                .shared_props
+                .as_ref()
+                .map_or(0, |bytes| bytes.load(Ordering::Relaxed))
             + self.nodes.capacity() * NODE_BYTES
             + self.classes.bytes()
             + self.classes.name_bytes()
@@ -4946,6 +4954,26 @@ struct Span {
 /// shorter list costs a context less to copy than the shared count costs four workers.
 pub(super) const SHARED_EXIST: usize = 512;
 
+/// The index and contexts share this allocation. Its last reader releases
+/// the charge even when the index that created it has already gone away.
+pub(super) struct SharedExist {
+    pub(super) entries: Box<[(Role, Ex)]>,
+    live: Arc<AtomicUsize>,
+}
+
+impl SharedExist {
+    fn bytes(entries: &[(Role, Ex)]) -> usize {
+        arc_payload_bytes::<Self>().unwrap() + size_of_val(entries)
+    }
+}
+
+impl Drop for SharedExist {
+    fn drop(&mut self) {
+        self.live
+            .fetch_sub(Self::bytes(&self.entries), Ordering::Relaxed);
+    }
+}
+
 impl Span {
     #[inline]
     fn of<T>(self, v: &[T]) -> &[T] {
@@ -4989,7 +5017,7 @@ pub struct Index {
     exist: Vec<(Role, Ex)>,
     /// the lists of `exist` of at least [`SHARED_EXIST`] entries, by filler, which the
     /// contexts that hold no other propagation read in place of a copy
-    exist_shared: FxHashMap<Ex, std::sync::Arc<[(Role, Ex)]>>,
+    exist_shared: FxHashMap<Ex, Arc<SharedExist>>,
     /// for a member, the disjointness sets it is in
     disjoint: Vec<u32>,
     /// negative `ObjectHasSelf` restrictions: the role and the expression
@@ -5431,7 +5459,7 @@ impl Index {
     /// The list of [`Index::exist_of`] for the expression `e` as a shared allocation,
     /// when it is long enough for a context to read it in place of a copy.
     #[inline]
-    pub fn shared_exist(&self, e: Ex) -> Option<&std::sync::Arc<[(Role, Ex)]>> {
+    pub fn shared_exist(&self, e: Ex) -> Option<&Arc<SharedExist>> {
         if self.exist_shared.is_empty() {
             return None;
         }
@@ -6375,17 +6403,67 @@ impl Index {
         Ok(disj_phase.max(scan_phase).max(dl_phase))
     }
 
-    /// The bytes of the shared copies of the long lists of `exist`.
+    /// The interner counts the lists themselves, including those of older indexes.
     fn exist_shared_bytes(&self) -> usize {
-        if self.exist_shared.is_empty() {
-            return 0;
+        super::dl_clause::hash_table_bytes(
+            self.exist_shared.capacity(),
+            size_of::<(Ex, Arc<SharedExist>)>(),
+        )
+    }
+
+    fn share_exist(
+        &mut self,
+        it: &mut Interner,
+        storage: &mut Option<super::numeric::ScratchGuard>,
+        tick: &impl Fn(usize) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        if self.exist.len() < SHARED_EXIST {
+            return Ok(());
         }
-        let entry = std::mem::size_of::<(Ex, std::sync::Arc<[(Role, Ex)]>)>();
-        self.exist_shared
-            .values()
-            .map(|l| 16 + l.len() * std::mem::size_of::<(Role, Ex)>())
-            .sum::<usize>()
-            + super::saturate::table_bytes(self.exist_shared.capacity(), entry)
+        for (e, h) in self.heads.iter().enumerate() {
+            if (h.exist.len as usize) < SHARED_EXIST {
+                continue;
+            }
+            let entries = h.exist.of(&self.exist);
+            tick(entries.len())?;
+            let bytes = SharedExist::bytes(entries);
+            let counter = if it.shared_props.is_none() {
+                arc_payload_bytes::<AtomicUsize>().unwrap()
+            } else {
+                0
+            };
+            let old = self.exist_shared.capacity();
+            let grow = self.exist_shared.len() == old;
+            let entry = size_of::<(Ex, Arc<SharedExist>)>();
+            if let Some(g) = storage {
+                let table = if grow {
+                    super::dl_clause::next_hash_table_bytes(old, entry).unwrap_or(usize::MAX)
+                } else {
+                    0
+                };
+                // Sharing is optional. Include both tables during a rehash.
+                match g.grow(table.saturating_add(counter + bytes)) {
+                    Ok(()) => {}
+                    Err(super::Error::Memory { .. }) => continue,
+                    Err(_) => return Err(Halt::Stopped),
+                }
+            }
+            let live = it
+                .shared_props
+                .get_or_insert_with(|| Arc::new(AtomicUsize::new(counter)));
+            live.fetch_add(bytes, Ordering::Relaxed);
+            self.exist_shared.insert(
+                e as Ex,
+                Arc::new(SharedExist {
+                    entries: entries.into(),
+                    live: Arc::clone(live),
+                }),
+            );
+            if grow && let Some(g) = storage {
+                g.release(super::dl_clause::hash_table_bytes(old, entry));
+            }
+        }
+        Ok(())
     }
 
     /// The bytes the index takes, roughly, the role table included.
@@ -7408,15 +7486,6 @@ impl Index {
             &mut storage,
             &tick,
         )?;
-        if ix.exist.len() >= SHARED_EXIST {
-            for (e, h) in ix.heads.iter().enumerate() {
-                if h.exist.len as usize >= SHARED_EXIST {
-                    tick(h.exist.len as usize)?;
-                    ix.exist_shared
-                        .insert(e as Ex, std::sync::Arc::from(h.exist.of(&ix.exist)));
-                }
-            }
-        }
         ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads, &mut storage, &tick)?;
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();
@@ -7803,6 +7872,9 @@ impl Index {
             }
             drop(guard);
         }
+        // Add the optional copies after the assembly admissions. The guard
+        // holds them until the caller takes over the index and interner.
+        ix.share_exist(it, &mut storage, &tick)?;
         Ok(ix)
     }
 }
@@ -12581,6 +12653,47 @@ mod full_build_guard_tests {
             BUILD_SPAN_EXTRA.with(|c| c.set(self.prev_extra));
             LAST_SPAN_REFUSAL.with(|c| c.set(self.prev_refusal));
         }
+    }
+
+    #[test]
+    fn shared_list_admission_covers_the_table_and_the_last_reader() {
+        let mut head = NO_HEAD;
+        head.exist.len = SHARED_EXIST as u32;
+        let mut ix = Index {
+            heads: vec![head],
+            exist: vec![(0, 0); SHARED_EXIST],
+            ..Index::default()
+        };
+        let mut it = Interner::new();
+        let before = it.bytes() + ix.bytes();
+        let required = SharedExist::bytes(&ix.exist)
+            + arc_payload_bytes::<AtomicUsize>().unwrap()
+            + super::super::dl_clause::next_hash_table_bytes(
+                0,
+                size_of::<(Ex, Arc<SharedExist>)>(),
+            )
+            .unwrap();
+        for limit in [required - 1, required] {
+            let limits = super::super::Limits {
+                max_memory: Some(limit),
+                ..Default::default()
+            };
+            let budget = super::super::numeric::Budget::new(&limits, 0, None);
+            let mut storage = Some(budget.scratch_guard());
+            let (result, sample) = super::super::numeric::tests::measure(|| {
+                ix.share_exist(&mut it, &mut storage, &|_| Ok(()))
+            });
+            result.unwrap();
+            let admitted = if limit < required { 0 } else { required };
+            assert_eq!(storage.as_ref().unwrap().bytes(), admitted);
+            assert_eq!(sample.peak, admitted);
+            assert_eq!(it.bytes() + ix.bytes(), before + admitted);
+        }
+        let reader = Arc::clone(ix.shared_exist(0).unwrap());
+        ix.exist_shared = FxHashMap::default();
+        let held = it.bytes();
+        drop(reader);
+        assert_eq!(held - it.bytes(), SharedExist::bytes(&ix.exist));
     }
 
     #[test]
