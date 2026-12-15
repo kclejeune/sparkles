@@ -106,20 +106,3 @@ Monotonic commits power `AS OF` queries, snapshots, retention, diffs, change fee
 ## Configuration and usage
 
 See [USAGE.md](../USAGE.md#command-line-tools), [API.md](../API.md#index-settings), [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), and [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays).
-
-## Known gaps
-
-Versioning gaps live in [versioning.md](versioning.md#known-gaps).
-
-### Storage and execution
-
-- **Scale and format:** Largest measured dataset is English DBpedia (1.24B triples). Run `sparkles migrate --check` before upgrading; stores outside the [format cutoff](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) need dump/reload.
-- **Codecs and prewarm:** FSST is off by default (4–12% slower on string-heavy queries). Prewarm caps at 4 GiB.
-- **Latency:** Idle starts can delay first queries ([dense exports](../specs/X07-cold-sparse-reads.md#dense-reads-at-101b), [warm lookups](../specs/X07-cold-sparse-reads.md#phase-4-and-the-join-read)).
-- **Writes and encryption:** Small initial loads can rebuild indexes ([WAL latency](../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path), [spatial commits](../benchmarks/writes/RESULTS.md#spatial-index-commit-cost)). Live files are unencrypted.
-- **Execution:** Plans [nest ≤ 4,000 levels](../API.md#nesting-limits), some order-dependent `DISTINCT` queries [cannot spill](../API.md#disk-spill), and public incremental views support tables only.
-- **Memory:** Allocator overhead is ~1.16–1.2× counted bytes. Caller-owned snapshot getters bypass budgets; use `WriteTxn::prepare_read_view`.
-
-## Roadmap
-
-Designs: [tabular imports](../specs/C05-tabular-imports.md), [mappings](../specs/F19-mappings-and-virtual-graphs/README.md), [auto compaction](../specs/C13-automatic-compaction.md), [storage consolidation](../specs/X16-storage-consolidation/SPEC.md), [cold reads](../specs/X07-cold-sparse-reads.md), [compression/patterns](../specs/X11-index-compression-and-predicate-patterns.md), [group commit](../specs/X09-group-commit-by-default.md), [durable jobs](../specs/C26-durable-jobs-and-delivery.md), [encryption](../specs/F11-encryption-at-rest.md).

@@ -123,18 +123,3 @@ LIMIT 10
 ## Configuration and usage
 
 See [USAGE.md](../USAGE.md#command-line-tools), [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), [API.md](../API.md#full-text-search), [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations), and [ARCHITECTURE.md](../ARCHITECTURE.md#derived-data-search-schema-and-inference).
-
-## Known gaps
-
-### Search and graph algorithms
-
-- Entity search builds lazily in memory per branch without `at` or `inferences` support (splitting on spaces, punctuation, camel case, and digits). Full-text search omits `ThaiAnalyzer`, recognizes a subset of Fuseki language tags, uses jieba for `zh-dict`, scores quads with BM25 rather than BM25F, and commits config builds per write.
-- The CLI lacks `--quantization`, HNSW catch-up can rescan rows, and `f16` recall is unmeasured for Euclidean or offset dot-product metrics. Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties. Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and Graphalytics covers small BFS, WCC, and PageRank only.
-
-### GeoSPARQL
-
-`geo-epsg` covers part of EPSG; server CLI lacks `--geo-grids DIR`. GML solids, 3D constructions, exact curves, intersection-splitting line unions, and [Jena-compatible geometry mode](../COMPARISON.md#geosparql) are unsupported.
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks [text](../specs/F03-full-text-search/SPEC.md), [vector](../specs/F04-vector-search.md), [path](../specs/F07-path-search.md), and [GeoSPARQL](../specs/G01-geosparql/SPEC.md).

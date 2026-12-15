@@ -57,9 +57,3 @@ SHACL forms open from Explore **Edit** or `/datasets/{name}/edit?iri=…` (Rust 
 `sh:node` renders atomic nested blank-node forms; SHACL 1.2 lists edit `rdf:List` entries with length/uniqueness checks; path-free `sh:or`/`sh:xone` expose a **Kind of** selector. Caps at 64 nested identities, 512 field views, and 16 levels before flat read-only fallback.
 
 ![Nested SKOS label form previewing changes before save](../images/forms-nested.png)
-
-## Known gaps
-
-- Forms support up to 500 targets with no separate SHACL heap cap, and exclude ShEx, graph-reading target filters, blank graph names, blank-node lists, complex nested paths, and node-level `sh:or`/`sh:xone` subforms.
-- The ontology editor keeps IRI policy browser-local, renames skip triple terms, inferred frames cap at 1,000 rows per part and omit property or individual entailments, and **Why?** may return no proof for classified parents. Non-EL DL Queries copy the ontology in memory.
-- Thesaurus trees cap at 2,000 narrower concepts, 5,000 roots, and 100 search hits; cross-dataset mappings show local IRIs, `skosxl:labelRelation` and multi-graph notes or members are read-only, and installing the SKOS guard replaces any existing guard. Derived frames are read-only, and Browse skips SKOS-XL, collections, property assertions, keys, and chains. Writes check dataset access, entity history omits blank-node-only commits, and co-editing does not broadcast across the store.

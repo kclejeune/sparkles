@@ -47,18 +47,3 @@ Python releases the GIL during engine calls, Node.js streams rows lazily, and th
 ## Configuration and usage
 
 See [Rust](../USAGE.md#embedding-the-library), [Python](../USAGE.md#python), [JVM](../USAGE.md#jvm-apache-jena), [Node.js](../USAGE.md#javascript-and-typescript), [Rust client](../USAGE.md#rust-client), and [ENVIRONMENT.md](../ENVIRONMENT.md#bindings-web-ui-and-memory-import-adapters).
-
-## Known gaps
-
-### Rust HTTP client
-
-Untyped admin routes (change feeds, clones, merges, search, reasoning, validation, and settings) use `call_json`, and callers pace rate limits themselves.
-
-### Bindings and packaging
-
-- Source builds target Linux x86-64/ARM64 and macOS Apple silicon (the CLI requires host CA certificates), with no JVM musl, PyPy, free-threaded CPython, or WebAssembly database builds.
-- Python mappings lack cancellation and timeouts, and `sparkles.aio` omits admin and bulk calls. The JVM binding runs Java functions in ARQ, failed algorithm write-backs can leave partial batches, and stored queries omit list parameters. Node.js and JVM lack views and live queries, Python and JVM lack stored updates, Python and Node.js lack kept-classification selectors, and all three omit durable jobs, query-time reasoning settings, and parameterized plan reuse. [Branch checks](../storage/versioning.md#known-gaps) may miss worker conflicts.
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks clients and bindings; see [binding benchmarks](../benchmarks/bindings/RESULTS.md).

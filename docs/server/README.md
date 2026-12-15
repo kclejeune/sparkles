@@ -111,17 +111,3 @@ Embedded Rust callers bound memory, time, and cancellation for filtered reads vi
 ## Configuration and usage
 
 Sparkles documents server setup across [server flags](../USAGE.md#serve-options), [runtime variables](../ENVIRONMENT.md#server-cli-and-http-runtime), [route permissions](../API.md#route-permissions), and [observability](../operations/README.md#observability).
-
-## Known gaps
-
-### Server, access control and operations
-
-- Fuseki assemblers cover single datasets, direct Graph Store naming is startup-only, and Sparkles omits JVM metrics as well as `js:`, `afn:context`, `lfn:`, `JSON` queries, `EXISTS` group elements, and multi-argument `AGG` ([COMPARISON.md](../COMPARISON.md)).
-- Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
-- GraphQL lacks mutations, subscriptions, persisted queries, and a UI page. The CLI manages local stored queries only, Python and JVM lack stored updates, and the JVM binding lacks list parameters.
-- The resource catalog requires admin access and lacks mirrors, Croissant export, and resumable downloads, while search and OLS4 skip licence enforcement ([Git sync limits](../storage/versioning.md#known-gaps)).
-- P-core placement targets Linux hybrid Intel CPUs, and [replicas](../operations/README.md#replication) follow one dataset's `main` branch asynchronously. Backups cover single datasets, live RDF files stay unencrypted, and repository keys lack KMS, Vault, and age support.
-
-## Roadmap
-
-The [roadmap](../ROADMAP-DETAILS.md#completion-paths-for-partially-complete-specs) tracks remaining protocol and security work; see the [capability matrix](../CAPABILITIES.md#capability-status) for current coverage.

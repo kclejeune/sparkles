@@ -77,19 +77,3 @@ Serialization preserves cross-graph blank nodes (including `cdt:List`/`cdt:Map`;
 ## Configuration and usage
 
 See [USAGE.md](../USAGE.md#branches-and-merges) and [API.md](../API.md#branches-and-merges).
-
-## Known gaps
-
-The current versioning, replication, and Git sync implementations carry the following operational and format boundaries.
-
-- **Historical reads:** Need retained generations; historical full-text needs `text: true` snapshots. Backups/clones omit snapshot text; pins do not auto-rebase.
-- **Change log:** Bulk commits > 1,000,000 quads into populated stores log counts only; immediate post-load crashes can omit entries.
-- **Guarded reads:** Guarded `Dataset` queries lack [preparation limits](../server/README.md#read-view-preparation-limits).
-- **Transactions:** Direct Rust branch mutations detect conflicts on the calling thread only.
-- **RDF Patch / replication:** Multiple `TX … TC` blocks commit together; no cross-dataset blank-node targeting, rotating logs, or two-way remotes. [Replicas](../operations/README.md#replication) follow `main` only.
-- **Git sync:** Imports hold tracking branch and repo tree in memory (~3× the larger). Clones/restores omit `git-sync.json`. Shared `--git-sync-root`, unthrottled webhooks, and pre-publication lease expiry window.
-- **Merge reviews:** [Change requests](../API.md#change-requests) cover governed vocabularies only.
-
-## Roadmap
-
-See [roadmap](../ROADMAP.md) for history retention, replication, and Git remotes.

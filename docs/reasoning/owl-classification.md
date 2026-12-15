@@ -39,7 +39,7 @@ sparkles ontology classify dl.ofn --timeout 10 --partial --format json
 
 ### Completeness, partial results, and benchmarks
 
-Classification includes assertions by default; pass `--no-assertions` or `assertions: false` to classify terminology alone. Every response distinguishes whole-input completeness (`complete`) from completeness over accepted axioms (`completeForTaken`), and lists any excluded axioms and unmapped triples. Passing `--strict` or `strict: true` refuses incomplete runs before writing a target graph, while `--partial` or `partial: true` (CLI exit status `2`) returns proven subsumptions, `incomplete` classes, and consistency (`consistent`, `inconsistent`, `unknown`) without caching or writing.
+Classification includes assertions by default; pass `--no-assertions` or `assertions: false` to classify terminology alone. Every response distinguishes whole-input completeness (`complete`) from completeness over accepted axioms (`completeForTaken`), and lists any excluded axioms and unmapped triples. Passing `--strict` or `strict: true` refuses incomplete runs before writing a target graph, while `--partial` or `partial: true` returns proven subsumptions, a bounded list of `incomplete` classes, and consistency (`consistent`, `inconsistent`, `unknown`) without caching or writing once saturation has begun (CLI exit status `2` applies only to otherwise clean partial answers).
 
 Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory. Measured EL, Horn-SHIQ, DL, and ROBOT timings against ELK, Konclude, and ROBOT 1.9.11 are tracked in [OWL 2 classification benchmarks](../benchmarks/el-classification/RESULTS.md).
 
@@ -50,9 +50,10 @@ Each dataset caches unrestricted classifications under a 1 GiB LRU across four s
 `GET /$/ontology/{ds}/classification` and bindings read kept parents, children, roots, equivalents, unsatisfiability, and warnings at an exact commit without triggering a new classification run (`classification=kept` in Browse and Workbench). Retained entailments also expose paged object and data property hierarchies (`part=objectRoots|objectParents|objectChildren|objectEquivalents` and `data*`) plus individual types and members (`part=types`, `part=members`) when `assertions=true`.
 
 ```sh
-curl 'http://localhost:3030/$/ontology/ds/classification?part=roots'
+curl 'http://localhost:3030/$/ontology/ds/classification?assertions=true&part=roots'
 
 curl -G http://localhost:3030/$/ontology/ds/classification \
+  --data-urlencode 'assertions=true' \
   --data-urlencode 'part=parents' \
   --data-urlencode 'about=http://ex.org/Professor'
 ```
@@ -86,12 +87,3 @@ sparkles ontology reason --input go.owl \
 ## OML and openCAESAR models
 
 Sparkles loads openCAESAR OWL 2 exports from files or named graphs while following `owl:imports`. On openCAESAR's Kepler16b sample, the classifier matches Openllet's taxonomy and individual types (excluding SWRL rule variables) and detects bundle inconsistencies across disjointness, keys, functional properties, universals, and OWL 2 DL datatypes. `sparkles serve --fuseki-config` runs openCAESAR `.fuseki.ttl` files directly to serve `owl-load`, `owl-query`, and `owl-shacl` against `owl-reason` graphs.
-
-## Known gaps
-
-- Only summary and check ontology reads fetch missing `owl:imports`, and reads lack a separate size budget and may delay cancellation on cold caches.
-- ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
-- Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits. Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full rebuilds.
-- Editor frames omit retained property and individual entailments and explanation links, and Python and Node.js lack typed kept-result selectors.
-- DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML, and JSON, while materialization, query-time reasoning, and dataset routing omit SWRL. Lenient reads skip `owl:AllDisjointClasses` with undeclared members, and large lists can exceed row limits.
-- Sparkles lacks textual OML syntax and closed-world cardinality checks (enclose Jena `@prefix` IRIs in angle brackets). Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns; failed checks still charge budget, patterns lack automata, and edits force full reclassification.

@@ -150,12 +150,3 @@ The [compatibility policy](../DEVELOPMENT.md#api-compatibility) governs HTTP rou
 ## Configuration and usage
 
 See [server flags](../USAGE.md#serve-options), [runtime variables](../ENVIRONMENT.md#server-cli-and-http-runtime), [backup commands](../USAGE.md#backup-repositories), and [replication commands](../USAGE.md#replication).
-
-## Known gaps
-
-- Replication follows one dataset's `main` branch asynchronously and does not provide branch families, encrypted captures, continuous archiving, synchronous quorum, or automatic failover ([scope](#replication)).
-- For backup, encryption, and packaging boundaries, see [server and encryption limits](../server/README.md#server-access-control-and-operations) and [package availability](../integrations/README.md#bindings-and-packaging).
-
-## Roadmap
-
-See [planned operations work](../ROADMAP-DETAILS.md#completion-paths-for-partially-complete-specs) and the [capability matrix](../CAPABILITIES.md#capability-status).

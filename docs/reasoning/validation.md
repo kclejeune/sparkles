@@ -49,7 +49,7 @@ sparkles infer run --loc ./data/org --profile 'shacl-af?shapes=urn:x:shapes&mode
 
 Rules evaluate on target nodes passing `sh:condition` (skipping deactivated shapes and rules) with 2017 and SHACL 1.2 `shnex:` expressions, grouped by ascending `sh:order` to fixpoint (`max-rounds`, default 100) or once per group (`mode=one-pass`). Embedded queries enforce SHACL-SPARQL pre-binding (refusing `VALUES`, `MINUS`, `SERVICE`, and `AS $this`), reserve 25% of remaining memory per round, and roll back minted terms on failure.
 
-Named shapes graphs track staleness automatically. `spin:rule` requires an outer `CONSTRUCT` and translates `sp:text`, `sp:Construct`, and SPIN templates (`spin:Template`, `spin:ConstructTemplate` with `spl:Argument` defaults and inheritance) binding `?this`. Fuseki `ja:reasonerURL sh:Rules`, `sh:shapesGraph`, and `tosh:maxIterations` map directly.
+Named shapes graphs track staleness automatically. `spin:rule` requires an outer `CONSTRUCT` and translates `sp:text`, `sp:Construct`, and SPIN templates (`spin:Template`, `spin:ConstructTemplate` with `spl:Argument` defaults and inheritance; blank-node arguments are refused) binding `?this`. Fuseki `ja:reasonerURL sh:Rules`, `sh:shapesGraph`, and `tosh:maxIterations` map directly.
 
 ## ShEx
 
@@ -94,7 +94,7 @@ flowchart TD
 
 With `--grandfather`, unrelated edits commit cleanly when an existing person lacks a label, while adding a second unlabeled person fails in `reject` mode or logs a warning in `warn` mode.
 
-Guards fail closed when a schema cannot load, localize affected focus nodes and typings on ordinary writes, and fall back to full validation on shape edits, unlocalizable predicates, or wide impact. Copied ShEx schemas verify digests before install or reuse, and local `--no-validate` writes mark the database `unvalidated`. Validation emits `sparkles_validation_*` metrics, access logs, and `sparkles stats` entries. Shape forms edit nested blank nodes, SHACL 1.2 lists, and `sh:or`/`sh:xone` atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)), while Explore badges violations and previews dry-run fixes ([USAGE.md](../USAGE.md#the-validation-overlay)).
+Guards fail closed when a schema cannot load, localize affected focus nodes and typings on ordinary writes, and fall back to full validation on shape edits, unlocalizable predicates, or wide impact. Copied ShEx schemas verify digests before install or reuse, and local `--no-validate` writes flag the individual commit as `unvalidated`. Validation emits `sparkles_validation_*` metrics, access logs, and `sparkles stats` entries. Shape forms edit nested blank nodes, SHACL 1.2 lists, and `sh:or`/`sh:xone` atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)), while Explore badges violations and previews dry-run fixes ([USAGE.md](../USAGE.md#the-validation-overlay)).
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
@@ -120,8 +120,3 @@ sparkles schema --loc db --draft-shapes --format shaclc > shapes.shaclc
 ```
 
 Cursor pagination pins one snapshot, budgets fail without truncating, reports update incrementally, and datasets over 10 million quads ground Ask from index statistics.
-
-## Known gaps
-
-- `shacl-af` updates recompute each focus node in full and lack query-time reasoning, explanations, and witnesses.
-- Recursive SHACL shapes and unanchored SHACL-SPARQL constraints force full checks per write, and only standalone ShEx guards with copied schemas restore cached typing after clean shutdown. Validation endpoints refuse callers with graph or triple restrictions.

@@ -71,13 +71,3 @@ Durable jobs store accepted work in the control keyspace outside quad indexes ([
 ## Configuration and usage
 
 See [server ingestion](../USAGE.md#ingesting-documents-in-the-server), [community reports](../USAGE.md#community-reports-graphrag), [ingestion API](../API.md#ingestion), and [evidence settings](../API.md#evidence-settings).
-
-## Known gaps
-
-- Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool. Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
-- Cross-dataset evidence holds can outlive deleted origins, and projection reconciliation runs on proposals only ([read preparation limits](../server/README.md#read-view-preparation-limits)). Offline shared-entity replay does not publish results, and the valid-time profile lacks automatic projections and a dedicated UI.
-- Daily token caps can delay GraphRAG refreshes, reports may cite withdrawn evidence without marking `stale`, per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](../benchmarks/natural-language/RESULTS.md#global-answering)). Operators register `quads` and `classify` durable jobs only (Git sync submits imports), bindings, MCP, and UI lack job handles, later runs skip rechecking submitter grants, claims scan 4,096 runs per state, and completed records can fill `maxControlBytes`.
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks [report configuration](../specs/C22b-report-configurations.md) and [analysis refresh](../specs/F22-analysis-lifecycle.md).

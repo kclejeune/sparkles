@@ -49,16 +49,17 @@ Query-time modes evaluate rules or rewrite queries without maintaining a materia
 
 ```sh
 curl -G http://localhost:3030/ds/sparql \
-  --data-urlencode 'query=SELECT ?x { ?x a ex:Person }' \
+  --data-urlencode 'query=PREFIX ex: <https://example.org/> SELECT ?x { ?x a ex:Person }' \
   --data-urlencode 'reasoning=demand' \
   --data-urlencode 'reasoningProfile=owl-rl'
 
 curl -G http://localhost:3030/ds/sparql \
-  --data-urlencode 'query=ASK { ex:ann ex:teaches ?c }' \
+  --data-urlencode 'query=PREFIX ex: <https://example.org/> ASK { ex:ann ex:teaches ?c }' \
   --data-urlencode 'reasoning=demand' \
   --data-urlencode 'reasoningProfile=owl-ql'
 
-sparkles query --loc db --reasoning demand --profile owl-rl 'SELECT ?x { ?x a ex:Person }'
+sparkles query --loc db --reasoning demand --profile owl-rl \
+  'PREFIX ex: <https://example.org/> SELECT ?x { ?x a ex:Person }'
 ```
 
 Rule files support `@hybrid jena .` for nested backward rules alongside `.decl` Datalog relations, stratified `not`, `head :- body.` clauses, and wildcards. Declared relations remain internal, negation-free programs maintain incrementally, and relation facts cap at four times the inferred-triple limit during materialization (while query-time `maxDerived` counts triples and relation facts together).
@@ -72,12 +73,12 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 
 #### Explanations, entailment diffs, and justifications
 
-`POST /$/reason/{ds}/explain` and `sparkles infer --why` return derivation trees across materialized, RDFS-on-read, and demand modes, and `mode: "whyNot"` lists blocked rules and missing premises for a non-entailed triple ([API.md](../API.md#explanations)).
+`POST /$/reason/{ds}/explain` and `sparkles infer --why` return derivation trees across materialized, RDFS-on-read, and demand modes, and `mode: "whyNot"` lists blocked rules and missing premises for a non-entailed triple ([API.md](../API.md#explanations)). The CLI example below assumes `ex:` is a declared dataset prefix for `<https://example.org/>` (or accepts full IRIs).
 
 ```sh
 curl -X POST http://localhost:3030/$/reason/ds/explain \
   -H 'Content-Type: application/json' \
-  -d '{"triple":{"s":{"type":"uri","value":"http://ex.org/alice"},"p":{"type":"uri","value":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type"},"o":{"type":"uri","value":"http://ex.org/Employee"}},"mode":"why","maxTrees":3}'
+  -d '{"triple":{"s":{"type":"uri","value":"https://example.org/alice"},"p":{"type":"uri","value":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type"},"o":{"type":"uri","value":"https://example.org/Employee"}},"mode":"why","maxTrees":3}'
 
 sparkles infer --loc db --why 'ex:alice a ex:Employee'
 ```
@@ -87,14 +88,3 @@ Entailment diffs (`GET /$/reason/{ds}/diff`) compare commits or branches under o
 ## Configuration and usage
 
 Detailed route schemas, CLI flags, and tuning knobs live in [HTTP API](../reference/http-api.md), [CLI reference](../reference/cli.md), [Input graphs](../API.md#input-graphs-and-imports), [RDFS on read](../API.md#rdfs-on-read), [Query-time reasoning](../API.md#query-time-reasoning), [Explanations](../API.md#explanations), [Entailment diffs](../API.md#entailment-diffs), [Reasoning optimizations](optimizations.md), [OWL 2 classification](owl-classification.md), and [Validation](validation.md).
-
-## Known gaps
-
-See also [classification limits](owl-classification.md#known-gaps) and [validation limits](validation.md#known-gaps).
-
-- Datalog and materialization omit existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules. Derived facts write to `urn:x-sparkles:inferred`, history-less compaction forces a rebuild, and fallback `peakBytes` may omit an aborted peak.
-- The next query rechecks edited QL ontologies, and rewrites past `budget.maxUnion` fall back to demand. [Auto reasoning](../API.md#query-time-reasoning) skips cost comparison, while demand reasoning rejects `DESCRIBE`, lacks views, and invalidates its cache per commit under universal rules. Inferred visibility ignores provenance, Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks inference, explanation, and classification ([classification spec](../specs/F24-owl-classification/SPEC.md), [protected merges](../specs/C31-checks-and-protected-merges/SPEC.md)).

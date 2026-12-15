@@ -52,4 +52,4 @@ Browser workbench features inherit server-side access control and dataset limits
 
 ### Web UI
 
-Actions depend on branch, grants, and graph size ([editing](ontology-workbench.md#known-gaps), [query](explore-and-query.md#known-gaps) limits).
+Actions depend on branch, grants, and graph size ([web workbench limits](../guides-limitations.md#web-workbench)).

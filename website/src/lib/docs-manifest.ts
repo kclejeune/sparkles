@@ -137,6 +137,9 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         ],
       },
     ],
+    afterGroups: [
+      page("guides-limitations", "Known limitations", "guides-limitations.md"),
+    ],
   },
   {
     label: "Architecture",
@@ -148,6 +151,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
       page("architecture", "System design", "ARCHITECTURE.md"),
       page("internals/reasoning", "Reasoning optimizations", "reasoning/optimizations.md"),
       page("internals/optimizations", "Query optimizations", "internals/OPTIMIZATIONS.md"),
+      page("architecture-limitations", "Known limitations", "architecture-limitations.md"),
     ],
   },
   {

@@ -79,16 +79,3 @@ See [document ingestion](graphrag-and-ingestion.md#document-ingestion), [evidenc
 ## Configuration and usage
 
 See [MCP setup](../USAGE.md#mcp-server-llm-agents), [tool profiles](../API.md#tool-profiles), and [model and memory variables](../ENVIRONMENT.md#models-embeddings-and-agent-memory).
-
-## Known gaps
-
-See also [ingestion, GraphRAG, evidence, and durable job limits](graphrag-and-ingestion.md#known-gaps).
-
-### AI and agents
-
-- Homonymous entities can collide in Ask, context chips do not seed entity linking, and pinned saved answers require unrestricted access. Fresh CLI runs rebuild schema context, embedded searches use provider timeouts, and ChatGPT plans cannot replace provider keys. [Provider benchmarks](../benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
-- Denied admin MCP calls return tool errors without OAuth scope challenges. Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship in-process memory APIs, shape templates, composite tools, framework adapters, or A2A skills.
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks [MCP](../specs/C11-mcp-server.md), [agent memory](../specs/C17-agent-memory.md), and [ChatGPT plan access](../specs/C28-chatgpt-model-access.md).

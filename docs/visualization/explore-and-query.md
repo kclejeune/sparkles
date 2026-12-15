@@ -55,11 +55,4 @@ A time slider moves Query, Explore, Schema, and Memory across retained commits, 
 
 ## Ask, GraphRAG, and agent memory
 
-**Ask** threads, agent handoffs, GraphRAG community views, and cited memory integrate into Query and Explore ([AI guide](../ai/README.md#ai-and-agents)). The Ask bar supports **Preview first**, **Run, then show**, `[n]` citations, and follow-ups ([USAGE.md](../USAGE.md#the-ask-bar), [Ask example](ui-tour.md#ask-graphrag-and-agent-memory)), and the resource **Memory** tab shows claim sources and supersession.
-
-## Known gaps
-
-- In the Pattern pane, `UNION`, `GRAPH`, inline `VALUES`, `MINUS`, and `FILTER NOT EXISTS` stay text-locked without server formatting fallback, and **Plan on pattern** shows completed or explained plans only.
-- Graph layout runs client-side without server caching or binary transfer, the overview does not group by named graph, and WebGL omits interactive badges, parallel predicates, and self-loops.
-- Explore maps and facets read `main` only, date facets group by year, and the Pattern pane locks `VALUES` from **Use in query**. The embedding map lacks saved Leiden colouring, `Shift+M`, and restricted-caller support.
-- The validation overlay revalidates up to 1,500 drawn nodes, requires unrestricted access, and omits quality timelines and schema diagrams. Ask checks, empty-result diagnostics, and facets read materialized inferences rather than demand reasoning.
+**Ask** threads, agent handoffs, GraphRAG community views, and cited memory integrate into Query and Explore ([AI guide](../ai/README.md)). The Ask bar supports **Preview first**, **Run, then show**, `[n]` citations, and follow-ups ([USAGE.md](../USAGE.md#the-ask-bar), [Ask example](ui-tour.md#ask-graphrag-and-agent-memory)), and the resource **Memory** tab shows claim sources and supersession.

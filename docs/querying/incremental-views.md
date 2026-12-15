@@ -47,9 +47,3 @@ Sparkles enforces dataset grants and explicit memory limits on view reads and li
 Embedded Rust callers attach hidden circuits via `Dataset::attach_internal`, checkpointed under `circuits/` with no HTTP or `view:read` exposure.
 
 `InternalSpec::with_provenance` and `annotated_rows()` attach 128-bit `FactKey` annotations: `count` (multiplicity), `lineage` (contributing quads and negative conditions, up to 80× state), and `why` (minimal witness sets capped by `maxWitnesses`, default 8, up to 8× state; [benchmarks](../benchmarks/writes/RESULTS.md#provenance-annotations)). Signed counts keep deletions exact; overflows, `recompute`, and `CONSTRUCT` blank nodes mark truncated.
-
-## Known gaps
-
-- Sparkles maintains `table` views on `main` post-commit only, named views lack `view:witness` and `view:why`, and `onFailure: reject` and `declassify: true` return `unsupported-option`. Live queries are SSE-only, without WebSocket, MCP, Node.js, JVM, or UI views.
-- Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered. Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`. Property paths return one witness, unbound endpoints scan all step subjects, and restricted union-graph readers can briefly see stale zero-length `*` rows.
-- Named views check `memoryBytes` post-pass, shared circuits inherit creator budgets, and view maintenance is single-threaded per dataset. Backups and persistent clones restore views suspended while in-memory clones drop them. Views skip disclosure-guarded graphs and refuse multi-wildcard or clock-reading protection patterns.

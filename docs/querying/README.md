@@ -110,15 +110,3 @@ Plan nodes keep stable IDs across estimated, eager, and streamed plans, and time
 ## Configuration and usage
 
 Sparkles documents query flags, endpoints, and tools in [USAGE.md](../USAGE.md#outbound-requests-service-and-load), [API.md](../API.md#extension-functions-and-aggregates), [views](incremental-views.md), [formats](formats-and-tooling.md), and [editors.md](../editors.md).
-
-## Known gaps
-
-### SPARQL and formats
-
-Sparkles omits `js:`, `afn:context`, `lfn:`, `JSON` queries, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` syntax. `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order. The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight calls end on response or timeout only.
-
-Exact integer/decimal math caps at 4,096 digits; non-terminating division keeps 18 digits; `AVG` rounds repeating quotients to 24 fractional digits. Unprofiled joins use distinct-value estimates. See [view limits](incremental-views.md#known-gaps) and [format limits](formats-and-tooling.md#known-gaps).
-
-## Roadmap
-
-The [roadmap](../ROADMAP.md) tracks ARQ, planning, and streaming ([streaming](../specs/X05-streaming-query-execution.md), [memory](../specs/X19-charged-buffers/README.md)).

@@ -24,7 +24,7 @@ guarantee. Check the [compatibility boundaries](#compatibility-boundaries) and
 | Capability | Scope | What to expect |
 |---|---|---|
 | [SPARQL Query and Update](querying/README.md#standards-conformance) | Complete | The listed SPARQL suites pass. [Graph Store requests](API.md#per-dataset-sparql-protocol-fuseki-compatible) have a separate HTTP contract. |
-| [Formatting, linting and command-line tools](querying/formats-and-tooling.md#formatter-and-editor-support) | Complete | The CLI and language server check SPARQL. [Embedded queries](querying/README.md#sparql-and-formats) have narrower editor support. |
+| [Formatting, linting and command-line tools](querying/formats-and-tooling.md#formatter-and-editor-support) | Complete | The CLI and language server check SPARQL. [Embedded queries](guides-limitations.md#querying) have narrower editor support. |
 | [Join estimation and algorithms](internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations) | Partial | The planner considers Leapfrog Triejoin for eligible cycles. It can factor some aggregates but cannot keep arbitrary join results in factorized form. |
 | [Streaming and disk spill](querying/README.md#planning-and-execution) | Partial | Automatic mode normally streams but runs eagerly with initial bindings. Only eligible operators can [spill](querying/README.md#disk-spill). |
 | [Incremental views and live queries](querying/incremental-views.md) | Partial | Clients can follow supported table queries on `main`. Public views do not support graph results, other branches or per-fact provenance. |
@@ -104,7 +104,7 @@ Eligible edits can [reuse prior results](benchmarks/el-classification/RESULTS.md
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Ask, ingestion and agent memory](ai/README.md#ai-and-agents) | Partial | Recall cited facts without a model. Ask needs a provider, and a valid query can still misinterpret the question. |
+| [Ask, ingestion and agent memory](ai/README.md) | Partial | Recall cited facts without a model. Ask needs a provider, and a valid query can still misinterpret the question. |
 | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) | Core complete | Generate and refresh community summaries. A dataset cannot keep separate report configurations for different audiences. |
 | [Web graph, map and editing tools](visualization/explore-and-query.md) | Partial | Explore graphs, maps and query plans. The server does not stream live profiles or cache graph layouts. |
 | [App shell and design system](visualization/ui-tour.md#app-shell-and-command-palette) | Complete | Open the command palette with `Ctrl+K` or `Cmd+K`. The web UI provides light and dark themes. |
@@ -165,13 +165,13 @@ covers measured costs, including [reader latency during group commit](benchmarks
 
 | Decision | What to check |
 |---|---|
-| [Storage and execution](storage/README.md#storage-and-execution) | Check compaction controls, resource limits and measurements at the intended scale. |
-| [Versioning and history](storage/versioning.md#known-gaps) | Check retention, historical index support and branch administration before relying on replay. |
-| [SPARQL and formats](querying/README.md#sparql-and-formats) | Check unsupported extensions, formats and editor operations. For wide joins, check how skew, limited sampling and limited adaptive replanning affect the plan. |
-| [Search and graph algorithms](search/README.md#search-and-graph-algorithms) | Check update costs and recall as the index grows. Full-text facets, synonyms and suggestions, sparse retrieval and additional ranking methods remain separate extensions. |
-| [GeoSPARQL](search/README.md#geosparql-1) | Check supported coordinate systems and geometry types before importing spatial data. |
-| [Reasoning and validation](reasoning/README.md#known-gaps) | Check equality handling, recomputation after edits, inference selection, DL coverage and shape constraints. |
-| [Server and access control](server/README.md#server-access-control-and-operations) | Check Fuseki extensions and the visibility of inferred facts under restricted access. |
-| [AI and agents](ai/README.md#known-gaps) | Check model accuracy, contextual entity linking, ingestion formats and report visibility. |
-| [Web UI](visualization/explore-and-query.md#known-gaps) | Check which query patterns the visual builder can edit and the size of graphs it renders. |
-| [Bindings and packaging](integrations/README.md#bindings-and-packaging) | Check target platforms, callback support and administrative APIs before selecting a binding. |
+| [Storage and execution](architecture-limitations.md#storage-and-durability) | Check compaction controls, resource limits and measurements at the intended scale. |
+| [Versioning and history](architecture-limitations.md#versioning-and-branches) | Check retention, historical index support and branch administration before relying on replay. |
+| [SPARQL and formats](guides-limitations.md#querying) | Check unsupported extensions, formats and editor operations. For wide joins, check how skew, limited sampling and limited adaptive replanning affect the plan. |
+| [Search and graph algorithms](guides-limitations.md#search-and-ai) | Check update costs and recall as the index grows. Full-text facets, synonyms and suggestions, sparse retrieval and additional ranking methods remain separate extensions. |
+| [GeoSPARQL](guides-limitations.md#search-and-ai) | Check supported coordinate systems and geometry types before importing spatial data. |
+| [Reasoning and validation](guides-limitations.md#reasoning-and-validation) | Check equality handling, recomputation after edits, inference selection, DL coverage and shape constraints. |
+| [Server and access control](guides-limitations.md#libraries-server-and-operations) | Check Fuseki extensions and the visibility of inferred facts under restricted access. |
+| [AI and agents](guides-limitations.md#search-and-ai) | Check model accuracy, contextual entity linking, ingestion formats and report visibility. |
+| [Web UI](guides-limitations.md#web-workbench) | Check which query patterns the visual builder can edit and the size of graphs it renders. |
+| [Bindings and packaging](guides-limitations.md#libraries-server-and-operations) | Check target platforms, callback support and administrative APIs before selecting a binding. |

@@ -45,9 +45,3 @@ Sparkles exposes read-only GraphQL and Datalog rule evaluation alongside SPARQL.
 
 - Installing a mapping schema with `sparkles graphql` enables the read-only [GraphQL endpoint](../server/README.md#graphql).
 - Datalog `.decl` relations, stratified `not`, and `head :- body.` clauses run across materialization, demand derivation, and explanations ([Reasoning](../reasoning/README.md#query-time-reasoning-and-datalog-rules)).
-
-## Known gaps
-
-- The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
-- Mappings run as imports only rather than virtual SQL, PostgreSQL, DuckDB, or Parquet queries, expose 20 SPARQL function maps, and run stored mappings synchronously without a UI page. CSVW checks are strict, template lookups mint fresh blank nodes, and fractional or exponent JSON numbers lose original spelling.
-- Sparkles omits openCypher, [JSON query languages](../specs/C24-json-query-languages.md), and standalone Datalog `?-` queries, and the CLI manages stored queries locally only.
