@@ -6463,3 +6463,78 @@ fn wide_data_choices_prefer_a_horn_inconsistency_proof() {
     let (out, _) = classify(&rows, &limits);
     assert!(out.complete && !out.consistent && out.stats.bounds_certified);
 }
+
+/// A large ontology in which a person is male or female, one individual is known to be
+/// each, and the rest are only known to be persons. No pick holds for every element, and
+/// a guarded bound leaves each person the type of its pick.
+fn sexes(people: usize) -> String {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "SubClassOf(:Person ObjectUnionOf(:Male :Female)) DisjointClasses(:Male :Female)
+         SubClassOf(:Male :Person) SubClassOf(:Female :Person)
+         ClassAssertion(:Male :m) ClassAssertion(:Female :f)",
+    );
+    for i in 0..people {
+        write!(body, " ClassAssertion(:Person :p{i})").unwrap();
+    }
+    for i in 0..FULL_TABLEAU_CAP {
+        write!(body, " SubClassOf(:C{i} :D{})", i % 7).unwrap();
+    }
+    body
+}
+
+#[test]
+fn a_large_guarded_round_hands_its_open_types_to_the_batched_settlement() {
+    // The first consistent guarded bound leaves three hundred types open, which the
+    // batched settlement decides, so the round makes no second bound.
+    let body = sexes(300);
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete);
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+        let session = Session {
+            limits: &limits,
+            admitted: &admitted,
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let mut sat = Saturation::new();
+        let mut effort = Effort::default();
+        let (consistent, tax, _) = super::classify(&mut sat, &rows, &session, 0, true, &mut effort)
+            .unwrap()
+            .expect("a certificate");
+        assert!(consistent);
+        assert_eq!(effort.guarded, 1, "one bound before the settlement");
+        assert!(effort.settled > 0 || effort.tableau > 0);
+        assert_eq!(lines(&tax), lines(&reference.taxonomy));
+        assert_eq!(sat.realization(), whole.realization());
+    }
+}
+
+#[test]
+fn a_guarded_round_goes_on_from_its_picks_when_the_settlement_gives_no_answer() {
+    // The bounds of Tier D that this run sets leave the settlement's modules without an
+    // answer, so the round that stopped for it makes its other picks and closes the
+    // types itself.
+    let out = settled_as_whole_dl(&sexes(300));
+    assert!(
+        out.stats.bounds_guarded >= 2,
+        "{}",
+        out.stats.bounds_guarded
+    );
+    assert_eq!(out.stats.bounds_settled, 0);
+}

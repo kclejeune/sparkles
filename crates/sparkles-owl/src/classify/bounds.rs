@@ -1584,6 +1584,19 @@ fn component_outcome(
     }
 }
 
+/// Where a guarded round stopped early for the batched settlement: the kind of the
+/// round, the next pick, the picks its width allows, the first consistent pick, the
+/// rejections in a row, and whether the picks had ended for another reason.
+struct Handed {
+    elect_mode: u8,
+    assign: bool,
+    pick: usize,
+    picks: usize,
+    base_pick: Option<usize>,
+    consec_rejected: usize,
+    picks_done: bool,
+}
+
 /// One complete run of a component in a saturation of its own. A run that leaves an
 /// axiom out, passes a bound or is refused memory gives no answer. Without `counting`
 /// the run of Tier D leaves out the axioms that need counting, as the fallback of a run
@@ -5711,6 +5724,15 @@ fn classify_inner(
     meter.free(vec_bytes(&uppers));
     drop(uppers);
 
+    // The open work that the batched settlement of a large ontology takes over from the
+    // guarded bounds: the classes that every bound leaves unsatisfiable, and the rows and
+    // types that the bounds still add.
+    const SETTLES_UNSAT: usize = 512;
+    const SETTLES_PAIRS: usize = 1024;
+    let settles = |cap: &Cap| {
+        let work = cap.open_work();
+        cap.count > 0 && work.0 <= SETTLES_UNSAT && work.2.saturating_add(work.3) <= SETTLES_PAIRS
+    };
     // Split bounds, when the bounds leave a class open or the types of an individual
     // apart and an at-most restriction of two or more stands in a positive position.
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
@@ -6863,6 +6885,12 @@ fn classify_inner(
         }
         effort.split = cap.split;
     }
+    // whether the guarded round in hand may stop early for the batched settlement, and
+    // where it did: the kind of the round and the state of its picks, from which the
+    // round goes on when the settlement gives no answer
+    let early = Cell::new(false);
+    let handed: Cell<Option<Handed>> = Cell::new(None);
+    let resume: Cell<Option<Handed>> = Cell::new(None);
     // Guarded bounds, when no pick is consistent for every element or the picks leave
     // the types of an individual apart. The first keep every existential restriction,
     // so that the classes keep what the restrictions prove of them, and the next guard
@@ -7197,11 +7225,22 @@ fn classify_inner(
                         || after_work.3 < before_work.3;
                     Ok(BoundRun::Folded { shrunk })
                 };
-                let mut picks = 1;
-                let mut pick = 0;
-                let mut base_pick: Option<usize> = None;
+                // A round that stopped early for the batched settlement goes on from the
+                // picks it made. What precedes them reads no bound, so it is the same.
+                let resumed = resume
+                    .take()
+                    .filter(|h| h.elect_mode == elect_mode && h.assign == assign);
+                let mut picks = resumed.as_ref().map_or(1, |h| h.picks);
+                let mut pick = resumed.as_ref().map_or(0, |h| h.pick);
+                let mut base_pick: Option<usize> = resumed.as_ref().and_then(|h| h.base_pick);
                 let mut guard_mem_over = false;
-                let mut consec_rejected = 0usize;
+                let mut consec_rejected = resumed.as_ref().map_or(0, |h| h.consec_rejected);
+                // whether the picks end for a reason other than the settlement
+                let mut picks_done = true;
+                if resumed.is_some_and(|h| h.picks_done) {
+                    // the picks had ended, and the round goes on after them
+                    pick = picks;
+                }
                 while pick < picks {
                     // On negative-universal-heavy ontologies (`A ≡ ∀r.B`), pick 1 enables
                     // `follow = true` and selects the coalesced `∃r.¬B` witness branch
@@ -7279,6 +7318,10 @@ fn classify_inner(
                             {
                                 break;
                             }
+                            if early.get() && cap.apart() && settles(cap) {
+                                picks_done = false;
+                                break;
+                            }
                         }
                         BoundRun::Rejected => {
                             consec_rejected += 1;
@@ -7290,6 +7333,23 @@ fn classify_inner(
                     }
                 }
                 if guard_mem_over {
+                    drop(seen_guard);
+                    return Ok(Some(()));
+                }
+                // The batched settlement decides the types and rows that the first
+                // bounds of a large ontology leave. Each further bound costs a Horn run
+                // over every profile's guards and often closes little, so the round stops
+                // here. It goes on from its picks when the settlement gives no answer.
+                if early.get() && cap.apart() && settles(cap) {
+                    handed.set(Some(Handed {
+                        elect_mode,
+                        assign,
+                        pick,
+                        picks,
+                        base_pick,
+                        consec_rejected,
+                        picks_done,
+                    }));
                     drop(seen_guard);
                     return Ok(Some(()));
                 }
@@ -9714,6 +9774,7 @@ fn classify_inner(
         [(0u8, false), (2u8, false), (2u8, true)]
     };
     let mut round = 0;
+    let mut may_hand_off = large_ontology;
     let mut generators = Rows::default();
     let mut last_batched_work: Option<(usize, usize, usize, usize)> = None;
     let mut tried_wide_terminology = false;
@@ -9728,8 +9789,8 @@ fn classify_inner(
                 break;
             }
             if last_batched_work != Some(cur_work)
-                && unsat_cnt <= 512
-                && class_pairs.saturating_add(ind_pairs) <= 1024
+                && unsat_cnt <= SETTLES_UNSAT
+                && class_pairs.saturating_add(ind_pairs) <= SETTLES_PAIRS
             {
                 last_batched_work = Some(cur_work);
                 if let Some(rows) = settle_batched(
@@ -9750,11 +9811,14 @@ fn classify_inner(
             round += 1;
             let before_work = cap.open_work();
             let had_consistent = cap.count > 0;
-            if elect_mode == 2 && assign {
-                assigned_guard(&mut cap, &mut effort.runs)?;
+            early.set(may_hand_off);
+            let ran = if elect_mode == 2 && assign {
+                assigned_guard(&mut cap, &mut effort.runs)
             } else {
-                guard(elect_mode, assign, &mut cap, &mut effort.runs)?;
-            }
+                guard(elect_mode, assign, &mut cap, &mut effort.runs)
+            };
+            early.set(false);
+            ran?;
             if cap.broken {
                 return Ok(None);
             }
@@ -9767,7 +9831,8 @@ fn classify_inner(
                     || after_work.3 < before_work.3;
                 // Stop repeating global guarded rounds once a round fails to shrink the
                 // candidate set or reduces open work to a small residual for module settlement.
-                if (after_work.0 <= 512 && after_work.2.saturating_add(after_work.3) <= 1024)
+                if (after_work.0 <= SETTLES_UNSAT
+                    && after_work.2.saturating_add(after_work.3) <= SETTLES_PAIRS)
                     || (had_consistent && !shrunk)
                 {
                     break;
@@ -9789,6 +9854,14 @@ fn classify_inner(
                 }
                 effort.settled = 0;
                 effort.tableau = 0;
+            }
+            if let Some(state) = handed.take() {
+                // the settlement left a type or a row open, so the round that stopped
+                // early for it goes on from its picks
+                resume.set(Some(state));
+                may_hand_off = false;
+                round -= 1;
+                continue;
             }
             if guardable {
                 let added = guard(0, true, &mut cap, &mut effort.runs)?;
