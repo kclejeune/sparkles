@@ -17601,7 +17601,7 @@ pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mu
     let dx = dix(ix);
     let bottom = st.bottom;
     let first = dx.counting && dx.root.is_some() && !has_predecessor(st);
-    let props: Vec<(Role, Ex)> = st.props.clone();
+    let props: Vec<(Role, Ex)> = st.props.to_vec();
     // a predecessor of a rooted run may reach the context over f_e(u) and finds the role
     // premises itself, with every role over f_e(u)
     let any = dx.counting || dx.root.is_some();

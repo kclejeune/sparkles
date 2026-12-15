@@ -1074,6 +1074,9 @@ impl Index {
         if !self.patch_covers(it, poll).map_err(Miss::Halt)? {
             return Err(Miss::Uncovered);
         }
+        // A patch moves and rewrites the lists of `exist`, so a patched index keeps no
+        // shared copy of them, and its contexts copy what they propagate.
+        self.exist_shared = FxHashMap::default();
         let mut ctl = Ctl {
             work: 0,
             poll,
@@ -1400,6 +1403,7 @@ impl Index {
             told: self.told.clone(),
             conj: self.conj.clone(),
             exist: self.exist.clone(),
+            exist_shared: self.exist_shared.clone(),
             disjoint: self.disjoint.clone(),
             selfs: self.selfs.clone(),
             roles: self.roles.clone(),

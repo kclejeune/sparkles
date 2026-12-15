@@ -4942,6 +4942,10 @@ struct Span {
     len: u32,
 }
 
+/// The fewest propagations of one filler that the index also keeps as a shared list. A
+/// shorter list costs a context less to copy than the shared count costs four workers.
+pub(super) const SHARED_EXIST: usize = 512;
+
 impl Span {
     #[inline]
     fn of<T>(self, v: &[T]) -> &[T] {
@@ -4983,6 +4987,9 @@ pub struct Index {
     conj: Vec<(Ex, Ex)>,
     /// for a filler, the role and the negative existential restriction
     exist: Vec<(Role, Ex)>,
+    /// the lists of `exist` of at least [`SHARED_EXIST`] entries, by filler, which the
+    /// contexts that hold no other propagation read in place of a copy
+    exist_shared: FxHashMap<Ex, std::sync::Arc<[(Role, Ex)]>>,
     /// for a member, the disjointness sets it is in
     disjoint: Vec<u32>,
     /// negative `ObjectHasSelf` restrictions: the role and the expression
@@ -5065,6 +5072,7 @@ impl Index {
             told: a_told,
             conj: a_conj,
             exist: a_exist,
+            exist_shared: _,
             disjoint: a_disjoint,
             selfs: a_selfs,
             roles: a_roles,
@@ -5088,6 +5096,7 @@ impl Index {
             told: b_told,
             conj: b_conj,
             exist: b_exist,
+            exist_shared: _,
             disjoint: b_disjoint,
             selfs: b_selfs,
             roles: b_roles,
@@ -5418,6 +5427,15 @@ impl Index {
     #[inline]
     pub fn exist_of(&self, h: &Head) -> &[(Role, Ex)] {
         h.exist.of(&self.exist)
+    }
+    /// The list of [`Index::exist_of`] for the expression `e` as a shared allocation,
+    /// when it is long enough for a context to read it in place of a copy.
+    #[inline]
+    pub fn shared_exist(&self, e: Ex) -> Option<&std::sync::Arc<[(Role, Ex)]>> {
+        if self.exist_shared.is_empty() {
+            return None;
+        }
+        self.exist_shared.get(&e)
     }
     #[inline]
     pub fn disjoint_of(&self, h: &Head) -> &[u32] {
@@ -6357,6 +6375,19 @@ impl Index {
         Ok(disj_phase.max(scan_phase).max(dl_phase))
     }
 
+    /// The bytes of the shared copies of the long lists of `exist`.
+    fn exist_shared_bytes(&self) -> usize {
+        if self.exist_shared.is_empty() {
+            return 0;
+        }
+        let entry = std::mem::size_of::<(Ex, std::sync::Arc<[(Role, Ex)]>)>();
+        self.exist_shared
+            .values()
+            .map(|l| 16 + l.len() * std::mem::size_of::<(Role, Ex)>())
+            .sum::<usize>()
+            + super::saturate::table_bytes(self.exist_shared.capacity(), entry)
+    }
+
     /// The bytes the index takes, roughly, the role table included.
     pub fn bytes(&self) -> usize {
         self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
@@ -6371,6 +6402,7 @@ impl Index {
             + self.told.capacity() * 4
             + self.conj.capacity() * 8
             + self.exist.capacity() * 8
+            + self.exist_shared_bytes()
             + self.disjoint.capacity() * 4
             + self.selfs.capacity() * 8
             + self.vals.capacity() * std::mem::size_of::<DataVal>()
@@ -7376,6 +7408,13 @@ impl Index {
             &mut storage,
             &tick,
         )?;
+        for (e, h) in ix.heads.iter().enumerate() {
+            if h.exist.len as usize >= SHARED_EXIST {
+                tick(h.exist.len as usize)?;
+                ix.exist_shared
+                    .insert(e as Ex, std::sync::Arc::from(h.exist.of(&ix.exist)));
+            }
+        }
         ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads, &mut storage, &tick)?;
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();

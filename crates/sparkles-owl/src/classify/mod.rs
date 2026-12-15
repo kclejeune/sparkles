@@ -157,6 +157,8 @@ mod saturate;
 mod scratch_admission_tests;
 mod shapes;
 #[cfg(test)]
+mod shared_props_tests;
+#[cfg(test)]
 mod shared_world_found_row_tests;
 mod swrl;
 mod taxonomy;
@@ -21645,7 +21647,7 @@ impl Saturation {
                         if st.bottom {
                             st.subs = saturate::Subs::default();
                         }
-                        st.props = Vec::new();
+                        st.props = saturate::Props::default();
                         st.back = Vec::new();
                         st.fwd = saturate::Small::default();
                         st.disj = FxHashMap::default();

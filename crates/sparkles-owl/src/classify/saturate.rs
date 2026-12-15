@@ -677,6 +677,125 @@ impl<'a> IntoIterator for &'a Subs {
     }
 }
 
+/// The propagations of a context: the negative existential restrictions whose filler is
+/// a subsumer, which a new backward link propagates to its source.
+///
+/// A context whose only propagations are those of one expression with a long list reads
+/// the index's copy of that list instead of holding its own. Thousands of property
+/// domains give `owl:Thing` such a list, and every context has `owl:Thing` as a subsumer,
+/// so each of them would otherwise copy it. The first propagation of another expression
+/// copies the shared list into the context, after which the list is the context's own.
+#[derive(Clone)]
+pub struct Props(PropList);
+
+#[derive(Clone)]
+enum PropList {
+    Own(Vec<(Role, Ex)>),
+    Shared(std::sync::Arc<[(Role, Ex)]>),
+}
+
+// The shared list lies in the spare values of the own list's capacity, so that a context
+// is no larger than it was with a plain vector.
+const _: () = assert!(size_of::<Props>() == size_of::<Vec<(Role, Ex)>>());
+
+impl Default for Props {
+    fn default() -> Self {
+        Props(PropList::Own(Vec::new()))
+    }
+}
+
+impl Props {
+    /// The entries the context's own allocation has room for, which is none while it
+    /// reads a shared list.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match &self.0 {
+            PropList::Own(own) => own.capacity(),
+            PropList::Shared(_) => 0,
+        }
+    }
+
+    /// The entries the context's own allocation takes before it grows.
+    #[inline]
+    fn spare(&self) -> usize {
+        match &self.0 {
+            PropList::Own(own) => own.capacity() - own.len(),
+            PropList::Shared(_) => 0,
+        }
+    }
+
+    /// Whether the context holds no propagation and no allocation for one, so that it
+    /// can read a shared list.
+    #[inline]
+    pub fn unheld(&self) -> bool {
+        matches!(&self.0, PropList::Own(own) if own.capacity() == 0)
+    }
+
+    /// Reads `list` in place of an own copy. The caller checks [`Props::unheld`].
+    #[inline]
+    pub fn share(&mut self, list: &std::sync::Arc<[(Role, Ex)]>) {
+        debug_assert!(self.unheld());
+        self.0 = PropList::Shared(std::sync::Arc::clone(list));
+    }
+
+    /// Whether the context reads a shared list.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        matches!(self.0, PropList::Shared(_))
+    }
+
+    #[inline]
+    fn own_mut(&mut self) -> &mut Vec<(Role, Ex)> {
+        if let PropList::Shared(list) = &self.0 {
+            self.0 = PropList::Own(list.to_vec());
+        }
+        match &mut self.0 {
+            PropList::Own(own) => own,
+            PropList::Shared(_) => unreachable!("the shared list was copied"),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, p: (Role, Ex)) {
+        self.own_mut().push(p);
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, ps: &[(Role, Ex)]) {
+        self.own_mut().extend_from_slice(ps);
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.own_mut().reserve(additional);
+    }
+
+    #[inline]
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.own_mut().reserve_exact(additional);
+    }
+}
+
+impl std::ops::Deref for Props {
+    type Target = [(Role, Ex)];
+    #[inline]
+    fn deref(&self) -> &[(Role, Ex)] {
+        match &self.0 {
+            PropList::Own(own) => own,
+            PropList::Shared(list) => list,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Props {
+    type Item = &'a (Role, Ex);
+    type IntoIter = std::slice::Iter<'a, (Role, Ex)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// The conclusions of one context.
 #[derive(Default, Clone)]
 pub struct State {
@@ -696,7 +815,7 @@ pub struct State {
     pub(super) pred_replay_reads: u8,
     /// the negative existential restrictions whose filler is a subsumer, which a new
     /// backward link propagates to its source
-    pub props: Vec<(Role, Ex)>,
+    pub props: Props,
     /// the sources of backward links, by role
     pub back: Vec<(Role, Small<Ex>)>,
     /// the forward links, by role and target
@@ -7978,8 +8097,14 @@ impl<'a> Run<'a> {
         let head = self.ix.head(d);
         let inverse = matches!(head.node, Node::Forall(r,_) if self.ix.roles.inv(r).is_some()
             && !self.ix.horn.as_ref().is_some_and(|hi|hi.is(d,HornIx::UNFOLDED|HornIx::GLOBAL)));
-        let extra = self.ix.exist_of(head).len() + usize::from(inverse);
-        let extend = st.props.capacity() - st.props.len() < extra;
+        // a list the context will read from the index takes none of its own entries
+        let shares = !inverse && st.props.unheld() && self.ix.shared_exist(d).is_some();
+        let extra = if shares {
+            0
+        } else {
+            self.ix.exist_of(head).len() + usize::from(inverse)
+        };
+        let extend = st.props.spare() < extra;
         if (grows || extend) && st.subs.contains(&d) {
             return (false, false);
         }
@@ -8404,11 +8529,23 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             }
             let exist = ix.exist_of(h);
             if !exist.is_empty() {
+                let shared = if st.props.unheld() {
+                    ix.shared_exist(d)
+                } else {
+                    None
+                };
+                if let Some(list) = shared {
+                    st.props.share(list);
+                }
                 if out.defer() {
-                    st.props.extend_from_slice(exist);
+                    if shared.is_none() {
+                        st.props.extend_from_slice(exist);
+                    }
                 } else {
                     for &(s, x) in exist {
-                        st.props.push((s, x));
+                        if shared.is_none() {
+                            st.props.push((s, x));
+                        }
                         for (r, srcs) in &st.back {
                             if roles.sub(*r, s) {
                                 for &e in &srcs.list {
