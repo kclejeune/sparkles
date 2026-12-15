@@ -4954,6 +4954,9 @@ struct Search<'k, 's, 'a> {
     blocked_dirty_from: usize,
     leasts_scan: usize,
     first_blocked_least: usize,
+    /// Largest node skipped by the FIFO scan because it was blocked.
+    /// A later dirty suffix cannot change any of those decisions.
+    last_blocked_node: u32,
 }
 
 impl<'k, 's, 'a> Search<'k, 's, 'a> {
@@ -4985,6 +4988,7 @@ impl<'k, 's, 'a> Search<'k, 's, 'a> {
             blocked_dirty_from: usize::MAX,
             leasts_scan: 0,
             first_blocked_least: usize::MAX,
+            last_blocked_node: 0,
         }
     }
 }
@@ -5561,13 +5565,17 @@ impl<'m> Search<'_, '_, 'm> {
             }
             _ => {}
         }
-        let is_real_atom =
-            matches!(self.kb.cons[c as usize], Con::Atom(a) if (a as usize) < self.kb.atoms.len());
+        // Use the atom id (not the possibly different interned concept id)
+        // so model harvest can recognize a label it has already indexed.
+        let real_atom = match self.kb.cons[c as usize] {
+            Con::Atom(a) if (a as usize) < self.kb.atoms.len() => Some(a),
+            _ => None,
+        };
         let node = self.change(x, ENTRY)?;
         node.label.insert(at, (c, dep));
         node.sig = node.sig.wrapping_add(mix(c));
-        if is_real_atom {
-            node.atoms_sig = node.atoms_sig.wrapping_add(mix(c));
+        if let Some(a) = real_atom {
+            node.atoms_sig = node.atoms_sig.wrapping_add(mix(a));
         }
         self.invalidate_blocking(x);
         match self.kb.cons[c as usize] {
@@ -6594,7 +6602,7 @@ impl<'m> Search<'_, '_, 'm> {
             self.invalidate_blocking(y);
             if y_was_nom && self.kb.counted.active {
                 self.blocked_dirty_from = 0;
-                self.leasts_scan = self.leasts_scan.min(self.first_blocked_least);
+                self.revisit_blocked_leasts();
             }
         }
         let mut requeue: Vec<u32> = Vec::new();
@@ -6992,6 +7000,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.blocked_dirty_from = 0;
         self.leasts_scan = 0;
         self.first_blocked_least = usize::MAX;
+        self.last_blocked_node = 0;
         self.st.agenda.clear();
         self.st.o_queue.clear();
         self.st.data_dirty.clear();
@@ -7044,6 +7053,7 @@ impl<'m> Search<'_, '_, 'm> {
         self.st.count.used_blocking = choice.saved_used_blocking;
         self.leasts_scan = self.st.leasts_head;
         self.first_blocked_least = usize::MAX;
+        self.last_blocked_node = 0;
         self.st.early_leasts.truncate(choice.saved_early_leasts_len);
         self.st.early_leasts_head = choice.saved_early_leasts_head;
     }
@@ -7889,11 +7899,19 @@ impl<'m> Search<'_, '_, 'm> {
         Ok(blocked)
     }
 
+    fn revisit_blocked_leasts(&mut self) {
+        self.leasts_scan = self.leasts_scan.min(self.first_blocked_least);
+        self.first_blocked_least = usize::MAX;
+        self.last_blocked_node = 0;
+    }
+
     fn invalidate_blocking(&mut self, x: u32) {
         let xu = x as usize;
         if xu < self.blocked_valid_len && !self.st.nodes[xu].is_nominal {
             self.blocked_dirty_from = self.blocked_dirty_from.min(xu);
-            self.leasts_scan = self.leasts_scan.min(self.first_blocked_least);
+            if x <= self.last_blocked_node {
+                self.revisit_blocked_leasts();
+            }
         }
     }
 
@@ -11314,6 +11332,7 @@ impl<'m> Search<'_, '_, 'm> {
                         self.st.count.used_blocking = true;
                     }
                     self.first_blocked_least = self.first_blocked_least.min(i);
+                    self.last_blocked_node = self.last_blocked_node.max(x);
                     if can_advance {
                         self.leasts_scan = i + 1;
                     }
@@ -12434,15 +12453,19 @@ impl ModelCache {
             if node.pruned || node.merged_into != u32::MAX || blocked[idx] {
                 continue;
             }
+            // A collision only forgoes an optional countermodel, exactly
+            // as in insert_label. Never infer a label from its signature.
+            let h = node.atoms_sig;
+            if self.seen.contains(&h) {
+                continue;
+            }
             buf.clear();
-            let mut h = 0u64;
             for &(c, _) in &node.label {
                 s.scan_step()?;
                 if let Con::Atom(a) = search.kb.cons[c as usize]
                     && a < real
                 {
                     scratch.push_vec(&mut buf, a, s)?;
-                    h = h.wrapping_add(mix(a));
                 }
             }
             if buf.is_empty() {

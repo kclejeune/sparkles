@@ -3424,3 +3424,59 @@ fn data_component_scratch_is_admitted_and_scans_are_bounded() {
     drop(search);
     kb.mem.free(&s);
 }
+
+#[test]
+fn blocked_leasts_rewind_only_when_the_dirty_suffix_reaches_them() {
+    scratch(|s| {
+        let mut kb = Kb::read(&[], s).unwrap().unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        let first = search.node(root).unwrap();
+        let second = search.node(root).unwrap();
+        let later = search.node(root).unwrap();
+        search.ensure_blocking().unwrap();
+        assert!(search.is_blocked(second).unwrap());
+        search.first_blocked_least = 3;
+        search.leasts_scan = 8;
+        search.last_blocked_node = second;
+        search.invalidate_blocking(later);
+        assert_eq!(search.leasts_scan, 8);
+        search.invalidate_blocking(first);
+        assert_eq!(search.leasts_scan, 3);
+        assert_eq!(search.first_blocked_least, usize::MAX);
+    });
+}
+
+#[test]
+fn harvest_reuses_named_atom_signatures_and_sees_label_growth() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let a = kb.atom_of[&class("A")];
+        let b = kb.atom_of[&class("B")];
+        let cb = kb.intern(Con::Atom(b), s).unwrap();
+        let ca = kb.intern(Con::Atom(a), s).unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        search.add(root, ca, 0).unwrap();
+        let mut cache = ModelCache::new();
+        cache.seed_from(&[Box::new([a])], s).unwrap();
+        let before = s.work.get();
+        cache.harvest(&search, &[false], s).unwrap();
+        assert_eq!(s.work.get() - before, 1);
+        assert_eq!(cache.labels.len(), 1);
+        search.add(root, cb, 0).unwrap();
+        cache.harvest(&search, &[false], s).unwrap();
+        assert_eq!(cache.labels.len(), 2);
+        assert_eq!(cache.labels[1].len(), 2);
+        assert!(
+            cache
+                .seen
+                .contains(&ModelCache::label_hash(&[a, b], s).unwrap())
+        );
+        cache.free(s.meter);
+    });
+}
