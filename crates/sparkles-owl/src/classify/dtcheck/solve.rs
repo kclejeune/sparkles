@@ -936,10 +936,352 @@ pub fn check_bounded(
     if stop() {
         return Answer::Unknown(Why::Stopped);
     }
+    match split(p, stop, mem) {
+        Split::Whole => check_whole(r, p, b, stop, admit_ranges, mem),
+        Split::Stopped => Answer::Unknown(Why::Stopped),
+        Split::Parts(parts, _scope) => {
+            // The parts share no property, so a model of each gives a model of all: a
+            // value keeps the properties that each part relates it by. One part without
+            // a model leaves the problem without one, whatever the others answer.
+            let mut unknown = None;
+            for part in &parts {
+                match check_component(r, part, b, stop, admit_ranges, mem) {
+                    Answer::Sat => {}
+                    Answer::Unsat => return Answer::Unsat,
+                    Answer::Unknown(Why::Stopped) => return Answer::Unknown(Why::Stopped),
+                    Answer::Unknown(why) => {
+                        unknown.get_or_insert(why);
+                    }
+                }
+            }
+            unknown.map_or(Answer::Sat, Answer::Unknown)
+        }
+    }
+}
+
+/// Decides a problem as one part: the ground case first, then the search over counts.
+pub(super) fn check_whole(
+    r: &mut Ranges,
+    p: &Problem,
+    b: &Bounds,
+    stop: &dyn Fn() -> bool,
+    admit_ranges: &dyn Fn(usize) -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Answer {
     if let Some(answer) = ground(r, p, stop, admit_ranges, mem) {
         return answer;
     }
     check_counted(r, p, b, stop, admit_ranges, mem)
+}
+
+/// One component separated from a larger problem. A shared witness
+/// can settle an isolated property without splitting its ranges into cells.
+pub(in crate::classify) fn check_component(
+    r: &mut Ranges,
+    p: &Problem,
+    b: &Bounds,
+    stop: &dyn Fn() -> bool,
+    admit_ranges: &dyn Fn(usize) -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Answer {
+    if stop() {
+        return Answer::Unknown(Why::Stopped);
+    }
+    if let [prop] = p.props.as_slice()
+        && p.disjoint.is_empty()
+        && prop.supers.iter().all(|&d| d == 0)
+    {
+        match single_witness(r, prop, &p.atoms, stop, admit_ranges) {
+            Ok(true) => return Answer::Sat,
+            Ok(false) => return Answer::Unsat,
+            Err(Leave::Stopped) => return Answer::Unknown(Why::Stopped),
+            Err(Leave::Search) => {}
+        }
+    }
+    check_whole(r, p, b, stop, admit_ranges, mem)
+}
+
+/// Try one witness for all minima on an isolated property. Only functionality
+/// makes an empty intersection a clash. Otherwise the counted search can
+/// choose different values for different minima.
+fn single_witness(
+    r: &mut Ranges,
+    prop: &Prop,
+    atoms: &[Atom],
+    stop: &dyn Fn() -> bool,
+    admit: &dyn Fn(usize) -> bool,
+) -> Result<bool, Leave> {
+    let mut scan = Scan::new(stop, SPLIT_POLL);
+    let mut allowed = Ranges::FULL;
+    let mut functional = false;
+    let mut required = false;
+    for &a in atoms {
+        if scan.step(1) {
+            return Err(Leave::Stopped);
+        }
+        let x = match a {
+            Atom::AtLeast(0, 1, x) => {
+                required = true;
+                x
+            }
+            Atom::AtMost(0, 0, x) => r.not_bounded(x, admit).map_err(|_| Leave::Stopped)?,
+            Atom::AtMost(0, 1, Ranges::FULL) => {
+                functional = true;
+                continue;
+            }
+            Atom::AtMost(0, ..) | Atom::AtLeast(0, 0, _) => continue,
+            _ => return Err(Leave::Search),
+        };
+        allowed = r
+            .meet_bounded(allowed, x, admit)
+            .map_err(|_| Leave::Stopped)?;
+    }
+    if !required {
+        return Ok(true);
+    }
+    for &x in &prop.ranges {
+        if scan.step(1) {
+            return Err(Leave::Stopped);
+        }
+        allowed = r
+            .meet_bounded(allowed, x, admit)
+            .map_err(|_| Leave::Stopped)?;
+    }
+    match r
+        .is_empty_bounded(allowed, admit)
+        .map_err(|_| Leave::Stopped)?
+    {
+        Some(false) => Ok(true),
+        Some(true) if functional => Ok(false),
+        _ => Err(Leave::Search),
+    }
+}
+
+/// The steps of [`split`] between two reads of the stop flag.
+const SPLIT_POLL: usize = 32;
+
+/// How [`split`] leaves a problem.
+enum Split<'a> {
+    /// one part holds every property, or an index is out of range, so the problem is
+    /// decided as it stands
+    Whole,
+    /// the caller's stop flag was set or an admission was refused
+    Stopped,
+    /// the parts that hold an atom, in the order of their first property, with the
+    /// admission of their copies
+    Parts(Vec<Problem>, MemScope<'a>),
+}
+
+/// The least property index in each connected component. The caller admits
+/// one index per property. Invalid references leave the problem unsplit.
+pub(in crate::classify) fn components<E>(
+    props: &[Prop],
+    disjoint: &[(usize, usize)],
+    mut tick: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<usize>, E> {
+    fn find<E>(
+        root: &mut [usize],
+        mut x: usize,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        while root[x] != x {
+            tick()?;
+            root[x] = root[root[x]];
+            x = root[x];
+        }
+        Ok(x)
+    }
+    let mut root = Vec::with_capacity(props.len());
+    for i in 0..props.len() {
+        tick()?;
+        root.push(i);
+    }
+    let supers = props
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| p.supers.iter().map(move |&j| (i, j)));
+    for (x, y) in supers.chain(disjoint.iter().copied()) {
+        tick()?;
+        if x >= props.len() || y >= props.len() {
+            root.fill(0);
+            return Ok(root);
+        }
+        let a = find(&mut root, x, &mut tick)?;
+        let b = find(&mut root, y, &mut tick)?;
+        root[a.max(b)] = a.min(b);
+    }
+    for i in 0..root.len() {
+        tick()?;
+        root[i] = find(&mut root, i, &mut tick)?;
+    }
+    Ok(root)
+}
+
+/// Splits a problem into the parts that no superproperty and no disjointness connect.
+///
+/// A range, a disjointness, a minimum and a maximum each read the values of the
+/// properties of one part alone, and the sets of properties that relate a value are
+/// closed upward within a part. The problem therefore has a model exactly when each
+/// part has one. The search enumerates sets of the properties of one problem, so
+/// independent properties cost their sum in place of their product. A part without an
+/// atom has the model without a value and is left out.
+fn split<'a>(p: &Problem, stop: &dyn Fn() -> bool, mem: &'a dyn Fn(isize) -> bool) -> Split<'a> {
+    let np = p.props.len();
+    if np < 2 {
+        return Split::Whole;
+    }
+    let mut scope = MemScope::new(mem);
+    // the root and the local index of each property, and the part of each root
+    if !scope.take(np.saturating_mul(3 * std::mem::size_of::<usize>())) {
+        return Split::Stopped;
+    }
+    let mut scan = Scan::new(stop, SPLIT_POLL);
+    let Ok(root) = components(&p.props, &p.disjoint, || {
+        if scan.step(1) { Err(()) } else { Ok(()) }
+    }) else {
+        return Split::Stopped;
+    };
+    if root.iter().all(|&x| x == 0) {
+        return Split::Whole;
+    }
+    // the parts with an atom, numbered in the order of their roots
+    let mut part_of = vec![usize::MAX; np];
+    let mut holds = 0usize;
+    for a in &p.atoms {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let (Atom::AtLeast(d, ..) | Atom::AtMost(d, ..)) = *a;
+        if d >= np {
+            return Split::Whole;
+        }
+        if part_of[root[d]] == usize::MAX {
+            part_of[root[d]] = 0;
+            holds += 1;
+        }
+    }
+    let mut next = 0usize;
+    for slot in part_of.iter_mut() {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        if *slot != usize::MAX {
+            *slot = next;
+            next += 1;
+        }
+    }
+    // how many properties, pairs and atoms each part holds, so that each copy is
+    // admitted and made at its size
+    if !scope.take(holds.saturating_mul(std::mem::size_of::<[usize; 3]>())) {
+        return Split::Stopped;
+    }
+    let mut sizes = vec![[0usize; 3]; holds];
+    // the copies hold each property, pair and atom of the problem at most once
+    let mut bytes = holds
+        .saturating_mul(std::mem::size_of::<Problem>())
+        .saturating_add(
+            p.disjoint
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        )
+        .saturating_add(p.atoms.len().saturating_mul(std::mem::size_of::<Atom>()));
+    for (i, q) in p.props.iter().enumerate() {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let k = part_of[root[i]];
+        if k == usize::MAX {
+            continue;
+        }
+        sizes[k][0] += 1;
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<Prop>())
+            .saturating_add(q.supers.len().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(q.ranges.len().saturating_mul(std::mem::size_of::<Rid>()));
+    }
+    for &(x, _) in &p.disjoint {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let k = part_of[root[x]];
+        if k != usize::MAX {
+            sizes[k][1] += 1;
+        }
+    }
+    for a in &p.atoms {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let (Atom::AtLeast(d, ..) | Atom::AtMost(d, ..)) = *a;
+        sizes[part_of[root[d]]][2] += 1;
+    }
+    if !scope.take(bytes) {
+        return Split::Stopped;
+    }
+    let mut parts: Vec<Problem> = Vec::with_capacity(holds);
+    for size in &sizes {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        parts.push(Problem {
+            props: Vec::with_capacity(size[0]),
+            disjoint: Vec::with_capacity(size[1]),
+            atoms: Vec::with_capacity(size[2]),
+        });
+    }
+    let mut local = vec![usize::MAX; np];
+    for i in 0..np {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let k = part_of[root[i]];
+        if k != usize::MAX {
+            local[i] = parts[k].props.len();
+            parts[k].props.push(Prop::default());
+        }
+    }
+    for i in 0..np {
+        let k = part_of[root[i]];
+        if k == usize::MAX {
+            continue;
+        }
+        let q = &p.props[i];
+        let mut supers = Vec::with_capacity(q.supers.len());
+        for &s in &q.supers {
+            if scan.step(1) {
+                return Split::Stopped;
+            }
+            supers.push(local[s]);
+        }
+        let mut ranges = Vec::with_capacity(q.ranges.len());
+        for &x in &q.ranges {
+            if scan.step(1) {
+                return Split::Stopped;
+            }
+            ranges.push(x);
+        }
+        parts[k].props[local[i]] = Prop { supers, ranges };
+    }
+    for &(x, y) in &p.disjoint {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let k = part_of[root[x]];
+        if k != usize::MAX {
+            parts[k].disjoint.push((local[x], local[y]));
+        }
+    }
+    for a in &p.atoms {
+        if scan.step(1) {
+            return Split::Stopped;
+        }
+        let moved = match *a {
+            Atom::AtLeast(d, n, x) => (d, Atom::AtLeast(local[d], n, x)),
+            Atom::AtMost(d, n, x) => (d, Atom::AtMost(local[d], n, x)),
+        };
+        parts[part_of[root[moved.0]]].atoms.push(moved.1);
+    }
+    Split::Parts(parts, scope)
 }
 
 /// [`check_bounded`] by the search over counts by type alone, which decides every

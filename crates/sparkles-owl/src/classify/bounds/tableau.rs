@@ -78,7 +78,7 @@ use super::super::dl_card::{
 use super::super::dtcheck::range::{Defs, Fail, Ranges, Rid};
 use super::super::dtcheck::solve::{
     Answer as DataAnswer, Atom as DataAtom, Bounds as DataBounds, Problem as DataProblem,
-    Prop as DataProp, check_bounded as check_data_bounded,
+    Prop as DataProp, check_component as check_data_part, components,
 };
 use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -407,8 +407,8 @@ struct Kb {
     data_domains: Vec<Vec<u32>>,
     data_disjoint: Vec<(usize, usize)>,
     data_functional: Vec<bool>,
-    /// undirected neighbours of each data property (super, sub, disjoint) for component slicing
-    data_adj: Vec<Box<[usize]>>,
+    /// component of each property under superproperty and disjointness links
+    data_part: Vec<usize>,
     /// interned datatype ranges and datatype definitions
     ranges: Ranges,
     data_defs: Defs,
@@ -1546,7 +1546,7 @@ impl Kb {
             data_domains: Vec::new(),
             data_disjoint: Vec::new(),
             data_functional: Vec::new(),
-            data_adj: Vec::new(),
+            data_part: Vec::new(),
             ranges: Ranges::new(),
             data_defs: Defs::new(FxHashMap::default()),
             data_atoms: Vec::new(),
@@ -1954,33 +1954,22 @@ impl Kb {
                 return Ok(None);
             }
         }
-        // undirected adjacency over data properties for slicing local problems
         if dprops > 0 {
-            let mut adj = vec![Vec::new(); dprops];
-            for (d, prop) in self.data_props.iter_mut().enumerate() {
+            for prop in &mut self.data_props {
                 prop.supers.sort_unstable();
                 prop.supers.dedup();
                 prop.ranges.sort_unstable();
                 prop.ranges.dedup();
-                for &u in &prop.supers {
-                    if u != d {
-                        adj[d].push(u);
-                        adj[u].push(d);
-                    }
+            }
+            self.mem.need(dprops * size_of::<usize>(), s)?;
+            let mut steps = 0usize;
+            self.data_part = components(&self.data_props, &self.data_disjoint, || {
+                steps += 1;
+                if steps.is_multiple_of(32) {
+                    poll(s.limits)?;
                 }
-            }
-            for &(a, b) in &self.data_disjoint {
-                if a != b {
-                    adj[a].push(b);
-                    adj[b].push(a);
-                }
-            }
-            for list in &mut adj {
-                list.sort_unstable();
-                list.dedup();
-                self.mem.need(2 * list.len() * size_of::<usize>(), s)?;
-            }
-            self.data_adj = adj.into_iter().map(Vec::into_boxed_slice).collect();
+                Ok::<_, Error>(())
+            })?;
             // reflexive-transitive super-property closure for DataPropertyDomain absorption
             let mut dseen = vec![usize::MAX; dprops];
             let mut dstack: Vec<usize> = Vec::new();
@@ -5709,43 +5698,42 @@ impl<'m> Search<'_, '_, 'm> {
             return Ok(());
         }
         self.tick()?;
+        // Each component without a minimum admits the empty assignment. The
+        // other components share neither constraints nor clash dependencies.
+        let part = |a: u32| self.kb.data_part[data_atom_prop(self.kb.data_atoms[a as usize])];
+        atoms.sort_unstable_by_key(|&(a, _)| (part(a), a));
+        let mut rest = atoms.as_slice();
+        while let Some(&(first, _)) = rest.first() {
+            let k = self.kb.data_part[data_atom_prop(self.kb.data_atoms[first as usize])];
+            let n = rest.partition_point(|&(a, _)| {
+                self.kb.data_part[data_atom_prop(self.kb.data_atoms[a as usize])] == k
+            });
+            let (group, tail) = rest.split_at(n);
+            rest = tail;
+            if group
+                .iter()
+                .any(|&(a, _)| matches!(self.kb.data_atoms[a as usize], DataAtom::AtLeast(..)))
+            {
+                self.check_data_component(x, k, group)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_data_component(&mut self, x: u32, k: usize, atoms: &[(u32, u32)]) -> Result<(), Stop> {
+        self.tick()?;
         let mut key: Vec<u32> = atoms.iter().map(|&(a, _)| a).collect();
-        key.sort_unstable();
         key.dedup();
         if let Some(&sat) = self.kb.data_cache.get(key.as_slice()) {
-            if !sat {
-                let mut dep = 0;
-                for &(_, d) in &atoms {
-                    dep = self.union(dep, d)?;
-                }
-                return self.clash_on(x, dep);
-            }
-            return Ok(());
+            return self.data_result(x, atoms, sat);
         }
-        // Slice to the connected components of data properties with an AtLeast atom
-        let nprops = self.kb.data_props.len();
-        let mut in_comp = vec![false; nprops];
-        let mut stack = Vec::new();
-        for &(a, _) in &atoms {
-            if let DataAtom::AtLeast(d, ..) = self.kb.data_atoms[a as usize]
-                && !in_comp[d]
-            {
-                in_comp[d] = true;
-                stack.push(d);
+        let mut local_of = vec![usize::MAX; self.kb.data_part.len()];
+        let mut orig = Vec::new();
+        for (d, &part) in self.kb.data_part.iter().enumerate() {
+            if d.is_multiple_of(32) {
+                poll(self.s.limits)?;
             }
-        }
-        while let Some(u) = stack.pop() {
-            for &v in self.kb.data_adj[u].iter() {
-                if !in_comp[v] {
-                    in_comp[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-        let mut local_of = vec![usize::MAX; nprops];
-        let mut orig: Vec<usize> = Vec::new();
-        for d in 0..nprops {
-            if in_comp[d] {
+            if part == k {
                 local_of[d] = orig.len();
                 orig.push(d);
             }
@@ -5810,7 +5798,7 @@ impl<'m> Search<'_, '_, 'm> {
                 true
             }
         };
-        let ans = check_data_bounded(
+        let ans = check_data_part(
             &mut self.kb.ranges,
             &prob,
             &DataBounds::default(),
@@ -5832,12 +5820,14 @@ impl<'m> Search<'_, '_, 'm> {
             self.kb.mem.need(bytes, self.s)?;
             self.kb.data_cache.insert(key.into_boxed_slice(), sat);
         }
+        self.data_result(x, atoms, sat)
+    }
+
+    fn data_result(&mut self, x: u32, atoms: &[(u32, u32)], sat: bool) -> Result<(), Stop> {
         if !sat {
             let mut dep = 0;
-            for &(a, d) in &atoms {
-                if local_of[data_atom_prop(self.kb.data_atoms[a as usize])] != usize::MAX {
-                    dep = self.union(dep, d)?;
-                }
+            for &(_, d) in atoms {
+                dep = self.union(dep, d)?;
             }
             return self.clash_on(x, dep);
         }

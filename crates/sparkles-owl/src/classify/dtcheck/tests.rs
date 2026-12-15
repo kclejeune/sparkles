@@ -6,6 +6,7 @@ use super::range::{Ranges, Rid, string_cell};
 use super::sets::{CAP, Size};
 use super::solve::{
     Answer, Atom, Bounds, Problem, Prop, Why, check, check_bounded, check_counted, check_stopping,
+    check_whole,
 };
 use super::value::{DVal, Unsupported, of_literal};
 use crate::model::{DataRange, Datatype, FacetRestriction, Literal, iri};
@@ -496,6 +497,209 @@ impl P {
 
 fn lit_top() -> DataRange {
     dt_iri(vocab::RDFS_LITERAL)
+}
+
+// ------------------------------------------------------- independent properties ----
+
+/// The problem decided as one part, without the split into independent properties.
+fn whole(p: &mut P) -> Answer {
+    check_whole(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| true,
+        &|_| true,
+    )
+}
+
+#[test]
+fn independent_properties_are_decided_apart() {
+    let small = restr(
+        "integer",
+        &[
+            ("minInclusive", lit("0", "integer")),
+            ("maxInclusive", lit("1", "integer")),
+        ],
+    );
+    // three properties that nothing connects, each with two values of a range of two
+    let mut p = P::new(3);
+    for d in 0..3 {
+        p.min(d, 2, &small).max(d, 2, &lit_top());
+    }
+    assert_eq!(p.check(), Answer::Sat);
+    assert_eq!(whole(&mut p), Answer::Sat);
+    // one property asks for a third value of the range, which leaves all without a model
+    p.min(1, 3, &dt("integer")).all(1, &small);
+    assert_eq!(p.check(), Answer::Unsat);
+    assert_eq!(whole(&mut p), Answer::Unsat);
+    // a superproperty and a disjointness join properties into one part again
+    let mut q = P::new(4);
+    q.p.props[0].supers.push(1);
+    q.p.disjoint.push((2, 3));
+    q.min(0, 2, &small).max(1, 1, &lit_top());
+    q.min(2, 2, &small)
+        .min(3, 1, &small)
+        .all(3, &small)
+        .all(2, &small);
+    assert_eq!(whole(&mut q), Answer::Unsat);
+    assert_eq!(q.check(), Answer::Unsat);
+    let mut q = P::new(4);
+    q.p.props[0].supers.push(1);
+    q.p.disjoint.push((2, 3));
+    q.min(0, 2, &small).max(1, 2, &lit_top());
+    q.min(2, 1, &small)
+        .min(3, 1, &small)
+        .all(3, &small)
+        .all(2, &small);
+    assert_eq!(whole(&mut q), Answer::Sat);
+    assert_eq!(q.check(), Answer::Sat);
+}
+
+#[test]
+fn independent_properties_cost_their_sum() {
+    // Fourteen properties are past the sets of properties that one search enumerates,
+    // and each alone is a problem of one property.
+    let small = restr(
+        "integer",
+        &[
+            ("minInclusive", lit("0", "integer")),
+            ("maxInclusive", lit("2", "integer")),
+        ],
+    );
+    let mut p = P::new(14);
+    for d in 0..14 {
+        p.min(d, 2, &small).max(d, 2, &lit_top());
+    }
+    assert_eq!(whole(&mut p), Answer::Unknown(Why::Bound));
+    assert_eq!(p.check(), Answer::Sat);
+    p.min(13, 4, &small);
+    assert_eq!(p.check(), Answer::Unsat);
+    // a part without a model decides the problem whatever the other parts answer
+    let mut q = P::new(15);
+    for d in 1..15 {
+        q.p.props[d].supers.push(d - 1);
+    }
+    for d in 0..14 {
+        q.min(d, 2, &small).max(d, 2, &lit_top());
+    }
+    assert_eq!(q.check(), Answer::Unknown(Why::Bound));
+    let mut q = P::new(16);
+    for d in 1..15 {
+        q.p.props[d].supers.push(d - 1);
+    }
+    for d in 0..14 {
+        q.min(d, 2, &small).max(d, 2, &lit_top());
+    }
+    q.min(15, 2, &small).max(15, 1, &lit_top());
+    assert_eq!(whole(&mut q), Answer::Unknown(Why::Bound));
+    assert_eq!(q.check(), Answer::Unsat);
+}
+
+#[test]
+fn the_split_reads_the_stop_flag_and_the_admission() {
+    use std::cell::Cell;
+    let small = restr(
+        "integer",
+        &[
+            ("minInclusive", lit("0", "integer")),
+            ("maxInclusive", lit("1", "integer")),
+        ],
+    );
+    let mut p = P::new(200);
+    for d in 0..200 {
+        p.min(d, 2, &small).max(d, 2, &lit_top());
+    }
+    // a stop that the split reads within 32 of its steps
+    let polls = Cell::new(0usize);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 2
+    };
+    let got = check_bounded(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &stop,
+        &|_| true,
+        &|_| true,
+    );
+    assert_eq!(got, Answer::Unknown(Why::Stopped));
+    assert_eq!(polls.get(), 3, "the split polls between its properties");
+    // every byte of the copies is admitted before it is made and released afterwards
+    let held = Cell::new(0isize);
+    let peak = Cell::new(0isize);
+    let mem = |delta: isize| {
+        held.set(held.get() + delta);
+        peak.set(peak.get().max(held.get()));
+        true
+    };
+    let got = check_bounded(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| true,
+        &mem,
+    );
+    assert_eq!(got, Answer::Sat);
+    assert_eq!(held.get(), 0);
+    let copies = 200 * (std::mem::size_of::<Problem>() + std::mem::size_of::<Prop>())
+        + 400 * std::mem::size_of::<Atom>();
+    assert!(peak.get() as usize >= copies, "{} < {copies}", peak.get());
+    // a refused admission stops the check
+    let refuse = |delta: isize| delta <= 0;
+    let got = check_bounded(
+        &mut p.t.r,
+        &p.p,
+        &Bounds::default(),
+        &|| false,
+        &|_| true,
+        &refuse,
+    );
+    assert_eq!(got, Answer::Unknown(Why::Stopped));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    /// The split answers as the problem decided as one part does, over up to four
+    /// properties that superproperties and disjointness connect at random.
+    #[test]
+    fn the_split_matches_the_whole_problem(
+        atoms in proptest::collection::vec((0usize..4, any::<bool>(), 0u64..=2, arb_r()), 1..7),
+        supers in proptest::collection::vec((0usize..4, 0usize..4), 0..3),
+        disjoint in proptest::collection::vec((0usize..4, 0usize..4), 0..2),
+        ranges in proptest::collection::vec((0usize..4, arb_r()), 0..3),
+    ) {
+        let mut t = T::new();
+        let mut p = Problem { props: vec![Prop::default(); 4], ..Problem::default() };
+        for &(a, b) in &supers {
+            if a != b {
+                p.props[a].supers.push(b);
+            }
+        }
+        for &(a, b) in &disjoint {
+            if a != b {
+                p.disjoint.push((a, b));
+            }
+        }
+        for (d, r) in &ranges {
+            let x = t.of(&to_range(r));
+            p.props[*d].ranges.push(x);
+        }
+        for (d, least, n, r) in &atoms {
+            let x = t.of(&to_range(r));
+            p.atoms.push(if *least { Atom::AtLeast(*d, *n, x) } else { Atom::AtMost(*d, *n, x) });
+        }
+        let b = Bounds::default();
+        let one = check_whole(&mut t.r, &p, &b, &|| false, &|_| true, &|_| true);
+        let parts = check(&mut t.r, &p, &b);
+        // a part can be within the bounds of the search where the whole is past them
+        if !matches!(one, Answer::Unknown(_)) {
+            prop_assert_eq!(parts, one);
+        }
+    }
 }
 
 // ------------------------------------------------------------ ground problems ----
@@ -2162,4 +2366,31 @@ mod units_rule {
         });
         assert!(matches!(res, Err(CompFail::Memory)));
     }
+}
+
+#[test]
+fn independent_data_witnesses_match_the_counted_solver() {
+    let mut p = P::new(2);
+    p.min(0, 1, &dt("integer"))
+        .min(1, 1, &dt("integer"))
+        .max(1, 1, &lit_top())
+        .range(0, &dt("positiveInteger"))
+        .max(1, 0, &dt("negativeInteger"));
+    let tiny = Bounds {
+        types: 1,
+        ..Bounds::default()
+    };
+    for answer in [Answer::Sat, Answer::Unsat] {
+        assert_eq!(check(&mut p.t.r, &p.p, &tiny), answer);
+        assert_eq!(counted(&mut p), answer);
+        p.min(1, 1, &dt("negativeInteger"));
+    }
+    let mut p = P::new(2);
+    p.min(0, 1, &dt("integer"))
+        .min(0, 1, &dt("string"))
+        .max(1, 1, &lit_top());
+    assert_eq!(p.check(), Answer::Sat);
+    p.p.props[0].supers.push(1);
+    assert_eq!(p.check(), Answer::Unsat);
+    assert_eq!(counted(&mut p), Answer::Unsat);
 }

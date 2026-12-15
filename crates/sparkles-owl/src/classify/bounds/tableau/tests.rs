@@ -3315,3 +3315,58 @@ fn snapshot_copies_observe_work_refusal_across_short_vectors() {
         kb.mem.free(s);
     });
 }
+
+#[test]
+fn check_data_splits_independent_property_components() {
+    let mut ofn = String::from("Declaration(Class(:A))\nDeclaration(Class(:B))\n");
+    for i in 0..15 {
+        ofn.push_str(&format!(
+            "Declaration(DataProperty(:p{i}))\n\
+             FunctionalDataProperty(:p{i})\n\
+             SubClassOf(:A DataHasValue(:p{i} \"{i}\"^^xsd:integer))\n\
+             SubClassOf(:B DataHasValue(:p{i} \"{i}\"^^xsd:integer))\n"
+        ));
+    }
+    ofn.push_str("SubClassOf(:B DataHasValue(:p14 \"99\"^^xsd:integer))\n");
+    scratch(|s| {
+        let axioms = ontology(&ofn);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let mut work = WORK;
+        let mut tests = 0;
+        let mut atoms = Vec::new();
+        let a_id = kb.atom_of[&class("A")];
+        let a_con = kb.intern(Con::Atom(a_id), s).unwrap();
+        let a_sat = run_test(
+            &mut kb,
+            &[a_con],
+            true,
+            None,
+            &mut atoms,
+            None,
+            None,
+            &mut work,
+            &mut tests,
+            s,
+        )
+        .unwrap();
+        assert_eq!(a_sat, Some(true));
+        let b_id = kb.atom_of[&class("B")];
+        let b_con = kb.intern(Con::Atom(b_id), s).unwrap();
+        let b_sat = run_test(
+            &mut kb,
+            &[b_con],
+            true,
+            None,
+            &mut atoms,
+            None,
+            None,
+            &mut work,
+            &mut tests,
+            s,
+        )
+        .unwrap();
+        assert_eq!(b_sat, Some(false));
+        kb.mem.free(s);
+    });
+}
