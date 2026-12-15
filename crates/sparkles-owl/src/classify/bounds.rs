@@ -4798,6 +4798,72 @@ fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// Whether every plain upper bound is inconsistent because of an enumeration. A
+/// definition `X ≡ {a1, ..., an}` puts every member in `X`, and a plain upper bound
+/// strengthens `X ⊑ {a1, ..., an}` to `X ⊑ {ai}` for one member, which makes every
+/// member equal to `ai`. When some axiom states two of the members different, no pick is
+/// consistent. Such an ontology takes the bounds that pick by profile, and a plain
+/// bound's run would prove nothing.
+fn enumeration_refutes_plain(rows: &[&K], triggers: &[&K], s: &Scratch<'_>) -> Result<bool, Error> {
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    let mut held = Held::new(s.meter);
+    // each member of such an enumeration with the place of its enumeration
+    let mut member: FxHashMap<&NamedIndividual, Option<usize>> = FxHashMap::default();
+    let mut enumerations = 0usize;
+    for &ax in triggers {
+        scan.step()?;
+        let K::EquivalentClasses(cs) = ax else {
+            continue;
+        };
+        for c in cs.iter() {
+            scan.step()?;
+            let C::ObjectOneOf(members) = c else {
+                continue;
+            };
+            if members.len() < 2 {
+                continue;
+            }
+            for i in members.iter() {
+                scan.step()?;
+                if let Individual::Named(name) = i {
+                    // a member of two enumerations counts for the first
+                    let slot = held.map_entry(&mut member, name, s)?;
+                    if slot.is_none() {
+                        *slot = Some(enumerations);
+                    }
+                }
+            }
+            enumerations += 1;
+        }
+    }
+    if member.is_empty() {
+        return Ok(false);
+    }
+    let mut seen: Vec<usize> = Vec::new();
+    for &ax in rows {
+        scan.step()?;
+        let K::DifferentIndividuals(names) = ax else {
+            continue;
+        };
+        seen.clear();
+        for i in names.iter() {
+            scan.step()?;
+            if let Individual::Named(name) = i
+                && let Some(&Some(e)) = member.get(name)
+            {
+                if seen.contains(&e) {
+                    return Ok(true);
+                }
+                held.push_vec(&mut seen, e, s)?;
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A filler of an exact cardinality occurs in both polarities. Carry both
 /// bits on one stack entry so nested cardinalities still take linear work.
 fn has_many_neg_universals(
@@ -5482,7 +5548,8 @@ fn classify_inner(
     let mut uppers: Vec<Upper> = Vec::new();
     let skip_plain_uppers =
         assigned_only || (guardable && (split::has_counted_pair(&triggers) || neg_univ_heavy));
-    let mut picks = usize::from(!skip_plain_uppers);
+    let mut picks =
+        usize::from(!skip_plain_uppers && !enumeration_refutes_plain(rows, &triggers, &s)?);
     let mut pick = 0;
     let mut plain_consec_rejected = 0usize;
     let mut seen_plain = SeenUppers::new(&meter);

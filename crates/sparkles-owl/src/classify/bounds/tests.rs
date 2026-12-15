@@ -6538,3 +6538,90 @@ fn a_guarded_round_goes_on_from_its_picks_when_the_settlement_gives_no_answer() 
     );
     assert_eq!(out.stats.bounds_settled, 0);
 }
+
+#[test]
+fn an_enumeration_of_different_members_refutes_every_plain_upper_bound() {
+    let refuted = |body: &str, limits: &Limits| {
+        let axioms = ontology(body);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let triggers: Vec<&K> = rows
+            .iter()
+            .copied()
+            .filter(|k| !dl::is_horn_polled(k, &mut || Ok::<(), Error>(())).unwrap())
+            .collect();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits,
+            work: Cell::new(0),
+        };
+        let answer = enumeration_refutes_plain(&rows, &triggers, &s);
+        assert_eq!(meter.mark(), 0, "the scan keeps nothing");
+        answer
+    };
+    let limits = Limits::default();
+    let lights = "EquivalentClasses(:Light ObjectOneOf(:red :amber :green))";
+    // two members that an axiom tells apart cannot both equal the member of a pick
+    assert!(
+        refuted(
+            &format!("{lights} DifferentIndividuals(:amber :green)"),
+            &limits
+        )
+        .unwrap()
+    );
+    // members that nothing tells apart can be one element, and so can a member and a
+    // stranger, or the members of two enumerations
+    assert!(!refuted(lights, &limits).unwrap());
+    assert!(
+        !refuted(
+            &format!("{lights} DifferentIndividuals(:red :blue)"),
+            &limits
+        )
+        .unwrap()
+    );
+    assert!(
+        !refuted(
+            &format!(
+                "{lights} EquivalentClasses(:Sign ObjectOneOf(:stop :go))
+                 DifferentIndividuals(:red :stop)"
+            ),
+            &limits
+        )
+        .unwrap()
+    );
+    // an inclusion alone puts no member in the class
+    assert!(
+        !refuted(
+            "SubClassOf(:Light ObjectOneOf(:red :amber)) DifferentIndividuals(:red :amber)",
+            &limits
+        )
+        .unwrap()
+    );
+    let cancelled = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    assert!(matches!(
+        refuted(
+            &format!("{lights} DifferentIndividuals(:amber :green)"),
+            &cancelled
+        ),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn an_ontology_whose_enumeration_refutes_the_plain_bounds_settles_by_profile() {
+    // every member of the enumeration is a Light, the members differ, and one of two
+    // other classes holds each thing that shines
+    let out = settled_as_whole_dl(
+        "EquivalentClasses(:Light ObjectOneOf(:red :amber :green))
+         DifferentIndividuals(:red :amber :green)
+         ObjectPropertyDomain(:shines ObjectUnionOf(:Lamp :Star))
+         DisjointClasses(:Lamp :Star) SubClassOf(:Lamp :Source) SubClassOf(:Star :Source)
+         ClassAssertion(:Lamp :l) ClassAssertion(:Star :s)
+         ObjectPropertyAssertion(:shines :l :red) ObjectPropertyAssertion(:shines :s :green)
+         ObjectPropertyAssertion(:shines :x :amber)",
+    );
+    assert!(out.stats.bounds_certified);
+}
