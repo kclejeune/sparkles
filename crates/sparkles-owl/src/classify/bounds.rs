@@ -10313,9 +10313,35 @@ fn classify_inner(
         // batched signature-preserving star modules instead of spending global guarded rounds.
         if large_ontology && cap.count > 0 && (!split_pending || (guard_first && !cap.apart())) {
             let cur_work = cap.open_work();
-            let (unsat_cnt, _, class_pairs, ind_pairs) = cur_work;
+            let (unsat_cnt, open_classes, class_pairs, ind_pairs) = cur_work;
             if unsat_cnt == 0 && class_pairs == 0 && ind_pairs == 0 {
                 break;
+            }
+            if last_batched_work != Some(cur_work)
+                && !cap.apart()
+                && plain_roles
+                && ((!individual_free_terminology && individuals.len() >= 64)
+                    || rows.len() >= 200_000)
+                && unsat_cnt.saturating_add(open_classes) <= SMALL_OPEN
+            {
+                let open = cap.open(&low_tax, &low_rows, &s)?;
+                if !open.is_empty() && open.len() <= SMALL_OPEN {
+                    if let Some(rows) = settle(
+                        &open,
+                        &cap,
+                        false,
+                        &mut effort.runs,
+                        &mut effort.settled,
+                        &mut effort.tableau,
+                    )? {
+                        meter.free(vec_bytes(&open));
+                        generators = rows;
+                        break;
+                    }
+                    effort.settled = 0;
+                    effort.tableau = 0;
+                }
+                meter.free(vec_bytes(&open));
             }
             if last_batched_work != Some(cur_work)
                 && unsat_cnt <= SETTLES_UNSAT

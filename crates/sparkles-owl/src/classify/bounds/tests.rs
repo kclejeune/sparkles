@@ -6550,6 +6550,33 @@ fn union_definitions_weight_pre_bounds() {
     assert!(shapes.non_horn_weight >= PRE_DL_BOUNDS_NON_HORN);
 }
 
+#[test]
+fn early_terminology_settle_handles_unrelated_nominals() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "SubClassOf(:Open ObjectUnionOf(:Left :Right))
+         SubClassOf(:Left :Common)
+         SubClassOf(:Right :Common)
+         SubClassOf(:NominalHolder ObjectHasValue(:rel :n0))
+         ClassAssertion(:Seed :n0)",
+    );
+    for i in 0..=FULL_TABLEAU_CAP {
+        write!(body, " SubClassOf(:Pad{i} :TopPad)").unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(
+        &rows,
+        &Limits {
+            bounds: true,
+            dl_work: Some(1),
+            ..Limits::default()
+        },
+    );
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("Open"), &class("Common")));
+}
+
 /// A large ontology in which a person is male or female, one individual is known to be
 /// each, and the rest are only known to be persons. No pick holds for every element, and
 /// a guarded bound leaves each person the type of its pick.
