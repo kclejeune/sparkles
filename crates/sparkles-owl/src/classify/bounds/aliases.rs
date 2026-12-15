@@ -195,6 +195,9 @@ pub(super) fn classify(
             scan.step()?;
             match k {
                 K::SameIndividual(_) => continue,
+                // A declaration contributes only the name, restored by
+                // type_copies after checking the representative's context.
+                K::Declaration(Entity::NamedIndividual(n)) if image.contains_key(n) => continue,
                 K::ObjectPropertyAssertion(p, Named(a), Named(b)) => {
                     let (x, y) = (rep(a), rep(b));
                     if !held.insert_set(&mut seen, (p, x, y), &s)? {
@@ -392,6 +395,28 @@ mod tests {
             assert_eq!(tax.nodes(), reference.taxonomy.nodes());
             assert_eq!(projected.realization(), original.realization());
         }
+    }
+
+    #[test]
+    fn declared_alias_keeps_the_representatives_types() {
+        let mut body = dense();
+        for i in 0..6 {
+            body.push_str(&format!(" Declaration(NamedIndividual(:a{i}))"));
+        }
+        let axioms = ontology(&body);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (reference, original) = whole(
+            &rows,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        );
+        assert!(reference.complete);
+        let (tax, projected) = attempt(&body, &Limits::default()).unwrap().unwrap();
+        assert_eq!(tax.nodes(), reference.taxonomy.nodes());
+        assert_eq!(projected.type_copies.names.len(), 6);
+        assert_eq!(projected.realization(), original.realization());
     }
 
     #[test]
