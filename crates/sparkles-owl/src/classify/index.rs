@@ -13480,11 +13480,12 @@ mod horn_subsumers_index_tests {
         assert_eq!(hi.blocks.r3_of(h_ex).len(), n);
         assert_eq!(hi.blocks.r4_of(h_ex).len(), n);
         let baseline_polls = total_polls.load(Ordering::Relaxed);
-        // Building + polled heapsort of 128-entry `all` and `r4` + dedup + `r3_roles`
-        // executes > 1,000 steps -> at least 30 polls at 32-entry cadence.
+        // Building + polled sort of 128-entry `all` and `r4` + dedup + `r3_roles` executes
+        // > 800 steps -> at least 24 polls at 32-entry cadence. A list that is already in
+        // order sorts in one pass of a step for each entry.
         assert!(
-            baseline_polls >= 30,
-            "expected >= 30 cancellation polls while building/sorting 128-entry holder block, got {baseline_polls}"
+            baseline_polls >= 24,
+            "expected >= 24 cancellation polls while building/sorting 128-entry holder block, got {baseline_polls}"
         );
 
         // Verify cancelling mid-build/sort (e.g. halfway through baseline polls) halts cleanly.

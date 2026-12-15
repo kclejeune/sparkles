@@ -370,27 +370,42 @@ pub(super) struct NomIx {
 
 /// In-place, zero-allocation sort that polls `tick` on every element step so that large
 /// inputs observe cancellation or deadlines without waiting for the entire sort. A poll
-/// that stops it leaves the elements permuted and none lost. The sort partitions three
-/// ways around a median of three that it first moves to the front of the range, which
-/// takes a run of equal elements out in one pass, and sorts short ranges by insertion. A
-/// range that keeps partitioning unevenly goes to the heapsort of [`sort_polled_by`], so
-/// the worst case stays `O(n log n)`. Equal elements of a total order are interchangeable,
-/// so the result is the one the heapsort gives, in far fewer comparisons and moves of the
-/// long lists of axioms and names that the bounds sort.
+/// that stops it leaves the elements permuted and none lost. A slice that is already in
+/// order returns after one pass. Otherwise the sort partitions three ways around a median
+/// of three that it first moves to the front of the range, which takes a run of equal
+/// elements out in one pass, and sorts short ranges by insertion. The three candidates
+/// come from a fixed pseudo-random sequence of positions, so the runs of an input that is
+/// nearly in order, such as the names of a file's assertions in the order the file states
+/// them, split as evenly as a shuffled input does, and the same input always sorts by the
+/// same steps. A range more than twice as many partitions deep as the slice has binary
+/// digits goes to the heapsort of [`sort_polled_by`], so the worst case stays
+/// `O(n log n)`. Equal elements of a total order are interchangeable, so the result is
+/// the one the heapsort gives, in far fewer comparisons and moves of the long lists of
+/// axioms and names that the bounds sort.
 pub(super) fn sort_polled<T: Ord, E>(
     slice: &mut [T],
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), E> {
     /// the longest range that insertion sorts
     const SHORT: usize = 16;
-    // The ranges left to sort. The smaller side of a partition is sorted first, so a
-    // pushed range is at least as long as the one in hand, and the stack holds at most
-    // one range for each halving of the slice.
-    let mut stack = [(0usize, 0usize); usize::BITS as usize];
+    let mut ordered = 1;
+    while ordered < slice.len() && slice[ordered - 1] <= slice[ordered] {
+        tick(1)?;
+        ordered += 1;
+    }
+    if ordered >= slice.len() {
+        return Ok(());
+    }
+    // The ranges left to sort, each with the partitions above it. The smaller side of a
+    // partition is sorted first, so a pushed range is at least as long as the one in
+    // hand, and the stack holds at most one range for each halving of the slice.
+    let mut stack = [(0usize, 0usize, 0usize); usize::BITS as usize];
     let mut top = 0;
-    let (mut lo, mut hi) = (0, slice.len());
-    // the uneven partitions the sort accepts before the heapsort takes a range
-    let mut uneven = 2 * (usize::BITS - slice.len().leading_zeros()) as usize;
+    let (mut lo, mut hi, mut depth) = (0, slice.len(), 0);
+    // the partitions above a range before the heapsort takes it
+    let deepest = 2 * (usize::BITS - slice.len().leading_zeros()) as usize;
+    // the state of the xorshift sequence that places the pivot candidates
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
     loop {
         if hi - lo <= SHORT {
             for i in lo + 1..hi {
@@ -402,15 +417,23 @@ pub(super) fn sort_polled<T: Ord, E>(
                     j -= 1;
                 }
             }
+        } else if depth > deepest {
+            sort_polled_by(&mut slice[lo..hi], T::lt, tick)?;
         } else {
-            let (mid, last) = (lo + (hi - lo) / 2, hi - 1);
-            let (a, b, c) = (&slice[lo], &slice[mid], &slice[last]);
+            let mut place = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                lo + (seed % (hi - lo) as u64) as usize
+            };
+            let (first, second, third) = (place(), place(), place());
+            let (a, b, c) = (&slice[first], &slice[second], &slice[third]);
             let median = if (a <= b) == (b <= c) {
-                mid
+                second
             } else if (b <= a) == (a <= c) {
-                lo
+                first
             } else {
-                last
+                third
             };
             slice.swap(lo, median);
             // `[lo, lt)` is below the pivot, `[lt, i)` equals it, with the pivot itself at
@@ -431,21 +454,14 @@ pub(super) fn sort_polled<T: Ord, E>(
                     std::cmp::Ordering::Equal => i += 1,
                 }
             }
-            let (small, mut large) = if lt - lo <= hi - gt {
+            let (small, large) = if lt - lo <= hi - gt {
                 ((lo, lt), (gt, hi))
             } else {
                 ((gt, hi), (lo, lt))
             };
-            if small.1 - small.0 < (hi - lo) / 8 {
-                if uneven == 0 {
-                    sort_polled_by(&mut slice[large.0..large.1], T::lt, tick)?;
-                    large = (large.1, large.1);
-                } else {
-                    uneven -= 1;
-                }
-            }
+            depth += 1;
             if large.1 - large.0 > 1 {
-                stack[top] = large;
+                stack[top] = (large.0, large.1, depth);
                 top += 1;
             }
             if small.1 - small.0 > 1 {
@@ -457,7 +473,7 @@ pub(super) fn sort_polled<T: Ord, E>(
             return Ok(());
         }
         top -= 1;
-        (lo, hi) = stack[top];
+        (lo, hi, depth) = stack[top];
     }
 }
 
@@ -20236,6 +20252,74 @@ mod tests {
         .unwrap();
         assert_eq!(list, want);
         assert!(ticks <= 16 * n * (usize::BITS - n.leading_zeros()) as usize);
+    }
+
+    #[test]
+    fn sort_polled_sorts_nearly_ordered_runs_without_the_heapsort() {
+        // The names of a file's assertions arrive nearly in order: a rising run of
+        // subjects, each stated twice, with the object of an assertion after them. A
+        // median of the first, middle and last element splits such runs unevenly, and
+        // the heapsort that then took the long ranges compares twice at every step.
+        thread_local! {
+            static COMPARED: Cell<usize> = const { Cell::new(0) };
+        }
+        #[derive(PartialEq, Eq, Clone, Debug)]
+        struct Name(u64);
+        impl PartialOrd for Name {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Name {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                COMPARED.with(|c| c.set(c.get() + 1));
+                self.0.cmp(&other.0)
+            }
+        }
+        let subjects = 1u64 << 14;
+        let mut list: Vec<Name> = Vec::new();
+        for i in 0..subjects {
+            list.extend([Name(i), Name(i), Name(i * 7919 % subjects)]);
+        }
+        let mut want = list.clone();
+        want.sort();
+        let n = list.len();
+        let digits = (usize::BITS - n.leading_zeros()) as usize;
+        COMPARED.with(|c| c.set(0));
+        let mut ticks = 0usize;
+        sort_polled(&mut list, &mut |k| {
+            ticks += k;
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        let compared = COMPARED.with(Cell::get);
+        assert_eq!(list, want);
+        assert!(ticks <= 16 * n * digits);
+        // the partitions alone compare about n log n times, and the heapsort of the
+        // uneven ranges took the count past half as many again
+        assert!(
+            compared <= n * digits * 5 / 4,
+            "{compared} comparisons of {n} names"
+        );
+        // a list in order, with its repeats, returns after one pass
+        COMPARED.with(|c| c.set(0));
+        let mut ticks = 0usize;
+        sort_polled(&mut list, &mut |k| {
+            ticks += k;
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(list, want);
+        assert_eq!(COMPARED.with(Cell::get), n - 1);
+        assert_eq!(ticks, n - 1);
+        // and a stop during that pass leaves the list as it was
+        let mut polls = 0usize;
+        let stopped = sort_polled(&mut list, &mut |k| {
+            polls += k;
+            if polls >= n / 2 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(stopped, Err(()));
+        assert_eq!(list, want);
     }
 
     fn stop_during_first_clause_key(old: &DlIx, new: &DlIx, stop_at: usize) {
