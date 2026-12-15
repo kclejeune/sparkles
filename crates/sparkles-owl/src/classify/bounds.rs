@@ -5265,6 +5265,10 @@ pub(super) fn classify(
     result
 }
 
+fn prefer_universal_profiles(choices: usize, triggers: usize) -> bool {
+    choices >= 1024 && choices >= triggers.div_ceil(2)
+}
+
 fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
     const MANY_UNIVERSALS: usize = 64;
     let mut count = 0;
@@ -5515,6 +5519,7 @@ fn classify_inner(
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut role_choices = 0usize;
+    let mut universal_choices = 0usize;
     let mut object_assertions = 0usize;
     let mut nameless: Vec<&Individual> = Vec::new();
     let mut scan = TerminologyScan { limits, steps: 0 };
@@ -5601,6 +5606,11 @@ fn classify_inner(
                     | K::ObjectPropertyRange(_, C::ObjectUnionOf(_))
             ) {
                 role_choices += 1;
+            }
+            if let K::SubClassOf(C::Class(_), C::ObjectAllValuesFrom(_, filler)) = ax
+                && matches!(filler.as_ref(), C::ObjectUnionOf(_))
+            {
+                universal_choices += 1;
             }
             s.push(&mut triggers, ax)?;
         }
@@ -6248,7 +6258,15 @@ fn classify_inner(
     // bounds below handle them directly, or when negative universals dominate.
     let mut uppers: Vec<Upper> = Vec::new();
     let counted_pair = !assigned_only && guardable && split::has_counted_pair(&triggers);
-    let skip_plain_uppers = assigned_only || counted_pair || neg_univ_heavy;
+    // A single choice of filler under a universal can make thousands
+    // of otherwise independent classes empty. Try assigning choices by
+    // profile first when these restrictions dominate a large terminology.
+    let guard_universals = allow_tableau
+        && guardable
+        && !counted_pair
+        && !neg_univ_heavy
+        && prefer_universal_profiles(universal_choices, triggers.len());
+    let skip_plain_uppers = assigned_only || counted_pair || neg_univ_heavy || guard_universals;
     // A global choice for a domain or range constrains every endpoint
     // alike. With a large ABox and many such choices, first try the
     // bounds that respect each endpoint's known types.
@@ -10795,14 +10813,15 @@ fn classify_inner(
     // singleton queries that each rebuild the same graph. With few choices,
     // let the first assigned round avoid its extra types before handing off.
     // If all types agree, settlement can omit the assertions altogether.
-    let guard_first = split_pending
-        && allow_tableau
-        && counted_pair
-        && !neg_univ_heavy
-        && plain_roles
-        && individual_free_terminology
-        && triggers.len() <= 64
-        && object_assertions > COUNTED_BATCH_CAP;
+    let guard_first = guard_universals
+        || split_pending
+            && allow_tableau
+            && counted_pair
+            && !neg_univ_heavy
+            && plain_roles
+            && individual_free_terminology
+            && triggers.len() <= 64
+            && object_assertions > COUNTED_BATCH_CAP;
     if guard_first {
         let (mode, assign) = rounds[0];
         guard(mode, assign, &mut cap, &mut effort.runs)?;

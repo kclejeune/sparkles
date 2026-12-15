@@ -7227,3 +7227,61 @@ fn split_needs_the_rows_of_new_top_classes_before_folding() {
         assert_eq!(split_top_ready(&sat, &limits).unwrap(), n != 1);
     }
 }
+
+#[test]
+fn universal_union_choices_try_the_assigned_guard_before_global_picks() {
+    use std::fmt::Write;
+
+    assert!(!prefer_universal_profiles(1023, 1023));
+    assert!(!prefer_universal_profiles(1024, 2049));
+    assert!(prefer_universal_profiles(1024, 2048));
+    let mut body = String::from(
+        "SubClassOf(:A :Common) SubClassOf(:B :Common)
+         SubClassOf(ObjectSomeValuesFrom(:r :Common) :HasCommon)
+         SubClassOf(ObjectSomeValuesFrom(:r :A) :HasA)
+         SubClassOf(ObjectSomeValuesFrom(:r :B) :HasB)",
+    );
+    for i in 0..1024 {
+        write!(
+            body,
+            " SubClassOf(:S{i} ObjectAllValuesFrom(:r ObjectUnionOf(:A :B)))
+              SubClassOf(:S{i} ObjectSomeValuesFrom(:r owl:Thing))
+              SubClassOf(:T{i} :S{i}) SubClassOf(:U{i} :T{i})"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let session = Session {
+        limits: &limits,
+        admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let mut effort = Effort::default();
+    let (ok, tax, _) = classify_inner(
+        &mut Saturation::new(),
+        &rows,
+        &session,
+        0,
+        true,
+        &mut effort,
+        false,
+        None,
+    )
+    .unwrap()
+    .expect("complete bounds");
+    assert!(ok);
+    assert!(effort.guarded > 0);
+    for i in [0, 1023] {
+        let u = class(&format!("U{i}"));
+        assert!(tax.is_subclass(&u, &class("HasCommon")));
+        assert!(!tax.is_subclass(&u, &class("HasA")));
+        assert!(!tax.is_subclass(&u, &class("HasB")));
+    }
+}
