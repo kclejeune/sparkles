@@ -5510,6 +5510,16 @@ fn interchangeable_scan<'a>(
         if i % POLL_AXIOMS == 0 {
             poll(limits)?;
         }
+        // Declarations and simple inclusions contribute no routing hints.
+        // Keep them in the input, but skip the per-shape checks below.
+        if matches!(
+            k,
+            AxiomKind::Declaration(_)
+                | AxiomKind::AnnotationAssertion { .. }
+                | AxiomKind::SubClassOf(ClassExpression::Class(_), ClassExpression::Class(_))
+        ) {
+            continue;
+        }
         shapes.has_swrl |= matches!(k, AxiomKind::DlSafeRule(_));
         shapes.def_projection_candidates += usize::from(definition_projection::trigger(k));
         shapes.pure_complements += usize::from(bounds::complement::is_pure_complement_def(k));

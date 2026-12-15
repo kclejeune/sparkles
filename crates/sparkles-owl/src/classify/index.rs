@@ -7408,11 +7408,13 @@ impl Index {
             &mut storage,
             &tick,
         )?;
-        for (e, h) in ix.heads.iter().enumerate() {
-            if h.exist.len as usize >= SHARED_EXIST {
-                tick(h.exist.len as usize)?;
-                ix.exist_shared
-                    .insert(e as Ex, std::sync::Arc::from(h.exist.of(&ix.exist)));
+        if ix.exist.len() >= SHARED_EXIST {
+            for (e, h) in ix.heads.iter().enumerate() {
+                if h.exist.len as usize >= SHARED_EXIST {
+                    tick(h.exist.len as usize)?;
+                    ix.exist_shared
+                        .insert(e as Ex, std::sync::Arc::from(h.exist.of(&ix.exist)));
+                }
             }
         }
         ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads, &mut storage, &tick)?;

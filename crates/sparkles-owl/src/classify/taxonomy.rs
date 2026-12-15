@@ -1429,6 +1429,11 @@ fn sort_by_iri(mut v: Vec<(&Class, Ex)>, threads: usize) -> Vec<(&Class, Ex)> {
         v.sort_unstable_by(cmp);
         return v;
     }
+    // Declarations often introduce all class names in IRI order. In that
+    // case the parallel bucket pass would only copy the same sequence.
+    if v.is_sorted_by(|a, b| cmp(a, b).is_le()) {
+        return v;
+    }
     // splitters from an evenly spaced sample
     let step = (v.len() / (buckets * 32)).max(1);
     let mut sample: Vec<&str> = v.iter().step_by(step).map(|(c, _)| c.as_str()).collect();
@@ -2833,6 +2838,11 @@ mod tests {
         want.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         for threads in [1, 2, 3, 8, 64] {
             assert_eq!(sort_by_iri(v.clone(), threads), want, "{threads} threads");
+            assert_eq!(
+                sort_by_iri(want.clone(), threads),
+                want,
+                "{threads} threads"
+            );
         }
     }
 

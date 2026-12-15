@@ -8098,13 +8098,17 @@ impl<'a> Run<'a> {
         let inverse = matches!(head.node, Node::Forall(r,_) if self.ix.roles.inv(r).is_some()
             && !self.ix.horn.as_ref().is_some_and(|hi|hi.is(d,HornIx::UNFOLDED|HornIx::GLOBAL)));
         // a list the context will read from the index takes none of its own entries
-        let shares = !inverse && st.props.unheld() && self.ix.shared_exist(d).is_some();
+        let len = self.ix.exist_of(head).len();
+        let shares = len >= super::index::SHARED_EXIST
+            && !inverse
+            && st.props.unheld()
+            && self.ix.shared_exist(d).is_some();
         let extra = if shares {
             0
         } else {
-            self.ix.exist_of(head).len() + usize::from(inverse)
+            len + usize::from(inverse)
         };
-        let extend = st.props.spare() < extra;
+        let extend = extra != 0 && st.props.spare() < extra;
         if (grows || extend) && st.subs.contains(&d) {
             return (false, false);
         }
@@ -8529,7 +8533,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             }
             let exist = ix.exist_of(h);
             if !exist.is_empty() {
-                let shared = if st.props.unheld() {
+                let shared = if exist.len() >= super::index::SHARED_EXIST && st.props.unheld() {
                     ix.shared_exist(d)
                 } else {
                     None
