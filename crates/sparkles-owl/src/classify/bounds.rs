@@ -76,6 +76,9 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
+/// Maximum size of a module considered for an early full tableau.
+pub(super) const FULL_TABLEAU_CAP: usize = 3_500;
+
 pub(super) fn enabled(limits: &Limits) -> bool {
     limits.bounds
 }
@@ -5320,7 +5323,6 @@ fn classify_inner(
         return Ok(None);
     };
 
-    const FULL_TABLEAU_CAP: usize = 3500;
     const SMALL_OPEN: usize = 64;
     const EARLY_TABLEAU_MIN_AXIOMS: usize = 256;
     const EARLY_TABLEAU_WORK: usize = 24_000_000;
@@ -5337,6 +5339,9 @@ fn classify_inner(
         && limits.dl_work.is_none()
         && limits.dl_attempt_work.is_none()
         && limits.dl_attempt_width.is_none()
+        // A short list of choices is often settled by the first few
+        // Horn bounds. Avoid building a tableau for every ABox probe.
+        && triggers.len() > 4
         && rows.len() >= EARLY_TABLEAU_MIN_AXIOMS
         && individuals.len().saturating_mul(low_tax.nodes().len()) <= EARLY_TABLEAU_IND_PAIR_CAP
     {

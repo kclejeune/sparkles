@@ -5561,8 +5561,11 @@ mod tests {
             .classify(&rows, None, &proj_limits(1))
             .expect("projected classify");
         assert!(proj_out.complete, "projected must be complete");
+        // The projection's answer keeps its split answer. A certificate of the Horn
+        // bounds marks its saturation projected as well and keeps none.
         assert_eq!(
-            proj_sat.projected, expect_projected,
+            proj_sat.projected && proj_sat.split_answer.is_some(),
+            expect_projected,
             "unexpected projection activation"
         );
         assert_eq!(

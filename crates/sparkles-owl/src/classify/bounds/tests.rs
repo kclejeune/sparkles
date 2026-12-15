@@ -6422,3 +6422,26 @@ fn uncovered_bucket_needs_no_partition_grant() {
     assert_eq!(outside, [1, 2, 4, 5]);
     assert_eq!(meter.live(), vec_bytes(&inside) + vec_bytes(&outside));
 }
+
+#[test]
+fn wide_data_choices_prefer_a_horn_inconsistency_proof() {
+    let mut body = String::from(
+        r#"
+        DataPropertyRange(:p DataOneOf("a" "b" "c" "d" "e" "f" "g" "h"))
+        ClassAssertion(:A :x) ClassAssertion(:B :x) DisjointClasses(:A :B)"#,
+    );
+    for i in 0..=FULL_TABLEAU_CAP {
+        body.push_str(&format!(" Declaration(Class(:C{i}))"));
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut shapes = RouteShapes::default();
+    let limits = Limits {
+        bounds: true,
+        ..Limits::default()
+    };
+    interchangeable_scan(&rows, 0, &limits, &mut shapes).unwrap();
+    assert!(shapes.non_horn_weight >= PRE_DL_BOUNDS_NON_HORN);
+    let (out, _) = classify(&rows, &limits);
+    assert!(out.complete && !out.consistent && out.stats.bounds_certified);
+}

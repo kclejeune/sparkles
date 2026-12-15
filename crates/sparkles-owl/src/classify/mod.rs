@@ -922,11 +922,10 @@ pub struct Limits {
     pub dl_work: Option<usize>,
     /// Try the checked finite-model and ground-refutation solver on counted palettes.
     pub hybrid: bool,
-    /// After a run of Tier D fell back and left axioms out, try to settle the ontology
-    /// from Horn lower and upper bounds of it ([`Stats::bounds_certified`]). On by
-    /// default. False keeps the answer of the fallback, with the axioms it left out. The
-    /// classifier's own unit tests take false by default, since they read the answers of
-    /// the fallbacks.
+    /// Try to certify the answer with Horn lower and upper bounds
+    /// ([`Stats::bounds_certified`]). Eligible cold runs can try these before
+    /// Tier D. Runs that fall back with axioms left out can also try them.
+    /// Enabled by default except in unit tests that inspect the fallback.
     pub bounds: bool,
     /// the most conclusions, kept or redundant, that a run of Tier D without counting and
     /// without the rooted rules derives before it ends and the Horn rules answer, which
@@ -1337,7 +1336,8 @@ pub struct Stats {
     /// DL work in a projected run that did not supply the answer.
     pub abox_discarded_dl_work: usize,
     /// The complete runs of Horn bounds and of the module of the classes they left open
-    /// that the run started after Tier D fell back, 0 for a run that tried none.
+    /// that the run started before Tier D or after it fell back, 0 for a run that tried
+    /// none.
     pub bounds_runs: usize,
     /// The classes whose rows a run of Tier D on their module settled for the Horn
     /// bounds.
@@ -5423,7 +5423,9 @@ fn interchangeable<'a>(
     interchangeable_scan(axioms, held, limits, &mut RouteShapes::default())
 }
 
-const PRE_DL_BOUNDS_AXIOMS: usize = 512;
+// Tier D can exhaust its entire work budget even on small inputs. For
+// larger terminologies with only a few choices, one Tier D run often
+// costs less than repeated Horn saturations of the whole terminology.
 const PRE_DL_BOUNDS_NON_HORN: usize = 8;
 
 #[derive(Default, Clone, Copy)]
@@ -5437,7 +5439,7 @@ struct RouteShapes {
     has_swrl: bool,
     def_projection_candidates: usize,
     pure_complements: usize,
-    non_horn_triggers: usize,
+    non_horn_weight: usize,
 }
 
 fn may_be_non_horn(k: &AxiomKind) -> bool {
@@ -5508,18 +5510,25 @@ fn interchangeable_scan<'a>(
         shapes.pure_complements += usize::from(bounds::complement::is_pure_complement_def(k));
         if !limits.partial
             && !limits.el_only
-            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
-            && shapes.non_horn_triggers < PRE_DL_BOUNDS_NON_HORN
+            && bounds::enabled(limits)
+            && shapes.non_horn_weight < PRE_DL_BOUNDS_NON_HORN
             && may_be_non_horn(k)
             && !dl::is_horn_polled(k, &mut || {
                 horn_poll_steps += 1;
-                if horn_poll_steps.is_multiple_of(POLL_AXIOMS) {
+                if horn_poll_steps.is_multiple_of(32) {
                     poll(limits)?;
                 }
                 Ok(())
             })?
         {
-            shapes.non_horn_triggers += 1;
+            // A data enumeration can branch once per value on each use
+            // of the property. Count its alternatives when deciding whether
+            // to try the Horn lower bound before a rooted DL attempt.
+            let weight = match k {
+                AxiomKind::DataPropertyRange(_, DataRange::OneOf(values)) => values.len(),
+                _ => 1,
+            };
+            shapes.non_horn_weight += weight.min(PRE_DL_BOUNDS_NON_HORN);
         }
         shapes.island |= locality::trigger(k);
         shapes.named_assertions += usize::from(matches!(
@@ -10900,7 +10909,6 @@ impl Saturation {
             }
         }
         let eligible = !shapes.has_swrl
-            && axioms.len() >= PRE_DL_BOUNDS_AXIOMS
             && with_taxonomy
             && !limits.el_only
             && !limits.partial
@@ -10928,8 +10936,12 @@ impl Saturation {
             };
         // The general certificate tries pure complements first. Only enter
         // the standalone complement path if the general one will not run.
-        let tried_pre_bounds =
-            eligible && (early_split || shapes.non_horn_triggers >= PRE_DL_BOUNDS_NON_HORN);
+        let tried_pre_bounds = eligible
+            && (early_split
+                || shapes.non_horn_weight >= PRE_DL_BOUNDS_NON_HORN
+                || (shapes.non_horn_weight > 0
+                    && (axioms.len() <= bounds::FULL_TABLEAU_CAP
+                        || shapes.named_assertions >= 64)));
         // Large ontologies whose only non-Horn axioms are pure complement definitions
         // `D_i ≡ ¬E_i` beside a Horn, individual-free, nominal-free core settle directly
         // via dualized Horn classification and group-tested clash isolation, avoiding
@@ -11004,15 +11016,22 @@ impl Saturation {
             }
         }
         let mut bounds_effort = bounds::Effort::default();
+        let mut pre_bounds_mem_pressure = false;
         if tried_pre_bounds {
             let now = Instant::now();
+            let large_input = axioms.len() >= 1_000_000 && limits.horn_memory.is_none();
             let default_cap = call_peak.max(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING));
-            let default_cap = if early_split {
+            let default_cap = if early_split || large_input {
                 default_cap.max(HORN_MEMORY_CEILING.saturating_mul(2))
             } else {
                 default_cap
             };
             let bounded = Limits {
+                horn_memory: if large_input {
+                    Some(HORN_MEMORY_CEILING.saturating_mul(2))
+                } else {
+                    limits.horn_memory
+                },
                 deadline: limits
                     .deadline
                     .map(|d| now + d.saturating_duration_since(now) / 2),
@@ -11050,7 +11069,13 @@ impl Saturation {
                     stats.hybrid_evidence = hybrid_evidence;
                     return Ok((consistent, Some(tax), stats));
                 }
-                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => {
+                Ok(None) => {
+                    pre_bounds_mem_pressure = call_peak >= HORN_MEMORY_CEILING / 2;
+                    self.kept = None;
+                    self.reset_empty();
+                }
+                Err(Error::Memory { .. } | Error::Timeout) => {
+                    pre_bounds_mem_pressure = true;
                     self.kept = None;
                     self.reset_empty();
                 }
@@ -11293,6 +11318,7 @@ impl Saturation {
         // Tier D permits a larger Horn budget. Explicit limits and edits
         // retain their ordinary retry order.
         let retry_bounds = eligible
+            && (!tried_pre_bounds || pre_bounds_mem_pressure)
             && !self.reused
             && limits.max_memory.is_none()
             && limits.horn_memory.is_none()
