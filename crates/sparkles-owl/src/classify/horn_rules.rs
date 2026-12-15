@@ -2122,6 +2122,74 @@ impl Witnesses<'_> {
     }
 }
 
+/// Intersect each proof row with the sorted fillers once. Each bit names
+/// an earlier filler that implies this entry. Only live supporters count,
+/// since a later filler may have displaced one with an incomplete proof row.
+/// This preserves the pairwise algorithm's choice even on cycles.
+fn compact_fillers(
+    ix: &Index,
+    fs: &mut [Ex],
+    work: &mut usize,
+    out: &impl Sink,
+) -> Result<usize, ()> {
+    debug_assert!((8..=64).contains(&fs.len()));
+    let mut supporters = [0u64; 64];
+    let mut live = 0u64;
+    let mut nominal = 0u64;
+    let mut present = 0u64;
+    for &v in fs.iter() {
+        proof_step(work, out)?;
+        present |= 1u64 << (v % 64);
+    }
+    for (i, &v) in fs.iter().enumerate() {
+        proof_step(work, out)?;
+        let bit = 1u64 << i;
+        if v == TOP {
+            continue;
+        }
+        if matches!(ix.head(v).node, Node::Nominal(_)) {
+            nominal |= bit;
+        } else if supporters[i] & live != 0 || proves(out, TOP, v) {
+            continue;
+        }
+        let row = out.proven(v).unwrap_or_default();
+        let mut hit = |j: usize| {
+            if j < i {
+                live &= !(1u64 << j) | nominal;
+            } else {
+                supporters[j] |= bit;
+            }
+        };
+        if row.len() <= fs.len() * 2 {
+            for &e in row {
+                proof_step(work, out)?;
+                // The signature rejects misses only. Resolve all collisions.
+                if present & (1u64 << (e % 64)) != 0
+                    && let Ok(j) = fs.binary_search(&e)
+                {
+                    hit(j);
+                }
+            }
+        } else {
+            for (j, e) in fs.iter().enumerate() {
+                proof_step(work, out)?;
+                if row.binary_search(e).is_ok() {
+                    hit(j);
+                }
+            }
+        }
+        live |= bit;
+    }
+    let mut end = 0;
+    while live != 0 {
+        proof_step(work, out)?;
+        fs[end] = fs[live.trailing_zeros() as usize];
+        end += 1;
+        live &= live - 1;
+    }
+    Ok(end)
+}
+
 fn flush_r3<S: Sink, const DEFER: bool>(
     ix: &Index,
     st: &mut State,
@@ -2265,7 +2333,10 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                     }
                 }
             }
-            if end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some() {
+            let prune = end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some();
+            if prune && (8..=64).contains(&end) {
+                end = compact_fillers(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+            } else if prune {
                 let mut out_len = 0usize;
                 'antichain: for i in 0..end {
                     let v = fs[i];
@@ -5117,6 +5188,47 @@ mod tests {
         fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
             out.clear();
             super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    #[test]
+    fn compact_fillers_matches_pairwise_with_sparse_and_cyclic_proofs() {
+        struct Proofs(Vec<Vec<Ex>>);
+        impl Sink for Proofs {
+            fn me(&mut self, _: Concl) {
+                unreachable!()
+            }
+            fn send(&mut self, _: Ex, _: Concl) {
+                unreachable!()
+            }
+            fn core(&self, _: &Index, _: Ex, _: &mut Vec<Ex>) {
+                unreachable!()
+            }
+            fn proven(&self, e: Ex) -> Option<&[Ex]> {
+                Some(&self.0[e as usize])
+            }
+        }
+        let (ix, cs) = index(200);
+        let mut p = Proofs(vec![Vec::new(); 256]);
+        for (i, row) in p.0.iter_mut().enumerate() {
+            for &v in &cs {
+                if i.is_multiple_of(17) || (i + v as usize).is_multiple_of(13) {
+                    row.push(v);
+                }
+            }
+        }
+        p.0[TOP as usize] = vec![cs[1]];
+        for n in 8..=64 {
+            let mut fs: Vec<_> = cs.iter().step_by(3).take(n).copied().collect();
+            let mut want = Vec::new();
+            for &v in &fs {
+                if !proves(&p, TOP, v) && !want.iter().any(|&a| proves(&p, a, v)) {
+                    want.retain(|&a| !proves(&p, v, a));
+                    want.push(v);
+                }
+            }
+            let end = compact_fillers(&ix, &mut fs, &mut 0, &p).unwrap();
+            assert_eq!(&fs[..end], want);
         }
     }
 
