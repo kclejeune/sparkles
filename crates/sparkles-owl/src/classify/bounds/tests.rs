@@ -7285,3 +7285,12 @@ fn universal_union_choices_try_the_assigned_guard_before_global_picks() {
         assert!(!tax.is_subclass(&u, &class("HasB")));
     }
 }
+
+#[test]
+fn counted_refinement_keeps_the_second_pass_for_moved_unions() {
+    const LARGE: usize = 256 << 20;
+    assert!(single_counted_refinement(true, false, LARGE));
+    assert!(!single_counted_refinement(true, false, LARGE - 1));
+    assert!(!single_counted_refinement(false, false, LARGE));
+    assert!(!single_counted_refinement(true, true, LARGE));
+}

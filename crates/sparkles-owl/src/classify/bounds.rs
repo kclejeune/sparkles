@@ -5265,6 +5265,14 @@ pub(super) fn classify(
     result
 }
 
+/// Additional lower lemmas are optional. For a large counted bound
+/// start checking the upper certificate after one refinement. A union
+/// moved out of an existential can still expose new common fillers on
+/// the next round, so keep iterating in that case.
+fn single_counted_refinement(counted: bool, moved_unions: bool, lower_bytes: usize) -> bool {
+    counted && !moved_unions && lower_bytes >= 256 << 20
+}
+
 fn prefer_universal_profiles(choices: usize, triggers: usize) -> bool {
     choices >= 1024 && choices >= triggers.div_ceil(2)
 }
@@ -6356,7 +6364,16 @@ fn classify_inner(
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
     let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
-    let refinements = if prefer_profiles { 1 } else { ROUNDS };
+    let refinements = if prefer_profiles
+        || (allow_tableau
+            && large_ontology
+            && core.is_none()
+            && single_counted_refinement(counted_pair, refined_unions, lower_bytes.get()))
+    {
+        1
+    } else {
+        ROUNDS
+    };
     for round in 0..refinements {
         if open.is_empty() && !apart {
             break;
