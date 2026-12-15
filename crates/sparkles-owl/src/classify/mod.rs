@@ -10716,39 +10716,63 @@ impl Saturation {
         }
         drop(previous);
 
-        if !shapes.has_swrl
+        let bounds_eligible = |sat: &Self, cold: bool| {
+            !shapes.has_swrl
+                && with_taxonomy
+                && !limits.el_only
+                && !limits.partial
+                && limits.rooted()
+                && limits.counting()
+                && bounds::enabled(limits)
+                && cold
+                && !sat.reused
+                && !sat.incremental_intent
+                && sat.partial.is_none()
+                && limits.dl_work.is_none()
+                && limits.dl_attempt_work.is_none()
+                && limits.dl_attempt_width.is_none()
+        };
+        let use_cover = !shapes.has_swrl
             && with_taxonomy
             && shapes.covers
             && !limits.el_only
             && !limits.partial
             && limits.counting()
-            && limits.rooted()
-        {
-            match finite_cover::classify(
-                self,
-                axioms,
-                held_bytes,
-                limits,
-                &admitted,
-                &mut call_peak,
-            ) {
+            && limits.rooted();
+        // A finite cover can require a full classification per member
+        // before a residual pair forces a module proof. Give the early
+        // bounds pass first choice on large, branching cold inputs.
+        let defer_cover = use_cover
+            && axioms.len() >= 16_384
+            && shapes.non_horn_weight >= PRE_DL_BOUNDS_NON_HORN
+            && self.index.is_none()
+            && bounds_eligible(self, changes.is_none());
+        let try_cover = |sat: &mut Self, peak: &mut usize, changes: &mut Option<Changes<'_>>| {
+            match finite_cover::classify(sat, axioms, held_bytes, limits, &admitted, peak) {
                 Ok(Some((tax, mut stats))) => {
                     stats.locality_work = locality_work;
                     stats.locality_discarded_dl_work = module_dl_work;
-                    return Ok((true, Some(tax), stats));
+                    Ok(Some((true, Some(tax), stats)))
                 }
                 Ok(None) | Err(Error::Memory { .. }) => {
-                    if self.reduced {
-                        self.reset_empty();
-                        self.dirty = true;
-                        changes = None;
+                    if sat.reduced {
+                        sat.reset_empty();
+                        sat.dirty = true;
+                        *changes = None;
                     }
+                    Ok(None)
                 }
                 Err(e) => {
-                    self.invalidate_for_error();
-                    return Err(e);
+                    sat.invalidate_for_error();
+                    Err(e)
                 }
             }
+        };
+        if use_cover
+            && !defer_cover
+            && let Some(answer) = try_cover(self, &mut call_peak, &mut changes)?
+        {
+            return Ok(answer);
         }
         // A flat ABox with an enumeration and complement definitions may
         // admit simultaneous finite countermodels before rooted saturation.
@@ -10942,20 +10966,7 @@ impl Saturation {
                 }
             }
         }
-        let eligible = !shapes.has_swrl
-            && with_taxonomy
-            && !limits.el_only
-            && !limits.partial
-            && limits.rooted()
-            && limits.counting()
-            && bounds::enabled(limits)
-            && changes.is_none()
-            && !self.reused
-            && !self.incremental_intent
-            && self.partial.is_none()
-            && limits.dl_work.is_none()
-            && limits.dl_attempt_work.is_none()
-            && limits.dl_attempt_width.is_none();
+        let eligible = bounds_eligible(self, changes.is_none());
         // A cold split proof can reuse space released by its own completed
         // lower bound. Keep the caller's explicit memory and work limits.
         let early_split = eligible
@@ -11118,6 +11129,9 @@ impl Saturation {
                     return Err(e);
                 }
             }
+        }
+        if defer_cover && let Some(answer) = try_cover(self, &mut call_peak, &mut changes)? {
+            return Ok(answer);
         }
         if eligible
             && !tried_pre_bounds

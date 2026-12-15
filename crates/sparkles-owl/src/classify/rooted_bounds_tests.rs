@@ -892,3 +892,26 @@ fn finite_cover_guards_reject_unliftable_roles_and_recursive_definitions() {
         assert!(!finite_cover::eligible_for_test(&refs), "{extra}");
     }
 }
+
+#[test]
+fn large_named_covers_try_bounds_before_classifying_each_member() {
+    let rows = axioms(&format!(
+        "{FINITE_COVER}
+         EquivalentClasses(:W ObjectUnionOf(:J :K))
+         EquivalentClasses(:Z ObjectUnionOf(:L :M))"
+    ));
+    let mut refs: Vec<_> = rows.iter().map(|a| &a.kind).collect();
+    let padding = axioms("SubClassOf(:Pad :End)");
+    refs.resize(16_384, &padding[0].kind);
+    assert!(finite_cover::eligible_for_test(&refs));
+    let limits = Limits {
+        threads: 1,
+        bounds: true,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    let out = sat.classify(&refs, None, &limits).unwrap();
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(!out.taxonomy.is_subclass(&class("X"), &class("E")));
+    assert!(out.taxonomy.is_subclass(&class("Counted"), &class("Reach")));
+}
