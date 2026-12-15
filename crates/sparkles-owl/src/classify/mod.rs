@@ -5525,11 +5525,25 @@ fn interchangeable_scan<'a>(
                 Ok(())
             })?
         {
-            // A data enumeration can branch once per value on each use
-            // of the property. Count its alternatives when deciding whether
-            // to try the Horn lower bound before a rooted DL attempt.
+            // A data enumeration or top-level class union can branch once per
+            // alternative on each use. Count its alternatives when deciding
+            // whether to try the Horn lower bound before a rooted DL attempt.
             let weight = match k {
                 AxiomKind::DataPropertyRange(_, DataRange::OneOf(values)) => values.len(),
+                AxiomKind::SubClassOf(_, ClassExpression::ObjectUnionOf(cs))
+                | AxiomKind::ObjectPropertyDomain(_, ClassExpression::ObjectUnionOf(cs))
+                | AxiomKind::ObjectPropertyRange(_, ClassExpression::ObjectUnionOf(cs)) => {
+                    cs.len().max(1)
+                }
+                AxiomKind::EquivalentClasses(es) if es.len() == 2 => es
+                    .iter()
+                    .filter_map(|e| match e {
+                        ClassExpression::ObjectUnionOf(cs) => Some(cs.len()),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(1)
+                    .max(1),
                 _ => 1,
             };
             shapes.non_horn_weight += weight.min(PRE_DL_BOUNDS_NON_HORN);

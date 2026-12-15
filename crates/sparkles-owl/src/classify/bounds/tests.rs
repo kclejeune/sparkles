@@ -6527,6 +6527,29 @@ fn wide_data_choices_prefer_a_horn_inconsistency_proof() {
     assert!(out.complete && !out.consistent && out.stats.bounds_certified);
 }
 
+#[test]
+fn union_definitions_weight_pre_bounds() {
+    let mut body = String::from(
+        r#"
+        EquivalentClasses(:U0 ObjectUnionOf(:A0 :B0))
+        EquivalentClasses(:U1 ObjectUnionOf(:A1 :B1))
+        EquivalentClasses(:U2 ObjectUnionOf(:A2 :B2))
+        EquivalentClasses(:U3 ObjectUnionOf(:A3 :B3))"#,
+    );
+    for i in 0..=FULL_TABLEAU_CAP {
+        body.push_str(&format!(" Declaration(Class(:C{i}))"));
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut shapes = RouteShapes::default();
+    let limits = Limits {
+        bounds: true,
+        ..Limits::default()
+    };
+    interchangeable_scan(&rows, 0, &limits, &mut shapes).unwrap();
+    assert!(shapes.non_horn_weight >= PRE_DL_BOUNDS_NON_HORN);
+}
+
 /// A large ontology in which a person is male or female, one individual is known to be
 /// each, and the rest are only known to be persons. No pick holds for every element, and
 /// a guarded bound leaves each person the type of its pick.
