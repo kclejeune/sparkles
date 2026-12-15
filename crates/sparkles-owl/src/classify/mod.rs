@@ -5444,6 +5444,7 @@ struct RouteShapes {
     def_projection_candidates: usize,
     pure_complements: usize,
     non_horn_weight: usize,
+    same_individuals: usize,
 }
 
 fn may_be_non_horn(k: &AxiomKind) -> bool {
@@ -5553,6 +5554,7 @@ fn interchangeable_scan<'a>(
             k,
             AxiomKind::ClassAssertion(ClassExpression::Class(_), Individual::Named(_))
         ));
+        shapes.same_individuals += usize::from(matches!(k, AxiomKind::SameIndividual(_)));
         shapes.individual_choice |= individuals::trigger(k);
         shapes.palette |= matches!(k, AxiomKind::ObjectPropertyRange(_, ClassExpression::ObjectOneOf(ns)) if ns.len() >= 2)
             || matches!(k, AxiomKind::EquivalentClasses(es) if es.len()==2 && matches!(es.last(),Some(ClassExpression::ObjectOneOf(ns)) if ns.len()>=2));
@@ -11098,6 +11100,43 @@ impl Saturation {
                     self.kept = None;
                     self.reset_empty();
                 }
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
+        if eligible
+            && !tried_pre_bounds
+            && shapes.non_horn_weight == 0
+            && shapes.same_individuals >= 256
+            && self.index.is_none()
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = bounds::aliases::classify_horn(self, axioms, &session, 256);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((consistent, tax, mut stats))) => {
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.peak_memory = stats.peak_memory.max(call_peak);
+                    stats.shape_runs = shape_effort.runs;
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    stats.abox_work = abox_effort.planning;
+                    stats.abox_discarded_dl_work = abox_effort.discarded;
+                    stats.hybrid_work = hybrid_work;
+                    stats.hybrid_evidence = hybrid_evidence;
+                    return Ok((consistent, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. } | Error::Timeout) => (),
                 Err(e) => {
                     self.invalidate_for_error();
                     return Err(e);

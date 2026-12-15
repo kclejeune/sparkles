@@ -11105,7 +11105,7 @@ fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
     rows.has(na as u32, nb as u32)
 }
 
-mod aliases;
+pub(super) mod aliases;
 pub(super) mod complement;
 mod covered;
 
