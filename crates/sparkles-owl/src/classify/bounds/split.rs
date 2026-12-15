@@ -3931,29 +3931,46 @@ pub(super) fn plain<'a>(
         )?;
     }
     let mut aligned = vec![false; slot_count * slot_count];
-    for (a, one) in slots.list.iter().enumerate() {
-        for (b, other) in slots.list.iter().enumerate() {
-            if a == b || one.property != other.property {
+    // The node of each slot's filler and the first slot over its property are read once.
+    // The pairs below ask for them a number of times cubic in the slots of one property,
+    // and each answer was a search of the taxonomy's names or a comparison of two
+    // property expressions.
+    let mut slot_scratch = Held::new(s.meter);
+    slot_scratch.grow(
+        slot_count * (size_of::<Option<u32>>() + size_of::<u32>()),
+        s,
+    )?;
+    let mut fillers: Vec<Option<u32>> = Vec::with_capacity(slot_count);
+    let mut leaders: Vec<u32> = Vec::with_capacity(slot_count);
+    for (a, slot) in slots.list.iter().enumerate() {
+        fillers.push(node(&slot.filler).map(|x| x as u32));
+        let leader = (0..a)
+            .find(|&b| leaders[b] as usize == b && slots.list[b].property == slot.property)
+            .unwrap_or(a);
+        leaders.push(leader as u32);
+    }
+    for a in 0..slot_count {
+        for b in 0..slot_count {
+            if a == b || leaders[a] != leaders[b] {
                 continue;
             }
             if !s.spend(1)? {
                 return Ok(None);
             }
-            let (Some(x), Some(y)) = (node(&one.filler), node(&other.filler)) else {
+            let (Some(x), Some(y)) = (fillers[a], fillers[b]) else {
                 continue;
             };
             // the fillers are one above the other, or both below the filler of a third
             // slot over the property, whose two successors are theirs
-            let (x, y) = (x as u32, y as u32);
             aligned[a * slot_count + b] = rows.has(x, y)
                 || rows.has(y, x)
-                || slots.list.iter().any(|third| {
-                    third.property == one.property
-                        && node(&third.filler)
-                            .is_some_and(|z| rows.has(x, z as u32) && rows.has(y, z as u32))
+                || (0..slot_count).any(|third| {
+                    leaders[third] == leaders[a]
+                        && fillers[third].is_some_and(|z| rows.has(x, z) && rows.has(y, z))
                 });
         }
     }
+    drop((fillers, leaders, slot_scratch));
     Ok(Some(Plain {
         passive: Vec::new(),
         tax,
@@ -4914,20 +4931,37 @@ pub(super) fn counts(
     }
     let bottom = closed.bottom as usize;
     let node = |k: &Class| tax.node_of(k).filter(|&x| x != bottom);
+    // The node of each at-most filler, read once for all the at-least restrictions it
+    // is paired with. A refusal of the list's bytes leaves each pair its own search.
+    let bytes = most.len() * size_of::<Option<u32>>();
+    let most_nodes = if !least.is_empty() && s.meter.grow(bytes) {
+        let held = Held::from_bytes(s.meter, bytes);
+        let nodes: Vec<Option<u32>> = most
+            .iter()
+            .map(|(_, _, _, f)| node(f).map(|y| y as u32))
+            .collect();
+        Some((nodes, held))
+    } else {
+        None
+    };
     for (h1, n, p, a) in &least {
         let Some(x) = node(a) else { continue };
         if a.as_str() == crate::vocab::OWL_THING {
             continue;
         }
-        for (h2, m, q, f) in &most {
+        for (j, (h2, m, q, f)) in most.iter().enumerate() {
             if !s.spend(1)? {
                 return Ok(None);
             }
             if n != m || p != q || a == f {
                 continue;
             }
-            let above = f.as_str() == crate::vocab::OWL_THING
-                || node(f).is_some_and(|y| closed.has(x as u32, y as u32));
+            let y = match &most_nodes {
+                Some((nodes, _)) => nodes[j],
+                None => node(f).map(|y| y as u32),
+            };
+            let above =
+                f.as_str() == crate::vocab::OWL_THING || y.is_some_and(|y| closed.has(x as u32, y));
             if !above {
                 continue;
             }
@@ -5077,6 +5111,136 @@ mod leaf_tests {
         assert_eq!(refused.live(), 0);
         assert!(matches!(check(&meter, &cancel, 31), Err(Error::Cancelled)));
         assert!(!check(&meter, &limits, ROW_WORK).unwrap());
+    }
+
+    #[test]
+    fn slot_alignment_reads_each_filler_once_and_keeps_the_pairwise_answer() {
+        // Slots over two properties. Over `p`, `F1` is below `F2`, `F3` and `F4` are both
+        // below the filler `F0` of a third slot, and `F5` is beside them all. `F1` and
+        // `F4` are also fillers over `q`, where no third slot joins them.
+        let axioms = ontology(
+            "SubClassOf(:H0 ObjectMaxCardinality(2 :p :F0))
+             SubClassOf(:H1 ObjectMaxCardinality(2 :p :F1))
+             SubClassOf(:H2 ObjectMaxCardinality(3 :p :F2))
+             SubClassOf(:H3 ObjectMaxCardinality(2 :p :F3))
+             SubClassOf(:H4 ObjectMaxCardinality(2 :p :F4))
+             SubClassOf(:H5 ObjectMaxCardinality(2 :p :F5))
+             SubClassOf(:H6 ObjectMaxCardinality(2 :q :F1))
+             SubClassOf(:H7 ObjectMaxCardinality(2 :q :F4))
+             SubClassOf(:F1 :F2)
+             SubClassOf(:F3 :F0)
+             SubClassOf(:F4 :F0)",
+        );
+        let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&refs, &s).unwrap().unwrap();
+        let n = slots.list.len();
+        assert_eq!(n, 8);
+        let work = s.work.get();
+        let p = plain(
+            &slots,
+            &[],
+            &refs,
+            refs.len(),
+            &[],
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        // the definition, with a search of the taxonomy for every filler it reads
+        let node = |k: &Class| {
+            tax.node_of(k)
+                .filter(|&x| x != rows.bottom as usize)
+                .map(|x| x as u32)
+        };
+        let mut seen = [0usize; 2];
+        let mut same_property = 0;
+        for (a, one) in slots.list.iter().enumerate() {
+            for (b, other) in slots.list.iter().enumerate() {
+                let related = a != b && one.property == other.property;
+                same_property += usize::from(related);
+                let want = related
+                    && match (node(&one.filler), node(&other.filler)) {
+                        (Some(x), Some(y)) => {
+                            rows.has(x, y)
+                                || rows.has(y, x)
+                                || slots.list.iter().any(|third| {
+                                    third.property == one.property
+                                        && node(&third.filler)
+                                            .is_some_and(|z| rows.has(x, z) && rows.has(y, z))
+                                })
+                        }
+                        _ => false,
+                    };
+                assert_eq!(p.aligned[a * n + b], want, "slots {a} and {b}");
+                seen[usize::from(want)] += usize::from(related);
+            }
+        }
+        // six slots over `p` and two over `q`, of which some pairs align and some do not
+        assert_eq!(same_property, 6 * 5 + 2);
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+        let name = |f: &str, prop: &str| {
+            slots
+                .list
+                .iter()
+                .position(|slot| {
+                    slot.filler == class(f)
+                        && slot.property
+                            == ObjectPropertyExpression::Property(ObjectProperty::new(format!(
+                                "urn:bounds:{prop}"
+                            )))
+                })
+                .unwrap_or_else(|| panic!("the slot of {f} over {prop}"))
+        };
+        let aligned = |a: usize, b: usize| p.aligned[a * n + b];
+        assert!(aligned(name("F1", "p"), name("F2", "p")));
+        assert!(
+            aligned(name("F3", "p"), name("F4", "p")),
+            "below a third slot"
+        );
+        assert!(!aligned(name("F1", "p"), name("F5", "p")));
+        assert!(
+            !aligned(name("F1", "q"), name("F4", "q")),
+            "the third slot is over p"
+        );
+        assert!(!aligned(name("F1", "p"), name("F1", "q")));
+        // each pair of slots over one property costs a step, as it did
+        assert!(s.work.get() - work >= same_property);
+        let gate = |_: usize| false;
+        let refused = Meter::new(Some(&gate));
+        let scratch = Scratch {
+            meter: &refused,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        assert!(matches!(
+            plain(
+                &slots,
+                &[],
+                &refs,
+                refs.len(),
+                &[],
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &scratch
+            ),
+            Err(Error::Memory { .. })
+        ));
+        assert_eq!(refused.live(), 0);
     }
 
     #[test]
