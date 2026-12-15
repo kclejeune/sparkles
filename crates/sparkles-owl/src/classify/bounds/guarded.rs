@@ -5788,9 +5788,10 @@ impl Picks<'_> {
             if d == NONE {
                 continue;
             }
-            // `rows.above` is transitively closed: if `d` is already marked in `above`,
-            // every superclass of `d` (and, when `follow` is active, every refutation of
-            // `d`) was already marked when `d` was first visited.
+            // Even if `d` was marked only as an ancestor of a pick, transitive
+            // closure already marked its superclasses. We follow the pick's
+            // profile only. Missing a refutation filtered from that profile
+            // can change later picks, but each still strengthens its clause.
             if above[d as usize / 64] >> (d % 64) & 1 == 1 {
                 continue;
             }

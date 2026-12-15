@@ -6619,6 +6619,15 @@ fn an_enumeration_of_different_members_refutes_every_plain_upper_bound() {
             work: Cell::new(0),
         };
         let answer = enumeration_refutes_plain(&rows, &triggers, &s);
+        if answer.is_ok() {
+            let work = s.work.get();
+            assert!(work > 0);
+            s.work.set(ROW_WORK - work + 1);
+            assert!(matches!(
+                enumeration_refutes_plain(&rows, &triggers, &s),
+                Err(ScanStop::Over)
+            ));
+        }
         assert_eq!(meter.mark(), 0, "the scan keeps nothing");
         answer
     };
@@ -6652,6 +6661,19 @@ fn an_enumeration_of_different_members_refutes_every_plain_upper_bound() {
         )
         .unwrap()
     );
+    // A member of the same enumeration in another row is no conflict.
+    let separate = format!(
+        "{lights} EquivalentClasses(:Sign ObjectOneOf(:stop :go))
+         DifferentIndividuals(:red :stop) DifferentIndividuals(:green :go)"
+    );
+    assert!(!refuted(&separate, &limits).unwrap());
+    assert!(
+        refuted(
+            &format!("{separate} DifferentIndividuals(:go :red :stop)"),
+            &limits
+        )
+        .unwrap()
+    );
     // an inclusion alone puts no member in the class
     assert!(
         !refuted(
@@ -6669,7 +6691,7 @@ fn an_enumeration_of_different_members_refutes_every_plain_upper_bound() {
             &format!("{lights} DifferentIndividuals(:amber :green)"),
             &cancelled
         ),
-        Err(Error::Cancelled)
+        Err(ScanStop::Caller(Error::Cancelled))
     ));
 }
 

@@ -4958,22 +4958,24 @@ fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
 /// member equal to `ai`. When some axiom states two of the members different, no pick is
 /// consistent. Such an ontology takes the bounds that pick by profile, and a plain
 /// bound's run would prove nothing.
-fn enumeration_refutes_plain(rows: &[&K], triggers: &[&K], s: &Scratch<'_>) -> Result<bool, Error> {
-    let mut scan = TerminologyScan {
-        limits: s.limits,
-        steps: 0,
-    };
+fn enumeration_refutes_plain(
+    rows: &[&K],
+    triggers: &[&K],
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    poll(s.limits)?;
     let mut held = Held::new(s.meter);
     // each member of such an enumeration with the place of its enumeration
     let mut member: FxHashMap<&NamedIndividual, Option<usize>> = FxHashMap::default();
-    let mut enumerations = 0usize;
+    // One stamp per enumeration. A row index cannot equal the unused stamp.
+    let mut seen = Vec::new();
     for &ax in triggers {
-        scan.step()?;
+        s.scan_step()?;
         let K::EquivalentClasses(cs) = ax else {
             continue;
         };
         for c in cs.iter() {
-            scan.step()?;
+            s.scan_step()?;
             let C::ObjectOneOf(members) = c else {
                 continue;
             };
@@ -4981,37 +4983,35 @@ fn enumeration_refutes_plain(rows: &[&K], triggers: &[&K], s: &Scratch<'_>) -> R
                 continue;
             }
             for i in members.iter() {
-                scan.step()?;
+                s.scan_step()?;
                 if let Individual::Named(name) = i {
                     // a member of two enumerations counts for the first
                     let slot = held.map_entry(&mut member, name, s)?;
                     if slot.is_none() {
-                        *slot = Some(enumerations);
+                        *slot = Some(seen.len());
                     }
                 }
             }
-            enumerations += 1;
+            held.push_vec(&mut seen, usize::MAX, s)?;
         }
     }
     if member.is_empty() {
         return Ok(false);
     }
-    let mut seen: Vec<usize> = Vec::new();
-    for &ax in rows {
-        scan.step()?;
+    for (row, &ax) in rows.iter().enumerate() {
+        s.scan_step()?;
         let K::DifferentIndividuals(names) = ax else {
             continue;
         };
-        seen.clear();
         for i in names.iter() {
-            scan.step()?;
+            s.scan_step()?;
             if let Individual::Named(name) = i
                 && let Some(&Some(e)) = member.get(name)
             {
-                if seen.contains(&e) {
+                if seen[e] == row {
                     return Ok(true);
                 }
-                held.push_vec(&mut seen, e, s)?;
+                seen[e] = row;
             }
         }
     }
@@ -5139,11 +5139,10 @@ fn classify_inner(
         spent: &s.work,
         total: &mut effort.row_work,
     };
-    let beside = |meter: &Meter<'_>| {
-        retained
-            .saturating_sub(session.held)
-            .saturating_add(meter.mark())
-    };
+    // Component runs add session.held themselves. Retention decisions need
+    // the full live total, including the enclosing classification.
+    let live_bytes = |meter: &Meter<'_>| retained.saturating_add(meter.mark());
+    let beside = |meter: &Meter<'_>| live_bytes(meter).saturating_sub(session.held);
 
     #[cfg(test)]
     if assigned_only && tests::EXHAUST_ASSIGNED.replace(false) {
@@ -5539,9 +5538,10 @@ fn classify_inner(
         return finish(sat, answer, consistent, tax, stats, with);
     }
 
-    // The probe axioms conservatively extend the core. Every class
-    // above all disjuncts in its certified taxonomy is therefore a
-    // sound weakening here too. Unknown proxy names contribute nothing.
+    // Probe axioms conservatively extend the core. A source block may
+    // contain only a bottom-locality module, but every full-core model
+    // satisfies that module and the common supers used here. The module
+    // preserves the requested source rows. Unknown proxies add nothing.
     let initial = if let Some(tax) = core {
         let Some(closed) = closure(tax, false, &s)? else {
             return Ok(None);
@@ -5705,7 +5705,7 @@ fn classify_inner(
         limits.charge.is_none()
             && bytes <= KEEP_LOW_MAX_BYTES
             && limits.max_memory.is_none_or(|m| {
-                m >= 256 * 1024 * 1024 && beside(meter).saturating_add(bytes) <= m / 4
+                m >= 256 * 1024 * 1024 && live_bytes(meter).saturating_add(bytes) <= m / 4
             })
     };
     s.grow(low_tax.estimated_bytes())?;
@@ -5726,7 +5726,8 @@ fn classify_inner(
     };
 
     let first_closure_bytes = meter.mark() - before_closure;
-    if !refined_unions
+    if subset.is_none()
+        && !refined_unions
         // Both Horn directions must have survived variant's filtering.
         && lower.len() == triggers.len().saturating_mul(2)
         && individuals.is_empty()
@@ -5904,7 +5905,9 @@ fn classify_inner(
         && role_choices >= 64
         && role_choices >= triggers.len().div_ceil(2);
     let mut picks = usize::from(
-        !skip_plain_uppers && !prefer_profiles && !enumeration_refutes_plain(rows, &triggers, &s)?,
+        !skip_plain_uppers
+            && !prefer_profiles
+            && !ScanStop::finish(enumeration_refutes_plain(rows, &triggers, &s))?.unwrap_or(false),
     );
     let mut pick = 0;
     let mut plain_consec_rejected = 0usize;
@@ -6083,7 +6086,7 @@ fn classify_inner(
             return Ok(None);
         };
         // A refined lower bound may already be the final answer. Its
-        // live state is charged in beside(), including while trying a
+        // live state is charged to the meter, including while trying a
         // split. Leave at least three quarters of the budget for those
         // attempts and avoid changing the schedule of bounded callers.
         let retain_refined = limits.charge.is_none()
@@ -6095,7 +6098,7 @@ fn classify_inner(
             && limits.horn_memory.is_none()
             && next.held.bytes <= 768 << 20
             && limits.max_memory.is_some_and(|m| {
-                m >= super::HORN_MEMORY_CEILING.saturating_mul(2) && beside(&meter) <= m / 4
+                m >= super::HORN_MEMORY_CEILING.saturating_mul(2) && live_bytes(&meter) <= m / 4
             });
         saved_low = if retain_refined || can_keep_low(next.held.bytes, &meter) {
             Some((next, stats, with))

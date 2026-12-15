@@ -4,7 +4,8 @@
 //! Each pass gets its own mutable name and expression indexes. It builds
 //! the rule tables after adding the pass-specific axioms.
 use super::*;
-use crate::classify::{Error, Limits, normalize_admitted, numeric, poll};
+use crate::classify::dl_clause::{hash_table_bytes, hash_table_grow_bound};
+use crate::classify::{Error, Limits, poll, retained_norm::push_peak, vec_bytes};
 use std::sync::Arc;
 
 pub(in crate::classify) struct Base {
@@ -13,29 +14,117 @@ pub(in crate::classify) struct Base {
     pub(in crate::classify) len: usize,
 }
 
-fn simple(c: &ClassExpression) -> bool {
-    use ClassExpression as C;
-    matches!(c, C::Class(_))
-        || matches!(c, C::ObjectSomeValuesFrom(ObjectPropertyExpression::Property(_), f)
-            if matches!(f.as_ref(), C::Class(_)))
+/// Count every occurrence as new, including repeated names within a row.
+/// Each role occurrence can also create one existential. Classes and
+/// nominals have dense ids because this prefix never interns a bare id.
+#[derive(Default)]
+struct Growth {
+    classes: usize,
+    individuals: usize,
+    roles: usize,
+    iris: usize,
+    declarations: usize,
+    subs: usize,
 }
 
-fn reusable(k: &AxiomKind) -> bool {
-    use AxiomKind as K;
-    match k {
-        K::Declaration(Entity::Class(_)) => true,
-        K::SubClassOf(a, b) => simple(a) && simple(b),
-        K::ClassAssertion(c, Individual::Named(_)) => simple(c),
-        K::ObjectPropertyAssertion(
-            ObjectPropertyExpression::Property(_),
-            Individual::Named(_),
-            Individual::Named(_),
-        ) => true,
-        _ => false,
+impl Growth {
+    fn simple(&mut self, c: &ClassExpression) -> Option<()> {
+        use ClassExpression as C;
+        let class = match c {
+            C::ObjectSomeValuesFrom(ObjectPropertyExpression::Property(p), f) => {
+                self.roles += 1;
+                self.iris = self.iris.saturating_add(p.as_str().len());
+                f.as_ref()
+            }
+            _ => c,
+        };
+        let C::Class(c) = class else { return None };
+        self.classes += 1;
+        self.iris = self.iris.saturating_add(c.as_str().len());
+        Some(())
+    }
+
+    fn reusable(k: &AxiomKind) -> Option<Self> {
+        use AxiomKind as K;
+        let mut g = Self::default();
+        match k {
+            K::Declaration(Entity::Class(c)) => {
+                g.declarations = 1;
+                g.classes = 1;
+                g.iris = c.as_str().len();
+            }
+            K::SubClassOf(a, b) => {
+                g.simple(a)?;
+                g.simple(b)?;
+            }
+            K::ClassAssertion(c, Individual::Named(i)) => {
+                g.simple(c)?;
+                g.individuals = 1;
+                g.iris = g.iris.saturating_add(i.as_str().len());
+            }
+            K::ObjectPropertyAssertion(
+                ObjectPropertyExpression::Property(p),
+                Individual::Named(a),
+                Individual::Named(b),
+            ) => {
+                g.roles = 1;
+                g.individuals = 2;
+                g.iris = p
+                    .as_str()
+                    .len()
+                    .saturating_add(a.as_str().len())
+                    .saturating_add(b.as_str().len());
+            }
+            _ => return None,
+        }
+        g.subs = 1 - g.declarations;
+        Some(g)
     }
 }
 
 impl Base {
+    /// The prefix owns only these buffers. Include old and new allocations
+    /// together on resize, even when the second insertion causes the resize.
+    /// No entry is removed, so the hash tables have no tombstones.
+    fn peak(&self, g: Growth) -> usize {
+        fn vector<T>(v: &Vec<T>, add: usize) -> usize {
+            vec_bytes(v).max(push_peak(v.len(), v.capacity(), add, size_of::<T>()))
+        }
+        fn table<T>(len: usize, cap: usize, add: usize) -> usize {
+            hash_table_bytes(cap, size_of::<T>()).saturating_add(
+                hash_table_grow_bound(len, cap, add, size_of::<T>()).unwrap_or(usize::MAX),
+            )
+        }
+        fn names<T>(n: &Names<T>, add: usize) -> usize {
+            n.name_bytes
+                .saturating_add(16 * add)
+                .saturating_add(vector(&n.items, add))
+                .saturating_add(vector(&n.hashes, add))
+                .saturating_add(table::<u32>(n.table.len(), n.table.capacity(), add))
+        }
+        let it = &self.it;
+        [
+            size_of::<Self>() + 64,
+            g.iris,
+            names(&it.classes, g.classes),
+            vector(&it.met, g.classes),
+            vector(&it.class_nodes, g.classes),
+            names(&it.individuals, g.individuals),
+            vector(&it.met_individuals, g.individuals),
+            vector(&it.individual_nodes, g.individuals),
+            it.role_name_bytes,
+            vector(&it.roles, g.roles),
+            table::<Role>(it.role_ids.len(), it.role_ids.capacity(), g.roles),
+            vector(&it.nodes, g.classes + g.individuals + g.roles),
+            table::<(Node, Ex)>(it.map.len(), it.map.capacity(), g.roles),
+            vector(&self.ax.subs, g.subs),
+            vector(&self.ax.classes, g.declarations),
+            vector(&self.ax.individuals, g.individuals),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     /// The caller has reserved the whole allowance while building the
     /// prefix. A failed attempt leaves the input order unchanged.
     pub(in crate::classify) fn prepare(
@@ -43,41 +132,37 @@ impl Base {
         allowance: usize,
         limits: &Limits,
     ) -> Result<Option<Arc<Self>>, Error> {
-        let local = Limits {
-            max_memory: Some(allowance),
-            ..limits.clone()
+        if allowance < size_of::<Self>() + 64 + Interner::EMPTY_INIT_BYTES {
+            return Ok(None);
+        }
+        let mut made = Self {
+            it: Interner::new(),
+            ax: Axioms::default(),
+            len: 0,
         };
-        let mut it = Interner::new();
-        let budget = numeric::Budget::new(&local, std::mem::size_of::<Self>() + 64, None);
-        it.ranges.begin(budget.clone());
-        let mut ax = Axioms::default();
-        let mut sets = 0;
-        let mut len = 0;
         for (i, &row) in rows.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 poll(limits)?;
             }
-            if reusable(row) {
-                if normalize_admitted(row, &mut it, &mut ax, &mut sets, &local)?.is_some() {
+            if let Some(growth) = Growth::reusable(row) {
+                if made.peak(growth) > allowance
+                    || normalize(row, &mut made.it, &mut made.ax).is_some()
+                {
                     return Ok(None);
                 }
-                len += 1;
+                made.len += 1;
             }
         }
-        it.ranges.end();
-        if len < rows.len().div_ceil(2) || len == 0 {
+        if made.len < rows.len().div_ceil(2) || made.len == 0 {
             return Ok(None);
         }
-        let made = Self { it, ax, len };
-        if made.bytes() > allowance {
-            return Ok(None);
-        }
+        debug_assert!(made.bytes() <= allowance);
         let mut prefix = 0;
         for i in 0..rows.len() {
             if i.is_multiple_of(1024) {
                 poll(limits)?;
             }
-            if reusable(rows[i]) {
+            if Growth::reusable(rows[i]).is_some() {
                 rows.swap(i, prefix);
                 prefix += 1;
             }
@@ -86,10 +171,7 @@ impl Base {
     }
 
     pub(in crate::classify) fn bytes(&self) -> usize {
-        self.it
-            .bytes()
-            .saturating_add(self.ax.rough_bytes())
-            .saturating_add(std::mem::size_of::<Self>() + 64)
+        self.peak(Growth::default())
     }
 
     /// Cloning the lookup tables preserves their ids. Leave the run's
@@ -124,6 +206,51 @@ impl Base {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::numeric::{self, tests::measure};
+
+    #[test]
+    fn prefix_declines_before_copying_an_oversized_iri() {
+        let iri = format!("urn:{}", "x".repeat(1 << 20));
+        let ax = AxiomKind::Declaration(Entity::Class(Class::new(iri)));
+        let limits = Limits::default();
+        let allowance = 32 << 10;
+        let (result, heap) = measure(|| Base::prepare(&mut [&ax], allowance, &limits));
+        assert!(result.unwrap().is_none());
+        assert!(heap.peak <= allowance, "{heap:?}");
+    }
+
+    #[test]
+    fn prefix_checks_both_insertions_across_a_table_boundary() {
+        // Top and bottom occupy two slots. Only the second existential in
+        // the last inclusion forces the expression table to rehash.
+        let some = |i| {
+            ClassExpression::ObjectSomeValuesFrom(
+                ObjectPropertyExpression::Property(ObjectProperty::new(format!("urn:r{i}"))),
+                Box::new(ClassExpression::Class(Class::new("urn:A"))),
+            )
+        };
+        let mut axioms: Vec<_> = (0..893)
+            .map(|i| AxiomKind::SubClassOf(ClassExpression::Class(Class::new("urn:A")), some(i)))
+            .collect();
+        axioms.push(AxiomKind::SubClassOf(some(893), some(894)));
+        let mut rows: Vec<_> = axioms.iter().collect();
+        let limits = Limits::default();
+        let (last, before) = rows.split_last_mut().unwrap();
+        let prior = Base::prepare(before, 1 << 20, &limits).unwrap().unwrap();
+        assert_eq!(prior.it.map.capacity() - prior.it.map.len(), 1);
+        let peak = prior.peak(Growth::reusable(last).unwrap());
+        assert!(Base::prepare(before, peak - 1, &limits).unwrap().is_some());
+
+        let (result, heap) = measure(|| Base::prepare(&mut rows, peak, &limits));
+        let seed = result.unwrap().unwrap();
+        assert_eq!(seed.it.map.len(), 897);
+        assert!(heap.peak <= peak, "{heap:?}");
+        // The retained prefix fits, but the overlapping tables do not.
+        assert!(seed.bytes() < peak);
+        let (result, denied) = measure(|| Base::prepare(&mut rows, peak - 1, &limits));
+        assert!(result.unwrap().is_none());
+        assert!(denied.peak < heap.peak, "{denied:?} vs {heap:?}");
+    }
 
     #[test]
     fn prefix_preserves_expression_ids_and_isolates_each_tail() {
