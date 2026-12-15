@@ -259,8 +259,6 @@ mod shacl_cli_tests {
                     "validate",
                     "--loc",
                     "validate",
-                    "--data",
-                    "parse",
                 ])
                 .unwrap();
                 assert!(matches!(legacy.log_format, LogFormat::Json));
@@ -269,9 +267,19 @@ mod shacl_cli_tests {
                 };
                 assert_eq!(args.shapes, Some(PathBuf::from("validate")));
                 assert_eq!(args.loc, Some(PathBuf::from("validate")));
-                assert_eq!(args.data, [PathBuf::from("parse")]);
+                assert!(args.data.is_empty());
                 assert_eq!(args.format, "ttl");
                 assert_eq!(args.graph, "default");
+
+                let files = Cli::try_parse_from([
+                    "sparkles", "shacl", "--shapes", "validate", "--data", "parse",
+                ])
+                .unwrap();
+                let Cmd::Shacl(ShaclCommandArgs { cmd: None, args }) = files.cmd else {
+                    panic!("expected legacy validation with data files");
+                };
+                assert!(args.loc.is_none());
+                assert_eq!(args.data, [PathBuf::from("parse")]);
 
                 let explicit = Cli::try_parse_from([
                     "sparkles",
@@ -318,6 +326,15 @@ mod shacl_cli_tests {
                 }
 
                 for args in [&["shacl"][..], &["shacl", "validate"][..]] {
+                    let conflicting = std::iter::once("sparkles")
+                        .chain(args.iter().copied())
+                        .chain([
+                            "--shapes", "validate", "--loc", "validate", "--data", "parse",
+                        ]);
+                    match Cli::try_parse_from(conflicting) {
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::ArgumentConflict),
+                        Ok(_) => panic!("accepted both --loc and --data for {args:?}"),
+                    }
                     match Cli::try_parse_from(
                         std::iter::once("sparkles").chain(args.iter().copied()),
                     ) {

@@ -39,7 +39,7 @@ fn import_writes_the_output_and_reports() {
     let load = std::fs::read_to_string(d.path().join("out/load.sh")).unwrap();
     assert!(load.contains("tdb2.tdbdump --loc"), "{load}");
     assert!(
-        load.contains("\"$SPARKLES\" load --loc db/dataset dataset.nq"),
+        load.contains("\"$SPARKLES\" load --create --loc db/dataset dataset.nq"),
         "{load}"
     );
     assert!(d.path().join("out/report.txt").is_file());
