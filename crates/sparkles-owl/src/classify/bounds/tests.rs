@@ -7063,3 +7063,22 @@ fn sep_triplets_without_named_alternatives_match_whole_dl() {
             .is_subclass(&class("S_Hand"), &class("S_Finger"))
     );
 }
+
+#[test]
+fn counted_union_mask_coalesces_targets_across_rows_and_words() {
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(130, &s).unwrap();
+    cap.extras[2] = Some(vec![1, 63, 64]);
+    cap.extras[3] = Some(vec![1, 64, 129]);
+    cap.extras[4] = Some(Vec::new());
+    let mut mask = [0; 3];
+    assert_eq!(cap.mark_open_targets(&mut mask, &s).unwrap(), Some(4));
+    assert_eq!(mask, [2 | (1 << 63), 1, 2]);
+    s.work.set(ROW_WORK);
+    assert_eq!(cap.mark_open_targets(&mut mask, &s).unwrap(), None);
+}

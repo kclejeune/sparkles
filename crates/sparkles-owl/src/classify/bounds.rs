@@ -3708,6 +3708,29 @@ impl Cap {
         )
     }
 
+    // Fill the same mask used for individual targets, coalescing
+    // repeated targets even when they occur in unrelated class rows.
+    fn mark_open_targets(&self, mask: &mut [u64], s: &Scratch<'_>) -> Result<Option<usize>, Error> {
+        let mut distinct = 0;
+        for row in &self.extras {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
+            if let Some(row) = row {
+                for &id in row {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    let word = &mut mask[id as usize / 64];
+                    let bit = 1u64 << (id % 64);
+                    distinct += usize::from(*word & bit == 0);
+                    *word |= bit;
+                }
+            }
+        }
+        Ok(Some(distinct))
+    }
+
     fn free(&mut self, meter: &Meter<'_>) {
         self.extras = Vec::new();
         self.extra_types = None;
@@ -7280,42 +7303,37 @@ fn classify_inner(
                     let mut mask = Vec::new();
                     scratch.reserve_vec(&mut mask, words, &s)?;
                     mask.resize(words, 0u64);
-                    // First try avoiding all remaining open targets simultaneously in one
-                    // split run; non-opposing targets close at once before falling back to
-                    // single-target avoidance for any opposing residual.
-                    let mut any_all = false;
-                    for (x, extra) in cap.extras.iter().enumerate() {
-                        if !s.spend_with_poll_interval(1, 32)? {
+                    // With counted witnesses each pass can rebuild a large
+                    // module. First try avoiding the whole set at both depths.
+                    // Only a certified split can remove a pair. Opposing
+                    // choices still get all the individual attempts below.
+                    if large_ontology
+                        && !slots.is_empty()
+                        && !cap.apart()
+                        && cap.open_work().0 == 0
+                        && cap.open_work().2 >= 4
+                    {
+                        let Some(distinct) = cap.mark_open_targets(&mut mask, &s)? else {
                             return Ok(None);
-                        }
-                        if x == low_rows.bottom as usize || low_tax.node(x).classes.is_empty() {
-                            continue;
-                        }
-                        let Some(extra) = extra else {
-                            continue;
                         };
-                        for &id in extra {
-                            if !s.spend_with_poll_interval(1, 32)? {
+                        if distinct >= 4 {
+                            let result = run_split(
+                                best_pick,
+                                best_pick,
+                                Some(&mask),
+                                Some(&mask),
+                                None,
+                                None,
+                                cap,
+                                runs,
+                            )?;
+                            stalled_split = matches!(result, SplitRun::Stop);
+                        }
+                        for chunk in mask.chunks_mut(32) {
+                            if !s.spend_with_poll_interval(chunk.len(), 32)? {
                                 return Ok(None);
                             }
-                            mask[id as usize / 64] |= 1u64 << (id % 64);
-                            any_all = true;
-                        }
-                    }
-                    if any_all {
-                        let result = run_split(
-                            best_pick,
-                            best_pick,
-                            Some(&mask),
-                            Some(&mask),
-                            None,
-                            None,
-                            cap,
-                            runs,
-                        )?;
-                        mask.fill(0);
-                        if matches!(result, SplitRun::Stop) {
-                            stalled_split = true;
+                            chunk.fill(0);
                         }
                     }
                     let mut tried = FxHashMap::<u32, ()>::default();
