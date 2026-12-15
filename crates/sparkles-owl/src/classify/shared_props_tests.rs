@@ -232,3 +232,57 @@ fn incremental_propagation_keeps_shared_lists_charged_across_index_changes() {
             + super::index::arc_payload_bytes::<super::index::SharedExist>().unwrap()
     );
 }
+
+#[test]
+fn shared_exist_admission_keeps_live_counts_charged() {
+    use super::index::{Axioms, Index, Interner, TOP, normalize};
+    use super::numeric::Budget;
+
+    let axioms = domains(SHARED_EXIST);
+    let refs: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+    let build = |counted: bool, max_memory: Option<usize>| {
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for a in &refs {
+            assert!(normalize(a, &mut it, &mut ax).is_none());
+        }
+        let limits = Limits {
+            max_memory,
+            ..Limits::default()
+        };
+        let budget = Budget::new(&limits, 0, None);
+        it.ranges.begin(budget.clone());
+        let ix = Index::build_counted(&mut ax, &mut it, max_memory, &|| false, counted).unwrap();
+        let peak = budget.peak();
+        it.ranges.end();
+        (ix, peak)
+    };
+
+    let (full, full_peak) = build(true, None);
+    assert!(full.counts.is_some());
+    assert!(full.shared_exist(TOP).is_some());
+
+    // A budget one byte below the combined peak still admits occurrence counts
+    // on its own and shared lists on their own (without counts), but must refuse
+    // sharing once the live occurrence counts are already charged.
+    let cap = full_peak - 1;
+    let (tight_counted, tight_peak) = build(true, Some(cap));
+    assert!(tight_counted.counts.is_some(), "counts fit under cap");
+    assert!(
+        tight_counted.shared_exist(TOP).is_none(),
+        "sharing must be refused while live counts remain charged"
+    );
+    assert!(tight_peak <= cap, "peak {tight_peak} exceeded cap {cap}");
+
+    let (tight_uncounted, uncounted_peak) = build(false, Some(cap));
+    assert!(tight_uncounted.counts.is_none());
+    assert!(
+        tight_uncounted.shared_exist(TOP).is_some(),
+        "sharing alone fits under the same cap"
+    );
+    assert!(
+        uncounted_peak <= cap,
+        "uncounted peak {uncounted_peak} exceeded cap {cap}"
+    );
+}

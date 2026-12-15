@@ -7819,6 +7819,7 @@ impl Index {
         drop(blocks_guard);
         let extra_told = std::mem::take(&mut b.told);
         drop(b);
+        let mut counts_guard = None;
         if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
             if stop() {
                 return Err(Halt::Stopped);
@@ -7869,12 +7870,24 @@ impl Index {
             };
             if admitted {
                 ix.counts = patch::Counts::of(ax, &ix, it, &extra_told, stop)?.map(Box::new);
+                drop(extra_told);
+                if let Some(g) = guard.as_mut() {
+                    let actual_counts = ix.counts.as_ref().map_or(0, |c| c.bytes());
+                    let released = extra_told_bytes
+                        .unwrap_or(0)
+                        .saturating_add(counts_bytes.unwrap_or(0).saturating_sub(actual_counts));
+                    g.release(released);
+                }
+                counts_guard = guard;
+            } else {
+                drop(extra_told);
+                drop(guard);
             }
-            drop(guard);
         }
-        // Add the optional copies after the assembly admissions. The guard
-        // holds them until the caller takes over the index and interner.
+        // Add the optional copies after the assembly admissions. Both guards
+        // hold their live bytes until the caller takes over the index and interner.
         ix.share_exist(it, &mut storage, &tick)?;
+        drop(counts_guard);
         Ok(ix)
     }
 }
