@@ -24,13 +24,10 @@ import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
 import browseTermImg from "../../../docs/images/browse-term.png";
 import ontologyPreviewImg from "../../../docs/images/ontology-preview.png";
-import exploreWhyImg from "../../../docs/images/explore-why.png";
 import shapeEditorImg from "../../../docs/images/shape-editor.png";
 import formsBranchImg from "../../../docs/images/forms-branch.png";
 import askAnswerImg from "../../../docs/images/ask-answer.png";
 import patternImg from "../../../docs/images/pattern.png";
-import mapImg from "../../../docs/images/map.png";
-import diffGraphImg from "../../../docs/images/diff-graph.png";
 import timeSliderGraphImg from "../../../docs/images/time-slider-graph.png";
 
 export const prerender = true;
@@ -39,40 +36,36 @@ const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
 const repo = config.github ?? "https://github.com/kclejeune/sparkles";
 
 const quickstart = {
-  cli: `echo '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
-sparkles load --create --loc ./books books.ttl
-sparkles query --loc ./books --results csv \\
-  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
-  server: `sparkles serve --data ./data --loc books=./books
-
-curl --retry 5 -fsS 'http://localhost:3030/$/ready'
-curl -fsS localhost:3030/books/sparql \\
+  docker: `docker compose up --build -d
+curl --retry 5 -fsS http://localhost:3030/$/ready`,
+  nix: `nix run github:kclejeune/sparkles -- serve --data ./data`,
+  http: `curl -fsS -X POST http://localhost:3030/$/datasets \\
+  -H 'Content-Type: application/json' \\
+  -d '{"dbName":"catalog","dbType":"persistent"}'
+curl -fsS http://localhost:3030/catalog/sparql \\
   -H 'Accept: text/csv' \\
-  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
+  --data-urlencode 'query=SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10'`,
   rust: `use sparkles::Dataset;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ds = Dataset::open("books-rust")?;
-    ds.load_file("books.ttl")?;
-    for row in &ds.select("SELECT ?o { ?s ?p ?o }")? {
-        println!("{}", row.get("o").unwrap());
-    }
-    Ok(())
+let ds = Dataset::open("mydb")?;
+ds.load_file("data.ttl.gz")?;
+for row in &ds.select("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10")? {
+    println!("{}", row.get("s").unwrap());
 }`,
   python: `from sparkles import Dataset
 
-ds = Dataset("books-python")
-ds.load(path="books.ttl")
-for row in ds.query("SELECT ?o { ?s ?p ?o }"):
-    print(row["o"])`,
+ds = Dataset("mydb")
+ds.load(path="data.ttl.gz")
+for row in ds.query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10"):
+    print(row["s"], row["p"], row["o"])`,
   node: `import { Dataset } from "@sparkles-rdf/engine";
 
-const ds = await Dataset.open("books-node");
+const ds = await Dataset.open("mydb");
 try {
-  await ds.load({ path: "books.ttl" });
-  const rows = await ds.select("SELECT ?o { ?s ?p ?o }");
+  await ds.load({ path: "data.ttl.gz" });
+  const rows = await ds.select("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10");
   for await (const row of rows) {
-    console.log(row.get("o")?.value);
+    console.log(row.get("s")?.value);
   }
 } finally {
   await ds.close();
@@ -83,22 +76,18 @@ import java.util.List;
 import org.apache.jena.query.*;
 import org.apache.jena.system.Txn;
 
-public class Books {
-  public static void main(String[] args) {
-    try (var dsg = SparklesDatasets.open(Path.of("books-java"))) {
-      dsg.loadFiles(List.of(Path.of("books.ttl")));
-      var ds = DatasetFactory.wrap(dsg);
-      Txn.executeRead(ds, () -> {
-        try (var q = QueryExecution.dataset(ds)
-            .query("SELECT ?o { ?s ?p ?o }").build()) {
-          ResultSetFormatter.out(q.execSelect());
-        }
-      });
+try (var dsg = SparklesDatasets.open(Path.of("mydb"))) {
+  dsg.loadFiles(List.of(Path.of("data.ttl.gz")));
+  var ds = DatasetFactory.wrap(dsg);
+  Txn.executeRead(ds, () -> {
+    try (var q = QueryExecution.dataset(ds)
+        .query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10").build()) {
+      ResultSetFormatter.out(q.execSelect());
     }
-  }
+  });
 }`,
-  mcp: `sparkles serve --data ./data --loc books=./books \\
-  --mcp --mcp-dataset books --mcp-profile explore`,
+  mcp: `sparkles serve --data ./data \\
+  --mcp --mcp-dataset catalog --mcp-profile explore`,
 };
 
 interface ShowcaseShot {
@@ -121,9 +110,9 @@ interface ShowcaseTab {
   readonly shots: readonly ShowcaseShot[];
 }
 
-const workbenchTabs: readonly ShowcaseTab[] = [
+const showcaseTabs: readonly ShowcaseTab[] = [
   {
-    label: "OWL 2 Editor & DL Query",
+    label: "OWL 2 & DL Query",
     summary:
       "Edit Manchester-syntax class, property, and individual frames beside live inferred hierarchies and DL Query answers.",
     highlights: [
@@ -148,7 +137,7 @@ const workbenchTabs: readonly ShowcaseTab[] = [
     ],
   },
   {
-    label: "SKOS Thesaurus & Browse",
+    label: "SKOS & Browse",
     summary:
       "Curate polyhierarchical SKOS vocabularies with drag-and-drop moves beside OLS-style term pages and inline edits.",
     highlights: [
@@ -173,32 +162,7 @@ const workbenchTabs: readonly ShowcaseTab[] = [
     ],
   },
   {
-    label: "Branches, Diffs & Explanations",
-    summary:
-      "Stage edits on isolated branches, preview exact axiom and triple diffs, and trace Why derivation trees on the graph.",
-    highlights: [
-      "Dry-run previews of OWL axioms and triple diffs",
-      "Why highlights premises on the graph. Why-not shows missing facts in the properties panel.",
-      "Merge gates backed by SHACL, ShEx, and SPARQL checks",
-    ],
-    links: [{ href: "/visualization/explore-and-query/#history-and-time-travel", label: "Branches, diffs, and explanations" }],
-    shots: [
-      {
-        image: ontologyPreviewImg,
-        alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
-        caption:
-          "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
-      },
-      {
-        image: exploreWhyImg,
-        alt: "Resource explorer with the Why panel tracing an inferred Person type through subclass rules and highlighting premises on the graph",
-        caption:
-          "Why derivation tree explaining an inferred relation and highlighting every asserted premise directly on the graph.",
-      },
-    ],
-  },
-  {
-    label: "SHACL Shapes & Data Forms",
+    label: "SHACL Shapes & Forms",
     summary:
       "Build SHACL node and property shapes visually with live sample checks, and generate validated data-entry forms.",
     highlights: [
@@ -223,18 +187,18 @@ const workbenchTabs: readonly ShowcaseTab[] = [
       },
     ],
   },
-];
-
-const platformTabs: readonly ShowcaseTab[] = [
   {
-    label: "Grounded AI & GraphRAG",
+    label: "Grounded AI & Search",
     summary:
-      "Answer questions with checked SPARQL, commit-pinned citations, GraphRAG community summaries, and derivation proofs.",
+      "Answer questions with checked SPARQL, commit-pinned citations, and visual pattern queries over full-text, vector, and spatial indexes.",
     highlights: [
       "Scoped MCP profiles, cited agent memory, and Leiden GraphRAG reports",
-      "Why derivation trees and scratch-branch handoffs with SHACL write guards",
+      "Visual pattern canvas synced live with SPARQL, plans, BM25, HNSW, and GeoSPARQL",
     ],
-    links: [{ href: "/ai/", label: "AI and GraphRAG guide" }],
+    links: [
+      { href: "/ai/", label: "AI and GraphRAG guide" },
+      { href: "/search/", label: "Search and graph guide" },
+    ],
     shots: [
       {
         image: askAnswerImg,
@@ -243,55 +207,32 @@ const platformTabs: readonly ShowcaseTab[] = [
           "Grounded Ask runs a checked SPARQL query, cites commit-pinned rows, and links supporting agent memory entries.",
       },
       {
-        image: exploreWhyImg,
-        alt: "Resource explorer with the Why panel tracing an inferred Person type through subclass rules and highlighting premises on the graph",
-        caption:
-          "Why derivation trees trace inferred relations back to asserted premises highlighted directly on the graph.",
-      },
-    ],
-  },
-  {
-    label: "Visual Query, Search & Maps",
-    summary:
-      "Build SPARQL patterns visually, combine BM25 full-text and HNSW vector search, and plot GeoSPARQL geometries on a map.",
-    highlights: [
-      "Visual pattern canvas synced live with SPARQL, execution plans, and facets",
-      "BM25 full-text, HNSW vectors with rank fusion, and GeoSPARQL 1.1 maps",
-    ],
-    links: [
-      { href: "/search/", label: "Search and graph guide" },
-      { href: "/visualization/explore-and-query/", label: "Explore and maps guide" },
-    ],
-    shots: [
-      {
         image: patternImg,
         alt: "The Sparkles query workspace pairing a SPARQL SELECT query with its live visual pattern graph, phase timing bar, and result table",
         caption:
           "Live visual pattern builder paired with SPARQL syntax, query phase timings, and tabular results.",
       },
-      {
-        image: mapImg,
-        alt: "A GeoSPARQL query rendering European cities, rail links, and regions from WKT geometries on an interactive map",
-        caption:
-          "GeoSPARQL queries project WKT points, lines, and polygons onto an interactive map beside the result list.",
-      },
     ],
   },
   {
-    label: "Time Travel & Diffs",
+    label: "Branches, Diffs & Time Travel",
     summary:
-      "Scrub across retained commits with AS OF queries, inspect graph diffs, and merge isolated branches with conflict previews.",
+      "Stage edits on isolated branches, preview exact axiom and triple diffs before committing, and scrub graph changes across retained commits.",
     highlights: [
+      "Dry-run previews of OWL axioms and triple diffs before commit",
       "Immutable commit log with AS OF time travel and zero-copy branches",
-      "Graph diffs and time-slider comparisons highlighting added and removed edges",
+      "Merge gates backed by SHACL, ShEx, and SPARQL checks",
     ],
-    links: [{ href: "/storage/versioning/", label: "Versioning and branches guide" }],
+    links: [
+      { href: "/storage/versioning/", label: "Versioning and branches guide" },
+      { href: "/visualization/explore-and-query/#history-and-time-travel", label: "History and time travel" },
+    ],
     shots: [
       {
-        image: diffGraphImg,
-        alt: "A single-commit diff graph showing newly added nodes and edges in green alongside removed triples as dashed red ghosts",
+        image: ontologyPreviewImg,
+        alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
         caption:
-          "Single-commit diff graphs mark added triples in green and removed assertions as dashed red ghosts.",
+          "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
       },
       {
         image: timeSliderGraphImg,
@@ -350,45 +291,6 @@ const designPillars = [
   },
 ];
 
-const pillars = [
-  {
-    icon: "ph:tree-structure",
-    title: "Ontology & vocabulary workbench",
-    body: "Sparkles pairs browser-native OWL 2, SKOS, and SHACL editors with live EL/DL classification, DL Query, branch diffs, explanations, and schema-driven forms.",
-    href: "/visualization/ontology-workbench/",
-  },
-  {
-    icon: "ph:plugs-connected",
-    title: "Grounded AI agents & GraphRAG",
-    body: "Scoped MCP profiles, cited agent memory, Leiden community reports, verified Ask queries, scratch-branch handoffs, and SHACL write guards run directly on the dataset.",
-    href: "/ai/",
-  },
-  {
-    icon: "ph:lightning",
-    title: "High-speed RDF, SPARQL & reasoning",
-    body: "Run SPARQL through Fuseki-compatible endpoints or Jena DatasetGraph. OWL 2 RL rules derive facts and QL rewrites queries.",
-    href: "/querying/",
-  },
-  {
-    icon: "ph:magnifying-glass",
-    title: "Graph analytics, hybrid search & spatial",
-    body: "SPARQL combines paths, graph algorithms, spatial joins and hybrid text and vector search. GraphQL has a separate read-only endpoint.",
-    href: "/search/",
-  },
-  {
-    icon: "ph:git-branch",
-    title: "Versioned graphs, live views & governance",
-    body: "Query retained commits, pin snapshots across compaction and merge changes from branches that share immutable base files.",
-    href: "/storage/versioning/",
-  },
-  {
-    icon: "ph:code",
-    title: "Embedded everywhere & single-binary ops",
-    body: "The synchronous Rust core embeds in Rust, Python, JVM, and Node.js applications, or deploys as a single binary on Docker, NixOS, and Kubernetes.",
-    href: "/integrations/",
-  },
-];
-
 const conformance = [
   "SPARQL 1.0 (482)",
   "SPARQL 1.1 Query (328)",
@@ -396,38 +298,6 @@ const conformance = [
   "SPARQL 1.2 (269)",
   "SHACL Core (98)",
   "SHACL-SPARQL (20)",
-];
-
-const surfaces = [
-  { icon: "ph:terminal-window", label: "CLI", href: "/usage/#command-line-tools" },
-  { icon: "ph:hard-drives", label: "Fuseki server", href: "/server/" },
-  { icon: "ph:gear-six", label: "Rust", href: "/usage/#embedding-the-library" },
-  { icon: "ph:file-py", label: "Python", href: "/usage/#python" },
-  { icon: "ph:coffee", label: "JVM / Jena", href: "/usage/#jvm-apache-jena" },
-  { icon: "ph:file-ts", label: "Node.js", href: "/usage/#javascript-and-typescript" },
-];
-
-const architectureLayers = [
-  {
-    step: "01",
-    title: "Storage",
-    body: "Seven sorted, LZ4-compressed quad permutations store 64-bit term IDs without lossy literal folding, layered under a checksummed WAL and delta overlay.",
-  },
-  {
-    step: "02",
-    title: "Execution",
-    body: "A cost-based planner selects pruned DP joins, Leapfrog Triejoin, and streaming cursors that spill excess sort, group, and join state to disk.",
-  },
-  {
-    step: "03",
-    title: "Reasoning & guards",
-    body: "Incremental RDFS, OWL 2 RL, Datalog, and concurrent OWL 2 EL and DL classification run beside SHACL and ShEx write guards enforced at the commit boundary.",
-  },
-  {
-    step: "04",
-    title: "History & branches",
-    body: "Immutable generations and monotonic commits support AS OF time travel, zero-copy linked branches, conflict-checked merges, and deduplicated backups.",
-  },
 ];
 ---
 
@@ -504,13 +374,14 @@ const architectureLayers = [
             </div>
             <div class="sp-snippets p-3 sm:p-4">
               <Tabs syncKey="sparkles-quickstart">
-                <TabItem label="CLI"><Code code={quickstart.cli} lang="sh" /></TabItem>
-                <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
-                <TabItem label="Rust"><a class="sp-link text-xs" href={href("/usage/#embedding-the-library")}>Rust binding →</a><Code code={quickstart.rust} lang="rust" /></TabItem>
-                <TabItem label="Python"><a class="sp-link text-xs" href={href("/usage/#python")}>Python binding →</a><Code code={quickstart.python} lang="python" /></TabItem>
-                <TabItem label="Node.js"><a class="sp-link text-xs" href={href("/usage/#javascript-and-typescript")}>Node.js binding →</a><Code code={quickstart.node} lang="ts" /></TabItem>
-                <TabItem label="Java"><a class="sp-link text-xs" href={href("/usage/#jvm-apache-jena")}>Java / Jena binding →</a><Code code={quickstart.java} lang="java" /></TabItem>
-                <TabItem label="Dataset MCP"><a class="sp-link text-xs" href={href("/ai/#mcp-server")}>MCP server at <code>/$/mcp</code> →</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
+                <TabItem label="Docker"><a class="sp-link text-xs" href={href("/reference/deployment/#docker-and-compose")}>Docker and Compose →</a><Code code={quickstart.docker} lang="sh" /></TabItem>
+                <TabItem label="Nix"><a class="sp-link text-xs" href={href("/reference/deployment/#nixos-servicessparkles")}>NixOS and Home Manager →</a><Code code={quickstart.nix} lang="sh" /></TabItem>
+                <TabItem label="HTTP"><a class="sp-link text-xs" href={href("/reference/http-api/")}>HTTP API reference →</a><Code code={quickstart.http} lang="sh" /></TabItem>
+                <TabItem label="Rust"><a class="sp-link text-xs" href={href("/reference/bindings/#rust-sparkles-and-sparkles-client")}>Rust binding →</a><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><a class="sp-link text-xs" href={href("/reference/bindings/#python-sparkles-sparklesaio-and-rdflib")}>Python binding →</a><Code code={quickstart.python} lang="python" /></TabItem>
+                <TabItem label="Node.js"><a class="sp-link text-xs" href={href("/reference/bindings/#javascript-and-typescript-sparkles-rdfengine-and-sparkles-rdfclient")}>Node.js binding →</a><Code code={quickstart.node} lang="ts" /></TabItem>
+                <TabItem label="Java"><a class="sp-link text-xs" href={href("/reference/bindings/#jvm-sparkles-jena")}>Java / Jena binding →</a><Code code={quickstart.java} lang="java" /></TabItem>
+                <TabItem label="MCP"><a class="sp-link text-xs" href={href("/ai/#mcp-server")}>MCP server at <code>/$/mcp</code> →</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>
@@ -540,6 +411,162 @@ const architectureLayers = [
               </a>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* ---- Workbench and platform ---- */}
+      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <h2 id="workbench-heading" class="sp-h2">
+              Workbench and platform
+            </h2>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
+              <a href={href("/visualization/ui-tour/")} class="sp-link">
+                Browse all 77 screenshots →
+              </a>
+              <a href={href("/visualization/ontology-workbench/")} class="sp-link">
+                Ontology workbench →
+              </a>
+            </div>
+          </div>
+
+          <div
+            class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6"
+            data-sp-showcase
+            data-nb-zoom="off"
+          >
+            <Tabs syncKey="sparkles-workbench">
+              {showcaseTabs.map((tab, tabIndex) => (
+                <TabItem label={tab.label}>
+                  <div class="pt-1">
+                    <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
+                    <div class="mt-3.5 grid gap-4 md:grid-cols-2">
+                      {tab.shots.map((shot, shotIndex) => (
+                        <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
+                          <button
+                            type="button"
+                            class="sp-shot-trigger group relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b] p-0 text-left"
+                            data-sp-lightbox-trigger
+                            data-sp-lightbox-group={tab.label}
+                            data-sp-lightbox-caption={shot.caption}
+                            aria-haspopup="dialog"
+                            aria-label={`View full-size screenshot: ${shot.alt}`}
+                          >
+                            <Image
+                              src={shot.image}
+                              alt={shot.alt}
+                              width={1200}
+                              quality={85}
+                              loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
+                              data-nb-zoom="off"
+                              class:list={[
+                                "sp-shot-img block h-full w-full",
+                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
+                              ]}
+                            />
+                            <span class="sp-shot-zoom-badge" aria-hidden="true">
+                              <Icon name="ph:arrows-out-simple" class="size-3.5" />
+                            </span>
+                          </button>
+                          <figcaption class="px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                            {shot.caption}
+                          </figcaption>
+                        </figure>
+                      ))}
+                    </div>
+                    <div class="mt-4 flex flex-col gap-3 border-t border-border/70 pt-3.5 lg:flex-row lg:items-center lg:justify-between">
+                      <ul class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-relaxed text-foreground">
+                        {tab.highlights.map((item) => (
+                          <li class="flex items-start gap-1.5">
+                            <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
+                        {tab.links.map((link) => (
+                          <a href={href(link.href)} class="sp-link">
+                            {link.label} →
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </TabItem>
+              ))}
+            </Tabs>
+          </div>
+        </div>
+
+        <dialog
+          data-sp-lightbox-dialog
+          aria-label="Screenshot gallery viewer"
+          class="sp-lightbox-dialog"
+          data-pagefind-ignore
+        >
+          <div class="sp-lightbox-modal">
+            <header class="sp-lightbox-header">
+              <div class="sp-lightbox-meta">
+                <span class="sp-lightbox-section" data-sp-lightbox-section></span>
+                <span class="sp-lightbox-counter" data-sp-lightbox-counter aria-live="polite"></span>
+              </div>
+              <button
+                type="button"
+                class="sp-lightbox-icon-btn"
+                data-sp-lightbox-close
+                aria-label="Close preview"
+              >
+                <Icon name="ph:x" class="h-5 w-5" />
+              </button>
+            </header>
+
+            <div class="sp-lightbox-stage">
+              <button
+                type="button"
+                class="sp-lightbox-nav-btn"
+                data-sp-lightbox-prev
+                aria-label="Previous screenshot"
+              >
+                <Icon name="ph:caret-left" class="h-5 w-5" />
+              </button>
+              <div class="sp-lightbox-media">
+                <img alt="" class="sp-lightbox-img" data-sp-lightbox-img />
+              </div>
+              <button
+                type="button"
+                class="sp-lightbox-nav-btn"
+                data-sp-lightbox-next
+                aria-label="Next screenshot"
+              >
+                <Icon name="ph:caret-right" class="h-5 w-5" />
+              </button>
+            </div>
+
+            <p class="sp-lightbox-caption" data-sp-lightbox-caption></p>
+          </div>
+        </dialog>
+      </section>
+
+      {/* ---- Benchmark strip ---- */}
+      <section aria-labelledby="results-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
+          <div class="flex flex-wrap items-end justify-between gap-4">
+            <h2 id="results-heading" class="sp-h2">Published results against triple stores and OWL reasoners</h2>
+            <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
+              Known tradeoffs →
+            </a>
+          </div>
+          <div class="mt-8 grid gap-4 sm:grid-cols-2">
+            {results.map((chart) => <BenchmarkChart chart={chart} />)}
+          </div>
+          <p class="mt-5 text-sm leading-relaxed text-muted-foreground">
+            On Forge, Sparkles recorded a geometric mean of{" "}
+            <a class="sp-link" href={href(measurement.href)}>{measurement.value} on WatDiv</a>{" "}
+            over HTTP across 20 query templates on 10.97 million triples.
+            All five engines agreed on all 88 query instances.{" "}
+            <a class="sp-link" href={href("/benchmarks/")}>Compare workloads →</a>
+          </p>
         </div>
       </section>
 
@@ -706,208 +733,22 @@ const architectureLayers = [
               </g>
             </svg>
           </div>
-
-          <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {architectureLayers.map((layer) => (
-              <div class="rounded-xl border border-border bg-card p-5">
-                <span class="font-mono text-xs font-medium text-brand">{layer.step}</span>
-                <h3 class="mt-2 text-sm font-semibold text-foreground">{layer.title}</h3>
-                <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{layer.body}</p>
-              </div>
-            ))}
-          </div>
         </div>
       </section>
 
-      {/* ---- AI, Graph & Time Travel ---- */}
-      <section aria-labelledby="platform-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <h2 id="platform-heading" class="sp-h2">
-            AI, search, and time travel
-          </h2>
-
-          <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
-            <Tabs syncKey="sparkles-platform">
-              {platformTabs.map((tab, tabIndex) => (
-                <TabItem label={tab.label}>
-                  <div class="pt-1">
-                    <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
-                    <div class="mt-3.5 grid gap-4 md:grid-cols-2">
-                      {tab.shots.map((shot, shotIndex) => (
-                        <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
-                          <div class="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b]">
-                            <Image
-                              src={shot.image}
-                              alt={shot.alt}
-                              width={1200}
-                              quality={85}
-                              loading={tabIndex === 0 && shotIndex === 0 ? "eager" : "lazy"}
-                              class:list={[
-                                "block h-full w-full",
-                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
-                              ]}
-                            />
-                          </div>
-                          <figcaption class="px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
-                            {shot.caption}
-                          </figcaption>
-                        </figure>
-                      ))}
-                    </div>
-                    <div class="mt-4 flex flex-col gap-3 border-t border-border/70 pt-3.5 lg:flex-row lg:items-center lg:justify-between">
-                      <ul class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-relaxed text-foreground">
-                        {tab.highlights.map((item) => (
-                          <li class="flex items-start gap-1.5">
-                            <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
-                            <span>{item}</span>
-                          </li>
-                        ))}
-                      </ul>
-                      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
-                        {tab.links.map((link) => (
-                          <a href={href(link.href)} class="sp-link">
-                            {link.label} →
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </TabItem>
-              ))}
-            </Tabs>
-          </div>
-        </div>
-      </section>
-
-      {/* ---- Ontology & Vocabulary Workbench ---- */}
-      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <h2 id="workbench-heading" class="sp-h2">
-              Ontology and vocabulary workbench
-            </h2>
-            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
-              <a href={href("/visualization/ontology-workbench/")} class="sp-link">
-                Curator quickstart →
-              </a>
-              <a href={href("/visualization/ui-tour/")} class="sp-link">
-                Web UI tour →
-              </a>
-              <a href={href("/reasoning/owl-classification/#owl-2-ontologies")} class="sp-link">
-                OWL 2 reasoning →
-              </a>
+      {/* ---- Standards & Closing CTA ---- */}
+      <section aria-labelledby="conformance-heading">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-16">
+          <div class="flex flex-col gap-5 border-b border-border pb-10 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="conformance-heading" class="sp-h2">SPARQL and SHACL test coverage</h2>
+              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
+                have separate test suites and documented exceptions.{" "}
+                <a href={href("/querying/#standards-conformance")} class="sp-link">Conformance details →</a>
+              </p>
             </div>
-          </div>
-
-          <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
-            <Tabs syncKey="sparkles-workbench">
-              {workbenchTabs.map((tab) => (
-                <TabItem label={tab.label}>
-                  <div class="pt-1">
-                    <p class="text-sm leading-relaxed text-muted-foreground">{tab.summary}</p>
-                    <div class="mt-3.5 grid gap-4 md:grid-cols-2">
-                      {tab.shots.map((shot) => (
-                        <figure class="flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-muted/60">
-                          <div class="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-[#13151b]">
-                            <Image
-                              src={shot.image}
-                              alt={shot.alt}
-                              width={1200}
-                              quality={85}
-                              loading="lazy"
-                              class:list={[
-                                "block h-full w-full",
-                                shot.fit === "contain" ? "object-contain" : "object-cover object-top",
-                              ]}
-                            />
-                          </div>
-                          <figcaption class="px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
-                            {shot.caption}
-                          </figcaption>
-                        </figure>
-                      ))}
-                    </div>
-                    <div class="mt-4 flex flex-col gap-3 border-t border-border/70 pt-3.5 lg:flex-row lg:items-center lg:justify-between">
-                      <ul class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs leading-relaxed text-foreground">
-                        {tab.highlights.map((item) => (
-                          <li class="flex items-start gap-1.5">
-                            <Icon name="ph:check-circle" class="mt-0.5 size-3.5 shrink-0 text-brand" />
-                            <span>{item}</span>
-                          </li>
-                        ))}
-                      </ul>
-                      <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
-                        {tab.links.map((link) => (
-                          <a href={href(link.href)} class="sp-link">
-                            {link.label} →
-                          </a>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </TabItem>
-              ))}
-            </Tabs>
-          </div>
-        </div>
-      </section>
-
-      {/* ---- Benchmark strip ---- */}
-      <section aria-labelledby="results-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
-          <div class="flex flex-wrap items-end justify-between gap-4">
-            <h2 id="results-heading" class="sp-h2">Published results against triple stores and OWL reasoners</h2>
-            <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
-              Known tradeoffs →
-            </a>
-          </div>
-          <div class="mt-8 grid gap-4 sm:grid-cols-2">
-            {results.map((chart) => <BenchmarkChart chart={chart} />)}
-          </div>
-          <p class="mt-5 text-sm leading-relaxed text-muted-foreground">
-            On Forge, Sparkles recorded a geometric mean of{" "}
-            <a class="sp-link" href={href(measurement.href)}>{measurement.value} on WatDiv</a>{" "}
-            over HTTP across 20 query templates on 10.97 million triples.
-            All five engines agreed on all 88 query instances.{" "}
-            <a class="sp-link" href={href("/benchmarks/")}>Compare workloads →</a>
-          </p>
-        </div>
-      </section>
-
-      {/* ---- Capability cards ---- */}
-      <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-          <h2 id="capabilities-heading" class="sp-h2 max-w-2xl">Subsystem guides</h2>
-          <div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {pillars.map((p) => (
-              <a
-                href={href(p.href)}
-                class="group flex flex-col rounded-xl border border-border bg-card p-6 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-              >
-                <span class="flex size-9 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                  <Icon name={p.icon} class="size-5" />
-                </span>
-                <h3 class="mt-4 text-base font-semibold leading-snug text-foreground">{p.title}</h3>
-                <p class="mt-2 text-sm leading-relaxed text-muted-foreground">{p.body}</p>
-                <span class="mt-auto pt-4 text-sm font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                  Read the guide →
-                </span>
-              </a>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ---- Conformance + surfaces ---- */}
-      <section aria-labelledby="conformance-heading" class="border-b border-border">
-        <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
-          <div>
-            <h2 id="conformance-heading" class="sp-h2">SPARQL and SHACL test coverage</h2>
-            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
-              have separate test suites and documented exceptions.
-            </p>
-            <ul class="mt-5 flex flex-wrap gap-2">
+            <ul class="flex flex-wrap gap-2 lg:max-w-md lg:justify-end">
               {conformance.map((c) => (
                 <li class="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground">
                   <Icon name="ph:check-circle" class="size-3.5 text-brand" />
@@ -915,46 +756,18 @@ const architectureLayers = [
                 </li>
               ))}
             </ul>
-            <a href={href("/querying/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
-              Conformance details →
-            </a>
           </div>
-          <div>
-            <h2 class="sp-h2">Server, CLI, and embedded bindings</h2>
-            <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              The bindings share native storage and execution. Transaction handling and result delivery
-              vary by binding. The JVM adapter can also run queries through Jena ARQ.
-            </p>
-            <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {surfaces.map((s) => (
-                <li>
-                  <a
-                    href={href(s.href)}
-                    class="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:border-border-strong"
-                  >
-                    <Icon name={s.icon} class="size-4 text-brand" />
-                    {s.label}
-                  </a>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </section>
 
-      {/* ---- Status + closing CTA ---- */}
-      <section>
-        <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-          <div class="flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
+          <div class="mt-10 flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
             <div class="max-w-2xl">
-              <h2 class="sp-h2">Start with a Turtle file and one query</h2>
+              <h2 class="sp-h2">Run Sparkles locally or in production</h2>
               {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
               <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
                 <Render file="status" />
               </div>
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
-              <LinkButton href={href("/getting-started/#first-dataset-over-http-and-the-web-ui")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+              <LinkButton href={href("/getting-started/")} variant="primary" size="lg" icon>Get started</LinkButton>
               <LinkButton href={href("/examples/museum/")} variant="secondary" size="lg">Museum tutorial</LinkButton>
             </div>
           </div>
@@ -982,6 +795,128 @@ const architectureLayers = [
     </footer>
   </div>
 </BaseLayout>
+
+<script>
+  import { lockScroll, mount, unlockScroll } from "@cloudflare/nimbus-docs/client";
+
+  interface LightboxShot {
+    button: HTMLButtonElement;
+    group: string;
+    caption: string;
+  }
+
+  mount("[data-sp-showcase]", (showcase) => {
+    const dialog = document.querySelector<HTMLDialogElement>("[data-sp-lightbox-dialog]");
+    if (!dialog) return () => {};
+
+    const sectionEl = dialog.querySelector<HTMLElement>("[data-sp-lightbox-section]");
+    const counterEl = dialog.querySelector<HTMLElement>("[data-sp-lightbox-counter]");
+    const captionEl = dialog.querySelector<HTMLElement>("[data-sp-lightbox-caption]");
+    const imgEl = dialog.querySelector<HTMLImageElement>("[data-sp-lightbox-img]");
+    const prevBtn = dialog.querySelector<HTMLButtonElement>("[data-sp-lightbox-prev]");
+    const nextBtn = dialog.querySelector<HTMLButtonElement>("[data-sp-lightbox-next]");
+    const closeBtn = dialog.querySelector<HTMLButtonElement>("[data-sp-lightbox-close]");
+
+    if (!sectionEl || !counterEl || !captionEl || !imgEl || !prevBtn || !nextBtn || !closeBtn) {
+      return () => {};
+    }
+
+    const triggers = [...showcase.querySelectorAll<HTMLButtonElement>("[data-sp-lightbox-trigger]")];
+    const items: LightboxShot[] = triggers.map((button) => ({
+      button,
+      group: button.dataset.spLightboxGroup ?? "",
+      caption: button.dataset.spLightboxCaption ?? "",
+    }));
+    if (items.length === 0) return () => {};
+
+    const controller = new AbortController();
+    const { signal } = controller;
+
+    let currentIndex = 0;
+    let opener: HTMLButtonElement | null = null;
+
+    const render = () => {
+      const item = items[currentIndex];
+      if (!item) return;
+      const img = item.button.querySelector<HTMLImageElement>("img");
+      imgEl.src = img?.currentSrc || img?.src || "";
+      imgEl.alt = img?.alt ?? "";
+      sectionEl.textContent = item.group;
+      counterEl.textContent = `${currentIndex + 1} / ${items.length}`;
+      captionEl.textContent = item.caption || img?.alt || "";
+      const canStep = items.length > 1;
+      prevBtn.disabled = !canStep;
+      nextBtn.disabled = !canStep;
+    };
+
+    const step = (delta: number) => {
+      if (items.length <= 1) return;
+      currentIndex = (currentIndex + delta + items.length) % items.length;
+      render();
+    };
+
+    const openAt = (index: number) => {
+      currentIndex = index;
+      opener = items[index]?.button ?? null;
+      render();
+      if (!dialog.open) {
+        dialog.showModal();
+        lockScroll();
+      }
+      closeBtn.focus({ preventScroll: true });
+    };
+
+    items.forEach((item, index) => {
+      item.button.addEventListener("click", () => openAt(index), { signal });
+    });
+
+    prevBtn.addEventListener("click", () => step(-1), { signal });
+    nextBtn.addEventListener("click", () => step(1), { signal });
+    closeBtn.addEventListener("click", () => dialog.close(), { signal });
+
+    dialog.addEventListener(
+      "click",
+      (event) => {
+        if (event.target === dialog) dialog.close();
+      },
+      { signal },
+    );
+
+    dialog.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          step(-1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          step(1);
+        }
+      },
+      { signal },
+    );
+
+    dialog.addEventListener(
+      "close",
+      () => {
+        unlockScroll();
+        if (opener && !opener.closest("[hidden]")) {
+          opener.focus();
+        }
+        opener = null;
+      },
+      { signal },
+    );
+
+    return () => {
+      controller.abort();
+      if (dialog.open) {
+        dialog.close();
+        unlockScroll();
+      }
+    };
+  });
+</script>
 
 <style>
   [id] {
@@ -1067,5 +1002,179 @@ const architectureLayers = [
   }
   .sp-showcase :global([data-nb-tabs-content]) {
     min-width: 0;
+  }
+  /* ---- Clickable screenshot triggers & lightbox dialog ---- */
+  .sp-shot-trigger {
+    display: block;
+    cursor: zoom-in;
+    border-top: 0;
+    border-left: 0;
+    border-right: 0;
+  }
+  .sp-shot-trigger:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: -2px;
+  }
+  .sp-shot-img {
+    transition: transform 200ms ease;
+  }
+  .sp-shot-trigger:hover .sp-shot-img,
+  .sp-shot-trigger:focus-visible .sp-shot-img {
+    transform: scale(1.02);
+  }
+  .sp-shot-zoom-badge {
+    position: absolute;
+    right: 0.625rem;
+    bottom: 0.625rem;
+    display: inline-grid;
+    place-items: center;
+    width: 1.875rem;
+    height: 1.875rem;
+    border-radius: 9999px;
+    border: 1px solid color-mix(in oklch, white 22%, transparent);
+    background: color-mix(in oklch, black 64%, transparent);
+    color: white;
+    opacity: 0.72;
+    backdrop-filter: blur(4px);
+    transition: opacity 150ms ease, transform 150ms ease, border-color 150ms ease;
+  }
+  .sp-shot-trigger:hover .sp-shot-zoom-badge,
+  .sp-shot-trigger:focus-visible .sp-shot-zoom-badge {
+    opacity: 1;
+    transform: scale(1.06);
+    border-color: var(--nb-brand);
+  }
+  .sp-lightbox-dialog {
+    width: 100vw;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 1rem;
+    border: 0;
+    background: transparent;
+    color: var(--nb-foreground);
+  }
+  .sp-lightbox-dialog[open] {
+    display: grid;
+    place-items: center;
+  }
+  .sp-lightbox-dialog::backdrop {
+    background: color-mix(in oklch, var(--nb-background) 88%, black 12%);
+    backdrop-filter: blur(6px);
+  }
+  .sp-lightbox-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    width: min(96vw, 84rem);
+    max-height: 94dvh;
+    padding: 0.9rem 1rem 1rem;
+    border: 1px solid var(--nb-border);
+    border-radius: var(--nb-radius);
+    background: var(--nb-card);
+    box-shadow: var(--nb-shadow-lg);
+  }
+  .sp-lightbox-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .sp-lightbox-meta {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+  .sp-lightbox-section {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--nb-foreground);
+  }
+  .sp-lightbox-counter {
+    font-family: var(--nb-font-mono);
+    font-size: 0.8125rem;
+    color: var(--nb-muted-foreground);
+  }
+  .sp-lightbox-icon-btn,
+  .sp-lightbox-nav-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    flex-shrink: 0;
+    border-radius: var(--nb-radius-sm);
+    border: 1px solid var(--nb-border);
+    background: var(--nb-card);
+    color: var(--nb-foreground);
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .sp-lightbox-icon-btn:hover,
+  .sp-lightbox-nav-btn:hover:not(:disabled) {
+    background: var(--nb-accent);
+    border-color: var(--nb-border-strong);
+  }
+  .sp-lightbox-nav-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  .sp-lightbox-icon-btn:focus-visible,
+  .sp-lightbox-nav-btn:focus-visible {
+    outline: 2px solid var(--nb-ring);
+    outline-offset: 2px;
+  }
+  .sp-lightbox-stage {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.65rem;
+    min-height: 0;
+  }
+  .sp-lightbox-media {
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    min-height: 0;
+    border-radius: var(--nb-radius-sm);
+    background: var(--nb-muted);
+    overflow: hidden;
+  }
+  .sp-lightbox-img {
+    display: block;
+    max-width: min(100%, 92vw);
+    max-height: 78dvh;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+  }
+  .sp-lightbox-caption {
+    margin: 0;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    color: var(--nb-muted-foreground);
+    text-align: center;
+  }
+  @media (max-width: 40rem) {
+    .sp-lightbox-dialog {
+      padding: 0.5rem;
+    }
+    .sp-lightbox-modal {
+      width: 96vw;
+      padding: 0.75rem;
+    }
+    .sp-lightbox-stage {
+      gap: 0.35rem;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sp-shot-img,
+    .sp-shot-zoom-badge,
+    .sp-lightbox-icon-btn,
+    .sp-lightbox-nav-btn {
+      transition: none;
+    }
   }
 </style>
