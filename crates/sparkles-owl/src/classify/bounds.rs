@@ -4825,6 +4825,15 @@ pub(super) fn classify(
     let limits = session.limits;
     let initial_retained =
         sat.pre_plan_live_bytes_poll(session.held.saturating_add(held), limits)?;
+    // A dense assertion graph can exceed the Horn budget even before
+    // classification reaches the first bound. A quotient is useful only
+    // for a cold run, where there is no previous realization to update.
+    if fallback_consistent && sat.index.is_none() && rows.len() >= 65_536 {
+        match aliases::classify(sat, rows, session, initial_retained, effort) {
+            Ok(None) | Err(Error::Memory { .. }) => {}
+            answer => return answer,
+        }
+    }
     // When the fallback ran with `horn_defer = true` (e.g. after `counting_over` -> Horn
     // deferral, where `classify/mod.rs` did not shed `sat`), `sat` can occupy more than a
     // quarter of `bounds_limit`, leaving too little headroom for even the initial lower
@@ -10640,6 +10649,7 @@ fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
     rows.has(na as u32, nb as u32)
 }
 
+mod aliases;
 pub(super) mod complement;
 mod covered;
 
