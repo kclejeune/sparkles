@@ -6577,6 +6577,39 @@ fn early_terminology_settle_handles_unrelated_nominals() {
     assert!(out.taxonomy.is_subclass(&class("Open"), &class("Common")));
 }
 
+#[test]
+fn cached_split_module_matches_exact_classification() {
+    use std::fmt::Write;
+    let mut extra = String::from(
+        "SubClassOf(:U0 ObjectUnionOf(:A0 :B0))
+         SubClassOf(:U1 ObjectUnionOf(:A1 :B1))
+         SubClassOf(:A0 :Sup)
+         SubClassOf(:B0 :Sup)
+         SubClassOf(:A1 :Sup2)
+         SubClassOf(:B1 :Sup2)
+         SubClassOf(:SubU0 :U0)
+         SubClassOf(:SubU1 :U1)",
+    );
+    for i in 0..1100 {
+        write!(extra, " SubClassOf(:Pad{i} :TopPad)").unwrap();
+    }
+    let axioms = corner(&extra);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (out, _) = classify(
+        &rows,
+        &Limits {
+            bounds: true,
+            dl_work: Some(1),
+            ..Limits::default()
+        },
+    );
+    assert!(out.complete && out.consistent && out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("SubU0"), &class("Sup")));
+    assert!(out.taxonomy.is_subclass(&class("SubU1"), &class("Sup2")));
+    assert!(!out.taxonomy.is_subclass(&class("SubU0"), &class("A0")));
+    assert!(!out.taxonomy.is_subclass(&class("SubU0"), &class("B0")));
+}
+
 /// A large ontology in which a person is male or female, one individual is known to be
 /// each, and the rest are only known to be persons. No pick holds for every element, and
 /// a guarded bound leaves each person the type of its pick.

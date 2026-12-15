@@ -4105,6 +4105,172 @@ fn open_split_module<'a, 'm>(
     }
 }
 
+/// Extracts a sound bottom-locality module for the open classes of `cap` from a
+/// pre-indexed invariant `base_loc` plus the small per-pick `picked_kept`/`picked_owned`
+/// axioms, avoiding rebuilding `LocalityIndex` over the entire ontology on every split.
+fn open_split_module_cached<'a, 'b: 'a, 'm>(
+    base_loc: &mut LocalityIndex<'b>,
+    picked_kept: &[&'a K],
+    picked_owned: &'a [K],
+    enumerations: &[&Class],
+    cap: &Cap,
+    low: &Taxonomy,
+    s: &Scratch<'m>,
+) -> Result<Option<SplitModule<'a, 'm>>, Error> {
+    if cap.count == 0 || cap.apart() || low.nodes().len() < 1024 {
+        return Ok(None);
+    }
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    let mut held = Held::new(s.meter);
+    let mut picked_given: Vec<&'a K> = Vec::new();
+    held.reserve_vec(&mut picked_given, picked_kept.len() + picked_owned.len(), s)?;
+    for ax in picked_kept.iter().copied().chain(picked_owned.iter()) {
+        scan.step()?;
+        if !assertion(ax) && !members_typed(ax) && enumerated(ax).is_none() {
+            picked_given.push(ax);
+        }
+    }
+    let mut probes = Vec::new();
+    let mut seeds = Vec::new();
+    let mut names = MeteredAxioms::new(s.meter);
+    for &c in enumerations {
+        scan.step()?;
+        let mut tmp = Held::new(s.meter);
+        tmp.grow(
+            c.as_str()
+                .len()
+                .saturating_add(crate::vocab::OWL_NOTHING.len()),
+            s,
+        )?;
+        names.push(K::SubClassOf(C::Class(c.clone()), nothing()), s)?;
+    }
+    let mut seed_probe = |iri: &str| -> Result<(), Error> {
+        held.grow((guarded::OURS.len() + 2 + iri.len()).saturating_mul(3), s)?;
+        held.push_vec(&mut probes, guarded::probe(iri), s)
+    };
+    seed_probe(crate::vocab::OWL_THING)?;
+    let mut seed_held = Held::new(s.meter);
+    for (i, node) in low.nodes().iter().enumerate() {
+        scan.step()?;
+        let Some(c) = node.classes.first() else {
+            continue;
+        };
+        if cap.extras[i].as_ref().is_none_or(|v| !v.is_empty()) {
+            seed_probe(c.as_str())?;
+            seed_held.push_vec(&mut seeds, c.as_str(), s)?;
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(c.as_str().len(), s)?;
+            names.push(K::Declaration(Entity::Class(c.clone())), s)?;
+        }
+    }
+    for probe in &probes {
+        scan.step()?;
+        seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
+    }
+
+    struct ModGuard<'a, 's, 'm> {
+        m: crate::transform::ExtractedModule<'a>,
+        meter: &'s Meter<'m>,
+    }
+    impl Drop for ModGuard<'_, '_, '_> {
+        fn drop(&mut self) {
+            self.m.free(self.meter);
+        }
+    }
+    let stopped = OnceCell::new();
+    let stop = || record_stop(s.limits, &stopped);
+    let mut m_base = ModGuard {
+        m: match base_loc.bottom_module_iris(&seeds, None, &stop, s.meter) {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(Stopped::Memory) => return Ok(None),
+            Err(Stopped::Caller) => return Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
+        },
+        meter: s.meter,
+    };
+
+    let mut picked_used = Vec::new();
+    held.reserve_vec(&mut picked_used, picked_given.len(), s)?;
+    picked_used.resize(picked_given.len(), false);
+    let mut picked_sig: FxHashSet<&'a str> = FxHashSet::default();
+    let mut extra_seeds: Vec<&'a str> = Vec::new();
+    loop {
+        extra_seeds.clear();
+        for (i, &ax) in picked_given.iter().enumerate() {
+            scan.step()?;
+            if picked_used[i] {
+                continue;
+            }
+            let bot_local = match ax {
+                K::SubClassOf(C::Class(a), _) => {
+                    let iri = a.as_str();
+                    iri != crate::vocab::OWL_THING
+                        && !m_base.m.preserves(base_loc, iri)
+                        && !picked_sig.contains(iri)
+                }
+                K::SubClassOf(C::ObjectIntersectionOf(cs), _) => cs.iter().any(|c| {
+                    matches!(c, C::Class(a) if a.as_str() != crate::vocab::OWL_THING
+                        && !m_base.m.preserves(base_loc, a.as_str())
+                        && !picked_sig.contains(a.as_str()))
+                }),
+                _ => false,
+            };
+            if bot_local {
+                continue;
+            }
+            picked_used[i] = true;
+            visit_axiom_entities(ax, &mut |e| {
+                scan.step()?;
+                let iri = match e {
+                    EntityRef::Class(c) => c.as_str(),
+                    EntityRef::ObjectProperty(p) => p.as_str(),
+                    EntityRef::DataProperty(p) => p.as_str(),
+                    EntityRef::NamedIndividual(n) => n.as_str(),
+                    EntityRef::Datatype(d) => d,
+                    _ => return Ok(()),
+                };
+                if held.insert_set(&mut picked_sig, iri, s)? {
+                    held.push_vec(&mut extra_seeds, iri, s)?;
+                }
+                Ok::<(), Error>(())
+            })?;
+        }
+        if extra_seeds.is_empty() {
+            break;
+        }
+        for &iri in &extra_seeds {
+            seed_held.push_vec(&mut seeds, iri, s)?;
+        }
+        let stopped2 = OnceCell::new();
+        let stop2 = || record_stop(s.limits, &stopped2);
+        let next_m = match base_loc.bottom_module_iris(&seeds, None, &stop2, s.meter) {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(Stopped::Memory) => return Ok(None),
+            Err(Stopped::Caller) => {
+                return Err(stopped2.into_inner().unwrap_or(Error::Cancelled));
+            }
+        };
+        m_base = ModGuard {
+            m: next_m,
+            meter: s.meter,
+        };
+    }
+
+    let used_count = picked_used.iter().filter(|&&b| b).count();
+    let mut rows: Vec<&'a K> = Vec::new();
+    s.reserve(&mut rows, m_base.m.axioms.len().saturating_add(used_count))?;
+    rows.extend(m_base.m.axioms.iter().copied());
+    for (i, &ax) in picked_given.iter().enumerate() {
+        if picked_used[i] {
+            rows.push(ax);
+        }
+    }
+    drop(m_base);
+    Ok(Some((HeldVec::new(s.meter, rows), names)))
+}
+
 /// Row exhaustion declines the optional proof. A caller stop must propagate.
 #[derive(Debug)]
 enum ScanStop {
@@ -5749,6 +5915,7 @@ fn classify_inner(
     let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, false, &s)? else {
         return Ok(None);
     };
+    let lower_bytes = Cell::new(low.held.bytes);
     let mut saved_low = if can_keep_low(low.held.bytes, &meter) {
         Some((low, low_stats, low_with))
     } else {
@@ -6137,6 +6304,7 @@ fn classify_inner(
             && limits.max_memory.is_some_and(|m| {
                 m >= super::HORN_MEMORY_CEILING.saturating_mul(2) && live_bytes(&meter) <= m / 4
             });
+        lower_bytes.set(lower_bytes.get().max(next.held.bytes));
         saved_low = if retain_refined || can_keep_low(next.held.bytes, &meter) {
             Some((next, stats, with))
         } else {
@@ -6304,6 +6472,40 @@ fn classify_inner(
                 None
             };
             let mut seen_split = SeenUppers::new(&meter);
+            // Pre-compute the invariant marked base/class/individual axioms for
+            // `plain_roles && only_enumerations` so subsequent `cls_only` split runs
+            // can reuse a single `LocalityIndex` instead of rebuilding it on every pick.
+            let pre_base_marked: Option<split::Marked<'_>> = if limits.charge.is_none()
+                && plain_roles
+                && only_enumerations
+                && held.len() >= 150_000
+                && low_tax.nodes().len() >= 1024
+                && limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2)
+            {
+                let start_mark = meter.mark();
+                match split::marked(
+                    &held,
+                    &[],
+                    &slots,
+                    &plain,
+                    None,
+                    &individuals,
+                    &low_types,
+                    &nameless,
+                    &s,
+                ) {
+                    Ok(Some(bm)) => Some(bm),
+                    Ok(None) | Err(Error::Memory { .. }) => {
+                        meter.settle(start_mark, 0, 0);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let mut pre_base_loc: Option<LocalityIndex<'_>> = None;
+            let mut pre_base_loc_tried = false;
             // Lazily cache the invariant marked base/class/individual axioms across split
             // picks without `root_alt` when headroom permits, avoiding rescanning the full
             // base ontology and regenerating class/individual marks on every split run.
@@ -6447,6 +6649,111 @@ fn classify_inner(
                     && (base_marked.is_some()
                         || limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2));
                 let (outcome, classes_only) = loop {
+                    if root_alt_cfg.is_none()
+                        && let Some(bm) = pre_base_marked.as_ref()
+                    {
+                        let Some(picked) =
+                            split::marked_inputs(&[], &owned, &slots, &plain, None, &s)?
+                        else {
+                            meter.free(owned_after_heap + owned_before_vec);
+                            return Ok(SplitRun::Stop);
+                        };
+                        let want_mod =
+                            cap.count > 0 && !cap.apart() && low_tax.nodes().len() >= 1024;
+                        if want_mod && !pre_base_loc_tried {
+                            pre_base_loc_tried = true;
+                            let mut given: Vec<&K> = Vec::new();
+                            let mut given_held = Held::new(&meter);
+                            if given_held
+                                .reserve_vec(&mut given, bm.kept.len() + bm.owned.len(), &s)
+                                .is_ok()
+                            {
+                                let mut scan = TerminologyScan { limits, steps: 0 };
+                                for ax in bm.kept.iter().copied().chain(bm.owned.iter()) {
+                                    scan.step()?;
+                                    if !assertion(ax)
+                                        && !members_typed(ax)
+                                        && enumerated(ax).is_none()
+                                    {
+                                        given.push(ax);
+                                    }
+                                }
+                                let stopped = OnceCell::new();
+                                let stop = || record_stop(limits, &stopped);
+                                match LocalityIndex::build(&given, &stop, &meter) {
+                                    Ok(ix) => pre_base_loc = Some(ix),
+                                    Err(Stopped::Memory) => {}
+                                    Err(Stopped::Caller) => {
+                                        return Err(stopped
+                                            .into_inner()
+                                            .unwrap_or(Error::Cancelled));
+                                    }
+                                }
+                            }
+                        }
+                        if want_mod
+                            && let Some(loc) = pre_base_loc.as_mut()
+                            && let Some((module, names)) = match open_split_module_cached(
+                                loc,
+                                &picked.kept,
+                                &picked.owned,
+                                &enumerations,
+                                cap,
+                                &low_tax,
+                                &s,
+                            ) {
+                                Ok(m) => m,
+                                Err(Error::Memory { .. }) => None,
+                                Err(e) => return Err(e),
+                            }
+                        {
+                            let outcome = run_on_sat_outcome(
+                                &module,
+                                &[],
+                                names.as_slice(),
+                                &[],
+                                true,
+                                runs,
+                            )?;
+                            drop((module, names));
+                            meter.free(
+                                heap(&picked.owned)
+                                    + vec_bytes(&picked.owned)
+                                    + vec_bytes(&picked.kept),
+                            );
+                            if !matches!(outcome, RunSatOutcome::Memory) {
+                                break (outcome, true);
+                            }
+                            if let Some(mut loc) = pre_base_loc.take() {
+                                loc.free(&meter);
+                            }
+                            continue;
+                        }
+                        if !want_mod {
+                            let outcome = run_on_sat_outcome(
+                                &bm.kept,
+                                &picked.kept,
+                                &bm.owned,
+                                &picked.owned,
+                                true,
+                                runs,
+                            )?;
+                            meter.free(
+                                heap(&picked.owned)
+                                    + vec_bytes(&picked.owned)
+                                    + vec_bytes(&picked.kept),
+                            );
+                            if !matches!(outcome, RunSatOutcome::Memory) {
+                                break (outcome, false);
+                            }
+                        } else {
+                            meter.free(
+                                heap(&picked.owned)
+                                    + vec_bytes(&picked.owned)
+                                    + vec_bytes(&picked.kept),
+                            );
+                        }
+                    }
                     if cached && cache_base_marked {
                         let start_mark = meter.mark();
                         let cached_before = base_marked.as_ref().map_or(0, |(_, bytes)| *bytes);
@@ -6802,7 +7109,7 @@ fn classify_inner(
             // fallback if a large residual or unsat-in-all set still remains).
             if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
-                let heavy_lower = released_lower.get() >= 256 * 1024 * 1024;
+                let heavy_lower = released_lower.get().max(lower_bytes.get()) >= 256 * 1024 * 1024;
                 let max_rot =
                     split::max_union_group_size(&heads).clamp(2, if heavy_lower { 3 } else { 6 });
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
@@ -6944,9 +7251,14 @@ fn classify_inner(
                                     } else {
                                         rot_no_shrink += 1;
                                         let ow = cap.open_work();
-                                        if rot >= 2
-                                            && ((ow.0 == 0 && (rot_no_shrink >= 2 || ow.2 <= 100))
-                                                || (rot_no_shrink >= 2 && ow.2 <= 100))
+                                        if (ow.1 == 0
+                                            && ow.2 == 0
+                                            && ow.3 == 0
+                                            && rot_no_shrink >= 1)
+                                            || (rot >= 2
+                                                && ((ow.0 == 0
+                                                    && (rot_no_shrink >= 2 || ow.2 <= 100))
+                                                    || (rot_no_shrink >= 2 && ow.2 <= 100)))
                                         {
                                             break;
                                         }
@@ -6968,9 +7280,47 @@ fn classify_inner(
                     let mut mask = Vec::new();
                     scratch.reserve_vec(&mut mask, words, &s)?;
                     mask.resize(words, 0u64);
+                    // First try avoiding all remaining open targets simultaneously in one
+                    // split run; non-opposing targets close at once before falling back to
+                    // single-target avoidance for any opposing residual.
+                    let mut any_all = false;
+                    for (x, extra) in cap.extras.iter().enumerate() {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            return Ok(None);
+                        }
+                        if x == low_rows.bottom as usize || low_tax.node(x).classes.is_empty() {
+                            continue;
+                        }
+                        let Some(extra) = extra else {
+                            continue;
+                        };
+                        for &id in extra {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            mask[id as usize / 64] |= 1u64 << (id % 64);
+                            any_all = true;
+                        }
+                    }
+                    if any_all {
+                        let result = run_split(
+                            best_pick,
+                            best_pick,
+                            Some(&mask),
+                            Some(&mask),
+                            None,
+                            None,
+                            cap,
+                            runs,
+                        )?;
+                        mask.fill(0);
+                        if matches!(result, SplitRun::Stop) {
+                            stalled_split = true;
+                        }
+                    }
                     let mut tried = FxHashMap::<u32, ()>::default();
                     for _ in 0..AVOIDING {
-                        if closed(cap) {
+                        if stalled_split || closed(cap) {
                             break;
                         }
                         let mut held = Held::new(&meter);
@@ -7369,6 +7719,11 @@ fn classify_inner(
                     }
                 }
             }
+            drop(run_split);
+            if let Some(mut loc) = pre_base_loc.take() {
+                loc.free(&meter);
+            }
+            drop(pre_base_marked);
             drop(seen_split);
             Ok(Some(()))
         };
