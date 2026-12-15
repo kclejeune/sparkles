@@ -368,15 +368,102 @@ pub(super) struct NomIx {
     width: u32,
 }
 
-/// In-place, zero-allocation heapsort that polls `tick` on every sift step so that
-/// large inputs observe cancellation or deadlines without waiting for the entire sort.
+/// In-place, zero-allocation sort that polls `tick` on every element step so that large
+/// inputs observe cancellation or deadlines without waiting for the entire sort. A poll
+/// that stops it leaves the elements permuted and none lost. The sort partitions three
+/// ways around a median of three that it first moves to the front of the range, which
+/// takes a run of equal elements out in one pass, and sorts short ranges by insertion. A
+/// range that keeps partitioning unevenly goes to the heapsort of [`sort_polled_by`], so
+/// the worst case stays `O(n log n)`. Equal elements of a total order are interchangeable,
+/// so the result is the one the heapsort gives, in far fewer comparisons and moves of the
+/// long lists of axioms and names that the bounds sort.
 pub(super) fn sort_polled<T: Ord, E>(
     slice: &mut [T],
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), E> {
-    sort_polled_by(slice, T::lt, tick)
+    /// the longest range that insertion sorts
+    const SHORT: usize = 16;
+    // The ranges left to sort. The smaller side of a partition is sorted first, so a
+    // pushed range is at least as long as the one in hand, and the stack holds at most
+    // one range for each halving of the slice.
+    let mut stack = [(0usize, 0usize); usize::BITS as usize];
+    let mut top = 0;
+    let (mut lo, mut hi) = (0, slice.len());
+    // the uneven partitions the sort accepts before the heapsort takes a range
+    let mut uneven = 2 * (usize::BITS - slice.len().leading_zeros()) as usize;
+    loop {
+        if hi - lo <= SHORT {
+            for i in lo + 1..hi {
+                tick(1)?;
+                let mut j = i;
+                while j > lo && slice[j - 1] > slice[j] {
+                    tick(1)?;
+                    slice.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        } else {
+            let (mid, last) = (lo + (hi - lo) / 2, hi - 1);
+            let (a, b, c) = (&slice[lo], &slice[mid], &slice[last]);
+            let median = if (a <= b) == (b <= c) {
+                mid
+            } else if (b <= a) == (a <= c) {
+                lo
+            } else {
+                last
+            };
+            slice.swap(lo, median);
+            // `[lo, lt)` is below the pivot, `[lt, i)` equals it, with the pivot itself at
+            // `lt`, and `[gt, hi)` is above
+            let (mut lt, mut i, mut gt) = (lo, lo + 1, hi);
+            while i < gt {
+                tick(1)?;
+                match slice[i].cmp(&slice[lt]) {
+                    std::cmp::Ordering::Less => {
+                        slice.swap(lt, i);
+                        lt += 1;
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        gt -= 1;
+                        slice.swap(i, gt);
+                    }
+                    std::cmp::Ordering::Equal => i += 1,
+                }
+            }
+            let (small, mut large) = if lt - lo <= hi - gt {
+                ((lo, lt), (gt, hi))
+            } else {
+                ((gt, hi), (lo, lt))
+            };
+            if small.1 - small.0 < (hi - lo) / 8 {
+                if uneven == 0 {
+                    sort_polled_by(&mut slice[large.0..large.1], T::lt, tick)?;
+                    large = (large.1, large.1);
+                } else {
+                    uneven -= 1;
+                }
+            }
+            if large.1 - large.0 > 1 {
+                stack[top] = large;
+                top += 1;
+            }
+            if small.1 - small.0 > 1 {
+                (lo, hi) = small;
+                continue;
+            }
+        }
+        if top == 0 {
+            return Ok(());
+        }
+        top -= 1;
+        (lo, hi) = stack[top];
+    }
 }
 
+/// In-place, zero-allocation heapsort that polls `tick` on every sift step. It makes no
+/// assumption about `less` beyond a strict weak order, and it is the fallback of the
+/// partitioning sorts.
 pub(super) fn sort_polled_by<T, E>(
     slice: &mut [T],
     less: impl Fn(&T, &T) -> bool,
@@ -487,7 +574,7 @@ pub(super) fn sort_polled_keys<T: Ord + Copy, E>(
             };
             if small.1 - small.0 < (hi - lo) / 8 {
                 if uneven == 0 {
-                    sort_polled(&mut slice[large.0..large.1], tick)?;
+                    sort_polled_by(&mut slice[large.0..large.1], T::lt, tick)?;
                     large = (large.1, large.1);
                 } else {
                     uneven -= 1;
@@ -20065,6 +20152,90 @@ mod tests {
                 assert_eq!(got, want, "a stopped sort keeps every key");
             }
         }
+    }
+
+    /// Owned strings, which the sort moves by swaps and compares through a reference
+    /// to the pivot's place in the slice.
+    fn owned_lists() -> Vec<Vec<String>> {
+        key_lists()
+            .into_iter()
+            .map(|list| list.iter().map(|k| format!("urn:k:{k:010}")).collect())
+            .collect()
+    }
+
+    #[test]
+    fn sort_polled_sorts_owned_values_as_the_standard_sort_does() {
+        for list in owned_lists() {
+            let mut want = list.clone();
+            want.sort_unstable();
+            let mut got = list.clone();
+            let mut ticks = 0usize;
+            let done = sort_polled(&mut got, &mut |n| {
+                ticks += n;
+                Ok::<(), ()>(())
+            });
+            assert_eq!(done, Ok(()));
+            assert_eq!(got, want, "{list:?}");
+            // the heapsort gives the same list, since equal elements are interchangeable
+            let mut heap = list.clone();
+            sort_polled_by(&mut heap, String::lt, &mut |_| Ok::<(), ()>(())).unwrap();
+            assert_eq!(heap, want);
+            // every step polls, and the fallback keeps the work within n log n
+            let n = list.len().max(2);
+            let bound = 16 * n * (usize::BITS - n.leading_zeros()) as usize;
+            assert!(ticks <= bound, "{} ticks for {} values", ticks, list.len());
+            assert!(list.len() < 2 || ticks >= list.len() - 1);
+        }
+    }
+
+    #[test]
+    fn sort_polled_stops_at_the_failing_poll_and_loses_no_value() {
+        for list in owned_lists() {
+            let mut total = 0usize;
+            sort_polled(&mut list.clone(), &mut |n| {
+                total += n;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            let mut want = list.clone();
+            want.sort_unstable();
+            for stop_at in [1, 2, total / 2, total] {
+                if stop_at == 0 || stop_at > total {
+                    continue;
+                }
+                let mut got = list.clone();
+                let mut ticks = 0usize;
+                let stopped = sort_polled(&mut got, &mut |n| {
+                    ticks += n;
+                    if ticks >= stop_at { Err(()) } else { Ok(()) }
+                });
+                assert_eq!(stopped, Err(()));
+                assert_eq!(ticks, stop_at, "no step runs after the poll that stops");
+                got.sort_unstable();
+                assert_eq!(got, want, "a stopped sort keeps every value");
+            }
+        }
+    }
+
+    #[test]
+    fn sort_polled_keeps_its_bound_on_alternating_runs() {
+        // A long list of distinct values that alternates between a rising and a falling
+        // run sorts as the standard sort does, within the bound on the work that the
+        // heapsort of an uneven range keeps.
+        let n = 1usize << 14;
+        let mut list: Vec<u64> = (0..n as u64)
+            .map(|i| if i % 2 == 0 { i } else { n as u64 * 2 - i })
+            .collect();
+        let mut want = list.clone();
+        want.sort_unstable();
+        let mut ticks = 0usize;
+        sort_polled(&mut list, &mut |k| {
+            ticks += k;
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(list, want);
+        assert!(ticks <= 16 * n * (usize::BITS - n.leading_zeros()) as usize);
     }
 
     fn stop_during_first_clause_key(old: &DlIx, new: &DlIx, stop_at: usize) {
