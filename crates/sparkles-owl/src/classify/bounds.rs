@@ -5718,6 +5718,9 @@ fn classify_inner(
             };
             if slots.is_empty()
                 && (neg_univ_heavy
+                    // With many individuals and no consistent global choice,
+                    // reserve the remaining work for profile-specific picks.
+                    || (cap.count == 0 && individuals.len() >= 256)
                     || (large_ontology
                         && cap.count == 0
                         && ScanStop::finish(has_many_neg_universals(&triggers, 4, &s))?
@@ -6273,7 +6276,9 @@ fn classify_inner(
             // fallback if a large residual or unsat-in-all set still remains).
             if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
-                let max_rot = split::max_union_group_size(&heads).clamp(2, 6);
+                let heavy_lower = released_lower.get() >= 256 * 1024 * 1024;
+                let max_rot =
+                    split::max_union_group_size(&heads).clamp(2, if heavy_lower { 3 } else { 6 });
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
                 // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick
@@ -6293,8 +6298,8 @@ fn classify_inner(
                 };
                 if !units.is_empty() {
                     let mut isolate_runs = 0usize;
-                    const MAX_ISOLATE_RUNS: usize = 28;
-                    const MAX_ISOLATE_PER_ROT: usize = 16;
+                    let max_isolate_runs = if heavy_lower { 6 } else { 28 };
+                    let max_isolate_per_rot = if heavy_lower { 4 } else { 16 };
                     let mut rot_no_shrink = 0usize;
                     for rot in 0..max_rot {
                         if stalled_split || closed(cap) {
@@ -6334,7 +6339,7 @@ fn classify_inner(
                                 ..
                             } => {
                                 let collapsed = !folded || this_unsat > collapse_thresh;
-                                if collapsed && active.len() > 1 && isolate_runs < MAX_ISOLATE_RUNS
+                                if collapsed && active.len() > 1 && isolate_runs < max_isolate_runs
                                 {
                                     let mut rot_iso = 0usize;
                                     let mut queue: std::collections::VecDeque<Vec<usize>> =
@@ -6346,8 +6351,8 @@ fn classify_inner(
                                     while let Some(grp) = queue.pop_front() {
                                         if stalled_split
                                             || closed(cap)
-                                            || isolate_runs >= MAX_ISOLATE_RUNS
-                                            || rot_iso >= MAX_ISOLATE_PER_ROT
+                                            || isolate_runs >= max_isolate_runs
+                                            || rot_iso >= max_isolate_per_rot
                                         {
                                             break;
                                         }
@@ -6655,6 +6660,8 @@ fn classify_inner(
                             && cap.open_work().0 == 0
                         {
                             2
+                        } else if heavy_lower {
+                            3
                         } else {
                             MAX_SHUN_RUNS
                         };
@@ -8113,7 +8120,7 @@ fn classify_inner(
                 return Ok(None);
             };
             let max_batch_module = if large { 4_096 } else { max_batch_module };
-            const SINGLETON_MODULE_CAP: usize = 65_536;
+            const SINGLETON_MODULE_CAP: usize = 262_144;
             const UNSAT_BATCH_SIZE: usize = 16;
             const BACKUP_BATCH_SIZE: usize = 16;
             const QUERY_BATCH_OBLS: usize = 64;
@@ -9677,6 +9684,13 @@ fn classify_inner(
         res
     };
 
+    // Prefer guarding all existentials, then just functional ones, then
+    // keep every restriction intact while still choosing by profile.
+    let assigned_guard = |cap: &mut Cap, runs: &mut usize| -> Result<bool, Error> {
+        Ok(guard(2, true, cap, runs)?
+            || (!cap.broken && guard(1, true, cap, runs)?)
+            || (!cap.broken && guard(0, true, cap, runs)?))
+    };
     // The rounds of guarded bounds, each made once: while no bound is consistent or
     // the bounds leave the types of an individual apart, and once more for the classes
     // that a module does not settle.
@@ -9724,12 +9738,10 @@ fn classify_inner(
             round += 1;
             let before_work = cap.open_work();
             let had_consistent = cap.count > 0;
-            let added = guard(elect_mode, assign, &mut cap, &mut effort.runs)?;
-            if !added && !cap.broken && elect_mode == 2 && assign {
-                let func_added = guard(1, true, &mut cap, &mut effort.runs)?;
-                if !func_added && !cap.broken {
-                    guard(0, true, &mut cap, &mut effort.runs)?;
-                }
+            if elect_mode == 2 && assign {
+                assigned_guard(&mut cap, &mut effort.runs)?;
+            } else {
+                guard(elect_mode, assign, &mut cap, &mut effort.runs)?;
             }
             if cap.broken {
                 return Ok(None);
@@ -9765,6 +9777,15 @@ fn classify_inner(
                 }
                 effort.settled = 0;
                 effort.tableau = 0;
+            }
+            if guardable {
+                let added = guard(0, true, &mut cap, &mut effort.runs)?;
+                if cap.broken {
+                    return Ok(None);
+                }
+                if added && (!cap.apart() || cap.open_work() != cur_work) {
+                    continue;
+                }
             }
         }
         if cap.count == 0 || cap.apart() {
@@ -9869,6 +9890,24 @@ fn classify_inner(
             meter.free(vec_bytes(&open));
             break;
         }
+        // A few choices can leave hundreds of classes open. Try assigning
+        // those choices by profile before the wide tableau pass. With many
+        // triggers, the guarded runs can cost more than the entire batch.
+        if large_ontology
+            && open.len() > 256
+            && guardable
+            && round < rounds.len()
+            && triggers.len() <= 64
+        {
+            meter.free(vec_bytes(&open));
+            drop(open);
+            round = rounds.len();
+            assigned_guard(&mut cap, &mut effort.runs)?;
+            if cap.broken {
+                return Ok(None);
+            }
+            continue;
+        }
         // First try the existing terminology / single-module settlement when small, then
         // batched signature-preserving star/bottom modules on large ontologies or after
         // guarded rounds are exhausted.
@@ -9951,9 +9990,7 @@ fn classify_inner(
             return Ok(None);
         }
         round = rounds.len();
-        let added = guard(2, true, &mut cap, &mut effort.runs)?
-            || (!cap.broken && guard(1, true, &mut cap, &mut effort.runs)?)
-            || (!cap.broken && guard(0, true, &mut cap, &mut effort.runs)?);
+        let added = assigned_guard(&mut cap, &mut effort.runs)?;
         let Some(has_counted_gap) = counted_gap(&s)? else {
             return Ok(None);
         };

@@ -89,7 +89,7 @@ use std::sync::Arc;
 /// The most steps of the tests of one call.
 pub(super) const WORK: usize = 1 << 26;
 /// The most nodes of one completion tree.
-const NODES: usize = 1 << 14;
+const NODES: usize = 1 << 16;
 /// The most members of a property disjointness that is read as its pairs.
 const PAIRS: usize = 64;
 /// Class disjointness above this width uses linear-space disjoint groups instead of pairs.
