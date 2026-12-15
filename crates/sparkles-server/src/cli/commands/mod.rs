@@ -34,6 +34,8 @@ pub mod ping;
 pub mod queries;
 pub mod query;
 pub mod quota;
+#[cfg(feature = "reasoning")]
+pub mod reason;
 #[cfg(feature = "auth")]
 pub mod resources;
 pub mod schema;

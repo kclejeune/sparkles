@@ -123,11 +123,25 @@ fn run() -> Result<ExitCode> {
     }
     #[cfg(feature = "auth")]
     let remote_query_flags = matches
+        .subcommand()
+        .filter(|(name, _)| *name == "reason")
+        .map_or(&matches, |(_, args)| args)
         .subcommand_matches("query")
         .map(cli::target::RemoteQueryFlags::from_matches)
         .unwrap_or_default();
     let cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| err.format(&mut command).exit());
+    // Resolve the facade before checking branch support or selecting a handler.
+    #[cfg(feature = "reasoning")]
+    let cli = {
+        let mut cli = cli;
+        if let Cmd::Reason { cmd } = cli.cmd {
+            cli.cmd = cmd
+                .route()
+                .unwrap_or_else(|err| err.format(&mut command).exit());
+        }
+        cli
+    };
     let update_target = match &cli.cmd {
         Cmd::Update(args) => Some(args.resolve(cli.branch.as_deref(), cli.commit_digests)?),
         _ => None,
@@ -353,6 +367,8 @@ fn run_command(
         Cmd::Revert(args) => commands::branch::run_revert(args, opts),
         Cmd::CherryPick(args) => commands::branch::run_cherry_pick(args, opts),
         Cmd::Stats(args) => commands::stats::run(args, opts),
+        #[cfg(feature = "reasoning")]
+        Cmd::Reason { .. } => unreachable!("reason was routed before dispatch"),
         Cmd::Infer(args) => commands::infer::run(args, opts, no_validate),
         Cmd::Schema(args) => commands::schema::run(args, opts),
         Cmd::Shacl(args) => commands::shacl::run(args, opts),

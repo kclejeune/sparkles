@@ -43,6 +43,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "geo-index",
             "vector",
             "schema",
+            "reason",
             "infer",
             "ontology",
             "shacl",

@@ -133,6 +133,7 @@ SHACL and ShEx constraints, and build search or graph-analytics indexes.
 
 | Command | Purpose | Key flags and defaults | Lock / ownership |
 |---|---|---|---|
+| [`reason`](../reasoning/README.md#reasoning-from-the-command-line) | Materialize rules, classify OWL ontologies, query, explain, check diagnostics, compare entailments or clear inferences. | `--profile`, `--loc PATH`, `--server URL --dataset NAME`, ontology file or query data files, depending on the subcommand. | The underlying `infer`, `ontology` or `query` command determines the lock and exit status. |
 | `ontology` | Inspect OWL 2 summaries, axioms, profiles, edits, and classifications on a store or ontology file. | `--loc PATH`, `--server URL --dataset NAME`, or file path; `--graph`, `--no-imports`, `--mode lenient\|strict` (`lenient`), `--iri-mode strict\|lenient` (`strict`, env `SPARKLES_IRI_MODE`). | Local lock on `--loc`; read-only on ontology files; remote HTTP on `--server`. |
 | `infer` | Materialize inferences (`rdfs`, `rdfs-simple`, `owl-rl`, or Jena rules), export derived triples, inspect status, or run consistency checks (`--check`). | `--loc PATH`, `--no-validate`. | Local lock on `--loc`. |
 | `schema` | Print classes, predicates, exact counts, and RDFS/OWL declarations. | `--loc PATH` or `--data FILE`. | Local lock on `--loc`; no lock on `--data`. |

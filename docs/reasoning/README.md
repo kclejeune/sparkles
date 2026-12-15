@@ -8,6 +8,30 @@ Sparkles derives facts through materialized rule closures, Fuseki-compatible RDF
 
 ![Reasoning and validation overview spanning RDFS-on-read, demand/QL, materialization, OWL 2 classification, and SHACL/ShEx](../images/reasoning-overview.svg)
 
+## Reasoning from the command line
+
+`sparkles reason run --loc db` selects a materialization profile automatically.
+An explicit `--profile` selects `rdfs-simple`, `rdfs`, `owl-rl` or `shacl-af`.
+`--rules FILE` supplies Jena or Datalog rules. The local commands `status`,
+`diagnostics`, `explain`, `diff` and `clear` use the same database as `infer`.
+
+With `--profile el` or `--profile dl`, `run` classifies an ontology from a file,
+a database or a server. `classify` defaults to the tiered classifier and
+`dl-query` evaluates a class expression. `run --profile ql` checks OWL 2 QL
+conformance without writing inferences. QL rewriting runs during SPARQL queries.
+
+```sh
+sparkles reason run --loc db --profile rl
+sparkles reason classify schema.ofn --profile el --format json
+sparkles reason query --loc db --profile owl-ql 'ASK { ?x a <urn:Person> }'
+```
+
+`reason query` selects a profile automatically by default. An explicit profile
+or rule file selects demand reasoning unless `--reasoning` sets the mode.
+`--reasoning materialized` reads stored inferences. For local RDFS on read,
+`--reasoning rdfs` keeps stored inferences and uses the default graph as
+schema unless `--rdfs` or `--rdfs-graph` supplies one.
+
 ## Choosing a reasoning mode
 
 Sparkles separates stored materialization from query-time derivation and rewriting so each workload chooses its own balance of write cost, memory, and query latency.

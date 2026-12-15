@@ -318,6 +318,13 @@ impl clap::FromArgMatches for CheckTargets {
         let Some((name, mut args)) = root.subcommand() else {
             return Ok(Self);
         };
+        #[cfg(feature = "reasoning")]
+        if name == "reason" {
+            super::commands::reason::validate(args)?;
+            if args.subcommand_name() == Some("query") {
+                return Ok(Self);
+            }
+        }
         if !matches!(
             name,
             "load"
@@ -334,6 +341,7 @@ impl clap::FromArgMatches for CheckTargets {
                 | "quota"
                 | "compaction"
                 | "ontology"
+                | "reason"
                 | "merge"
                 | "revert"
                 | "cherry-pick"
@@ -348,7 +356,8 @@ impl clap::FromArgMatches for CheckTargets {
         };
         let local = match name {
             "dataset" => "data_dir",
-            "ontology" if explicit("file") => "file",
+            "ontology" | "reason" if explicit("file") => "file",
+            "reason" if explicit("file_option") => "file_option",
             _ => "loc",
         };
         let local_label = matches!(name, "memory" | "graphrag");

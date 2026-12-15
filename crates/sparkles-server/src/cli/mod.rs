@@ -568,6 +568,12 @@ pub(crate) enum Cmd {
     History(commands::history::HistoryArgs),
     /// List the database's commits (works while a server holds the database)
     Log(commands::log::LogArgs),
+    /// Materialize rules, classify OWL ontologies, query with reasoning or explain inferences
+    #[cfg(feature = "reasoning")]
+    Reason {
+        #[command(subcommand)]
+        cmd: commands::reason::ReasonCmd,
+    },
     /// Materialize inferences (rdfs, rdfs-simple, owl-rl or a Jena rules file), show
     /// their status, or check the data for OWL 2 RL inconsistencies
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]

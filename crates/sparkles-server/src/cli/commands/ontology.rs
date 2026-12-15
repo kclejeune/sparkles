@@ -150,70 +150,7 @@ pub enum OntologyCmd {
     /// classes. Exits with status 1 when the ontology is inconsistent or has an
     /// unsatisfiable class, and with status 2 for a partial answer (--partial) that is
     /// otherwise clean
-    Classify {
-        /// An ontology file to classify without a database (Turtle, RDF/XML, OWL
-        /// functional-style syntax, … by its extension)
-        file: Option<PathBuf>,
-        /// In a chain from FILE, write the ontology to this file after the command
-        /// (repeatable)
-        #[arg(short = 'o', long)]
-        output: Vec<PathBuf>,
-        #[command(flatten)]
-        at: Target,
-        #[command(flatten)]
-        read: Read,
-        /// Classify the terminology alone, not the assertions, which a classification
-        /// reads by default
-        #[arg(long, conflicts_with = "assertions")]
-        no_assertions: bool,
-        /// Classify with the assertions, as the default does
-        #[arg(long, hide = true)]
-        assertions: bool,
-        /// Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom
-        /// outside OWL 2 EL
-        #[arg(long)]
-        el_only: bool,
-        /// Write the taxonomy to this named graph in one commit
-        #[arg(long)]
-        target: Option<String>,
-        /// The commit message of the write
-        #[arg(long)]
-        message: Option<String>,
-        /// Describe this class: its equivalent classes, direct superclasses and
-        /// subclasses, and all superclasses
-        #[arg(long)]
-        about: Option<String>,
-        /// Worker threads (0: the algorithm pool's share for one call)
-        #[arg(long, default_value_t = 0)]
-        threads: usize,
-        /// Exit with status 0 when classes are unsatisfiable but the ontology is
-        /// consistent
-        #[arg(long)]
-        allow_unsatisfiable: bool,
-        /// Stop the run after this many seconds (fractions allowed)
-        #[arg(long)]
-        timeout: Option<f64>,
-        /// When the deadline, cancellation or memory budget stops a classification after
-        /// saturation begins, answer what the active EL, Horn or disjunctive tier proved,
-        /// with the classes it left open and the consistency it knows, and exit with
-        /// status 2. Not with --target, --format ofn or a chain
-        #[arg(long)]
-        partial: bool,
-        /// Refuse with an error, as HermiT does, when the classifier would leave an
-        /// axiom out or use one only in part, so that the answer is complete for the
-        /// whole ontology or there is none. The error names the axioms and the rules
-        #[arg(long)]
-        strict: bool,
-        /// The expansion strategy of the disjunctive rules: cautious or eager
-        #[arg(long, default_value = "cautious")]
-        expansion: String,
-        /// ofn, owx, omn, obo, obographs, json or text
-        #[arg(long, default_value = "ofn")]
-        format: String,
-        /// The commands that follow in a chain
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-        rest: Vec<String>,
-    },
+    Classify(ClassifyArgs),
     /// Assert the inferred axioms in the ontology, as `robot reason` does, with its
     /// options; other commands can follow in one chain. Exits with status 1 when the
     /// ontology is inconsistent or has an unsatisfiable class or property
@@ -231,44 +168,7 @@ pub enum OntologyCmd {
     Materialize(ontology_chain::MaterializeArgs),
     /// Evaluate a DL query class expression (Manchester syntax by default, functional-style
     /// or JSON) for equivalent classes, superclasses, subclasses and instances
-    DlQuery {
-        /// The class expression to query
-        expression: String,
-        /// An ontology file to query without a database
-        #[arg(long)]
-        file: Option<PathBuf>,
-        #[command(flatten)]
-        at: Target,
-        #[command(flatten)]
-        read: Read,
-        /// Syntax of EXPRESSION: manchester, functional or json
-        #[arg(long, default_value = "manchester")]
-        syntax: String,
-        /// Reasoning engine: auto, el or rl
-        #[arg(long, default_value = "auto")]
-        reasoning: String,
-        /// Run the EL classifier in EL-only mode (ELK)
-        #[arg(long)]
-        el_only: bool,
-        /// Answers to compute, comma separated (equivalents,superclasses,directSuperclasses,subclasses,directSubclasses,instances)
-        #[arg(long)]
-        answers: Option<String>,
-        /// Maximum entries per answer list
-        #[arg(long, default_value_t = 1000)]
-        limit: usize,
-        /// Worker threads for EL classification (0: the algorithm pool's share)
-        #[arg(long, default_value_t = 0)]
-        threads: usize,
-        /// Maximum derived facts for OWL 2 RL demand reasoning
-        #[arg(long)]
-        max_derived: Option<usize>,
-        /// Stop the query after this many seconds (fractions allowed)
-        #[arg(long)]
-        timeout: Option<f64>,
-        /// text or json
-        #[arg(long, default_value = "text")]
-        format: String,
-    },
+    DlQuery(DlQueryArgs),
     /// Parse OWL 2 Manchester syntax against an ontology's vocabulary and prefixes
     Parse {
         /// The Manchester syntax text to parse
@@ -312,6 +212,112 @@ pub enum OntologyCmd {
         #[arg(long, default_value = "text")]
         format: String,
     },
+}
+
+#[derive(Args)]
+pub struct ClassifyArgs {
+    /// An ontology file to classify without a database (Turtle, RDF/XML, OWL
+    /// functional-style syntax, … by its extension)
+    pub file: Option<PathBuf>,
+    /// In a chain from FILE, write the ontology to this file after the command
+    /// (repeatable)
+    #[arg(short = 'o', long)]
+    pub output: Vec<PathBuf>,
+    #[command(flatten)]
+    pub at: Target,
+    #[command(flatten)]
+    pub read: Read,
+    /// Classify the terminology alone, not the assertions, which a classification
+    /// reads by default
+    #[arg(long, conflicts_with = "assertions")]
+    pub no_assertions: bool,
+    /// Classify with the assertions, as the default does
+    #[arg(long, hide = true)]
+    pub assertions: bool,
+    /// Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom
+    /// outside OWL 2 EL
+    #[arg(long)]
+    pub el_only: bool,
+    /// Write the taxonomy to this named graph in one commit
+    #[arg(long)]
+    pub target: Option<String>,
+    /// The commit message of the write
+    #[arg(long)]
+    pub message: Option<String>,
+    /// Describe this class: its equivalent classes, direct superclasses and
+    /// subclasses, and all superclasses
+    #[arg(long)]
+    pub about: Option<String>,
+    /// Worker threads (0: the algorithm pool's share for one call)
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+    /// Exit with status 0 when classes are unsatisfiable but the ontology is
+    /// consistent
+    #[arg(long)]
+    pub allow_unsatisfiable: bool,
+    /// Stop the run after this many seconds (fractions allowed)
+    #[arg(long)]
+    pub timeout: Option<f64>,
+    /// When the deadline, cancellation or memory budget stops a classification after
+    /// saturation begins, answer what the active EL, Horn or disjunctive tier proved,
+    /// with the classes it left open and the consistency it knows, and exit with
+    /// status 2. Not with --target, --format ofn or a chain
+    #[arg(long)]
+    pub partial: bool,
+    /// Refuse with an error, as HermiT does, when the classifier would leave an
+    /// axiom out or use one only in part, so that the answer is complete for the
+    /// whole ontology or there is none. The error names the axioms and the rules
+    #[arg(long)]
+    pub strict: bool,
+    /// The expansion strategy of the disjunctive rules: cautious or eager
+    #[arg(long, default_value = "cautious")]
+    pub expansion: String,
+    /// ofn, owx, omn, obo, obographs, json or text
+    #[arg(long, default_value = "ofn")]
+    pub format: String,
+    /// The commands that follow in a chain
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub rest: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct DlQueryArgs {
+    /// The class expression to query
+    pub expression: String,
+    /// An ontology file to query without a database
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub at: Target,
+    #[command(flatten)]
+    pub read: Read,
+    /// Syntax of EXPRESSION: manchester, functional or json
+    #[arg(long, default_value = "manchester")]
+    pub syntax: String,
+    /// Reasoning engine: auto, el or rl
+    #[arg(long, default_value = "auto")]
+    pub reasoning: String,
+    /// Run the EL classifier in EL-only mode (ELK)
+    #[arg(long)]
+    pub el_only: bool,
+    /// Answers to compute, comma separated (equivalents,superclasses,directSuperclasses,subclasses,directSubclasses,instances)
+    #[arg(long)]
+    pub answers: Option<String>,
+    /// Maximum entries per answer list
+    #[arg(long, default_value_t = 1000)]
+    pub limit: usize,
+    /// Worker threads for EL classification (0: the algorithm pool's share)
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+    /// Maximum derived facts for OWL 2 RL demand reasoning
+    #[arg(long)]
+    pub max_derived: Option<usize>,
+    /// Stop the query after this many seconds (fractions allowed)
+    #[arg(long)]
+    pub timeout: Option<f64>,
+    /// text or json
+    #[arg(long, default_value = "text")]
+    pub format: String,
 }
 
 /// Where the ontology is: a database directory or a dataset on a server.
@@ -721,7 +727,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 None => Ok(()),
             }
         }
-        OntologyCmd::Classify {
+        OntologyCmd::Classify(ClassifyArgs {
             file,
             output,
             at,
@@ -740,7 +746,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             expansion,
             format,
             rest,
-        } => {
+        }) => {
             if !["ofn", "owx", "omn", "obo", "obographs", "json", "text"].contains(&format.as_str())
             {
                 bail!("unknown --format {format}: ofn, owx, omn, obo, obographs, json or text");
@@ -914,7 +920,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
         OntologyCmd::Materialize(a) => {
             ontology_chain::run(ontology_chain::Step::Materialize(a), opts)
         }
-        OntologyCmd::DlQuery {
+        OntologyCmd::DlQuery(DlQueryArgs {
             expression,
             file,
             at,
@@ -928,7 +934,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             max_derived,
             timeout,
             format,
-        } => {
+        }) => {
             if !["text", "json"].contains(&format.as_str()) {
                 bail!("unknown --format {format}: text or json");
             }
