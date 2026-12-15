@@ -70,7 +70,7 @@ and Sparkles both synchronize before acknowledging a commit.
 | SHACL and ShEx | Check [validation](reasoning/validation.md) against the [unsupported constraints](CAPABILITIES.md#compatibility-boundaries). SHACLC describes shapes only. Review [draft shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes) before use. |
 | RDF and result formats | Check the [format list](querying/formats-and-tooling.md#rdf-12-and-result-formats) for each operation. SPARQL Results Thrift and RDF graph serialization serve different purposes. |
 | Command-line scripts | Compare [CLI commands](querying/formats-and-tooling.md#command-line), output and exit codes. The [formatter and linter](querying/formats-and-tooling.md#formatter-and-editor-support) also check embedded queries. |
-| Fuseki UI | The [workbench](visualization/README.md) includes queries and uploads alongside graph exploration, version comparison and OWL, SKOS and shape editing. |
+| Fuseki UI | The [workbench](visualization/ui-tour.md) includes queries and uploads alongside graph exploration, version comparison and OWL, SKOS and shape editing. |
 
 ### vs. QLever
 

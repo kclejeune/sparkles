@@ -78,7 +78,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     icon: "ph:compass",
     pages: [
       page("features", "Feature guide", "FEATURES.md"),
-      page("visualization/index", "Web interface", "visualization/README.md"),
       page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
     ],
   },

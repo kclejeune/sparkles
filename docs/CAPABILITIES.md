@@ -106,8 +106,8 @@ Eligible edits can [reuse prior results](benchmarks/el-classification/RESULTS.md
 |---|---|---|
 | [Ask, ingestion and agent memory](ai/README.md#ai-and-agents) | Partial | Recall cited facts without a model. Ask needs a provider, and a valid query can still misinterpret the question. |
 | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) | Core complete | Generate and refresh community summaries. A dataset cannot keep separate report configurations for different audiences. |
-| [Web graph, map and editing tools](visualization/README.md#web-ui) | Partial | Explore graphs, maps and query plans. The server does not stream live profiles or cache graph layouts. |
-| [App shell and design system](visualization/README.md#app-shell) | Complete | Open the command palette with `Ctrl+K` or `Cmd+K`. The web UI provides light and dark themes. |
+| [Web graph, map and editing tools](visualization/explore-and-query.md) | Partial | Explore graphs, maps and query plans. The server does not stream live profiles or cache graph layouts. |
+| [App shell and design system](visualization/ui-tour.md#app-shell-and-command-palette) | Complete | Open the command palette with `Ctrl+K` or `Cmd+K`. The web UI provides light and dark themes. |
 | [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings) | Core complete | Build embedded libraries from source. Transaction boundaries, administrative operations and [Jena fallback](USAGE.md#jena-queries-and-updates) vary by binding. |
 
 ### Evidence and planned extensions
@@ -173,5 +173,5 @@ covers measured costs, including [reader latency during group commit](benchmarks
 | [Reasoning and validation](reasoning/README.md#known-gaps) | Check equality handling, recomputation after edits, inference selection, DL coverage and shape constraints. |
 | [Server and access control](server/README.md#server-access-control-and-operations) | Check Fuseki extensions and the visibility of inferred facts under restricted access. |
 | [AI and agents](ai/README.md#known-gaps) | Check model accuracy, contextual entity linking, ingestion formats and report visibility. |
-| [Web UI](visualization/README.md#web-ui-1) | Check which query patterns the visual builder can edit and the size of graphs it renders. |
+| [Web UI](visualization/explore-and-query.md#known-gaps) | Check which query patterns the visual builder can edit and the size of graphs it renders. |
 | [Bindings and packaging](integrations/README.md#bindings-and-packaging) | Check target platforms, callback support and administrative APIs before selecting a binding. |

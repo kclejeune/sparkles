@@ -31,7 +31,7 @@ sparkles query --loc ./books-history 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 
 Named snapshots pin commits across compaction (optional expiry, schedules, materialization); retention windows keep recent commits within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and pruned metadata returns `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
 
-The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/README.md#commit-and-branch-comparisons)).
+The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/ui-tour.md#history-diffs-and-branches)).
 
 ## Diffs, change feeds and history queries
 

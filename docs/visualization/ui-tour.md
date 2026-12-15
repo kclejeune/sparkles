@@ -8,7 +8,7 @@ The Sparkles browser interface at `/ui/` brings SPARQL querying, graph explorati
 
 ## App shell and command palette
 
-The application shell adapts from desktop sidebars to a compact icon rail and a mobile navigation drawer while keeping dataset, branch, and label-display controls in the top bar. See [App shell](README.md#app-shell) for keyboard shortcuts and display options.
+The application shell adapts from desktop sidebars to a compact icon rail and a mobile navigation drawer while keeping dataset, branch, and label-display controls in the top bar. Press `Ctrl+K`, `Cmd+K`, or `/` outside inputs to open the command palette with `@` for entities, `#` for datasets and branches, `?` for saved queries, and `>` for commands. The top bar switches between labels, prefixes, and full IRIs, while copying always preserves the full IRI.
 
 ![Top bar search opened from a dataset page with Ctrl+K, filtering entities matching org in the results listbox.](../images/shell-search.png)
 
@@ -196,7 +196,7 @@ Ask answers plain-language questions with checked SPARQL queries and cited rows 
 
 ## Datasets, watches, and administration
 
-Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Administration, validation, and schema](README.md#administration-validation-and-schema) and [Deployment and operations](../operations/README.md).
+Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 
 ![Dataset overview page showing dataset statistics and storage controls.](../images/dataset.png)
 

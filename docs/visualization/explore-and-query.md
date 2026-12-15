@@ -51,11 +51,11 @@ GeoSPARQL results open a **Map** tab powered by MapLibre GL JS and an offline Na
 
 ## History and time travel
 
-A time slider moves Query, Explore, Schema, and Memory across retained commits, compares commits or branch heads, plays history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider), [Storage guide](../storage/README.md#versioning-and-history)). Commit diffs render as graphs and time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph)), while History plots branch graphs with conflict-checked merge previews ([payments team example](README.md#commit-and-branch-comparisons)).
+A time slider moves Query, Explore, Schema, and Memory across retained commits, compares commits or branch heads, plays history, and follows new commits ([USAGE.md](../USAGE.md#the-time-slider), [Storage guide](../storage/README.md#versioning-and-history)). Commit diffs render as graphs and time-lapses ([USAGE.md](../USAGE.md#commit-diffs-on-the-graph)), while History plots branch graphs with conflict-checked merge previews ([payments team example](ui-tour.md#history-diffs-and-branches)).
 
 ## Ask, GraphRAG, and agent memory
 
-**Ask** threads, agent handoffs, GraphRAG community views, and cited memory integrate into Query and Explore ([AI guide](../ai/README.md#ai-and-agents)). The Ask bar supports **Preview first**, **Run, then show**, `[n]` citations, and follow-ups ([USAGE.md](../USAGE.md#the-ask-bar), [Ask example](README.md#team-membership-queries)), and the resource **Memory** tab shows claim sources and supersession.
+**Ask** threads, agent handoffs, GraphRAG community views, and cited memory integrate into Query and Explore ([AI guide](../ai/README.md#ai-and-agents)). The Ask bar supports **Preview first**, **Run, then show**, `[n]` citations, and follow-ups ([USAGE.md](../USAGE.md#the-ask-bar), [Ask example](ui-tour.md#ask-graphrag-and-agent-memory)), and the resource **Memory** tab shows claim sources and supersession.
 
 ## Known gaps
 

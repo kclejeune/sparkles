@@ -105,7 +105,7 @@ record when the claim held, which can differ from when the database stored it.
 [MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
 opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a
 configured model to propose SPARQL. Review the query and sources in the
-[payments team example](visualization/README.md#team-membership-queries).
+[payments team example](visualization/ui-tour.md#ask-graphrag-and-agent-memory).
 [Stage diagnostics](ai/README.md#ask-stage-diagnostics) separate model calls from execution.
 
 [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts
@@ -123,8 +123,8 @@ Review a proposed merge through a [change request](API.md#change-requests).
 
 The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor)
 defines constraints. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
-use them to edit records. The [web UI](visualization/README.md#web-ui)
-has a [command palette](visualization/README.md#app-shell). Inspect relationships
+use them to edit records. The [web UI](visualization/ui-tour.md)
+has a [command palette](visualization/ui-tour.md#app-shell-and-command-palette). Inspect relationships
 in [Explore](visualization/explore-and-query.md#explore) and locations on
 [maps](visualization/explore-and-query.md#maps).
 

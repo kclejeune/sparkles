@@ -110,7 +110,7 @@ and [compare engines](docs/COMPARISON.md) against the needs of the application.
 
 ## Web UI
 
-The optional [web UI](docs/visualization/README.md#web-ui) runs at `/ui/`.
+The optional [web UI](docs/visualization/ui-tour.md) runs at `/ui/`.
 These six views show how to inspect data, edit queries and check the effects
 of a change to the graph or its schema.
 

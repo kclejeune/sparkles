@@ -4,7 +4,7 @@ description: Browser workspaces for OWL 2 ontology authoring, DL Query, OLS-styl
 
 # Ontology and shape workbench
 
-Sparkles separates read-focused term pages in **Browse** from tree-and-frame editors in **Workbench** (Ontology, Thesaurus, SHACL shapes) and shape-driven forms ([Visualization overview](README.md)).
+Sparkles separates read-focused term pages in **Browse** from tree-and-frame editors in **Workbench** (Ontology, Thesaurus, SHACL shapes) and shape-driven forms ([Web UI tour](ui-tour.md)).
 
 ## Browse and the Workbench
 
