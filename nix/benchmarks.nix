@@ -29,6 +29,8 @@ engines
   elk = reasoners.elk;
   hermit = reasoners.hermit;
   whelk = reasoners.whelk;
+  # The OWL 2 QL comparison runs Ontop against the same queries as Sparkles.
+  ontop-cli = reasoners.ontop-cli;
   benchmark-engines = pkgs.buildEnv {
     name = "sparkles-benchmark-engines";
     paths = builtins.attrValues engines;

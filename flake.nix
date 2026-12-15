@@ -67,9 +67,7 @@
                 # unmodified: the owner decided on 2026-10-19 that pushing them to this
                 # cache is fine, since Sparkles neither modifies them nor offers them as a
                 # service.
-                benchmarks = import ./nix/benchmarks.nix { inherit pkgs; } // {
-                  inherit (self'.packages) ontop-cli;
-                };
+                benchmarks = import ./nix/benchmarks.nix { inherit pkgs; };
                 # as `nixpkgs#<name>` with `--inputs-from .` resolves them
                 tools = lib.genAttrs (import ./nix/benchmark-tools.nix) (
                   name: inputs.nixpkgs.legacyPackages.${system}.${name}
@@ -166,7 +164,6 @@
             };
 
             packages = {
-              inherit (pkgs.callPackage ./nix/reasoners { }) ontop-cli;
               # the formatter for the browser (WebAssembly), built into the UI
               sparkles-fmt-wasm = pkgs.callPackage ./nix/fmt-wasm.nix { inherit craneLib; };
               # the web UI (static SvelteKit build)
