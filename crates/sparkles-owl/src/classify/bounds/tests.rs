@@ -61,6 +61,40 @@ const COVER: &str = "EquivalentClasses(:Nucleon ObjectUnionOf(:Neutron :Proton))
     ObjectPropertyAssertion(:has :a1 :n1) ObjectPropertyAssertion(:near :p1 :n1)";
 
 #[test]
+fn split_name_index_matches_search_and_releases_its_budget() {
+    let mut axioms = ontology("EquivalentClasses(:A :Alias) SubClassOf(:Empty owl:Nothing)");
+    for i in 0..NAMES {
+        axioms.push(Axiom::sub_class_of(
+            class(&format!("LongPrefix{i}")),
+            class("A"),
+        ));
+    }
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, &Limits::default()).0.taxonomy;
+    let bytes = super::super::taxonomy::NameIndex::bytes(&tax).unwrap();
+    for budget in [bytes - 1, bytes] {
+        let accept = |n| n <= budget;
+        let meter = Meter::new(Some(&accept));
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let names = NodeNames::new(&tax, &s).unwrap();
+        assert_eq!(names.table.is_some(), budget == bytes);
+        assert_eq!(meter.live(), if budget == bytes { bytes } else { 0 });
+        for c in tax.nodes().iter().flat_map(|node| &node.classes) {
+            assert_eq!(names.node_of(c), tax.node_of(c));
+        }
+        for c in [Class::thing(), Class::nothing(), class("Missing")] {
+            assert_eq!(names.node_of(&c), tax.node_of(&c));
+        }
+        drop(names);
+        assert_eq!(meter.live(), 0);
+    }
+}
+
+#[test]
 fn reading_gaps_leaves_only_the_open_rows_charged() {
     let tax = |body| {
         let axioms = ontology(body);
