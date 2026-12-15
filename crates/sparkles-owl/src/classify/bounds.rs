@@ -4731,14 +4731,23 @@ pub(super) fn probe_batch(
     rows: &[&K],
     session: &Session<'_>,
     probes: super::definition_projection::Probes,
+    core: &Taxonomy,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let mut effort = Effort {
         probes: Some(probes),
         ..Effort::default()
     };
     let retained = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
-    let Some((ok, tax, mut stats)) =
-        classify_inner(sat, rows, session, retained, true, &mut effort, false)?
+    let Some((ok, tax, mut stats)) = classify_inner(
+        sat,
+        rows,
+        session,
+        retained,
+        true,
+        &mut effort,
+        false,
+        Some(core),
+    )?
     else {
         return Ok(None);
     };
@@ -4819,6 +4828,7 @@ pub(super) fn classify(
         fallback_consistent,
         effort,
         try_assigned,
+        None,
     );
     if try_assigned && matches!(result, Ok(None) | Err(Error::Memory { .. })) {
         result = classify_inner(
@@ -4829,6 +4839,7 @@ pub(super) fn classify(
             fallback_consistent,
             effort,
             false,
+            None,
         );
     }
     if local_shed
@@ -5049,6 +5060,7 @@ impl Drop for SaveRowWork<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_inner(
     sat: &mut Saturation,
     rows: &[&K],
@@ -5057,6 +5069,7 @@ fn classify_inner(
     fallback_consistent: bool,
     effort: &mut Effort,
     assigned_only: bool,
+    core: Option<&Taxonomy>,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let limits = session.limits;
     let start = Instant::now();
@@ -5420,8 +5433,28 @@ fn classify_inner(
         return finish(sat, answer, consistent, tax, stats, with);
     }
 
-    // the first lower bound
-    let Some((mut lower, _)) = variant(&triggers, false, 0, None, None, &s)? else {
+    // The probe axioms conservatively extend the core. Every class
+    // above all disjuncts in its certified taxonomy is therefore a
+    // sound weakening here too. Unknown proxy names contribute nothing.
+    let initial = if let Some(tax) = core {
+        let Some(closed) = closure(tax, false, &s)? else {
+            return Ok(None);
+        };
+        let common = Common {
+            tax,
+            rows: &closed,
+            names: &[],
+            types: &[],
+            s: &s,
+            stopped: RefCell::new(None),
+        };
+        let result = variant(&triggers, false, 0, Some(&common), None, &s)?;
+        meter.free(closure_bytes(&closed));
+        result
+    } else {
+        variant(&triggers, false, 0, None, None, &s)?
+    };
+    let Some((mut lower, _)) = initial else {
         return Ok(None);
     };
     let allow_tableau = !assigned_only

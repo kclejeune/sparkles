@@ -2547,6 +2547,9 @@ impl SourceDag {
 /// Aggregated statistics across core + probe component runs.
 #[derive(Default)]
 struct AggStats {
+    /// The certified core stays charged to its component guard while
+    /// target and source extensions use its named consequences.
+    core: Option<Taxonomy>,
     index: Duration,
     saturation: Duration,
     marking: Duration,
@@ -2627,7 +2630,7 @@ impl ComponentOutcome<'_, '_> {
 /// Negative answers are accepted ONLY when the component is complete (`excluded.is_empty()`,
 /// `partial.is_none()`, `!rooted_declined`).
 fn run_component<'a, 'm>(
-    probes: Option<Probes>,
+    probes: Option<(Probes, &Taxonomy)>,
     base: &[&K],
     extra: &[K],
     session: &Session<'_>,
@@ -2651,8 +2654,7 @@ fn run_component<'a, 'm>(
     let base_held = session.held.saturating_add(beside);
     let mut fresh = Saturation::new();
     fresh.no_projection = true;
-    let credit = session.admitted.load(Ordering::Relaxed);
-    let probe = if let Some(kind) = probes
+    let probe = if let Some((kind, core)) = probes
         && bounds::enabled(limits)
         && limits.dl_work.is_none()
         && limits.dl_attempt_work.is_none()
@@ -2665,7 +2667,7 @@ fn run_component<'a, 'm>(
             peak: session.peak.clone(),
             defer: session.defer.clone(),
         };
-        let attempt = bounds::probe_batch(&mut fresh, &refs, &probe_session, kind);
+        let attempt = bounds::probe_batch(&mut fresh, &refs, &probe_session, kind, core);
         session
             .peak
             .set(session.peak.get().max(probe_session.peak.get()));
@@ -2679,7 +2681,12 @@ fn run_component<'a, 'm>(
     };
     let ran = match probe {
         Some((ok, tax, stats)) => Ok((ok, Some(tax), stats)),
-        None => fresh.run_with(&refs, None, base_held, credit, limits, true),
+        None => {
+            // A declined probe can have paid for storage. Carry that
+            // admission into the full attempt just as across batches.
+            let credit = session.admitted.load(Ordering::Relaxed);
+            fresh.run_with(&refs, None, base_held, credit, limits, true)
+        }
     };
     if limits.charge.is_some() {
         session
@@ -3631,7 +3638,10 @@ fn run_target_batches(
                 )?;
                 let out = if emitted {
                     run_component(
-                        (agg.bounds_certified && !track_inds).then_some(Probes::Target),
+                        agg.core
+                            .as_ref()
+                            .filter(|_| !track_inds)
+                            .map(|core| (Probes::Target, core)),
                         core_rows,
                         &extra,
                         session,
@@ -4055,7 +4065,7 @@ fn run_source_block(
                         };
                         let out = if ok_src && ok_tgt {
                             run_component(
-                                agg.bounds_certified.then_some(Probes::Source),
+                                agg.core.as_ref().map(|core| (Probes::Source, core)),
                                 module_slice,
                                 &extra,
                                 session,
@@ -4734,8 +4744,16 @@ fn classify_with_meter(
             }
         }
     }
-    // Release core saturation state before running probe batches.
-    drop((core_sat, core_tax, core_guard));
+    // The probe batches can use the proved common superclasses of
+    // disjuncts immediately. Keep only that taxonomy, never its contexts.
+    drop(core_sat);
+    if agg.bounds_certified {
+        core_guard.shrink(core_tax.estimated_bytes());
+        agg.core = Some(core_tax);
+    } else {
+        drop(core_tax);
+        core_guard.shrink(0);
+    }
 
     // Step 3b: Build deduplicated TargetDag and SourceDag bottom-up over `plan.projected`,
     // pre-admitting every flattened operand list, cloned key, and intern-map rehash.
@@ -4839,6 +4857,8 @@ fn classify_with_meter(
             return Ok(None);
         }
     }
+
+    drop((agg.core.take(), core_guard));
 
     // Step 4c + Step 5: Assemble exact columns, intersect target intersections, scatter rows,
     // intersect source unions, and build the single final taxonomy over the original signature.

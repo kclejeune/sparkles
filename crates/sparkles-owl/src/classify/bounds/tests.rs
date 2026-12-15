@@ -6695,3 +6695,62 @@ fn projection_filters_only_the_already_certified_direction() {
         cap.free(&meter);
     }
 }
+
+#[test]
+fn projection_filters_only_unrequested_answers_in_a_disjunctive_batch() {
+    use super::super::definition_projection::Probes;
+    let axioms = ontology(
+        "SubClassOf(:X ObjectUnionOf(:A :B))
+         SubClassOf(:A :Common) SubClassOf(:B :Common)
+         SubClassOf(:A <urn:sparkles:defproj:R:1>)
+         SubClassOf(:B <urn:sparkles:defproj:R:1>)
+         SubClassOf(:A <urn:sparkles:defproj:R:2>)
+         SubClassOf(<urn:sparkles:defproj:L:1> :X)
+         SubClassOf(<urn:sparkles:defproj:L:2> :A)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
+    let limits = Limits::default();
+    let expected = classify(&rows, &limits).0.taxonomy;
+    let original = ontology(
+        "SubClassOf(:X ObjectUnionOf(:A :B)) SubClassOf(:A :Common) SubClassOf(:B :Common)",
+    );
+    let core: Vec<_> = original.iter().map(|a| &a.kind).collect();
+    let core = classify(&core, &limits).0.taxonomy;
+    for kind in [Probes::Target, Probes::Source] {
+        let mut sat = Saturation::new();
+        let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+        let session = Session {
+            limits: &limits,
+            admitted: &admitted,
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let (true, actual, _) = probe_batch(&mut sat, &rows, &session, kind, &core)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("consistent probe declined")
+        };
+        for src in expected.nodes() {
+            for dst in expected.nodes() {
+                if kind.required(match kind {
+                    Probes::Target => &dst.classes,
+                    Probes::Source => &src.classes,
+                }) {
+                    for a in &src.classes {
+                        for b in &dst.classes {
+                            assert_eq!(
+                                actual.is_subclass(a, b),
+                                expected.is_subclass(a, b),
+                                "{} below {}",
+                                a.as_str(),
+                                b.as_str()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
