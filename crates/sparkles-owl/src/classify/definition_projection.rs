@@ -18,7 +18,7 @@
 //! - Final equivalence classes, direct parents, and realizations are assembled once
 //!   over the original signature using the budgeted closed-row taxonomy builder.
 
-use super::certified::{Session, admit, sort};
+use super::certified::{Session, admit, drop_near_repeats, sort};
 use super::*;
 use crate::transform::{Meter, Stopped, bottom_module_iris_refs};
 use crate::vocab;
@@ -1564,8 +1564,10 @@ fn build_plan<'a>(
         }
     }
 
+    drop_near_repeats(&mut class_refs, limits)?;
     sort(&mut class_refs, limits)?;
     class_refs.dedup();
+    drop_near_repeats(&mut ind_refs, limits)?;
     sort(&mut ind_refs, limits)?;
     ind_refs.dedup();
     sort(&mut obj_prop_refs, limits)?;

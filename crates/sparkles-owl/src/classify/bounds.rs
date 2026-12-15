@@ -5323,6 +5323,7 @@ fn classify_inner(
     }
     let refined_unions = base.len() != fixed;
     for v in [&mut individuals, &mut mentioned] {
+        super::certified::drop_near_repeats(v, limits)?;
         sort(v, limits)?;
         v.dedup();
     }

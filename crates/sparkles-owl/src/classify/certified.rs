@@ -306,6 +306,35 @@ pub(super) fn admit(ok: bool, limits: &Limits) -> Result<(), Error> {
     })
 }
 
+/// Drops each element that equals one of the two read before it, in place and in one
+/// pass. The names that the axioms of a file mention repeat at short range: the subject
+/// of an individual's assertions comes back after each object, and a class assertion is
+/// stated beside the next of its individual. Every dropped element equals one that is
+/// kept, so a list that is sorted and deduplicated next keeps the same members, and the
+/// sort has about half as many names to compare. A stop leaves every member in the list.
+pub(super) fn drop_near_repeats<T: PartialEq + Copy>(
+    rows: &mut Vec<T>,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let mut kept = 0;
+    let (mut last, mut before) = (None, None);
+    for i in 0..rows.len() {
+        if i.is_multiple_of(RANGE_POLL_STEP) {
+            poll(limits)?;
+        }
+        let x = rows[i];
+        let repeat = last == Some(x) || before == Some(x);
+        before = last;
+        last = Some(x);
+        if !repeat {
+            rows[kept] = x;
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
+    Ok(())
+}
+
 pub(super) fn sort<T: Ord>(rows: &mut [T], limits: &Limits) -> Result<(), Error> {
     let mut work = 0;
     dl_rules::sort_polled(rows, &mut |n| {
@@ -338,5 +367,44 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.take();
+    }
+}
+
+#[cfg(test)]
+mod near_repeat_tests {
+    use super::*;
+
+    #[test]
+    fn near_repeats_leave_the_members_and_stop_at_a_poll() {
+        // the subject comes back after each object, and one class is stated twice running
+        let limits = Limits::default();
+        let mut rows = vec!["a", "b", "a", "c", "a", "d", "d", "e", "b", "a", "a", "b"];
+        let mut want = rows.clone();
+        want.sort();
+        want.dedup();
+        drop_near_repeats(&mut rows, &limits).unwrap();
+        assert_eq!(rows, ["a", "b", "c", "d", "e", "b", "a", "b"]);
+        sort(&mut rows, &limits).unwrap();
+        rows.dedup();
+        assert_eq!(rows, want);
+        for short in [vec![], vec!["a"], vec!["a", "a"], vec!["a", "b", "a"]] {
+            let mut rows = short.clone();
+            drop_near_repeats(&mut rows, &limits).unwrap();
+            let mut want = short;
+            want.dedup();
+            want.truncate(2);
+            assert_eq!(rows, want);
+        }
+        // a stop leaves every name in the list
+        let cancelled = Limits {
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let mut rows = vec!["a", "b", "a", "c"];
+        assert!(matches!(
+            drop_near_repeats(&mut rows, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(rows, ["a", "b", "a", "c"]);
     }
 }
