@@ -6589,6 +6589,51 @@ fn a_large_guarded_round_hands_its_open_types_to_the_batched_settlement() {
 }
 
 #[test]
+fn counted_bounds_close_types_before_extracting_large_assertion_modules() {
+    use std::fmt::Write;
+    // As on ORE 9899 and 6132, the first consistent pick adds a type to
+    // each individual in a graph larger than a counted tableau batch.
+    // A second pick removes those types, leaving only class queries.
+    let mut body = String::from(
+        "SubClassOf(:Person ObjectUnionOf(:Male :Female)) DisjointClasses(:Male :Female)
+         SubClassOf(:Male :Person) SubClassOf(:Female :Person)
+         ClassAssertion(:Male :m) ClassAssertion(:Female :f)
+         SubClassOf(:Pair ObjectExactCardinality(2 :member)) ClassAssertion(:Person :p0)
+         SubClassOf(:Male ObjectUnionOf(:X :Y)) DisjointClasses(:X :Y)
+         ClassAssertion(:X :m) ClassAssertion(:Male :y) ClassAssertion(:Y :y)
+         ObjectPropertyDomain(:link :Person)",
+    );
+    for i in 0..65 {
+        for j in 0..65 {
+            write!(body, " ObjectPropertyAssertion(:link :p{i} :p{j})").unwrap();
+        }
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    for threads in [1, 4] {
+        let limits = Limits {
+            bounds: true,
+            strict: true,
+            threads,
+            ..Limits::default()
+        };
+        let (out, sat) = classify(&rows, &limits);
+        assert!(out.complete && out.consistent && out.stats.bounds_certified);
+        assert_eq!(out.stats.bounds_guarded, 2);
+        assert!(out.stats.bounds_settled < 65);
+        assert!(!out.taxonomy.is_subclass(&class("Person"), &class("Male")));
+        let types = sat.realization().unwrap().types;
+        let people = types
+            .iter()
+            .filter(|(i, _)| i.as_str().starts_with("urn:bounds:p"));
+        assert_eq!(people.clone().count(), 65);
+        for (_, classes) in people {
+            assert_eq!(classes, &[Class::thing(), class("Person")]);
+        }
+    }
+}
+
+#[test]
 fn a_guarded_round_goes_on_from_its_picks_when_the_settlement_gives_no_answer() {
     // The bounds of Tier D that this run sets leave the settlement's modules without an
     // answer, so the round that stopped for it makes its other picks and closes the

@@ -5181,6 +5181,7 @@ fn classify_inner(
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut role_choices = 0usize;
+    let mut object_assertions = 0usize;
     let mut nameless: Vec<&Individual> = Vec::new();
     let mut scan = TerminologyScan { limits, steps: 0 };
     for (i, &ax) in rows.iter().enumerate() {
@@ -5188,6 +5189,7 @@ fn classify_inner(
         if !logical(ax) || eliminated_datatypes.contains(&i) {
             continue;
         }
+        object_assertions += usize::from(matches!(ax, K::ObjectPropertyAssertion(..)));
         let horn = matches!(ax, K::Declaration(_)) || dl::is_horn_polled(ax, &mut || poll(limits))?;
         // The Horn shape test counts positive literals. A universal under
         // a complement can still be outside the Horn normalizer. Rewrite
@@ -5894,8 +5896,8 @@ fn classify_inner(
     // same property, since plain bounds (`≤n` → `≤1`) collapse those classes and split
     // bounds below handle them directly, or when negative universals dominate.
     let mut uppers: Vec<Upper> = Vec::new();
-    let skip_plain_uppers =
-        assigned_only || (guardable && (split::has_counted_pair(&triggers) || neg_univ_heavy));
+    let counted_pair = !assigned_only && guardable && split::has_counted_pair(&triggers);
+    let skip_plain_uppers = assigned_only || counted_pair || neg_univ_heavy;
     // A global choice for a domain or range constrains every endpoint
     // alike. With a large ABox and many such choices, first try the
     // bounds that respect each endpoint's known types.
@@ -6182,7 +6184,7 @@ fn classify_inner(
     // Split bounds, when the bounds leave a class open or the types of an individual
     // apart and an at-most restriction of two or more stands in a positive position.
     // Such a bound keeps a class with an exact cardinality of two or more satisfiable.
-    if !assigned_only && guardable && (cap.count == 0 || cap.apart() || cap.has_open()) {
+    let split_round = |cap: &mut Cap, runs: &mut usize| -> Result<(), Error> {
         let mark = meter.mark();
         let cap_before = cap.bytes;
         let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
@@ -7335,18 +7337,15 @@ fn classify_inner(
             drop(seen_split);
             Ok(Some(()))
         };
-        match round(&mut cap, &mut effort.runs) {
+        match round(cap, runs) {
             // a refusal of memory ends the round and keeps the bounds it made
             Ok(_) | Err(Error::Memory { .. }) => {}
             Err(e) => return Err(e),
         }
         // the slots and the axioms of the bounds are dropped
         cap.settle_meter(mark, cap_before, &meter);
-        if cap.broken {
-            return Ok(None);
-        }
-        effort.split = cap.split;
-    }
+        Ok(())
+    };
     // whether the guarded round in hand may stop early for the batched settlement, and
     // where it did: the kind of the round and the state of its picks, from which the
     // round goes on when the settlement gives no answer
@@ -8639,6 +8638,7 @@ fn classify_inner(
         }
     };
 
+    const COUNTED_BATCH_CAP: usize = 4_096;
     // Batched signature-preserving module settlement for any combination of open class
     // subsumptions (`C ⊑ D`), `unsat_in_all` classes (with top-down bottom propagation and
     // bottom-module backup when satisfiable), and open named-individual types (`D(a)`).
@@ -8659,7 +8659,11 @@ fn classify_inner(
             let Some(large) = counted_gap(&s)? else {
                 return Ok(None);
             };
-            let max_batch_module = if large { 4_096 } else { max_batch_module };
+            let max_batch_module = if large {
+                COUNTED_BATCH_CAP
+            } else {
+                max_batch_module
+            };
             const SINGLETON_MODULE_CAP: usize = 262_144;
             const UNSAT_BATCH_SIZE: usize = 16;
             const BACKUP_BATCH_SIZE: usize = 16;
@@ -10242,6 +10246,28 @@ fn classify_inner(
         [(0u8, false), (2u8, false), (2u8, true)]
     };
     let mut round = 0;
+    let mut split_pending =
+        !assigned_only && guardable && (cap.count == 0 || cap.apart() || cap.has_open());
+    // A counted batch that reaches a large assertion graph can split into
+    // singleton queries that each rebuild the same graph. With few choices,
+    // let the first assigned round avoid its extra types before handing off.
+    // If all types agree, settlement can omit the assertions altogether.
+    let guard_first = split_pending
+        && allow_tableau
+        && counted_pair
+        && !neg_univ_heavy
+        && plain_roles
+        && individual_free_terminology
+        && triggers.len() <= 64
+        && object_assertions > COUNTED_BATCH_CAP;
+    if guard_first {
+        let (mode, assign) = rounds[0];
+        guard(mode, assign, &mut cap, &mut effort.runs)?;
+        if cap.broken {
+            return Ok(None);
+        }
+        round = 1;
+    }
     let mut may_hand_off = large_ontology;
     let mut generators = Rows::default();
     let mut last_batched_work: Option<(usize, usize, usize, usize)> = None;
@@ -10250,7 +10276,7 @@ fn classify_inner(
         // Early handoff on large ontologies: once consistency is proved (`cap.count > 0`)
         // and the remaining open obligations are already small, settle them directly via
         // batched signature-preserving star modules instead of spending global guarded rounds.
-        if large_ontology && cap.count > 0 {
+        if large_ontology && cap.count > 0 && (!split_pending || (guard_first && !cap.apart())) {
             let cur_work = cap.open_work();
             let (unsat_cnt, _, class_pairs, ind_pairs) = cur_work;
             if unsat_cnt == 0 && class_pairs == 0 && ind_pairs == 0 {
@@ -10273,6 +10299,17 @@ fn classify_inner(
                 effort.settled = 0;
                 effort.tableau = 0;
             }
+        }
+        // Keep the split bounds available if the assigned round or the
+        // class-only settlement declined.
+        if split_pending {
+            split_pending = false;
+            split_round(&mut cap, &mut effort.runs)?;
+            if cap.broken {
+                return Ok(None);
+            }
+            effort.split = cap.split;
+            continue;
         }
         while round < rounds.len() && guardable && (cap.count == 0 || cap.apart()) {
             let (elect_mode, assign) = rounds[round];
