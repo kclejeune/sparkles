@@ -4,36 +4,64 @@ description: Incremental RDFS, OWL 2 RL, Jena rules and Datalog, query-time RDFS
 
 # Reasoning and validation
 
-Sparkles materializes inferences, rewrites queries with RDFS or OWL 2 QL, or derives facts on demand ([capability matrix](../CAPABILITIES.md#capability-status)).
-
-This page covers incremental RDFS, OWL 2 RL, Jena, and Datalog materialization, RDFS on read, OWL 2 QL, demand derivation, explanations, and entailment diffs. See [OWL 2 ontologies, classification, and ROBOT](owl-classification.md) for the axiom API, functional and Manchester syntax, the EL/Horn-SHIQ/DL classifier, kept reads, DL Query, ROBOT, and openCAESAR/OML; [OWL 2 reasoning architecture and optimizations](optimizations.md) for measured time, memory, and coverage effects; and [SHACL, ShEx, write guards, and schema discovery](validation.md) for SHACL Core/SPARQL/1.2, SHACLC, SHACL-AF and SPIN rules, ShEx 2.2, write guards, gate suites, and drafted shapes.
+Sparkles derives facts through materialized rule closures, Fuseki-compatible RDFS on read, query-time demand derivation, and OWL 2 QL query rewriting ([capability matrix](../CAPABILITIES.md#capability-status)). This guide covers rule-based reasoning, explanations, and entailment diffs, while companion guides cover [OWL 2 classification and ROBOT](owl-classification.md), [SHACL, ShEx, write guards, and schema discovery](validation.md), and [reasoning architecture and optimizations](optimizations.md).
 
 ![Reasoning and validation overview spanning RDFS-on-read, demand/QL, materialization, OWL 2 classification, and SHACL/ShEx](../images/reasoning-overview.svg)
 
-## Reasoning, validation and schema
+## Choosing a reasoning mode
 
-Sparkles separates stored materialization from query-time demand derivation and rewriting so workloads trade write cost against query latency explicitly.
+Sparkles separates stored materialization from query-time derivation and rewriting so each workload chooses its own balance of write cost, memory, and query latency.
+
+| Mode | When inference runs | Best fit |
+|---|---|---|
+| **Materialized (`rdfs`, `owl-rl`, Jena, Datalog)** | At refresh time or after commits via `--auto-reason`, maintained incrementally in `urn:x-sparkles:inferred`. | Read-heavy workloads that need fast cached queries over RDFS, OWL 2 RL, Jena, or Datalog closures. |
+| **RDFS on read (`/$/rdfs/{ds}`, `--rdfs`)** | At query time against a configured schema graph or uploaded Turtle file with zero write cost. | Fuseki-compatible RDFS deployments migrating from `--rdfs` or `ja:DatasetRDFS`. |
+| **Query-time demand (`reasoning=demand`)** | On the fly during query execution for only the facts a query's patterns need. | Ad-hoc queries, caller-restricted views, Jena backward rules, or write-heavy datasets without stored closures. |
+| **OWL 2 QL rewriting (`owl-ql`)** | Rewrites SPARQL basic graph patterns into unions over asserted data with no derived facts stored. | Ontology-based data access over OWL 2 QL schemas where existential queries stream directly from asserted graphs. |
+
+## Reasoning, validation and schema
 
 ### Reasoning
 
 #### Materialization and incremental maintenance
 
-- `sparkles-reasoner`, `/$/reason`, and `sparkles infer run` materialize RDFS, OWL 2 RL, and Jena rules over compressed indexes ([spec](../specs/F16-materialization-at-scale.md#outcome), [OWL2Bench](../benchmarks/reasoning/RESULTS.md#owl2bench)). Setting `profile: "auto"` chooses `rdfs-simple`, `rdfs`, or `owl-rl` per snapshot, and refreshes accept `promotionCeiling` ([API.md](../API.md#reasoning-status-and-diagnostics)).
-- OWL 2 RL passes 97 of 102 W3C verdicts across 70 cases (1 differs, 4 unchecked) and matches [Nemo](../benchmarks/reasoning/RESULTS.md#owl-2-rl-reference-agreement) triple-for-triple on LUBM(1), OWL2Bench(1), and 66 W3C cases. It uses canonical OWL 2 values (`dt-type2`, `eq`, `diff`), handles arbitrary-length chains and keys, and omits `eq-ref` ([spec](../specs/F23-reasoner-core/SPEC.md#outcome)).
-- SCC-condensation and union-find store transitive, hierarchy, and `owl:sameAs` closures in a columnar tier (~52 bytes per fact, O(k) clique memory). Materialization runs in parallel (`--reason-threads`), caps derived triples and memory (50M default), updates incrementally while storing derived facts only, and refreshes via `--auto-reason` or `PUT /$/reason/{ds}/auto`.
-- Materialization follows `owl:imports` via Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)), reports staleness in `/$/reason/{ds}` and `Sparkles-Inferences`, and runs 19 inconsistency checks at `/$/reason/{ds}/diagnostics`.
+`sparkles-reasoner`, `POST /$/reason/{ds}`, and `sparkles infer run` materialize RDFS, OWL 2 RL, Jena forward rules, and Datalog closures over compressed indexes ([HTTP API](../reference/http-api.md), [reasoning benchmarks](../benchmarks/reasoning/RESULTS.md)). Setting `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs`, or `owl-rl` per snapshot, while `promotionCeiling` caps upward promotion on subsequent refreshes ([API.md](../API.md#reasoning-status-and-diagnostics)).
 
-Bodies with 3+ atoms use sampled planning when cheaper ([benchmarks](../benchmarks/reasoning/RESULTS.md#sampled-rule-body-planning)). Non-monotonic rules, blank-node creation, derived lists, multi-graph list edits, input-graph changes, or large deletions trigger full materialization.
+```sh
+curl -X POST http://localhost:3030/$/reason/ds \
+  -H 'Content-Type: application/json' \
+  -d '{"profile":"owl-rl"}'
+
+sparkles infer run --loc db --profile owl-rl --check
+```
+
+Materialization stores only derived triples in `urn:x-sparkles:inferred`, runs in parallel under `--reason-threads`, and enforces derived-triple and memory limits (50 million derived triples by default). Subsequent commits update the closure incrementally when the rule program is monotonic and the commit delta stays within bounds, or refresh automatically under `--auto-reason` and `PUT /$/reason/{ds}/auto`. Non-monotonic rules, blank-node creation, derived RDF lists, multi-graph list edits, input-graph changes, or large deletions trigger a full recomputation.
+
+Materialization follows `owl:imports` through Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)). Dataset status at `GET /$/reason/{ds}` and the `Sparkles-Inferences` response header report freshness, and `GET /$/reason/{ds}/diagnostics` runs 19 inconsistency checks. See [reasoning architecture and optimizations](optimizations.md) for index structures, equality handling, and sampled rule-body planning.
 
 #### Query-time reasoning and Datalog rules
 
-- RDFS on read (`/$/rdfs/{ds}`, `serve --rdfs`, and `query --rdfs`) matches Fuseki `--rdfs` and Jena `ja:DatasetRDFS` across 55 fixture queries ([API.md](../API.md#rdfs-on-read)).
-- `reasoning=demand` derives RDFS, OWL 2 RL, or Jena backward-rule facts during execution using `Derive` plan nodes ([API.md](../API.md#query-time-reasoning), [spec](../specs/F17-query-time-reasoning.md#outcome)). `reasoning=auto` reads fresh materialization or falls back to demand, `reasoningProfile=auto` also evaluates `owl-ql` (`/$/reason/{ds}/query`; [API.md](../API.md#automatic-choice)), and Fuseki `jr:ruleMode` maps to `auto`, `demand`, or materialized ([spec](../specs/G08-fuseki-configuration.md#rule-modes-and-query-time-reasoning)).
-- `owl-ql` rewrites queries with PerfectRef (supporting reflexive properties, `owl:Thing` left-hand inclusions, and datatype existentials) over named graphs, falling back to QL demand past `budget.maxUnion` ([API.md](../API.md#owl-2-ql-rewriting)). `@hybrid jena .` splits nested backward rules ([spec](../specs/F17-query-time-reasoning.md#52-hybrid-rules)).
+Query-time modes evaluate rules or rewrite queries without maintaining a materialized closure. Select modes through HTTP `reasoning` and `reasoningProfile`, CLI `--reasoning` and `--profile`, MCP, Rust `ReasoningMode`, Fuseki `jr:ruleMode`, or the [Query UI selector](../visualization/explore-and-query.md#reasoning-selector).
 
-Select modes via HTTP `reasoning`/`reasoningProfile`, CLI `--reasoning`/`--profile`, MCP, Rust `ReasoningMode`, or the [Query UI selector](../visualization/explore-and-query.md#reasoning-selector). Demand tables charge the query pool and cache across unrelated commits within `--derived-table-cache-mb` (256 MiB default, 64 MiB under `--memory-profile small`, `0` disables).
+- `PUT /$/rdfs/{ds}`, `serve --rdfs`, and `query --rdfs` provide Fuseki-compatible RDFS on read over an uploaded schema or named graph ([API.md](../API.md#rdfs-on-read)).
+- `reasoning=demand` derives only the RDFS, OWL 2 RL, or Jena backward-rule facts each query pattern needs, respecting caller graph and triple restrictions ([API.md](../API.md#query-time-reasoning)). `reasoning=auto` reads a fresh materialization when available and falls back to demand otherwise. Derived tables charge the query memory pool and cache across unrelated commits within `--derived-table-cache-mb` (256 MiB default, 64 MiB under `--memory-profile small`, `0` disables).
+- `reasoningProfile=owl-ql` rewrites basic graph patterns over named graphs into unions over asserted facts, supporting reflexive properties, `owl:Thing` left-hand inclusions, and datatype existentials, and falling back to QL demand past `budget.maxUnion` ([API.md](../API.md#owl-2-ql-rewriting)). `reasoningProfile=auto` evaluates `owl-ql` alongside `rdfs-simple`, `rdfs`, and `owl-rl` ([API.md](../API.md#automatic-choice)).
 
-Rule files support `.decl` Datalog relations, stratified `not`, `head :- body.`, and wildcards ([spec](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal; negation-free programs maintain incrementally. Relation facts cap at 4× the inferred-triple limit (charged to memory), while query-time `maxDerived` counts both.
+```sh
+curl -G http://localhost:3030/ds/sparql \
+  --data-urlencode 'query=SELECT ?x { ?x a ex:Person }' \
+  --data-urlencode 'reasoning=demand' \
+  --data-urlencode 'reasoningProfile=owl-rl'
+
+curl -G http://localhost:3030/ds/sparql \
+  --data-urlencode 'query=ASK { ex:ann ex:teaches ?c }' \
+  --data-urlencode 'reasoning=demand' \
+  --data-urlencode 'reasoningProfile=owl-ql'
+
+sparkles query --loc db --reasoning demand --profile owl-rl 'SELECT ?x { ?x a ex:Person }'
+```
+
+Rule files support `@hybrid jena .` for nested backward rules alongside `.decl` Datalog relations, stratified `not`, `head :- body.` clauses, and wildcards. Declared relations remain internal, negation-free programs maintain incrementally, and relation facts cap at four times the inferred-triple limit during materialization (while query-time `maxDerived` counts triples and relation facts together).
 
 ```text
 .decl chain(x, h, rest, y)
@@ -44,13 +72,21 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 
 #### Explanations, entailment diffs, and justifications
 
-- `POST /$/reason/{ds}/explain` (also exposed in the CLI, Rust, MCP, bindings, and Explore) returns derivation trees across materialized, RDFS-on-read, and demand modes, and `mode: "whyNot"` lists blocked rules and missing facts ([API.md](../API.md#explanations), [spec](../specs/F18-explanations-and-entailment-diffs.md#outcome)).
-- Entailment diffs compare commits or branches under one rule program including write and merge previews ([API.md](../API.md#entailment-diffs)), and minimal justifications explain inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)).
-- `ReasonOptions::witnesses` keeps minimal input-quad witnesses in memory (off by default; a bound of 8 adds ~10× RDFS and ~40× OWL 2 RL runtime on LUBM(10); [benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
+`POST /$/reason/{ds}/explain` and `sparkles infer --why` return derivation trees across materialized, RDFS-on-read, and demand modes, and `mode: "whyNot"` lists blocked rules and missing premises for a non-entailed triple ([API.md](../API.md#explanations)).
+
+```sh
+curl -X POST http://localhost:3030/$/reason/ds/explain \
+  -H 'Content-Type: application/json' \
+  -d '{"triple":{"s":{"type":"uri","value":"http://ex.org/alice"},"p":{"type":"uri","value":"http://www.w3.org/1999/02/22-rdf-syntax-ns#type"},"o":{"type":"uri","value":"http://ex.org/Employee"}},"mode":"why","maxTrees":3}'
+
+sparkles infer --loc db --why 'ex:alice a ex:Employee'
+```
+
+Entailment diffs (`GET /$/reason/{ds}/diff`) compare commits or branches under one rule program, including write and merge previews ([API.md](../API.md#entailment-diffs)). Minimal justifications (`POST /$/reason/{ds}/justify`) explain inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)). Enabling `ReasonOptions::witnesses` retains minimal input-quad witnesses in memory at additional runtime cost ([reasoning benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
 
 ## Configuration and usage
 
-Sparkles documents reasoning APIs and fast paths in [Input graphs](../API.md#input-graphs-and-imports), [RDFS on read](../API.md#rdfs-on-read), [Query-time reasoning](../API.md#query-time-reasoning), [Explanations](../API.md#explanations), [Entailment diffs](../API.md#entailment-diffs), [Reasoning fast paths](../internals/OPTIMIZATIONS.md#reasoning-and-owl-classification-fast-paths), [OWL 2 classification](owl-classification.md), and [Validation](validation.md).
+Detailed route schemas, CLI flags, and tuning knobs live in [HTTP API](../reference/http-api.md), [CLI reference](../reference/cli.md), [Input graphs](../API.md#input-graphs-and-imports), [RDFS on read](../API.md#rdfs-on-read), [Query-time reasoning](../API.md#query-time-reasoning), [Explanations](../API.md#explanations), [Entailment diffs](../API.md#entailment-diffs), [Reasoning optimizations](optimizations.md), [OWL 2 classification](owl-classification.md), and [Validation](validation.md).
 
 ## Known gaps
 
