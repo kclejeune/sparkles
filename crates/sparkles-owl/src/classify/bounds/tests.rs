@@ -2176,6 +2176,24 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
         .unwrap()
         .unwrap();
         assert_eq!(width, 2);
+        // The axioms that place the profiles below their guards come first. They are
+        // distinct, each is an inclusion of two classes that the bound makes up, and
+        // no axiom after them has that form.
+        let guarded::Pick {
+            axioms: owned,
+            placed,
+        } = owned;
+        let places = |k: &K| {
+            matches!(k, K::SubClassOf(C::Class(l), C::Class(r))
+                if guarded::ours(l.as_str()) && r.as_str().starts_with("urn:sparkles:bounds:g"))
+        };
+        assert!(
+            placed > 0 && owned[..placed].iter().all(places),
+            "pick {pick}"
+        );
+        assert!(!owned[placed..].iter().any(places), "pick {pick}");
+        let distinct: BTreeSet<&K> = owned[..placed].iter().collect();
+        assert_eq!(distinct.len(), placed, "pick {pick}");
         // the guard of a pick states the value of that pick, in the bound of any pick
         let mut guards = 0;
         for k in &owned {

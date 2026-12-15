@@ -5818,6 +5818,15 @@ struct Marks {
     codes: Vec<u32>,
 }
 
+/// The axioms of one pick of a bound. The first `placed` of them place the profiles
+/// below their guards. Those are distinct, no other axiom of the pick has their form,
+/// and two picks that make the same choices list them in the same order, so a caller
+/// that looks for a pick it has seen sorts and deduplicates only the axioms after them.
+pub(super) struct Pick {
+    pub(super) axioms: Vec<K>,
+    pub(super) placed: usize,
+}
+
 /// The axioms of one pick of a bound whose profiles take picks of their own: each
 /// profile below the guard of the disjunct that [`Picks::of`] chose for it, each guarded
 /// clause strengthened to each disjunct that a profile chose under the guard of that
@@ -5843,7 +5852,7 @@ pub(super) fn assigned(
     shun: Option<&[u64]>,
     shun_profiles: Option<&[bool]>,
     s: &Scratch<'_>,
-) -> Result<Option<(Vec<K>, usize)>, Error> {
+) -> Result<Option<(Pick, usize)>, Error> {
     let mark = s.meter.mark();
     let res = assigned_inner(
         plain,
@@ -5861,7 +5870,7 @@ pub(super) fn assigned(
         s,
     );
     let kept = match &res {
-        Ok(Some((owned, _))) => vec_bytes(owned).saturating_add(heap(owned)),
+        Ok(Some((pick, _))) => vec_bytes(&pick.axioms).saturating_add(heap(&pick.axioms)),
         _ => 0,
     };
     s.meter.settle(mark, 0, kept);
@@ -5883,7 +5892,7 @@ fn assigned_inner(
     shun: Option<&[u64]>,
     shun_profiles: Option<&[bool]>,
     s: &Scratch<'_>,
-) -> Result<Option<(Vec<K>, usize)>, Error> {
+) -> Result<Option<(Pick, usize)>, Error> {
     let bottom = rows.bottom as usize;
     let mut owned = Vec::new();
     let mut width = 1;
@@ -6868,9 +6877,14 @@ fn assigned_inner(
             }
         }
     }
-    // the guard of each disjunct that a profile chose
+    // The guard of each disjunct that a profile chose. The classes of the profiles and
+    // of the guards of one right side are made once and copied into each axiom.
     let mut chosen: Vec<(u32, u32)> = Vec::new();
     let mut axioms = 0usize;
+    let placed_from = owned.len();
+    let mut names = Held::new(s.meter);
+    let mut profile_classes: Vec<Class> = Vec::new();
+    let mut guards: Vec<(u32, Class)> = Vec::new();
     for (x, &c) in live.iter().enumerate() {
         if !s.spend(count)? {
             return Ok(None);
@@ -6887,6 +6901,15 @@ fn assigned_inner(
             s.push(&mut chosen, (c, first))?;
             continue;
         }
+        if profile_classes.is_empty() {
+            names.reserve_vec(&mut profile_classes, count, s)?;
+            for k in 0..count as u32 {
+                let class = profile(k);
+                names.grow(class.as_str().len(), s)?;
+                profile_classes.push(class);
+            }
+        }
+        guards.clear();
         for k in 0..count {
             let j = choice[k * each + x];
             if j == NONE {
@@ -6896,17 +6919,27 @@ fn assigned_inner(
             if axioms > PROFILE_AXIOMS {
                 return Ok(None);
             }
+            let guard = match guards.iter().find(|(of, _)| *of == j) {
+                Some((_, guard)) => guard.clone(),
+                None => {
+                    let guard = guard_of(c as usize, j);
+                    names.grow(size_of::<(u32, Class)>() + guard.as_str().len(), s)?;
+                    guards.push((j, guard.clone()));
+                    s.push(&mut chosen, (c, j))?;
+                    guard
+                }
+            };
             keep(
                 &mut owned,
-                K::SubClassOf(
-                    C::Class(profile(k as u32)),
-                    C::Class(guard_of(c as usize, j)),
-                ),
+                K::SubClassOf(C::Class(profile_classes[k].clone()), C::Class(guard)),
                 s,
             )?;
-            s.push(&mut chosen, (c, j))?;
         }
     }
+    drop((profile_classes, guards, names));
+    // the axioms that place the profiles come first
+    let placed = owned.len() - placed_from;
+    owned[..placed_from + placed].rotate_left(placed_from);
     sort(&mut chosen, s.limits)?;
     chosen.dedup();
     for clause in &clauses.open {
@@ -7010,7 +7043,13 @@ fn assigned_inner(
     for ax in complements.stated {
         s.push(&mut owned, ax)?;
     }
-    Ok(Some((owned, width)))
+    Ok(Some((
+        Pick {
+            axioms: owned,
+            placed,
+        },
+        width,
+    )))
 }
 
 /// The named classes that the individuals without a name are asserted in, as sorted

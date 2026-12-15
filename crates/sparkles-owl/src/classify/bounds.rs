@@ -1644,10 +1644,15 @@ impl<'m> SeenUppers<'m> {
             }
         }
 
+        poll(s.limits)?;
+        // A list too long to record is longer than every recorded one, so it is new, and
+        // neither its hash nor its bytes are read.
+        if axioms.len().saturating_mul(size_of::<K>()) > Self::MAX_BYTES {
+            return Ok(true);
+        }
         let budget = SeenPoll(s.limits);
         let mut h = FxHasher::default();
         let mut steps = 0usize;
-        poll(s.limits)?;
         axioms.len().hash(&mut h);
         for ax in axioms {
             polled::PolledKey::hash_polled(ax, &mut h, &mut steps, &budget)?;
@@ -7117,11 +7122,15 @@ fn classify_inner(
                 let mut seen_guard = SeenUppers::new(&meter);
                 // One bound from the axioms of a pick, memoized against prior normalized picks
                 // in this round and stopping immediately on memory refusal.
-                let mut bound = |mut owned: Vec<K>,
+                let mut bound = |pick: guarded::Pick,
                                  pick_idx: usize,
                                  cap: &mut Cap,
                                  runs: &mut usize|
                  -> Result<BoundRun, Error> {
+                    let guarded::Pick {
+                        axioms: mut owned,
+                        placed,
+                    } = pick;
                     if !min_specs.is_empty()
                         && !guarded::min_card_pick_axioms(&min_specs, pick_idx, &mut owned, &s)?
                     {
@@ -7130,7 +7139,9 @@ fn classify_inner(
                     }
                     let owned_before_heap = heap(&owned);
                     let owned_before_vec = vec_bytes(&owned);
-                    sort(&mut owned, limits)?;
+                    // The axioms that place the profiles are distinct and in the order of
+                    // their right sides and profiles already, so only the rest is sorted.
+                    sort(&mut owned[placed..], limits)?;
                     owned.dedup();
                     let owned_after_heap = heap(&owned);
                     meter.free(owned_before_heap.saturating_sub(owned_after_heap));
@@ -7232,6 +7243,7 @@ fn classify_inner(
                             actual_pick,
                             &s,
                         )?
+                        .map(|(axioms, width)| (guarded::Pick { axioms, placed: 0 }, width))
                     };
                     let Some((owned, width)) = made else {
                         break;
