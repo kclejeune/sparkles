@@ -68,7 +68,9 @@ The classifier tracks inter-context dependencies and clears only affected contex
 
 ### Horn bounds and module fallback for DL
 
-Weakening disjunctions gives a lower Horn bound; picking one disjunct gives an upper Horn bound.
+Weakening disjunctions gives a lower Horn bound. Picking one disjunct gives an upper Horn bound.
+
+For inputs with at least one million axioms, the initial bounds pass raises the default Horn memory allowance from 2 GiB to 4 GiB. This gives large indexes more room during classification. An explicit Horn allowance takes precedence, and the overall memory limit still applies.
 
 | Bound outcome | Implication | Action |
 |---|---|---|

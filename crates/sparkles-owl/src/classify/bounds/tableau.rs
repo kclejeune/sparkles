@@ -188,6 +188,18 @@ impl Reserve {
         Ok(())
     }
 
+    fn push<T>(&mut self, v: &mut Vec<T>, entry: T, s: &Scratch<'_>) -> Result<(), Error> {
+        if v.len() == v.capacity() {
+            let old = v.capacity();
+            let new = old.saturating_mul(2).max(4);
+            self.need(new.saturating_mul(size_of::<T>()), s)?;
+            v.reserve_exact(new - old);
+            self.release(old * size_of::<T>(), s);
+        }
+        v.push(entry);
+        Ok(())
+    }
+
     fn release(&mut self, bytes: usize, s: &Scratch<'_>) {
         self.used = self.used.saturating_sub(bytes);
         let keep = self.used.saturating_add(CHUNK);
@@ -409,6 +421,9 @@ struct Kb {
     data_functional: Vec<bool>,
     /// component of each property under superproperty and disjointness links
     data_part: Vec<usize>,
+    data_local: Vec<usize>,
+    /// Component-local property constraints and functional upper bounds.
+    data_problems: Vec<DataProblem>,
     /// interned datatype ranges and datatype definitions
     ranges: Ranges,
     data_defs: Defs,
@@ -1490,6 +1505,57 @@ impl Kb {
         self.clause(vec![not, r], &mut budget, s)
     }
 
+    /// After domain absorption has its closure, move the property constraints
+    /// into local numbering once. No label has to scan unrelated properties.
+    fn index_data_components(&mut self, s: &Scratch<'_>) -> Result<(), ScanStop> {
+        let n = self.data_props.len();
+        self.mem.need(
+            n.saturating_mul(2 * size_of::<usize>() + size_of::<DataProblem>()),
+            s,
+        )?;
+        self.data_part = components(&self.data_props, &self.data_disjoint, || s.scan_step())?;
+        self.data_local = Vec::with_capacity(n);
+        self.data_problems = Vec::with_capacity(n);
+        for _ in 0..n {
+            s.scan_step()?;
+            self.data_problems.push(DataProblem::default());
+        }
+        for (d, prop) in std::mem::take(&mut self.data_props).into_iter().enumerate() {
+            s.scan_step()?;
+            let problem = &mut self.data_problems[self.data_part[d]];
+            let local = problem.props.len();
+            self.data_local.push(local);
+            self.mem.push(&mut problem.props, prop, s)?;
+            if self.data_functional[d] {
+                self.mem.push(
+                    &mut problem.atoms,
+                    DataAtom::AtMost(local, 1, Ranges::FULL),
+                    s,
+                )?;
+            }
+        }
+        for problem in &mut self.data_problems {
+            s.scan_step()?;
+            for prop in &mut problem.props {
+                s.scan_step()?;
+                for d in &mut prop.supers {
+                    s.scan_step()?;
+                    *d = self.data_local[*d];
+                }
+            }
+        }
+        for (a, b) in std::mem::take(&mut self.data_disjoint) {
+            s.scan_step()?;
+            let problem = &mut self.data_problems[self.data_part[a]];
+            self.mem.push(
+                &mut problem.disjoint,
+                (self.data_local[a], self.data_local[b]),
+                s,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Reads a module, or `None` when an axiom is outside the fragment and past the
     /// call's bounds.
     fn read(module: &[&K], s: &Scratch<'_>) -> Result<Option<Self>, Error> {
@@ -1547,6 +1613,8 @@ impl Kb {
             data_disjoint: Vec::new(),
             data_functional: Vec::new(),
             data_part: Vec::new(),
+            data_local: Vec::new(),
+            data_problems: Vec::new(),
             ranges: Ranges::new(),
             data_defs: Defs::new(FxHashMap::default()),
             data_atoms: Vec::new(),
@@ -1961,15 +2029,6 @@ impl Kb {
                 prop.ranges.sort_unstable();
                 prop.ranges.dedup();
             }
-            self.mem.need(dprops * size_of::<usize>(), s)?;
-            let mut steps = 0usize;
-            self.data_part = components(&self.data_props, &self.data_disjoint, || {
-                steps += 1;
-                if steps.is_multiple_of(32) {
-                    poll(s.limits)?;
-                }
-                Ok::<_, Error>(())
-            })?;
             // reflexive-transitive super-property closure for DataPropertyDomain absorption
             let mut dseen = vec![usize::MAX; dprops];
             let mut dstack: Vec<usize> = Vec::new();
@@ -1996,6 +2055,9 @@ impl Kb {
                 found.sort_unstable();
                 self.mem.need(2 * found.len() * size_of::<usize>(), s)?;
                 self.data_sup.push(found.into());
+            }
+            if ScanStop::finish(self.index_data_components(s))?.is_none() {
+                return Ok(None);
             }
         }
         // the properties above each property
@@ -5684,36 +5746,43 @@ impl<'m> Search<'_, '_, 'm> {
 
     /// Checks whether the data restrictions in `x`'s label can hold together.
     fn check_data(&mut self, x: u32) -> Result<(), Stop> {
-        let mut atoms: Vec<(u32, u32)> = Vec::new();
+        let mut scratch = Held::new(self.s.meter);
+        let mut atoms = Vec::new();
         let mut has_at_least = false;
         for &(c, d) in &self.st.nodes[x as usize].label {
+            self.s.scan_step()?;
             if let Con::Data(a) = self.kb.cons[c as usize] {
-                if matches!(self.kb.data_atoms[a as usize], DataAtom::AtLeast(..)) {
-                    has_at_least = true;
-                }
-                atoms.push((a, d));
+                has_at_least |= matches!(self.kb.data_atoms[a as usize], DataAtom::AtLeast(..));
+                scratch.push_vec(&mut atoms, (a, d), self.s)?;
             }
         }
         if !has_at_least {
             return Ok(());
         }
         self.tick()?;
-        // Each component without a minimum admits the empty assignment. The
-        // other components share neither constraints nor clash dependencies.
         let part = |a: u32| self.kb.data_part[data_atom_prop(self.kb.data_atoms[a as usize])];
-        atoms.sort_unstable_by_key(|&(a, _)| (part(a), a));
+        dl_rules::sort_polled_by(
+            &mut atoms,
+            |&(a, _), &(b, _)| (part(a), a) < (part(b), b),
+            &mut |_| self.s.scan_step(),
+        )?;
         let mut rest = atoms.as_slice();
         while let Some(&(first, _)) = rest.first() {
             let k = self.kb.data_part[data_atom_prop(self.kb.data_atoms[first as usize])];
-            let n = rest.partition_point(|&(a, _)| {
-                self.kb.data_part[data_atom_prop(self.kb.data_atoms[a as usize])] == k
-            });
+            let mut n = 0;
+            let mut required = false;
+            for &(a, _) in rest {
+                self.s.scan_step()?;
+                let atom = self.kb.data_atoms[a as usize];
+                if self.kb.data_part[data_atom_prop(atom)] != k {
+                    break;
+                }
+                required |= matches!(atom, DataAtom::AtLeast(..));
+                n += 1;
+            }
             let (group, tail) = rest.split_at(n);
             rest = tail;
-            if group
-                .iter()
-                .any(|&(a, _)| matches!(self.kb.data_atoms[a as usize], DataAtom::AtLeast(..)))
-            {
+            if required {
                 self.check_data_component(x, k, group)?;
             }
         }
@@ -5722,53 +5791,36 @@ impl<'m> Search<'_, '_, 'm> {
 
     fn check_data_component(&mut self, x: u32, k: usize, atoms: &[(u32, u32)]) -> Result<(), Stop> {
         self.tick()?;
-        let mut key: Vec<u32> = atoms.iter().map(|&(a, _)| a).collect();
-        key.dedup();
+        let mut scratch = Held::new(self.s.meter);
+        let mut key = Vec::new();
+        scratch.reserve_vec(&mut key, atoms.len(), self.s)?;
+        for &(a, _) in atoms {
+            self.s.scan_step()?;
+            if key.last() != Some(&a) {
+                key.push(a);
+            }
+        }
         if let Some(&sat) = self.kb.data_cache.get(key.as_slice()) {
             return self.data_result(x, atoms, sat);
         }
-        let mut local_of = vec![usize::MAX; self.kb.data_part.len()];
-        let mut orig = Vec::new();
-        for (d, &part) in self.kb.data_part.iter().enumerate() {
-            if d.is_multiple_of(32) {
-                poll(self.s.limits)?;
-            }
-            if part == k {
-                local_of[d] = orig.len();
-                orig.push(d);
-            }
-        }
-        let mut prob = DataProblem {
-            props: Vec::with_capacity(orig.len()),
-            disjoint: Vec::new(),
-            atoms: Vec::new(),
-        };
-        for &d in &orig {
-            let supers = self.kb.data_props[d]
-                .supers
-                .iter()
-                .filter_map(|&u| (local_of[u] != usize::MAX).then_some(local_of[u]))
-                .collect();
-            prob.props.push(DataProp {
-                supers,
-                ranges: self.kb.data_props[d].ranges.clone(),
-            });
-            if self.kb.data_functional[d] {
-                prob.atoms
-                    .push(DataAtom::AtMost(local_of[d], 1, Ranges::FULL));
-            }
-        }
-        for &(a, b) in &self.kb.data_disjoint {
-            if local_of[a] != usize::MAX && local_of[b] != usize::MAX {
-                prob.disjoint.push((local_of[a], local_of[b]));
-            }
+        let prob = &mut self.kb.data_problems[k];
+        let mut local = Vec::new();
+        scratch.reserve_vec(
+            &mut local,
+            prob.atoms.len().saturating_add(key.len()),
+            self.s,
+        )?;
+        for &atom in &prob.atoms {
+            self.s.scan_step()?;
+            local.push(atom);
         }
         for &a in &key {
+            self.s.scan_step()?;
             let atom = self.kb.data_atoms[a as usize];
-            let d = data_atom_prop(atom);
-            if local_of[d] != usize::MAX {
-                prob.atoms.push(data_atom_with_prop(atom, local_of[d]));
-            }
+            local.push(data_atom_with_prop(
+                atom,
+                self.kb.data_local[data_atom_prop(atom)],
+            ));
         }
         let ranges_added = Cell::new(0usize);
         let temp_held = Cell::new(0usize);
@@ -5798,14 +5850,18 @@ impl<'m> Search<'_, '_, 'm> {
                 true
             }
         };
+        // No fallible preparation remains. Restore the functional atoms even
+        // when the solver declines or the caller cancels the test.
+        std::mem::swap(&mut prob.atoms, &mut local);
         let ans = check_data_part(
             &mut self.kb.ranges,
-            &prob,
+            prob,
             &DataBounds::default(),
             &stop,
             &admit_ranges,
             &mem_cb,
         );
+        std::mem::swap(&mut prob.atoms, &mut local);
         self.s.meter.free(temp_held.get());
         self.kb.mem.reserved = self.kb.mem.reserved.saturating_add(ranges_added.get());
         self.kb.mem.used = self.kb.mem.used.saturating_add(ranges_added.get());
@@ -5827,6 +5883,7 @@ impl<'m> Search<'_, '_, 'm> {
         if !sat {
             let mut dep = 0;
             for &(_, d) in atoms {
+                self.s.scan_step()?;
                 dep = self.union(dep, d)?;
             }
             return self.clash_on(x, dep);

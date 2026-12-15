@@ -3370,3 +3370,57 @@ fn check_data_splits_independent_property_components() {
         kb.mem.free(s);
     });
 }
+
+#[test]
+fn data_component_scratch_is_admitted_and_scans_are_bounded() {
+    let limit = Cell::new(1 << 28);
+    let admit = |n| n <= limit.get();
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut body = String::from(
+        "SubClassOf(:A DataSomeValuesFrom(:p xsd:integer))
+        SubDataPropertyOf(:p :q) DisjointDataProperties(:q :r) FunctionalDataProperty(:r)",
+    );
+    for i in 0..128 {
+        body.push_str(&format!(" DisjointDataProperties(:u{i} :v{i})"));
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let a = kb
+        .data_atoms
+        .iter()
+        .position(|a| matches!(a, DataAtom::AtLeast(..)))
+        .unwrap();
+    let k = kb.data_part[data_atom_prop(kb.data_atoms[a])];
+    assert_eq!(kb.data_problems[k].props.len(), 3);
+    assert_eq!(kb.data_problems[k].disjoint.len(), 1);
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    let before = meter.mark();
+    limit.set(before);
+    let atoms = [(a as u32, 0)];
+    assert!(matches!(
+        search.check_data_component(0, k, &atoms),
+        Err(Stop::Fail(Error::Memory { .. }))
+    ));
+    assert_eq!(meter.mark(), before);
+    limit.set(1 << 28);
+    s.work.set(ROW_WORK - 1);
+    assert!(matches!(
+        search.check_data_component(0, k, &atoms),
+        Err(Stop::Over)
+    ));
+    assert_eq!(meter.mark(), before);
+    assert!(search.kb.data_cache.is_empty());
+    s.work.set(0);
+    search.check_data_component(0, k, &atoms).unwrap();
+    assert!(s.work.get() < 10);
+    assert_eq!(search.kb.data_problems[k].atoms.len(), 1);
+    drop(search);
+    kb.mem.free(&s);
+}
