@@ -1109,7 +1109,7 @@ fn expr_mentions_any_role(
 /// Returns `Ok(None)` when no assertions exist or any soundness condition fails.
 fn try_detach_assertions(
     rows: &[&K],
-    all_individuals: &[NamedIndividual],
+    ind_refs: &mut Vec<&NamedIndividual>,
     meter: &Meter<'_>,
     limits: &Limits,
 ) -> Result<Option<(DetachedAssertions, Vec<bool>)>, Error> {
@@ -1338,8 +1338,11 @@ fn try_detach_assertions(
     }
     sort(&mut fillers, limits)?;
 
+    drop_near_repeats(ind_refs, limits)?;
+    sort(ind_refs, limits)?;
+    ind_refs.dedup();
     let mut subjects: Vec<NamedIndividual> = Vec::new();
-    for (i, ind) in all_individuals.iter().enumerate() {
+    for (i, &ind) in ind_refs.iter().enumerate() {
         if i.is_multiple_of(POLL_STEP) {
             poll(limits)?;
         }
@@ -1567,14 +1570,6 @@ fn build_plan<'a>(
     drop_near_repeats(&mut class_refs, limits)?;
     sort(&mut class_refs, limits)?;
     class_refs.dedup();
-    drop_near_repeats(&mut ind_refs, limits)?;
-    sort(&mut ind_refs, limits)?;
-    ind_refs.dedup();
-    sort(&mut obj_prop_refs, limits)?;
-    obj_prop_refs.dedup();
-    sort(&mut data_prop_refs, limits)?;
-    data_prop_refs.dedup();
-
     let n_classes = class_refs.len();
     if n_classes == 0 || n_classes > taxonomy::MAX_CLASS_COUNT {
         return Ok(None);
@@ -1588,31 +1583,6 @@ fn build_plan<'a>(
         admit(meter.grow(c.as_str().len()), limits)?;
         admit(meter.push(&mut all_classes, c.clone()), limits)?;
     }
-    let mut all_individuals: Vec<NamedIndividual> = Vec::new();
-    for (i, &n) in ind_refs.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        admit(meter.grow(n.as_str().len()), limits)?;
-        admit(meter.push(&mut all_individuals, n.clone()), limits)?;
-    }
-    let mut all_object_properties: Vec<ObjectProperty> = Vec::new();
-    for (i, &p) in obj_prop_refs.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        admit(meter.grow(p.as_str().len()), limits)?;
-        admit(meter.push(&mut all_object_properties, p.clone()), limits)?;
-    }
-    let mut all_data_properties: Vec<DataProperty> = Vec::new();
-    for (i, &p) in data_prop_refs.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        admit(meter.grow(p.as_str().len()), limits)?;
-        admit(meter.push(&mut all_data_properties, p.clone()), limits)?;
-    }
-
     let (mut class_id, _class_map_bytes): (FxHashMap<&str, u32>, usize) =
         hash_map_with_cap_admitted(meter, n_classes, limits)?;
     for (i, c) in all_classes.iter().enumerate() {
@@ -1623,7 +1593,7 @@ fn build_plan<'a>(
     let (detached, detached_mask) = if has_anonymous {
         (None, None)
     } else {
-        match try_detach_assertions(rows, &all_individuals, meter, limits)? {
+        match try_detach_assertions(rows, &mut ind_refs, meter, limits)? {
             Some((det, mask)) => (Some(det), Some(mask)),
             None => (None, None),
         }
@@ -1923,6 +1893,44 @@ fn build_plan<'a>(
         && any_disjunctive_polled(&core_rows, limits)?
     {
         return Ok(None);
+    }
+
+    // A declined projection needs only the class signature. Assertion
+    // graphs can repeat the same role millions of times. Sort their names
+    // only for an accepted plan, reusing the order of detached subjects.
+    if detached.is_none() {
+        drop_near_repeats(&mut ind_refs, limits)?;
+        sort(&mut ind_refs, limits)?;
+        ind_refs.dedup();
+    }
+    sort(&mut obj_prop_refs, limits)?;
+    obj_prop_refs.dedup();
+    sort(&mut data_prop_refs, limits)?;
+    data_prop_refs.dedup();
+
+    let mut all_individuals: Vec<NamedIndividual> = Vec::new();
+    for (i, &n) in ind_refs.iter().enumerate() {
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        admit(meter.grow(n.as_str().len()), limits)?;
+        admit(meter.push(&mut all_individuals, n.clone()), limits)?;
+    }
+    let mut all_object_properties: Vec<ObjectProperty> = Vec::new();
+    for (i, &p) in obj_prop_refs.iter().enumerate() {
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        admit(meter.grow(p.as_str().len()), limits)?;
+        admit(meter.push(&mut all_object_properties, p.clone()), limits)?;
+    }
+    let mut all_data_properties: Vec<DataProperty> = Vec::new();
+    for (i, &p) in data_prop_refs.iter().enumerate() {
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        admit(meter.grow(p.as_str().len()), limits)?;
+        admit(meter.push(&mut all_data_properties, p.clone()), limits)?;
     }
 
     // Emit synthetic `Declaration(Class(c))` axioms for any non-projected class that occurred
@@ -5597,6 +5605,50 @@ mod tests {
             any_disjunctive_polled(&rows, &limits),
             Err(Error::Cancelled)
         );
+    }
+
+    #[test]
+    fn projection_keeps_sorted_unique_names_with_and_without_detachment() {
+        for (assertions, detached) in [
+            (
+                "ClassAssertion(ObjectSomeValuesFrom(:s :A) :z)
+              ClassAssertion(ObjectSomeValuesFrom(:s :A) :a)
+              ClassAssertion(ObjectSomeValuesFrom(:s :A) :z)",
+                true,
+            ),
+            (
+                "ObjectPropertyAssertion(:s :z :a)
+              ObjectPropertyAssertion(:s :a :z)",
+                false,
+            ),
+        ] {
+            let doc = ofn_read::parse(&format!(
+                "Prefix(:=<urn:test:>) Ontology(
+                EquivalentClasses(:D ObjectSomeValuesFrom(:r :A)) {assertions})"
+            ))
+            .unwrap();
+            let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+            let meter = Meter::new(None);
+            let plan = build_plan(&rows, &meter, &proj_limits(1)).unwrap().unwrap();
+            assert_eq!(plan.detached.is_some(), detached);
+            assert_eq!(
+                plan.all_individuals
+                    .iter()
+                    .map(|v| v.as_str())
+                    .collect::<Vec<_>>(),
+                ["urn:test:a", "urn:test:z"]
+            );
+            assert_eq!(
+                plan.all_object_properties
+                    .iter()
+                    .map(|v| v.as_str())
+                    .collect::<Vec<_>>(),
+                ["urn:test:r", "urn:test:s"]
+            );
+            if let Some(det) = plan.detached {
+                assert_eq!(det.subjects, plan.all_individuals);
+            }
+        }
     }
 
     #[test]
