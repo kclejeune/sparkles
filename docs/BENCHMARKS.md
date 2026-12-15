@@ -50,7 +50,7 @@ alongside [natural-language question answering](benchmarks/natural-language/RESU
 ## Measurement coverage
 
 The [workload index](benchmarks/README.md) lists all measured suites. Spatial queries and
-query-time reasoning have no peer ranking. The [comparison guide](COMPARISON.md) documents
+on-demand OWL 2 RL or RDFS query-time reasoning have no peer ranking. The [comparison guide](COMPARISON.md) documents
 behavioral differences that affect interpretation.
 
 ## Reading the comparisons

@@ -18,14 +18,15 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 On quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9), build
 `fae32d79b` completes 590 of 591 ORE 2015 DL ontologies within 120 seconds and 10 GiB
-(587 strict plus 3 lenient IRI mode in 0.62 s; zero partial results and zero OOMs) and
+(587 strict plus 3 lenient IRI mode in 0.62 s, with zero partial results and zero OOMs) and
 completes 591 of 591 with `ore_ont_1194.owl` finishing in 156.42 s. Konclude 0.7.0-1138
 completes 583 of 591 at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread.
 HermiT 1.4.5.519 completes 459 of 591 under a 30-second limit (128 timeouts). All 590
-120-second runs produce byte-identical 1-thread and 4-thread SHA-256 taxonomies, 575 of 580
-common completed runs match Konclude via `el-oracle.py`, and all 4 remaining non-OOM files
-(`ore_ont_15516.owl` and `ore_ont_2669.owl` inconsistent; `ore_ont_15682.owl` and
-`ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`).
+120-second runs produce byte-identical 1-thread and 4-thread SHA-256 taxonomies. Across the
+580 common completed ontologies against Konclude 0.7.0-1138, 575 match `el-oracle.py`
+exactly, 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl`
+and `ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`), and `ore_ont_10621.owl`
+exceeded the memory limit of `el-oracle.py` on the benchmark host.
 
 | Comparison | Common ok | Sparkles total (s) | Peer total (s) | Total speedup | Geomean speedup | Sparkles wins | Sparkles median (ms) | Peer median (ms) | Sparkles p95 (s) | Peer p95 (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -53,8 +54,10 @@ Representative hard ORE 2015 DL ontologies from the same `forge` run:
 | `ore_ont_10621.owl` | 10,812.9 | 18,627.1 | 8,850.4 | ok |
 
 On the same quiet `forge` host, build `c02d0ffd8` classified all 298 ORE 2015 EL ontologies
-at both thread counts: 73.84 s total (44.7 ms median, 1,542.9 ms p95) at 4 threads and
-87.11 s total (40.8 ms median, 2,035.5 ms p95) at 1 thread.
+at both thread counts in 73.84 s total (44.7 ms median, 1,542.9 ms p95) at 4 threads and
+87.11 s total (40.8 ms median, 2,035.5 ms p95) at 1 thread, recording completion and wall
+timings without re-running the external oracle. Dedicated ELK and Konclude agreement runs
+appear in [Agreement](#agreement).
 
 | Corpus | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|---:|

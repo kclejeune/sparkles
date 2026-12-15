@@ -1562,7 +1562,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
         label: "OWL 2 RL Materialization",
         charts: [
           makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples · quiet forge"),
-          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples · Atlas 24 GiB"),
+          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples · Atlas (15,620 MiB RAM, 13 GiB cap)"),
           makeNemo("reas-nemo-lubm10-rl", "LUBM(10)", "owl-rl", "LUBM(10) · OWL 2 RL", "1.04M derived triples · quiet forge"),
           makeNemo("reas-nemo-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) · OWL 2 RL", "1.4M derived triples · quiet forge"),
         ],
@@ -1571,7 +1571,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
         label: "OWL 2 QL vs Ontop",
         charts: [
           makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "25.58× geomean · 14/14 exact bag match"),
-          makeQl("reas-ql-npd", /^NPD/i, "NPD · 30 agreeing queries (excl. q12)", "71.00× geomean · q12 excluded due to Ontop Cartesian product"),
+          makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "71.35× geomean · 26/31 exact bag agreement in npd.record.json"),
           makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "39.16× geomean · q20 excluded (known extra reflexive rows)"),
           makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.16× geomean · q20 excluded (known extra reflexive rows)"),
         ],
@@ -1797,7 +1797,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(forgeSummary.el.ore2015_t4.total_s),
             badge: `${fmtRatio(speedupRatio(forgeSummary.el.ore2015_t4.total_s, forgeSummary.el.ore2015_t1.total_s, "lower"))} 4T vs 1T`,
             bars: oreElWallBars,
-            caption: `Median ${fmtMs(forgeSummary.el.ore2015_t4.median_ms)} (4T) and ${fmtMs(forgeSummary.el.ore2015_t1.median_ms)} (1T) · 298/298 exact match against ELK and Konclude`,
+            caption: `Median ${fmtMs(forgeSummary.el.ore2015_t4.median_ms)} (4T) and ${fmtMs(forgeSummary.el.ore2015_t1.median_ms)} (1T) · completion and wall timings only (298/298 ELK and Konclude agreement verified in dedicated runs)`,
           },
           {
             id: "el-ore298-p95",

@@ -378,8 +378,9 @@ describe("benchmark-charts extraction", () => {
     const qlTab = reasoningTabs.find((t) => t.label === "OWL 2 QL vs Ontop")!;
     assert.ok(qlTab, "expected OWL 2 QL vs Ontop tab on benchmarks/owl-rl-ql");
     const qlNpd = qlTab.charts.find((c) => c.id === "reas-ql-npd")!;
-    assert.equal(qlNpd.bars.find((b) => b.label === "Sparkles QL")!.value, 1.93);
-    assert.equal(qlNpd.bars.find((b) => b.label === "Ontop 5.5.0")!.value, 137.23);
+    assert.equal(qlNpd.bars.find((b) => b.label === "Sparkles QL")!.value, 1.67);
+    assert.equal(qlNpd.bars.find((b) => b.label === "Ontop 5.5.0")!.value, 119.43);
+    assert.match(qlNpd.caption!, /71\.35× geomean/);
 
     const incrTab = reasoningTabs.find((t) => t.label === "Incremental Updates")!;
     assert.ok(incrTab, "expected Incremental Updates tab on benchmarks/owl-rl-ql");

@@ -12,10 +12,10 @@ materialization, incremental maintenance and query-time reasoning (including the
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#lubm)
 
-[OWL 2 QL query checks](RESULTS.md#owl-2-ql-query-answers) run against asserted
-data and compare answers with Sparkles' own materialized closure. The
-[OWL 2 RL reference check](RESULTS.md#owl-2-rl-reference-agreement) compares
-the derived triples themselves with an independent rule engine.
+[OWL 2 QL query checks](RESULTS.md#owl-2-ql-query-answers) compare Sparkles' OWL 2 QL
+rewriter against Ontop 5.5.0 over H2 on LUBM, NPD and OWL2Bench on quiet `forge`. The
+[OWL 2 RL reference comparison](RESULTS.md#against-nemo) compares derived closures and
+materialization timings against Nemo 0.10.1.
 
 ## Derived-table cache calibration
 

@@ -10,14 +10,14 @@ Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation eng
 
 ## ORE 2015 EL corpus on forge
 
-The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, build `c02d0ffd8`). Sparkles classified all 298 ontologies completely at both thread counts with zero timeouts and zero errors, matching both ELK 0.6.0 and Konclude on every class hierarchy.
+The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, build `c02d0ffd8`). That `c02d0ffd8` sweep records 298 of 298 completion and wall timings (73.84 s at 4 threads and 87.11 s at 1 thread) with zero timeouts and zero errors, without re-running the external oracle. Exact 298 of 298 class-hierarchy agreement with ELK 0.6.0 and Konclude is established by the dedicated agreement runs in [reference agreement](el-classification/RESULTS.md#agreement).
 
-| Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) | Reference agreement |
-|---|---:|---:|---:|---:|---|
-| 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 | Exact match against ELK 0.6.0 and Konclude |
-| 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 | Exact match against ELK 0.6.0 and Konclude |
+| Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
+|---|---:|---:|---:|---:|
+| 4 | 298 / 298 | 73.84 | 44.7 | 1,542.9 |
+| 1 | 298 / 298 | 87.11 | 40.8 | 2,035.5 |
 
-Raw summary record: [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
+The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
 
 ## Biomedical and large ORE ontologies
 

@@ -74,10 +74,10 @@ Reports count these verified failures as engine results rather than omitting the
 | Compression | QLever targets 10⁹–10¹¹ triples where FSST and IRI encoding dominate. Sparkles' FSST measurements stop at DBpedia 50M. |
 | Data larger than RAM | Cursor sorts, groupings, DISTINCT and joins spill when enabled. Eager state exceeding its budget fails. |
 | Standard suites | Reference runs cover SP²Bench 10M, LUBM(100) and BSBM Explore/BI 10M. BSBM BI driver cells lack qualified peer comparisons. |
-| Untested scales | BSBM and SP²Bench at 100M, LUBM(1000) and OWL2Bench lack peer query comparisons. |
+| Untested scales | BSBM and SP²Bench at 100M and LUBM(1000) lack peer query comparisons. OWL2Bench has OWL 2 QL peer query comparisons against Ontop 5.5.0 and OWL 2 RL materialization comparisons against Nemo 0.10.1. |
 | Workload coverage | The 28 synthetic queries use a regular graph. LDBC, WatDiv stress testing and the Wikidata query log have no harness. |
 | Long write runs | Sustained multi-hour writes and compaction under load are unmeasured across engines (`scripts/bench-longwrite.sh` ran only at smoke scale). |
-| Spatial and query-time reasoning | GeoSPARQL workloads and query-time reasoning have no peer comparisons. |
+| Spatial and query-time reasoning | GeoSPARQL workloads and on-demand OWL 2 RL or RDFS query-time reasoning have no peer comparisons, while OWL 2 QL rewriting is compared against Ontop 5.5.0. |
 | Result caches | Every published comparison disables result caching. |
 | Other hardware | Most reference runs use Intel Core i5-13500 (`forge` and `atlas`). Cloud, Boat and laptop runs are labeled as separate or approximate. |
 

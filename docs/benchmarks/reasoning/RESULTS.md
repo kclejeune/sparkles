@@ -17,26 +17,25 @@ time and memory on LUBM and OWL2Bench.
 Quiet `forge` cold-process wall runs (4 Rayon threads, 12 GiB memory cap, 60 s query timeout,
 `ontop.existentialReasoning=true`) compare Sparkles' OWL 2 QL rewriter against Ontop 5.5.0
 over H2 on LUBM, NPD and OWL2Bench at one and five universities. Headline speedups cover
-only the semantically agreeing queries in each suite.
+only the queries with exact bag agreement in each suite.
 
-| Suite | Semantic agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
+| Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | LUBM | 14 / 14 | 14 | 1.25 | 30.17 | 64.2 | 2,119.0 | 25.58× |
-| NPD (excl. `q12`) | 30 / 31 | 30 | 1.93 | 137.23 | 64.4 | 4,525.1 | 71.00× |
+| NPD (exact bag match) | 26 / 31 | 26 | 1.67 | 119.43 | 64.4 | 4,598.6 | 71.35× |
 | OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | 0.58 | 22.73 | 64.4 | 2,519.9 | 39.16× |
-| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | 1.03 | 20.98 | 114.7 | 2,268.8 | 20.16× |
+| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | 1.03 | 20.98 | 114.6 | 2,268.8 | 20.16× |
 
-On NPD `q12`, wellbore `1/3-10` has a single `coresTotalLength` triple in the ground-truth
-NPD graph. Sparkles returns the exact 70 rows in 64.4 ms, while Ontop 5.5.0 suffers a
-`UNION + BIND` SQL-rewriting Cartesian product that returns 69,664 rows in 47.46 s. Excluding
-`q12` yields a 71.00× geomean across the 30 semantically agreeing NPD queries (`q15`, `q17`,
-`q18` and `q19` return identical row counts with lexical literal formatting differences; the
-26 byte-identical bag matches yield 71.35×). On OWL2Bench `q20`, Sparkles QL rewriting returns
-extra reflexive self-pairs under `hasSameHomeTownWith` (6,490 vs 2,825 rows at one university;
-41,079 vs 17,904 rows at five universities), so `q20` is excluded from both OWL2Bench geomeans.
-Sparkles also passes the four applicable [W3C entailment tests](../../specs/F17-query-time-reasoning.md#owl-2-ql-rewriting).
+On NPD, `npd.record.json` establishes exact bag agreement on 26 of 31 queries with a 71.35×
+geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical
+row counts (892, 36, 76 and 7) with different lexical representations in the raw bag check,
+and `q12` returns 70 rows in Sparkles (64.4 ms) versus 69,664 rows in Ontop 5.5.0 (47.46 s).
+On OWL2Bench `q20`, Sparkles QL rewriting returns extra reflexive self-pairs under
+`hasSameHomeTownWith` (6,490 vs 2,825 rows at one university and 41,079 vs 17,904 rows at
+five universities), so `q20` is excluded from both OWL2Bench geomeans. Sparkles also passes
+the four applicable [W3C entailment tests](../../specs/F17-query-time-reasoning.md#owl-2-ql-rewriting).
 
-Immutable `forge` records: [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json),
+The immutable `forge` records are [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json),
 [npd.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json),
 [owl2bench-1.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json) and
 [owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json).
@@ -258,18 +257,18 @@ triple for triple with zero unexplained differences.
 | LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.29 s | 1.68 s | 437 and 810 MiB | 0.24 / 0.37 s |
 | OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.86 s | 0.83 s | 132 and 549 MiB | 0.42 / 0.62 s |
 | LUBM(100) | `forge` | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | 21.08 s | 4,235 and 3,085 MiB | — |
-| OWL2Bench(5) | `atlas` (24 GiB) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | 55.0 s | 2,933 and 9,808 MiB | — |
+| OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | 55.0 s | 2,933 and 9,808 MiB | — |
 | LUBM(10) | `atlas` | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | 2.31 s | 229 and 812 MiB | — |
 | LUBM(100) | `atlas` | `rdfs` | 5,527,675 | 93.0 s | 38.8 s | 19.5 s | 15.0 s | 2,234 and 2,861 MiB | — |
 | OWL2Bench(1) | `atlas` | `rdfs` | 23,335 | 0.48 s | 0.19 s | 0.11 s | 0.12 s | 22 and 221 MiB | — |
 | OWL2Bench(5) | `atlas` | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | 0.47 s | 75 and 560 MiB | — |
 
-On `forge`, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time
-(9.7× faster than Nemo's reasoning step alone) while using 27% less peak RAM (3,085 MiB vs
-4,235 MiB; 3,045 MiB at 1 thread). On smaller inputs and Atlas RDFS/OWL2Bench(5) runs, Nemo
-uses less peak RSS.
+On `forge`, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time and
+9.7× faster than Nemo's reasoning step alone, while using 27% less peak RAM at 3,085 MiB
+versus 4,235 MiB (3,045 MiB at 1 thread). On smaller inputs and Atlas RDFS or OWL2Bench(5)
+runs, Nemo uses less peak RSS.
 
-Immutable `forge` records: [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json),
+The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json),
 [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json) and
 [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 

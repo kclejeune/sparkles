@@ -20,15 +20,15 @@ Under a 120-second timeout and 10 GiB memory cap at 4 threads, Sparkles classifi
 
 Konclude 0.7.0-1138 completes 583 of 591 ontologies at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread. HermiT 1.4.5.519 completes 459 of 591 ontologies under the 30-second limit with 128 timeouts.
 
-Raw summary record: [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
+The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
 
 ## Correctness evidence
 
-Every completed classification passes independent determinism and oracle checks:
+The recorded checks in `summary.json` cover thread determinism and external oracle agreement on the `forge` run.
 
-- All 590 ontologies completed within 120 seconds (587 strict and 3 lenient) produce byte-identical SHA-256 taxonomies between 1-thread and 4-thread runs.
-- Across the 580 common completed ontologies against Konclude 0.7.0-1138, 575 match `el-oracle.py` exactly.
-- All four remaining non-OOM ontologies (`ore_ont_15516.owl` and `ore_ont_2669.owl` inconsistent; `ore_ont_15682.owl` and `ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`).
+- All 590 ontologies completed within 120 seconds (587 strict plus 3 lenient) produce byte-identical SHA-256 taxonomies between 1-thread and 4-thread runs.
+- Across the 580 common completed ontologies against Konclude 0.7.0-1138, 575 match `el-oracle.py` exactly, and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) match HermiT 1.4.5.519 exactly (`rc=0`).
+- The remaining file, `ore_ont_10621.owl`, exceeded the memory limit of `el-oracle.py` on the benchmark host.
 
 ## Hard-ontology spotlight
 
