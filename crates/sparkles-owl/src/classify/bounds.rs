@@ -2939,6 +2939,67 @@ impl Cap {
         })
     }
 
+    /// Discard unrequested comparisons only after a consistent upper
+    /// bound has been found. Keep a whole low equivalence class whenever
+    /// it contains a probe. A target still needs a proof for every source
+    /// which every upper made bottom.
+    fn restrict_probes(
+        &mut self,
+        probes: Option<super::definition_projection::Probes>,
+        low: &Taxonomy,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        use super::definition_projection::Probes;
+        let Some(kind) = probes else {
+            return Ok(true);
+        };
+        if self.count == 0 {
+            return Ok(true);
+        }
+        let mut open = OpenRows::default();
+        for (i, node) in low.nodes().iter().enumerate() {
+            if !s.spend_with_poll_interval(1 + node.classes.len(), 32)? {
+                return Ok(false);
+            }
+            if i == taxonomy::BOTTOM_NODE || node.classes.is_empty() {
+                continue;
+            }
+            let slot = &mut self.extras[i];
+            match kind {
+                Probes::Source if !kind.required(&node.classes) => {
+                    slot.get_or_insert_with(Vec::new).clear();
+                }
+                Probes::Target => {
+                    if let Some(row) = slot {
+                        let mut kept = 0;
+                        for j in 0..row.len() {
+                            let target = &low.nodes()[row[j] as usize].classes;
+                            if !s.spend_with_poll_interval(1 + target.len(), 32)? {
+                                return Ok(false);
+                            }
+                            if kind.required(target) {
+                                row[kept] = row[j];
+                                kept += 1;
+                            }
+                        }
+                        row.truncate(kept);
+                    }
+                }
+                _ => {}
+            }
+            match slot {
+                None => open.unsat += 1,
+                Some(v) if !v.is_empty() => {
+                    open.satisfiable += 1;
+                    open.pairs += v.len();
+                }
+                _ => {}
+            }
+        }
+        self.open_rows = open;
+        Ok(true)
+    }
+
     fn settle_meter(&self, mark: usize, before: usize, meter: &Meter<'_>) {
         if self.bytes >= before {
             meter.settle(mark, 0, self.bytes - before);
@@ -3831,6 +3892,7 @@ fn enumerated(ax: &K) -> Option<(&C, &C)> {
 /// What a call spent, for the statistics of the run that keeps or drops its answer.
 #[derive(Default)]
 pub(super) struct Effort {
+    probes: Option<super::definition_projection::Probes>,
     /// Row work spent across the assigned attempt and its ordinary retry.
     row_work: usize,
     tableau_work: Cell<usize>,
@@ -4659,6 +4721,34 @@ fn prune_disconnected_abox_inner<'a>(
         }
     }
     Ok(Some(out))
+}
+
+/// Only definition projection can use this result. It already has the
+/// certified core rows. The taxonomy here is exact on the additional
+/// queries, and a lower bound elsewhere. It never becomes a public answer.
+pub(super) fn probe_batch(
+    sat: &mut Saturation,
+    rows: &[&K],
+    session: &Session<'_>,
+    probes: super::definition_projection::Probes,
+) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+    let mut effort = Effort {
+        probes: Some(probes),
+        ..Effort::default()
+    };
+    let retained = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
+    let Some((ok, tax, mut stats)) =
+        classify_inner(sat, rows, session, retained, true, &mut effort, false)?
+    else {
+        return Ok(None);
+    };
+    stats.bounds_runs = effort.runs;
+    stats.bounds_settled = effort.settled;
+    stats.bounds_guarded = effort.guarded;
+    stats.bounds_split = effort.split;
+    stats.bounds_tableau = effort.tableau;
+    stats.bounds_certified = true;
+    Ok(Some((ok, tax, stats)))
 }
 
 /// Classifies `rows` in full from Horn bounds, or declines. `held` is the answer of the
@@ -5894,6 +5984,10 @@ fn classify_inner(
     }
     meter.free(vec_bytes(&uppers));
     drop(uppers);
+    let probes = effort.probes;
+    if !cap.restrict_probes(probes, &low_tax, &s)? {
+        return Ok(None);
+    }
 
     // The open work that the batched settlement of a large ontology takes over from the
     // guarded bounds: the classes that every bound leaves unsatisfiable, and the rows and
@@ -6264,6 +6358,9 @@ fn classify_inner(
                 let Some(this_unsat) = this_unsat else {
                     return Ok(SplitRun::Stop);
                 };
+                if !cap.restrict_probes(probes, &low_tax, &s)? {
+                    return Ok(SplitRun::Stop);
+                }
                 cap.split += 1;
                 let after_work = cap.open_work();
                 let shrunk = before_count == 0
@@ -10303,6 +10400,18 @@ fn classify_inner(
             .saturating_add(closure_bytes(&low_rows))
             .saturating_add(vec_bytes(&low_types)),
     );
+    if probes.is_some() && generators.axioms.is_empty() && individuals.is_empty() {
+        // The caller reads only the taxonomy. Rebuilding the last lower
+        // saturation would reproduce this exact taxonomy.
+        let stats = Stats {
+            memory: session.held.saturating_add(low_tax.estimated_bytes()),
+            taxonomy_memory: low_tax.estimated_bytes(),
+            peak_memory: session.peak.get(),
+            index: start.elapsed(),
+            ..Stats::default()
+        };
+        return Ok(Some((true, low_tax, stats)));
+    }
     if generators.axioms.is_empty()
         && let Some((answer, stats, with)) = saved_low.take()
     {

@@ -6648,3 +6648,50 @@ fn medium_tableau_handles_a_universal_under_a_negated_existential() {
     assert_eq!(runs, 2);
     assert!(tax.is_subclass(&class("X"), &Class::new(crate::vocab::OWL_NOTHING)));
 }
+
+#[test]
+fn projection_filters_only_the_already_certified_direction() {
+    use super::super::definition_projection::Probes;
+    let axioms = ontology(
+        "Declaration(Class(:A)) Declaration(Class(:B))
+        Declaration(Class(<urn:sparkles:defproj:R:7>))
+        Declaration(Class(<urn:sparkles:defproj:L:3>))",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let (result, _) = classify(&rows, &limits);
+    let tax = &result.taxonomy;
+    let a = tax.node_of(&class("A")).unwrap();
+    let b = tax.node_of(&class("B")).unwrap();
+    let l = tax
+        .node_of(&Class::new("urn:sparkles:defproj:L:3"))
+        .unwrap();
+    let r = tax
+        .node_of(&Class::new("urn:sparkles:defproj:R:7"))
+        .unwrap();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    for kind in [Probes::Source, Probes::Target] {
+        let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+        cap.count = 1;
+        cap.extras[l] = Some(vec![a as u32, b as u32]);
+        cap.extras[a] = Some(vec![b as u32, r as u32]);
+        assert!(cap.restrict_probes(Some(kind), tax, &s).unwrap());
+        match kind {
+            Probes::Target => {
+                assert_eq!(cap.extras[a], Some(vec![r as u32]));
+                assert_eq!(cap.extras[l], Some(vec![]));
+                assert!(cap.extras[b].is_none());
+            }
+            Probes::Source => {
+                assert_eq!(cap.extras[a], Some(vec![]));
+                assert_eq!(cap.extras[l], Some(vec![a as u32, b as u32]));
+            }
+        }
+        cap.free(&meter);
+    }
+}

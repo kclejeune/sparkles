@@ -29,6 +29,29 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 
 const PROJ_PREFIX: &str = "urn:sparkles:defproj:";
+
+/// A probe batch is a conservative extension. Interpret target names by
+/// their definitions and source names as empty. The core's own answers
+/// have already been recorded. Only these columns or rows are consumed.
+#[derive(Clone, Copy)]
+pub(super) enum Probes {
+    Target,
+    Source,
+}
+
+impl Probes {
+    pub(super) fn required(self, classes: &[Class]) -> bool {
+        let kind = match self {
+            Self::Target => "R:",
+            Self::Source => "L:",
+        };
+        classes.iter().any(|c| {
+            c.as_str()
+                .strip_prefix(PROJ_PREFIX)
+                .is_some_and(|suffix| suffix.starts_with(kind))
+        })
+    }
+}
 const MIN_PROJECTED_DEFS: usize = 256;
 const MIN_DETACHED_ASSERTIONS: usize = 256;
 const MAX_EXPR_NODES: usize = 256;
@@ -2604,6 +2627,7 @@ impl ComponentOutcome<'_, '_> {
 /// Negative answers are accepted ONLY when the component is complete (`excluded.is_empty()`,
 /// `partial.is_none()`, `!rooted_declined`).
 fn run_component<'a, 'm>(
+    probes: Option<Probes>,
     base: &[&K],
     extra: &[K],
     session: &Session<'_>,
@@ -2628,7 +2652,35 @@ fn run_component<'a, 'm>(
     let mut fresh = Saturation::new();
     fresh.no_projection = true;
     let credit = session.admitted.load(Ordering::Relaxed);
-    let ran = fresh.run_with(&refs, None, base_held, credit, limits, true);
+    let probe = if let Some(kind) = probes
+        && bounds::enabled(limits)
+        && limits.dl_work.is_none()
+        && limits.dl_attempt_work.is_none()
+        && limits.dl_attempt_width.is_none()
+    {
+        let probe_session = Session {
+            limits,
+            admitted: session.admitted,
+            held: base_held,
+            peak: session.peak.clone(),
+            defer: session.defer.clone(),
+        };
+        let attempt = bounds::probe_batch(&mut fresh, &refs, &probe_session, kind);
+        session
+            .peak
+            .set(session.peak.get().max(probe_session.peak.get()));
+        match attempt {
+            Ok(result) => result,
+            Err(Error::Memory { .. }) => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    let ran = match probe {
+        Some((ok, tax, stats)) => Ok((ok, Some(tax), stats)),
+        None => fresh.run_with(&refs, None, base_held, credit, limits, true),
+    };
     if limits.charge.is_some() {
         session
             .admitted
@@ -3578,7 +3630,14 @@ fn run_target_batches(
                     limits,
                 )?;
                 let out = if emitted {
-                    run_component(core_rows, &extra, session, meter, retained)?
+                    run_component(
+                        (agg.bounds_certified && !track_inds).then_some(Probes::Target),
+                        core_rows,
+                        &extra,
+                        session,
+                        meter,
+                        retained,
+                    )?
                 } else {
                     ComponentOutcome::Memory
                 };
@@ -3995,7 +4054,14 @@ fn run_source_block(
                             false
                         };
                         let out = if ok_src && ok_tgt {
-                            run_component(module_slice, &extra, session, meter, retained)?
+                            run_component(
+                                agg.bounds_certified.then_some(Probes::Source),
+                                module_slice,
+                                &extra,
+                                session,
+                                meter,
+                                retained,
+                            )?
                         } else {
                             ComponentOutcome::Memory
                         };
@@ -4451,6 +4517,7 @@ fn classify_with_meter(
         stats: core_stats,
         guard: mut core_guard,
     } = match run_component(
+        None,
         &plan.core_rows,
         &plan.extra_core_decls,
         session,
@@ -6939,10 +7006,11 @@ Ontology(
         };
         let meter = Meter::new(None);
 
-        let comp = match run_component(&rows, &[], &session, &meter, 0).expect("run_component") {
-            ComponentOutcome::Complete(c) => c,
-            _ => panic!("expected complete component"),
-        };
+        let comp =
+            match run_component(None, &rows, &[], &session, &meter, 0).expect("run_component") {
+                ComponentOutcome::Complete(c) => c,
+                _ => panic!("expected complete component"),
+            };
         assert!(
             comp.guard.bytes() > 0,
             "completed component must charge non-zero retained bytes"
