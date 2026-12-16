@@ -5265,6 +5265,25 @@ pub(super) fn classify(
     result
 }
 
+/// Keep a medium lower bound only on an unrestricted run with room
+/// for a second state. The first is already charged in `live` and stays
+/// charged until it is returned or dropped before a refinement.
+fn keep_lower(limits: &Limits, bytes: usize, live: usize) -> bool {
+    let small = bytes <= 32 << 20;
+    limits.charge.is_none()
+        && (small
+            || (bytes <= 256 << 20
+                && limits.deadline.is_none()
+                && limits.cancelled.is_none()
+                && limits.dl_work.is_none()
+                && limits.dl_attempt_work.is_none()
+                && limits.dl_attempt_width.is_none()
+                && limits.horn_memory.is_none()))
+        && limits
+            .max_memory
+            .is_none_or(|m| m >= 256 << 20 && live.saturating_add(bytes) <= m / 4)
+}
+
 /// Additional lower lemmas are optional. For a large counted bound
 /// start checking the upper certificate after one refinement. A union
 /// moved out of an existential can still expose new common fillers on
@@ -6070,14 +6089,8 @@ fn classify_inner(
     // available and the lower-bound saturation is compact, retain it so that if no
     // further axioms are proved by bounds/tableau we can return it directly without a
     // redundant final Horn run.
-    const KEEP_LOW_MAX_BYTES: usize = 32 * 1024 * 1024;
-    let can_keep_low = |bytes: usize, meter: &Meter<'_>| {
-        limits.charge.is_none()
-            && bytes <= KEEP_LOW_MAX_BYTES
-            && limits.max_memory.is_none_or(|m| {
-                m >= 256 * 1024 * 1024 && live_bytes(meter).saturating_add(bytes) <= m / 4
-            })
-    };
+    let can_keep_low =
+        |bytes: usize, meter: &Meter<'_>| keep_lower(limits, bytes, live_bytes(meter));
     s.grow(low_tax.estimated_bytes())?;
     let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, false, &s)? else {
         return Ok(None);

@@ -237,6 +237,55 @@ fn an_inconsistent_lower_bound_settles_the_answer() {
 }
 
 #[test]
+fn a_kept_lower_bound_answers_without_a_final_run() {
+    // A caller without a bound on time or work keeps the saturation of a compact lower
+    // bound, and the call returns it when the bounds prove no further row.
+    // X is below Y, so neither pick adds a class that the lower bound lacks.
+    let closing = "SubClassOf(:X ObjectUnionOf(:Y :Z)) SubClassOf(:X :Y)
+         SubClassOf(:Y :V) SubClassOf(:Z :W)";
+    // Each pick adds its disjunct to the row of X, and the common superclass refines
+    // the lower bound.
+    let open = "SubClassOf(:X ObjectUnionOf(:Y :Z)) SubClassOf(:Y :V) SubClassOf(:Z :V)";
+    let runs = |body: &str| {
+        let axioms = ontology(body);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (reference, whole) = classify(
+            &rows,
+            &Limits {
+                bounds: false,
+                threads: 1,
+                ..Limits::default()
+            },
+        );
+        assert!(reference.complete, "{body}");
+        let mut runs = None;
+        for threads in [1, 4] {
+            let (out, sat) = classify(
+                &rows,
+                &Limits {
+                    bounds: true,
+                    threads,
+                    ..Limits::default()
+                },
+            );
+            assert!(out.complete && out.stats.bounds_certified, "{body}");
+            assert!(sat.excluded().is_empty());
+            assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy), "{body}");
+            assert_eq!(sat.realization(), whole.realization());
+            assert_eq!(
+                *runs.get_or_insert(out.stats.bounds_runs),
+                out.stats.bounds_runs
+            );
+        }
+        runs.unwrap()
+    };
+    // the lower bound and both picks
+    assert_eq!(runs(closing), 3);
+    // the lower bound, both picks and the refined lower bound, which is kept as well
+    assert_eq!(runs(open), 4);
+}
+
+#[test]
 fn an_inconsistent_fallback_takes_one_lower_bound() {
     // the Horn rules find x in two disjoint classes with the cover left out
     let axioms = ontology(&format!(
@@ -7293,4 +7342,21 @@ fn counted_refinement_keeps_the_second_pass_for_moved_unions() {
     assert!(!single_counted_refinement(true, false, LARGE - 1));
     assert!(!single_counted_refinement(false, false, LARGE));
     assert!(!single_counted_refinement(true, true, LARGE));
+}
+
+#[test]
+fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
+    let mut limits = Limits {
+        max_memory: Some(2 << 30),
+        ..Limits::default()
+    };
+    let bytes = 256 << 20;
+    assert!(keep_lower(&limits, bytes, bytes));
+    assert!(!keep_lower(&limits, bytes, bytes + 1));
+    assert!(!keep_lower(&limits, bytes, usize::MAX));
+    limits.max_memory = None;
+    assert!(!keep_lower(&limits, bytes + 1, bytes + 1));
+    limits.cancelled = Some(std::sync::Arc::new(|| false));
+    assert!(!keep_lower(&limits, bytes, bytes));
+    assert!(keep_lower(&limits, 32 << 20, 32 << 20));
 }
