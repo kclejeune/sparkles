@@ -108,7 +108,7 @@ describe("benchmark-charts extraction", () => {
     assert.equal(nemo.bars.find((b) => b.label === "Nemo 0.10.1")!.value, 305.34);
 
     const ore591 = allOverview.find((c) => c.id === "overview-dl-ore591")!;
-    assert.equal(ore591.bars.find((b) => b.label === "Sparkles (4T)")!.value, 237.97);
+    assert.equal(ore591.bars.find((b) => b.label === "Sparkles (4T)")!.value, 184.26);
     assert.equal(ore591.bars.find((b) => b.label === "Konclude (4T)")!.value, 904.27);
 
     const goElk = allOverview.find((c) => c.id === "overview-elk-go")!;
@@ -215,11 +215,11 @@ describe("benchmark-charts extraction", () => {
     const allDlCharts = dlSection.tabs!.flatMap((t) => t.charts);
 
     const oreKon4 = allDlCharts.find((c) => c.id === "dl-ore591-konclude-4t")!;
-    assert.equal(oreKon4.bars.find((b) => b.label === "Sparkles (4T)")!.value, 237.97);
+    assert.equal(oreKon4.bars.find((b) => b.label === "Sparkles (4T)")!.value, 184.26);
     assert.equal(oreKon4.bars.find((b) => b.label === "Konclude (4T)")!.value, 904.27);
 
     const oreHer1 = allDlCharts.find((c) => c.id === "dl-ore591-hermit-1t")!;
-    assert.equal(oreHer1.bars.find((b) => b.label === "Sparkles (1T)")!.value, 91.3);
+    assert.equal(oreHer1.bars.find((b) => b.label === "Sparkles (1T)")!.value, 84.92);
     assert.equal(oreHer1.bars.find((b) => b.label === "HermiT (1T)")!.value, 1909.39);
 
     const geomean = allDlCharts.find((c) => c.id === "dl-horn-geomean")!;

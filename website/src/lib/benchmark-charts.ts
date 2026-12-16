@@ -687,13 +687,16 @@ function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T
   };
 }
 
-interface ForgeUnifiedSummary {
+interface ForgeDlSummary {
   readonly host: string;
   readonly dl_commit: string;
-  readonly el_rl_commit: string;
   readonly dl: {
+    readonly sparkles_t4_strict_ok: number;
+    readonly sparkles_t4_lenient_ok: number;
     readonly sparkles_t4_120s_complete: number;
     readonly sparkles_t4_all_complete: number;
+    readonly sparkles_t4_1194_s: number;
+    readonly sparkles_t1_120s_complete: number;
     readonly vs_konclude_t4: {
       readonly common_ok: number;
       readonly geomean_speedup: number;
@@ -743,10 +746,24 @@ interface ForgeUnifiedSummary {
       }
     >;
   };
+}
+
+interface ForgeUnifiedSummary {
+  readonly host: string;
+  readonly dl_commit: string;
+  readonly el_rl_commit: string;
   readonly el: {
     readonly ore2015_t4: { readonly ok: number; readonly total: number; readonly total_s: number; readonly median_ms: number; readonly p95_ms: number };
     readonly ore2015_t1: { readonly ok: number; readonly total: number; readonly total_s: number; readonly median_ms: number; readonly p95_ms: number };
   };
+}
+
+function readForgeDlSummary(docsDir: string): ForgeDlSummary {
+  const fullPath = path.join(
+    docsDir,
+    "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json",
+  );
+  return JSON.parse(fs.readFileSync(fullPath, "utf8")) as ForgeDlSummary;
 }
 
 function readForgeUnifiedSummary(docsDir: string): ForgeUnifiedSummary {
@@ -814,11 +831,11 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
     "lower",
   );
 
-  const forgeSummary = readForgeUnifiedSummary(docsDir);
+  const forgeDlSummary = readForgeDlSummary(docsDir);
   const ore591Kon4Bars = sortBars(
     [
-      { label: "Sparkles (4T)", value: forgeSummary.dl.vs_konclude_t4.a_total_s, display: fmtSec(forgeSummary.dl.vs_konclude_t4.a_total_s), highlight: true },
-      { label: "Konclude (4T)", value: forgeSummary.dl.vs_konclude_t4.b_total_s, display: fmtSec(forgeSummary.dl.vs_konclude_t4.b_total_s) },
+      { label: "Sparkles (4T)", value: forgeDlSummary.dl.vs_konclude_t4.a_total_s, display: fmtSec(forgeDlSummary.dl.vs_konclude_t4.a_total_s), highlight: true },
+      { label: "Konclude (4T)", value: forgeDlSummary.dl.vs_konclude_t4.b_total_s, display: fmtSec(forgeDlSummary.dl.vs_konclude_t4.b_total_s) },
     ],
     "lower",
   );
@@ -941,10 +958,10 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             title: "OWL 2 DL · ORE 2015 corpus (580 common ok · 4T)",
             subtitle: "Lower is better · total wall time · quiet forge",
             direction: "lower",
-            headline: fmtSec(forgeSummary.dl.vs_konclude_t4.a_total_s),
+            headline: fmtSec(forgeDlSummary.dl.vs_konclude_t4.a_total_s),
             badge: peerBadge(ore591Kon4Bars, "lower"),
             bars: ore591Kon4Bars,
-            caption: `590/591 complete within 120 s (591/591 total) · ${forgeSummary.dl.vs_konclude_t4.geomean_speedup.toFixed(2)}× geomean · ${forgeSummary.dl.vs_konclude_t4.a_wins}/${forgeSummary.dl.vs_konclude_t4.common_ok} wins`,
+            caption: `${forgeDlSummary.dl.sparkles_t4_120s_complete}/591 complete within 120 s (0 timeouts, 0 OOMs) · ${forgeDlSummary.dl.vs_konclude_t4.geomean_speedup.toFixed(2)}× geomean · ${forgeDlSummary.dl.vs_konclude_t4.a_wins}/${forgeDlSummary.dl.vs_konclude_t4.common_ok} wins`,
             href: "/benchmarks/owl-dl/",
             hrefLabel: "OWL 2 DL report",
           },
@@ -1885,7 +1902,7 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
 
 function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
-  const forgeSummary = readForgeUnifiedSummary(docsDir);
+  const forgeSummary = readForgeDlSummary(docsDir);
   const dlData = extractNativeDlData(docsDir, tables);
 
   const kon4 = forgeSummary.dl.vs_konclude_t4;
@@ -2008,7 +2025,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(kon4.a_total_s),
             badge: peerBadge(oreKon4WallBars, "lower"),
             bars: oreKon4WallBars,
-            caption: `${kon4.geomean_speedup.toFixed(2)}× geomean · ${kon4.a_wins}/${kon4.common_ok} wins (92.9%) · p95 ${fmtDurationMs(kon4.a_p95_ms)} vs ${fmtDurationMs(kon4.b_p95_ms)}`,
+            caption: `${kon4.geomean_speedup.toFixed(2)}× geomean · ${kon4.a_wins}/${kon4.common_ok} wins (${((kon4.a_wins / kon4.common_ok) * 100).toFixed(1)}%) · p95 ${fmtDurationMs(kon4.a_p95_ms)} vs ${fmtDurationMs(kon4.b_p95_ms)}`,
           },
           {
             id: "dl-ore591-konclude-1t",
@@ -2018,7 +2035,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(kon1.a_total_s),
             badge: peerBadge(oreKon1WallBars, "lower"),
             bars: oreKon1WallBars,
-            caption: `${kon1.geomean_speedup.toFixed(2)}× geomean · ${kon1.a_wins}/${kon1.common_ok} wins (93.3%) · 590/590 byte-identical 1T/4T SHA-256`,
+            caption: `${kon1.geomean_speedup.toFixed(2)}× geomean · ${kon1.a_wins}/${kon1.common_ok} wins (${((kon1.a_wins / kon1.common_ok) * 100).toFixed(1)}%) · 590/590 byte-identical 1T/4T SHA-256`,
           },
           {
             id: "dl-ore591-hermit-1t",
@@ -2029,7 +2046,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtSec(her1.a_total_s),
             badge: peerBadge(oreHer1WallBars, "lower"),
             bars: oreHer1WallBars,
-            caption: `${her1.geomean_speedup.toFixed(2)}× geomean · ${her1.a_wins}/${her1.common_ok} wins (99.6%) · HermiT timed out on 128 inputs`,
+            caption: `${her1.geomean_speedup.toFixed(2)}× geomean · ${her1.a_wins}/${her1.common_ok} wins (${((her1.a_wins / her1.common_ok) * 100).toFixed(1)}%) · HermiT timed out on 128 inputs`,
           },
           {
             id: "dl-ore591-median-4t",
@@ -2039,7 +2056,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtMs(kon4.a_median_ms),
             badge: peerBadge(oreKon4MedBars, "lower"),
             bars: oreKon4MedBars,
-            caption: "590/591 complete within 120 s (0 partials, 0 OOMs); 591/591 complete with ore_ont_1194.owl (156.42 s).",
+            caption: `${forgeSummary.dl.sparkles_t4_120s_complete}/591 complete within 120 s at 4T (0 timeouts, 0 partials, 0 OOMs; ore_ont_1194.owl in ${forgeSummary.dl.sparkles_t4_1194_s.toFixed(2)} s).`,
           },
         ],
       },
@@ -2186,7 +2203,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Full 591-ontology ORE 2015 DL comparisons ran on quiet Forge (build fae32d79b). Horn, incremental DL and restart reload studies ran on Atlas.",
+    footnote: "Full 591-ontology ORE 2015 DL comparisons ran on quiet Forge (build daed58f82). Horn, incremental DL and restart reload studies ran on Atlas.",
   };
 }
 

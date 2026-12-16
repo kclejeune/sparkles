@@ -4,30 +4,31 @@ description: Published OWL 2 DL classification results on the full 591-ontology 
 
 # OWL 2 DL classification
 
-Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds and module tableaux. All headline ORE 2015 DL comparisons below ran on the quiet Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9) on build `fae32d79b`.
+Sparkles classifies OWL 2 DL ontologies natively using Horn saturation, guarded upper bounds and module tableaux. All headline ORE 2015 DL comparisons below ran on the quiet Intel `forge` benchmark host (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.3.3) on build `daed58f82`.
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 
 ## ORE 2015 DL corpus on forge
 
-Under a 120-second timeout and 10 GiB memory cap at 4 threads, Sparkles classifies 590 of 591 ORE 2015 DL ontologies completely with zero partial results and zero out-of-memory kills. That total comprises 587 ontologies in strict mode and 3 ontologies with non-standard IRIs in lenient IRI mode (0.62 s combined). The remaining ontology, `ore_ont_1194.owl`, completes in 156.42 s, bringing full corpus completion to 591 of 591.
+Under a 120-second timeout and 10 GiB memory cap at 4 threads, Sparkles classifies all 591 of 591 ORE 2015 DL ontologies completely with zero timeouts, zero partial results and zero out-of-memory kills. That total comprises 588 ontologies in strict mode (including `ore_ont_1194.owl` in 53.93 s) and 3 ontologies with non-standard IRIs in lenient IRI mode (0.60 s combined), for 292.37 s total across the corpus. At 1 thread under the same 120-second limit, Sparkles completes 590 of 591 ontologies (587 strict plus 3 lenient in 0.83 s), with `ore_ont_1194.owl` timing out at 120 s and zero OOMs or partial results.
 
 | Comparison | Common completed | Sparkles total (s) | Peer total (s) | Total speedup | Geomean speedup | Sparkles wins | Sparkles median (ms) | Peer median (ms) | Sparkles p95 (s) | Peer p95 (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| vs Konclude 0.7.0-1138 (4T) | 580 | 237.97 | 904.27 | 3.80× | 2.62× | 539 / 580 (92.9%) | 73.0 | 172.0 | 2.40 | 8.12 |
-| vs Konclude 0.7.0-1138 (1T) | 579 | 356.75 | 1,159.46 | 3.25× | 2.53× | 540 / 579 (93.3%) | 73.1 | 170.7 | 3.48 | 8.94 |
-| vs HermiT 1.4.5.519 (1T, 30 s) | 458 | 91.30 | 1,909.39 | 20.91× | 25.21× | 456 / 458 (99.6%) | 46.4 | 1,136.4 | 0.84 | 24.11 |
+| vs Konclude 0.7.0-1138 (4T) | 580 | 184.26 | 904.27 | 4.91× | 2.79× | 552 / 580 (95.2%) | 70.7 | 172.0 | 1.74 | 8.12 |
+| vs Konclude 0.7.0-1138 (1T) | 579 | 312.70 | 1,159.46 | 3.71× | 2.60× | 537 / 579 (92.7%) | 87.8 | 170.7 | 3.33 | 8.94 |
+| vs HermiT 1.4.5.519 (1T, 30 s) | 458 | 84.92 | 1,909.39 | 22.48× | 25.73× | 458 / 458 (100.0%) | 48.0 | 1,136.4 | 0.70 | 24.11 |
 
-Konclude 0.7.0-1138 completes 583 of 591 ontologies at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread. HermiT 1.4.5.519 completes 459 of 591 ontologies under the 30-second limit with 128 timeouts.
+Konclude 0.7.0-1138 completes 583 of 591 ontologies at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread (6 OOMs, 2 timeouts, 1 error). HermiT 1.4.5.519 completes 459 of 591 ontologies under the 30-second limit with 128 timeouts and 4 errors. Paired rows compare strict-mode completions common to both engines; including the 3 lenient IRI ontologies yields 583 common completions against Konclude at 4 threads (184.86 s vs 906.28 s, 4.90× total and 2.80× geomean).
 
-The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
+The immutable summary record is [2026-12-16-ore-dl-forge-daed58f82/summary.json](el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json).
 
 ## Correctness evidence
 
-The recorded checks in `summary.json` cover thread determinism and external oracle agreement on the `forge` run.
+The recorded checks in `summary.json` cover thread determinism, regression parity and external oracle agreement on the `forge` run.
 
-- All 590 ontologies completed within 120 seconds (587 strict plus 3 lenient) match between 1-thread and 4-thread runs.
-- Across the 580 common completed ontologies against Konclude 0.7.0-1138, `summary.json` records exact agreement on 575 against Konclude and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) against HermiT 1.4.5.519. The remaining 1 of 580 common completions is not covered by the recorded oracle summary.
+- All 590 ontologies completed within 120 seconds at both thread counts (587 strict plus 3 lenient) produce byte-identical SHA-256 taxonomies between 1-thread and 4-thread runs.
+- All 591 completed 4-thread taxonomies (588 strict including `ore_ont_1194.owl`, plus 3 lenient) match the recorded `fae32d79b` outputs byte-for-byte by SHA-256.
+- Across the 580 common strict completed ontologies against Konclude 0.7.0-1138, the carried-over oracle checks record exact agreement on 575 against Konclude and 4 additional files (`ore_ont_15516.owl`, `ore_ont_2669.owl`, `ore_ont_15682.owl` and `ore_ont_9540.owl`) against HermiT 1.4.5.519. The remaining 1 of 580 common completions is not covered by the recorded oracle summary.
 
 ## Hard-ontology spotlight
 
@@ -35,20 +36,21 @@ Representative hard ontologies from the quiet `forge` ORE 2015 DL run show where
 
 | Ontology | Sparkles 4T (ms) | Sparkles 1T (ms) | Konclude 4T (ms) | Konclude 4T status |
 |---|---:|---:|---:|---|
-| `ore_ont_3215.owl` | 3,436.5 | 7,334.3 | 43,502.7 | ok |
-| `ore_ont_7192.owl` | 7,206.1 | 9,181.3 | 120,379.4 | timeout |
-| `ore_ont_9151.owl` | 2,488.8 | 3,853.9 | 797.9 | ok |
-| `ore_ont_13912.owl` | 31.8 | 41.6 | 108.3 | ok |
-| `ore_ont_15682.owl` | 110.1 | 201.9 | 78.1 | ok |
-| `ore_ont_15803.owl` | 2,220.9 | 2,353.0 | 19,116.0 | ok |
-| `ore_ont_4911.owl` | 5,989.8 | 7,123.6 | 17,210.2 | ok |
-| `ore_ont_13647.owl` | 4,209.0 | 4,672.7 | 15,125.5 | ok |
-| `ore_ont_9899.owl` | 303.0 | 367.6 | 499.3 | ok |
-| `ore_ont_6132.owl` | 297.8 | 350.4 | 542.6 | ok |
-| `ore_ont_7646.owl` | 51,772.2 | 80,515.7 | 42,058.4 | oom |
-| `ore_ont_11553.owl` | 14,361.7 | 48,756.0 | 20,064.5 | oom |
-| `ore_ont_11196.owl` | 13,406.2 | 44,555.7 | 20,961.7 | oom |
-| `ore_ont_10621.owl` | 10,812.9 | 18,627.1 | 8,850.4 | ok |
+| `ore_ont_3215.owl` | 2,602.7 | 7,314.3 | 43,502.7 | ok |
+| `ore_ont_7192.owl` | 4,167.9 | 6,992.1 | 120,379.4 | timeout |
+| `ore_ont_9151.owl` | 2,076.1 | 3,539.1 | 797.9 | ok |
+| `ore_ont_13912.owl` | 30.3 | 23.9 | 108.3 | ok |
+| `ore_ont_15682.owl` | 99.9 | 210.2 | 78.1 | ok |
+| `ore_ont_15803.owl` | 1,582.3 | 2,275.0 | 19,116.0 | ok |
+| `ore_ont_4911.owl` | 3,700.1 | 8,632.5 | 17,210.2 | ok |
+| `ore_ont_13647.owl` | 2,690.8 | 5,681.0 | 15,125.5 | ok |
+| `ore_ont_9899.owl` | 277.6 | 335.4 | 499.3 | ok |
+| `ore_ont_6132.owl` | 271.1 | 313.7 | 542.6 | ok |
+| `ore_ont_7646.owl` | 24,380.2 | 47,661.4 | 42,058.4 | oom |
+| `ore_ont_11553.owl` | 7,022.1 | 24,799.6 | 20,064.5 | oom |
+| `ore_ont_11196.owl` | 8,190.2 | 28,891.9 | 20,961.7 | oom |
+| `ore_ont_10621.owl` | 4,465.3 | 9,913.7 | 8,850.4 | ok |
+| `ore_ont_1194.owl` | 53,932.6 | timeout | 23,951.5 | oom |
 
 ## Incremental native DL and Horn profiles
 
