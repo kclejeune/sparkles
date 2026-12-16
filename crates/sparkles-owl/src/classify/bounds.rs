@@ -5309,6 +5309,14 @@ fn single_counted_refinement(counted: bool, moved_unions: bool, lower_bytes: usi
     counted && !moved_unions && lower_bytes >= 256 << 20
 }
 
+fn small_guard_remainder(
+    medium: bool,
+    (unsat, _, pairs, types): (usize, usize, usize, usize),
+) -> bool {
+    let (roots, limit) = if medium { (512, 2048) } else { (256, 512) };
+    unsat <= roots && pairs.saturating_add(types) <= limit
+}
+
 fn prefer_universal_profiles(choices: usize, triggers: usize) -> bool {
     choices >= 1024 && choices >= triggers.div_ceil(2)
 }
@@ -6375,6 +6383,9 @@ fn classify_inner(
             && !ScanStop::finish(enumeration_refutes_plain(rows, &triggers, &s))?.unwrap_or(false),
     );
     let mut pick = 0;
+    let medium_plain = large_ontology && rows.len() <= 40_960 && plain_roles && allow_tableau;
+
+    let mut last_open = None;
     let mut plain_consec_rejected = 0usize;
     let mut seen_plain = SeenUppers::new(&meter);
     while pick < picks {
@@ -6437,12 +6448,20 @@ fn classify_inner(
         // An upper bound that adds no class to a row of the lower bound and no type
         // to an individual closes the bounds, and a further pick could only repeat
         // that. The check reads every row, so only a small taxonomy makes it early.
-        if pick < picks && low_tax.nodes().len() <= CLOSED_EARLY_NODES {
+        if pick < picks && (medium_plain || low_tax.nodes().len() <= CLOSED_EARLY_NODES) {
             let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
             else {
                 return Ok(None);
             };
-            let closed = now_open.is_empty() && !now_apart;
+            // Once a consistent pair of picks leaves almost the same
+            // questions, let exact settlement handle the remainder.
+            let closed = !now_apart
+                && (now_open.is_empty()
+                    || (medium_plain
+                        && last_open.is_some_and(|prev: usize| {
+                            now_open.len().saturating_mul(10) >= prev.saturating_mul(9)
+                        })));
+            last_open = (!now_apart).then_some(now_open.len());
             meter.free(vec_bytes(&now_open));
             drop(now_open);
             if closed {
@@ -6465,7 +6484,8 @@ fn classify_inner(
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
     let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
-    let refinements = if prefer_profiles
+    let refinements = if (medium_plain && guardable && !individuals.is_empty())
+        || prefer_profiles
         || (allow_tableau
             && large_ontology
             && core.is_none()
@@ -8444,18 +8464,21 @@ fn classify_inner(
                     // `follow = true` and selects the coalesced `∃r.¬B` witness branch
                     // instead of forcing `⊤ ⊑ A` globally (pick 0), avoiding catastrophic
                     // Horn conclusion blowup before pick 1 closes the bounds.
-                    let actual_pick = if prefer_profiles && assign {
-                        // Follow earlier choices to avoid disjoint picks for the same endpoint.
-                        [1, 3, 0, 2].get(pick).copied().unwrap_or(pick)
-                    } else if neg_univ_heavy && assign {
-                        match pick {
-                            0 => 1,
-                            1 => 0,
-                            other => other,
-                        }
-                    } else {
-                        pick
-                    };
+                    let actual_pick =
+                        if medium_plain && !prefer_profiles && guard_restrictions && assign {
+                            [0, 2, 1, 3].get(pick).copied().unwrap_or(pick)
+                        } else if prefer_profiles && assign {
+                            // Follow earlier choices to avoid disjoint picks for the same endpoint.
+                            [1, 3, 0, 2].get(pick).copied().unwrap_or(pick)
+                        } else if neg_univ_heavy && assign {
+                            match pick {
+                                0 => 1,
+                                1 => 0,
+                                other => other,
+                            }
+                        } else {
+                            pick
+                        };
                     let made = if let Some(plus_rows) = &plus_rows {
                         guarded::assigned(
                             &plain,
@@ -8510,9 +8533,10 @@ fn classify_inner(
                             base_pick.get_or_insert(cur_pick);
                             let small_residual = large_ontology && {
                                 let w = cap.open_work();
-                                w.0 <= 256 && w.2.saturating_add(w.3) <= 512
+                                small_guard_remainder(medium_plain && !cap.apart(), w)
                             };
-                            if pick >= GUARDED
+                            if (medium_plain && assign && !prefer_profiles && cap.count >= 2)
+                                || pick >= GUARDED
                                 || (!cap.apart() && !cap.has_open())
                                 || (cap.count > 1 && !shrunk)
                                 || small_residual
@@ -8617,7 +8641,8 @@ fn classify_inner(
                         let shun = make_shun(&ind_extra)?;
                         let mut still_apart = true;
                         let ind_mask = apart_ind_profiles(cap)?;
-                        if ind_mask.iter().any(|&b| b)
+                        if !(medium_plain && !prefer_profiles && cap.count >= 2)
+                            && ind_mask.iter().any(|&b| b)
                             && let Some((owned, _)) = guarded::assigned(
                                 &plain,
                                 &triggers,
@@ -8760,7 +8785,7 @@ fn classify_inner(
                     }
                     if large_ontology && !cap.apart() {
                         let w = cap.open_work();
-                        if w.0 <= 256 && w.2.saturating_add(w.3) <= 512 {
+                        if small_guard_remainder(medium_plain && !cap.apart(), w) {
                             break;
                         }
                     }
@@ -11019,6 +11044,44 @@ fn classify_inner(
             let (unsat_cnt, open_classes, class_pairs, ind_pairs) = cur_work;
             if unsat_cnt == 0 && class_pairs == 0 && ind_pairs == 0 {
                 break;
+            }
+            if medium_plain
+                && !tried_wide_terminology
+                && !cap.apart()
+                && small_guard_remainder(true, cur_work)
+            {
+                let open = cap.open(&low_tax, &low_rows, &s)?;
+                if !open.is_empty() && open.len() <= 1024 {
+                    tried_wide_terminology = true;
+                    let mark = meter.mark();
+                    let result = settle(
+                        &open,
+                        &cap,
+                        false,
+                        &mut effort.runs,
+                        &mut effort.settled,
+                        &mut effort.tableau,
+                    );
+                    let kept = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| r.as_ref())
+                        .map_or(0, Rows::bytes);
+                    meter.settle(mark, 0, kept);
+                    match result {
+                        Ok(Some(rows)) => {
+                            meter.free(vec_bytes(&open));
+                            generators = rows;
+                            break;
+                        }
+                        Ok(None) | Err(Error::Memory { .. }) => {
+                            effort.settled = 0;
+                            effort.tableau = 0;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                meter.free(vec_bytes(&open));
             }
             if last_batched_work != Some(cur_work)
                 && !cap.apart()

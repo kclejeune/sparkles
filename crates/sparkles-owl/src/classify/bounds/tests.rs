@@ -7383,3 +7383,15 @@ fn mixed_split_handoff_requires_a_finite_small_ledger() {
     assert!(!small_mixed_remainder(2, (0, 6, 17, 16)));
     assert!(!small_mixed_remainder(2, (0, 6, usize::MAX, 16)));
 }
+
+#[test]
+fn earlier_guard_handoff_counts_both_types_and_subsumptions() {
+    let small = (256, 10, 400, 112);
+    assert!(small_guard_remainder(false, small));
+    assert!(!small_guard_remainder(false, (256, 10, 400, 113)));
+    assert!(!small_guard_remainder(false, (257, 0, 0, 0)));
+    assert!(small_guard_remainder(true, (512, 10, 1024, 1024)));
+    assert!(!small_guard_remainder(true, (513, 0, 0, 0)));
+    assert!(!small_guard_remainder(true, (0, 1, 2048, 1)));
+    assert!(!small_guard_remainder(true, (0, 1, usize::MAX, 1)));
+}
