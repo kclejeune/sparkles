@@ -25,7 +25,7 @@
     type CommitGraphPage,
     type GraphCommit,
   } from '$lib/commit-graph';
-  import { commitKindLabel, fmtCommitTime } from '$lib/commits';
+  import { commitKindLabel, commitParent, fmtCommitTime } from '$lib/commits';
   import { fmtInt, fmtRelative } from '$lib/format';
   import { diffSummary, readable } from '$lib/history';
   import { LatestRun } from '$lib/supersede';
@@ -165,12 +165,13 @@
     diffError = null;
     // the labels of the changes come from the branch the commit is on
     diffTarget = onBranch(name, c.branch);
-    if (c.seq === 0) return;
     const owns = runs.claim('diff');
-    diffLoading = true;
+    const parent = commitParent(c);
+    diffLoading = parent != null;
+    if (parent == null) return;
     try {
       const d = await api.diff(onBranch(name, c.branch), {
-        from: String(c.seq - 1),
+        from: String(parent),
         to: String(c.seq),
         quads: true,
         limit: DIFF_LIMIT,
@@ -181,23 +182,6 @@
     } finally {
       if (owns()) diffLoading = false;
     }
-  }
-
-  /** Draw what commit `c` changed as a graph in Explore (U01 Phase 4). */
-  function showOnGraph(e: MouseEvent, c: GraphCommit) {
-    e.preventDefault();
-    app.setDataset(name);
-    goto(
-      diffGraphHref(
-        resolve('/explore'),
-        name,
-        `commit:${c.seq}`,
-        `commit:${Math.max(c.seq - 1, 0)}`,
-        {
-          branch: c.branch,
-        },
-      ),
-    );
   }
 
   function queryAt(e: MouseEvent, c: GraphCommit) {
@@ -370,6 +354,7 @@
     </div>
     {#if current}
       {@const c = current}
+      {@const parent = commitParent(c)}
       <section class="detail" aria-label="Commit {c.seq} on {c.branch}">
         <div class="detail-head">
           <strong>Commit {c.seq}</strong>
@@ -384,12 +369,18 @@
             >
           {/if}
           <span class="spacer"></span>
-          {#if c.seq > 0}
+          {#if parent != null}
             <a
               class="btn ghost sm"
-              href={resolve('/explore')}
+              href={diffGraphHref(
+                resolve('/explore'),
+                name,
+                `commit:${c.seq}`,
+                `commit:${parent}`,
+                { branch: c.branch },
+              )}
               title="Draw what this commit changed as a graph"
-              onclick={(e) => showOnGraph(e, c)}><Icon name="graph" size={12} /> Show on graph</a
+              onclick={() => app.setDataset(name)}><Icon name="graph" size={12} /> Show on graph</a
             >
           {/if}
           {#if readable(c)}

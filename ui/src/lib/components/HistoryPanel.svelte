@@ -7,6 +7,7 @@
   import { app, toasts } from '$lib/app.svelte';
   import {
     commitFlags,
+    commitParent,
     commitKindLabel,
     fmtCommitTime,
     fmtDelta,
@@ -174,7 +175,9 @@
 
   /** Show what commit `c` changed (against its parent). */
   function showDiff(c: api.Commit) {
-    diffForm = { from: String(Math.max(c.seq - 1, 0)), to: String(c.seq) };
+    const parent = commitParent(c);
+    if (parent == null) return;
+    diffForm = { from: String(parent), to: String(c.seq) };
     void loadDiff();
   }
 
@@ -222,17 +225,13 @@
 
   /** Draw what commit `c` changed as a graph in Explore (U01 Phase 4). */
   function showOnGraph(c: api.Commit) {
+    const parent = commitParent(c);
+    if (parent == null) return;
     app.setDataset(name);
     goto(
-      diffGraphHref(
-        resolve('/explore'),
-        name,
-        `commit:${c.seq}`,
-        `commit:${Math.max(c.seq - 1, 0)}`,
-        {
-          branch,
-        },
-      ),
+      diffGraphHref(resolve('/explore'), name, `commit:${c.seq}`, `commit:${parent}`, {
+        branch,
+      }),
     );
   }
 
@@ -414,14 +413,14 @@
                     <button
                       class="btn ghost sm"
                       title="Show what this commit changed"
-                      disabled={c.seq === 0}
+                      disabled={commitParent(c) == null}
                       onclick={() => showDiff(c)}>Diff</button
                     >
                     <button
                       class="btn ghost icon sm"
                       aria-label="Show commit {c.seq} on the graph"
                       title="Draw what this commit changed as a graph"
-                      disabled={c.seq === 0}
+                      disabled={commitParent(c) == null}
                       onclick={() => showOnGraph(c)}><Icon name="graph" size={12} /></button
                     >
                     <button

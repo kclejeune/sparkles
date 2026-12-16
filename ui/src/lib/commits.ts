@@ -26,6 +26,18 @@ export function commitKindLabel(kind: string): string {
   return KIND_LABELS[kind as CommitKind] ?? kind;
 }
 
+/** A fork can skip sequence numbers. Link only to the parent named by the server. */
+export function commitParent(commit: Pick<Commit, 'seq' | 'parent'>): number | null {
+  const { parent, seq } = commit;
+  return Number.isSafeInteger(seq) &&
+    typeof parent === 'number' &&
+    Number.isSafeInteger(parent) &&
+    parent >= 0 &&
+    parent < seq
+    ? parent
+    : null;
+}
+
 /** Net change of a commit: "+2 −0" (a true minus sign, thousands separators). */
 export function fmtDelta(c: Pick<Commit, 'inserted' | 'deleted'>): string {
   return `+${fmtInt(c.inserted)} −${fmtInt(c.deleted)}`;

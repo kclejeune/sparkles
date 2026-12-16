@@ -11,7 +11,6 @@ import {
   tableKind,
   tableParams,
   tableProblem,
-  uploadParent,
   uploadBasePreferenceKey,
   uploadSessionKey,
   uploadStage,
@@ -241,15 +240,6 @@ describe('upload batches', () => {
     expect(uploadStage({ loaded: 20, total: 100 })).toEqual({ kind: 'sending', percent: 20 });
     expect(uploadStage({ loaded: 199, total: 200 })).toEqual({ kind: 'sending', percent: 99 });
     expect(uploadStage({ loaded: 100, total: 100 })).toEqual({ kind: 'waiting' });
-  });
-
-  it('uses a recorded parent, including zero, without guessing from the receipt sequence', () => {
-    expect(uploadParent({ seq: 103, parent: 31 })).toBe(31);
-    expect(uploadParent({ seq: 17, parent: 0 })).toBe(0);
-    expect(uploadParent({ seq: 17, parent: null })).toBeNull();
-    expect(uploadParent({ seq: 17, parent: 17 })).toBeNull();
-    expect(uploadParent({ seq: 17, parent: -1 })).toBeNull();
-    expect(uploadParent({ seq: 17, parent: 1.5 })).toBeNull();
   });
 });
 

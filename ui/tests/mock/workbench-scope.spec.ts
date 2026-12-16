@@ -110,3 +110,35 @@ test('resource memory uses the branch and commit from the Explore link', async (
   await page.goto('/ui/explore?ds=foaf&branch=dev&at=commit:60&iri=urn%3Aperson&view=memory');
   expect((await recall).postDataJSON()).toMatchObject({ at: 'commit:60', seeds: ['urn:person'] });
 });
+
+for (const parent of [31, null]) {
+  test(`an update receipt on a fork uses the reported predecessor (${parent})`, async ({
+    page,
+  }) => {
+    await page.route('**/foaf@dev/update**', (route) =>
+      route.fulfill({
+        json: {
+          dataset: 'foaf',
+          datasetId: 'owner',
+          committed: true,
+          inserted: 1,
+          deleted: 0,
+          operations: 1,
+          commit: { seq: 103, parent, branch: 'dev', inserted: 1, deleted: 0, quads: 17 },
+        },
+      }),
+    );
+    await page.goto('/ui/query?ds=foaf&branch=dev');
+    await setEditorText(page, 'INSERT DATA { <urn:s> <urn:p> 1 }');
+    await page.getByRole('button', { name: 'Run update' }).click();
+    const results = page.getByRole('region', { name: 'Results' });
+    await expect(results).toContainText('commit 103');
+    const graph = results.getByRole('link', { name: 'Show on graph' });
+    if (parent == null) await expect(graph).toHaveCount(0);
+    else {
+      const params = new URL((await graph.getAttribute('href'))!, page.url()).searchParams;
+      expect(params.get('diffFrom')).toBe('commit:31');
+      expect(params.get('diffBranch')).toBe('dev');
+    }
+  });
+}

@@ -10,7 +10,7 @@
   import { branchProvider } from '$lib/palette.svelte';
   import { auth } from '$lib/auth.svelte';
   import { branchOption, branchParam, MAIN, onBranch, onBranchLabel } from '$lib/branches';
-  import { receiptSummary } from '$lib/commits';
+  import { commitParent, receiptSummary } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
   import type { TimeFailure } from '$lib/timeline';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
@@ -4646,24 +4646,27 @@
             {#if outcome.updated.result?.receipt}
               {@const r = outcome.updated.result.receipt}
               {#if r.committed}
+                {@const parent = commitParent(r.commit)}
                 <p class="receipt">
                   <span class="badge iri" title="{r.commit.ref} · {r.commit.timestamp}"
                     >{receiptSummary(r)}</span
                   >
                   <span class="faint">{fmtInt(r.commit.quads)} quads after</span>
-                  <a
-                    class="btn ghost sm"
-                    title="Draw what this write changed as a graph"
-                    href={diffGraphHref(
-                      resolve('/explore'),
-                      outcome.ds,
-                      `commit:${r.commit.seq}`,
-                      `commit:${Math.max(r.commit.seq - 1, 0)}`,
-                      { branch: outcome.branch },
-                    )}
-                    onclick={() => app.setDataset(outcome.ds)}
-                    ><Icon name="graph" size={12} /> Show on graph</a
-                  >
+                  {#if parent != null && r.dataset === outcome.ds && (r.commit.branch == null || r.commit.branch === (outcome.branch ?? MAIN))}
+                    <a
+                      class="btn ghost sm"
+                      title="Draw what this write changed as a graph"
+                      href={diffGraphHref(
+                        resolve('/explore'),
+                        outcome.ds,
+                        `commit:${r.commit.seq}`,
+                        `commit:${parent}`,
+                        { branch: outcome.branch },
+                      )}
+                      onclick={() => app.setDataset(outcome.ds)}
+                      ><Icon name="graph" size={12} /> Show on graph</a
+                    >
+                  {/if}
                 </p>
               {:else}
                 <p class="faint">{receiptSummary(r)}.</p>

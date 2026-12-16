@@ -8,6 +8,7 @@
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { branchOption, branchParam, MAIN, onBranch, splitTarget } from '$lib/branches';
+  import { commitParent } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
   import { normalizeAt, validAt } from '$lib/history';
   import { formatEditor } from '$lib/fmt-edit';
@@ -37,7 +38,6 @@
   import {
     tableKind,
     tableProblem,
-    uploadParent,
     uploadRevision,
     type UploadDestination,
     uploadSessionKey,
@@ -1711,7 +1711,7 @@ ex:PersonShape a sh:NodeShape ;
                   </div>
                 {:else if outcome?.kind === 'accepted'}
                   {@const commit = outcome.receipt?.committed ? outcome.receipt.commit : null}
-                  {@const parent = commit ? uploadParent(commit) : null}
+                  {@const parent = commit ? commitParent(commit) : null}
                   <div class="receipt" class:none={outcome.receipt?.committed === false}>
                     <Icon
                       name={outcome.receipt?.committed === false ? 'info' : 'check'}

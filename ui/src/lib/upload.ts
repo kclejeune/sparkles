@@ -3,7 +3,7 @@
 // which needs a `base` IRI and may take a `key` column, or with a CSVW metadata part named
 // `mapping` or a CONSTRUCT template part named `template` (API.md, "CSV and TSV uploads").
 
-import type { BranchList, Commit, Receipt, UploadProgress } from './api';
+import type { BranchList, Receipt, UploadProgress } from './api';
 import { MAIN, splitTarget, validBranchName } from './branches';
 import type { Whoami } from './auth';
 import { hasReceiptFields } from './reviewed-revision';
@@ -213,14 +213,6 @@ export function uploadStage({ loaded, total }: UploadProgress): UploadStage {
   if (total <= 0) return { kind: 'indeterminate' };
   if (loaded >= total) return { kind: 'waiting' };
   return { kind: 'sending', percent: Math.floor((100 * loaded) / total) };
-}
-
-/** A fork can skip sequence numbers. Link only to the parent named by the server. */
-export function uploadParent(commit: Pick<Commit, 'seq' | 'parent'>): number | null {
-  const { parent, seq } = commit;
-  return typeof parent === 'number' && Number.isSafeInteger(parent) && parent >= 0 && parent < seq
-    ? parent
-    : null;
 }
 
 /** File extensions the upload's file picker offers. */

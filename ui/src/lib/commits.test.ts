@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Commit, Receipt } from './api';
 import {
   commitFlags,
+  commitParent,
   commitKindLabel,
   fmtDelta,
   historyNotes,
@@ -26,6 +27,16 @@ const commit = (seq: number, over: Partial<Commit> = {}): Commit => ({
 });
 
 describe('commit formatting', () => {
+  it('uses a recorded parent, including zero, without guessing from the receipt sequence', () => {
+    expect(commitParent({ seq: 103, parent: 31 })).toBe(31);
+    expect(commitParent({ seq: 17, parent: 0 })).toBe(0);
+    expect(commitParent({ seq: 17, parent: null })).toBeNull();
+    expect(commitParent({ seq: 17, parent: 17 })).toBeNull();
+    expect(commitParent({ seq: 17, parent: -1 })).toBeNull();
+    expect(commitParent({ seq: 17, parent: 1.5 })).toBeNull();
+    expect(commitParent({ seq: 2 ** 53, parent: 1 })).toBeNull();
+  });
+
   it('formats the net change with a minus sign and separators', () => {
     expect(fmtDelta({ inserted: 2, deleted: 0 })).toBe('+2 −0');
     expect(fmtDelta({ inserted: 12345, deleted: 7 })).toBe('+12,345 −7');
