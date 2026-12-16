@@ -512,6 +512,7 @@ impl std::ops::DerefMut for Kb {
 /// Only immutable references cross the thread boundary. In particular
 /// no search node, trail or reference-counted ABox enters a worker.
 struct WorkerSeed<'a> {
+    snapshot: Option<AboxSnapshot<'a>>,
     core: &'a Arc<KbCore>,
     cons: &'a Arc<Pool>,
     neg: &'a [u32],
@@ -558,7 +559,15 @@ impl Kb {
                     .saturating_add(vec_bytes(&prop.supers));
             }
         }
+        let snapshot = match &self.complete_abox {
+            CompleteAboxState::Ready(model) if !self.counted.active => {
+                AboxSnapshot::capture(model, &mut self.mem, s)?
+            }
+            _ => None,
+        };
+        bytes = bytes.saturating_add(snapshot.as_ref().map_or(0, |view| view.bytes));
         Ok(WorkerSeed {
+            snapshot,
             core: &self.core,
             cons: self.cons.base.as_ref().unwrap(),
             neg: &self.neg,
@@ -591,12 +600,183 @@ impl WorkerSeed<'_> {
             data_problems: self.data_problems.clone(),
             data_cache: HashMap::new(),
             base_abox: BaseAboxState::Unbuilt,
-            complete_abox: CompleteAboxState::Unbuilt,
+            complete_abox: match &self.snapshot {
+                Some(snapshot) => snapshot.restore(s)?,
+                None => CompleteAboxState::Unbuilt,
+            },
             mem: Reserve {
                 used: self.bytes,
                 reserved: self.bytes,
             },
         })
+    }
+}
+
+/// A borrowed view of a completed ABox. Only slices and scalar IDs
+/// cross the worker boundary. Nodes, mutation trails and live-byte
+/// counters remain local to their search. Counted proxy plans have
+/// further ownership and dependency state and stay on the original path.
+struct NodeView<'a> {
+    parent: u32,
+    up: &'a [(u32, u32)],
+    links: &'a [(u32, u32, u32)],
+    self_roles: &'a [(u32, u32)],
+    label: &'a [(u32, u32)],
+    children: &'a [u32],
+    distinct: &'a [(u32, u32)],
+    disj_hit: &'a [(u32, u32, u32)],
+    noms: &'a [(u32, u32)],
+    guards: &'a [(u32, u32, u32)],
+    some_guards: &'a [(u32, u32, u32, u32)],
+    merged_into: u32,
+    nom_level: u32,
+    is_nominal: bool,
+    pruned: bool,
+    sig: u64,
+    atoms_sig: u64,
+    links_sig: u64,
+    bytes: usize,
+}
+
+struct AboxSnapshot<'a> {
+    deterministic: bool,
+    bytes: usize,
+    nodes: Vec<NodeView<'a>>,
+    nom_node: &'a [u32],
+    test_root: u32,
+    agenda: &'a [(u32, u32)],
+    o_queue: &'a [(u32, u32)],
+    data_dirty: &'a [u32],
+    dirty_det: &'a [u32],
+    ors: &'a [(u32, u32)],
+    dirty: &'a [u32],
+    leasts: &'a [(u32, u32)],
+    leasts_head: usize,
+    count: &'a CountRuntime,
+    early_leasts: &'a [usize],
+    early_leasts_head: usize,
+}
+
+impl<'a> AboxSnapshot<'a> {
+    fn capture(
+        model: &'a CompleteAbox,
+        mem: &mut Reserve,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Self>, Error> {
+        let st = &model.st;
+        if !st.count.dirty_trail.is_empty() {
+            return Ok(None);
+        }
+        mem.need(st.nodes.len().saturating_mul(size_of::<NodeView<'_>>()), s)?;
+        let mut nodes = Vec::with_capacity(st.nodes.len());
+        for (i, n) in st.nodes.iter().enumerate() {
+            if i.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            if n.proxy.is_some()
+                || !n.count_plans.is_empty()
+                || !n.count_assumptions.is_empty()
+                || !n.forbidden_anchor_edges.is_empty()
+            {
+                return Ok(None);
+            }
+            nodes.push(NodeView {
+                parent: n.parent,
+                up: &n.up,
+                links: &n.links,
+                self_roles: &n.self_roles,
+                label: &n.label,
+                children: &n.children,
+                distinct: &n.distinct,
+                disj_hit: &n.disj_hit,
+                noms: &n.noms,
+                guards: &n.guards,
+                some_guards: &n.some_guards,
+                merged_into: n.merged_into,
+                nom_level: n.nom_level,
+                is_nominal: n.is_nominal,
+                pruned: n.pruned,
+                sig: n.sig,
+                atoms_sig: n.atoms_sig,
+                links_sig: n.links_sig,
+                bytes: n.bytes,
+            });
+        }
+        Ok(Some(Self {
+            deterministic: model.deterministic,
+            bytes: snapshot_bytes::<CompleteAbox>(st, &model._live),
+            nodes,
+            nom_node: &st.nom_node,
+            test_root: st.test_root,
+            agenda: &st.agenda,
+            o_queue: &st.o_queue,
+            data_dirty: &st.data_dirty,
+            dirty_det: &st.dirty_det,
+            ors: &st.ors,
+            dirty: &st.dirty,
+            leasts: &st.leasts,
+            leasts_head: st.leasts_head,
+            count: &st.count,
+            early_leasts: &st.early_leasts,
+            early_leasts_head: st.early_leasts_head,
+        }))
+    }
+
+    fn restore(&self, s: &Scratch<'_>) -> Result<CompleteAboxState, Error> {
+        let live = Rc::new(Cell::new(0usize));
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            if i.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            live.set(live.get().saturating_add(n.bytes));
+            nodes.push(Rc::new(Node {
+                proxy: None,
+                live: Rc::clone(&live),
+                count_plans: Vec::new(),
+                count_assumptions: Vec::new(),
+                forbidden_anchor_edges: Vec::new(),
+                parent: n.parent,
+                up: n.up.to_vec(),
+                links: n.links.to_vec(),
+                self_roles: n.self_roles.to_vec(),
+                label: n.label.to_vec(),
+                children: n.children.to_vec(),
+                distinct: n.distinct.to_vec(),
+                disj_hit: n.disj_hit.to_vec(),
+                noms: n.noms.to_vec(),
+                guards: n.guards.to_vec(),
+                some_guards: n.some_guards.to_vec(),
+                merged_into: n.merged_into,
+                nom_level: n.nom_level,
+                is_nominal: n.is_nominal,
+                pruned: n.pruned,
+                sig: n.sig,
+                atoms_sig: n.atoms_sig,
+                links_sig: n.links_sig,
+                bytes: n.bytes,
+            }));
+        }
+        Ok(CompleteAboxState::Ready(Box::new(CompleteAbox {
+            deterministic: self.deterministic,
+            _live: live,
+            st: State {
+                nodes,
+                nom_node: self.nom_node.to_vec(),
+                test_root: self.test_root,
+                agenda: self.agenda.to_vec(),
+                o_queue: self.o_queue.to_vec(),
+                data_dirty: self.data_dirty.to_vec(),
+                dirty_det: self.dirty_det.to_vec(),
+                ors: self.ors.to_vec(),
+                dirty: self.dirty.to_vec(),
+                leasts: self.leasts.to_vec(),
+                leasts_head: self.leasts_head,
+                count: self.count.clone(),
+                early_leasts: self.early_leasts.to_vec(),
+                early_leasts_head: self.early_leasts_head,
+            },
+        })))
     }
 }
 
@@ -13006,6 +13186,16 @@ pub(super) fn settle_par(
                 return Ok(None);
             }
         }
+        if probe_kb.has_nominals && !probe_kb.counted.active && s.limits.dl_work.is_none() {
+            if let Err(e) = probe_kb.ensure_complete_abox(work, s) {
+                probe_kb.mem.free(s);
+                return Err(e);
+            }
+            if probe_kb.inconsistent {
+                probe_kb.mem.free(s);
+                return Ok(None);
+            }
+        }
         let workers = match probe_kb.workers(s) {
             Ok(seed) => seed,
             Err(e) => {
@@ -14215,6 +14405,16 @@ fn full_of(
     {
         let n_threads = pool.threads.min(total_real / 8).max(2);
         let seed_labels: &[Box<[u32]>] = &cache_guard.cache.labels;
+        if kb.cons.base.is_none()
+            && kb.has_nominals
+            && !kb.counted.active
+            && s.limits.dl_work.is_none()
+        {
+            kb.ensure_complete_abox(work, s)?;
+            if kb.inconsistent {
+                return Ok(None);
+            }
+        }
         let workers = kb.workers(s)?;
         let next_cls = std::sync::atomic::AtomicUsize::new(0);
         let (results, mut outputs) = pool.dispatch(n_threads, work, s, |_, ws, budget| {

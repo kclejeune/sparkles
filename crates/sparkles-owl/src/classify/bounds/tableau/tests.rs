@@ -3517,3 +3517,35 @@ fn workers_share_only_compiled_tables_and_admit_private_extensions() {
         assert_eq!(meter.mark(), 0);
     })
 }
+
+#[test]
+fn a_frozen_completion_gives_independent_workers_the_same_nominal_model() {
+    let axs = ontology(
+        "ClassAssertion(:A :i) SubClassOf(:A ObjectSomeValuesFrom(:p :B))
+            SubClassOf(:C ObjectOneOf(:i)) DisjointClasses(:A :D)",
+    );
+    let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let mut work = WORK;
+        kb.ensure_complete_abox(&mut work, s).unwrap();
+        let seed = kb.workers(s).unwrap();
+        assert!(seed.snapshot.is_some());
+        let mut a = seed.worker(s).unwrap();
+        let b = seed.worker(s).unwrap();
+        let (CompleteAboxState::Ready(first), CompleteAboxState::Ready(second)) =
+            (&a.complete_abox, &b.complete_abox)
+        else {
+            panic!("completion was not restored")
+        };
+        assert!(!Rc::ptr_eq(&first._live, &second._live));
+        assert!(!Rc::ptr_eq(&first.st.nodes[0], &second.st.nodes[0]));
+        assert_eq!(first._live.get(), second._live.get());
+        let c = a.intern(Con::Atom(a.atom_of[&class("C")]), s).unwrap();
+        let d = a.intern(Con::Atom(a.atom_of[&class("D")]), s).unwrap();
+        assert_eq!(
+            test(&mut a, &[c, d], &mut Vec::new(), &mut work, &mut 0, s).unwrap(),
+            Some(false)
+        );
+    });
+}
