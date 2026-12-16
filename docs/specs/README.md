@@ -244,6 +244,13 @@ Two surfaces stay out of scope:
 * **Gremlin server and traversal API.** Sparkles does not serve Gremlin traversals.
   openCypher (item 20) and GQL after it are the property-graph query languages it adopts.
 
+### Extension decision records
+
+[EXTENSION-DECISIONS.md](EXTENSION-DECISIONS.md) evaluates the seven candidate extensions
+from the [roadmap appendix](../ROADMAP-DETAILS.md#decide-which-extensions-to-pursue)
+against real tasks and existing Sparkles capabilities, recording which proposals proceed
+into Wave G and the concrete evidence required to reopen deferred ones.
+
 ### How the graph-interaction features are grouped
 
 Ten graph-interaction features are organized across existing and dedicated UI specs. Three

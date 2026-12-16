@@ -445,3 +445,7 @@ Read the [design provenance](C33-agent-platform-controls/SPEC.md#provenance).
 ## Audit and erasure
 
 Read the [design provenance](C34-audit-and-erasure/SPEC.md#provenance).
+
+## Extension decision records
+
+Read the [provenance note](EXTENSION-DECISIONS.md#provenance).
