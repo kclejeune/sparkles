@@ -849,6 +849,23 @@ mod named_freshness {
             at(&b, n, b.snapshot().commit, true);
             at(&a, n, n + 1, false);
             assert!(answers(&a, &auto(&a, None)).2);
+
+            // Bring both copies to the same sequence with the original watched
+            // contents. Only b has a change to those contents in its history.
+            b.update(REMOVE).unwrap();
+            a.update("DELETE DATA { GRAPH <urn:other> { <http://ex.org/y> a <http://ex.org/C> } }")
+                .unwrap();
+            if advance {
+                a.update(OTHER).unwrap();
+            }
+            let head = b.snapshot().commit;
+            assert_eq!(a.snapshot().commit, head);
+            for (ds, stale) in [(&b, true), (&a, false), (&b, true)] {
+                at(ds, n, head, stale);
+                let (rows, _, read) = answers(ds, &auto(ds, None));
+                assert_eq!(rows, ["<http://ex.org/x>"]);
+                assert_eq!(read, !stale);
+            }
         }
     }
 

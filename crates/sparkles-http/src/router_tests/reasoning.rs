@@ -2285,6 +2285,12 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
             (count, headers)
         }
     };
+    // The restored contents at the head still require derivation. Reading
+    // backwards through the edit must not change that decision.
+    let (count, h) = query(n + 2).await;
+    assert_eq!(count, 1);
+    assert!(h.contains_key("sparkles-reasoning"));
+    assert!(!h.contains_key("sparkles-inferences"));
     let (count, h) = query(n + 1).await;
     assert_eq!(count, 2);
     assert!(h.contains_key("sparkles-reasoning"));
@@ -2292,6 +2298,10 @@ async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit()
     let (count, h) = query(n).await;
     assert_eq!(count, 1);
     assert!(!h.contains_key("sparkles-reasoning"));
+    assert!(!h.contains_key("sparkles-inferences"));
+    let (count, h) = query(n + 2).await;
+    assert_eq!(count, 1);
+    assert!(h.contains_key("sparkles-reasoning"));
     assert!(!h.contains_key("sparkles-inferences"));
     let response = send(
         &app,

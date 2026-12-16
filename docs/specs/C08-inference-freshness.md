@@ -854,6 +854,11 @@ adoption entry existed in the former central provenance registry.
 
 ## Outcome
 
+Named input graphs use the same intervening-commit rule for status and automatic
+reasoning. A removal in a later commit cannot undo a change for freshness purposes.
+The tests in `auto_reasoning::named_freshness` cover reversed edits, backward reads,
+reopens and distinct copies with matching dataset identifiers and commit numbers.
+
 **Delivered.** Phase 1 landed on 2026-09-30, after durable commit identity. Freshness
 was therefore based on commit `seq` and the dataset id from the start, and the §5.1
 data-version stopgap was never built (open question 5). Phase 1 shipped:
