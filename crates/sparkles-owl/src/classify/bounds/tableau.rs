@@ -12832,23 +12832,13 @@ pub(super) fn settle_par(
 
         drop(probe_kb);
         let mut held = Held::new(s.meter);
-        // Sort seed classes top-down (ancestors before descendants) across up to 3 waves
+        // Sort seed classes top-down (ancestors before descendants) across up to two waves
         // so later waves inherit all proved subsumptions, unsatisfiable ancestors, and
         // harvested countermodels without repeating descendant tableau tests.
         let ordered_seed = order_seeds(seed, low, rows, &mut held, s)?;
         let mut waves: Vec<&[&Class]> = Vec::new();
-        held.reserve_vec(&mut waves, 3, s)?;
-        if ordered_seed.len() >= 128 {
-            let s1 = (ordered_seed.len() / 8).max(16);
-            let s2 = (s1 + ordered_seed.len() / 4).min(ordered_seed.len());
-            waves.push(&ordered_seed[..s1]);
-            if s2 > s1 {
-                waves.push(&ordered_seed[s1..s2]);
-            }
-            if s2 < ordered_seed.len() {
-                waves.push(&ordered_seed[s2..]);
-            }
-        } else if ordered_seed.len() >= 64 {
+        held.reserve_vec(&mut waves, 2, s)?;
+        if ordered_seed.len() >= 64 {
             let s1 = (ordered_seed.len() / 4).max(16);
             waves.push(&ordered_seed[..s1]);
             waves.push(&ordered_seed[s1..]);
@@ -13275,6 +13265,21 @@ fn rows_of_shard(
     }
     let mut pseudo = PseudoCache::new(s.meter);
     let mut held = Held::new(s.meter);
+    // A node can have several equivalent atoms. Keep them together and
+    // charge the whole index to the shard before writing the first entry.
+    let mut node_atoms: Vec<(u32, u32)> = Vec::new();
+    if candidates.is_some() {
+        held.reserve_vec(&mut node_atoms, kb.atoms.len(), s)?;
+        for (d, &dn) in node_of.iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
+            if dn != u32::MAX {
+                node_atoms.push((dn, d as u32));
+            }
+        }
+        sort(&mut node_atoms, s.limits)?;
+    }
     let mut atoms: Vec<u32> = Vec::new();
     held.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
     let mut open: Vec<u32> = Vec::new();
@@ -13385,18 +13390,32 @@ fn rows_of_shard(
             // An upper bound left this class satisfiable, and every possible superclass
             // outside `low_rows` lies in `extras`. Emit any subsumption already inherited
             // from an ancestor before running plain satisfiability tests.
-            for (d, &dn) in node_of.iter().enumerate() {
+            for &dn in extras {
                 if !s.spend_with_poll_interval(1, 32)? {
                     return Ok(None);
                 }
-                let d = d as u32;
-                if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
-                {
-                    let Some(inherited) = inherited_sup(dn, &local_sub)? else {
+                if dn == u32::MAX || rows.has(mine, dn) {
+                    continue;
+                }
+                let start = node_atoms.partition_point(|&(n, _)| n < dn);
+                if node_atoms.get(start).is_none_or(|&(n, _)| n != dn) {
+                    continue;
+                }
+                let Some(inherited) = inherited_sup(dn, &local_sub)? else {
+                    return Ok(None);
+                };
+                if inherited {
+                    held.insert_set(&mut local_sub, (mine, dn), s)?;
+                }
+                for &(node, d) in &node_atoms[start..] {
+                    if node != dn {
+                        break;
+                    }
+                    if !s.spend_with_poll_interval(1, 32)? {
                         return Ok(None);
-                    };
+                    }
+                    // The source itself was excluded by rows.has(mine, dn).
                     if inherited {
-                        held.insert_set(&mut local_sub, (mine, dn), s)?;
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                             s,
@@ -13405,6 +13424,10 @@ fn rows_of_shard(
                         held.push_vec(&mut open, d, s)?;
                     }
                 }
+            }
+            // Preserve the old atom order for the model searches.
+            if open.len() > 1 {
+                sort(&mut open, s.limits)?;
             }
             // Refute against already-harvested models (indexed by atom when `me` is named).
             if let Some(a) = me {
