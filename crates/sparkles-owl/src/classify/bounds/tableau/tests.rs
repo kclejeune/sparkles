@@ -3480,3 +3480,40 @@ fn harvest_reuses_named_atom_signatures_and_sees_label_growth() {
         cache.free(s.meter);
     });
 }
+
+#[test]
+fn workers_share_only_compiled_tables_and_admit_private_extensions() {
+    let axs = ontology("SubClassOf(:A ObjectSomeValuesFrom(:p :B)) SubClassOf(:B :C)");
+    let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let seed = kb.workers(s).unwrap();
+        let mark = s.meter.mark();
+        let mut a = seed.worker(s).unwrap();
+        let mut b = seed.worker(s).unwrap();
+        assert!(Arc::ptr_eq(&a.core, &b.core));
+        assert!(Arc::ptr_eq(
+            a.cons.base.as_ref().unwrap(),
+            b.cons.base.as_ref().unwrap()
+        ));
+        let base = b.cons.len();
+        let ca = a.intern(Con::Atom(a.atom_of[&class("A")]), s).unwrap();
+        let ext = a.all_nfa(100, ca, s).unwrap();
+        assert_eq!(ext as usize, base);
+        assert_eq!(b.cons.len(), base);
+        assert_eq!(b.all_nfa(101, ca, s).unwrap(), ext);
+        assert!(a.cons[base] != b.cons[base]);
+        a.mem.free(s);
+        b.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+        let refuse = |_: usize| false;
+        let meter = Meter::new(Some(&refuse));
+        let tight = Scratch {
+            meter: &meter,
+            limits: s.limits,
+            work: Cell::new(0),
+        };
+        assert!(matches!(seed.worker(&tight), Err(Error::Memory { .. })));
+        assert_eq!(meter.mark(), 0);
+    })
+}

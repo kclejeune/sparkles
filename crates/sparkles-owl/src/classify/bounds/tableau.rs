@@ -344,14 +344,8 @@ struct PreparedChains {
     tmp_bytes: usize,
 }
 
-/// The module as the tableau reads it.
-struct Kb {
-    cons: Vec<Con>,
-    index: HashMap<Con, u32>,
-    /// the negation of each concept, or `u32::MAX` before it is asked for
-    neg: Vec<u32>,
-    /// the qualifiers of the at-most restrictions and their negations
-    quals: Vec<bool>,
+/// The immutable tables of one exact module and counted mode.
+struct KbCore {
     /// real named classes (indices `0..atoms.len()`)
     atoms: Vec<Class>,
     atom_of: HashMap<Class, u32>,
@@ -376,8 +370,6 @@ struct Kb {
     /// `DifferentIndividuals` group IDs per individual (sorted)
     ind_diff_groups: Vec<Vec<u32>>,
     next_diff_group: u32,
-    /// set when an axiom directly states a contradiction (e.g. `DifferentIndividuals(a, a)`)
-    inconsistent: bool,
     properties: HashMap<ObjectProperty, u32>,
     /// the properties above each property, itself among them, sorted
     sup: Vec<Box<[u32]>>,
@@ -422,14 +414,7 @@ struct Kb {
     /// component of each property under superproperty and disjointness links
     data_part: Vec<usize>,
     data_local: Vec<usize>,
-    /// Component-local property constraints and functional upper bounds.
-    data_problems: Vec<DataProblem>,
-    /// interned datatype ranges and datatype definitions
-    ranges: Ranges,
     data_defs: Defs,
-    data_atoms: Vec<DataAtom>,
-    data_atom_of: HashMap<(u8, usize, u64, Rid), u32>,
-    data_cache: HashMap<Box<[u32]>, bool>,
     /// Symbolic counted-proxy profile built before absorption.
     counted: CountedProfile,
     /// Whether any TBox/RBox concept expression in the module mentions a nominal
@@ -437,12 +422,182 @@ struct Kb {
     /// class satisfiability / subsumption tests can skip ABox initialization by
     /// the disjoint-union model property of SRIQ(D).
     has_nominals: bool,
+}
+
+struct Kb {
+    core: Arc<KbCore>,
+    cons: Concepts,
+    /// the negation of each concept, or `u32::MAX` before it is asked for
+    neg: Vec<u32>,
+    /// the qualifiers of the at-most restrictions and their negations
+    quals: Vec<bool>,
+    /// set when an axiom directly states a contradiction (e.g. `DifferentIndividuals(a, a)`)
+    inconsistent: bool,
+    /// Component-local property constraints and functional upper bounds.
+    data_problems: Vec<DataProblem>,
+    /// interned datatype ranges and datatype definitions
+    ranges: Ranges,
+    data_atoms: Vec<DataAtom>,
+    data_atom_of: HashMap<(u8, usize, u64, Rid), u32>,
+    data_cache: HashMap<Box<[u32]>, bool>,
     /// Cached deterministic pre-completion of the ABox (`dep = 0`), shared COW via `Rc<Node>`.
     base_abox: BaseAboxState,
     /// Cached complete clash-free model of the ABox (`dep = 0`), used as a one-sided SAT
     /// witness seed for class tests on nominal KBs.
     complete_abox: CompleteAboxState,
     mem: Reserve,
+}
+
+/// The concept dictionary is frozen immediately before dispatch. Search
+/// still interns lazy negations and NFA states in a worker-local suffix.
+#[derive(Default)]
+struct Pool {
+    cons: Vec<Con>,
+    index: HashMap<Con, u32>,
+}
+
+#[derive(Default)]
+struct Concepts {
+    base: Option<Arc<Pool>>,
+    local: Pool,
+}
+
+impl Concepts {
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Con> {
+        self.base
+            .iter()
+            .flat_map(|pool| pool.cons.iter())
+            .chain(&self.local.cons)
+    }
+    fn lookup(&self, c: &Con) -> Option<&u32> {
+        self.base
+            .as_ref()
+            .and_then(|pool| pool.index.get(c))
+            .or_else(|| self.local.index.get(c))
+    }
+
+    fn len(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.cons.len()) + self.local.cons.len()
+    }
+}
+
+impl std::ops::Index<usize> for Concepts {
+    type Output = Con;
+    #[inline]
+    fn index(&self, i: usize) -> &Con {
+        if let Some(base) = &self.base {
+            if i < base.cons.len() {
+                return &base.cons[i];
+            }
+            return &self.local.cons[i - base.cons.len()];
+        }
+        &self.local.cons[i]
+    }
+}
+
+impl std::ops::Deref for Kb {
+    type Target = KbCore;
+    fn deref(&self) -> &KbCore {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for Kb {
+    fn deref_mut(&mut self) -> &mut KbCore {
+        Arc::get_mut(&mut self.core).expect("only the compiler writes shared tables")
+    }
+}
+
+/// Only immutable references cross the thread boundary. In particular
+/// no search node, trail or reference-counted ABox enters a worker.
+struct WorkerSeed<'a> {
+    core: &'a Arc<KbCore>,
+    cons: &'a Arc<Pool>,
+    neg: &'a [u32],
+    quals: &'a [bool],
+    inconsistent: bool,
+    ranges: &'a Ranges,
+    data_problems: &'a Vec<DataProblem>,
+    data_atoms: &'a Vec<DataAtom>,
+    data_atom_of: &'a HashMap<(u8, usize, u64, Rid), u32>,
+    bytes: usize,
+}
+
+impl Kb {
+    fn workers(&mut self, s: &Scratch<'_>) -> Result<WorkerSeed<'_>, Error> {
+        if self.cons.base.is_none() {
+            self.mem
+                .need(size_of::<Pool>() + 2 * size_of::<usize>(), s)?;
+            self.cons.base = Some(Arc::new(std::mem::take(&mut self.cons.local)));
+        }
+        // The parent does no search between parallel dispatches.
+        debug_assert!(self.cons.local.cons.is_empty());
+        let mut bytes = self
+            .ranges
+            .bytes()
+            .saturating_add(vec_bytes(&self.neg))
+            .saturating_add(vec_bytes(&self.quals))
+            .saturating_add(vec_bytes(&self.data_problems))
+            .saturating_add(vec_bytes(&self.data_atoms))
+            .saturating_add(crate::classify::hash_table_size(
+                self.data_atom_of.capacity(),
+                size_of::<((u8, usize, u64, Rid), u32)>(),
+            ));
+        for (i, p) in self.data_problems.iter().enumerate() {
+            if i.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            bytes = bytes
+                .saturating_add(vec_bytes(&p.atoms))
+                .saturating_add(vec_bytes(&p.disjoint))
+                .saturating_add(vec_bytes(&p.props));
+            for prop in &p.props {
+                bytes = bytes
+                    .saturating_add(vec_bytes(&prop.ranges))
+                    .saturating_add(vec_bytes(&prop.supers));
+            }
+        }
+        Ok(WorkerSeed {
+            core: &self.core,
+            cons: self.cons.base.as_ref().unwrap(),
+            neg: &self.neg,
+            quals: &self.quals,
+            inconsistent: self.inconsistent,
+            ranges: &self.ranges,
+            data_problems: &self.data_problems,
+            data_atoms: &self.data_atoms,
+            data_atom_of: &self.data_atom_of,
+            bytes,
+        })
+    }
+}
+
+impl WorkerSeed<'_> {
+    fn worker(&self, s: &Scratch<'_>) -> Result<Kb, Error> {
+        s.grow(self.bytes)?;
+        Ok(Kb {
+            core: Arc::clone(self.core),
+            cons: Concepts {
+                base: Some(Arc::clone(self.cons)),
+                local: Pool::default(),
+            },
+            neg: self.neg.to_vec(),
+            quals: self.quals.to_vec(),
+            inconsistent: self.inconsistent,
+            ranges: self.ranges.clone(),
+            data_atoms: self.data_atoms.clone(),
+            data_atom_of: self.data_atom_of.clone(),
+            data_problems: self.data_problems.clone(),
+            data_cache: HashMap::new(),
+            base_abox: BaseAboxState::Unbuilt,
+            complete_abox: CompleteAboxState::Unbuilt,
+            mem: Reserve {
+                used: self.bytes,
+                reserved: self.bytes,
+            },
+        })
+    }
 }
 
 struct BaseAbox {
@@ -498,7 +653,7 @@ fn inv(r: u32) -> u32 {
 
 impl Kb {
     fn intern(&mut self, c: Con, s: &Scratch<'_>) -> Result<u32, Error> {
-        if let Some(&at) = self.index.get(&c) {
+        if let Some(&at) = self.cons.lookup(&c) {
             return Ok(at);
         }
         let parts = match &c {
@@ -509,10 +664,10 @@ impl Kb {
         self.mem
             .need(4 * size_of::<Con>() + 2 * parts + 4 * size_of::<u32>(), s)?;
         let at = self.cons.len() as u32;
-        self.cons.push(c.clone());
-        self.index.insert(c, at);
-        self.neg.push(u32::MAX);
-        self.quals.push(false);
+        self.cons.local.cons.push(c.clone());
+        self.cons.local.index.insert(c, at);
+        self.mem.push(&mut self.neg, u32::MAX, s)?;
+        self.mem.push(&mut self.quals, false, s)?;
         Ok(at)
     }
 
@@ -623,9 +778,12 @@ impl Kb {
                 false
             }
         };
-        let res = self
-            .ranges
-            .of_defined_bounded(r, &mut self.data_defs, &stop, &admit);
+        let res = self.ranges.of_defined_bounded(
+            r,
+            &mut Arc::get_mut(&mut self.core).unwrap().data_defs,
+            &stop,
+            &admit,
+        );
         self.mem.reserved = self.mem.reserved.saturating_add(added.get());
         self.mem.used = self.mem.used.saturating_add(added.get());
         match res {
@@ -1428,8 +1586,8 @@ impl Kb {
         let n = self.total_atoms as usize;
         self.mem.need(n, s)?;
         self.atom_generates = vec![false; n];
-        for (a, list) in self.unfold.iter().enumerate() {
-            self.atom_generates[a] = list.iter().any(|&u| self.is_generating(u));
+        for a in 0..self.unfold.len() {
+            self.atom_generates[a] = self.unfold[a].iter().any(|&u| self.is_generating(u));
         }
         Ok(())
     }
@@ -1513,20 +1671,21 @@ impl Kb {
             n.saturating_mul(2 * size_of::<usize>() + size_of::<DataProblem>()),
             s,
         )?;
-        self.data_part = components(&self.data_props, &self.data_disjoint, || s.scan_step())?;
-        self.data_local = Vec::with_capacity(n);
+        let core = Arc::get_mut(&mut self.core).unwrap();
+        core.data_part = components(&core.data_props, &core.data_disjoint, || s.scan_step())?;
+        core.data_local = Vec::with_capacity(n);
         self.data_problems = Vec::with_capacity(n);
         for _ in 0..n {
             s.scan_step()?;
             self.data_problems.push(DataProblem::default());
         }
-        for (d, prop) in std::mem::take(&mut self.data_props).into_iter().enumerate() {
+        for (d, prop) in std::mem::take(&mut core.data_props).into_iter().enumerate() {
             s.scan_step()?;
-            let problem = &mut self.data_problems[self.data_part[d]];
+            let problem = &mut self.data_problems[core.data_part[d]];
             let local = problem.props.len();
-            self.data_local.push(local);
+            core.data_local.push(local);
             self.mem.push(&mut problem.props, prop, s)?;
-            if self.data_functional[d] {
+            if core.data_functional[d] {
                 self.mem.push(
                     &mut problem.atoms,
                     DataAtom::AtMost(local, 1, Ranges::FULL),
@@ -1540,16 +1699,16 @@ impl Kb {
                 s.scan_step()?;
                 for d in &mut prop.supers {
                     s.scan_step()?;
-                    *d = self.data_local[*d];
+                    *d = core.data_local[*d];
                 }
             }
         }
-        for (a, b) in std::mem::take(&mut self.data_disjoint) {
+        for (a, b) in std::mem::take(&mut core.data_disjoint) {
             s.scan_step()?;
-            let problem = &mut self.data_problems[self.data_part[a]];
+            let problem = &mut self.data_problems[core.data_part[a]];
             self.mem.push(
                 &mut problem.disjoint,
-                (self.data_local[a], self.data_local[b]),
+                (core.data_local[a], core.data_local[b]),
                 s,
             )?;
         }
@@ -1568,69 +1727,84 @@ impl Kb {
         mode: CountedMode,
         s: &Scratch<'_>,
     ) -> Result<Option<Self>, Error> {
+        let mut mem = Reserve {
+            used: 0,
+            reserved: 0,
+        };
+        mem.need(
+            size_of::<KbCore>()
+                + 2 * size_of::<usize>()
+                + Ranges::default_bytes()
+                + 16 * size_of::<Con>(),
+            s,
+        )?;
         let mut kb = Kb {
-            cons: vec![Con::Top, Con::Bot],
-            index: HashMap::new(),
+            core: Arc::new(KbCore {
+                atoms: Vec::new(),
+                atom_of: HashMap::new(),
+                total_atoms: 0,
+                atom_disj_groups: Vec::new(),
+                next_disj_group: 0,
+                atom_generates: Vec::new(),
+                individuals: Vec::new(),
+                ind_of: HashMap::new(),
+                named_inds: Vec::new(),
+                ind_assertions: Vec::new(),
+                obj_assertions: Vec::new(),
+                same_ind: Vec::new(),
+                ind_diff_groups: Vec::new(),
+                next_diff_group: 0,
+                properties: HashMap::new(),
+                sup: Vec::new(),
+                transitive: Vec::new(),
+                non_simple: Vec::new(),
+                has_chain: Vec::new(),
+                reflexive: Vec::new(),
+                asymmetric: Vec::new(),
+                functional: Vec::new(),
+                disjoint_roles: Vec::new(),
+                trans_sub: Vec::new(),
+                nfa_start: Vec::new(),
+                nfa_accept: Vec::new(),
+                nfa_trans: Vec::new(),
+                range: Vec::new(),
+                exist_aux: HashMap::new(),
+                conj_aux: HashMap::new(),
+                unfold: Vec::new(),
+                global: Vec::new(),
+                data_properties: HashMap::new(),
+                data_props: Vec::new(),
+                data_sup: Vec::new(),
+                data_domains: Vec::new(),
+                data_disjoint: Vec::new(),
+                data_functional: Vec::new(),
+                data_part: Vec::new(),
+                data_local: Vec::new(),
+                data_defs: Defs::new(FxHashMap::default()),
+                counted: CountedProfile::default(),
+                has_nominals: false,
+            }),
+            cons: Concepts {
+                base: None,
+                local: Pool {
+                    cons: vec![Con::Top, Con::Bot],
+                    index: HashMap::new(),
+                },
+            },
             neg: vec![BOT, TOP],
             quals: vec![false, false],
-            atoms: Vec::new(),
-            atom_of: HashMap::new(),
-            total_atoms: 0,
-            atom_disj_groups: Vec::new(),
-            next_disj_group: 0,
-            atom_generates: Vec::new(),
-            individuals: Vec::new(),
-            ind_of: HashMap::new(),
-            named_inds: Vec::new(),
-            ind_assertions: Vec::new(),
-            obj_assertions: Vec::new(),
-            same_ind: Vec::new(),
-            ind_diff_groups: Vec::new(),
-            next_diff_group: 0,
             inconsistent: false,
-            properties: HashMap::new(),
-            sup: Vec::new(),
-            transitive: Vec::new(),
-            non_simple: Vec::new(),
-            has_chain: Vec::new(),
-            reflexive: Vec::new(),
-            asymmetric: Vec::new(),
-            functional: Vec::new(),
-            disjoint_roles: Vec::new(),
-            trans_sub: Vec::new(),
-            nfa_start: Vec::new(),
-            nfa_accept: Vec::new(),
-            nfa_trans: Vec::new(),
-            range: Vec::new(),
-            exist_aux: HashMap::new(),
-            conj_aux: HashMap::new(),
-            unfold: Vec::new(),
-            global: Vec::new(),
-            data_properties: HashMap::new(),
-            data_props: Vec::new(),
-            data_sup: Vec::new(),
-            data_domains: Vec::new(),
-            data_disjoint: Vec::new(),
-            data_functional: Vec::new(),
-            data_part: Vec::new(),
-            data_local: Vec::new(),
             data_problems: Vec::new(),
             ranges: Ranges::new(),
-            data_defs: Defs::new(FxHashMap::default()),
             data_atoms: Vec::new(),
             data_atom_of: HashMap::new(),
             data_cache: HashMap::new(),
-            counted: CountedProfile::default(),
-            has_nominals: false,
             base_abox: BaseAboxState::Unbuilt,
             complete_abox: CompleteAboxState::Unbuilt,
-            mem: Reserve {
-                used: 0,
-                reserved: 0,
-            },
+            mem,
         };
-        kb.index.insert(Con::Top, TOP);
-        kb.index.insert(Con::Bot, BOT);
+        kb.cons.local.index.insert(Con::Top, TOP);
+        kb.cons.local.index.insert(Con::Bot, BOT);
         let read = kb.fill(module, mode, s);
         match read {
             Ok(Some(())) => Ok(Some(kb)),
@@ -1692,7 +1866,8 @@ impl Kb {
                         {
                             self.mem
                                 .need(4 * (size_of::<Class>() + size_of::<Vec<u32>>() + 16), s)?;
-                            self.atom_of.insert(c.clone(), self.atoms.len() as u32);
+                            let id = self.atoms.len() as u32;
+                            self.atom_of.insert(c.clone(), id);
                             self.atoms.push(c.clone());
                         }
                     }
@@ -2094,9 +2269,10 @@ impl Kb {
             if !is_refl {
                 continue;
             }
-            for &up in self.sup[r].iter() {
-                self.reflexive[up as usize] = true;
-                self.reflexive[inv(up) as usize] = true;
+            let core = Arc::get_mut(&mut self.core).unwrap();
+            for &up in core.sup[r].iter() {
+                core.reflexive[up as usize] = true;
+                core.reflexive[inv(up) as usize] = true;
             }
         }
         // Validate property chain regularity and mark `has_chain`/`transitive` before
@@ -2115,8 +2291,9 @@ impl Kb {
         self.non_simple = vec![false; roles];
         for r in 0..roles {
             if self.transitive[r] || self.has_chain[r] {
-                for &up in self.sup[r].iter() {
-                    self.non_simple[up as usize] = true;
+                let core = Arc::get_mut(&mut self.core).unwrap();
+                for &up in core.sup[r].iter() {
+                    core.non_simple[up as usize] = true;
                 }
             }
         }
@@ -2125,7 +2302,7 @@ impl Kb {
             if !self.transitive[r as usize] {
                 continue;
             }
-            for &up in self.sup[r as usize].iter() {
+            for &up in self.core.sup[r as usize].iter() {
                 self.mem.need(3 * size_of::<u32>(), s)?;
                 below[up as usize].push(r);
             }
@@ -2395,7 +2572,7 @@ impl Kb {
         if let Some(prep) = prepared_chains {
             let mut wanted = vec![false; roles];
             let mut most_queue: Vec<u32> = Vec::new();
-            for con in &self.cons {
+            for con in &self.cons.local.cons {
                 match con {
                     Con::All(r, _) if self.has_chain[*r as usize] => {
                         wanted[*r as usize] = true;
@@ -2532,7 +2709,7 @@ impl Kb {
             {
                 *ineligible = true;
             }
-            for &u in self.sup[fwd].iter() {
+            for &u in self.core.sup[fwd].iter() {
                 if !step_poll()? {
                     return Ok(None);
                 }
@@ -2541,7 +2718,7 @@ impl Kb {
                 }
                 uf_union(&mut uf_parent, &mut uf_rank, p, (u / 2) as usize);
             }
-            for &u in self.sup[inv_r].iter() {
+            for &u in self.core.sup[inv_r].iter() {
                 if !step_poll()? {
                     return Ok(None);
                 }
@@ -3283,7 +3460,7 @@ impl Kb {
             s,
         )?;
         let mut by_role: Vec<Vec<u32>> = vec![Vec::new(); nprops];
-        for (idx, obs) in self.counted.observers.iter().enumerate() {
+        for (idx, obs) in self.core.counted.observers.iter().enumerate() {
             if obs.role.is_multiple_of(2) {
                 let p = (obs.role / 2) as usize;
                 if p < nprops {
@@ -3463,7 +3640,7 @@ impl Kb {
                 return Ok(None);
             }
             let p = r / 2;
-            for &u in self.sup[r].iter() {
+            for &u in self.core.sup[r].iter() {
                 p_reach[p * props + u as usize / 2] = true;
             }
         }
@@ -3501,7 +3678,7 @@ impl Kb {
                 return Ok(None);
             }
             let a = rank_of[r / 2];
-            for &u in self.sup[r].iter() {
+            for &u in self.core.sup[r].iter() {
                 let b = rank_of[u as usize / 2];
                 if a != b {
                     let add = 2 * size_of::<usize>();
@@ -3592,8 +3769,9 @@ impl Kb {
             if !s.spend(1 + self.sup[r as usize].len())? {
                 return Ok(None);
             }
-            for &u in self.sup[r as usize].iter() {
-                self.has_chain[u as usize] = true;
+            let core = Arc::get_mut(&mut self.core).unwrap();
+            for &u in core.sup[r as usize].iter() {
+                core.has_chain[u as usize] = true;
             }
         }
         Ok(Some(PreparedChains {
@@ -3648,7 +3826,7 @@ impl Kb {
                 if !s.spend(self.sup[r].len())? {
                     return Ok(None);
                 }
-                for &up in self.sup[r].iter() {
+                for &up in self.core.sup[r].iter() {
                     non_simple[up as usize] = true;
                 }
             }
@@ -3689,7 +3867,7 @@ impl Kb {
                 if !s.spend(1 + self.sup[sub].len())? {
                     return Ok(None);
                 }
-                for &u in self.sup[sub].iter() {
+                for &u in self.core.sup[sub].iter() {
                     sub_deg[u as usize] += 1;
                 }
             }
@@ -3707,7 +3885,7 @@ impl Kb {
                 if !s.spend(1 + self.sup[sub].len())? {
                     return Ok(None);
                 }
-                for &u in self.sup[sub].iter() {
+                for &u in self.core.sup[sub].iter() {
                     sub_of[u as usize].push(sub as u32);
                 }
             }
@@ -5827,7 +6005,7 @@ impl<'m> Search<'_, '_, 'm> {
             let atom = self.kb.data_atoms[a as usize];
             local.push(data_atom_with_prop(
                 atom,
-                self.kb.data_local[data_atom_prop(atom)],
+                self.kb.core.data_local[data_atom_prop(atom)],
             ));
         }
         let ranges_added = Cell::new(0usize);
@@ -8052,8 +8230,8 @@ impl<'m> Search<'_, '_, 'm> {
                     if start != u32::MAX {
                         if !self
                             .kb
-                            .index
-                            .get(&Con::AllNfa(start, f))
+                            .cons
+                            .lookup(&Con::AllNfa(start, f))
                             .is_some_and(|&cid| self.has(t, cid))
                         {
                             return Ok(false);
@@ -8073,8 +8251,8 @@ impl<'m> Search<'_, '_, 'm> {
                             if self.edge_dep(x, inv(r_sub)).is_some()
                                 && !self
                                     .kb
-                                    .index
-                                    .get(&Con::All(r_sub, f))
+                                    .cons
+                                    .lookup(&Con::All(r_sub, f))
                                     .is_some_and(|&cid| self.has(parent, cid))
                             {
                                 return Ok(false);
@@ -8094,8 +8272,8 @@ impl<'m> Search<'_, '_, 'm> {
                         if self.edge_dep(x, inv(s)).is_some()
                             && !self
                                 .kb
-                                .index
-                                .get(&Con::AllNfa(q2, f))
+                                .cons
+                                .lookup(&Con::AllNfa(q2, f))
                                 .is_some_and(|&cid| self.has(parent, cid))
                         {
                             return Ok(false);
@@ -12793,6 +12971,7 @@ pub(super) fn settle_par(
         && seed.len() >= 16
     {
         // Validate fragment eligibility and (if needed) ABox consistency once before fanning out.
+        let kb_charge;
         let Some(mut probe_kb) = Kb::read(module, s)? else {
             debug_assert_eq!(s.meter.mark(), mark);
             return Ok(None);
@@ -12827,10 +13006,14 @@ pub(super) fn settle_par(
                 return Ok(None);
             }
         }
-        probe_kb.mem.free(s);
-        debug_assert_eq!(s.meter.mark(), mark);
-
-        drop(probe_kb);
+        let workers = match probe_kb.workers(s) {
+            Ok(seed) => seed,
+            Err(e) => {
+                probe_kb.mem.free(s);
+                return Err(e);
+            }
+        };
+        kb_charge = Held::from_bytes(s.meter, s.meter.mark() - mark);
         let mut held = Held::new(s.meter);
         // Sort seed classes top-down (ancestors before descendants) across up to 3 waves
         // so later waves inherit all proved subsumptions, unsatisfiable ancestors, and
@@ -12871,9 +13054,7 @@ pub(super) fn settle_par(
             let n = pool.threads.min((wave_seed.len() / 4).max(1));
             let next_item = AtomicUsize::new(0);
             let (results, mut outputs) = pool.dispatch(n, work, s, |_, ws, budget| {
-                let Some(mut kb) = Kb::read(module, ws)? else {
-                    return Ok(None);
-                };
+                let mut kb = workers.worker(ws)?;
                 let result = rows_of_shard(
                     &mut kb,
                     wave_seed,
@@ -12949,6 +13130,8 @@ pub(super) fn settle_par(
             seen_label_hashes,
             held,
         ));
+        drop(probe_kb);
+        drop(kb_charge);
         let vec = out.into_vec();
         debug_assert_eq!(
             s.meter.mark(),
@@ -13745,7 +13928,7 @@ fn clone_candidates<'m>(
 #[allow(clippy::too_many_arguments)]
 fn full_of(
     kb: &mut Kb,
-    ontology: &[&K],
+    _ontology: &[&K],
     low: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
@@ -13875,11 +14058,10 @@ fn full_of(
         let ind_open_ref: &[Vec<u32>] = &ind_open;
         let named_map_ref: &[(usize, u32)] = &named_map;
         let node_of_ref: &[u32] = &node_of;
+        let workers = kb.workers(s)?;
         let next_ind = std::sync::atomic::AtomicUsize::new(0);
         let (step2_res, mut outputs) = pool.dispatch(n_threads, work, s, |_, ws, w_work| {
-            let Some(mut wkb) = Kb::read(ontology, ws)? else {
-                return Ok(None);
-            };
+            let mut wkb = workers.worker(ws)?;
             let mut w_out = OwnedAxioms {
                 meter: ws.meter,
                 axioms: Vec::new(),
@@ -14033,11 +14215,10 @@ fn full_of(
     {
         let n_threads = pool.threads.min(total_real / 8).max(2);
         let seed_labels: &[Box<[u32]>] = &cache_guard.cache.labels;
+        let workers = kb.workers(s)?;
         let next_cls = std::sync::atomic::AtomicUsize::new(0);
         let (results, mut outputs) = pool.dispatch(n_threads, work, s, |_, ws, budget| {
-            let Some(mut wkb) = Kb::read(ontology, ws)? else {
-                return Ok(None);
-            };
+            let mut wkb = workers.worker(ws)?;
             let result = full_of_classes(
                 &mut wkb,
                 low,
