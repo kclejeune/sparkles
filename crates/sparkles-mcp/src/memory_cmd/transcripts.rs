@@ -244,6 +244,7 @@ pub struct Run<'a> {
 /// The digests of every source of the principal's session graphs, by graph and source.
 fn session_digests(
     conn: &Conn,
+    branch: Option<&str>,
     prefix: &str,
 ) -> Result<HashMap<String, BTreeMap<String, String>>, CmdError> {
     let q = format!(
@@ -255,7 +256,7 @@ fn session_digests(
         vocab::PROV_INVALIDATED_AT,
     );
     let mut out: HashMap<String, BTreeMap<String, String>> = HashMap::new();
-    for r in conn.select(&q)?.rows {
+    for r in conn.select_branch(&q, branch)?.rows {
         if let (Some(g), Some(s), Some(d)) = (val(&r, "g"), val(&r, "src"), val(&r, "d")) {
             out.entry(g).or_default().insert(s, d);
         }
@@ -309,7 +310,7 @@ pub fn sync(run: &Run, cache: &mut Cache) -> Result<Vec<FileReport>, CmdError> {
             parent: None,
         });
     }
-    let digests = session_digests(run.conn, &run.sync.prefix)?;
+    let digests = session_digests(run.conn, run.sync.branch.as_deref(), &run.sync.prefix)?;
     let mut reports = Vec::new();
     let mut budget = run.opts.max_bytes;
     let project_key = run.project.redacted_key(run.policy);
@@ -639,6 +640,23 @@ fn session_facts(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn transcript_digests_read_the_selected_branch() {
+        let app = axum::Router::new().route(
+            "/ds/sparql",
+            axum::routing::post(|uri: axum::http::Uri| async move {
+                assert_eq!(uri.query(), Some("branch=review"));
+                axum::Json(serde_json::json!({"results":{"bindings":[]}}))
+            }),
+        );
+        let conn = Conn::with_router("ds", app);
+        assert!(
+            session_digests(&conn, Some("review"), "urn:base/")
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn durations() {

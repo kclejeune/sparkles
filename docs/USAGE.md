@@ -4978,7 +4978,10 @@ The server can extract instead, when it has a model for the `extract` role (see
 `imports.extract: "server"` in the memory settings, or `sync --extract server` for one
 run, each sync starts a server extraction for every new, edited or renamed memory file
 that needs one, and lists the tasks under `extractions` in its output. The facts land in
-the file's own graph on `main`, unreviewed. With `--loc` the sync waits for each
+the file's own graph on `main`, unreviewed. On another branch, `import` and
+`sync` reject server extraction before writing any files. Passing `--extract none`
+or `--extract agent` overrides the dataset setting. Each branch has its own
+sync cache and lock. With `--loc` the sync waits for each
 extraction. Against a server it reports the task ids, which
 `GET /$/ingest/{ds}/{task}` follows.
 

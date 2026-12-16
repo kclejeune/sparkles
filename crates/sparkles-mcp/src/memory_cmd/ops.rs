@@ -924,10 +924,10 @@ fn project_of(dir: Option<&Path>) -> Result<Project, CmdError> {
     Ok(Project::of(&sparkles_memory_import::project::absolute(&d)))
 }
 
-fn state_paths(conn: &Conn, principal: &str) -> (PathBuf, String) {
+fn state_paths(conn: &Conn, principal: &str, branch: &str) -> (PathBuf, String) {
     (
         sync::state_dir(),
-        sync::state_key(&conn.label(), &conn.dataset, principal),
+        sync::state_key(&conn.label(), &conn.dataset, principal, branch),
     )
 }
 
@@ -957,6 +957,23 @@ fn import(
     let project = project_of(flags.project.as_deref())?;
     let conn = env.connect()?;
     let (ctx, settings) = context(&conn)?;
+    let branch = env
+        .common
+        .branch
+        .as_deref()
+        .unwrap_or(sparkles::branch::MAIN);
+    let extract = flags
+        .extract
+        .as_deref()
+        .or_else(|| settings["imports"]["extract"].as_str())
+        .unwrap_or("agent");
+    // Memory-mode extraction always writes to main. Refuse before even a
+    // partial import, whether the mode came from flags or dataset settings.
+    if branch != sparkles::branch::MAIN && extract == "server" {
+        return Err(CmdError::usage(
+            "server extraction requires the main branch. Use --extract agent or --extract none on another branch",
+        ));
+    }
     let policy = redaction_policy(env, &settings, &flags)?;
     let roots = env.roots();
     let mut notes: Vec<String> = Vec::new();
@@ -997,7 +1014,7 @@ fn import(
         ctx.base,
         sparkles_memory_import::ids::segment(&ctx.principal)
     );
-    let (dir, key) = state_paths(&conn, &ctx.principal);
+    let (dir, key) = state_paths(&conn, &ctx.principal, branch);
     let cache_path = dir.join(format!("{key}.json"));
     // a sync takes the lock; a held lock asks its holder for one more run
     let lock = if incremental && !flags.dry_run {
@@ -1114,12 +1131,6 @@ fn import(
         }
     }
     drop(lock);
-    let extract = flags.extract.clone().unwrap_or_else(|| {
-        settings["imports"]["extract"]
-            .as_str()
-            .unwrap_or("agent")
-            .to_string()
-    });
     let extractions = if extract == "server" && !flags.dry_run {
         server_extraction(&conn, &ctx.base, &reports, &mut notes)
     } else {
@@ -1131,11 +1142,6 @@ fn import(
         .filter(|r| !matches!(r.status.as_str(), "unchanged" | "skipped"))
         .count();
     let target = conn.label();
-    let branch = env
-        .common
-        .branch
-        .as_deref()
-        .unwrap_or(sparkles::branch::MAIN);
     let out = json!({
         "target": target,
         "branch": branch,
@@ -1995,7 +2001,7 @@ fn status(env: &Env, project: Option<PathBuf>, harness: Option<String>) -> Resul
             }
         }
     }
-    let (dir, key) = state_paths(&conn, &ctx.principal);
+    let (dir, key) = state_paths(&conn, &ctx.principal, sparkles::branch::MAIN);
     let cache = Cache::load(&dir.join(format!("{key}.json")))?;
     let out = json!({
         "dataset": conn.dataset,
@@ -2525,7 +2531,7 @@ fn forget(
             return Ok(0);
         }
     }
-    let (dir, key) = state_paths(&conn, &principal_of(&conn)?);
+    let (dir, key) = state_paths(&conn, &principal_of(&conn)?, sparkles::branch::MAIN);
     let cp = dir.join(format!("{key}.json"));
     let mut cache = Cache::load(&cp)?;
     let mut deleted = Vec::new();

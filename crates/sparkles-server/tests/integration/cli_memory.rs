@@ -2687,3 +2687,105 @@ impl JsonValue for reqwest::blocking::Response {
         serde_json::from_slice(&self.bytes().unwrap()).unwrap()
     }
 }
+
+#[test]
+fn memory_loc_sync_isolates_branches_and_checks_extraction_before_writing() {
+    let f = Fixture::new();
+    let db = f.dir.path().join("db");
+    let cli = |args: &[&str]| {
+        f.cmd()
+            .current_dir(f.dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:b> 1 }",
+        ][..],
+        &["memory", "--loc", "db", "init"],
+        &["branch", "create", "--loc", "db", "review"],
+    ] {
+        let out = cli(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+    }
+
+    let memory = |command: &str, branch: &str, extra: &[&str], code: i32| {
+        let mut args = vec![
+            "memory",
+            "--loc",
+            "db",
+            "--json",
+            "--branch",
+            branch,
+            command,
+            "claude-code",
+            "--project",
+            "work/shop",
+        ];
+        args.extend_from_slice(extra);
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let main = memory("sync", "main", &[], 0);
+    let source = report(&main, "staging-db.md");
+    assert_eq!(source["status"], "new");
+    let graph = source["graph"].as_str().unwrap();
+    let on_review = || {
+        let ask = format!("ASK {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}");
+        let out = cli(&[
+            "query",
+            "--loc",
+            "db",
+            "--branch",
+            "review",
+            "--results",
+            "json",
+            &ask,
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["boolean"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!on_review());
+    let refused = memory("import", "review", &["--extract", "server"], 2);
+    assert!(
+        refused["error"].as_str().unwrap().contains("main branch"),
+        "{refused}"
+    );
+    assert!(!on_review());
+
+    let settings = db.join("memory.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    config["imports"]["extract"] = json!("server");
+    std::fs::write(&settings, config.to_string()).unwrap();
+    let refused = memory("sync", "review", &[], 2);
+    assert!(
+        refused["error"].as_str().unwrap().contains("main branch"),
+        "{refused}"
+    );
+    assert!(!on_review());
+
+    let review = memory("sync", "review", &["--extract", "none"], 0);
+    assert_eq!(review["branch"], "review");
+    assert_eq!(
+        report(&review, "staging-db.md")["status"],
+        "new",
+        "{review}"
+    );
+    assert!(on_review());
+    let again = memory("sync", "main", &["--extract", "agent"], 0);
+    assert_eq!(report(&again, "staging-db.md")["status"], "unchanged");
+    let caches = std::fs::read_dir(f.state().join("sparkles/memory"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(caches, 2);
+}

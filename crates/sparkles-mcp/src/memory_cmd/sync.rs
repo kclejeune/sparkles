@@ -201,9 +201,16 @@ pub fn state_dir() -> PathBuf {
     base.join("sparkles").join("memory")
 }
 
-/// The file stem of the state of one server, dataset and principal.
-pub fn state_key(label: &str, dataset: &str, principal: &str) -> String {
-    let h = Sha256::digest(format!("{label}\0{dataset}\0{principal}").as_bytes());
+/// The cache, lock and queued rerun share one branch-specific identity.
+pub fn state_key(label: &str, dataset: &str, principal: &str, branch: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(format!("{label}\0{dataset}\0{principal}"));
+    // Preserve the existing main cache and coordinate with older main syncs.
+    if branch != sparkles::branch::MAIN {
+        hash.update([0]);
+        hash.update(branch);
+    }
+    let h = hash.finalize();
     h.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
