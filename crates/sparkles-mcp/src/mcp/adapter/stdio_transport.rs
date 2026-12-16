@@ -9,6 +9,8 @@ use super::stdio_commit::{
 use super::stdio_writer::{StdioWriterGuard, StdioWriterHandle};
 #[cfg(unix)]
 use super::unix_stdout;
+use crate::mcp::admission::{RequestLimits, overloaded};
+use crate::mcp::input::{Frame, InputFrame};
 use crate::mcp::retained::ResponseSlot;
 use crate::mcp::{McpServer, STDIO_EOF_DRAIN_TIMEOUT};
 use rmcp::model::{
@@ -24,7 +26,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 #[cfg(any(test, feature = "failpoints", not(unix)))]
 use tokio::io::AsyncWrite;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, BufReader};
+
+fn error_frame(id: Option<RequestId>, error: McpError) -> axum::body::Bytes {
+    let mut buf = serde_json::to_vec(&ServerJsonRpcMessage::error(error, id))
+        .expect("a JSON-RPC error with JSON data serializes");
+    buf.push(b'\n');
+    buf.into()
+}
 
 fn should_ignore_stdio_notification(json_value: &Value) -> bool {
     if json_value.get("id").is_some() {
@@ -87,8 +96,13 @@ pub(super) struct CreditedStdioTransport<R> {
     session_id: u64,
     input: Arc<tokio::sync::Mutex<BufReader<R>>>,
     writer: StdioWriterHandle,
-    line_buf: Vec<u8>,
+    frame: InputFrame,
+    limits: RequestLimits,
+    input_error: Arc<parking_lot::Mutex<Option<std::io::Error>>>,
+    eof: bool,
+    initializing: Arc<AtomicBool>,
     pending_error: Option<axum::body::Bytes>,
+    error_deadline: Option<tokio::time::Instant>,
     pub(super) pending_request: Option<PendingIncomingRequest>,
     pub(super) pending: HashMap<RequestId, ResponseSlot>,
     closed: Arc<AtomicBool>,
@@ -101,7 +115,9 @@ impl<R> Drop for CreditedStdioTransport<R> {
         for (_, slot) in self.pending.drain() {
             slot.close();
         }
-        self.writer.cancel_session_staged(self.session_id);
+        if !self.eof {
+            self.writer.cancel_session_staged(self.session_id);
+        }
     }
 }
 
@@ -109,18 +125,40 @@ impl<R> CreditedStdioTransport<R>
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
+    #[cfg(test)]
     pub(super) fn new(
         session_id: u64,
         input: Arc<tokio::sync::Mutex<BufReader<R>>>,
         writer: StdioWriterHandle,
         max_timeout_secs: f64,
     ) -> Self {
+        Self::with_limits(
+            session_id,
+            input,
+            writer,
+            max_timeout_secs,
+            crate::mcp::DEFAULT_MAX_CONCURRENT,
+        )
+    }
+
+    fn with_limits(
+        session_id: u64,
+        input: Arc<tokio::sync::Mutex<BufReader<R>>>,
+        writer: StdioWriterHandle,
+        max_timeout_secs: f64,
+        max_concurrent: usize,
+    ) -> Self {
         Self {
             session_id,
             input,
             writer,
-            line_buf: Vec::new(),
+            frame: InputFrame::default(),
+            limits: RequestLimits::new(max_concurrent),
+            input_error: Arc::default(),
+            eof: false,
+            initializing: Arc::default(),
             pending_error: None,
+            error_deadline: None,
             pending_request: None,
             pending: HashMap::new(),
             closed: Arc::new(AtomicBool::new(false)),
@@ -144,10 +182,10 @@ where
             ServerJsonRpcMessage::Error(err) => err.id.clone(),
             _ => None,
         };
-        let (staged, cancel_hook) = request_id
+        let slot = request_id.as_ref().and_then(|id| self.pending.remove(id));
+        let (staged, cancel_hook) = slot
             .as_ref()
-            .and_then(|id| self.pending.remove(id))
-            .map_or((None, None), |slot| slot.take_with_cancel_hook());
+            .map_or((None, None), ResponseSlot::take_with_cancel_hook);
         let closed = self.closed.load(Ordering::Relaxed);
         if closed {
             drop(staged);
@@ -177,8 +215,27 @@ where
         let rx = self
             .writer
             .enqueue_with_ack(self.session_id, request_id, payload, cancel_hook);
+        // During negotiation rmcp waits on send inline, so a stalled peer
+        // could otherwise prevent the very next read from observing EOF.
+        let startup = self
+            .initializing
+            .load(Ordering::Relaxed)
+            .then(|| self.input_error.clone());
         futures_util::future::Either::Right(async move {
-            rx.await.unwrap_or_else(|_| {
+            // Queued and active frames still count against the transport limit.
+            let _slot = slot;
+            let result = if let Some(error) = startup {
+                tokio::time::timeout(STDIO_EOF_DRAIN_TIMEOUT, rx)
+                    .await
+                    .map_err(|_| {
+                        *error.lock() =
+                            Some(std::io::Error::other("MCP initialization reply timed out"));
+                        std::io::ErrorKind::TimedOut
+                    })?
+            } else {
+                rx.await
+            };
+            result.unwrap_or_else(|_| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
                     "Transport is closed",
@@ -194,12 +251,24 @@ where
                     .writer
                     .try_enqueue_raw_error(self.session_id, err_bytes)
                 {
-                    EnqueueRaw::Queued => {}
+                    EnqueueRaw::Queued => self.error_deadline = None,
                     EnqueueRaw::Closed => return None,
                     EnqueueRaw::Full(err_bytes) => {
                         let needed = err_bytes.len();
                         self.pending_error = Some(err_bytes);
-                        if !self.writer.wait_for_raw_error_space(needed).await {
+                        let deadline = *self.error_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + STDIO_EOF_DRAIN_TIMEOUT
+                        });
+                        if !matches!(
+                            tokio::time::timeout_at(
+                                deadline,
+                                self.writer.wait_for_raw_error_space(needed)
+                            )
+                            .await,
+                            Ok(true)
+                        ) {
+                            *self.input_error.lock() =
+                                Some(std::io::Error::other("MCP stdio error queue stalled"));
                             return None;
                         }
                         continue;
@@ -247,40 +316,49 @@ where
                     .expect("pending_request preserved across await")
                     .msg;
                 if duplicate {
-                    let err_msg = ServerJsonRpcMessage::error(
-                        McpError::invalid_request("duplicate in-flight request id", None),
+                    self.pending_error = Some(error_frame(
                         Some(req_id),
-                    );
-                    if let Ok(mut buf) = serde_json::to_vec(&err_msg) {
-                        buf.push(b'\n');
-                        self.pending_error = Some(axum::body::Bytes::from(buf));
-                    }
+                        McpError::invalid_request("duplicate in-flight request id", None),
+                    ));
                     continue;
                 }
                 if let ClientJsonRpcMessage::Request(req) = &mut msg {
-                    let slot = ResponseSlot::open();
+                    let Some(slot) = self.limits.admit(req.request.method()) else {
+                        self.pending_error = Some(error_frame(Some(req_id), overloaded()));
+                        continue;
+                    };
                     req.request.extensions_mut().insert(slot.clone());
                     self.pending.insert(req.id.clone(), slot);
                 }
                 return Some(msg);
             }
-            {
+            let raw = {
                 let mut reader = self.input.lock().await;
-                match reader.read_until(b'\n', &mut self.line_buf).await {
-                    Ok(0) => return None,
-                    Ok(_) => {}
+                match self.frame.read(&mut *reader).await {
+                    Ok(Some(Frame::Message(bytes))) => bytes,
+                    Ok(None) => {
+                        self.eof = true;
+                        return None;
+                    }
+                    Ok(Some(Frame::Oversize)) => {
+                        self.eof = true;
+                        *self.input_error.lock() = Some(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "MCP stdin frame exceeds 4 MiB",
+                        ));
+                        return None;
+                    }
                     Err(e) => {
-                        tracing::error!(target: "sparkles::mcp::adapter", "Error reading from MCP stdio stream: {e}");
+                        self.eof = true;
+                        *self.input_error.lock() = Some(e);
                         return None;
                     }
                 }
-            }
+            };
             let parsed = {
-                let raw = self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf);
-                let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let raw = raw.as_slice();
                 let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
                 if raw.is_empty() {
-                    self.line_buf.clear();
                     continue;
                 }
                 match serde_json::from_slice::<ClientJsonRpcMessage>(raw) {
@@ -296,7 +374,6 @@ where
                     }
                 }
             };
-            self.line_buf.clear();
             match parsed {
                 Ok(Some(msg)) => {
                     match &msg {
@@ -329,14 +406,13 @@ where
                     }
                     serde_json::error::Category::Data | serde_json::error::Category::Io => {
                         tracing::debug!(target: "sparkles::mcp::adapter", "Protocol error on incoming MCP message: {e}");
-                        let err_msg = ServerJsonRpcMessage::error(
+                        let id = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| {
+                            serde_json::from_value::<RequestId>(v.get("id")?.clone()).ok()
+                        });
+                        self.pending_error = Some(error_frame(
+                            id,
                             McpError::invalid_request("Invalid request", None),
-                            None,
-                        );
-                        if let Ok(mut buf) = serde_json::to_vec(&err_msg) {
-                            buf.push(b'\n');
-                            self.pending_error = Some(axum::body::Bytes::from(buf));
-                        }
+                        ));
                     }
                 },
             }
@@ -346,10 +422,29 @@ where
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.closed.store(true, Ordering::Relaxed);
         self.pending_request = None;
-        for (_, slot) in self.pending.drain() {
+        // rmcp drains handler responses for five seconds on EOF before close.
+        // Only IDs still waiting on a handler need a synthetic terminal frame.
+        for (id, slot) in self.pending.drain() {
             slot.close();
+            if self.eof {
+                let frame = error_frame(
+                    Some(id.clone()),
+                    McpError::internal_error(
+                        "MCP input closed before the call finished",
+                        Some(serde_json::json!({"commitState": "unknown"})),
+                    ),
+                );
+                drop(self.writer.enqueue_with_ack(
+                    self.session_id,
+                    Some(id),
+                    StdioWritePayload::Raw(frame),
+                    None,
+                ));
+            }
         }
-        self.writer.cancel_session_staged(self.session_id);
+        if !self.eof {
+            self.writer.cancel_session_staged(self.session_id);
+        }
         Ok(())
     }
 }
@@ -382,25 +477,34 @@ where
     let mut session_id = 0u64;
     loop {
         session_id = session_id.wrapping_add(1);
-        let transport = CreditedStdioTransport::new(
+        let transport = CreditedStdioTransport::with_limits(
             session_id,
             input.clone(),
             writer.clone(),
             max_timeout_secs,
+            adapter.server.cfg().max_concurrent,
         );
+        let initializing = transport.initializing.clone();
+        initializing.store(true, Ordering::Relaxed);
+        let input_error = transport.input_error.clone();
         match adapter.clone().serve(transport).await {
             Ok(running) => {
+                initializing.store(false, Ordering::Relaxed);
                 let reason = running.waiting().await?;
                 tracing::debug!(target: "sparkles::mcp::adapter", "MCP session ended: {reason:?}");
-                writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
-                return Ok(());
             }
-            Err(ServerInitializeError::ConnectionClosed(_)) => {
-                writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
-                return Ok(());
+            Err(ServerInitializeError::ConnectionClosed(_)) => {}
+            Err(e) if input_error.lock().is_none() => {
+                tracing::warn!(target: "sparkles::mcp::adapter", "MCP: {e}");
+                continue;
             }
-            Err(e) => tracing::warn!(target: "sparkles::mcp::adapter", "MCP: {e}"),
+            Err(_) => {}
         }
+        writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        if let Some(error) = input_error.lock().take() {
+            return Err(error.into());
+        }
+        return Ok(());
     }
 }
 

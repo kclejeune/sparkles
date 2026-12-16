@@ -1,50 +1,6 @@
-use super::{MAX_BODY_BYTES, MAX_RESPONSE_BYTES};
+use super::MAX_RESPONSE_BYTES;
 use serde_json::Value;
 use std::io::{self, Write};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
-
-pub(super) enum Frame {
-    Message(Vec<u8>),
-    Oversize,
-}
-
-/// Partial input lives across select polls. Once a line crosses the limit, the
-/// caller closes intake without waiting for another byte or parsing a prefix.
-#[derive(Default)]
-pub(super) struct InputFrame {
-    bytes: Vec<u8>,
-}
-
-impl InputFrame {
-    pub(super) async fn read(
-        &mut self,
-        reader: &mut (impl AsyncBufRead + Unpin),
-    ) -> std::io::Result<Option<Frame>> {
-        loop {
-            let chunk = reader.fill_buf().await?;
-            let newline = chunk.iter().position(|&byte| byte == b'\n');
-            let len = newline.unwrap_or(chunk.len());
-            let last = chunk[..len].last().or_else(|| self.bytes.last());
-            let limit = MAX_BODY_BYTES + usize::from(last == Some(&b'\r'));
-            if self.bytes.len() + len > limit {
-                return Ok(Some(Frame::Oversize));
-            }
-            self.bytes.extend_from_slice(&chunk[..len]);
-            reader.consume(len + usize::from(newline.is_some()));
-            if newline.is_some() || len == 0 {
-                if newline.is_none() && self.bytes.is_empty() {
-                    return Ok(None);
-                }
-                let mut bytes = std::mem::take(&mut self.bytes);
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-                return Ok(Some(Frame::Message(bytes)));
-            }
-            tokio::task::consume_budget().await;
-        }
-    }
-}
 
 /// SSE is framed in bytes so an HTTP chunk boundary can split a UTF-8 code point
 /// or CRLF without changing the message.
@@ -53,6 +9,7 @@ pub(super) struct EventFrames {
     line: Vec<u8>,
     data: Vec<u8>,
     skip_lf: bool,
+    started: bool,
 }
 
 impl EventFrames {
@@ -64,7 +21,8 @@ impl EventFrames {
             }
             let end = chunk.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
             let len = end.unwrap_or(chunk.len());
-            if self.line.len() + len > MAX_RESPONSE_BYTES + b"data: ".len() {
+            let bom_allowance = if self.started { 0 } else { 3 };
+            if self.line.len() + len > MAX_RESPONSE_BYTES + b"data: ".len() + bom_allowance {
                 return Err("upstream SSE line exceeds the bridge frame limit");
             }
             self.line.extend_from_slice(&chunk[..len]);
@@ -74,6 +32,15 @@ impl EventFrames {
             };
             self.skip_lf = chunk[end] == b'\r';
             *chunk = &chunk[end + 1..];
+            if !self.started {
+                self.started = true;
+                if self.line.starts_with(b"\xef\xbb\xbf") {
+                    self.line.drain(..3);
+                }
+                if self.line.len() > MAX_RESPONSE_BYTES + b"data: ".len() {
+                    return Err("upstream SSE line exceeds the bridge frame limit");
+                }
+            }
             if self.line.is_empty() {
                 // Sparkles can prime the stream with an empty data event.
                 if self.data.iter().all(u8::is_ascii_whitespace) {

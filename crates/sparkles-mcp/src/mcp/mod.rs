@@ -10,6 +10,7 @@
 //! off unless allowed, and the default tool set cannot write.
 
 pub mod adapter;
+mod admission;
 mod algo;
 pub mod ask;
 pub mod branches;
@@ -27,6 +28,7 @@ pub mod explain;
 mod format;
 #[cfg(feature = "graphql")]
 mod graphql;
+mod input;
 #[cfg(feature = "fmt")]
 mod lint;
 #[cfg(feature = "graphql")]
@@ -852,7 +854,7 @@ pub fn run_with_hooks(
                     (name, p)
                 }
             };
-            if !path.is_dir() {
+            if !path.join("CURRENT").is_file() {
                 bail!("--loc {l}: {} is not a database directory", path.display());
             }
             st.attach(&name, DbType::Persistent, Some(&path))?;

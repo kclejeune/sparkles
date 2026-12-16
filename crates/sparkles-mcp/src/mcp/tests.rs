@@ -2913,3 +2913,66 @@ async fn existing_server_and_adapter_reflect_late_assist_hooks() {
     let after_ds = c.structured("list_datasets", json!({})).await;
     assert_eq!(after_ds["datasets"][0]["ask"], json!(true), "{after_ds}");
 }
+
+#[tokio::test]
+async fn stdio_rejects_oversize_input_before_a_newline() {
+    let (mut client, input) = tokio::io::duplex(8192);
+    let server = tokio::spawn(adapter::serve(
+        Adapter::new(fixture_server()),
+        input,
+        tokio::io::sink(),
+    ));
+    let mut line = br#"{"jsonrpc":"2.0","id":123,"method":"ping"}"#.to_vec();
+    line.resize(http::MAX_BODY_BYTES + 1, b' ');
+    client.write_all(&line).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("4 MiB"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stdio_eof_reports_an_unfinished_write_by_id() {
+    let cfg = McpConfig {
+        max_concurrent: 1,
+        allow_update: true,
+        ..Default::default()
+    };
+    let mut st = AppState::standalone(StoreOptions::default(), cfg.max_timeout);
+    st.read_only = false;
+    st.attach("t", DbType::Mem, None).unwrap();
+    let server = McpServer::new(Arc::new(st), cfg);
+    let _busy = server.shared.slots.clone().acquire_owned().await.unwrap();
+    let mut c = Client::start(server);
+    c.send(
+        json!({"jsonrpc":"2.0","id":"write","method":"tools/call","params":{
+            "_meta":m(), "name":"sparql_update",
+            "arguments":{"update":"INSERT DATA { <urn:s> <urn:p> 1 }"}
+        }}),
+    )
+    .await;
+    c.w.shutdown().await.unwrap();
+    let reply = c
+        .recv_within(STDIO_EOF_DRAIN_TIMEOUT + Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(reply["id"], "write");
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+    assert_eq!(reply["error"]["data"]["commitState"], "unknown");
+    assert!(c.r.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stdio_does_not_wait_forever_for_a_pre_init_reply() {
+    let (_reader, output) = tokio::io::duplex(1);
+    let input = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let result = tokio::time::timeout(
+        STDIO_EOF_DRAIN_TIMEOUT * 2 + Duration::from_secs(1),
+        adapter::serve(Adapter::new(fixture_server()), &input[..], output),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("timed out"));
+}

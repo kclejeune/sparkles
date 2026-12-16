@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::http::MAX_BODY_BYTES;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -170,6 +171,8 @@ async fn piped_eof_drains_calls_and_silent_acknowledgements() {
                     release.cancelled().await;
                     if msg["method"] == "ping" {
                         Json(result(&msg["id"])).into_response()
+                    } else if msg.get("method").is_some() {
+                        StatusCode::NO_CONTENT.into_response()
                     } else {
                         StatusCode::ACCEPTED.into_response()
                     }
@@ -215,6 +218,7 @@ async fn json_requires_a_matching_terminal_reply() {
                 "non-rpc" => Json(json!({"status":"ok"})).into_response(),
                 "wrong-id" => Json(result(&json!("someone-else"))).into_response(),
                 "wrong-version" => Json(json!({"jsonrpc":"1.0", "id":msg["id"], "result":{}})).into_response(),
+                "bad-error" => Json(json!({"jsonrpc":"2.0", "id":msg["id"], "error":{"code":"invalid","message":"bad"}})).into_response(),
                 "both" => Json(json!({"jsonrpc":"2.0", "id":msg["id"], "result":{}, "error":{"code":5,"message":"bad"}})).into_response(),
                 "oversized" => vec![b' '; MAX_RESPONSE_BYTES + 1].into_response(),
                 "login" => (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
@@ -235,6 +239,7 @@ async fn json_requires_a_matching_terminal_reply() {
         ("wrong-id", "no valid JSON-RPC"),
         ("wrong-version", "no valid JSON-RPC"),
         ("both", "no valid JSON-RPC"),
+        ("bad-error", "no valid JSON-RPC"),
         ("oversized", "frame limit"),
         ("login", "sparkles auth login"),
     ] {
@@ -362,7 +367,7 @@ async fn sse_forwards_messages_then_stops_after_its_own_terminal_reply() {
 #[test]
 fn sse_frames_preserve_split_utf8_and_bound_lines_and_events() {
     let mut frame = EventFrames::default();
-    let data = "data: {\"name\":\r\ndata: \"é\"}\r\n\r\n";
+    let data = "\u{feff}data: {\"name\":\r\ndata: \"é\"}\r\n\r\n";
     let mut replies = Vec::new();
     for byte in data.as_bytes() {
         if let Some(reply) = frame.next(&mut std::slice::from_ref(byte)).unwrap() {

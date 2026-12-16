@@ -27,6 +27,7 @@
 //! Each tool call then runs as the request's principal (`adapter.rs`).
 
 use super::adapter::{Adapter, Transport};
+use super::admission::{RequestLimits, overloaded};
 use super::retained::{Framing, ResponseSlot, SlotGuard};
 use super::session::{CreditedSessionManager, CreditedSseBody, HTTP_SSE_SLOT};
 use super::{DEFAULT_MAX_CONCURRENT, McpConfig, McpServer};
@@ -245,6 +246,7 @@ pub struct HeldShare(#[allow(dead_code)] Arc<crate::ratelimit::Held>);
 pub struct GrantShare(pub Arc<sparkles::sparql::pool::PoolGrant>);
 
 struct Endpoint {
+    limits: RequestLimits,
     state: Arc<AppState>,
     server: McpServer,
     service: StreamableHttpService<Adapter, CreditedSessionManager>,
@@ -255,6 +257,29 @@ struct Endpoint {
     owners: Mutex<HashMap<String, String>>,
     max_sessions: usize,
     require_auth: bool,
+}
+
+/// Notifications and client replies can unblock work and need no request slot.
+fn admit_request(
+    limits: &RequestLimits,
+    message: &Value,
+    extensions: &mut axum::http::Extensions,
+) -> Option<Response> {
+    let method = message["method"].as_str()?;
+    let id = message
+        .get("id")
+        .filter(|id| id.is_string() || id.is_i64())?;
+    if let Some(slot) = limits.admit(method) {
+        extensions.insert(slot);
+        return None;
+    }
+    Some(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": overloaded()})),
+        )
+            .into_response(),
+    )
 }
 
 fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
@@ -318,6 +343,7 @@ fn route_inner(
     let sse_keep_alive = config.sse_keep_alive;
     let service = StreamableHttpService::new(move || Ok(adapter.clone()), sessions.clone(), config);
     let ep = Arc::new(Endpoint {
+        limits: RequestLimits::new(conf.cfg.max_concurrent),
         state: state.clone(),
         server,
         service,
@@ -500,6 +526,10 @@ impl Endpoint {
         {
             return r;
         }
+        // Admit before waiting for rate or query memory permits.
+        if let Some(response) = admit_request(&self.limits, &message, &mut parts.extensions) {
+            return response;
+        }
         let req = Request::from_parts(parts, Body::from(bytes));
         // a tool call or resource read runs queries, so it waits for the memory pool as
         // a query or update request does, inside the rate limiter's caps
@@ -681,9 +711,11 @@ impl Endpoint {
         // inside the rate limiter's scope: the tool keeps the permits while it works
         req.extensions_mut()
             .insert(HeldShare(Arc::new(crate::ratelimit::hold())));
-        let slot = ResponseSlot::open();
+        let slot = req
+            .extensions_mut()
+            .get_or_insert_with(ResponseSlot::open)
+            .clone();
         let mut slot_guard = SlotGuard::new(slot.clone());
-        req.extensions_mut().insert(slot.clone());
         // rmcp reads the Host even with its own check off; the server's check ran
         // already, and a request may come without one (HTTP/1.0, some proxies)
         if !req.headers().contains_key(header::HOST) && req.uri().authority().is_none() {
@@ -736,6 +768,36 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_http_window_refuses_by_id_but_allows_control_messages() {
+        let limits = RequestLimits::new(1);
+        let held: Vec<_> = (0..crate::mcp::admission::MIN_REQUEST_SLOTS)
+            .map(|_| limits.admit("tools/call").unwrap())
+            .collect();
+        let mut extensions = axum::http::Extensions::new();
+        let request = json!({"jsonrpc":"2.0","id":"busy","method":"tools/call"});
+        let response = admit_request(&limits, &request, &mut extensions).unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["id"], "busy");
+        assert_eq!(error["error"]["data"]["commitState"], "not_started");
+        for message in [
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled"}),
+            json!({"jsonrpc":"2.0","id":42,"result":{}}),
+        ] {
+            assert!(admit_request(&limits, &message, &mut extensions).is_none());
+            assert!(extensions.is_empty());
+        }
+        let cancel = json!({"jsonrpc":"2.0","method":"tasks/cancel","id":43});
+        assert!(admit_request(&limits, &cancel, &mut extensions).is_none());
+        assert!(extensions.get::<ResponseSlot>().is_some());
+        drop(held);
+        assert!(admit_request(&limits, &request, &mut extensions).is_none());
+    }
 
     #[test]
     fn charges() {

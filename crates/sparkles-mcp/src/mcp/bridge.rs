@@ -14,12 +14,12 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-use super::http::MAX_BODY_BYTES;
+use super::input::{Frame, InputFrame};
 use super::{DEFAULT_MAX_CONCURRENT, STDIO_EOF_DRAIN_TIMEOUT};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use framing::{EventFrames, Frame, InputFrame};
+use framing::EventFrames;
 use output::Output;
 use parking_lot::Mutex;
 use rmcp::model::SubscriptionFilter;

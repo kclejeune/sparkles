@@ -13175,7 +13175,20 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--token TOKEN` | | With `--url`: the API token to send, instead of `SPARKLES_TOKEN` or the saved login. |
 | `--insecure-http` | off | With `--url`: allows plain `http` to a host other than localhost. |
 
-The process exits 0 when stdin closes and 1 on a startup error. Logs go to stderr.
+Local stdio accepts up to 4 MiB per input line, excluding the line ending. An
+oversized line stops input immediately. At end of input the server allows five
+seconds for outstanding calls and up to five more seconds to flush stdout. A call
+still waiting for a result receives an error with its request ID and
+`commitState: unknown` if stdout remains writable. Check the database before
+retrying a write. The process exits 0 on normal EOF and 1 on startup or input
+errors. Logs go to stderr.
+
+Local stdio and the HTTP endpoint each admit up to 64 ordinary requests at once,
+or the configured concurrency limit if higher. They reserve separate capacity for
+64 subscription listeners and one `tasks/cancel` request. Notifications and client
+replies need no request slot. A request refused at this limit receives JSON-RPC
+error `-32000` with its ID and `commitState: not_started`. HTTP returns status 503.
+The [bridge to a server](#bridge-to-a-server) has its own limits.
 
 #### Schema reports from statistics
 

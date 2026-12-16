@@ -3304,3 +3304,68 @@ fn stdio_blocked_offloaded_newline_write_allows_bounded_eof_teardown() {
         drop(pipe_r_blocker.lock().take());
     }
 }
+
+#[tokio::test]
+async fn stdio_full_window_keeps_cancellation_available_and_counts_queued_replies() {
+    use crate::mcp::admission::MIN_REQUEST_SLOTS;
+    use std::fmt::Write;
+
+    let mut input = String::new();
+    for id in 0..=MIN_REQUEST_SLOTS {
+        writeln!(input, r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#).unwrap();
+    }
+    input.push_str(concat!(
+        r#"{"jsonrpc":"2.0","id":"cancel","method":"tasks/cancel","params":{"taskId":"task"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":"next","method":"ping"}"#,
+    ));
+    let (mut reader, writer) = tokio::io::duplex(1);
+    let (handle, task) = StdioWriterHandle::spawn(writer);
+    let mut transport = CreditedStdioTransport::new(
+        1,
+        Arc::new(tokio::sync::Mutex::new(BufReader::new(
+            std::io::Cursor::new(input.into_bytes()),
+        ))),
+        handle.clone(),
+        30.0,
+    );
+    for _ in 0..MIN_REQUEST_SLOTS {
+        assert!(matches!(
+            transport.receive().await,
+            Some(ClientJsonRpcMessage::Request(_))
+        ));
+    }
+    let reply = transport.send(ServerJsonRpcMessage::error(
+        McpError::internal_error("test", None),
+        Some(RequestId::Number(0)),
+    ));
+    let Some(ClientJsonRpcMessage::Request(cancel)) = transport.receive().await else {
+        panic!()
+    };
+    assert_eq!(cancel.request.method(), "tasks/cancel");
+    drop(cancel);
+    assert!(matches!(
+        transport.receive().await,
+        Some(ClientJsonRpcMessage::Notification(_))
+    ));
+    assert!(!transport.pending.contains_key(&RequestId::Number(1)));
+    let Some(ClientJsonRpcMessage::Request(next)) = transport.receive().await else {
+        panic!()
+    };
+    assert_eq!(next.id.to_string(), "next");
+    handle.begin_drain();
+    let mut bytes = String::new();
+    reader.read_to_string(&mut bytes).await.unwrap();
+    reply.await.unwrap();
+    task.await.unwrap();
+    let messages: Vec<Value> = bytes
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["id"], MIN_REQUEST_SLOTS);
+    assert_eq!(messages[1]["error"]["code"], -32000);
+    assert_eq!(messages[1]["error"]["data"]["commitState"], "not_started");
+}

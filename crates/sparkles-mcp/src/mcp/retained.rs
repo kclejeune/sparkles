@@ -1560,6 +1560,8 @@ enum SlotState {
 #[derive(Clone)]
 pub(super) struct ResponseSlot {
     inner: Arc<Mutex<SlotState>>,
+    // Every handler and legacy session copy shares one transport admission.
+    pub(super) admission: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 /// Armed cancellation/retirement hook extracted from a [`ResponseSlot`] so an
@@ -1585,6 +1587,7 @@ impl Drop for CancelHook {
 impl ResponseSlot {
     pub(super) fn open() -> Self {
         Self {
+            admission: None,
             inner: Arc::new(Mutex::new(SlotState::Open {
                 staged: None,
                 on_cancel: None,
