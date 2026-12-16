@@ -2022,6 +2022,34 @@ fn proof_premise_refusal_precedes_the_copy_and_releases_scratch() {
 }
 
 #[test]
+fn cancellation_in_a_wide_binding_never_publishes_an_instance() {
+    with_settlement_search(|mut s| {
+        s.fact([10_000, 20_000, 30_000]).ok().unwrap();
+        let opts = ExplainOptions {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            ..Default::default()
+        };
+        let mut search = Search { opts: &opts, ..s };
+        let mut held = Held::new(search.budget);
+        let mut found = Vec::new();
+        let values = [1; 512];
+        assert!(matches!(
+            search.collect_instance(&[], &[], &values, &mut found, &mut held),
+            Err(Stop::Error(_))
+        ));
+        assert!(found.is_empty());
+        assert_eq!(search.steps.get(), 32);
+        assert!(matches!(
+            search.keep_one(0, 0, &[], &values, &mut Vec::new()),
+            Err(Stop::Error(_))
+        ));
+        assert_eq!(search.steps.get(), 64);
+        assert!(search.insts.is_empty());
+        assert!(search.by_head[0].is_empty());
+    });
+}
+
+#[test]
 fn proof_polling_spans_short_supports_and_wide_depth_reductions() {
     with_settlement_search(|mut s| {
         let cancel = Arc::new(AtomicBool::new(false));

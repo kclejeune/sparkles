@@ -387,7 +387,12 @@ impl<'a> Search<'a> {
                 body.push(u);
             }
         }
-        push_charged(found, (body, vals.to_vec()), held)?;
+        let mut bindings = Vec::with_capacity(vals.len());
+        for &value in vals {
+            self.proof_step()?;
+            bindings.push(value);
+        }
+        push_charged(found, (body, bindings), held)?;
         Ok(())
     }
 
@@ -457,10 +462,14 @@ impl<'a> Search<'a> {
                 steps
             };
             let rule = &self.rs.rules[ri];
+            // A spill from bind_head stays live while the sink copies each instance.
+            let mut held = Held::new(self.budget);
+            if rule.nvars > crate::incremental::INLINE_HEAD_BINDINGS {
+                held.try_grow(rule.nvars.saturating_mul(size_of::<u64>()))?;
+            }
             let Some(mut b) = bind_head(rule, hi, pre, t) else {
                 continue;
             };
-            let mut held = Held::new(self.budget);
             let mut found = Vec::new();
             let mut over = false;
             let mut stopped = None;
@@ -575,7 +584,10 @@ impl<'a> Search<'a> {
             }
         }
         let binds = self.binds.len() as u32;
-        self.binds.extend_from_slice(vals);
+        for &value in vals {
+            self.proof_step()?;
+            self.binds.push(value);
+        }
         let i = self.insts.len() as u32;
         self.insts.push(Inst {
             rule: ri,

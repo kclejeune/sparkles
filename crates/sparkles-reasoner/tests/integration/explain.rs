@@ -541,6 +541,54 @@ fn every_inferred_triple_is_explained_after_incremental_deletions() {
 }
 
 #[test]
+fn a_cyclic_alternative_needs_independent_support_even_at_the_depth_cutoff() {
+    let s = store("@prefix ex: <http://ex.org/> . ex:x ex:p ex:y .");
+    let p = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+[long: (?x ex:b ?y) -> (?x ex:root ?y)]
+[back: (?x ex:root ?y) -> (?x ex:b ?y)]
+[short: (?x ex:p ?y) -> (?x ex:root ?y)]
+[first: (?x ex:p ?y) -> (?x ex:a ?y)]
+[second: (?x ex:a ?y) -> (?x ex:b ?y)]
+[unsupported: (?x ex:c ?y) -> (?x ex:root ?y)]
+[cycle: (?x ex:root ?y) -> (?x ex:c ?y)]"
+            .into(),
+    );
+    reason(&s, &p, &["default"], None);
+    for max_depth in [1, 3] {
+        let (proofs, more) = trees(
+            why(
+                &s,
+                &p,
+                &["default"],
+                [ex("x"), ex("root"), ex("y")],
+                &ExplainOptions {
+                    max_depth,
+                    max_trees: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!more);
+        assert_eq!(proofs.len(), 2);
+        assert_eq!((rule(&proofs[0]), proofs[0].depth), ("short", 1));
+        assert_eq!((rule(&proofs[1]), proofs[1].depth), ("long", 3));
+        for proof in &proofs {
+            well_founded(proof, &mut Vec::new(), &mut BTreeSet::new());
+        }
+        let b = &proofs[1].premises[0];
+        if max_depth == 1 {
+            assert_eq!(b.kind, DerivationKind::Ref);
+            assert!(b.premises.is_empty());
+        } else {
+            assert_eq!(rule(b), "second");
+            assert_eq!(rule(&b.premises[0]), "first");
+        }
+    }
+}
+
+#[test]
 fn another_top_rule_never_derives_the_root_from_itself() {
     // q by r1 from p; s by r3 from q; and q again by r4 from s, whose only support is q
     let s = store("@prefix ex: <http://ex.org/> . ex:a ex:p ex:b .");

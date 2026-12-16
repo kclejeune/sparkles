@@ -2365,6 +2365,7 @@ fn consequences_into(
         let mut tasks = Held::new(&limits.budget);
         let mut work = Vec::new();
         route_rows(g, bodies, &mut rows, tick, |ids, ri, d| {
+            check_dispatch(limits)?;
             let bindings = rules[ri].nvars.saturating_mul(size_of::<u64>());
             wave.try_grow(size_of::<Output>().saturating_add(bindings))?;
             push_charged(&mut work, (ri, d, ids), &mut tasks)?;
@@ -4542,6 +4543,8 @@ fn revive_overdeleted(
     Ok(())
 }
 
+pub(crate) const INLINE_HEAD_BINDINGS: usize = 16;
+
 /// Bindings of rule `ri`'s head `hi` unified with `t` (only the variables in `pre`), or
 /// `None` when a constant differs.
 pub(crate) fn bind_head(
@@ -4549,7 +4552,7 @@ pub(crate) fn bind_head(
     hi: usize,
     pre: &[usize],
     t: Triple,
-) -> Option<smallvec::SmallVec<[u64; 16]>> {
+) -> Option<smallvec::SmallVec<[u64; INLINE_HEAD_BINDINGS]>> {
     let CHead::Triple(s, p, o) = &rule.head[hi] else {
         return None;
     };
