@@ -1215,8 +1215,11 @@ pub(super) fn caches(kind: &Kind) -> bool {
 }
 
 /// The inputs of an operator, from a caller that produces each child's table itself.
-pub(super) type Inputs<'scope, 'ctx> =
-    &'scope mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>;
+struct Inputs<'scope, 'ctx> {
+    read: &'scope mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
+    /// Output rows already delivered by earlier batches of this operator.
+    prior_rows: usize,
+}
 
 /// Whether `execute_with_inputs` reads every child of a node of this kind only as an
 /// input table. Other kinds run a child plan themselves, read their child scans in
@@ -1230,18 +1233,19 @@ pub(super) fn reads_inputs(n: &Node) -> bool {
     }
 }
 
-/// Run one operator over input tables that `inputs` produces, child by child, without
+/// Run one operator over input tables that `read` produces, child by child, without
 /// the result cache. Only kinds that `reads_inputs` admits may run this way.
 pub(super) fn execute_with_inputs<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
-    inputs: Inputs<'_, 'ctx>,
+    prior_rows: usize,
+    read: &mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
     debug_assert!(reads_inputs(n));
     execute_node(
         ctx,
         n,
-        Some(inputs),
+        Some(Inputs { read, prior_rows }),
         contains_algorithm(n),
         None,
         Header::Eager,
@@ -1479,9 +1483,10 @@ fn run_node<'ctx>(
         Header::Eager
     };
     let has_inputs = inputs.is_some();
+    let prior_rows = inputs.as_ref().map_or(0, |i| i.prior_rows);
     let mut child = |i: usize, infos: &mut Vec<PlanInfo>| -> Result<Table> {
         let (mut t, info) = match inputs.as_mut() {
-            Some(inputs) => inputs(i)?,
+            Some(inputs) => (inputs.read)(i)?,
             // A filtered subset is not the unfiltered child's result. In particular,
             // never look it up or store it under the ordinary Cross cache key. The
             // logical parent Filter and both complete inputs still cache normally.
@@ -2330,7 +2335,7 @@ fn run_node<'ctx>(
                 0 => None,
                 _ => Some(child(0, infos)?),
             };
-            let (output, c) = vector_search(ctx, spec, input, &n.vars)?;
+            let (output, c) = vector_search_batch(ctx, spec, input, &n.vars, prior_rows)?;
             counters = Some(c);
             if owned_input.get() {
                 let output = output.into_lease_owned(ctx)?;
@@ -16298,12 +16303,26 @@ fn ranked_matches(
     Ok(())
 }
 
-fn push_vector_row(ctx: &Ctx, t: &mut Materialized<'_>, row: &[Id]) -> Result<()> {
+fn push_vector_row(
+    ctx: &Ctx,
+    t: &mut Materialized<'_>,
+    row: &[Id],
+    prior_rows: usize,
+) -> Result<()> {
     let next = t
         .table
         .len
         .checked_add(1)
         .ok_or_else(|| Error::invalid("vector result row overflow"))?;
+    // The per-operator row limit spans batches. The query work counter
+    // already includes earlier batches, so only add this batch to it.
+    if prior_rows != 0 {
+        ctx.check_rows(
+            prior_rows
+                .checked_add(next)
+                .ok_or_else(|| Error::invalid("vector result row overflow"))?,
+        )?;
+    }
     ctx.check_output_rows(next)?;
     if t.table.cols.first().is_none_or(|c| c.capacity() < next) {
         t.reserve_rows(ctx, next)?;
@@ -16319,7 +16338,7 @@ fn vector_rejoin_refuses_column_growth_before_publishing_a_row() {
     let mut result = Materialized::empty_fast(&ctx, &[0, 1], &[]).unwrap();
     let row = [Id(1), Id(2)];
     for n in 0..1024 {
-        if let Err(err) = push_vector_row(&ctx, &mut result, &row) {
+        if let Err(err) = push_vector_row(&ctx, &mut result, &row, 0) {
             assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory));
             assert!(n > 0);
             assert_eq!(result.table.len, n);
@@ -16331,6 +16350,24 @@ fn vector_rejoin_refuses_column_growth_before_publishing_a_row() {
         }
     }
     panic!("vector result exceeded its memory limit");
+}
+
+#[test]
+fn vector_rejoin_checks_prior_rows_before_reserving_a_new_batch() {
+    let mut ctx = Ctx::new(crate::store::Store::in_memory(Default::default()).snapshot());
+    ctx.max_rows = 9;
+    ctx.max_rows_produced = 10;
+    ctx.produced(8).unwrap();
+    let mut result = Materialized::empty_fast(&ctx, &[0], &[]).unwrap();
+    push_vector_row(&ctx, &mut result, &[Id(7)], 8).unwrap();
+    let before = ctx.mem_peak();
+    let error = push_vector_row(&ctx, &mut result, &[Id(8)], 8).unwrap_err();
+    assert!(matches!(error, Error::BudgetExceeded(b)
+        if b.kind == crate::BudgetKind::Rows && b.requested == 10));
+    assert_eq!(result.table.cols[0], [Id(7)]);
+    assert_eq!(ctx.mem_peak(), before);
+    drop(result);
+    assert_eq!(ctx.live_bytes(), 0);
 }
 
 #[test]
@@ -16370,6 +16407,16 @@ pub(super) fn vector_search<'ctx>(
     spec: &super::plan::VectorSpec,
     input: Option<Table>,
     vars: &[VarId],
+) -> Result<(Materialized<'ctx>, Counters)> {
+    vector_search_batch(ctx, spec, input, vars, 0)
+}
+
+fn vector_search_batch<'ctx>(
+    ctx: &'ctx Ctx,
+    spec: &super::plan::VectorSpec,
+    input: Option<Table>,
+    vars: &[VarId],
+    prior_rows: usize,
 ) -> Result<(Materialized<'ctx>, Counters)> {
     use super::plan::VectorQuery;
     use crate::vector;
@@ -16584,7 +16631,7 @@ pub(super) fn vector_search<'ctx>(
                     return Ok(());
                 }
             }
-            push_vector_row(ctx, &mut t, &row)
+            push_vector_row(ctx, &mut t, &row, prior_rows)
         })?;
     }
     if let Some(i) = info_all {

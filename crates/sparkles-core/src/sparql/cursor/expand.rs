@@ -396,6 +396,7 @@ impl Expand {
         options: &CursorOptions,
         vars: &[VarId],
         cap: usize,
+        prior_rows: usize,
     ) -> Result<Option<Buffer>> {
         let (child, edge_plan) = match children {
             [edges, input] => (input, Some(edges)),
@@ -450,7 +451,7 @@ impl Expand {
                 _ => {
                     let info = child.info.clone();
                     let (mut output, ran) =
-                        exec::execute_with_inputs(ctx, &self.node, &mut |_| {
+                        exec::execute_with_inputs(ctx, &self.node, prior_rows, &mut |_| {
                             Ok((
                                 input.take().expect("one input table per batch"),
                                 info.clone(),

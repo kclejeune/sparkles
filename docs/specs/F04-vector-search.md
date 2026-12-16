@@ -955,6 +955,11 @@ Phases 1b and 2 landed on 2026-10-02.
   and the accepted node count is greater than both `exactThreshold` and `k`, while
   `exact:true` still takes precedence over `ef`. `distinct:subject` keeps the best row per
   subject.
+* **Rejoining ranked hits.** A repeated subject probe follows the subject's hits
+  in rank order. A wildcard scans the ranking. Both paths check cancellation within
+  a large group and check the other shared bindings before appending a solution.
+  The query admits column growth before allocation. The operator row limit includes
+  earlier cursor batches, whose rows already count toward the query work limit.
 * **Recall endpoint.** `POST /$/vector/{ds}/{name}/recall` answers synchronously with
   `{ k, samples, ef, recall, hnswMs, exactMs }`, using stored vectors as queries.
 

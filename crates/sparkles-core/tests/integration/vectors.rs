@@ -367,6 +367,50 @@ fn vector_rejoin_admits_sparse_hits_in_both_directions() {
 }
 
 #[test]
+fn vector_rejoin_refuses_a_later_expansion_before_serving_it() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let s = store(StoreOptions::default());
+    let input = "VALUES ?q { ex:a ex:a }";
+    let search = "(?s ?score) spk:vectorSearch (ex:emb ?q 3)";
+    for body in [format!("{input} {search}"), format!("{search} {input}")] {
+        let q = format!("{P}SELECT ?s ?score {{ {body} }}");
+        for limit in [4, 6] {
+            let mut cursor = select_cursor(
+                s.snapshot(),
+                &q,
+                &QueryOptions {
+                    max_rows: Some(limit),
+                    no_cache: true,
+                    ..Default::default()
+                },
+                &CursorOptions {
+                    batch_rows: 1,
+                    fallback: FallbackPolicy::RejectMaterialization,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Each input row gives three hits. The second group is built
+            // only after all three rows of the first have been delivered.
+            for _ in 0..3 {
+                assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 1);
+            }
+            if limit == 4 {
+                assert!(
+                    matches!(cursor.next_batch(), Err(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == sparkles_core::BudgetKind::Rows && b.requested == 5)
+                );
+            } else {
+                for _ in 0..3 {
+                    assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 1);
+                }
+                assert!(cursor.next_batch().unwrap().is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn vector_rejoin_charges_every_vector_of_one_subject() {
     let s = store(StoreOptions::default());
     let data = (1..=128).map(|n| format!(
@@ -397,6 +441,32 @@ fn vector_rejoin_charges_every_vector_of_one_subject() {
         matches!(query(s.snapshot(),&q,&opts(128)), Err(sparkles_core::Error::BudgetExceeded(b))
         if b.kind == sparkles_core::BudgetKind::Rows && b.requested == 129)
     );
+
+    // Two duplicate inputs take all 129 hits in rank order. A wildcard
+    // subject takes one matching vector and an incompatible vector takes none.
+    let inputs = r#"VALUES (?s ?v) {
+        (ex:a UNDEF) (ex:a UNDEF) (UNDEF "[1,1,0]"^^spk:vector) (ex:a ex:missing)
+    }"#;
+    let search =
+        r#"(?s ?score ?v) spk:vectorSearch (ex:emb "[1,0,0]"^^spk:vector 200 "candidates:join")"#;
+    for body in [format!("{inputs} {search}"), format!("{search} {inputs}")] {
+        let q = format!("SELECT ?v {{ {body} }}");
+        let values = rows(&s, &q);
+        assert_eq!(values.len(), 259);
+        assert_eq!(values[..129], values[129..258]);
+        assert_eq!(values[258], "[1,1,0]");
+        let q = format!("{P}{q}");
+        assert_eq!(
+            query(s.snapshot(), &q, &opts(259))
+                .unwrap()
+                .test_application_rows()
+                .len(),
+            259
+        );
+        assert!(matches!(query(s.snapshot(), &q, &opts(258)),
+            Err(sparkles_core::Error::BudgetExceeded(b))
+            if b.kind == sparkles_core::BudgetKind::Rows && b.requested == 259));
+    }
 }
 
 #[test]

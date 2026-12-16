@@ -5766,7 +5766,14 @@ impl Operator {
                     batch
                 }
                 State::Expand(expand) => {
-                    let batch = expand.next(ctx, &mut self.children, options, &self.vars, cap)?;
+                    let batch = expand.next(
+                        ctx,
+                        &mut self.children,
+                        options,
+                        &self.vars,
+                        cap,
+                        self.rows,
+                    )?;
                     if let Some(counters) = expand.counters() {
                         self.info.counters = Some(counters.clone());
                     }
@@ -6059,7 +6066,7 @@ impl Operator {
                             None => collect_input(ctx, &mut children[i], options),
                         };
                         let (output, mut info) =
-                            exec::execute_with_inputs(ctx, &eager.node, &mut collect)?;
+                            exec::execute_with_inputs(ctx, &eager.node, self.rows, &mut collect)?;
                         // The child operators describe themselves.
                         info.children.clear();
                         let buffer = load_eager(

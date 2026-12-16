@@ -30,6 +30,12 @@ The default `text` feature implements a Tantivy-backed BM25 subset of Jena `text
 - Filtered HNSW uses memory-mapped `.spkv` v2 files per predicate (`PUT /$/vector/{ds}/{name}`, `sparkles index vector`) with `sq8` (default), `f32`, `f16`, `bq`, and `pq` quantization, exact `f32` rescoring, graph-filtered traversal, and a 32 MiB per-generation cache ([API.md](../API.md#vector-indexes)).
 - Background workers embed changed literals via OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [API.md](../API.md#embeddings-on-write)), and `spk:hybridSearch` fuses `text:query` and `spk:vectorSearch` with reciprocal rank fusion ([API.md](../API.md#hybrid-text-and-vector-search)).
 
+With `candidates:join`, only bound input subjects enter the ranking. Each input
+row then receives its compatible hits in rank order. An unbound subject can match
+any ranked hit. For example, two identical input rows for a subject with three
+matching vectors produce six solutions. The row limit applies to those six
+solutions, and the memory budget covers the buffers as they grow.
+
 Build local text and 3D vector indexes without an embedding model:
 
 ```sh

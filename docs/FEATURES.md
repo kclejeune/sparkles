@@ -58,7 +58,9 @@ The [storage guide](storage/README.md#storage-and-indexes) covers loading and co
 Sparkles separates entity lookup from document and semantic retrieval. Use
 [entity search](search/README.md#entity-search) for incomplete or mistyped names
 at the branch head, and [full-text search](search/README.md#full-text-search)
-for words in indexed literals. The [hybrid example](search/README.md#vector-search-and-embeddings)
+for words in indexed literals. A [vector search](search/README.md#vector-search-and-embeddings)
+ranks up to `k` hits per query. Duplicate input rows can produce more than `k` solutions.
+The [hybrid example](search/README.md#vector-search-and-embeddings)
 combines text and vector ranks using supplied vectors, without a model call.
 
 [Path search](search/README.md#path-search) returns the edges connecting two
