@@ -472,7 +472,7 @@
     gap: 4px;
     align-items: center;
     font-size: var(--fs-xs);
-    color: var(--muted);
+    color: var(--text-2);
     min-width: 0;
   }
   .opt select,

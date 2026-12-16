@@ -121,7 +121,17 @@
   const visibleRows = $derived(
     rows.slice(range[0], range[1]).map((r, i) => ({ r, i: i + range[0] })),
   );
-  const laneColour = (lane: number) => `var(--lane-${lane % 8})`;
+  const laneColours = [
+    'var(--iri)',
+    'var(--literal)',
+    'var(--bnode)',
+    'var(--num)',
+    'var(--var)',
+    'var(--ok)',
+    'var(--kw)',
+    'var(--warn)',
+  ];
+  const laneColour = (lane: number) => laneColours[lane % laneColours.length];
 
   const byKey = $derived(
     new Map((page?.commits ?? []).map((c) => [commitKey(c.branchId, c.seq), c] as const)),
@@ -419,15 +429,6 @@
 
 <style>
   .cg {
-    /* lane colours: the term colours, which have light and dark variants */
-    --lane-0: var(--iri);
-    --lane-1: var(--literal);
-    --lane-2: var(--bnode);
-    --lane-3: var(--num);
-    --lane-4: var(--var);
-    --lane-5: var(--ok);
-    --lane-6: var(--kw);
-    --lane-7: var(--warn);
     border-top: 1px solid var(--border);
     font-size: var(--fs-sm);
   }

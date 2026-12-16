@@ -241,7 +241,7 @@
     box-sizing: border-box;
   }
   .ingest-state.off {
-    border-color: color-mix(in srgb, var(--warn, var(--border)) 45%, var(--border));
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
   }
   .state-line {
     display: flex;

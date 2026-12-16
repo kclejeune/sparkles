@@ -619,7 +619,7 @@
   .child {
     flex: 1 1 100%;
     min-width: 0;
-    border-left: 2px solid var(--border, #ccc);
+    border-left: 2px solid var(--border);
     padding: 2px 0 2px 10px;
   }
   .problem.server {

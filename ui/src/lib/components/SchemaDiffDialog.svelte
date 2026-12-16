@@ -214,7 +214,7 @@
     border: 1px solid var(--border);
   }
   .badge.add {
-    color: var(--success, inherit);
+    color: var(--ok);
   }
   .badge.del {
     color: var(--danger);

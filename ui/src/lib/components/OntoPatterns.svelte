@@ -756,7 +756,7 @@
                     <td>
                       <span
                         class="badge"
-                        class:err={d.severity === 'error'}
+                        class:danger={d.severity === 'error'}
                         class:warn={d.severity === 'warning'}>{d.severity}</span
                       >
                     </td>
@@ -895,86 +895,87 @@
   .patterns {
     display: flex;
     flex-direction: column;
-    gap: 1rem;
+    gap: var(--sp-4);
   }
   .presets {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-    gap: 1rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+    gap: var(--sp-4);
   }
   .card {
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0.9rem;
+    border-radius: var(--r);
+    padding: var(--sp-4);
     display: flex;
     flex-direction: column;
-    gap: 0.65rem;
+    gap: var(--sp-2-5);
   }
   .card-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .card-head h3 {
     margin: 0;
-    font-size: 0.95rem;
+    font-size: var(--fs-md);
   }
   .row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .table-input {
     width: 100%;
     resize: vertical;
-    font-size: 0.82rem;
+    font-size: var(--fs);
     line-height: 1.4;
   }
   .chips {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.35rem;
+    gap: var(--sp-1-5);
   }
   .chip {
     border: 1px solid var(--border);
-    background: var(--bg-subtle, transparent);
-    border-radius: 999px;
-    padding: 0.15rem 0.55rem;
-    font-size: 0.78rem;
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: var(--r-pill);
+    padding: var(--sp-half) var(--sp-2);
+    font-size: var(--fs-sm);
     cursor: pointer;
   }
   .chip:hover {
-    border-color: var(--accent);
+    border-color: var(--iri);
   }
   .subhead {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .rule-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.4rem;
+    gap: var(--sp-1-5);
   }
   .pattern-rule {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
-    padding: 0.5rem;
+    gap: var(--sp-1-5);
+    padding: var(--sp-2);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--r);
   }
   .grow {
     flex: 1 1 12rem;
@@ -988,44 +989,44 @@
   .options-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .field {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
+    gap: var(--sp-1);
   }
   .check-row {
     display: inline-flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: var(--sp-1-5);
   }
   .options-bar {
     justify-content: space-between;
-    padding-top: 0.25rem;
+    padding-top: var(--sp-1);
   }
   .stats {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.4rem;
+    gap: var(--sp-1-5);
   }
   .stat {
-    font-size: 0.8rem;
-    padding: 0.15rem 0.5rem;
-    border-radius: var(--radius);
+    font-size: var(--fs);
+    padding: var(--sp-half) var(--sp-2);
+    border-radius: var(--r);
     border: 1px solid var(--border);
   }
   .stat.ok {
-    border-color: var(--success, #2e7d32);
+    border-color: var(--ok);
   }
   .stat.err {
-    border-color: var(--danger, #c62828);
+    border-color: var(--danger);
   }
   .filter-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .axioms-table {
     max-height: 24rem;
@@ -1034,29 +1035,23 @@
   .diag-box,
   .dry-box {
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0.65rem;
+    border-radius: var(--r);
+    padding: var(--sp-2-5);
   }
   .diag-box h4,
   .dry-box h4 {
-    margin: 0 0 0.4rem 0;
-    font-size: 0.85rem;
+    margin: 0 0 var(--sp-1-5) 0;
+    font-size: var(--fs);
   }
   .commit-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
-    padding-top: 0.35rem;
+    gap: var(--sp-2);
+    padding-top: var(--sp-1-5);
     border-top: 1px solid var(--border);
   }
-  .badge.ok {
-    background: color-mix(in srgb, var(--success, #2e7d32) 15%, transparent);
-  }
-  .badge.err {
-    background: color-mix(in srgb, var(--danger, #c62828) 18%, transparent);
-  }
   .warn-text {
-    color: var(--danger, #c62828);
+    color: var(--danger);
   }
 </style>

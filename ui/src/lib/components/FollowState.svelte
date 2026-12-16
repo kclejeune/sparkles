@@ -8,7 +8,11 @@
 </script>
 
 {#if live === 'on'}
-  <span class="follow" title="Commits by other writers refresh this page as they land">
+  <span
+    class="follow"
+    role="status"
+    title="Commits by other writers refresh this page as they land"
+  >
     <Icon name="cycle" size={13} /><span class="lbl">Following changes</span>
   </span>
 {:else if live === 'stopped'}
@@ -24,7 +28,7 @@
   .follow {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--sp-1-5);
     height: var(--ctl-h);
     padding: 0 var(--sp-2);
     font-size: var(--fs-sm);

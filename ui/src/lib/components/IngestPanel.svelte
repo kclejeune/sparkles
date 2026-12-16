@@ -630,7 +630,7 @@
     background: none;
     border: 0;
     padding: 0;
-    color: var(--accent, inherit);
+    color: var(--iri);
     cursor: pointer;
     text-decoration: underline;
     overflow-wrap: anywhere;

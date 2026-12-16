@@ -126,6 +126,6 @@
     margin: 6px 0;
   }
   h5 {
-    color: var(--muted);
+    color: var(--text-2);
   }
 </style>

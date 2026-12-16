@@ -85,7 +85,7 @@
   import GraphListView, { type ListRow } from '$components/GraphListView.svelte';
   import LensMenu from '$components/LensMenu.svelte';
   import LensLegend from '$components/LensLegend.svelte';
-  import { describe as lensDescribe, entryIds, OTHER } from '$lib/lens';
+  import { describe as lensDescribe, entryIds, nodeSwatch } from '$lib/lens';
   import { Lenses } from '$lib/lenses.svelte';
   import ValidationOverlay from '$components/ValidationOverlay.svelte';
   import WhyPanel from '$components/WhyPanel.svelte';
@@ -1278,12 +1278,7 @@
         kind: n.change === 'removed' ? 'removed' : n.kind === 'iri' ? 'resource' : n.kind,
         size: typeof v === 'number' ? v : -Infinity,
         degree: degree.get(n.id) ?? 0,
-        color:
-          c == null
-            ? `var(--${n.kind === 'iri' ? 'iri' : n.kind})`
-            : c === OTHER
-              ? 'var(--lens-other)'
-              : `var(--lens-${c + 1})`,
+        color: nodeSwatch(n.kind, c),
         openable: n.kind === 'iri',
         marked: !!lensMarked?.includes(n.id),
         title: [n.title ?? n.label, lensDescribe(n.id, lenses.results)].filter(Boolean).join('\n'),
@@ -4264,7 +4259,7 @@
     background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 6px;
-    box-shadow: var(--shadow, 0 6px 18px rgb(0 0 0 / 0.15));
+    box-shadow: var(--shadow-pop);
   }
   .node-menu .btn {
     justify-content: flex-start;
@@ -4526,7 +4521,7 @@
   .why-btn:hover,
   .why-btn:focus-visible {
     color: var(--text);
-    border-color: var(--accent, var(--text-2));
+    border-color: var(--iri);
   }
   .props .val + .val {
     margin-top: 2px;
@@ -4828,7 +4823,7 @@
       max-height: 85%;
       border-top: 1px solid var(--border-strong);
       border-radius: 12px 12px 0 0;
-      box-shadow: 0 -6px 18px rgb(0 0 0 / 0.12);
+      box-shadow: var(--shadow-overlay);
     }
   }
 </style>

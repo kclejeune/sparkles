@@ -195,7 +195,7 @@
     color: var(--danger);
   }
   .note.warning .mark {
-    color: var(--warn, var(--spark));
+    color: var(--warn);
   }
   .note.info .mark {
     color: var(--text-3);

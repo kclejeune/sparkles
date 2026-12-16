@@ -182,7 +182,7 @@
   }
   .warn {
     margin: 0;
-    color: var(--warn, var(--muted));
+    color: var(--warn);
   }
   .sub {
     margin: 6px 0 0;

@@ -222,7 +222,7 @@
     border-left: 1px solid var(--border);
     background: var(--surface);
     color: var(--text);
-    box-shadow: var(--shadow-pop);
+    box-shadow: var(--shadow-overlay);
   }
   .drawer[open] {
     display: flex;
@@ -230,7 +230,7 @@
     animation: slide 0.16s ease-out;
   }
   .drawer::backdrop {
-    background: rgba(10, 12, 18, 0.35);
+    background: var(--scrim);
   }
   @keyframes slide {
     from {
@@ -241,8 +241,8 @@
   .head {
     display: flex;
     align-items: flex-start;
-    gap: 8px;
-    padding: 14px 16px 10px;
+    gap: var(--sp-2);
+    padding: 14px var(--sp-4) var(--sp-2-5);
     border-bottom: 1px solid var(--border);
   }
   .head h2 {
@@ -250,10 +250,10 @@
     overflow-wrap: anywhere;
   }
   .head p {
-    margin: 2px 0 0;
+    margin: var(--sp-half) 0 0;
   }
   .body {
-    padding: 12px 16px 24px;
+    padding: var(--sp-3) var(--sp-4) var(--sp-6);
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
@@ -266,7 +266,7 @@
   .kv {
     display: grid;
     grid-template-columns: 110px 1fr;
-    gap: 6px 12px;
+    gap: var(--sp-1-5) var(--sp-3);
     margin: 0;
     font-size: var(--fs);
   }
@@ -280,10 +280,10 @@
   }
   h3 {
     font-size: var(--fs);
-    margin: 0 0 4px;
+    margin: 0 0 var(--sp-1);
   }
   section p {
-    margin: 0 0 6px;
+    margin: 0 0 var(--sp-1-5);
   }
   .linkish {
     border: 0;

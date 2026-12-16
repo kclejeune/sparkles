@@ -1093,7 +1093,7 @@
     margin: 4px 0 0;
   }
   .conforms {
-    color: var(--success);
+    color: var(--ok);
   }
   .draft-actions {
     position: sticky;

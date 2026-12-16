@@ -243,7 +243,7 @@
     overflow-wrap: anywhere;
   }
   .finding:hover {
-    background: var(--hover, var(--surface-2));
+    background: var(--hover);
   }
   .finding:focus-visible {
     outline: 2px solid var(--spark);
@@ -260,7 +260,7 @@
     overflow-wrap: anywhere;
   }
   .warn-text {
-    color: var(--warn, inherit);
+    color: var(--warn);
   }
   .members {
     display: flex;
@@ -284,7 +284,7 @@
     border: 0;
     padding: 0;
     background: none;
-    color: var(--link, var(--spark));
+    color: var(--iri);
     font: inherit;
     cursor: pointer;
     text-align: left;

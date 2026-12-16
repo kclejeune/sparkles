@@ -255,7 +255,9 @@
           <ul class="quad-list">
             {#each filteredQuads as q, i (`${q.op}:${q.subject}:${q.predicate}:${q.object}:${q.graph ?? ''}:${i}`)}
               <li class:quad-add={q.op === '+'} class:quad-del={q.op === '-'}>
-                <span class="op" aria-label={q.op === '+' ? 'Added' : 'Removed'}>{q.op}</span>
+                <span class="op" role="img" aria-label={q.op === '+' ? 'Added' : 'Removed'}
+                  >{q.op}</span
+                >
                 <code class="triple">
                   {ntShort(q.subject, prefixes)}
                   {ntShort(q.predicate, prefixes)}
@@ -279,91 +281,91 @@
 <style>
   .cr-diff {
     display: grid;
-    gap: 0.6rem;
-    padding-top: 0.75rem;
-    border-top: 1px solid var(--border, #ddd);
+    gap: var(--sp-2-5);
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--border);
   }
   .diff-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.6rem;
+    gap: var(--sp-2-5);
   }
   .diff-head h3,
   .entities h4 {
     margin: 0;
-    font-size: 0.95rem;
+    font-size: var(--fs-md);
   }
   .diff-link {
     margin-left: auto;
-    font-size: 0.85rem;
-    color: var(--iri, var(--link, inherit));
+    font-size: var(--fs);
+    color: var(--iri);
   }
   .diff-summary {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    gap: 0.45rem;
+    gap: var(--sp-2);
     margin: 0;
-    font-size: 0.9rem;
+    font-size: var(--fs-md);
   }
   .add {
-    color: var(--ok, #1a7f37);
+    color: var(--added);
     font-weight: 600;
   }
   .del {
-    color: var(--danger, #c33);
+    color: var(--removed);
     font-weight: 600;
   }
   .muted {
-    color: var(--muted, var(--text-2, #888));
+    color: var(--text-2);
     margin: 0;
-    font-size: 0.85rem;
+    font-size: var(--fs);
   }
   .error-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
   .error {
-    color: var(--danger, #c33);
+    color: var(--danger);
     margin: 0;
   }
   .diff-filters {
     display: flex;
     flex-wrap: wrap;
     align-items: end;
-    gap: 0.6rem;
+    gap: var(--sp-2-5);
   }
   .filter-field {
     display: grid;
-    gap: 0.2rem;
-    font-size: 0.8rem;
+    gap: var(--sp-1);
+    font-size: var(--fs);
   }
   .check-field {
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
-    font-size: 0.8rem;
+    gap: var(--sp-1-5);
+    font-size: var(--fs);
   }
   .entity-list {
     list-style: none;
-    margin: 0.35rem 0 0;
+    margin: var(--sp-1-5) 0 0;
     padding: 0;
     display: grid;
-    gap: 0.25rem;
+    gap: var(--sp-1);
   }
   .entity-list li {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
-    font-size: 0.88rem;
+    gap: var(--sp-2);
+    font-size: var(--fs-md);
   }
   .entity-link {
-    color: var(--iri, var(--link, inherit));
-    font-family: var(--font-mono, monospace);
+    color: var(--iri);
+    font-family: var(--font-mono);
     text-decoration: none;
     overflow-wrap: anywhere;
   }
@@ -371,53 +373,53 @@
     text-decoration: underline;
   }
   .browse-link {
-    font-size: 0.78rem;
-    color: var(--text-2, #666);
+    font-size: var(--fs-sm);
+    color: var(--text-2);
   }
   .counts {
     display: inline-flex;
-    gap: 0.35rem;
-    font-size: 0.78rem;
+    gap: var(--sp-1-5);
+    font-size: var(--fs-sm);
   }
   .quads-details summary {
     cursor: pointer;
-    font-size: 0.88rem;
+    font-size: var(--fs-md);
     font-weight: 500;
   }
   .quad-list {
     list-style: none;
-    margin: 0.4rem 0 0;
+    margin: var(--sp-1-5) 0 0;
     padding: 0;
     display: grid;
-    gap: 2px;
-    font-size: 0.8rem;
+    gap: var(--sp-half);
+    font-size: var(--fs);
   }
   .quad-list li {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    gap: 0.4rem;
-    padding: 2px 6px;
-    border-radius: 4px;
+    gap: var(--sp-1-5);
+    padding: var(--sp-half) var(--sp-1-5);
+    border-radius: var(--r-sm);
     overflow-wrap: anywhere;
   }
   .quad-add {
-    background: color-mix(in srgb, var(--ok, #2a7) 10%, transparent);
+    background: var(--added-soft);
   }
   .quad-del {
-    background: color-mix(in srgb, var(--danger, #c33) 10%, transparent);
+    background: var(--removed-soft);
   }
   .op {
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
     font-weight: 700;
     flex: none;
   }
   .triple {
-    font-family: var(--font-mono, monospace);
+    font-family: var(--font-mono);
     overflow-wrap: anywhere;
   }
   .graph-tag {
-    color: var(--text-2, #888);
-    font-size: 0.75rem;
+    color: var(--text-2);
+    font-size: var(--fs-sm);
   }
 </style>

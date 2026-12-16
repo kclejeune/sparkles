@@ -340,11 +340,11 @@
   .imports {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2, 8px);
+    gap: var(--sp-2);
     min-width: 0;
   }
   h3 {
-    margin: var(--space-3, 12px) 0 0;
+    margin: var(--sp-3) 0 0;
     font-size: 1rem;
   }
   .closure {
@@ -360,8 +360,8 @@
     overflow-wrap: anywhere;
   }
   .badge.warn {
-    color: var(--warn-fg, var(--fg));
-    background: var(--warn-bg, transparent);
+    color: var(--warn);
+    background: var(--warn-soft);
   }
   .unresolved {
     margin: 0;
@@ -370,7 +370,7 @@
   .row {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-2, 8px);
+    gap: var(--sp-2);
     align-items: center;
   }
   .row .input {

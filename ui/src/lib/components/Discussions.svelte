@@ -376,7 +376,7 @@
     overflow-wrap: anywhere;
   }
   .mention {
-    color: var(--accent);
+    color: var(--iri);
     font-weight: 600;
   }
   .axiom {

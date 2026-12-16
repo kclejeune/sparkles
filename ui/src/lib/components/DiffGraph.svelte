@@ -1003,7 +1003,7 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      box-shadow: var(--shadow, 0 4px 18px rgb(0 0 0 / 0.18));
+      box-shadow: var(--shadow-pop);
     }
     .dg {
       position: relative;

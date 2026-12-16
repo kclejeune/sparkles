@@ -829,7 +829,7 @@
     margin: 10px 16px 0;
     padding: 8px 10px;
     border-radius: 6px;
-    background: color-mix(in srgb, var(--warn, #c80) 12%, var(--surface));
+    background: color-mix(in srgb, var(--warn) 12%, var(--surface));
     font-size: var(--fs-sm);
   }
   .results {
@@ -908,7 +908,7 @@
     margin: 0;
   }
   .warn {
-    color: var(--removed, #b33);
+    color: var(--removed);
     margin: 4px 0 0;
   }
   .sr-only {

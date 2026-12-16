@@ -60,9 +60,9 @@
   .vsrc {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-2, 8px);
+    gap: var(--sp-2);
     align-items: center;
-    margin-top: var(--space-2, 8px);
+    margin-top: var(--sp-2);
   }
   .vsrc input {
     min-width: 0;

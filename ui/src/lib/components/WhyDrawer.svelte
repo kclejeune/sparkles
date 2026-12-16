@@ -302,7 +302,7 @@
     color: var(--text);
     border: 0;
     border-left: 1px solid var(--border-strong);
-    box-shadow: -8px 0 28px color-mix(in srgb, #000 22%, transparent);
+    box-shadow: var(--shadow-overlay);
     flex-direction: column;
     overflow: hidden;
   }
@@ -422,9 +422,5 @@
   }
   .drawer-body.padded {
     padding: 6px 8px;
-  }
-  .badge.inferred {
-    background: color-mix(in srgb, var(--spark) 16%, transparent);
-    color: var(--spark);
   }
 </style>

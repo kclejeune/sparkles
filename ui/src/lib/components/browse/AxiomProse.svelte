@@ -38,7 +38,7 @@
     font-style: italic;
   }
   .lit {
-    color: var(--lit, var(--text-2));
+    color: var(--literal);
   }
   .builtin {
     color: var(--text-2);

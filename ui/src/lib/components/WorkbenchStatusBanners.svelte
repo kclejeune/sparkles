@@ -35,8 +35,8 @@
 {#if sessionNotice}
   <p class="notice" role="status">
     {sessionNotice}. The views show the new state.
-    <button class="btn ghost sm" onclick={ondismissNotice} aria-label="Dismiss"
-      ><Icon name="x" size={12} /></button
+    <button class="btn ghost icon sm" onclick={ondismissNotice} aria-label="Dismiss change notice"
+      ><Icon name="x" size={14} /></button
     >
   </p>
 {/if}
@@ -67,8 +67,8 @@
   .notice {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: var(--sp-2);
+    padding: var(--sp-1-5) var(--sp-2-5);
     border-radius: var(--r);
     background: var(--spark-soft);
     font-size: var(--fs-sm);

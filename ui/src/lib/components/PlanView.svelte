@@ -463,7 +463,7 @@
     color: var(--danger);
   }
   .mark.warning {
-    color: var(--warn, var(--spark));
+    color: var(--warn);
   }
   .mark.info {
     color: var(--text-3);

@@ -30,8 +30,8 @@
 
 <style>
   .materialization-notice {
-    font-size: var(--font-sm);
-    color: var(--text-muted);
+    font-size: var(--fs-sm);
+    color: var(--text-2);
     overflow-wrap: anywhere;
   }
   p {

@@ -345,7 +345,7 @@
     gap: 8px;
   }
   .facts dt {
-    color: var(--muted);
+    color: var(--text-2);
   }
   .facts dd {
     margin: 0;

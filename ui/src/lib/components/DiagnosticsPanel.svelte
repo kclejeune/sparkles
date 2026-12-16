@@ -466,7 +466,7 @@
   }
   .evk {
     color: var(--text-3);
-    font-family: var(--font-sans, inherit);
+    font-family: var(--font-ui);
   }
   .msg {
     color: var(--text-2);

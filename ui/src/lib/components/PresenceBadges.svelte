@@ -29,7 +29,7 @@
       >
         <span class="avatar" aria-hidden="true">{editorInitials(ed.displayName)}</span>
         <span class="who">{ed.displayName}</span>
-        <span class="dot" aria-hidden="true"></span>
+        <span class="mode">{ed.mode === 'editing' ? 'Editing' : 'Viewing'}</span>
       </span>
     {/each}
   </div>
@@ -39,23 +39,23 @@
   .presence-badges {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--sp-1-5);
     flex-wrap: wrap;
   }
   .presence-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 2px 8px 2px 3px;
-    border-radius: 999px;
+    gap: var(--sp-1);
+    padding: var(--sp-half) var(--sp-2) var(--sp-half) var(--sp-1);
+    border-radius: var(--r-pill);
     border: 1px solid var(--border);
-    background: var(--surface-2, var(--bg-muted, rgba(127, 127, 127, 0.08)));
-    font-size: 0.78rem;
-    line-height: 1.2;
+    background: var(--surface-2);
+    font-size: var(--fs-sm);
+    line-height: var(--lh-tight);
     max-width: 180px;
   }
   .presence-chip.editing {
-    border-color: var(--accent, #2563eb);
+    border-color: var(--iri);
   }
   .avatar {
     display: inline-flex;
@@ -63,10 +63,10 @@
     justify-content: center;
     width: 18px;
     height: 18px;
-    border-radius: 999px;
-    background: var(--accent, #2563eb);
-    color: var(--accent-fg, #fff);
-    font-size: 0.65rem;
+    border-radius: var(--r-pill);
+    background: var(--iri);
+    color: var(--surface);
+    font-size: var(--fs-xs);
     font-weight: 600;
     flex-shrink: 0;
   }
@@ -75,14 +75,11 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--muted, #888);
-    flex-shrink: 0;
+  .mode {
+    color: var(--text-2);
+    font-size: var(--fs-xs);
   }
-  .presence-chip.editing .dot {
-    background: var(--success, #16a34a);
+  .presence-chip.editing .mode {
+    color: var(--ok);
   }
 </style>

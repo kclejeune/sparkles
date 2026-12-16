@@ -2,6 +2,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { lensSwatch, LENS_TOKENS, nodeSwatch, OTHER } from './lens';
 import { syncDarkTheme } from '../../scripts/sync-dark-theme.mjs';
 
 const src = resolve(import.meta.dirname, '..');
@@ -137,13 +138,56 @@ describe('the shared stylesheet', () => {
     const files = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter(
       (f) => /\.(css|svelte|html|ts)$/.test(f) && !f.endsWith('.test.ts'),
     );
-    const sources = files.map((file) => readFileSync(resolve(src, file), 'utf8')).join('\n');
-    const declared = new Set([...sources.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
-    for (const match of sources.matchAll(/(?:style:|\.setProperty\(['"])(--[\w-]+)/g))
-      declared.add(match[1]);
-    // Only complete, static names. Lens and commit lane palettes build names by index.
-    const used = new Set([...sources.matchAll(/var\(\s*(--[\w-]+)\s*[,)]/g)].map((m) => m[1]));
-    expect([...used].filter((key) => !declared.has(key))).toEqual([]);
+    const sources = files.map((file) => {
+      const source = readFileSync(resolve(src, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      const local = new Set([...source.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
+      for (const m of source.matchAll(/(?:style:|\.setProperty\(\s*['"])(--[\w-]+)/g))
+        local.add(m[1]);
+      return { file, source, local };
+    });
+    const errors: string[] = [];
+    for (const { file, source, local } of sources) {
+      // A declaration in another component cannot supply a shared theme colour.
+      // Optional layout variables supplied by a parent also have a local fallback.
+      for (const match of source.matchAll(/var\(\s*(--[\w-]+)\s*([,)])|['"](--[\w-]+)['"]/g)) {
+        const key = match[1] ?? match[3];
+        if (key in light || (file !== 'app.css' && local.has(key))) continue;
+        if (match[2] === ',' && sources.some((s) => s.local.has(key))) continue;
+        errors.push(`${file}: ${key}`);
+      }
+      // Dynamic names must go through the bounded palette lookup tested below.
+      for (const match of source.matchAll(/var\(\s*(?!['"])([^,)]*)/g)) {
+        if (/^--[\w-]+\s*$/.test(match[1])) continue;
+        if (file === 'lib/lens.ts' && match[1].startsWith('${LENS_TOKENS[')) continue;
+        errors.push(`${file}: ${match[0]}`);
+      }
+    }
+    expect(errors).toEqual([]);
+  });
+
+  it('resolves the graph list and legend swatches, including groups and quoted triples', () => {
+    expect(nodeSwatch('group')).toBe('var(--spark-ink)');
+    expect(nodeSwatch('triple')).toBe('var(--text-2)');
+    for (const kind of ['iri', 'bnode', 'literal'] as const)
+      expect(nodeSwatch(kind)).toBe(`var(--${kind})`);
+    for (const [index, key] of LENS_TOKENS.entries()) {
+      expect(lensSwatch(index)).toBe(`var(${key})`);
+      expect(nodeSwatch('iri', index)).toBe(lensSwatch(index));
+      expect(light[key]).toBeTruthy();
+      expect(dark[key]).toBeTruthy();
+    }
+    expect(lensSwatch(-1)).toBe(lensSwatch(OTHER));
+  });
+
+  it('has no circular references in either theme', () => {
+    for (const tokens of [light, dark]) {
+      function visit(key: string, path: string[]) {
+        if (path.includes(key)) throw new Error([...path, key].join(' → '));
+        for (const [, name] of tokens[key].matchAll(/var\(\s*(--[\w-]+)/g))
+          visit(name, [...path, key]);
+      }
+      for (const key of Object.keys(tokens)) visit(key, []);
+    }
   });
 
   it('defines the spacing, control and shell tokens', () => {

@@ -443,7 +443,7 @@
     display: flex;
     gap: 6px;
     align-items: flex-start;
-    color: var(--warning, var(--text-2));
+    color: var(--warn);
     font-size: var(--fs-sm);
   }
   .tree,

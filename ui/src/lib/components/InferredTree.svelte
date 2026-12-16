@@ -158,15 +158,15 @@
         : null}
       {#if outcome}
         <div class="status-row" role="status">
-          {#if outcome.tier}<span class="status-badge">{outcome.tier.toUpperCase()}</span>{/if}
+          {#if outcome.tier}<span class="badge">{outcome.tier.toUpperCase()}</span>{/if}
           {#if outcome.partial}
-            <span class="status-badge warn"
+            <span class="badge warn"
               >Partial · {fmtCount(outcome.incompleteCount, 'open class', 'open classes')}</span
             >
           {/if}
           {#if consistency}
             <span
-              class="status-badge"
+              class="badge"
               class:ok={consistency.tone === 'ok'}
               class:warn={consistency.tone === 'warn'}
               class:danger={consistency.tone === 'danger'}>{consistency.label}</span
@@ -298,25 +298,5 @@
     align-items: center;
     gap: 6px;
     margin-bottom: 6px;
-  }
-  .status-badge {
-    font-size: var(--fs-xs);
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--surface-2, var(--hover));
-    color: var(--text-2);
-    font-weight: 500;
-  }
-  .status-badge.ok {
-    color: var(--ok);
-    background: var(--ok-soft);
-  }
-  .status-badge.warn {
-    color: var(--warn);
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-  }
-  .status-badge.danger {
-    color: var(--danger);
-    background: var(--danger-soft);
   }
 </style>

@@ -98,6 +98,7 @@
     cursor: pointer;
     border-radius: 2px;
     border-bottom: 1px dotted currentColor;
+    color: var(--literal);
   }
   .vec.open {
     border-bottom: 0;

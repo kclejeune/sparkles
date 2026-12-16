@@ -159,8 +159,8 @@
     overflow: auto;
     background: var(--surface);
     border: 1px solid var(--border-strong);
-    border-radius: var(--radius, 6px);
-    box-shadow: var(--shadow-md, 0 4px 16px rgb(0 0 0 / 0.2));
+    border-radius: var(--r);
+    box-shadow: var(--shadow-pop);
     font-size: 12px;
   }
   [role='option'] {

@@ -7,7 +7,15 @@
    * opens on a tap.
    */
   import { base } from '$app/paths';
-  import { CHANNELS, NO_VALUE, OTHER, sizeFactor, type LegendEntry, type Results } from '$lib/lens';
+  import {
+    CHANNELS,
+    lensSwatch,
+    NO_VALUE,
+    OTHER,
+    sizeFactor,
+    type LegendEntry,
+    type Results,
+  } from '$lib/lens';
   import { reportHref } from '$lib/graphrag';
 
   let {
@@ -31,8 +39,7 @@
   );
   const line = $derived(active.map((r) => r.title).join(' · '));
 
-  const swatch = (i: number | undefined) =>
-    i == null ? 'transparent' : i === OTHER ? 'var(--lens-other)' : `var(--lens-${i + 1})`;
+  const swatch = (i: number | undefined) => (i == null ? 'transparent' : lensSwatch(i));
 
   function pick(channel: string, e: LegendEntry) {
     const key = `${channel}:${e.key}`;

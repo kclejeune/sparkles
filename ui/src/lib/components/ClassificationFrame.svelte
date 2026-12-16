@@ -232,22 +232,22 @@
     {/if}
   {:else if result && outcome}
     <div class="status-row" role="status">
-      <span class="status-badge">{outcome.tier.toUpperCase()}</span>
+      <span class="badge">{outcome.tier.toUpperCase()}</span>
       {#if outcome.partial}
-        <span class="status-badge warn"
+        <span class="badge warn"
           >Partial · {fmtCount(outcome.incompleteCount, 'open class', 'open classes')}</span
         >
       {/if}
       {#if consistency}
         <span
-          class="status-badge"
+          class="badge"
           class:ok={consistency.tone === 'ok'}
           class:warn={consistency.tone === 'warn'}
           class:danger={consistency.tone === 'danger'}>{consistency.label}</span
         >
       {/if}
       {#if model.reply?.entity?.incomplete}
-        <span class="status-badge warn">Open class</span>
+        <span class="badge warn">Open class</span>
       {/if}
     </div>
     <p class="provenance">
@@ -391,7 +391,7 @@
             <h4>{type}</h4>
             <ul>
               {#each rows as row (row.ofn)}
-                <li><code>{row.ofn}</code> <span class="badge">Inferred</span></li>
+                <li><code>{row.ofn}</code> <span class="badge inferred">Inferred</span></li>
               {/each}
             </ul>
           {/if}
@@ -545,26 +545,6 @@
     gap: 6px;
     margin: 0.4rem 0 0.25rem;
   }
-  .status-badge {
-    font-size: 0.72rem;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--surface-2, var(--hover));
-    color: var(--text-2);
-    font-weight: 500;
-  }
-  .status-badge.ok {
-    color: var(--ok);
-    background: var(--ok-soft);
-  }
-  .status-badge.warn {
-    color: var(--warn);
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-  }
-  .status-badge.danger {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
   .classify-controls {
     display: flex;
     flex-wrap: wrap;
@@ -604,25 +584,6 @@
   }
   .iri-link:focus-visible {
     box-shadow: var(--focus);
-  }
-  .badge {
-    display: inline-block;
-    color: var(--text-2);
-    font-size: 0.7rem;
-    font-weight: 500;
-    padding: 0 6px;
-    border-radius: 999px;
-    margin-left: 0.4rem;
-    vertical-align: middle;
-  }
-  .badge.inferred {
-    color: var(--spark-ink, var(--text-2));
-    background: var(--spark-soft, var(--hover));
-  }
-  .badge.asserted {
-    color: var(--text-2);
-    border: 1px solid var(--border);
-    background: transparent;
   }
   .source {
     display: grid;

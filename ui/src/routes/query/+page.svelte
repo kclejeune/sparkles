@@ -145,7 +145,7 @@
     type ReasoningSnapshotEntry,
     type ReasoningSnapshotScope,
   } from '$lib/reasoning-ux';
-  import { describe as lensDescribe, entryIds, OTHER } from '$lib/lens';
+  import { describe as lensDescribe, entryIds, nodeSwatch } from '$lib/lens';
   import { Lenses, resultState } from '$lib/lenses.svelte';
 
   /** The diagnosis of an empty result, fetched after the result is shown. */
@@ -3149,12 +3149,7 @@
         kind: n.kind === 'iri' ? 'resource' : n.kind,
         size: typeof v === 'number' ? v : -Infinity,
         degree: degree.get(n.id) ?? 0,
-        color:
-          c == null
-            ? `var(--${n.kind === 'iri' ? 'iri' : n.kind === 'triple' ? 'text-2' : n.kind})`
-            : c === OTHER
-              ? 'var(--lens-other)'
-              : `var(--lens-${c + 1})`,
+        color: nodeSwatch(n.kind, c),
         openable: n.kind === 'iri',
         marked: pick.has(n.id),
         title: [n.title ?? n.label, lensDescribe(n.id, lenses.results)].filter(Boolean).join('\n'),
@@ -6011,7 +6006,7 @@
     background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 6px;
-    box-shadow: var(--shadow, 0 6px 18px rgb(0 0 0 / 0.15));
+    box-shadow: var(--shadow-pop);
   }
   .node-menu .btn {
     justify-content: flex-start;
@@ -6028,7 +6023,7 @@
       border-left: 0;
       border-top: 1px solid var(--border-strong);
       border-radius: 12px 12px 0 0;
-      box-shadow: 0 -6px 18px rgb(0 0 0 / 0.12);
+      box-shadow: var(--shadow-overlay);
       background: var(--surface);
     }
   }

@@ -71,6 +71,23 @@ export const LENS_TOKENS: readonly string[] = [
   '--lens-other',
 ];
 
+/** CSS swatches and canvas colours use the same palette, including "other". */
+export function lensSwatch(index: number): string {
+  return `var(${LENS_TOKENS[index] ?? LENS_TOKENS[OTHER]})`;
+}
+
+const nodeSwatches = {
+  iri: 'var(--iri)',
+  literal: 'var(--literal)',
+  bnode: 'var(--bnode)',
+  triple: 'var(--text-2)',
+  group: 'var(--spark-ink)',
+};
+
+export function nodeSwatch(kind: keyof typeof nodeSwatches, colour?: number): string {
+  return colour == null ? nodeSwatches[kind] : lensSwatch(colour);
+}
+
 /** The palette, read from the CSS tokens of `el` (index `OTHER` is "other"). */
 export function readPalette(el: Element): string[] {
   const css = getComputedStyle(el);

@@ -32,7 +32,7 @@
   } from '$lib/embedding';
   import * as ex from '$lib/explore';
   import { fmtInt, fmtMs } from '$lib/format';
-  import { OTHER } from '$lib/lens';
+  import { lensSwatch, OTHER } from '$lib/lens';
   import { displayIri } from '$lib/rdf';
   import { selection, SELECTION_CAP } from '$lib/selection.svelte';
   import { LatestRun } from '$lib/supersede';
@@ -777,10 +777,7 @@
           <ul>
             {#each legend.list as c (c.key + c.colour)}
               <li>
-                <span
-                  class="sw"
-                  style:background="var(--lens-{c.colour === OTHER ? 'other' : c.colour + 1})"
-                ></span>
+                <span class="sw" style:background={lensSwatch(c.colour)}></span>
                 <span class="lab">{c.label}</span>
                 <span class="faint num">{fmtInt(c.count)}</span>
               </li>
@@ -906,7 +903,7 @@
     border-radius: var(--r);
     font-size: var(--fs-sm);
     pointer-events: none;
-    box-shadow: 0 2px 8px rgb(0 0 0 / 0.15);
+    box-shadow: var(--shadow-pop);
   }
   .tip .tl {
     font-weight: 600;

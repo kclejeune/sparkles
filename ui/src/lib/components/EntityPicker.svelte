@@ -246,7 +246,7 @@
     align-items: center;
     gap: 4px;
     border: 1px solid var(--border-strong);
-    border-radius: var(--radius, 6px);
+    border-radius: var(--r);
     background: var(--surface);
     padding: 2px 6px;
     min-height: 32px;
@@ -299,8 +299,8 @@
     overflow: auto;
     background: var(--surface);
     border: 1px solid var(--border-strong);
-    border-radius: var(--radius, 6px);
-    box-shadow: var(--shadow, 0 6px 18px rgb(0 0 0 / 0.15));
+    border-radius: var(--r);
+    box-shadow: var(--shadow-pop);
   }
   .hit {
     display: flex;

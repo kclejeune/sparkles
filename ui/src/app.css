@@ -26,10 +26,14 @@
   --fs-display: 30px;
   --lh: 1.45;
   --lh-tight: 1.2;
+  --icon-stroke: 1.75;
 
   /* spacing on a 4 px base */
+  --sp-half: 2px;
   --sp-1: 4px;
+  --sp-1-5: 6px;
   --sp-2: 8px;
+  --sp-2-5: 10px;
   --sp-3: 12px;
   --sp-4: 16px;
   --sp-5: 20px;
@@ -89,6 +93,7 @@
   --kw: #34436b;
   --num: #7b4300;
   --comment: var(--text-2);
+  --selection: color-mix(in srgb, var(--iri) 22%, transparent);
   --inferred-soft: color-mix(in srgb, var(--inferred) 16%, transparent);
 
   --ok: #126b40;
@@ -129,28 +134,6 @@
   --focus-ring: var(--iri);
   /* Existing composite widgets use this as a box-shadow. New controls use outlines. */
   --focus: 0 0 0 2px var(--surface), 0 0 0 4px var(--focus-ring);
-
-  /* Compatibility for existing views. New styles use the tokens on the right. */
-  --accent: var(--iri);
-  --accent-fg: var(--surface);
-  --bg-muted: var(--surface-2);
-  --bg-subtle: var(--surface-2);
-  --fg: var(--text);
-  --font-sans: var(--font-ui);
-  --font-sm: var(--fs-sm);
-  --link: var(--iri);
-  --lit: var(--literal);
-  --muted: var(--text-2);
-  --radius: var(--r);
-  --shadow: var(--shadow-pop);
-  --shadow-md: var(--shadow-pop);
-  --space-2: var(--sp-2);
-  --space-3: var(--sp-3);
-  --success: var(--ok);
-  --text-muted: var(--text-2);
-  --warn-bg: var(--warn-soft);
-  --warn-fg: var(--warn);
-  --warning: var(--warn);
 }
 
 /* Generated from the explicit dark theme by node ui/scripts/sync-dark-theme.mjs. */
@@ -387,7 +370,7 @@ pre,
 }
 
 ::selection {
-  background: rgba(36, 89, 199, 0.25);
+  background: var(--selection);
 }
 
 /* --- controls ----------------------------------------------------------- */
@@ -396,7 +379,7 @@ pre,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: var(--sp-1-5);
   height: var(--ctl-h);
   padding: 0 var(--sp-3);
   border: 1px solid var(--border);
@@ -492,7 +475,7 @@ pre,
 }
 .textarea {
   height: auto;
-  padding: 6px 8px;
+  padding: var(--sp-1-5) var(--sp-2);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   resize: vertical;
@@ -667,7 +650,7 @@ details.disclosure > .disclosure-body {
 .row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 /* A page's content: one column that fills the content area at every width, with the
@@ -874,7 +857,7 @@ details.disclosure > .disclosure-body {
 .stat-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--sp-1-5);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -930,7 +913,7 @@ a.stat-chip:hover {
 }
 @media (max-width: 639px) {
   .stat-chips {
-    gap: 4px;
+    gap: var(--sp-1);
   }
   .stat-chip {
     height: 28px;
@@ -1014,7 +997,7 @@ a.stat-chip:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: var(--sp-1-5);
   height: var(--ctl-h-sm);
   padding: 0 var(--sp-2);
   margin: 0;
@@ -1150,7 +1133,7 @@ a.stat-chip:hover {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 a.btn {
   text-decoration: none;
@@ -1198,12 +1181,16 @@ a.btn {
   background: var(--warn-soft);
   color: var(--warn);
 }
+.badge:is(.inferred, .asserted) {
+  vertical-align: middle;
+  margin-inline-start: var(--sp-1-5);
+  font-size: var(--fs-xs);
+}
+.badge.asserted {
+  border: 1px solid var(--border);
+  background: transparent;
+}
 .badge.inferred {
-  /* Scoped badges still refer to the three spark roles. Keep inference
-     distinct from selection even in those views. */
-  --spark: var(--inferred);
-  --spark-ink: var(--inferred);
-  --spark-soft: var(--inferred-soft);
   background: var(--inferred-soft);
   color: var(--inferred);
 }
@@ -1227,7 +1214,7 @@ table.data th {
   font-weight: 500;
   color: var(--text-3);
   font-size: var(--fs-sm);
-  padding: 6px 10px;
+  padding: var(--sp-1-5) var(--sp-2-5);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
   position: sticky;
@@ -1357,7 +1344,7 @@ table.data[data-stack] tbody tr:hover td {
   background: var(--danger-soft);
   color: var(--text);
   border-radius: var(--r);
-  padding: 10px 12px;
+  padding: var(--sp-2-5) var(--sp-3);
 }
 .error-box strong {
   color: var(--danger);
@@ -1405,7 +1392,7 @@ table.data[data-stack] tbody tr:hover td {
 .tabs {
   display: flex;
   align-items: stretch;
-  gap: 2px;
+  gap: var(--sp-half);
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
@@ -1431,7 +1418,7 @@ table.data[data-stack] tbody tr:hover td {
 .tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--sp-1-5);
   height: calc(var(--ctl-h) + 2px);
   padding: 0 var(--sp-3);
   border: 0;
@@ -1577,7 +1564,7 @@ kbd,
   padding: 0;
   margin: 0;
   display: grid;
-  gap: 4px;
+  gap: var(--sp-1);
 }
 .term-links li {
   display: flex;

@@ -366,24 +366,6 @@
   .iri-link:focus-visible {
     box-shadow: var(--focus);
   }
-  .badge {
-    display: inline-block;
-    font-size: 0.7rem;
-    font-weight: 500;
-    padding: 0 6px;
-    border-radius: 999px;
-    margin-left: 0.4rem;
-    vertical-align: middle;
-  }
-  .badge.inferred {
-    color: var(--spark-ink, var(--text-2));
-    background: var(--spark-soft, var(--hover));
-  }
-  .badge.asserted {
-    color: var(--text-2);
-    border: 1px solid var(--border);
-    background: transparent;
-  }
   .explain-btn {
     border: 0;
     background: none;
