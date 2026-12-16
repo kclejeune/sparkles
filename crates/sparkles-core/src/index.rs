@@ -3501,12 +3501,61 @@ mod tests {
     fn cache_keys_preserve_high_block_bits() {
         let (_d3, idx, _d2, _) = both_layouts(&[[1, 2, 3, 4]]);
         let cache = BlockCache::new(1 << 20);
-        for part in [WHOLE, 1] {
-            for b in [1 << 25, u32::MAX as usize, usize::MAX] {
-                assert_ne!(cache.key(&idx, 0, 0, part), cache.key(&idx, b, 0, part));
-                assert_eq!(cache.key(&idx, b, 0, part).1, b);
+        let mut seen = std::collections::HashSet::new();
+        let limit = u32::MAX as usize;
+        let blocks = [0, 1 << 25, limit - 1, limit];
+        #[cfg(target_pointer_width = "64")]
+        let blocks = blocks
+            .into_iter()
+            .chain([limit + 1, usize::MAX - 1, usize::MAX]);
+        for b in blocks {
+            for part in [WHOLE, 1, (BLOCK_ROWS / SEG_ROWS) as u32] {
+                for c in 0..4 {
+                    assert!(seen.insert(cache.key(&idx, b, c, part)), "{b} {c} {part}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn point_reads_stay_sparse_after_scan_and_repeated_eviction_in_one_cache() {
+        let keys = run_keys();
+        let (_d3, idx, _d2, _) = both_layouts(&keys);
+        let cache = BlockCache::new(1 << 24);
+        let b = 1;
+        let first = b * BLOCK_ROWS;
+        let key = keys[first + SEG_ROWS];
+        let mut scanned = 0;
+        idx.for_each_key_range_cols(
+            &cache,
+            &keys[first],
+            &keys[first + BLOCK_ROWS - 1],
+            ALL_COLS,
+            |_, start, end| {
+                scanned += end - start;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(scanned, BLOCK_ROWS);
+        for c in 0..4 {
+            cache.evict_column(&idx, b, c);
+        }
+        for round in 0..=idx.dense_limit(b) {
+            let misses = cache.misses();
+            if round % 2 == 0 {
+                assert!(idx.contains(&cache, &key).unwrap());
+            } else {
+                assert_eq!(idx.count(&cache, &key).unwrap(), 1);
+            }
+            assert_eq!(cache.misses(), misses + 4);
+            assert_eq!(cache.bytes(), (4 * SEG_ROWS * 8) as u64);
+            for c in 0..4 {
+                let segment = cache.key(&idx, b, c, 2);
+                assert!(cache.cache.remove(&segment).is_some());
+            }
+        }
+        assert!(!idx.is_dense(b));
     }
 
     #[test]
