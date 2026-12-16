@@ -39,7 +39,10 @@ Select a dashed inferred edge (e.g., `Alice → Person` via `Manager` and `Emplo
 
 ![The highlighted path from Alice Ng through Manager and Employee to Person matches the two steps in the proof.](../images/explore-why.png)
 
-[Reviewed updates](../API.md#reviewed-updates-and-uploads) bind suggested fixes to the preview's dataset, branch, and head; stale reviews require a fresh preview even if a replacement branch reuses the commit number.
+A SHACL guard preview checks the selected node even when other findings remain.
+[Reviewed updates](../API.md#reviewed-updates-and-uploads) bind a fix to one graph,
+the dataset, branch UUID and head. Replacing a branch invalidates a review even
+when the new branch has the same commit number.
 
 ## Maps
 

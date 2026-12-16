@@ -1331,20 +1331,33 @@ export type QueryReplay = {
 /** Keep the actual POST body private to the run, outside the result, history and URLs. */
 export async function queryWithReplay(
   ds: string,
-  input: string | { name: string; version?: number; values: Record<string, string> },
+  input:
+    | string
+    | { name: string; version?: number; digest?: string; values: Record<string, string> },
   opts: QueryOptions = {},
 ): Promise<{ result: SparklesResult; replay?: QueryReplay }> {
   const stored = typeof input !== 'string';
   const path = `/${enc(ds)}/${stored ? `queries/${enc(input.name)}` : 'sparql'}`;
   const contentType = stored ? 'application/x-www-form-urlencoded' : 'application/sparql-query';
   const payload = stored ? new URLSearchParams(input.values).toString() : input;
-  const params = queryParams({ execution: 'eager', ...opts });
+  // A saved read must stay read-only even on older servers. Writes reject
+  // every explicit at selector, including head. Keep parameter values in POST.
+  const params = queryParams({
+    execution: 'eager',
+    ...opts,
+    at: opts.at || (stored ? 'head' : undefined),
+  });
+  const expected = stored ? input.digest : undefined;
   const post = (suffix: string, accept: string, signal?: AbortSignal, maxBytes?: number) =>
     request(
       path + suffix,
       {
         method: 'POST',
-        headers: { 'Content-Type': contentType, Accept: accept },
+        headers: {
+          'Content-Type': contentType,
+          Accept: accept,
+          ...(expected ? { 'Sparkles-Query-Digest': expected } : {}),
+        },
         body: payload,
         signal,
       },
@@ -1384,6 +1397,8 @@ export async function queryWithReplay(
   const branch = res.headers.get('Sparkles-Branch-Id');
   const version = res.headers.get('Sparkles-Query-Version');
   const digest = res.headers.get('Sparkles-Query-Digest');
+  if (expected && digest !== expected)
+    throw new Error('The saved query changed. Reopen it before running again.');
   if (stored && input.version != null && version != null && String(input.version) !== version)
     throw new Error('The saved query version changed. Reopen it before running again.');
   if (

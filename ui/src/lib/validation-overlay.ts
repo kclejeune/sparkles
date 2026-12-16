@@ -478,7 +478,7 @@ export type WritePreview = {
   head: number;
   commit?: { inserted: number; deleted: number };
   changes?: { total: number; limit: number; truncated: boolean; quads: DiffQuad[] };
-  validation?: GuardReport & { strategy?: string };
+  validation?: GuardReport & { strategy?: string; focused?: ShaclReport & { nodes: Term[] } };
   error?: string;
 };
 
@@ -486,13 +486,13 @@ const PREVIEW = 'application/vnd.sparkles.update-preview+json';
 const APPLY = 'application/vnd.sparkles.update-apply+json';
 
 // Keep form delimiters out of both bodies even if a peer loses the media type.
-function envelope(body: Record<string, string>) {
+function envelope(body: Record<string, string | string[] | undefined>) {
   return JSON.stringify(body).replaceAll('&', '\\u0026');
 }
 
 /** Only the writer can check this condition atomically. Once sent, a write must
  * finish independently of the panel's abortable reads. */
-export function applyUpdate(ds: string, sparql: string, reviewed: Revision) {
+export function applyUpdate(ds: string, sparql: string, reviewed: Revision, graph?: string) {
   return request(`/${enc(ds)}/update?receipt=true`, {
     method: 'POST',
     redirect: 'error',
@@ -501,7 +501,7 @@ export function applyUpdate(ds: string, sparql: string, reviewed: Revision) {
       Accept: 'application/json',
       'If-Match': revisionTag(reviewed),
     },
-    body: envelope({ applyUpdate: sparql, datasetId: reviewed.datasetId }),
+    body: envelope({ applyUpdate: sparql, datasetId: reviewed.datasetId, graph }),
   });
 }
 
@@ -519,6 +519,8 @@ const term = (s: string) => typeof s === 'string' && s.length > 0;
 type UpdateReport = WritePreview & {
   dataset: string;
   datasetId: string;
+  branchId?: string;
+  branch?: string;
   committed: boolean;
   commit: { seq: number; parent: number | null; inserted: number; deleted: number };
   storage?: { status: string };
@@ -580,6 +582,8 @@ export async function previewUpdate(
   expected: Revision,
   changes = 20,
   signal?: AbortSignal,
+  graph?: string,
+  focus?: Term,
 ): Promise<{ report: WritePreview; canApply: boolean }> {
   let headers: Headers;
   let status: number;
@@ -589,7 +593,7 @@ export async function previewUpdate(
       method: 'POST',
       redirect: 'error',
       headers: { 'Content-Type': PREVIEW, Accept: 'application/json' },
-      body: envelope({ previewUpdate: sparql }),
+      body: envelope({ previewUpdate: sparql, graph, focus: focus ? [nodeArg(focus)] : undefined }),
       signal,
     });
     headers = res.headers;
@@ -610,6 +614,8 @@ export async function previewUpdate(
     !sameRevision(expected, served) ||
     report?.dataset !== splitTarget(ds).name ||
     report.datasetId !== served.datasetId ||
+    (report.branchId !== undefined && report.branchId !== served.branchId) ||
+    (report.branch !== undefined && report.branch !== splitTarget(ds).branch) ||
     report.head !== served.commit
   )
     throw new Error(changed);
@@ -629,7 +635,9 @@ export async function previewUpdate(
         (report.storage !== undefined && report.storage?.status !== 'fits') ||
         (report.precondition !== undefined && report.precondition?.status !== 'passed'))) ||
     !validGuard(report.validation) ||
-    !validSummary(report, changes)
+    !validSummary(report, changes) ||
+    (graph !== undefined &&
+      report.changes?.quads.some((q) => q.graph !== (graph === 'default' ? null : `<${graph}>`)))
   )
     throw new Error('The server did not return a consistent update preview. Apply is disabled.');
   const canApply =
@@ -662,6 +670,21 @@ const CHECKED = new Set(['passed', 'warned', 'rejected']);
 export function resolution(r: VResult, p: WritePreview): 'resolved' | 'remains' | 'unknown' {
   const v = p.validation;
   if (!v || (v.language && v.language !== r.lang)) return 'unknown';
+  if (r.lang === 'shacl' && v.focused && CHECKED.has(v.status ?? '')) {
+    const { nodes, results, conforms } = v.focused;
+    if (
+      !Array.isArray(nodes) ||
+      !nodes.some((n) => n && termKey(n) === termKey(r.focus)) ||
+      !Array.isArray(results) ||
+      conforms !== (results.length === 0) ||
+      !results.every((x) => x?.focusNode && x.sourceShape && x.sourceConstraintComponent)
+    )
+      return 'unknown';
+    return resolution(r, {
+      ...p,
+      validation: { language: 'shacl', status: v.status, strategy: 'full', results },
+    });
+  }
   const focus = valueOf(r.focus);
   const value = r.value ? termKey(r.value) : null;
   const listed = (v.results ?? []).some((x) => {

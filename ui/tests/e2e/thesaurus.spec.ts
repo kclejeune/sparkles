@@ -172,7 +172,7 @@ open(
 );
 
 open(
-  'the forms of a named graph lock while the stored default graph holds a copy',
+  'a conditional notes form edits only its named graph and refuses a stale page',
   async ({ page, request }) => {
     const ds = 'thes-graphs-e2e';
     const r = await request.post('/$/datasets', { data: { dbName: ds, dbType: 'mem' } });
@@ -194,13 +194,31 @@ open(
     )}&view=notes`;
     const details = page.getByRole('region', { name: 'Details' });
     await page.goto(url);
-    await expect(details.getByRole('status')).toContainText("a form's save could change them", {
-      timeout: 30_000,
+    const definition = details.getByRole('textbox', { name: 'Definition', exact: true });
+    await definition.fill('Flying birds');
+    const save = details.getByRole('button', { name: 'Save', exact: true });
+    const saved = page.waitForResponse('**/$/forms/*/save');
+    await save.click();
+    const reply = await saved;
+    expect(reply.ok(), await reply.text()).toBe(true);
+    expect(reply.request().headers()['if-match']).toMatch(/^W\/"/);
+    expect(reply.request().postDataJSON().graph).toBe('urn:g');
+    expect(
+      await count(request, ds, `GRAPH <urn:g> { <${TH}owls> <${SKOS}definition> "Flying birds" }`),
+    ).toBe(1);
+    expect(await count(request, ds, note)).toBe(1);
+    await page.reload();
+    await expect(definition).toHaveValue('Flying birds');
+    await definition.fill('Stale draft');
+    await page.route('**/$/forms/*/save', async (held) => {
+      expect((await up('INSERT DATA { <urn:unrelated> <urn:p> 1 }')).ok()).toBe(true);
+      await held.continue();
     });
-    // without the copy the dataset keeps urn:g alone, and the page lifts its lock
-    expect((await up(`DELETE DATA { ${note} }`)).ok()).toBe(true);
-    await page.goto(url);
-    await expect(details).toContainText('built-in SKOS shapes', { timeout: 30_000 });
-    await expect(details.getByText("a form's save could change them")).toHaveCount(0);
+    const refused = page.waitForResponse('**/$/forms/*/save');
+    await save.click();
+    expect((await refused).status()).toBe(412);
+    expect(
+      await count(request, ds, `GRAPH <urn:g> { <${TH}owls> <${SKOS}definition> "Flying birds" }`),
+    ).toBe(1);
   },
 );

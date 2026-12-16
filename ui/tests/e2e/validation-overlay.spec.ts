@@ -67,9 +67,8 @@ open('A10 and A11: badges, and a fix previewed and run', async ({ page, request 
   await editor.fill(text.replace('?value .', '"Ana" .'));
   await panel.getByRole('button', { name: 'Preview' }).click();
   await expect(panel).toContainText('The update would commit.');
-  // the guard validates incrementally, and p1 and p3 keep their results, so its summary
-  // does not list every result of the state and cannot say this one is resolved
-  await expect(panel).toContainText('The preview cannot tell whether this resolves the result.');
+  // The candidate check covers p2 even while p1 and p3 still have violations.
+  await expect(panel).toContainText('The guard would resolve this result.');
   // nothing committed by the preview
   const before = await (await request.get('/$/commits/overlay?limit=1')).json();
   await panel.getByRole('button', { name: 'Apply to overlay / main' }).click();
@@ -182,7 +181,11 @@ open('Apply refuses a replacement branch after the last list check', async ({ pa
   expect(sent.method()).toBe('POST');
   expect(sent.headers()['content-type']).toBe('application/vnd.sparkles.update-preview+json');
   expect(sent.postData()).not.toContain('&');
-  expect(sent.postDataJSON()).toEqual({ previewUpdate: text });
+  expect(sent.postDataJSON()).toEqual({
+    previewUpdate: text,
+    graph: 'default',
+    focus: [`<${EX}p2>`],
+  });
   const url = `**/${ds}@draft/update?receipt=true`;
   const writes: string[] = [];
   await page.route(url, async (route) => {
@@ -192,7 +195,7 @@ open('Apply refuses a replacement branch after the last list check', async ({ pa
     expect(req.headers()['content-type']).toBe('application/vnd.sparkles.update-apply+json');
     expect(req.headers()['if-match']).toBe(`W/"${original.id}:${original.head}:ttl"`);
     expect(req.postData()).not.toContain('&');
-    expect(req.postDataJSON()).toEqual({ applyUpdate: text, datasetId });
+    expect(req.postDataJSON()).toEqual({ applyUpdate: text, datasetId, graph: 'default' });
     expect((await request.delete(branches + '/draft?force=true')).ok()).toBe(true);
     const replacement = await fork();
     expect(replacement.id).not.toBe(original.id);

@@ -52,6 +52,10 @@ The **Unsatisfiability debugger** separates root conflicts from inheriting subcl
 
 ## Nested forms, lists and alternatives
 
+Thesaurus notes and members edit only the selected graph, including nested values
+and list cells. A commit since the page loaded or a replacement branch requires
+a refresh before saving.
+
 SHACL forms open from Explore **Edit** or `/datasets/{name}/edit?iri=…` (Rust `Dataset::forms()`, Python `Dataset.forms`; [spec](../specs/U02-shape-driven-forms/SPEC.md#outcome), [API.md](../API.md#editing-forms)), merging `sh:group`, `sh:order`, and DASH widgets with live validation, **Preview**, and **Save**.
 
 `sh:node` renders atomic nested blank-node forms; SHACL 1.2 lists edit `rdf:List` entries with length/uniqueness checks; path-free `sh:or`/`sh:xone` expose a **Kind of** selector. Caps at 64 nested identities, 512 field views, and 16 levels before flat read-only fallback.

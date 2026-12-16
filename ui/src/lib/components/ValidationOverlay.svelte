@@ -391,11 +391,12 @@
     const tooMany =
       r.kind === 'maxCount' ||
       (r.kind === 'cardinality' && r.max != null && (r.count ?? 0) > r.max);
-    if (tooMany && r.path && r.focus.type === 'uri') {
+    if (tooMany && r.path && r.focus.type === 'uri' && scope.graph !== 'choose') {
+      const pattern = `<${r.focus.value}> <${r.path}> ?v`;
       try {
         const rows = await api.select(
           scope.target,
-          `SELECT ?v WHERE { <${r.focus.value}> <${r.path}> ?v } LIMIT 50`,
+          `SELECT ?v WHERE { ${scope.graph ? `GRAPH <${scope.graph}> { ${pattern} }` : pattern} } LIMIT 50`,
           { signal },
         );
         values = rows.flatMap((x) => (x.v ? [x.v] : []));
@@ -428,7 +429,9 @@
   }
 
   const placeholder = $derived(fix ? hasPlaceholder(fix.text) : false);
-  const fixResolution = $derived(fix?.preview ? resolution(fix.r, fix.preview.report) : null);
+  const fixResolution = $derived(
+    fix?.preview && source?.kind === 'guard' ? resolution(fix.r, fix.preview.report) : null,
+  );
   const currentFix = $derived(
     !!writable &&
       !!fix &&
@@ -442,6 +445,7 @@
   const canRun = $derived(
     currentFix &&
       unchanged &&
+      graphOfFix !== 'choose' &&
       !!fix?.preview?.canApply &&
       !fix.busy &&
       !fix.receipt &&
@@ -475,6 +479,8 @@
         f.revision,
         20,
         scope.controller.signal,
+        scope.graph === 'choose' ? undefined : (scope.graph ?? 'default'),
+        scope.source.kind === 'guard' && f.r.lang === 'shacl' ? f.r.focus : undefined,
       );
       if (
         scope === writable &&
@@ -525,8 +531,9 @@
         onopenquery?.(text);
         return;
       }
+      if (scope.graph === 'choose') return;
       dispatched = true;
-      const res = await applyUpdate(scope.target, text, f.revision);
+      const res = await applyUpdate(scope.target, text, f.revision, scope.graph ?? 'default');
       const receipt = await confirmedReceipt(scope.target, f.revision, res);
       if (!owns()) return;
       f.receipt = receipt;
@@ -742,7 +749,9 @@
           <div class="small vo-preview" role="status">
             <p>Preview for {targetLabel} at commit {p.head}.</p>
             <p>{OUTCOME[p.outcome] ?? p.outcome}{p.error ? ` ${p.error}` : ''}</p>
-            {#if p.outcome === 'commit' && !fix.preview.canApply}
+            {#if graphOfFix === 'choose'}
+              <p>Apply requires one known data graph.</p>
+            {:else if p.outcome === 'commit' && !fix.preview.canApply}
               <p>
                 This server does not advertise conditional Apply. Only the preview is available.
               </p>

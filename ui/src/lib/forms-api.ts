@@ -1,7 +1,7 @@
 // The routes of editing forms (docs/specs/U02-shape-driven-forms.md §3): the form model
 // of a resource, the check of a form's changes and their save.
 
-import { ApiError, json } from './api';
+import { ApiError, json, request } from './api';
 import { onBranch } from './branches';
 import type { FieldChange, FieldResult, FormModel, NodeChange } from './forms';
 import type { Term, Receipt } from './api';
@@ -10,6 +10,8 @@ import type { WritePreview } from './validation-overlay';
 const enc = encodeURIComponent;
 
 export type FormOptions = {
+  graph?: string;
+  ifMatch?: string;
   /** The branch to open the form on (main when absent). */
   branch?: string | null;
   /** A past state (the form is then read-only). */
@@ -29,20 +31,39 @@ export type FormOptions = {
  * `GET /$/forms/{ds}?focus=`: the form model of a resource, or with `class` and an empty
  * `focus` the form of a new instance.
  */
-export function getForm(ds: string, focus: string, opts: FormOptions = {}): Promise<FormModel> {
+export async function getForm(
+  ds: string,
+  focus: string,
+  opts: FormOptions = {},
+): Promise<FormModel> {
   const p = new URLSearchParams(opts.class ? { class: opts.class } : { focus });
+  if (opts.graph) p.set('graph', opts.graph);
   if (opts.at) p.set('at', opts.at);
   if (opts.lang) p.set('lang', opts.lang);
   if (opts.shapes) p.set('shapes', opts.shapes);
   if (opts.nested) p.set('nested', 'true');
-  return json<FormModel>(`/$/forms/${enc(onBranch(ds, opts.branch))}?${p}`, {
+  const response = await request(`/$/forms/${enc(onBranch(ds, opts.branch))}?${p}`, {
     signal: opts.signal,
     cache: 'no-store',
   });
+  const model = (await response.json()) as FormModel;
+  if (
+    opts.graph &&
+    (model.dataGraph !== opts.graph ||
+      model.branch !== (opts.branch || 'main') ||
+      (model.graph ?? 'default') !== opts.graph ||
+      (opts.ifMatch && response.headers.get('ETag') !== opts.ifMatch))
+  )
+    throw new Error(
+      'The server did not confirm the selected graph and revision. Refresh the page.',
+    );
+  return model;
 }
 
 /** The body of a check or a save. */
 export type FormChangeBody = {
+  graph?: string;
+  ifMatch?: string;
   /** The resource; a new instance names its `class` instead. */
   focus?: string;
   class?: string;
@@ -80,9 +101,10 @@ export type FormSaveAnswer = Receipt & {
 /** The current values of the fields another commit changed since the form loaded them. */
 export type FieldConflict = { id: string; now: Term[]; node?: Term };
 
-const post = (body: FormChangeBody, signal?: AbortSignal): RequestInit => ({
+const post = ({ ifMatch, ...body }: FormChangeBody, signal?: AbortSignal): RequestInit => ({
   method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
+  redirect: 'error',
+  headers: { 'Content-Type': 'application/json', ...(ifMatch ? { 'If-Match': ifMatch } : {}) },
   body: JSON.stringify(body),
   signal,
 });

@@ -159,9 +159,9 @@ describe('query', () => {
     await api.query('ds', 'SELECT * {}', { execution: 'auto' });
     expect(calls[1].url).toBe('/ds/sparql?execution=auto');
     await api.runStoredQuery('ds', 'q', {}, { execution: 'server' });
-    expect(calls[2].url).toBe('/ds/queries/q');
+    expect(calls[2].url).toBe('/ds/queries/q?at=head');
     await api.runStoredQuery('ds', 'q', {});
-    expect(calls[3].url).toBe('/ds/queries/q?execution=eager');
+    expect(calls[3].url).toBe('/ds/queries/q?at=head&execution=eager');
   });
 
   it('reads a streamed answer that stopped at the row limit as one with no total', async () => {
@@ -595,7 +595,12 @@ describe('workbench downloads', () => {
   });
 
   it('keeps stored bindings in the POST body and pins the version actually executed', async () => {
-    const stored = { name: 'people', version: 7, values: { person: 'private & value' } };
+    const stored = {
+      name: 'people',
+      version: 7,
+      digest: 'original',
+      values: { person: 'private & value' },
+    };
     let current = '8';
     const calls = stubFetch((url) => {
       const version = new URL(url, 'https://example.org').searchParams.get('version') ?? current;
@@ -608,7 +613,8 @@ describe('workbench downloads', () => {
     const pending = api.queryWithReplay('ds@review', stored, { send: 1, execution: 'server' });
     stored.values.person = 'edited';
     const run = await pending;
-    expect(calls[0].url).toBe('/ds@review/queries/people?send=1&version=7');
+    expect(calls[0].url).toBe('/ds@review/queries/people?at=head&send=1&version=7');
+    expect(new Headers(calls[0].init.headers).get('Sparkles-Query-Digest')).toBe('original');
     current = '9';
     await run.replay!.download('text/csv');
     expect(calls[1].url).toBe('/ds@review/queries/people?at=commit%3A41&version=7');
@@ -694,7 +700,7 @@ describe('workbench downloads', () => {
 
   it('keeps the received result without replay evidence and never retries expired history at head', async () => {
     const calls = stubFetch((url) =>
-      url.includes('at=') ? jsonResponse({ error: 'expired' }, 410) : native(source),
+      url.includes('at=commit') ? jsonResponse({ error: 'expired' }, 410) : native(source),
     );
     const stored = await api.queryWithReplay('ds@review', { name: 'people', values: {} });
     expect(stored.replay).toBeUndefined();

@@ -972,17 +972,11 @@ precondition, undo and redo revert commits, **Start session** creates a
 `skos.<user>.<date>` branch, the change feed reloads the page after another writer's
 commit, and a protected branch or a reader's access makes the page read-only. The page
 reads its tag from the graph it edits and is read-only when it cannot, so no edit leaves
-without a precondition. The notes and members forms save through the forms of U02, whose
-saves check the stored values of the fields they change instead of the commit. The page
-lets them edit only a dataset that keeps no graph but the one it edits, and only when the
-form's target is that graph. A form reads every graph and deletes a removed value's
-nested nodes and list cells wherever they are, and its model names the graph of a list's
-members but not of its cells, so no narrower check could keep a save inside one graph.
-The check reads the stored default graph by its Jena name, `urn:x-arq:DefaultGraph`, so a
-stored copy of a named graph's triple counts as another graph, and a default graph that the
-server serves as the union of the named graphs does not. A caller whose grants cover only
-some graphs or triples cannot see every graph the check needs, so the forms are read-only
-for it. `/$/whoami` reports these limits for a dataset's main branch only, so with
+without a precondition. The notes and members forms scope the U02 model, check and save to the
+selected graph. The form requires the same branch tag as the page, including the
+commit number. Edits to a named graph leave other copies of a value, nested
+nodes and list cells untouched. The forms remain read-only under partial graph
+or triple grants. `/$/whoami` reports these limits for a dataset's main branch only, so with
 authentication on, the forms are read-only on other branches for every caller but a local
 one or a server administrator, until roadmap item 611 answers a caller's access per
 branch.

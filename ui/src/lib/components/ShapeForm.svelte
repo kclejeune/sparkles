@@ -67,6 +67,8 @@
     ondraft,
     cls,
     shapes,
+    graph,
+    ifMatch,
     groups,
     onmodel,
   }: {
@@ -76,6 +78,8 @@
     iri: string;
     /** A new instance of this class instead of `iri` (U02 Phase 2). */
     cls?: string;
+    graph?: string;
+    ifMatch?: string;
     /** The branch the form is open on; a save to a new session branch moves it there. */
     branch?: string | null;
     prefixes: PrefixMap;
@@ -159,6 +163,8 @@
     try {
       const m = await getForm(ds, iri, {
         branch,
+        graph,
+        ifMatch,
         lang,
         nested: true,
         signal: c.signal,
@@ -196,6 +202,9 @@
     void ds;
     void iri;
     void cls;
+    void graph;
+    void ifMatch;
+    void shapes;
     untrack(() => load());
     return () => ctl?.abort();
   });
@@ -292,6 +301,8 @@
   function body() {
     return {
       ...(cls ? { class: cls } : { focus: iri }),
+      graph,
+      ifMatch,
       ...(openBranch !== MAIN ? { branch: openBranch } : {}),
       ...(shapes ? { shapes } : {}),
       changes: changes.changes,
@@ -304,12 +315,14 @@
   async function runCheck(): Promise<FormCheckAnswer | null> {
     if (!nChanges) return null;
     const key = changeKey;
+    const owner = ctl;
     // A failed or incomplete recheck must not leave an earlier approval current.
     check = null;
     checking = true;
     checkError = null;
     try {
-      const answer = await checkForm(ds, body());
+      const answer = await checkForm(ds, body(), owner?.signal);
+      if (owner !== ctl || owner?.signal.aborted || key !== changeKey) return null;
       check = { answer, key };
       if (answer.conflicts?.length) {
         conflicts = answer.conflicts;
@@ -331,7 +344,8 @@
   }
 
   async function onSave() {
-    if (!model || !nChanges || saving) return;
+    if (!model || !nChanges || saving || checking || loading || loadError || (graph && !ifMatch))
+      return;
     if (!editable) return showSummary(STATE_MSG);
     if (conflicts?.length) return showSummary('Choose a value for each field that changed.');
     let p = plan;
@@ -357,7 +371,9 @@
     saveError = null;
     confirmed = null;
     try {
+      const owner = ctl;
       const r = await saveForm(ds, body());
+      if (owner !== ctl || owner?.signal.aborted) return;
       if ('conflict' in r) {
         conflicts = r.conflict;
         showSummary('Some of these fields changed since you opened the form.');
@@ -374,7 +390,7 @@
       if (a.branch !== openBranch) branch = a.branch === MAIN ? null : a.branch;
       onsaved?.(a);
       // a new instance's page moves to the resource it made
-      if (cls) return;
+      if (cls || graph) return;
       await load();
       api.branches(ds).then(
         (l) => (branchList = l.branches),

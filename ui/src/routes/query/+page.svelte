@@ -903,7 +903,13 @@
       toasts.push('error', 'Fill in the required parameters', missing.join(', '));
       return;
     }
-    void run({ name: d.name, version: d.version.version, kind: savedKind, values });
+    void run({
+      name: d.name,
+      version: d.version.version,
+      digest: d.version.digest,
+      kind: savedKind,
+      values,
+    });
   }
 
   async function deleteSaved() {
@@ -1916,6 +1922,7 @@
   type StoredRun = {
     name: string;
     version: number;
+    digest: string;
     kind: api.QueryType;
     values: Record<string, string>;
   };

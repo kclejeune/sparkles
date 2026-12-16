@@ -1603,7 +1603,12 @@ function reviewedUpdate(req, res, ds, p, preview) {
     req.method !== 'POST' ||
     typeof text !== 'string' ||
     !text.trim() ||
-    Object.keys(body).length !== (preview ? 1 : 2) ||
+    Object.keys(body).some(
+      (k) =>
+        !(
+          preview ? ['previewUpdate', 'graph', 'focus'] : ['applyUpdate', 'datasetId', 'graph']
+        ).includes(k),
+    ) ||
     ['query', 'update', 'at', 'dryRun'].some((key) => p.has(key))
   )
     return fail(res, 400, 'Invalid update envelope');

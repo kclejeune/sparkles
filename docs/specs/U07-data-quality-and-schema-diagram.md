@@ -613,15 +613,12 @@ cost does not grow with the dataset.
 11. **When Run is enabled.** Run needs a preview of the same text whose outcome is
     `commit`, and a canvas at the head. A placeholder variable left in the text disables
     Preview. Comments, literals and IRIs that contain the same name do not count.
-12. **Resolved or not.** The preview's guard summary decides. The result is still reported
-    when the summary lists the same focus node, shape, component, path and value. It is
-    resolved only when the summary is conclusive: the guard validated the state, the list
-    is not truncated, and it lists every result of the state. A full validation lists them
-    all. An incremental validation lists only the shapes and focus nodes it validated
-    again, so its list is complete only when the exact total equals the number listed.
-    Otherwise the panel says it cannot tell, and the overlay validates again after the
-    update runs. Under an incremental guard on a dataset with other results, that is the
-    usual answer, and item 121 lets the preview validate the result's focus node in full.
+12. **Resolution of a finding.** A guard-based SHACL preview requests a complete
+    report on the selected focus node in the candidate state. The panel matches the
+    focus, shape, component, path and value. Other findings may remain. Without a
+    focused report the panel needs complete guard evidence to establish resolution.
+    A truncated summary or incomplete incremental coverage leaves the result unknown.
+    A guard report cannot establish resolution for a different shape source.
 13. **The list view.** When Phase 4 was built, Explore's node-link canvas had no list
     view, so the overlay had its own **Nodes with results** table. Item 120 removed that
     table, and the **List** view that U10 added shows the lens's column. The overlay
@@ -649,7 +646,8 @@ cost does not grow with the dataset.
 For an explicit write after a preview, the [C15 Apply representation](C15-write-previews.md#reviewed-updates)
 checks the dataset, serving branch, requested name and reviewed head. The server
 rejects a stale revision even when the branch list matched just before the request.
-The guard still evaluates the write. The condition alone cannot establish whether
+The overlay sends the same single graph in both envelopes and disables Apply for
+ambiguous graph selections. The guard still evaluates the write. The condition alone cannot establish whether
 the fix resolves the selected result.
 
 ### Scope changes

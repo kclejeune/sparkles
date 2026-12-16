@@ -847,6 +847,7 @@ export async function readHead(
 ): Promise<{ etag: string | null; commit: number }> {
   const res = await request(headUrl(target, graph), {
     method: 'HEAD',
+    headers: { Accept: 'text/turtle' },
     cache: 'no-store',
     signal,
   });

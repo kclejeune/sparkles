@@ -20,7 +20,6 @@
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { getForm, type FormSaveAnswer } from '$lib/forms-api';
-  import type { FormModel } from '$lib/forms';
   import { fmtInt } from '$lib/format';
   import { useCommands, usePageSearch, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
@@ -61,7 +60,6 @@
     moveEdit,
     normLang,
     ORDERED,
-    otherGraphsQuery,
     parseDetails,
     readHead,
     rootsQuery,
@@ -444,9 +442,12 @@
     const b = branch;
     if (!iri || !ds) return;
     const ctl = new AbortController();
-    void getForm(ds, iri, { branch: b, signal: ctl.signal })
-      .then((m) => (formShapes = m.fields.length ? undefined : 'skos'))
-      .catch(() => (formShapes = 'skos'));
+    formShapes = 'skos';
+    void getForm(ds, iri, { branch: b, graph: graph ?? 'default', signal: ctl.signal })
+      .then((m) => {
+        if (!ctl.signal.aborted) formShapes = m.fields.length ? undefined : 'skos';
+      })
+      .catch(() => {});
     return () => ctl.abort();
   });
   // open the path to a selection made from a link
@@ -842,49 +843,15 @@
     }
   }
 
-  // The notes and members forms read every graph, write where the dataset's forms setting
-  // says, and delete a removed value's nested nodes and list cells wherever they are. The
-  // page lets them edit only a dataset that keeps no graph but the one it shows, where no
-  // write can reach another graph, and only when their target is that graph.
-  let formModel = $state<{ key: string; m: FormModel } | null>(null);
-  /** For a target and graph, whether the dataset holds triples elsewhere (absent: unread). */
-  let otherGraphs = $state<{ key: string; others: boolean } | null>(null);
-  const graphsKey = $derived(`${target}|${graph ?? ''}|${head?.commit}`);
-  $effect(() => {
-    if (view !== 'notes' && view !== 'members') return;
-    const key = graphsKey;
-    const t = target;
-    const g = graph;
-    if (otherGraphs?.key === key) return;
-    void api
-      .query(t, otherGraphsQuery(g), { nocache: true })
-      .then((r) => !!r.boolean)
-      .catch(() => true)
-      .then((others) => {
-        // an answer for a page that has moved on is dropped
-        if (key === graphsKey) otherGraphs = { key, others };
-      });
-  });
-  const formKey = $derived(`${selected}|${branch}|${formShapes}|${view}|${head?.commit}`);
-  const formLock = $derived.by(() => {
-    if (readonly) return 'The page is read-only, so the form is too.';
-    // the graphs a caller cannot read are hidden from the check below
-    if (graphRestricted(auth.who, name, branch))
-      return branch && branch !== MAIN
-        ? `The page cannot read which graphs your access covers on ${branch}, so it cannot tell whether a form’s save stays in the graph it edits, and the form is read-only.`
-        : 'Your access covers only some graphs of this dataset, so the page cannot tell whether a form’s save stays in the graph it edits, and the form is read-only.';
-    const fm = formModel?.key === formKey ? formModel.m : null;
-    if (!fm) return null;
-    const here = graph ?? null;
-    const graphName = (g: string | null) => (g ? iriName(g, prefixes) : 'the default graph');
-    if ((fm.graph ?? null) !== here)
-      return `The form would write to ${graphName(fm.graph ?? null)}, not to ${graphName(here)} that the page edits, so it is read-only here.`;
-    const others = otherGraphs?.key === graphsKey ? otherGraphs.others : null;
-    if (others === null) return 'Checking the graphs of the dataset…';
-    if (others)
-      return `The dataset keeps triples outside ${graphName(here)}, and a form's save could change them, so the form is read-only here.`;
-    return null;
-  });
+  // Changing graph, serving branch or head discards both the draft and its check.
+  const formKey = $derived(JSON.stringify([target, selected, graph, formShapes, view, head?.etag]));
+  const formLock = $derived(
+    readonly
+      ? 'The page is read-only, so the form is too.'
+      : graphRestricted(auth.who, name, branch)
+        ? 'The page cannot confirm full graph access for form validation.'
+        : null,
+  );
 
   const title = $derived(selected ? nameOf(selected) : '');
   const typeBadges = $derived(
@@ -1435,6 +1402,8 @@
                         {prefixes}
                         {title}
                         shapes={formShapes}
+                        graph={graph ?? 'default'}
+                        ifMatch={head?.etag ?? undefined}
                         groups={formShapes === 'skos'
                           ? view === 'members'
                             ? [`${GROUP}Members`]
@@ -1447,7 +1416,6 @@
                               ? `Edit the members of ${title}`
                               : `Edit the notes of ${title}`,
                           )}
-                        onmodel={(m) => (formModel = { key: formKey, m })}
                       />
                     </fieldset>
                   {/key}

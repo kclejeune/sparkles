@@ -122,6 +122,7 @@ export type NestedNode = NodeModel & {
 export type NestedTemplate = NodeModel & { node: string[] };
 
 export type FormModel = {
+  dataGraph?: string;
   formFormat: 1;
   focus: string | null;
   types: string[];

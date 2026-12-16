@@ -117,6 +117,17 @@ describe('resolution', () => {
     head: 3,
     validation: { language: 'shacl', status: 'warned', strategy: 'full', results, truncated },
   });
+  it('uses complete evidence for the selected focus even when the summary is truncated', () => {
+    const p = preview([], true);
+    const focused = { nodes: [r().focus], conforms: true, results: [] };
+    p.validation!.focused = focused;
+    expect(resolution(r(), p)).toBe('resolved');
+    focused.nodes = [uri(EX + 'other')];
+    expect(resolution(r(), p)).toBe('unknown');
+    focused.nodes = [r().focus];
+    focused.conforms = false;
+    expect(resolution(r(), p)).toBe('unknown');
+  });
   it('reads the guard summary of a preview', () => {
     const x = r();
     const same = {
@@ -445,6 +456,29 @@ describe('reviewed validation writes', () => {
     }
   });
 
+  it('carries the reviewed graph through Apply and refuses a diff in another graph', async () => {
+    const send = vi.fn(async (_path: string, _init: RequestInit) =>
+      Response.json(report, { headers }),
+    );
+    vi.stubGlobal('fetch', send);
+    const focus = uri('urn:s');
+    await expect(
+      previewUpdate('ds@draft', text, draft, 20, undefined, 'urn:g', focus),
+    ).rejects.toThrow();
+    await previewUpdate('ds@draft', text, draft, 20, undefined, 'default', focus);
+    await applyUpdate('ds@draft', text, draft, 'default');
+    expect(JSON.parse(String(send.mock.calls[1][1].body))).toEqual({
+      previewUpdate: text,
+      graph: 'default',
+      focus: ['<urn:s>'],
+    });
+    expect(JSON.parse(String(send.mock.calls[2][1].body))).toEqual({
+      applyUpdate: text,
+      graph: 'default',
+      datasetId,
+    });
+  });
+
   it.each([400, 415])('never falls back to a raw write on legacy HTTP %i', async (status) => {
     const send = vi.fn(async () =>
       Response.json({ error: "missing 'update' parameter" }, { status }),
@@ -488,6 +522,8 @@ describe('reviewed validation writes', () => {
     { wouldCommit: false },
     { head: 4 },
     { datasetId: draft.branchId },
+    { branchId: datasetId },
+    { branch: 'main' },
     { commit: { ...report.commit, inserted: '1' } },
     { commit: { ...report.commit, parent: 2 } },
     { commit: { ...report.commit, seq: 3 } },
