@@ -7372,3 +7372,14 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
     assert!(!keep_lower(&limits, bytes, bytes));
     assert!(keep_lower(&limits, 32 << 20, 32 << 20));
 }
+
+#[test]
+fn mixed_split_handoff_requires_a_finite_small_ledger() {
+    assert!(small_mixed_remainder(2, (0, 6, 12, 16)));
+    assert!(small_mixed_remainder(3, (0, 1, 1, 31)));
+    assert!(!small_mixed_remainder(1, (0, 6, 12, 16)));
+    assert!(!small_mixed_remainder(2, (1, 6, 12, 16)));
+    assert!(!small_mixed_remainder(2, (0, 6, 12, 0)));
+    assert!(!small_mixed_remainder(2, (0, 6, 17, 16)));
+    assert!(!small_mixed_remainder(2, (0, 6, usize::MAX, 16)));
+}

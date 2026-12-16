@@ -5269,6 +5269,16 @@ pub(super) fn classify(
     result
 }
 
+/// A small mixed ledger that survived a second upper can be handed to
+/// exact settlement. Unknown type rows and unproved consistency never
+/// qualify. The caller keeps every open pair if settlement declines.
+fn small_mixed_remainder(
+    splits: usize,
+    (unsat, _, classes, types): (usize, usize, usize, usize),
+) -> bool {
+    splits >= 2 && unsat == 0 && types != 0 && classes.saturating_add(types) <= 32
+}
+
 /// Keep a medium lower bound only on an unrestricted run with room
 /// for a second state. The first is already charged in `live` and stays
 /// charged until it is returned or dropped before a refinement.
@@ -6796,6 +6806,18 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
+                if large_ontology
+                    && cap.extra_types.is_some()
+                    && small_mixed_remainder(cap.split, cap.open_work())
+                    && limits.charge.is_none()
+                    && limits.deadline.is_none()
+                    && limits.cancelled.is_none()
+                    && limits.dl_work.is_none()
+                    && limits.dl_attempt_work.is_none()
+                    && limits.dl_attempt_width.is_none()
+                {
+                    return Ok(SplitRun::Stop);
+                }
                 // Once only a handful of class pairs survive several
                 // splits, try the existing exact module settlement. A
                 // refusal leaves every open pair for the fallback.
