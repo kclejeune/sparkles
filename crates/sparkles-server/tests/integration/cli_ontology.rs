@@ -1055,8 +1055,9 @@ Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s)) Declaration(Obje
 SubObjectPropertyOf(:r :s)
 TransitiveObjectProperty(:t)
 SubClassOf(:K ObjectSomeValuesFrom(:r :S))
+SubClassOf(:S ObjectSomeValuesFrom(:t :D1))
 SubClassOf(:S ObjectMaxCardinality(1 :t :D1))
-ClassAssertion(:K :a)
+ClassAssertion(:D1 :a)
 )
 ";
 

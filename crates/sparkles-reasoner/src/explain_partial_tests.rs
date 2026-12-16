@@ -2022,6 +2022,45 @@ fn proof_premise_refusal_precedes_the_copy_and_releases_scratch() {
 }
 
 #[test]
+fn wide_proof_bindings_admit_the_replacement_buffer_before_growth() {
+    // The 513th binding needs a 1024-slot buffer while the old 512 slots are live.
+    for cap in [8 << 10, 13 << 10] {
+        with_settlement_search(|s| {
+            let budget = Budget::new(Some(cap));
+            let mut search = Search {
+                budget: &budget,
+                settlement: Settlement::new(&budget),
+                held: Held::new(&budget),
+                ..s
+            };
+            let (root, _) = search.fact([10, 11, 12]).ok().unwrap();
+            let before = search.held.bytes();
+            let values = [7; 513];
+            let result = search.keep_one(root, 0, &[], &values, &mut Vec::new());
+            if cap == 8 << 10 {
+                assert!(
+                    matches!(result, Err(Stop::Error(ref e)) if BudgetFailure::from_anyhow(e).is_some())
+                );
+                assert_eq!(search.binds.capacity(), 512);
+                assert!(search.insts.is_empty());
+                assert!(search.by_head[root as usize].is_empty());
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(search.binds, values);
+                assert_eq!(search.binds.capacity(), 1024);
+                assert_eq!(search.by_head[root as usize], [0]);
+            }
+            assert_eq!(
+                search.held.bytes(),
+                before + INST_BYTES + search.binds.capacity() * size_of::<u64>()
+            );
+            drop(search);
+            assert_eq!(budget.used(), 0);
+        });
+    }
+}
+
+#[test]
 fn cancellation_in_a_wide_binding_never_publishes_an_instance() {
     with_settlement_search(|mut s| {
         s.fact([10_000, 20_000, 30_000]).ok().unwrap();

@@ -31,7 +31,8 @@ pub(super) fn append_worker(
         s.scan_step()?;
         let bytes = dl_reduce::axiom_retained_heap_bytes(&ax);
         s.push(dst, ax)?;
-        outputs.bytes -= bytes;
+        debug_assert!(outputs.bytes >= bytes);
+        outputs.bytes = outputs.bytes.saturating_sub(bytes);
     }
     Ok(())
 }
@@ -46,7 +47,8 @@ impl MeteredAxioms<'_> {
             s.scan_step()?;
             let bytes = dl_reduce::axiom_retained_heap_bytes(&k);
             s.push(dst, k)?;
-            self.heap -= bytes;
+            debug_assert!(self.heap >= bytes);
+            self.heap = self.heap.saturating_sub(bytes);
         }
         Ok(())
     }
