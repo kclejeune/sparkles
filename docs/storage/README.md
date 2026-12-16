@@ -88,7 +88,7 @@ Write guards inspect either candidate before publication; rejections keep the pr
 
 ## Encryption at rest
 
-Sparkles encrypts query spill files (`--spill encrypted`), [backup repositories](../operations/README.md#backups), and [runtime secrets](../operations/README.md#settings-and-notifications) (`--secrets-key`). [Encryption at rest](../specs/F11-encryption-at-rest.md) excludes live indexes, vocabulary, and WAL; use host volume encryption.
+Sparkles provides optional encryption for temporary query spill files (`sparkles serve --spill encrypted`), [backup repositories](../operations/README.md#backups) (configured with independent recovery keys via [encrypted repositories](../USAGE.md#encrypted-repositories)), and sealed [runtime model secrets](../operations/README.md#settings-and-notifications) (`--secrets-key`). [Encryption at rest](../specs/F11-encryption-at-rest.md) excludes live indexes, vocabulary, and WAL; protect the data directory with host volume encryption.
 
 ## Compaction, clones and integrity
 

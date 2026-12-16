@@ -16,6 +16,16 @@ in one cohesive toolset.
 
 ![A CONSTRUCT query's results drawn as a graph of people, who they know and where they work, with one person's neighborhood highlighted](docs/images/graph.png)
 
+## Start with a task
+
+Choose a short exercise to try one part of Sparkles, or follow the [museum tutorial](docs/examples/museum/README.md) to connect queries, reasoning, validation, and provenance in one dataset.
+
+| Reader | First task | Next step |
+|---|---|---|
+| Ontology curators | Follow the [museum ontology and validation tutorial](docs/examples/museum/ontology-and-validation.md) to trace attributions, preview `owl:sameAs` on a branch, and check SHACL baselines. | Explore the [ontology workbench](docs/visualization/ontology-workbench.md) and review branches in `/ui/`. |
+| Application developers | [Create, update, and query a dataset over HTTP](docs/GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) or run the [local and HTTP quickstart](#getting-started) below. | Follow the [museum tutorial](docs/examples/museum/README.md) and pin a snapshot to compare original and corrected answers. |
+| AI developers | Follow the [museum memory and evidence tutorial](docs/examples/museum/memory-and-evidence.md) without a model to review, recall, correct, and withdraw cited claims. | Connect an [MCP client](docs/ai/README.md#ai-and-agents) and check memory grants before enabling writes. |
+
 ## Design principles
 
 Sparkles is built to feel cohesive end to end, pairing semantic web standards with
@@ -114,7 +124,7 @@ export PATH="$PWD/target/release:$PATH"
 cd "$(mktemp -d)"
 ```
 
-Load a triple and query it locally:
+Load a triple, verify the count, insert a second triple, and confirm the post-update count locally:
 
 ```sh
 cat > books.ttl <<'EOF'
@@ -122,7 +132,12 @@ cat > books.ttl <<'EOF'
 EOF
 sparkles load --create --loc ./books books.ttl
 sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+sparkles update --loc ./books \
+  'INSERT DATA { <https://example.org/book> <https://example.org/author> "M. Vale" }'
+sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
+
+The first query prints `1` and the post-update query prints `2`.
 
 ### HTTP query
 
@@ -133,13 +148,15 @@ local `--loc` command):
 sparkles serve --data ./data --loc books=./books
 ```
 
-In a second terminal, wait for readiness and run the same query over HTTP:
+In a second terminal, wait for server and dataset readiness, then run the same query over HTTP:
 
 ```sh
-curl --retry 5 -fsS 'http://localhost:3030/$/ready'
+curl --retry 5 -fsS 'http://localhost:3030/$/ready/books'
 curl -fsS localhost:3030/books/sparql -H 'Accept: text/csv' \
   --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
+
+If `cargo build` fails, confirm `rustc --version` matches [rust-toolchain.toml](rust-toolchain.toml) and that system CA certificates are installed. If a local `--loc` command reports a lock, stop the server holding `sparkles.lock` or query it over HTTP. If port `3030` is busy, pass `--port 3031` to `sparkles serve`.
 
 Continue with [creating and querying a dataset over HTTP](docs/GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) or the [museum tutorial](docs/examples/museum/README.md).
 

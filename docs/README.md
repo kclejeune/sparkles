@@ -102,9 +102,9 @@ to identify configuration changes and data conversion steps.
 * Check [bulk loading](benchmarks/loading/RESULTS.md) and [server memory](benchmarks/memory/RESULTS.md)
   when sizing a deployment. For query latency, see [WatDiv](benchmarks/watdiv/RESULTS.md),
   [synthetic queries](benchmarks/synthetic/RESULTS.md) and [DBpedia](benchmarks/dbpedia/RESULTS.md).
-* For [OWL classification](benchmarks/el-classification/RESULTS.md), distinguish
-  [Horn reasoning timings](benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
-  from [coverage and agreement on the ORE sample](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set).
+* For reasoning evidence, see [OWL 2 EL](benchmarks/owl-el.md), [OWL 2 DL](benchmarks/owl-dl.md),
+  and [OWL 2 RL and QL](benchmarks/owl-rl-ql.md), which separate classification speed,
+  materialization wall time, and query-rewriting coverage on named corpora.
 * [Run the benchmarks](BENCHMARKING.md) or review [reverted experiments](PERFORMANCE-EXPERIMENTS.md).
 
 ## Reference

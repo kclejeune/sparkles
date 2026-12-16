@@ -191,32 +191,42 @@ sparkles --help
 
 The release binary is written to `target/release/sparkles`. Run `sparkles help COMMAND`, `sparkles completions SHELL`, or `sparkles man` for CLI help, shell completions, and manual pages.
 
+If the source build fails, confirm that `rustc --version` matches the channel pinned in `rust-toolchain.toml` and that Linux CA certificates are installed for crate downloads. If `sparkles serve` cannot bind `127.0.0.1:3030`, pass `--port 3031` to select another port. If a local `--loc` command reports a locked database, stop the server holding `sparkles.lock` or target the server over HTTP with `--server` and `--dataset`.
+
 ## First dataset over HTTP and the web UI
 
-With a server listening on `http://localhost:3030` (from Docker Compose, Nix, or `sparkles serve --data ./data`), create a dataset, upload an RDF file, and run a SPARQL query. Every step below works either with `curl` or through the workbench at `http://localhost:3030/ui/`.
+With a server listening on `http://localhost:3030` (from Docker Compose, Nix, or `sparkles serve --data ./data`), create a dataset, verify readiness, upload an RDF file, apply an update, and check the post-update count. Every step below works either with `curl` or through the workbench at `http://localhost:3030/ui/`.
 
-1. **Create a persistent dataset.** Send a JSON request to `/$/datasets` (or open `http://localhost:3030/ui/` and choose **New dataset**):
+1. **Create a persistent dataset and verify readiness.** Send a JSON request to `/$/datasets` (or open `http://localhost:3030/ui/` and choose **New dataset**), then confirm `/$/ready/catalog` returns `200`:
 
    ```sh
    curl -fsS -X POST http://localhost:3030/$/datasets \
      -H 'Content-Type: application/json' \
      -d '{"dbName":"catalog","dbType":"persistent"}'
+   curl --retry 5 -fsS http://localhost:3030/$/ready/catalog
    ```
 
-2. **Upload an RDF file.** Send any Turtle file to the Graph Store Protocol endpoint (or use the dataset's **Upload** view in `/ui/`). Sparkles also reads N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, and Jena binary formats, and accepts multipart file uploads at `POST /catalog/upload`:
+2. **Upload an RDF file.** Write a sample Turtle file (or use your own) and send it to the Graph Store Protocol endpoint (or use the dataset's **Upload** view in `/ui/`). Sparkles also reads N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, and Jena binary formats, and accepts multipart file uploads at `POST /catalog/upload`:
 
    ```sh
+   printf '%s\n' '<https://example.org/book> <https://example.org/title> "A book" .' > data.ttl
    curl -fsS -X PUT 'http://localhost:3030/catalog/data?default' \
      -H 'Content-Type: text/turtle' \
      --data-binary @data.ttl
    ```
 
-3. **Query the dataset and inspect it in `/ui/`.** Send a SPARQL `SELECT` query to `POST /catalog/sparql`:
+3. **Update the dataset and verify the post-update count.** Run a SPARQL `SELECT` count, insert a second triple via `POST /catalog/update`, and confirm the count increases from `1` to `2`:
 
    ```sh
    curl -fsS http://localhost:3030/catalog/sparql \
      -H 'Accept: text/csv' \
-     --data-urlencode 'query=SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10'
+     --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+   curl -fsS -X POST http://localhost:3030/catalog/update \
+     -H 'Content-Type: application/sparql-update' \
+     --data-raw 'INSERT DATA { <https://example.org/book> <https://example.org/author> "M. Vale" }'
+   curl -fsS http://localhost:3030/catalog/sparql \
+     -H 'Accept: text/csv' \
+     --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
    ```
 
    Open `http://localhost:3030/ui/` in a browser to browse classes and resources, run queries with visual profiles, inspect commit history, or start an isolated branch in the ontology workbench.
@@ -231,4 +241,5 @@ Move from a running server to guided workflows, security hardening, operations, 
 | UI tour and gallery | Visual overview of `/ui/`, including query exploration, OWL 2/SHACL editing, and history diffs. | [UI tour and gallery](visualization/ui-tour.md) |
 | Server and security | Authentication (OIDC, Bearer, mTLS, Basic), dataset and graph access control, TLS, and query budgets. | [Server and security](server/README.md) |
 | Deploy and operate | Incremental backups, replication, integrity checks, upgrades, and operational monitoring. | [Deploy and operate](operations/README.md) |
-| Reference | Complete CLI flags, HTTP contracts, and runtime environment overrides. | [CLI reference](USAGE.md), [HTTP API](API.md), [Environment variables](ENVIRONMENT.md) |
+| Benchmarks and adoption | Scoped query, bulk load, and OWL reasoning evidence alongside engine comparisons and compatibility boundaries. | [Benchmarks](BENCHMARKS.md), [Compare engines](COMPARISON.md), [Capability matrix](CAPABILITIES.md) |
+| Reference and development | Complete CLI flags, HTTP contracts, runtime environment overrides, and contributor build and test setup. | [CLI reference](USAGE.md), [HTTP API](API.md), [Environment variables](ENVIRONMENT.md), [Development](DEVELOPMENT.md) |

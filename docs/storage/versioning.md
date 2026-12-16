@@ -29,7 +29,14 @@ sparkles query --loc ./books-history --at snapshot:first 'SELECT (COUNT(*) AS ?n
 sparkles query --loc ./books-history 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
-Named snapshots pin commits across compaction (optional expiry, schedules, materialization); retention windows keep recent commits within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and pruned metadata returns `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
+Named snapshots pin commits across compaction (optional expiry, schedules, materialization); retention windows keep recent commits within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). Configure history expiry and collect expired revisions with:
+
+```sh
+sparkles snapshot retain --loc ./books-history --keep-age 7d --max-bytes 20GiB
+sparkles snapshot gc --loc ./books-history
+```
+
+A running server runs the equivalent of `snapshot gc` every minute. States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and commits that expire outside both the retention window and any named snapshot return `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
 
 The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/ui-tour.md#history-diffs-and-branches)).
 

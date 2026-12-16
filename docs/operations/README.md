@@ -58,6 +58,8 @@ Inspect startup limits, `GET /$/server/memory`, and `sparkles_query_pool_*`. [Me
 | Query `507` | Named [budget](../API.md#budgets) (rows, bytes, memory, spill) |
 | Write `507` | Free disk space and [storage quota](../API.md#storage-quotas) (`sparkles quota`) |
 
+Control temporary query spill files with `--spill on|encrypted|off`, `--spill-dir DIR`, `--query-spill-mb`, and `--spill-max-mb`. `--spill encrypted` encrypts spill files under in-memory keys, while `--spill off` keeps intermediate query state off disk ([memory and caches](../USAGE.md#memory-and-caches)).
+
 ### Observability
 
 Trace requests with `X-Request-Id` in access logs and `sparkles::audit` for admin actions. `/$/metrics` exports Prometheus (`--metrics-fuseki-names`, `--metrics-addr`). The `otel` feature exports [OpenTelemetry](../ENVIRONMENT.md#logging-and-opentelemetry) traces, metrics, and logs, propagating trace context on outbound `SERVICE`/`LOAD`.
@@ -130,7 +132,7 @@ sequenceDiagram
     Note over P,R: Promotion mints new UUID and lineage
 ```
 
-Replicas bootstrap from a verified capture or backup, requiring whole-dataset read access on the `replication` endpoint or a verified mutual TLS peer in the configured roster. Check lag and contact age in [replication status](../API.md#replication); `/$/health/replica` succeeds if any replica is ready. Promotion is manual: stop primary writes, compare heads, and [promote](../USAGE.md#replication) (a lagging replica can lose recent writes). Promotion mints a new dataset ID (`forkedFrom`), and callers pass the original `Sparkles-Dataset-Id` with `minCommit` to detect commits beyond that fork.
+Replicas bootstrap from a verified capture or backup, requiring whole-dataset read access on the `replication` endpoint ([replication grants](../server/README.md#replication-grants)) or a verified mutual TLS peer in the configured roster. Check lag and contact age in [replication status](../API.md#replication); `/$/health/replica` succeeds if any replica is ready. Promotion is manual: stop primary writes, compare heads, and [promote](../USAGE.md#replication) (a lagging replica can lose recent writes). Promotion mints a new dataset ID (`forkedFrom`), and callers pass the original `Sparkles-Dataset-Id` with `minCommit` to detect commits beyond that fork.
 
 ### Upgrades and on-disk formats
 

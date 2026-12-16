@@ -176,6 +176,34 @@ A local command opens the store directly. If a server holds the directory
 and the command reports a lock, stop that server or use its
 [HTTP query endpoint](../../API.md#per-dataset-sparql-protocol-fuseki-compatible).
 
+### Run the catalog query over HTTP and reconnect
+
+Serve the same store over HTTP after finishing the local `--loc` commands so no other process holds `sparkles.lock`:
+
+```sh
+sparkles serve --data "$scratch/data" --loc museum="$db" --port 3030
+```
+
+In a second terminal, wait for dataset readiness and run `vale.rq` against the HTTP endpoint to confirm the same corrected two-row result:
+
+```sh
+curl --retry 5 -fsS 'http://127.0.0.1:3030/$/ready/museum'
+curl -fsS http://127.0.0.1:3030/museum/sparql \
+  -H 'Accept: text/csv' \
+  --data-urlencode query@vale.rq
+```
+
+Stop the server with Ctrl+C and start it again with the same `sparkles serve` command to verify persistence across a restart, then reconnect and read the pinned `original` snapshot over HTTP:
+
+```sh
+curl --retry 5 -fsS 'http://127.0.0.1:3030/$/ready/museum'
+curl -fsS 'http://127.0.0.1:3030/museum/sparql?at=snapshot:original' \
+  -H 'Accept: text/csv' \
+  --data-urlencode query@vale.rq
+```
+
+The pinned HTTP read returns only *West Pier*, matching the local `--at snapshot:original` result. Stop the server before running the local `sparkles memory recall` commands in the next section.
+
 ## Cite a retained attribution
 
 A research assistant needs to explain an earlier answer about *Salt Marsh*.
@@ -228,3 +256,15 @@ Continue with the same museum collection to explore reasoning, validation baseli
 
 - [Museum ontology and validation tutorial](ontology-and-validation.md) traces attributions to their owning graphs, previews an `owl:sameAs` link on a branch, catches an unintended inference, explains reasoning coverage and fallback, and compares `warn`, `--grandfather`, and `reject` validation baselines while verifying `main` stays untouched.
 - [Museum memory and evidence tutorial](memory-and-evidence.md) reviews, recalls, corrects, and withdraws a museum claim without a model while checking citations, recorded revisions, valid time, last-support removal, grants, privacy, costs, and evaluation.
+
+## Next guides
+
+Continue with the separate guides for search, spatial and graph queries, tooling, and server administration:
+
+| Topic | What it covers | Guide |
+|---|---|---|
+| Search, spatial, and graph queries | Full-text BM25, HNSW vectors, hybrid search, path search, graph algorithms, and GeoSPARQL 1.1. | [Search and graph analysis](../../search/README.md) |
+| Tools and editor integration | RDF 1.2 formats, CLI file tools, SPARQL formatter, linter, and language server. | [Formats and tooling](../../querying/formats-and-tooling.md), [Editors](../../editors.md) |
+| Storage, locking, and history expiry | Exclusive `sparkles.lock` ownership, WAL crash recovery, optional encryption, snapshot pins, and history retention expiry. | [Storage and history](../../storage/README.md), [Versioning and history](../../storage/versioning.md) |
+| Server security and replication grants | Authentication, dataset and graph grants, triple protections, and replication endpoint permissions. | [Server and security](../../server/README.md) |
+| Administration, spill, and recovery | Readiness checks, query memory and disk spill limits, isolated backup restore drills, and replication. | [Deployment and operations](../../operations/README.md) |

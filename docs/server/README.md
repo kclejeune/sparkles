@@ -104,6 +104,17 @@ ASK { GRAPH <urn:catalog:public> { ?book <https://example.org/title> ?title } }
 
 [Graph grants](../API.md#graph-level-access-control) name the default graph explicitly (wildcards exclude it). [Triple protections](../API.md#protections-of-triples) filter by predicate, subject class, graph, or caller-bound pattern, though visible triples can still mention IRIs from hidden facts. Named [view grants](../API.md#incremental-views) open no endpoint alone; without one, reads need full coverage or matching view-principal grants (`403 view-access`, audited).
 
+### Replication grants
+
+Asynchronous [read replicas](../operations/README.md#replication) authenticate with either a mutual-TLS peer certificate in `--peer-roster-file` / `[[peers]]` or a user grant that allows whole-dataset `read` access on the `replication` endpoint (graph-restricted grants cannot replicate):
+
+```toml
+[[users.grants]]
+dataset = "books"
+level = "read"
+endpoints = ["replication"]
+```
+
 ### Read-view preparation limits
 
 Embedded Rust callers bound memory, time, and cancellation for filtered reads via `GraphAccess::masked_controlled` and `Preparation`, retaining the reservation while active ([access control](../ARCHITECTURE.md#engine-enforced-access-control), [bounded preparation](../specs/C29-bounded-view-preparation/README.md)). Guarded `Dataset` queries and [SHACL forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) do not share this budget.
