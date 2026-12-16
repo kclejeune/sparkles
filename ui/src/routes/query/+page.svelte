@@ -162,6 +162,7 @@
     kind: string;
     result?: api.SparklesResult;
     replay?: api.QueryReplay;
+    identityConflict?: boolean;
     execution?: api.QueryOptions['execution'];
     progress?: Progress;
     storedName?: string;
@@ -511,7 +512,13 @@
   }
 
   function comparisonScope(tabId: string, o: Outcome): ReasoningSnapshotScope | null {
-    if (!o.result || !resultState(o.result) || o.limit == null || (!o.query && !o.replay))
+    if (
+      o.identityConflict ||
+      !o.result ||
+      !resultState(o.result) ||
+      o.limit == null ||
+      (!o.query && !o.replay)
+    )
       return null;
     return {
       tabId,
@@ -545,9 +552,9 @@
     };
     const t0 = performance.now();
     try {
-      const res = o.replay
-        ? await o.replay.compareOff(preview, controller.signal)
-        : await api.query(onBranch(o.ds, o.branch), o.query!, {
+      const { result: res, identityConflict } = o.replay
+        ? { result: await o.replay.compareOff(preview, controller.signal), identityConflict: false }
+        : await api.queryWithReplay(onBranch(o.ds, o.branch), o.query!, {
             send: scope.limit,
             reasoning: false,
             at: scope.revision,
@@ -557,6 +564,7 @@
           });
       if (controller.signal.aborted || outcomes[tabId]?.result !== o.result) return;
       if (
+        identityConflict ||
         snapshotRevisionOf(res) !== scope.revision ||
         res.queryType !== o.result.queryType ||
         (scope.datasetId && res.meta.datasetId !== scope.datasetId && !o.replay) ||
@@ -943,6 +951,15 @@
 
   // the save dialog
   let saveOpen = $state(false);
+  function beginSave(name: string) {
+    const draft = captureDraft();
+    const owns = savedReads.claim('save');
+    return { name, draft, current: () => owns() && ds === name && isCurrentDraft(draft) };
+  }
+  let saveTarget = $state.raw<ReturnType<typeof beginSave>>();
+  $effect(() => {
+    if (saveOpen && !saveTarget?.current()) saveOpen = false;
+  });
   let saveName = $state('');
   let saveDescription = $state('');
   let saveRows = $state<(ParamRow & { use: boolean })[]>([]);
@@ -973,6 +990,8 @@
   );
 
   function openSave() {
+    if (!ds) return;
+    saveTarget = beginSave(ds);
     savedOpen = false;
     example = null;
     const d = activeStored;
@@ -1004,17 +1023,21 @@
     savedOpen = false;
     const name = ds;
     if (!name) return;
+    const owner = beginSave(name);
     let checked = known?.terms ? known : undefined;
     if (!checked) {
       try {
         checked = await askApi.checkQuery(onBranch(name, branch), src.query, {
           terms: true,
           reasoning: inferencesOf(reasoningFor(name)),
+          signal: savedReads.signal('save'),
         });
       } catch {
         // without terms nothing is proposed, and the dialog still opens
       }
     }
+    if (!owner.current()) return;
+    saveTarget = owner;
     const prefixes = { ...app.prefixes(name), ...(checked?.prefixes ?? {}) };
     example = {
       question: src.question,
@@ -1039,7 +1062,10 @@
   }
 
   async function saveStored() {
-    if (!ds || saveIssues.length) return;
+    const owner = saveTarget;
+    if (!owner?.current() || saving || saveIssues.length) return;
+    const { name, draft } = owner;
+    const title = saveName;
     saving = true;
     const ex = example;
     const rows = [...saveRows.filter((r) => r.use), ...exampleRows];
@@ -1049,34 +1075,32 @@
           ex.proposals.filter((p) => p.use),
           ex.prefixes,
         )
-      : active.query;
+      : draft.text;
     const def = buildDefinition(text, saveDescription, rows, ex ? [ex.question] : []);
     try {
-      const name = ds,
-        title = saveName,
-        draft = captureDraft();
       const r = await api.putStoredQuery(name, title, def);
       app.libraryVersion++;
-      if (ds !== name) return;
-      storedDefs[`${name}/${title}`] = r;
-      if (!ex && isCurrentDraft(draft)) {
-        active.stored = title;
-        forms[activeId] = formDefaults(r.parameters);
+      if (owner.current()) {
+        storedDefs[`${name}/${title}`] = r;
+        if (!ex) {
+          active.stored = title;
+          forms[activeId] = formDefaults(r.parameters);
+        }
+        saveOpen = false;
+        example = null;
+        toasts.push(
+          'success',
+          r.changed ? `Saved ${title} (version ${r.version.version})` : `${title} is unchanged`,
+        );
       }
-      saveOpen = false;
-      toasts.push(
-        'success',
-        r.changed ? `Saved ${saveName} (version ${r.version.version})` : `${saveName} is unchanged`,
-      );
       if (ex?.suggestion) {
         try {
-          await askApi.deleteSuggestion(ds, ex.suggestion);
+          await askApi.deleteSuggestion(name, ex.suggestion);
         } catch (e) {
           toasts.error('The query is saved, but the suggestion could not be removed', e);
         }
-        void loadSuggestions(ds);
+        if (ds === name) void loadSuggestions(name);
       }
-      example = null;
     } catch (e) {
       if (e instanceof api.ApiError && e.status === 403)
         toasts.push('error', 'Saving a query needs admin access', e.message);
@@ -1100,14 +1124,15 @@
   let suggestionsError = $state<string | null>(null);
 
   async function loadSuggestions(name: string) {
+    const owns = savedReads.claim('suggestions');
     try {
       const list = await askApi.suggestions(name);
-      if (ds === name) {
+      if (owns() && ds === name) {
         suggestionList = list;
         suggestionsError = null;
       }
     } catch (e) {
-      if (ds === name) {
+      if (owns() && ds === name) {
         suggestionList = [];
         suggestionsError =
           e instanceof api.ApiError && e.status === 404 ? null : api.errorMessage(e);
@@ -2136,7 +2161,7 @@
         // as cursors, so a streamed answer cut at the row limit has no total. A
         // comparison runs both reads eagerly, since it compares whole results or counts.
         const execution: api.QueryOptions['execution'] = compareOn ? 'eager' : 'server';
-        const [{ result, replay }, earlier] = await Promise.all([
+        const [current, earlier] = await Promise.all([
           read({ ...opts, execution }),
           compareOn
             ? against
@@ -2144,7 +2169,9 @@
               : read({ ...opts, execution, at: fromAt })
             : Promise.resolve(undefined),
         ]);
-        const base = earlier?.result;
+        const { result, replay } = current;
+        const identityConflict = current.identityConflict || earlier?.identityConflict;
+        const base = identityConflict ? undefined : earlier?.result;
         const elapsed = performance.now() - started;
         if (!canFinish()) return;
         // Keep the user's chosen view only when re-running the same kind of query.
@@ -2164,6 +2191,7 @@
           kind: result.queryType,
           result,
           replay,
+          identityConflict,
           execution,
           storedName: stored?.name,
           ...(base && base.queryType === result.queryType
@@ -4467,13 +4495,23 @@
       {/if}
       {#if outcome.result && outcome.view !== 'explain'}
         {@const m = outcome.result.meta}
+        {#if outcome.identityConflict}
+          <div class="notice warn" role="alert">
+            Comparison unavailable. The server returned conflicting dataset, branch, commit or graph
+            scope information. Only the received result is shown.
+          </div>
+        {/if}
         {#if m.truncated || m.describeTruncated}
           <div class="notice warn" role="status">
             Partial result. {coverageLabel(coverage(outcome.result))}.
-            {m.truncated === 'bytes'
-              ? 'The browser reached its ' + fmtBytes(RESULT_BYTES) + ' preview limit.'
-              : 'The row limit was reached.'}
-            Narrow the query or download the original run.
+            {#if m.describeTruncated}
+              The server reached its DESCRIBE limit. Narrow the query to get a complete result.
+            {:else}
+              {m.truncated === 'bytes'
+                ? 'The browser reached its ' + fmtBytes(RESULT_BYTES) + ' preview limit.'
+                : 'The row limit was reached.'}
+              Narrow the query or download the original run.
+            {/if}
           </div>
         {:else if api.totalUnknown(m)}
           <div class="notice">
@@ -5338,9 +5376,9 @@
   width={560}
 >
   <p class="muted small">
-    {example ? 'The query' : "The editor's query"} is saved on the server for /{ds}. Each run binds
-    every parameter to a single value of its type, so a value can never change the query's shape. It
-    is also available as an MCP tool.
+    {example ? 'The query' : "The editor's query"} is saved on the server for /{saveTarget?.name}.
+    Each run binds every parameter to a single value of its type, so a value can never change the
+    query's shape. It is also available as an MCP tool.
   </p>
   <div class="save-form">
     <label class="field">

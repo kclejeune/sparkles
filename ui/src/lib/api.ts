@@ -1336,7 +1336,7 @@ export async function queryWithReplay(
     | string
     | { name: string; version?: number; digest?: string; values: Record<string, string> },
   opts: QueryOptions = {},
-): Promise<{ result: SparklesResult; replay?: QueryReplay }> {
+): Promise<{ result: SparklesResult; replay?: QueryReplay; identityConflict?: boolean }> {
   const stored = typeof input !== 'string';
   const path = `/${enc(ds)}/${stored ? `queries/${enc(input.name)}` : 'sparql'}`;
   const contentType = stored ? 'application/x-www-form-urlencoded' : 'application/sparql-query';
@@ -1400,8 +1400,9 @@ export async function queryWithReplay(
   if (at) body.at = at;
   const result = normalizeResult(body);
   const scope = res.headers.get('Sparkles-Graph-Scope');
-  const nativeScope = result.meta.graphScope;
-  if (scope) result.meta.graphScope = scope;
+  if (scope) result.meta.graphScope ??= scope;
+  if (res.headers.get('Sparkles-Describe-Truncated')?.toLowerCase() === 'true')
+    result.meta.describeTruncated = true;
   const commit = res.headers.get('Sparkles-Commit');
   const dataset = res.headers.get('Sparkles-Dataset-Id');
   const branch = res.headers.get('Sparkles-Branch-Id');
@@ -1413,20 +1414,28 @@ export async function queryWithReplay(
     throw new Error('The saved query changed. Reopen it before running again.');
   if (requestedVersion != null && version != null && String(requestedVersion) !== version)
     throw new Error('The saved query version changed. Reopen it before running again.');
+  // Missing replay headers are common on older servers. Only contradictory
+  // evidence disqualifies the received rows from a comparison.
+  const servingId = selected === MAIN ? dataset : branch;
+  const servedCommit = commit == null ? result.meta.commit : Number(commit);
+  if (
+    (commit != null && (!/^(0|[1-9]\d*)$/.test(commit) || !Number.isSafeInteger(servedCommit))) ||
+    (requestedCommit != null && servedCommit != null && Number(requestedCommit) !== servedCommit) ||
+    (result.meta.commit != null && result.meta.commit !== servedCommit) ||
+    (scope != null && result.meta.graphScope !== scope) ||
+    (selected === MAIN
+      ? branch !== null || branchName !== null
+      : (branchName != null && branchName !== selected) ||
+        (branch != null && branch === dataset)) ||
+    (servingId != null && result.meta.datasetId != null && result.meta.datasetId !== servingId)
+  )
+    return { result, identityConflict: true };
   if (
     res.status !== 200 ||
     !commit ||
-    !/^(0|[1-9]\d*)$/.test(commit) ||
-    !Number.isSafeInteger(Number(commit)) ||
-    (requestedCommit != null && Number(requestedCommit) !== Number(commit)) ||
     !dataset ||
     !scope ||
-    (nativeScope != null && nativeScope !== scope) ||
-    (selected === MAIN
-      ? branch !== null || branchName !== null
-      : !branch || branch === dataset || branchName !== selected) ||
-    (result.meta.commit != null && result.meta.commit !== Number(commit)) ||
-    (result.meta.datasetId != null && result.meta.datasetId !== (branch ?? dataset)) ||
+    (selected !== MAIN && (!branch || !branchName)) ||
     (stored && (!version || !/^\d+$/.test(version) || !digest))
   )
     return { result };
@@ -1467,6 +1476,10 @@ export async function queryWithReplay(
     if (graph && !downloadFormats(result).some((format) => format.accept === accept))
       throw new Error('Choose a dataset format to keep named graphs.');
     const response = await replay(pinned, accept, signal);
+    if (graph && response.headers.get('Sparkles-Describe-Truncated')?.toLowerCase() === 'true') {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('The server truncated the DESCRIBE result. No file was saved.');
+    }
     const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
     if (graph && type !== accept) {
       await response.body?.cancel().catch(() => {});

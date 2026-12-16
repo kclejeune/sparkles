@@ -46,9 +46,14 @@ test.describe('at 1440 pixels', () => {
       await visit(page, url);
       await palette(page);
       await expect(group(page, 'Go to'), url).toBeVisible();
-      if (command)
+      if (command) {
+        // Empty search suggests only the first six page commands.
+        await expect(group(page, 'This page')).toBeVisible();
+        await search(page).fill('>');
         await expect(group(page, 'This page').getByRole('option', { name: command })).toBeVisible();
-      else await expect(group(page, 'This page')).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        await expect(search(page)).toHaveValue('');
+      } else await expect(group(page, 'This page')).toHaveCount(0);
       await page.keyboard.press('Escape');
       await expect(list(page)).toHaveCount(0);
     }
@@ -175,6 +180,28 @@ test.describe('at 1440 pixels', () => {
     await expect(page.locator('.cm-content')).toContainText('LIMIT 5');
   });
 
+  test('opening a saved query keeps the compared branch and revision', async ({ page }) => {
+    const query = {
+      name: 'lookup',
+      query: 'SELECT * WHERE { ?s ?p ?o } LIMIT 7',
+      kind: 'SELECT',
+      version: { version: 1, digest: 'lookup' },
+    };
+    await page.route('**/$/queries/foaf', (route) => route.fulfill({ json: { queries: [query] } }));
+    await page.route('**/$/queries/foaf/lookup', (route) => route.fulfill({ json: query }));
+    await visit(page, '/ui/query?ds=foaf&branch=dev&at=commit:60&against=main');
+    await palette(page, '?');
+    await option(page, 'lookup').click();
+    await expect(page.locator('.cm-content')).toContainText('LIMIT 7');
+    const params = new URL(page.url()).searchParams;
+    expect(Object.fromEntries(params)).toEqual({
+      ds: 'foaf',
+      branch: 'dev',
+      at: 'commit:60',
+      against: 'main',
+    });
+  });
+
   test('entity mode searches entities only', async ({ page }) => {
     await onDataset(page, 'uni');
     await visit(page, '/ui/admin/server');
@@ -227,9 +254,11 @@ test.describe('at 1440 pixels', () => {
     await page.keyboard.press('Escape');
 
     await visit(page, '/ui/workbench/thesaurus?ds=thes');
+    const labels = page.getByRole('searchbox', { name: 'Search labels' });
+    await expect(labels).toBeVisible();
     await page.locator('main h1').click();
     await page.keyboard.press('/');
-    await expect(page.getByRole('searchbox', { name: 'Search labels' })).toBeFocused();
+    await expect(labels).toBeFocused();
 
     await visit(page, '/ui/admin/server');
     await page.keyboard.press('/');

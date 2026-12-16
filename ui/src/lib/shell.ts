@@ -135,6 +135,12 @@ export function navLink(
       link += '&branch=' + encodeURIComponent(branch);
     const at = scope.get('at');
     if (at && ['/query', '/explore'].includes(href)) link += '&at=' + encodeURIComponent(at);
+    if (href === '/query') {
+      for (const key of ['from', 'against']) {
+        const value = scope.get(key);
+        if (value) link += `&${key}=${encodeURIComponent(value)}`;
+      }
+    }
   }
   return link;
 }

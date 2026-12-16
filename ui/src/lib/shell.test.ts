@@ -28,6 +28,20 @@ it('only forwards supported selectors in the same dataset', () => {
   expect(navLink('/ui', '/query', 'a b', scope)).toBe(
     '/ui/query?ds=a%20b&branch=draft&at=commit%3A5',
   );
+  for (const [key, value] of [
+    ['from', 'commit:2'],
+    ['against', 'other/branch'],
+  ]) {
+    const comparison = new URLSearchParams(scope);
+    comparison.set(key, value);
+    expect(navLink('/ui', '/query', 'a b', comparison)).toBe(
+      `/ui/query?ds=a%20b&branch=draft&at=commit%3A5&${key}=${encodeURIComponent(value)}`,
+    );
+    expect(navLink('/ui', '/explore', 'a b', comparison)).toBe(
+      '/ui/explore?ds=a%20b&branch=draft&at=commit%3A5',
+    );
+    expect(navLink('/ui', '/query', 'other', comparison)).toBe('/ui/query?ds=other');
+  }
   expect(navLink('/ui', '/explore', 'other', scope)).toBe('/ui/explore?ds=other');
   expect(navLink('/ui', '/ask', 'a b', scope)).toBe('/ui/ask?ds=a%20b');
   expect(navLink('/ui', '/admin/server', 'a b', scope)).toBe('/ui/admin/server');

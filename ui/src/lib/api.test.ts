@@ -593,6 +593,7 @@ describe('workbench downloads', () => {
     const run = await api.queryWithReplay('ds@review', 'SELECT * {}');
     expect(run.result.rows).toEqual(answer.rows);
     expect(run.replay).toBeUndefined();
+    expect(run.identityConflict).toBeUndefined();
   });
 
   it('keeps stored bindings in the POST body and pins the version actually executed', async () => {
@@ -733,13 +734,41 @@ describe('workbench downloads', () => {
     expect(wrong.bodyUsed).toBe(true);
   });
 
+  it('cancels a full download when the server reports DESCRIBE truncation', async () => {
+    const partial = new Response('partial', {
+      headers: {
+        ...source,
+        'Content-Type': 'application/n-quads',
+        'Sparkles-Describe-Truncated': 'true',
+      },
+    });
+    stubFetch((url) =>
+      url.includes('at=')
+        ? partial
+        : new Response(JSON.stringify({ queryType: 'DESCRIBE', triples: [] }), { headers: source }),
+    );
+    const run = await api.queryWithReplay('ds@review', 'DESCRIBE <urn:s>');
+    await expect(run.replay!.download('application/n-quads')).rejects.toThrow('truncated');
+    expect(partial.bodyUsed).toBe(true);
+  });
+
+  it('flags contradictory identity even when the replay headers are missing', async () => {
+    stubFetch(() => jsonResponse({ ...answer, meta: { commit: 42 } }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}', { at: 'commit:41' });
+    expect(run.identityConflict).toBe(true);
+    expect(run.replay).toBeUndefined();
+    expect(run.result.rows).toEqual(answer.rows);
+  });
+
   it('withholds replay when the branch, revision or native graph scope disagrees', async () => {
     stubFetch(() => native(source));
-    for (const ds of ['ds', 'ds@other'])
-      expect((await api.queryWithReplay(ds, 'SELECT * {}')).replay).toBeUndefined();
-    expect(
-      (await api.queryWithReplay('ds@review', 'SELECT * {}', { at: 'commit:42' })).replay,
-    ).toBeUndefined();
+    for (const ds of ['ds', 'ds@other', 'ds@review']) {
+      const run = await api.queryWithReplay(ds, 'SELECT * {}', {
+        at: ds === 'ds@review' ? 'commit:42' : 'commit:41',
+      });
+      expect(run.replay).toBeUndefined();
+      expect(run.identityConflict).toBe(true);
+    }
     stubFetch(
       () =>
         new Response(JSON.stringify({ ...answer, meta: { graphScope: 'union=true' } }), {

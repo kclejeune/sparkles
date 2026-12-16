@@ -59,6 +59,40 @@ test('the graph comparison distinguishes the same statement in different graphs'
 
 const gridcell = (page: Page, name: string) => page.getByRole('gridcell', { name, exact: true });
 
+for (const side of [59, 60]) {
+  for (const mismatch of ['commit', 'branch']) {
+    test(`a contradictory ${mismatch} at commit ${side} prevents comparison but keeps received JSON`, async ({
+      page,
+    }) => {
+      await seedQueryTab(page, 'foaf', graphQuery);
+      await page.route('**/foaf@dev/sparql?**', (route) => {
+        const requested =
+          new URL(route.request().url()).searchParams.get('at') === 'commit:59' ? 59 : 60;
+        const commit =
+          requested === side && mismatch === 'commit' ? (side === 59 ? 60 : 59) : requested;
+        const branch = requested === side && mismatch === 'branch' ? 'other' : 'dev';
+        return route.fulfill({
+          headers: { ...headers, 'Sparkles-Commit': String(commit), 'Sparkles-Branch': branch },
+          json: {
+            queryType: 'CONSTRUCT',
+            triples: [triple],
+            meta: { sentRows: 1, totalRows: 1, commit },
+          },
+        });
+      });
+      await page.goto('/ui/query?ds=foaf&branch=dev&from=commit:59&at=commit:60');
+      await expect(
+        page.getByRole('alert').filter({ hasText: 'Comparison unavailable' }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole('group', { name: 'Changes between the two commits' }),
+      ).toHaveCount(0);
+      await raw(page).click();
+      expect(JSON.parse(await save(page, 'Save received JSON')).triples).toEqual([triple]);
+    });
+  }
+}
+
 test('a capped graph keeps the received prefix and downloads the pinned dataset beyond it', async ({
   page,
 }) => {
@@ -104,6 +138,29 @@ test('a capped graph keeps the received prefix and downloads the pinned dataset 
   const params = new URL(requests[1].url()).searchParams;
   expect(params.get('at')).toBe('commit:60');
   expect(params.has('send')).toBe(false);
+});
+
+test('a server-truncated DESCRIBE cannot be downloaded as a full graph', async ({ page }) => {
+  await seedQueryTab(page, 'foaf', 'DESCRIBE <urn:s>');
+  const partial = { ...headers, 'Sparkles-Describe-Truncated': 'true' };
+  await page.route('**/foaf@dev/sparql?**', (route) =>
+    route.request().headers().accept === 'application/n-quads'
+      ? route.fulfill({
+          headers: partial,
+          contentType: 'application/n-quads',
+          body: '<urn:s> <urn:p> <urn:o> .',
+        })
+      : route.fulfill({ headers: partial, json: { queryType: 'DESCRIBE', triples: [triple] } }),
+  );
+  await page.goto('/ui/query?ds=foaf&branch=dev');
+  await runQueryButton(page).click();
+  await raw(page).click();
+  await expect(page.getByText(/server reached its DESCRIBE limit/)).toBeVisible();
+  const downloads: string[] = [];
+  page.on('download', (file) => downloads.push(file.suggestedFilename()));
+  await page.getByRole('button', { name: 'N-Quads' }).click();
+  await expect(page.getByText(/server truncated the DESCRIBE result/)).toBeVisible();
+  expect(downloads).toEqual([]);
 });
 
 test('a saved download preserves the submitted version, digest and form after edits', async ({

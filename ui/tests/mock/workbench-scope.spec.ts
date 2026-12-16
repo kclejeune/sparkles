@@ -81,6 +81,70 @@ for (const change of ['revision', 'newer query']) {
   });
 }
 
+async function promoteSuggestion(page: Page, waitForCheck?: Promise<void>) {
+  await page.route('**/$/queries/foaf/suggestions', (route) =>
+    route.fulfill({
+      json: {
+        suggestions: [{ id: 'one', by: 'ana', question: 'Who knows whom?', query: 'SELECT * {}' }],
+      },
+    }),
+  );
+  await page.route('**/foaf/check', async (route) => {
+    await waitForCheck;
+    await route.fulfill({ json: { terms: [] } });
+  });
+  await page.goto('/ui/query?ds=foaf');
+  await page.getByRole('button', { name: 'Library', exact: true }).click();
+  const pending = page.waitForRequest('**/foaf/check');
+  await page
+    .getByRole('group', { name: 'Suggestions' })
+    .getByRole('button', { name: 'Promote' })
+    .click();
+  await pending;
+}
+
+test('a delayed promotion cannot open an example on another dataset', async ({ page }) => {
+  const held = Promise.withResolvers<void>();
+  await promoteSuggestion(page, held.promise);
+  const delivered = page.waitForResponse('**/foaf/check');
+  try {
+    await chooseDataset(page, 'org');
+  } finally {
+    held.resolve();
+  }
+  await (await delivered).finished();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(page.getByRole('dialog', { name: 'Save as example' })).toHaveCount(0);
+});
+
+test('a promotion saved during navigation removes only the original suggestion', async ({
+  page,
+}) => {
+  const held = Promise.withResolvers<void>();
+  const url = '**/$/queries/foaf/who-knows-whom';
+  await page.route(url, async (route) => {
+    await held.promise;
+    await route.fulfill({ json: { ...definition('who-knows-whom'), changed: true } });
+  });
+  await page.route('**/$/queries/*/suggestions?id=one', (route) => route.fulfill({ status: 204 }));
+  await promoteSuggestion(page);
+  const dialog = page.getByRole('dialog', { name: 'Save as example' });
+  await expect(dialog).toContainText('/foaf');
+  const put = page.waitForRequest(url);
+  await dialog.getByRole('button', { name: 'Save' }).click();
+  expect((await put).method()).toBe('PUT');
+  const removed = page.waitForRequest('**/$/queries/*/suggestions?id=one');
+  try {
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await chooseDataset(page, 'org');
+  } finally {
+    held.resolve();
+  }
+  const request = await removed;
+  expect(request.method()).toBe('DELETE');
+  expect(new URL(request.url()).pathname).toBe('/$/queries/foaf/suggestions');
+});
+
 test('a Memory search cannot publish after switching away and back', async ({ page }) => {
   const held = Promise.withResolvers<void>();
   await page.route('**/org/recall', async (route) => {
