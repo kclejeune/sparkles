@@ -100,6 +100,30 @@ test("the chart export includes every panel, its scope, measurements and notes",
       if (chart.badge) assert.ok(text.includes(chart.badge), chart.id);
       for (const bar of chart.bars) assert.ok(text.includes(bar.display), chart.id);
       if (chart.caption) assert.ok(text.includes(chart.caption), chart.id);
+      if (chart.methodHref) assert.ok(text.includes(`](${chart.methodHref})`), `${chart.id} methodHref`);
+      if (chart.href) assert.ok(text.includes(`](${chart.href})`), `${chart.id} href`);
     }
+  }
+});
+
+test("homepage preserves the hero and design principles while leading with museum tasks and separate chart links", () => {
+  const pagesDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/pages");
+  const indexSource = fs.readFileSync(path.join(pagesDir, "index.astro"), "utf8");
+  assert.ok(indexSource.includes("Semantic Web,"));
+  assert.ok(indexSource.includes("made fabulous"));
+  assert.ok(indexSource.includes("MUSEUM_TASKS"));
+  for (const { anchor } of MUSEUM_TASKS) {
+    assert.ok(indexSource.includes(`"${anchor}"`), `homepage should describe museum task ${anchor}`);
+  }
+
+  const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
+  assert.match(llmsSource, /WebMCP searches this documentation/);
+  assert.match(llmsSource, /Sparkles MCP.*\/ai\/#mcp-server/);
+
+  const overview = getBenchmarkCharts("benchmarks/index")!.tabs!.flatMap((tab) => tab.charts);
+  for (const chart of overview) {
+    assert.ok(chart.href, `${chart.id} should link to results`);
+    assert.ok(chart.methodHref, `${chart.id} should link to methods`);
+    assert.notEqual(chart.href, chart.methodHref, `${chart.id} methods and results links should be distinct`);
   }
 });

@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { markdownToHtml } from "satteri";
+import { DOC_PAGES } from "../src/lib/docs-manifest.ts";
+import { docsSite } from "../src/lib/docs-source.ts";
 import { mermaidFence } from "../src/lib/mermaid-fence.ts";
 
 const render = (source: string): string => {
@@ -38,4 +40,18 @@ test("the accessible summary and original source are present before any script r
   const html = render('```mermaid\nsequenceDiagram\n    participant R as Replica\n```\n');
   assert.match(html, /<figcaption class="mermaid-caption">A read can wait for the replica/);
   assert.match(html, /<pre class="mermaid"[^>]*>sequenceDiagram\n    participant R as Replica<\/pre>/);
+});
+
+test("every published mermaid diagram has a no-script accessible summary and preserved source", () => {
+  let diagramCount = 0;
+  for (const page of DOC_PAGES) {
+    const prepared = docsSite.preparePage(page);
+    const fences = prepared.render.match(/```mermaid\b/g);
+    if (!fences) continue;
+    const html = render(prepared.render);
+    const figures = html.match(/<figure><figcaption class="mermaid-caption">[^<]+<\/figcaption><pre class="mermaid" data-pagefind-ignore="">/g) ?? [];
+    assert.equal(figures.length, fences.length, `${page.id} has mermaid fences missing accessible captions`);
+    diagramCount += fences.length;
+  }
+  assert.ok(diagramCount >= 10, `expected published mermaid diagrams, found ${diagramCount}`);
 });

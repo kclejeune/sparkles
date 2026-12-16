@@ -170,17 +170,29 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
     })}
   </ul>
 
-  {(chart.caption || chart.href) && (
+  {(chart.caption || chart.href || chart.methodHref) && (
     <figcaption class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[0.75rem] leading-5 text-muted-foreground">
       {chart.caption && <span>{chart.caption}</span>}
-      {chart.href && (
-        <a
-          href={href(chart.href)}
-          class="ml-auto inline-flex items-center gap-1 font-medium text-foreground no-underline transition-colors hover:text-brand"
-        >
-          {chart.hrefLabel ?? "Full report"}
-          <span aria-hidden="true">→</span>
-        </a>
+      {(chart.methodHref || chart.href) && (
+        <span class="ml-auto inline-flex flex-wrap items-center gap-3">
+          {chart.methodHref && (
+            <a
+              href={href(chart.methodHref)}
+              class="inline-flex items-center gap-1 font-medium text-muted-foreground no-underline transition-colors hover:text-brand"
+            >
+              {chart.methodLabel ?? "Methods"}
+            </a>
+          )}
+          {chart.href && (
+            <a
+              href={href(chart.href)}
+              class="inline-flex items-center gap-1 font-medium text-foreground no-underline transition-colors hover:text-brand"
+            >
+              {chart.hrefLabel ?? "Full report"}
+              <span aria-hidden="true">→</span>
+            </a>
+          )}
+        </span>
       )}
     </figcaption>
   )}

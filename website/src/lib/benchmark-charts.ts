@@ -59,6 +59,10 @@ export interface BenchmarkChart {
   readonly href?: string;
   /** Optional link label. */
   readonly hrefLabel?: string;
+  /** Optional link to the workload methodology or reference method. */
+  readonly methodHref?: string;
+  /** Optional method link label. */
+  readonly methodLabel?: string;
 }
 
 export interface BenchmarkTab {
@@ -939,6 +943,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: load10mBars,
             href: "/benchmarks/loading/",
             hrefLabel: "Loading report",
+            methodHref: "/benchmarks/loading/#workload-method",
           },
           {
             id: "overview-watdiv",
@@ -950,6 +955,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: watdivBars,
             href: featured.report,
             hrefLabel: "WatDiv report",
+            methodHref: "/benchmarks/watdiv/#workload-method",
           },
           {
             id: "overview-load-dbpedia",
@@ -961,6 +967,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: loadDbpBars,
             href: "/benchmarks/dbpedia/",
             hrefLabel: "DBpedia report",
+            methodHref: "/benchmarks/dbpedia/#workload-method",
           },
           {
             id: "overview-lubm-q2",
@@ -973,6 +980,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: lubmQ2Bars,
             href: "/benchmarks/owl-rl-ql/",
             hrefLabel: "OWL 2 RL & QL report",
+            methodHref: "/benchmarks/methodology/",
           },
         ],
       },
@@ -990,6 +998,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             caption: `${forgeDlSummary.dl.sparkles_t4_120s_complete}/591 complete within 120 s (0 timeouts, 0 OOMs) · ${forgeDlSummary.dl.vs_konclude_t4.geomean_speedup.toFixed(2)}× geomean · ${forgeDlSummary.dl.vs_konclude_t4.a_wins}/${forgeDlSummary.dl.vs_konclude_t4.common_ok} wins`,
             href: "/benchmarks/owl-dl/",
             hrefLabel: "OWL 2 DL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-nemo-lubm100",
@@ -1001,6 +1010,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: nemoBars,
             href: "/benchmarks/owl-rl-ql/",
             hrefLabel: "OWL 2 RL & QL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-elk-go",
@@ -1014,6 +1024,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             caption: "Whelk and HermiT are single-threaded; Konclude and HermiT derive 7 extra direct edges from GO's single inverse axiom.",
             href: "/benchmarks/owl-el/",
             hrefLabel: "OWL 2 EL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-elk-chebi",
@@ -1027,6 +1038,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             caption: "Whelk and HermiT are single-threaded; all five engines derive identical taxonomies.",
             href: "/benchmarks/owl-el/",
             hrefLabel: "OWL 2 EL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-ore-868",
@@ -1039,6 +1051,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: ore868Bars,
             href: "/benchmarks/owl-el/",
             hrefLabel: "OWL 2 EL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-dl-horn-konclude",
@@ -1052,6 +1065,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             caption: `All 47 files vs Konclude: ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T · HermiT matched all 44 it completed`,
             href: "/benchmarks/owl-dl/",
             hrefLabel: "OWL 2 DL report",
+            methodHref: "/benchmarks/methodology/",
           },
           {
             id: "overview-dl-incremental",
@@ -1073,6 +1087,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             caption: `150/150 removals & returns exact · kept restart reload ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)}`,
             href: "/benchmarks/owl-dl/",
             hrefLabel: "OWL 2 DL report",
+            methodHref: "/benchmarks/methodology/",
           },
         ],
       },
@@ -1089,6 +1104,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: synthTputBars,
             href: "/benchmarks/synthetic/",
             hrefLabel: "Synthetic report",
+            methodHref: "/benchmarks/synthetic/#workload-method",
           },
           {
             id: "overview-rss-10m",
@@ -1100,6 +1116,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             bars: rssAfterBars,
             href: "/benchmarks/memory/",
             hrefLabel: "Memory report",
+            methodHref: "/benchmarks/memory/#workload-method",
           },
         ],
       },
@@ -3316,7 +3333,11 @@ export function chartMarkdown(section: BenchmarkChartSection): string {
       const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
       parts.push(`**${text(chart.title)}** · ${text(chart.subtitle)}`, text(readout), values.join("\n"));
       if (chart.caption) parts.push(text(chart.caption));
-      if (chart.href) parts.push(`[${text(chart.hrefLabel ?? "Full report")}](${chart.href})`);
+      const links = [
+        chart.methodHref ? `[${text(chart.methodLabel ?? "Methods")}](${chart.methodHref})` : undefined,
+        chart.href ? `[${text(chart.hrefLabel ?? "Full report")}](${chart.href})` : undefined,
+      ].filter(Boolean);
+      if (links.length > 0) parts.push(links.join(" · "));
     }
   }
   if (section.footnote) parts.push(text(section.footnote));

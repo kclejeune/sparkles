@@ -19,6 +19,7 @@ import { config } from "virtual:nimbus/config";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
 import BenchmarkChart from "../components/BenchmarkChart.astro";
 import { featuredMeasurement, getBenchmarkCharts } from "../lib/benchmark-charts";
+import { MUSEUM_ID, MUSEUM_TASKS, routeOf } from "../lib/docs-manifest";
 import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
 import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
@@ -291,6 +292,16 @@ const designPrinciples = [
   },
 ];
 
+const museumRoute = routeOf(MUSEUM_ID);
+const museumTaskSummaries: Record<(typeof MUSEUM_TASKS)[number]["anchor"], string> = {
+  "review-the-identity-link":
+    "Stage an owl:sameAs link on a zero-copy branch, enforce a write-time SHACL cardinality guard, and supersede a misattributed credit.",
+  "test-the-catalog-query":
+    "Run the catalog query locally and over HTTP, compare results across original and corrected snapshots, and reconnect to a pinned revision.",
+  "cite-a-retained-attribution":
+    "Recall superseded and active attributions with commit numbers, source documents, and exact quotes without an external model.",
+};
+
 const conformance = [
   "SPARQL 1.0 (482)",
   "SPARQL 1.1 Query (328)",
@@ -420,6 +431,50 @@ const conformance = [
               </a>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* ---- Museum tasks ---- */}
+      <section aria-labelledby="museum-tasks-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="museum-tasks-heading" class="sp-h2">
+                Start with the museum tutorial
+              </h2>
+              <p class="mt-2 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Follow three guided tasks on one catalog dataset to exercise branches, write-time SHACL validation,
+                pinned snapshots, and cited provenance.
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm sm:shrink-0">
+              <a href={href(`${museumRoute}#load-the-collection`)} class="sp-link">
+                Load the collection →
+              </a>
+              <a href={href("/comparison/")} class="sp-link">
+                Compare engines →
+              </a>
+            </div>
+          </div>
+          <ol class="mt-6 grid gap-4 md:grid-cols-3">
+            {MUSEUM_TASKS.map((task, idx) => (
+              <li class="flex">
+                <a
+                  href={href(`${museumRoute}#${task.anchor}`)}
+                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+                >
+                  <span class="font-mono text-xs font-semibold text-brand">0{idx + 1}</span>
+                  <h3 class="mt-2 text-[0.9375rem] font-semibold leading-snug text-foreground">{task.label}</h3>
+                  <p class="mt-2 text-[0.8125rem] leading-relaxed text-muted-foreground">
+                    {museumTaskSummaries[task.anchor]}
+                  </p>
+                  <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                    Open task →
+                  </span>
+                </a>
+              </li>
+            ))}
+          </ol>
         </div>
       </section>
 
