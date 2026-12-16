@@ -2,7 +2,8 @@
 
 Use this TypeScript client when a server owns the dataset. It uses Fetch and
 Web Streams in Node.js 22.12 or later and in browsers. For a database directory
-owned by the application, use the [embedded engine](../engine/README.md).
+owned by the application, use the [embedded engine](../engine/README.md). Both
+packages re-export the [shared RDF/JS types and `SparqlDataset` interface](../common/README.md).
 
 ## Query a server
 

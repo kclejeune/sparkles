@@ -206,4 +206,8 @@ results, conflicts, and operational failures.
 
 For scripts, prefer structured output formats such as `sparkles query --results json` and
 `sparkles check --format json` over exit codes alone when a command shares status `1`
-between negative results and operational errors.
+between negative results and operational errors. To verify operational readiness, dataset
+grants, and isolated backup restores against a known query and commit, follow
+[startup and shutdown](../operations/README.md#startup-and-shutdown),
+[access control](../server/README.md#graph-and-triple-protections), and
+[test a restore](../operations/README.md#test-a-restore).

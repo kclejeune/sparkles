@@ -251,11 +251,34 @@ Set `SPARKLES_NODE_NATIVE` to override the compiled `.node` addon loaded by
 
 ### Cross-binding features
 
-Both packages re-export `@sparkles-rdf/common`, sharing the `SparqlDataset` interface and
-using `bigint` for commit numbers and quad counts in typed receipts. `@sparkles-rdf/engine`
-integrates with RDF/JS data models, standalone parsing, search indexes, and backup
-policies. `@sparkles-rdf/client` provides Graph Store helpers, authentication, generated
-administration methods, and support for plain SPARQL 1.1 endpoints.
+Both packages re-export `@sparkles-rdf/common`, sharing the `SparqlDataset` interface, `factory`, `Bindings`, and `CommitReceipt` types, and using `bigint` for commit numbers and quad counts in typed receipts. Code written against `SparqlDataset` runs unchanged against either an embedded `Dataset` or a remote `SparklesClient`:
+
+```ts
+import { factory, type SparqlDataset } from '@sparkles-rdf/common';
+import { Dataset } from '@sparkles-rdf/engine';
+import { SparklesClient } from '@sparkles-rdf/client';
+
+async function countBooks(ds: SparqlDataset): Promise<string | undefined> {
+  const rows = await ds.select('SELECT (COUNT(*) AS ?n) { ?s <https://example.org/title> ?o }');
+  try {
+    const [row] = await rows.toArray();
+    return row?.get('n')?.value;
+  } finally {
+    await rows.close();
+  }
+}
+
+const title = factory.literal('A book');
+const local = Dataset.memory();
+await local.update(`INSERT DATA { <https://example.org/book> <https://example.org/title> ${title} }`);
+console.log(await countBooks(local));
+await local.close();
+
+const remote = new SparklesClient('http://127.0.0.1:3030').dataset('books');
+console.log(await countBooks(remote));
+```
+
+`@sparkles-rdf/engine` integrates with RDF/JS data models, standalone parsing, search indexes, and backup policies. `@sparkles-rdf/client` provides Graph Store helpers, authentication, generated administration methods, and support for plain SPARQL 1.1 endpoints.
 
 ### Ownership, locking, and errors
 

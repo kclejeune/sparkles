@@ -84,7 +84,11 @@ return a task identifier tracked under `/$/tasks`.
 | `/$/format`, `/$/lint` | `POST` | `any caller` | Format or lint SPARQL and RDF documents via the server engine. |
 
 See [Server](../API.md#server) and [Datasets (admin)](../API.md#datasets-admin) for
-metrics names, OpenTelemetry attributes, and task schemas.
+metrics names, OpenTelemetry attributes, and task schemas. For worked verification steps
+covering `/$/ready/{ds}`, graph and replication grants, and isolated backup restores
+against a known query and commit, see [startup and shutdown](../operations/README.md#startup-and-shutdown),
+[graph and triple protections](../server/README.md#graph-and-triple-protections), and
+[test a restore](../operations/README.md#test-a-restore).
 
 ## Commits, branches, snapshots, and backups
 
