@@ -17,10 +17,10 @@ async function chooseDataset(page: Page, name: string) {
 test('Back and refresh restore the dataset, branch, revision and draft together', async ({
   page,
 }) => {
-  await page.goto('/ui/query?ds=foaf&branch=dev&at=commit:60');
+  await page.goto('/ui/query?ds=foaf&branch=dev&at=commit:60&against=main');
   await expect(editor(page)).toBeVisible();
   await expect(page).toHaveTitle(/foaf@dev · commit:60/);
-  await setEditorText(page, 'ASK { <urn:dev-draft> ?p ?o }');
+  await setEditorText(page, 'SELECT ?s WHERE { ?s <urn:dev-draft> ?o }');
   await chooseDataset(page, 'org');
   await expect(editor(page)).not.toContainText('dev-draft');
   await expect(page).toHaveTitle(/ · org \|/);
@@ -28,7 +28,10 @@ test('Back and refresh restore the dataset, branch, revision and draft together'
   await page.goBack();
   await expect(page).toHaveTitle(/foaf@dev · commit:60/);
   await expect(editor(page)).toContainText('dev-draft');
+  await expect(page).toHaveURL(/against=main/);
+  await expect(page.getByRole('group', { name: 'Changes between the two commits' })).toBeVisible();
   await page.reload();
+  await expect(page).toHaveURL(/against=main/);
   await expect(editor(page)).toContainText('dev-draft');
   await expect(page).toHaveTitle(/foaf@dev · commit:60/);
   await page.getByRole('button', { name: /^Options/ }).click();

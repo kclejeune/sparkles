@@ -745,8 +745,12 @@
           }
           outcomes = {};
           reasoningSnapshots = {};
-          compare = false;
-          timeFrom = timeAgainst = '';
+          // A history navigation already supplied the destination's comparison.
+          // A direct dataset switch must discard the previous dataset's selectors.
+          if (page.url.searchParams.get('ds') !== ds) {
+            compare = false;
+            timeFrom = timeAgainst = '';
+          }
         }
         // Restored tabs can reuse an id from another branch. Bindings belong to the old tab.
         forms = {};
@@ -2780,6 +2784,10 @@
     if (timeOpen) toggleTime();
   }
 
+  function readHistoryLink() {
+    if (!active.stored && kind !== 'UPDATE' && active.query.trim()) void run('history');
+  }
+
   // the slider's state is in the address while the bar is open, so that a link reproduces it
   // the router takes `replaceState` once the first navigation has finished
   let mounted = $state(false);
@@ -2789,7 +2797,8 @@
     mounted = true;
     if (!to) return;
     const params = to.url.searchParams;
-    if (from?.route.id === to.route.id) {
+    const reused = from?.route.id === to.route.id;
+    if (reused) {
       readScope(params);
       timeFrom = params.get('from') ?? '';
       timeAgainst = params.get('against') ?? '';
@@ -2797,7 +2806,10 @@
       timeOpen = !!app.queryAt || compare;
     }
     const savedName = params.get('saved');
-    if (!savedName) return;
+    if (!savedName) {
+      if (reused && timeOpen) void tick().then(readHistoryLink);
+      return;
+    }
     const url = new URL(to.url);
     url.searchParams.delete('saved');
     replaceState(url, page.state);
@@ -3428,14 +3440,7 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (
-      fromUrl &&
-      !urlParams.has('saved') &&
-      !active.stored &&
-      kind !== 'UPDATE' &&
-      active.query.trim()
-    )
-      void run('history');
+    if (fromUrl && !urlParams.has('saved')) readHistoryLink();
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);
