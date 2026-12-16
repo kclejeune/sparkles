@@ -65,12 +65,16 @@
     })),
   );
   let scheme = $state('');
+  let discoveryError = $state('');
+  let discovering = $state(true);
   $effect(() => {
     const t = on;
     const gg = g;
     let current = true;
     scheme = '';
     schemeLabels = [];
+    discovering = true;
+    discoveryError = '';
     void (async () => {
       try {
         const rows = await api.select(t, schemesQuery(gg), { nocache: true });
@@ -79,8 +83,10 @@
           ? labelMap(await api.select(t, labelsQuery(iris, gg), { nocache: true }))
           : new Map<string, Label[]>();
         if (current) schemeLabels = iris.map((iri) => ({ iri, labels: ls.get(iri) ?? [] }));
-      } catch {
-        if (current) schemeLabels = [];
+      } catch (e) {
+        if (current) discoveryError = api.errorMessage(e);
+      } finally {
+        if (current) discovering = false;
       }
     })();
     return () => {
@@ -166,6 +172,11 @@
       {#each schemes as s (s.iri)}<option value={s.iri}>{s.name}</option>{/each}
     </select>
   </div>
+  {#if discoveryError}<p role="alert">
+      Could not discover concept schemes. {discoveryError}
+    </p>{:else if !discovering && !schemes.length}<p class="faint">
+      No concept schemes found.
+    </p>{/if}
   <form
     class="row"
     onsubmit={(e) => {

@@ -67,7 +67,12 @@
     {#if ctrl.loadError}<div class="error-box" role="alert">{ctrl.loadError}</div>{/if}
     <section class="panel" aria-labelledby="vocabs">
       <div class="panel-head"><h2 id="vocabs">Governed vocabularies</h2></div>
-      {#if ctrl.vocabularies.length === 0}
+      {#if ctrl.refreshing}<p class="panel-body">Discovering vocabularies…</p>
+      {:else if ctrl.vocabularyError}<p class="panel-body" role="alert">
+          Vocabulary discovery failed. {ctrl.vocabularyError}
+          <button class="btn sm" onclick={() => ctrl.refresh()}>Retry</button>
+        </p>
+      {:else if ctrl.vocabularies.length === 0}
         <p class="panel-body muted">No vocabulary of /{ds} is governed.</p>
       {:else}
         <ul class="panel-body rows">

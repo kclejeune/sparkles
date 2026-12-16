@@ -67,6 +67,7 @@ export class ChangeRequestsPageState {
   requests = $state<ChangeRequest[]>([]);
   next = $state<string | null>(null);
   partial = $state(false);
+  vocabularyError = $state<string | null>(null);
   loadError = $state<string | null>(null);
   open = $state<ChangeRequest | null>(null);
   busy = $state(false);
@@ -106,6 +107,7 @@ export class ChangeRequestsPageState {
     this.next = null;
     this.partial = false;
     this.loadError = null;
+    this.vocabularyError = null;
     this.refreshing = false;
     this.loadingMore = false;
     this.busy = false;
@@ -139,22 +141,25 @@ export class ChangeRequestsPageState {
     const after = more ? (this.next ?? undefined) : undefined;
     const gen = more ? this.#listGen : ++this.#listGen;
     try {
-      const [v, l] = await Promise.all([
+      const [v, l] = await Promise.allSettled([
         more
           ? Promise.resolve({ vocabularies: this.vocabularies })
           : this.#deps.listVocabularies(currentDs),
         this.#deps.listRequests(currentDs, { state: currentFilter, after }),
       ]);
       if (gen !== this.#listGen || this.ds !== currentDs || this.filter !== currentFilter) return;
-      this.vocabularies = v.vocabularies;
-      this.requests = more ? [...this.requests, ...l.changeRequests] : l.changeRequests;
-      this.next = l.next;
-      this.partial = l.partial ?? false;
+      if (!more) {
+        this.vocabularies = v.status === 'fulfilled' ? v.value.vocabularies : [];
+        this.vocabularyError = v.status === 'rejected' ? errorMessage(v.reason) : null;
+      }
+      if (l.status === 'rejected') throw l.reason;
+      this.requests = more ? [...this.requests, ...l.value.changeRequests] : l.value.changeRequests;
+      this.next = l.value.next;
+      this.partial = l.value.partial ?? false;
       this.loadError = null;
     } catch (e) {
       if (gen !== this.#listGen || this.ds !== currentDs || this.filter !== currentFilter) return;
       if (!more) {
-        this.vocabularies = [];
         this.requests = [];
         this.next = null;
         this.partial = false;

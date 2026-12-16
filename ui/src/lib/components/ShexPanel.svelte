@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ReportHistory from '$components/ReportHistory.svelte';
+  import { type ValidationRun, sameInputs, downloadValidation } from '$lib/validation-queue';
   // The ShEx side of the dataset page's Validate panel: a schema (ShExC or ShExJ) and a
   // shape map, validated through `POST /{ds}/shex`. Both are kept per dataset in
   // localStorage; a dataset without a draft starts from an example built from its
@@ -46,13 +48,31 @@
 
   let schema = $state('');
   let map = $state('');
+  let discoveryError = $state('');
+  let discovering = $state(true);
   let classes = $state<string[]>([]);
   let graph = $state('default');
   let useInferences = $state(true);
   let onlyNonconformant = $state(false);
   let validating = $state(false);
   let downloading = $state(false);
-  let report = $state<api.ShexReport | null>(null);
+  let historyRuns = $state.raw<ValidationRun<api.ShexReport>[]>([]);
+  let selectedRun = $state(0);
+  const savedRun = $derived(historyRuns[selectedRun]);
+  const report = $derived(savedRun?.report);
+  const currentInputs = () => ({ target, shapes: schema, map, options: opts() });
+  const matches = $derived(!!savedRun && sameInputs(savedRun, currentInputs()));
+  $effect(() => {
+    void target;
+    historyRuns = [];
+    selectedRun = 0;
+    validating = false;
+    error = null;
+    return () => {
+      ctl?.abort();
+      ctl = null;
+    };
+  });
   let error = $state<string | null>(null);
   let ctl: AbortController | null = null;
   let editor = $state<TurtleEditor>();
@@ -64,19 +84,29 @@
   $effect(() => {
     const ds = name;
     const draft = readDraft(load<unknown>(shexDraftKey(ds), null));
-    report = null;
     error = null;
-    conforms = null;
+
     graph = 'default';
     classes = [];
     example = !draft;
     if (draft) ({ schema, map } = draft);
     // the classes feed the example maps, and the example schema
     const ctl = new AbortController();
-    api.schemaSummary(target, { limit: 50, signal: ctl.signal }).then(
-      (s) => (classes = topClasses(s)),
-      () => {},
-    );
+    discoveryError = '';
+    discovering = true;
+    api
+      .schemaSummary(target, { limit: 50, signal: ctl.signal })
+      .then(
+        (s) => {
+          if (!ctl.signal.aborted) classes = topClasses(s);
+        },
+        (e) => {
+          if (!ctl.signal.aborted) discoveryError = api.errorMessage(e);
+        },
+      )
+      .finally(() => {
+        if (!ctl.signal.aborted) discovering = false;
+      });
     return () => ctl.abort();
   });
 
@@ -91,7 +121,7 @@
   }
 
   // prefixes of the dataset and of the schema, for the results
-  const resultPrefixes = $derived({ ...prefixes, ...schemaPrefixes(schema) });
+  const resultPrefixes = $derived({ ...prefixes, ...schemaPrefixes(savedRun?.shapes ?? schema) });
   const examples = $derived(exampleMaps(classes, prefixes));
 
   const opts = () => ({
@@ -108,36 +138,46 @@
 
   async function validate() {
     ctl?.abort();
-    ctl = new AbortController();
+    const request = new AbortController();
+    ctl = request;
     validating = true;
     error = null;
     editor?.showError(undefined);
     keep();
+    const input = currentInputs();
+    const started = new Date().toISOString();
+    const t0 = performance.now();
     try {
-      report = await api.shex(target, schema, map, { ...opts(), signal: ctl.signal });
-      conforms = report.conforms;
+      const result = await api.shex(input.target, input.shapes, input.map, {
+        ...input.options,
+        signal: request.signal,
+      });
+      if (request.signal.aborted || target !== input.target) return;
+      historyRuns = [
+        { ...input, started, elapsed: performance.now() - t0, report: result },
+        ...historyRuns.slice(0, 9),
+      ];
+      selectedRun = 0;
     } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError')) {
-        failed(e);
-        report = null;
-        conforms = null;
+      if (!request.signal.aborted && target === input.target) {
+        if (!sameInputs(input, currentInputs()))
+          error = 'Validation failed for previous inputs. ' + api.errorMessage(e);
+        else failed(e);
       }
     } finally {
-      validating = false;
-      ctl = null;
+      if (ctl === request) {
+        validating = false;
+        ctl = null;
+      }
     }
   }
 
   async function download() {
     downloading = true;
     try {
+      const submitted = target;
       const blob = await api.shexRaw(target, schema, map, 'shapemap', opts());
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${name.replace(/[^\w.-]+/g, '_')}-shex-result.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadValidation(blob, submitted, 'shex-result.json');
     } catch (e) {
       const at = syntaxError(e);
       if (at?.schema) editor?.showError(at.line, at.column);
@@ -147,6 +187,9 @@
     }
   }
 
+  $effect(() => {
+    conforms = matches ? (report?.conforms ?? null) : null;
+  });
   const ready = $derived(schema.trim() !== '' && map.trim() !== '');
 </script>
 
@@ -170,6 +213,10 @@
       bind:value={map}
       oninput={keep}></textarea>
   </label>
+  {#if discoveryError}<p role="alert">Could not discover vocabulary classes. {discoveryError}</p>
+  {:else if !discovering && !classes.length}<p class="faint">
+      No vocabulary classes were found.
+    </p>{/if}
   <div class="examples faint">
     Examples:
     {#each examples as ex (ex)}
@@ -212,8 +259,8 @@
       disabled={downloading || !ready}
       title="Validate and download the result map (ShapeMap JSON)"
     >
-      {#if downloading}<span class="spinner"></span>{:else}<Icon name="download" size={13} />{/if} Result
-      (.json)
+      {#if downloading}<span class="spinner"></span>{:else}<Icon name="download" size={13} />{/if} Revalidate
+      and download Result (.json)
     </button>
     {#if validating}
       <button class="btn" onclick={() => ctl?.abort()}>Cancel</button>
@@ -222,6 +269,7 @@
       {#if validating}<span class="spinner"></span>{:else}<Icon name="check" size={14} />{/if} Validate
     </button>
   </div>
+  <ReportHistory runs={historyRuns} bind:selected={selectedRun} {matches} />
   {#if error}<div class="error-box" role="alert">
       <strong>Validation failed.</strong>
       {error}

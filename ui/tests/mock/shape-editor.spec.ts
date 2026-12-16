@@ -391,7 +391,19 @@ test('checks literal targets through a selected sample graph without explicit re
   let sample: URL | null = null;
   await page.route('**/shacl?**', async (route) => {
     sample = new URL(route.request().url());
-    await route.fulfill({ headers, json: { conforms: false, results: [] } });
+    const uri = (value: string) => ({ type: 'uri', value });
+    await route.fulfill({
+      headers,
+      json: {
+        conforms: false,
+        results: Array.from({ length: 101 }, (_, i) => ({
+          focusNode: uri('urn:sample' + i),
+          severity: uri(SH + 'Violation'),
+          sourceShape: uri(S),
+          messages: ['Failure ' + i],
+        })),
+      },
+    });
   });
   await open(page, ds);
   await page.getByLabel('Data graph', { exact: true }).fill(`<${DATA}>`);
@@ -399,6 +411,8 @@ test('checks literal targets through a selected sample graph without explicit re
   await expect(
     page.getByText('The sample check has validation results.', { exact: true }),
   ).toBeVisible();
+  await page.getByLabel('Filter sample findings').fill('sample100');
+  await expect(page.getByRole('list', { name: 'Sample results' })).toContainText('Failure 100');
   expect(sample).not.toBeNull();
   expect((sample as unknown as URL).searchParams.has('target')).toBe(false);
   expect((sample as unknown as URL).searchParams.get('graph')).toBe(DATA);

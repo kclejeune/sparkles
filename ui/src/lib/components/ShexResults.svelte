@@ -1,8 +1,9 @@
 <script lang="ts">
+  import ValidationQueue from '$components/ValidationQueue.svelte';
   // The result map of a ShEx validation: one row per association (node, shape, status,
   // first reason); a row with failures or prints expands into them.
   import type { ShexReport, ShexResult } from '$lib/api';
-  import { fmtInt } from '$lib/format';
+
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { countsLine, failureRow, shapeText } from '$lib/shex';
   import Icon from './Icon.svelte';
@@ -19,15 +20,14 @@
     explore: (iri: string) => string;
   } = $props();
 
-  let shown = $state(50);
-  let open = $state(new Set<number>());
+  let open = $state(new Set<ShexResult>());
   $effect(() => {
     void report;
-    shown = 50;
+
     open = new Set();
   });
 
-  function toggle(i: number) {
+  function toggle(i: ShexResult) {
     const next = new Set(open);
     if (!next.delete(i)) next.add(i);
     open = next;
@@ -46,79 +46,82 @@
 {/if}
 <p class="faint counts">{countsLine(report.counts, report.millis)}</p>
 {#if report.results.length}
-  <div class="shex-results">
-    <table class="data">
-      <thead>
-        <tr><th>Node</th><th>Shape</th><th>Status</th><th>Reason</th></tr>
-      </thead>
-      <tbody>
-        {#each report.results.slice(0, shown) as r, i (i)}
-          {@const more = expandable(r)}
-          <tr class:open={open.has(i)}>
-            <td class="mono cell">
-              {#if more}
-                <button
-                  class="toggle"
-                  aria-expanded={open.has(i)}
-                  aria-label="{open.has(i) ? 'Hide' : 'Show'} the failures"
-                  onclick={() => toggle(i)}><Icon name="chevron" size={12} /></button
+  <ValidationQueue
+    items={report.results}
+    text={(row) => JSON.stringify(row)}
+    label="ShEx findings"
+    total={report.counts.conformant + report.counts.nonconformant}
+    >{#snippet children(visible)}<div class="shex-results">
+        <table class="data">
+          <thead>
+            <tr><th>Node</th><th>Shape</th><th>Status</th><th>Reason</th></tr>
+          </thead>
+          <tbody>
+            {#each visible as r, i (i)}
+              {@const more = expandable(r)}
+              <tr class:open={open.has(r)}>
+                <td class="mono cell">
+                  {#if more}
+                    <button
+                      class="toggle"
+                      aria-expanded={open.has(r)}
+                      aria-label="{open.has(r) ? 'Hide' : 'Show'} the failures"
+                      onclick={() => toggle(r)}><Icon name="chevron" size={12} /></button
+                    >
+                  {/if}
+                  {#if r.node.type === 'uri'}
+                    {@const iri = r.node.value}
+                    <a class="node t-iri" href={explore(iri)} title="{iri}  (open in Explore)"
+                      >{displayIri(iri, prefixes)}</a
+                    >
+                  {:else}
+                    <TermView term={r.node} {prefixes} />
+                  {/if}
+                </td>
+                <td class="mono cell" title={r.shape.type === 'uri' ? r.shape.value : undefined}
+                  >{shapeText(r.shape, prefixes)}</td
                 >
+                <td>
+                  <span class="badge {r.status === 'nonconformant' ? 'danger' : 'ok'}"
+                    >{r.status}</span
+                  >
+                </td>
+                <td class="cell reason" title={r.reason}>{r.reason ?? ''}</td>
+              </tr>
+              {#if more && open.has(r)}
+                <tr class="detail">
+                  <td colspan="4">
+                    {#if r.appinfo?.failures.length}
+                      <table class="failures">
+                        <thead>
+                          <tr><th>Failure</th><th>Predicate</th><th>Value</th><th>Detail</th></tr>
+                        </thead>
+                        <tbody>
+                          {#each r.appinfo.failures as f, j (j)}
+                            {@const row = failureRow(f, prefixes)}
+                            <tr>
+                              <td class="kind">{row.kind}</td>
+                              <td class="mono t-iri">{row.predicate ?? ''}</td>
+                              <td class="mono">
+                                {#if row.value}<TermView term={row.value} {prefixes} />{/if}
+                              </td>
+                              <td class="mono">{row.detail}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {/if}
+                    {#if r.appinfo?.prints?.length}
+                      <pre class="prints">{r.appinfo.prints.join('\n')}</pre>
+                    {/if}
+                  </td>
+                </tr>
               {/if}
-              {#if r.node.type === 'uri'}
-                {@const iri = r.node.value}
-                <a class="node t-iri" href={explore(iri)} title="{iri}  (open in Explore)"
-                  >{displayIri(iri, prefixes)}</a
-                >
-              {:else}
-                <TermView term={r.node} {prefixes} />
-              {/if}
-            </td>
-            <td class="mono cell" title={r.shape.type === 'uri' ? r.shape.value : undefined}
-              >{shapeText(r.shape, prefixes)}</td
-            >
-            <td>
-              <span class="badge {r.status === 'nonconformant' ? 'danger' : 'ok'}">{r.status}</span>
-            </td>
-            <td class="cell reason" title={r.reason}>{r.reason ?? ''}</td>
-          </tr>
-          {#if more && open.has(i)}
-            <tr class="detail">
-              <td colspan="4">
-                {#if r.appinfo?.failures.length}
-                  <table class="failures">
-                    <thead>
-                      <tr><th>Failure</th><th>Predicate</th><th>Value</th><th>Detail</th></tr>
-                    </thead>
-                    <tbody>
-                      {#each r.appinfo.failures as f, j (j)}
-                        {@const row = failureRow(f, prefixes)}
-                        <tr>
-                          <td class="kind">{row.kind}</td>
-                          <td class="mono t-iri">{row.predicate ?? ''}</td>
-                          <td class="mono">
-                            {#if row.value}<TermView term={row.value} {prefixes} />{/if}
-                          </td>
-                          <td class="mono">{row.detail}</td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {/if}
-                {#if r.appinfo?.prints?.length}
-                  <pre class="prints">{r.appinfo.prints.join('\n')}</pre>
-                {/if}
-              </td>
-            </tr>
-          {/if}
-        {/each}
-      </tbody>
-    </table>
-    {#if report.results.length > shown}
-      <button class="btn ghost sm more" onclick={() => (shown += 100)}
-        >Show more ({fmtInt(report.results.length - shown)} hidden)</button
-      >
-    {/if}
-  </div>
+            {/each}
+          </tbody>
+        </table>
+      </div>{/snippet}</ValidationQueue
+  >
 {/if}
 
 <style>
@@ -211,8 +214,5 @@
     margin: 6px 0 0;
     font-size: 12px;
     white-space: pre-wrap;
-  }
-  .more {
-    margin: 4px 8px 8px;
   }
 </style>

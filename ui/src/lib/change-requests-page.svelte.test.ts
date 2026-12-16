@@ -280,3 +280,19 @@ describe('ChangeRequestsPageState', () => {
     expect(ctrl.requests.map((r) => r.id)).toEqual(['r1-fresh', 'r2-fresh']);
   });
 });
+
+it('keeps requests available when vocabulary discovery fails and distinguishes a successful empty retry', async () => {
+  const ctrl = new ChangeRequestsPageState({
+    listVocabularies: vi
+      .fn()
+      .mockRejectedValueOnce(new Error('discovery offline'))
+      .mockResolvedValue({ vocabularies: [] }),
+    listRequests: async () => ({ changeRequests: [req('available')], next: null, partial: false }),
+  });
+  await ctrl.setContext('ds', 'open');
+  expect(ctrl.vocabularyError).toContain('discovery offline');
+  expect(ctrl.requests).toHaveLength(1);
+  await ctrl.refresh();
+  expect(ctrl.vocabularyError).toBeNull();
+  expect(ctrl.vocabularies).toEqual([]);
+});

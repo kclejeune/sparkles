@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ValidationQueue from '$components/ValidationQueue.svelte';
+  import { rejectionText } from '$lib/validation-queue';
   import { onMount } from 'svelte';
   import * as api from '$lib/api';
   import { onBranch } from '$lib/branches';
@@ -186,6 +188,7 @@
                 · {fmtInt(section.status.baseline.blocking)} blocking at commit
                 {section.status.baseline.commit}
               {/if}
+              {@render rejections(section.status)}
             </dd>
           </div>
         {/each}
@@ -281,32 +284,7 @@
           {/each}
         </ul>
       {/if}
-      {#if st.recentRejections?.length}
-        <div class="table-wrap">
-          <table class="table">
-            <caption class="faint">Recently rejected writes</caption>
-            <thead>
-              <tr><th>When</th><th>Write</th><th>Blocking</th><th>First result</th></tr>
-            </thead>
-            <tbody>
-              {#each st.recentRejections as r, i (i)}
-                {@const f = firstResult(r)}
-                <tr>
-                  <td title={r.time}>{fmtRelative(r.time, now)}</td>
-                  <td>{r.kind} <span class="faint">({r.strategy})</span></td>
-                  <td>
-                    {fmtInt(r.introduced ?? r.blocking)}{#if r.introduced != null}
-                      <span class="faint"> new</span>{/if}
-                  </td>
-                  <td class="first">
-                    {#if f}<code>{iri(f.shape)}</code> at <code>{iri(f.node)}</code>{:else}—{/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
+      {@render rejections(st)}
     {/if}
     {#if editing && !combined && canEdit && loaded && loaded.kind !== 'unsupported'}
       {#key target}
@@ -326,6 +304,38 @@
     {/if}
   </div>
 </section>
+
+{#snippet rejections(st: api.WriteValidationStatus)}
+  {#if st.recentRejections?.length}
+    <ValidationQueue items={st.recentRejections} text={rejectionText} label="rejected writes"
+      >{#snippet children(visible)}<div class="table-wrap">
+          <table class="table">
+            <caption class="faint">Recently rejected writes</caption>
+            <thead>
+              <tr><th>When</th><th>Write</th><th>Blocking</th><th>First result</th></tr>
+            </thead>
+            <tbody>
+              {#each visible as r, i (i)}
+                {@const f = firstResult(r)}
+                <tr>
+                  <td title={r.time}>{fmtRelative(r.time, now)}</td>
+                  <td>{r.kind} <span class="faint">({r.strategy})</span></td>
+                  <td>
+                    {fmtInt(r.introduced ?? r.blocking)}{#if r.introduced != null}
+                      <span class="faint"> new</span>{/if}
+                  </td>
+                  <td class="first">
+                    {#if f}<code>{iri(f.shape)}</code> at
+                      <code>{iri(f.node)}</code>{:else}—{/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>{/snippet}</ValidationQueue
+    >
+  {/if}
+{/snippet}
 
 <style>
   .wv {

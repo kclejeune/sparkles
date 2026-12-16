@@ -70,6 +70,11 @@ for (const language of ['shacl', 'shex'] as const) {
     if (language === 'shex') await expect(table).toContainText('START');
     await expect(resultsRegion(page)).toContainText('3 blocking results');
     await expect(resultsRegion(page)).toContainText('first 1 results');
+    const search = page.getByLabel('Filter write findings');
+    await search.fill('absent');
+    await expect(table.locator('tbody tr')).toHaveCount(0);
+    await search.fill('required name');
+    await expect(table.locator('tbody tr')).toHaveCount(1);
   });
 }
 

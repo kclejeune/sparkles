@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ValidationQueue from '$components/ValidationQueue.svelte';
+  import { findingText } from '$lib/validation-queue';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import { onMount, untrack } from 'svelte';
@@ -882,21 +884,24 @@
           </p>
           <p aria-live="polite" class:conforms={validation?.conforms}>{validationStatus}</p>
           {#if validationError}<p class="error-box" role="alert">{validationError}</p>{/if}
-          {#if validation?.results.length}<ul class="results" aria-label="Sample results">
-              {#each validation.results.slice(0, 100) as result, i (i)}<li>
-                  <strong>{displayTerm(result.focusNode, prefixes)}</strong> · {displayTerm(
-                    result.severity,
-                    prefixes,
-                  )} · {displayTerm(result.sourceShape, prefixes)}
-                  <p>
-                    {result.messages.join(' · ') ||
-                      displayTerm(result.sourceConstraintComponent, prefixes)}
-                  </p>
-                </li>{/each}
-            </ul>
-            {#if validation.results.length > 100}<p>
-                Showing the first 100 of {validation.results.length} results.
-              </p>{/if}{/if}
+          {#if validation?.results.length}<ValidationQueue
+              items={validation.results}
+              text={findingText}
+              label="sample findings"
+              >{#snippet children(visible)}<ul class="results" aria-label="Sample results">
+                  {#each visible as result, i (i)}<li>
+                      <strong>{displayTerm(result.focusNode, prefixes)}</strong> · {displayTerm(
+                        result.severity,
+                        prefixes,
+                      )} · {displayTerm(result.sourceShape, prefixes)}
+                      <p>
+                        {result.messages.join(' · ') ||
+                          displayTerm(result.sourceConstraintComponent, prefixes)}
+                      </p>
+                    </li>{/each}
+                </ul>{/snippet}</ValidationQueue
+            >
+          {/if}
         </div>
       </section>
       <footer class="draft-actions">

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ValidationQueue from '$components/ValidationQueue.svelte';
+  import { findingText } from '$lib/validation-queue';
   import { iriForm } from '$lib/iri-form.svelte';
   import { displayEntity } from '$lib/rdf';
   // The thesaurus editor (docs/specs/U12-ontology-workbench/SPEC.md, "SKOS and SKOS-XL
@@ -199,12 +201,18 @@
 
   /** Read the labels of `iris` the page does not know yet, or all of them with `again`. */
   async function readLabels(iris: string[], again = false) {
+    const scope = target,
+      selectedGraph = graph,
+      generation = loadSeq;
     const want = [...new Set(iris)].filter((i) => again || !labels.has(i));
     if (!want.length) return;
     const m = new Map(labels);
     for (let i = 0; i < want.length; i += 400) {
       const part = want.slice(i, i + 400);
-      const got = labelMap(await select(labelsQuery(part, graph)));
+      const got = labelMap(
+        await api.select(scope, labelsQuery(part, selectedGraph), { nocache: true }),
+      );
+      if (generation !== loadSeq || scope !== target || selectedGraph !== graph) return;
       for (const iri of part) m.set(iri, got.get(iri) ?? []);
     }
     labels = m;
@@ -273,20 +281,24 @@
     await readLabels(want.flatMap((p) => tree.children.get(p) ?? []));
   }
 
+  let discoveryError = $state('');
   async function loadSide() {
-    const ds = name;
+    const ds = name,
+      scope = target,
+      generation = loadSeq;
+    graphs = [];
+    branchList = [];
+    discoveryError = '';
     if (!ds) return;
+    const current = () => scope === target && generation === loadSeq;
     try {
-      const rows = await api.select(onBranch(ds, branch), SKOS_GRAPHS, { nocache: true });
-      graphs = rows.flatMap((r) => (r.g?.type === 'uri' ? [r.g.value] : []));
-    } catch {
-      graphs = [];
+      const rows = await api.select(scope, SKOS_GRAPHS, { nocache: true });
+      if (current()) graphs = rows.flatMap((r) => (r.g?.type === 'uri' ? [r.g.value] : []));
+    } catch (e) {
+      if (current()) discoveryError = api.errorMessage(e);
     }
-    try {
-      branchList = (await api.branches(ds)).branches;
-    } catch {
-      branchList = [];
-    }
+    const list = await api.branches(ds).catch(() => null);
+    if (current()) branchList = list?.branches ?? [];
   }
 
   const session = new EditSession({
@@ -802,25 +814,53 @@
   let checkError = $state<string | null>(null);
   let showInfo = $state(false);
   let guard = $state<api.WriteValidation | null | undefined>(undefined);
+  let activeCheck: AbortController | null = null;
   async function runChecks() {
+    activeCheck?.abort();
+    const request = new AbortController();
+    activeCheck = request;
+    const scope = target,
+      selectedGraph = graph,
+      commit = head?.commit;
+    const current = () =>
+      !request.signal.aborted &&
+      scope === target &&
+      selectedGraph === graph &&
+      commit === head?.commit;
     checking = true;
     checkError = null;
     try {
       const shapes = await skosShapes();
-      const r = await api.shacl(target, shapes, { graph: graph ?? 'default' });
+      if (!current()) return;
+      const r = await api.shacl(scope, shapes, {
+        graph: selectedGraph ?? 'default',
+        signal: request.signal,
+      });
+      if (!current()) return;
       report = r;
       await readLabels(
         r.results.flatMap((x) => (x.focusNode.type === 'uri' ? [x.focusNode.value] : [])),
       );
     } catch (e) {
-      checkError = api.errorMessage(e);
+      if (current()) checkError = api.errorMessage(e);
     } finally {
-      checking = false;
+      if (activeCheck === request) checking = false;
     }
-    if (canAdmin) guard = await api.writeValidation(name).catch(() => undefined);
+    if (current() && canAdmin) {
+      const v = await api.writeValidation(scope).catch(() => undefined);
+      if (current()) guard = v;
+    }
   }
   $effect(() => {
-    if (tab === 'validation' && loadedTarget) untrack(() => void runChecks());
+    void graph;
+    void head?.commit;
+    report = null;
+    guard = undefined;
+    checkError = null;
+    checking = false;
+    if (tab === 'validation' && loadedTarget === target && loadedTarget)
+      untrack(() => void runChecks());
+    return () => activeCheck?.abort();
   });
   const severityOf = (r: api.ShaclResult) =>
     r.severity.type === 'uri' ? r.severity.value.replace(/.*#/, '') : '';
@@ -828,16 +868,18 @@
     (report?.results ?? []).filter((r) => showInfo || severityOf(r) !== 'Info'),
   );
   async function enforce() {
+    const scope = target;
     try {
       const shapes = await skosShapes();
-      await api.setWriteValidation(name, {
+      await api.setWriteValidation(scope, {
         language: 'shacl',
         mode: 'reject',
         baseline: 'grandfather',
         shapes: { inline: shapes },
       });
       toasts.push('success', 'Writes to this dataset now have to keep the SKOS rules.');
-      guard = await api.writeValidation(name).catch(() => undefined);
+      const v = await api.writeValidation(scope).catch(() => undefined);
+      if (scope === target) guard = v;
     } catch (e) {
       toasts.push('error', 'The write guard was not installed.', api.errorMessage(e));
     }
@@ -887,6 +929,9 @@
     />
   </header>
   {#if name}
+    {#if discoveryError}<p role="alert">
+        Could not discover vocabulary graphs. {discoveryError}
+      </p>{/if}
     <WorkbenchContextBar
       {graph}
       {graphs}
@@ -1147,26 +1192,34 @@
                   </p>{/if}
                 {#if checkError}<p class="error-box" role="alert">{checkError}</p>{/if}
                 {#if report}
-                  <p class="pad small" role="status" data-conforms={report.conforms}>
-                    {#if !results.length}
-                      The thesaurus keeps the SKOS integrity conditions.
-                    {:else}
-                      {fmtInt(results.length)}
-                      {results.length === 1 ? 'result' : 'results'} of the built-in SKOS shapes.
-                    {/if}
-                  </p>
-                  <ul class="plain-list" aria-label="Check results">
-                    {#each results as r, i (i)}
-                      {@const f = r.focusNode.type === 'uri' ? r.focusNode.value : null}
-                      <li class="result" data-severity={severityOf(r)}>
-                        {#if f}<button class="link" onclick={() => nav({ iri: f })}
-                            >{nameOf(f)}</button
-                          >{:else}<span class="mono">{r.focusNode.value}</span>{/if}
-                        <span class="small">{r.messages[0] ?? 'violates a shape'}</span>
-                        {#if r.value}<span class="mono faint xs">{r.value.value}</span>{/if}
-                      </li>
-                    {/each}
-                  </ul>
+                  <ValidationQueue
+                    items={results}
+                    text={findingText}
+                    label="SKOS findings"
+                    total={report.results.length}
+                    >{#snippet summary(count, total)}
+                      <p class="pad small" role="status" data-conforms={report!.conforms}>
+                        {report!.conforms
+                          ? 'The thesaurus conforms.'
+                          : 'The thesaurus does not conform.'}
+                        {count} visible of {total} SKOS findings.
+                      </p>
+                    {/snippet}{#snippet children(visible)}<ul
+                        class="plain-list"
+                        aria-label="Check results"
+                      >
+                        {#each visible as r, i (i)}
+                          {@const f = r.focusNode.type === 'uri' ? r.focusNode.value : null}
+                          <li class="result" data-severity={severityOf(r)}>
+                            {#if f}<button class="link" onclick={() => nav({ iri: f })}
+                                >{nameOf(f)}</button
+                              >{:else}<span class="mono">{r.focusNode.value}</span>{/if}
+                            <span class="small">{r.messages[0] ?? 'violates a shape'}</span>
+                            {#if r.value}<span class="mono faint xs">{r.value.value}</span>{/if}
+                          </li>
+                        {/each}
+                      </ul>{/snippet}</ValidationQueue
+                  >
                 {/if}
                 {#if canAdmin && guard === null}
                   <p class="pad small">

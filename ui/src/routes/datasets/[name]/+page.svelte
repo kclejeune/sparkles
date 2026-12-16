@@ -1,4 +1,8 @@
 <script lang="ts">
+  import ValidationQueue from '$components/ValidationQueue.svelte';
+  import { findingText } from '$lib/validation-queue';
+  import ReportHistory from '$components/ReportHistory.svelte';
+  import { type ValidationRun, sameInputs, downloadValidation } from '$lib/validation-queue';
   import PageActions from '$components/PageActions.svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -467,10 +471,25 @@ ex:PersonShape a sh:NodeShape ;
   let useInferences = $state(true);
   let validating = $state(false);
   let downloadingReport = $state(false);
-  let report = $state<api.ShaclReport | null>(null);
-  let reportMs = $state(0);
+  let historyRuns = $state.raw<ValidationRun<api.ShaclReport>[]>([]);
+  let selectedRun = $state(0);
+  const savedRun = $derived(historyRuns[selectedRun]);
+  const report = $derived(savedRun?.report);
+  const currentInputs = () => ({ target, shapes, options: shaclOpts() });
+  const matches = $derived(!!savedRun && sameInputs(savedRun, currentInputs()));
+  $effect(() => {
+    void target;
+    historyRuns = [];
+    selectedRun = 0;
+    validating = false;
+    shaclError = null;
+    return () => {
+      shaclCtl?.abort();
+      shaclCtl = null;
+    };
+  });
   let shaclError = $state<string | null>(null);
-  let resultsShown = $state(50);
+
   let shaclCtl: AbortController | null = null;
 
   $effect(() => {
@@ -478,14 +497,16 @@ ex:PersonShape a sh:NodeShape ;
     shapesSyntax = readShaclSyntax(load<unknown>(shaclSyntaxKey(name), null));
     shapes = load(shapesKey, shapesSyntax === 'shaclc' ? DEFAULT_SHACLC : DEFAULT_SHAPES);
     shaclGraph = 'default';
-    report = null;
     shaclError = null;
   });
 
   // dataset prefixes plus those declared in the shapes graph, for the results table
   const reportPrefixes = $derived.by(() => {
     const p: Record<string, string> = { ...prefixes };
-    for (const [k, ns] of Object.entries(shapesPrefixes(shapes, shapesSyntax))) p[k] ??= ns;
+    for (const [k, ns] of Object.entries(
+      shapesPrefixes(savedRun?.shapes ?? shapes, savedRun?.options.syntax ?? shapesSyntax),
+    ))
+      p[k] ??= ns;
     return p;
   });
   // Focus nodes: prefixed name if possible, else namespace + rest (e.g. "ex:person/7"),
@@ -520,23 +541,36 @@ ex:PersonShape a sh:NodeShape ;
 
   async function validate() {
     shaclCtl?.abort();
-    shaclCtl = new AbortController();
+    const request = new AbortController();
+    shaclCtl = request;
     validating = true;
     shaclError = null;
     save(shapesKey, shapes);
+    const input = currentInputs();
+    const started = new Date().toISOString();
     const t0 = performance.now();
     try {
-      report = await api.shacl(target, shapes, { ...shaclOpts(), signal: shaclCtl.signal });
-      reportMs = performance.now() - t0;
-      resultsShown = 50;
+      const result = await api.shacl(input.target, input.shapes, {
+        ...input.options,
+        signal: request.signal,
+      });
+      if (request.signal.aborted || target !== input.target) return;
+      historyRuns = [
+        { ...input, started, elapsed: performance.now() - t0, report: result },
+        ...historyRuns.slice(0, 9),
+      ];
+      selectedRun = 0;
     } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError')) {
-        shaclError = api.errorMessage(e);
-        report = null;
+      if (!request.signal.aborted && target === input.target) {
+        if (!sameInputs(input, currentInputs()))
+          shaclError = 'Validation failed for previous inputs. ' + api.errorMessage(e);
+        else shaclError = api.errorMessage(e);
       }
     } finally {
-      validating = false;
-      shaclCtl = null;
+      if (shaclCtl === request) {
+        validating = false;
+        shaclCtl = null;
+      }
     }
   }
 
@@ -600,13 +634,9 @@ ex:PersonShape a sh:NodeShape ;
   async function downloadReport() {
     downloadingReport = true;
     try {
+      const submitted = target;
       const blob = await api.shaclRaw(target, shapes, 'text/turtle', shaclOpts());
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${name.replace(/[^\w.-]+/g, '_')}-shacl-report.ttl`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadValidation(blob, submitted, 'shacl-revalidated.ttl');
     } catch (e) {
       toasts.error('Could not download the report', e);
     } finally {
@@ -1194,7 +1224,7 @@ ex:PersonShape a sh:NodeShape ;
                   {shexConforms ? 'Conforms' : 'Does not conform'}
                 </span>
               {/if}
-            {:else if report}
+            {:else if report && matches}
               <span class="badge {report.conforms ? 'ok' : 'danger'}">
                 <Icon name={report.conforms ? 'check' : 'alert'} size={12} />
                 {report.conforms ? 'Conforms' : 'Does not conform'}
@@ -1292,7 +1322,7 @@ ex:PersonShape a sh:NodeShape ;
                 {#if downloadingReport}<span class="spinner"></span>{:else}<Icon
                     name="download"
                     size={13}
-                  />{/if} Report (.ttl)
+                  />{/if} Revalidate and download (.ttl)
               </button>
               {#if validating}
                 <button class="btn" onclick={() => shaclCtl?.abort()}>Cancel</button>
@@ -1312,68 +1342,72 @@ ex:PersonShape a sh:NodeShape ;
                 <strong>Validation failed.</strong>
                 {shaclError}
               </div>{/if}
+            <ReportHistory runs={historyRuns} bind:selected={selectedRun} {matches} />
             {#if report}
               <p class="faint note">
                 {#if report.conforms}
-                  The data graph conforms to the shapes ({fmtMs(reportMs)}).
+                  The submitted data graph conformed to the shapes ({fmtMs(savedRun.elapsed)}).
                 {:else}
                   {fmtInt(report.results.length)} result{report.results.length === 1 ? '' : 's'}: {severityCounts}
-                  ({fmtMs(reportMs)}).
+                  ({fmtMs(savedRun.elapsed)}).
                 {/if}
               </p>
             {/if}
           </div>
           {#if lang === 'shacl' && report && report.results.length}
-            <div class="shacl-results">
-              <table class="data">
-                <thead>
-                  <tr
-                    ><th>Focus node</th><th>Path</th><th>Value</th><th>Constraint</th><th
-                      >Severity</th
-                    ><th>Message</th></tr
-                  >
-                </thead>
-                <tbody>
-                  {#each report.results.slice(0, resultsShown) as r, i (i)}
-                    <tr>
-                      <td class="mono cell">
-                        {#if r.focusNode.type === 'uri'}
-                          {@const iri = r.focusNode.value}
-                          <a
-                            class="focus t-iri"
-                            href={explore(iri)}
-                            title="{iri}  (open in Explore)">{focusLabel(iri)}</a
+            <ValidationQueue items={report.results} text={findingText} label="SHACL findings"
+              >{#snippet children(visible)}<div class="shacl-results">
+                  <table class="data">
+                    <thead>
+                      <tr
+                        ><th>Focus node</th><th>Path</th><th>Value</th><th>Constraint</th><th
+                          >Severity</th
+                        ><th>Message</th></tr
+                      >
+                    </thead>
+                    <tbody>
+                      {#each visible as r, i (i)}
+                        <tr>
+                          <td class="mono cell">
+                            {#if r.focusNode.type === 'uri'}
+                              {@const iri = r.focusNode.value}
+                              <a
+                                class="focus t-iri"
+                                href={explore(iri)}
+                                title="{iri}  (open in Explore)">{focusLabel(iri)}</a
+                              >
+                            {:else}
+                              <TermView term={r.focusNode} prefixes={reportPrefixes} />
+                            {/if}
+                          </td>
+                          <td class="mono cell">
+                            {#if r.resultPath?.type === 'path'}<span class="t-iri"
+                                >{r.resultPath.value}</span
+                              >{:else}<TermView
+                                term={r.resultPath}
+                                prefixes={reportPrefixes}
+                              />{/if}
+                          </td>
+                          <td class="mono cell"
+                            ><TermView term={r.value} prefixes={reportPrefixes} /></td
                           >
-                        {:else}
-                          <TermView term={r.focusNode} prefixes={reportPrefixes} />
-                        {/if}
-                      </td>
-                      <td class="mono cell">
-                        {#if r.resultPath?.type === 'path'}<span class="t-iri"
-                            >{r.resultPath.value}</span
-                          >{:else}<TermView term={r.resultPath} prefixes={reportPrefixes} />{/if}
-                      </td>
-                      <td class="mono cell"
-                        ><TermView term={r.value} prefixes={reportPrefixes} /></td
-                      >
-                      <td class="cell" title={termText(r.sourceConstraintComponent)}
-                        >{componentName(r.sourceConstraintComponent)}</td
-                      >
-                      <td
-                        ><span class="badge {severityClass(r.severity)}">{shName(r.severity)}</span
-                        ></td
-                      >
-                      <td class="cell msg" title={r.messages.join('\n')}>{r.messages[0] ?? ''}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-              {#if report.results.length > resultsShown}
-                <button class="btn ghost sm more" onclick={() => (resultsShown += 100)}
-                  >Show more ({fmtInt(report.results.length - resultsShown)} hidden)</button
-                >
-              {/if}
-            </div>
+                          <td class="cell" title={termText(r.sourceConstraintComponent)}
+                            >{componentName(r.sourceConstraintComponent)}</td
+                          >
+                          <td
+                            ><span class="badge {severityClass(r.severity)}"
+                              >{shName(r.severity)}</span
+                            ></td
+                          >
+                          <td class="cell msg" title={r.messages.join('\n')}
+                            >{r.messages[0] ?? ''}</td
+                          >
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>{/snippet}</ValidationQueue
+            >
           {/if}
         </section>
 

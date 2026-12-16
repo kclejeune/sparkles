@@ -271,7 +271,10 @@ test('without the head tag the page cannot guard its edits and is read-only', as
   await expect(page.getByRole('form', { name: 'Add a label' })).toHaveCount(0);
 });
 
-test('the forms are read-only while the dataset keeps another graph', async ({ page, request }) => {
+test('a revision-pinned form stays scoped when the dataset keeps another graph', async ({
+  page,
+  request,
+}) => {
   const other = `GRAPH <urn:other> { <urn:x> <urn:y> "z" }`;
   const up = (u: string) =>
     request.post('/thes/update', {
@@ -282,10 +285,10 @@ test('the forms are read-only while the dataset keeps another graph', async ({ p
   try {
     await open(page, `&iri=${encodeURIComponent(TH + 'bySize')}&view=members`);
     const details = page.getByRole('region', { name: 'Details' });
-    await expect(details.getByRole('status')).toContainText("a form's save could change them");
+    await expect(details).toContainText('Ordered members');
     await expect(
       details.getByRole('button', { name: 'Move Ordered members member 2 up' }),
-    ).toBeDisabled();
+    ).toBeEnabled();
   } finally {
     await up(`DELETE DATA { ${other} }`);
   }
@@ -334,7 +337,7 @@ test('the forms are read-only for a caller whose grants cover some graphs', asyn
   );
   await open(page, `&iri=${encodeURIComponent(TH + 'fish')}&view=notes`);
   const details = page.getByRole('region', { name: 'Details' });
-  await expect(details.getByRole('status')).toContainText('covers only some graphs');
+  await expect(details.getByRole('status')).toContainText('cannot confirm full graph access');
   // the page's own edits stay, scoped to its graph by their updates
   await expect(page.locator('main').getByRole('button', { name: /^Labels/ })).toBeVisible();
 });
@@ -363,7 +366,7 @@ test('under auth the forms are read-only on a branch whose grants the page canno
     `/ui/workbench/thesaurus?ds=thes&branch=${branch}&iri=${encodeURIComponent(TH + 'fish')}&view=notes`,
   );
   const details = page.getByRole('region', { name: 'Details' });
-  await expect(details.getByText(`your access covers on ${branch}`)).toBeVisible({
+  await expect(details.getByText(/cannot confirm full graph access/)).toBeVisible({
     timeout: 30_000,
   });
   // on main, where whoami answers, the same caller may edit the forms
@@ -371,5 +374,5 @@ test('under auth the forms are read-only on a branch whose grants the page canno
     `/ui/workbench/thesaurus?ds=thes&iri=${encodeURIComponent(TH + 'fish')}&view=notes`,
   );
   await expect(details).toContainText('built-in SKOS shapes', { timeout: 30_000 });
-  await expect(details.getByText('your access covers')).toHaveCount(0);
+  await expect(details.getByText(/cannot confirm full graph access/)).toHaveCount(0);
 });

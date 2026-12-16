@@ -141,3 +141,42 @@ test('the nested and list editors fit a phone', async ({ page }) => {
   await openEdit(page, 'animals', /^Edit Anima/);
   await expectNoSidewaysScroll(page, 'the nested labels');
 });
+
+test('form checks and conditional saves use the selected vocabulary graph', async ({ request }) => {
+  await update(
+    request,
+    'INSERT DATA { GRAPH <urn:vocabulary> { ex:animals a skos:Concept; skos:definition "old" } ex:animals skos:definition "unchanged" }',
+  );
+  const graph = 'urn:vocabulary';
+  const focus = EX + 'animals';
+  const get = await request.get('/$/forms/' + DS, { params: { focus, graph, shapes: 'skos' } });
+  const model = await get.json();
+  expect(model.dataGraph).toBe(graph);
+  const field = model.fields.find((f: { path: string }) => f.path === SKOS + 'definition');
+  expect(field.values.map((v: { term: { value: string } }) => v.term.value)).toEqual(['old']);
+  expect(field.values[0].graph).toBe(graph);
+  const old = field.values[0].term;
+  const options = {
+    headers: { 'If-Match': get.headers().etag },
+    data: {
+      focus,
+      graph,
+      shapes: 'skos',
+      changes: [{ field: field.id, remove: [old], add: [{ ...old, value: 'new' }] }],
+      expect: { [field.id]: [old] },
+    },
+  };
+  const checked = await request.post('/$/forms/' + DS + '/check', options);
+  expect(
+    (await checked.json()).preview.changes.quads.map((q: { graph: string }) => q.graph),
+  ).toEqual(['<urn:vocabulary>', '<urn:vocabulary>']);
+  const save = () => request.post('/$/forms/' + DS + '/save', options);
+  expect((await save()).ok()).toBe(true);
+  expect((await save()).status()).toBe(412);
+  expect(
+    await ask(
+      request,
+      'GRAPH <urn:vocabulary> { ex:animals skos:definition "new" } ex:animals skos:definition "unchanged"',
+    ),
+  ).toBe(true);
+});

@@ -782,6 +782,20 @@ function conflicts(ds, p, body) {
   return out;
 }
 
+// Restrict the form's wildcard reads to the requested graph. The planner
+// constructs new quads in the default graph, so retarget them before preview and save.
+function formScope(ds, graph) {
+  if (!graph) return ds;
+  const source = graph === 'default' ? ox.defaultGraph() : named(graph);
+  const store = new ox.Store([...ds.store.match(null, null, null, source)]);
+  return { ...ds, store };
+}
+function inGraph(q, graph) {
+  return !graph || graph === 'default'
+    ? q
+    : ox.quad(q.subject, q.predicate, q.object, named(graph));
+}
+
 export async function handleForms(req, res, url, seg, ctx) {
   if (seg[0] !== '$' || seg[1] !== 'forms' || !seg[2]) return false;
   const { datasets, send, fail, readBody } = ctx;
@@ -789,6 +803,7 @@ export async function handleForms(req, res, url, seg, ctx) {
   const ds = datasets.get(name);
   if (!ds) return (fail(res, 404, `no such dataset: /${name}`), true);
   const head = (b) => ctx.headCommit(b).seq;
+  const tag = (b) => `W/"${b.branchId ?? b.id}:${head(b)}:ttl"`;
   if (req.method === 'GET' && seg.length === 3) {
     const cls = url.searchParams.get('class')?.trim() || null;
     const focus = cls ? mint() : url.searchParams.get('focus')?.trim().replace(/^<|>$/g, '');
@@ -798,18 +813,26 @@ export async function handleForms(req, res, url, seg, ctx) {
     const save = saveTarget(main, opened);
     const at = url.searchParams.get('at');
     const nested = ['true', '1'].includes(url.searchParams.get('nested') ?? '');
-    const m = model(ds, focus, {
+    const graph = url.searchParams.get('graph');
+    const m = model(formScope(ds, graph), focus, {
       head: head(ds),
       editable: !at,
       class: cls,
       nested,
       map: layoutMap(ds, url.searchParams.get('shapes')),
     });
-    send(res, 200, {
-      ...m,
-      save: { ...save, mainProtected: !!main.protected },
-      guard: main.guard ? { language: 'shacl', mode: main.guard.mode ?? 'reject' } : null,
-    });
+    send(
+      res,
+      200,
+      {
+        ...m,
+        ...(graph ? { dataGraph: graph, graph: graph === 'default' ? null : graph } : {}),
+        save: { ...save, mainProtected: !!main.protected },
+        guard: main.guard ? { language: 'shacl', mode: main.guard.mode ?? 'reject' } : null,
+      },
+      'application/json',
+      { ETag: tag(ds) },
+    );
     return true;
   }
   if (req.method !== 'POST' || (seg[3] !== 'check' && seg[3] !== 'save') || seg.length !== 4)
@@ -832,17 +855,21 @@ export async function handleForms(req, res, url, seg, ctx) {
     if (made.error) return (send(res, ...made.error), true);
     target = made.branch;
   }
-  const p = plan(target, body);
+  if (req.headers['if-match'] && req.headers['if-match'] !== tag(target))
+    return (fail(res, 412, 'The form revision changed.'), true);
+  const scoped = formScope(target, body.graph);
+  const p = plan(scoped, body);
   if (p.error) return (send(res, ...p.error), true);
+  if (body.graph && body.graph !== 'default') p.ins = p.ins.map((q) => inGraph(q, body.graph));
   if (seg[3] === 'check') {
-    const after = applied(target, p);
+    const after = applied(scoped, p);
     const results = validate(after, p.focus, p.layouts);
     const changes = [...p.del.map(quadJson('-')), ...p.ins.map(quadJson('+'))];
     const rejected =
       !!main.guard && (main.guard.mode ?? 'reject') === 'reject' && results.length > 0;
     send(res, 200, {
       branch: save.branch,
-      conflicts: conflicts(target, p, body),
+      conflicts: conflicts(scoped, p, body),
       preview: {
         dryRun: true,
         dataset: name,
@@ -864,7 +891,7 @@ export async function handleForms(req, res, url, seg, ctx) {
     });
     return true;
   }
-  const clash = conflicts(target, p, body);
+  const clash = conflicts(scoped, p, body);
   if (clash.length) {
     send(res, 409, {
       error: 'another commit changed these fields since the form loaded them',
