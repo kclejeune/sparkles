@@ -16748,8 +16748,20 @@ impl Saturation {
         let mut diff_seeds: Vec<Ex> = Vec::new();
         let mut diff_seed_count: usize = 0;
         let mut diff_new_roots: Vec<Ex> = Vec::new();
-        let use_additive_diff =
-            additive_el && reuse && additive_disjoint_prefix_ok && ix.additive_el_compatible();
+        let normalized_el = self.horn_lower
+            && self.skip_dl
+            && reuse
+            && additive_disjoint_prefix_ok
+            && self.worlds.is_empty()
+            && !el_indiv_reuse
+            && changes
+                .is_some_and(|c| c.removed.is_empty() && c.added.iter().all(|k| additive_el_ok(k)))
+            && bounds::horn_delta::plain_el(&ix)
+            && old_ix
+                .as_ref()
+                .is_some_and(|old| bounds::horn_delta::plain_el(old) && !old.has_shared_exist());
+        let use_additive_diff = normalized_el
+            || (additive_el && reuse && additive_disjoint_prefix_ok && ix.additive_el_compatible());
         if additive_el && !use_additive_diff {
             return Ok(ControlFlow::Break(LateRestart::Incompatible {
                 normalized_peak: normalized_peak.max(outside_peak),
@@ -16764,7 +16776,7 @@ impl Saturation {
             && prev_taxonomy.is_none()
             && diff_horn::supported(&ix)
             && old_ix.as_ref().is_some_and(diff_horn::supported);
-        if self.horn_lower && reuse && !horn_add {
+        if self.horn_lower && reuse && !horn_add && !normalized_el {
             return Ok(ControlFlow::Break(LateRestart::Incompatible {
                 normalized_peak,
             }));

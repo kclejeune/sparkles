@@ -6429,6 +6429,10 @@ impl Index {
         Ok(disj_phase.max(scan_phase).max(dl_phase))
     }
 
+    pub(super) fn has_shared_exist(&self) -> bool {
+        !self.exist_shared.is_empty()
+    }
+
     /// The interner counts the lists themselves, including those of older indexes.
     fn exist_shared_bytes(&self) -> usize {
         super::dl_clause::hash_table_bytes(

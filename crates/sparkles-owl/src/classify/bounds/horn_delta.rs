@@ -2,12 +2,24 @@
 //! assumed here. The saturation checks the compiled program independently.
 use super::*;
 
+// Horn normalization sometimes leaves only an EL program. In that
+// case the existing EL delta can seed the retained static contexts.
+// Its seeder does not rebind references to shared propagation lists.
+pub(in crate::classify) fn plain_el(ix: &Index) -> bool {
+    ix.additive_el_compatible() && saturate::plain(ix) && ix.keys.is_empty()
+}
+
 pub(super) fn eligible(low: &Live<'_>, s: &Scratch<'_>, live: usize) -> bool {
     let l = s.limits;
     low.sat
         .kept
         .as_ref()
         .is_some_and(|k| k.tier == KeptTier::Horn && k.key.skip_dl)
+        && low
+            .sat
+            .index
+            .as_ref()
+            .is_some_and(|ix| diff_horn::supported(ix) || (plain_el(ix) && !ix.has_shared_exist()))
         && !low.sat.entangled
         && l.charge.is_none()
         && l.deadline.is_none()
@@ -68,6 +80,58 @@ pub(super) fn extend<'m>(
 mod tests {
     use super::super::tests::ontology;
     use super::*;
+
+    #[test]
+    fn horn_normalization_with_only_el_rules_uses_static_seeds() {
+        let initial = ontology(
+            "InverseObjectProperties(:p :q)
+             SubClassOf(:A :B) SubClassOf(:B :C)
+             SubClassOf(:X :Y) SubClassOf(:Y :Z)",
+        );
+        let extra = ontology("SubClassOf(:C :D)");
+        let before: Vec<_> = initial.iter().map(|a| &a.kind).collect();
+        let after: Vec<_> = before
+            .iter()
+            .copied()
+            .chain(extra.iter().map(|a| &a.kind))
+            .collect();
+        let limits = Limits::default();
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let mut sat = Saturation::new();
+        sat.horn_lower = true;
+        session
+            .exact(&mut sat, &before, None, 0, true)
+            .unwrap()
+            .unwrap();
+        assert!(sat.kept.as_ref().is_some_and(|k| k.tier == KeptTier::Horn));
+        assert!(plain_el(sat.index.as_ref().unwrap()));
+        let changes = Changes {
+            added: &after[before.len()..],
+            removed: &[],
+        };
+        let (ok, tax, stats) = session
+            .exact(&mut sat, &after, Some(changes), 0, true)
+            .unwrap()
+            .unwrap();
+        assert!(stats.incremental);
+        assert_eq!(stats.cleared, 0);
+        let (expected, reference, _) = session
+            .exact(&mut Saturation::new(), &after, None, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, expected);
+        for a in reference.classes() {
+            for b in reference.classes() {
+                assert_eq!(tax.is_subclass(a, b), reference.is_subclass(a, b));
+            }
+        }
+    }
 
     #[test]
     fn growing_horn_reuses_witnesses_and_detects_new_clashes() {
