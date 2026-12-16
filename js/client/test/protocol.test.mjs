@@ -477,6 +477,25 @@ test('SELECT publishes the frozen declared projection before any row in either m
     }
   }
 });
+test('header-first SELECT streams before EOF and rejects a later undeclared key', async () => {
+  const prefix = '{"head":{"vars":["未","s"]},"results":{"bindings":[{},';
+  for (const tail of ['', JSON.stringify({ extra: binding.s })]) {
+    const input = stream(prefix + tail, { chunk: 1, hang: true });
+    const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+    const result = await ds.select('SELECT ?未 ?s WHERE {}', { timeout: 1500 });
+    const projection = result.variables;
+    assert.deepEqual(
+      projection.map((v) => v.value),
+      ['未', 's'],
+    );
+    assert.equal((await result.next()).value.size, 0);
+    if (tail) await assert.rejects(result.next(), RdfSyntaxError);
+    else await result.close();
+    assert.equal(result.variables, projection);
+    assert.equal(input.cancels, 1);
+    assert.equal(input.body.locked, false);
+  }
+});
 test('a late SELECT projection validates every staged row before returning a result', async () => {
   for (const document of [
     { results: { bindings: [binding] } },

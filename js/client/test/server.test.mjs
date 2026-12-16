@@ -58,6 +58,27 @@ test(
       server = child;
       const client = new SparklesClient(base, { fetch: fetchLocal }),
         main = client.dataset('wiki');
+      for (const empty of [false, true]) {
+        const result = await main.select(
+          `SELECT ?未 ?s ?x WHERE { VALUES (?x ?s) { (1 UNDEF) (UNDEF 2) } ${empty ? 'FILTER(false)' : ''} }`,
+        );
+        const projection = result.variables;
+        assert.deepEqual(
+          projection.map((v) => v.value),
+          ['未', 's', 'x'],
+        );
+        const rows = await result.toArray();
+        assert.deepEqual(
+          rows.map((row) => projection.map((v) => row.get(v)?.value)),
+          empty
+            ? []
+            : [
+                [undefined, undefined, '1'],
+                [undefined, '2', undefined],
+              ],
+        );
+        assert.equal(result.variables, projection);
+      }
       const inserted = await main.update('INSERT DATA { ex:s ex:p "héllo"@fr }', {
         prefixes: { ex: 'urn:' },
         message: 'first',

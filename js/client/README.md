@@ -33,6 +33,13 @@ try {
 }
 ```
 
+A SELECT result exposes its frozen `variables` array in projection order before
+iteration starts. The array includes variables that are unbound in every row
+and survives an empty answer. A response with `results` before `head.vars`
+can stage up to 10,000 rows and 8 Mi UTF-16 code units of row tokens. Exceeding
+either limit cancels the response with `BudgetExceededError`. A missing
+projection or an undeclared binding raises `RdfSyntaxError`.
+
 The example uses a constant RDF pattern. For a named branch that already
 exists, use `client.dataset('books', 'work')`. The branch applies to writes
 as well as reads.
