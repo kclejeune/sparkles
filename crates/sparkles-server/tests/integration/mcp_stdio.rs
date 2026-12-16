@@ -462,8 +462,8 @@ fn stdio_rapid_sequential_id_reuse() {
     assert!(status.success(), "{status}");
 }
 
-/// Regression: `sparkles mcp` must exercise Sparkles' own bounded EOF writer drain and exit
-/// cleanly after stdin EOF even when its stdout pipe is completely full and stalled (never
+/// Regression: `sparkles mcp` must exercise Sparkles' own bounded EOF writer drain and report
+/// undelivered writes after stdin EOF even when its stdout pipe is completely full and stalled (never
 /// drained by the reader until after exit).
 #[cfg(unix)]
 #[test]
@@ -611,10 +611,10 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         Command::new(env!("CARGO_BIN_EXE_sparkles"))
             .args(["mcp", "--data"])
             .arg(&data)
-            .args(["--name", "t"])
+            .args(["--name", "t", "--allow-update"])
             .stdin(Stdio::piped())
             .stdout(Stdio::from(child_stdout_w))
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     ));
@@ -679,8 +679,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
 
     // Measure a single raw protocol-error frame (`{"jsonrpc":"2.0"}\n` -> `-32600`).
     // `CreditedStdioTransport::receive` enqueues these directly into `StdioWriterHandle`
-    // without ever delivering a request to `rmcp`, so at stdin EOF `rmcp` has zero pending
-    // responses and returns immediately—isolating Sparkles' own 5 s `StdioWriterGuard::drain`.
+    // without ever delivering a request to `rmcp`.
     let invalid_line = b"{\"jsonrpc\":\"2.0\"}\n";
     write_all_before(
         stdin.as_raw_fd(),
@@ -748,9 +747,19 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     }
     let total_expected_bytes = sent_frames * error_frame_len;
 
-    // Close stdin while keeping `stdout_pipe` open and unread; `rmcp` has zero pending
-    // requests so it closes immediately and `sparkles mcp` exercises Sparkles' own 5 s
-    // bounded `StdioWriterGuard::drain` before exiting cleanly.
+    // Queue an actual write behind the stalled frames, then close stdin.
+    // Even a completed write has an unknown outcome for a client with no reply.
+    let update = json!({"jsonrpc":"2.0","id":"blocked-write","method":"tools/call",
+    "params":{"name":"sparql_update","arguments":{
+        "dataset":"t","update":"INSERT DATA { <urn:s> <urn:p> 1 }"
+    }}});
+    write_all_before(
+        stdin.as_raw_fd(),
+        format!("{update}\n").as_bytes(),
+        test_deadline,
+        "write",
+    );
+    let stderr = child.0.as_mut().unwrap().stderr.take().unwrap();
     let eof_at = Instant::now();
     drop(stdin);
     let status = loop {
@@ -765,7 +774,12 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
         std::thread::sleep(Duration::from_millis(25));
     };
     let eof_elapsed = eof_at.elapsed();
-    assert!(status.success(), "{status}");
+    let diagnostic = std::io::read_to_string(stderr).unwrap();
+    assert_eq!(status.code(), Some(1), "{status} {diagnostic}");
+    assert!(
+        diagnostic.contains("blocked-write") && diagnostic.contains("unknown"),
+        "{diagnostic}"
+    );
     assert!(
         eof_elapsed >= Duration::from_secs(4),
         "sparkles mcp exited in {eof_elapsed:?} after EOF instead of exercising Sparkles' 5 s bounded writer drain under stdout backpressure"

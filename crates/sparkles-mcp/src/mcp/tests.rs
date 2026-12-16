@@ -2976,3 +2976,76 @@ async fn stdio_does_not_wait_forever_for_a_pre_init_reply() {
     .unwrap();
     assert!(result.unwrap_err().to_string().contains("timed out"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn stdio_stalled_unknown_outcome_fails_after_initialization() {
+    let cfg = McpConfig {
+        max_concurrent: 1,
+        allow_update: true,
+        ..Default::default()
+    };
+    let mut st = AppState::standalone(StoreOptions::default(), cfg.max_timeout);
+    st.read_only = false;
+    st.attach("t", DbType::Mem, None).unwrap();
+    let server = McpServer::new(Arc::new(st), cfg);
+    let _busy = server.shared.slots.clone().acquire_owned().await.unwrap();
+    let (mut stdin, input) = tokio::io::duplex(4096);
+    let (stdout, output) = tokio::io::duplex(1);
+    let serving = tokio::spawn(adapter::serve(Adapter::new(server), input, output));
+    let mut reader = BufReader::new(stdout);
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+    }});
+    stdin
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(serde_json::from_str::<Value>(&line).unwrap()["result"].is_object());
+    let update = json!({"jsonrpc":"2.0","id":"unconfirmed","method":"tools/call","params":{
+        "name":"sparql_update","arguments":{"update":"INSERT DATA { <urn:s> <urn:p> 1 }"}
+    }});
+    stdin
+        .write_all(format!("{update}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.shutdown().await.unwrap();
+    let error = tokio::time::timeout(
+        STDIO_EOF_DRAIN_TIMEOUT * 2 + Duration::from_secs(1),
+        serving,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("timed out") && error.contains("unconfirmed") && error.contains("unknown"),
+        "{error}"
+    );
+    // Only one byte fits. No retry or diagnostic may be appended on stdout.
+    let mut partial = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut partial)
+        .await
+        .unwrap();
+    assert_eq!(partial, "{");
+}
+
+#[tokio::test]
+async fn stdio_invalid_request_keeps_its_id_after_a_bom() {
+    let input = b"\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":\"bad-request\",\"method\":42}\n";
+    let (reader, output) = tokio::io::duplex(1024);
+    adapter::serve(Adapter::new(fixture_server()), &input[..], output)
+        .await
+        .unwrap();
+    let line = BufReader::new(reader)
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap();
+    let error: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(error["id"], "bad-request");
+    assert_eq!(error["error"]["code"], -32600);
+}

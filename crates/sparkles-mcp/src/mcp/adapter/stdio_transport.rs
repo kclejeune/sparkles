@@ -334,7 +334,15 @@ where
             }
             let raw = {
                 let mut reader = self.input.lock().await;
-                match self.frame.read(&mut *reader).await {
+                let frame = tokio::select! {
+                    biased;
+                    () = self.writer.stopped() => {
+                        self.eof = true;
+                        return None;
+                    }
+                    frame = self.frame.read(&mut *reader) => frame,
+                };
+                match frame {
                     Ok(Some(Frame::Message(bytes))) => bytes,
                     Ok(None) => {
                         self.eof = true;
@@ -355,9 +363,8 @@ where
                     }
                 }
             };
+            let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
             let parsed = {
-                let raw = raw.as_slice();
-                let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
                 if raw.is_empty() {
                     continue;
                 }
@@ -406,7 +413,7 @@ where
                     }
                     serde_json::error::Category::Data | serde_json::error::Category::Io => {
                         tracing::debug!(target: "sparkles::mcp::adapter", "Protocol error on incoming MCP message: {e}");
-                        let id = serde_json::from_slice::<Value>(&raw).ok().and_then(|v| {
+                        let id = serde_json::from_slice::<Value>(raw).ok().and_then(|v| {
                             serde_json::from_value::<RequestId>(v.get("id")?.clone()).ok()
                         });
                         self.pending_error = Some(error_frame(
@@ -434,12 +441,7 @@ where
                         Some(serde_json::json!({"commitState": "unknown"})),
                     ),
                 );
-                drop(self.writer.enqueue_with_ack(
-                    self.session_id,
-                    Some(id),
-                    StdioWritePayload::Raw(frame),
-                    None,
-                ));
+                self.writer.enqueue_terminal(self.session_id, id, frame);
             }
         }
         if !self.eof {
@@ -500,11 +502,12 @@ where
             }
             Err(_) => {}
         }
-        writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        let drained = writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
         if let Some(error) = input_error.lock().take() {
+            drained.map_err(|output| anyhow::anyhow!("{error}. {output}"))?;
             return Err(error.into());
         }
-        return Ok(());
+        return drained;
     }
 }
 

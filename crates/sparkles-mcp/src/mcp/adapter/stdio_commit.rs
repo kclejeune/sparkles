@@ -199,6 +199,9 @@ pub(super) enum InFlightCheck {
 }
 
 pub(super) struct StdioQueue {
+    pub(super) failure: Option<String>,
+    pub(super) undelivered: Vec<RequestId>,
+    pub(super) eof_acks: Vec<(RequestId, oneshot::Receiver<std::io::Result<()>>)>,
     pub(super) jobs: VecDeque<StdioWriteJob>,
     pub(super) active: Option<StdioActiveJob>,
     pub(super) pending_raw_errors: usize,

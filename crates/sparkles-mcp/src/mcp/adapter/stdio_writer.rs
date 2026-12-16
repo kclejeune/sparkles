@@ -54,6 +54,9 @@ impl StdioWriterHandle {
         W: StdioWrite,
     {
         let queue = Arc::new(parking_lot::Mutex::new(StdioQueue {
+            failure: None,
+            undelivered: Vec::new(),
+            eof_acks: Vec::new(),
             jobs: VecDeque::new(),
             active: None,
             pending_raw_errors: 0,
@@ -579,18 +582,23 @@ impl StdioWriterHandle {
                 let mut dropped_on_fail = None;
                 {
                     let mut q = queue.lock();
-                    q.active = None;
+                    let active = q.active.take();
                     if is_raw_error {
                         q.pending_raw_errors = q.pending_raw_errors.saturating_sub(1);
                         q.pending_raw_error_bytes =
                             q.pending_raw_error_bytes.saturating_sub(raw_len);
                     }
-                    if failed {
+                    if let Err(error) = &write_res {
+                        q.failure = Some(error.to_string());
+                        q.undelivered.extend(active.and_then(|job| job.request_id));
                         q.closed = true;
                         q.pending_raw_errors = 0;
                         q.pending_raw_error_bytes = 0;
                         wake_raw = true;
-                        dropped_on_fail = Some(std::mem::take(&mut q.jobs));
+                        let dropped = std::mem::take(&mut q.jobs);
+                        q.undelivered
+                            .extend(dropped.iter().filter_map(|job| job.request_id.clone()));
+                        dropped_on_fail = Some(dropped);
                     }
                 }
                 drop(dropped_on_fail);
@@ -602,6 +610,8 @@ impl StdioWriterHandle {
                     let _ = done.send(write_res);
                 }
                 if failed {
+                    // Wake intake even if the client left stdin open.
+                    shutdown.cancel();
                     return;
                 }
             }
@@ -750,6 +760,27 @@ impl StdioWriterHandle {
         }
     }
 
+    pub(super) async fn stopped(&self) {
+        self.shutdown.cancelled().await;
+    }
+
+    /// rmcp has stopped polling send futures at EOF. Keep these acknowledgments
+    /// until the single writer has drained, under its existing deadline.
+    pub(super) fn enqueue_terminal(
+        &self,
+        session_id: u64,
+        id: RequestId,
+        frame: axum::body::Bytes,
+    ) {
+        let ack = self.enqueue_with_ack(
+            session_id,
+            Some(id.clone()),
+            StdioWritePayload::Raw(frame),
+            None,
+        );
+        self.queue.lock().eof_acks.push((id, ack));
+    }
+
     pub(super) fn enqueue_with_ack(
         &self,
         session_id: u64,
@@ -760,6 +791,9 @@ impl StdioWriterHandle {
         let (tx, rx) = oneshot::channel();
         let mut q = self.queue.lock();
         if q.closed || q.draining || self.shutdown.is_cancelled() {
+            if q.failure.is_some() {
+                q.undelivered.extend(request_id);
+            }
             drop(q);
             drop(payload);
             drop(on_drop);
@@ -956,13 +990,44 @@ impl StdioWriterGuard {
     /// Let already-accepted frames (such as queued protocol errors and any started line)
     /// finish writing and flushing on stdin EOF up to `timeout`; if stdout stays stalled
     /// past `timeout` or this future is cancelled, `Drop` forces shutdown and aborts.
-    pub(super) async fn drain(&mut self, timeout: std::time::Duration) {
+    pub(super) async fn drain(&mut self, timeout: std::time::Duration) -> anyhow::Result<()> {
         self.handle.begin_drain();
-        if let Some(task) = self.task.as_mut()
-            && tokio::time::timeout(timeout, task).await.is_ok()
-        {
-            self.task = None;
+        let mut failure = None;
+        if let Some(task) = self.task.as_mut() {
+            match tokio::time::timeout(timeout, task).await {
+                Ok(result) => {
+                    self.task = None;
+                    if let Err(e) = result {
+                        failure = Some(e.to_string());
+                    }
+                }
+                Err(_) => failure = Some("drain timed out".into()),
+            }
         }
+        // Report on stderr through the command's error path. Writing a fallback
+        // frame here could append it to a partial response on stdout.
+        let mut q = self.handle.queue.lock();
+        let mut ids = std::mem::take(&mut q.undelivered);
+        ids.extend(q.active.iter().filter_map(|job| job.request_id.clone()));
+        ids.extend(q.jobs.iter().filter_map(|job| job.request_id.clone()));
+        for (id, mut ack) in q.eof_acks.drain(..) {
+            if !matches!(ack.try_recv(), Ok(Ok(()))) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let failure = q.failure.take().or(failure);
+        drop(q);
+        if !ids.is_empty() {
+            let reason = failure.as_deref().unwrap_or("missing acknowledgment");
+            anyhow::bail!(
+                "MCP stdout {reason}. Undelivered request IDs {}. Write outcomes unknown",
+                serde_json::to_string(&ids)?
+            );
+        }
+        if let Some(reason) = failure {
+            anyhow::bail!("MCP stdout {reason}");
+        }
+        Ok(())
     }
 }
 

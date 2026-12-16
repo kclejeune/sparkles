@@ -13180,8 +13180,10 @@ oversized line stops input immediately. At end of input the server allows five
 seconds for outstanding calls and up to five more seconds to flush stdout. A call
 still waiting for a result receives an error with its request ID and
 `commitState: unknown` if stdout remains writable. Check the database before
-retrying a write. The process exits 0 on normal EOF and 1 on startup or input
-errors. Logs go to stderr.
+retrying a write. If stdout fails or the drain times out, the process reports
+undelivered request IDs and unknown write outcomes on stderr without appending
+to a partial frame. The process exits 0 on normal EOF and 1 on startup, input
+or output errors. Logs go to stderr.
 
 Local stdio and the HTTP endpoint each admit up to 64 ordinary requests at once,
 or the configured concurrency limit if higher. They reserve separate capacity for

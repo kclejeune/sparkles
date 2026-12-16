@@ -47,7 +47,7 @@ async fn stdio_writer_bounds_pending_raw_errors_and_resumes_on_drain() {
         handle.try_enqueue_raw_error(1, err_frame),
         EnqueueRaw::Queued
     ));
-    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
     drop(guard);
     let output = drain_task.await.unwrap();
     let err_lines = String::from_utf8_lossy(&output).matches("-32600").count();
@@ -121,7 +121,7 @@ async fn stdio_task_cancel_hook_retires_on_queued_cancel_or_reject_and_disarms_o
     );
 
     // 3. Rejecting an enqueue once the writer is draining/closed retires the task.
-    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
     drop(guard);
     let output = drain_task.await.unwrap();
     assert!(String::from_utf8_lossy(&output).contains("\"id\":3"));
@@ -335,7 +335,7 @@ async fn stdio_holds_request_id_while_newline_blocked_and_allows_sequential_reus
         other => panic!("expected reused request id 1, got {other:?}"),
     }
 
-    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
     drop(guard);
     let written = String::from_utf8(state.lock().written.clone()).unwrap();
     let lines: Vec<Value> = written
@@ -376,7 +376,7 @@ async fn stdio_idle_writer_drains_promptly_on_eof() {
         } else {
             tokio::task::yield_now().await;
         }
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         assert!(
             guard.task.is_none(),
             "idle writer must exit on begin_drain instead of hitting 5s timeout (iter {i})"
@@ -650,7 +650,8 @@ async fn stdio_staged_flush_retains_id_and_retires_task_on_flush_error() {
         "failed flush of task-creation reply must fire armed retirement hook"
     );
 
-    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    let error = guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap_err();
+    assert!(error.to_string().contains("unknown"), "{error}");
     drop(guard);
     let delivered = String::from_utf8(state.lock().delivered.clone()).unwrap();
     let lines: Vec<Value> = delivered
@@ -938,7 +939,7 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
         send_fut.await.unwrap();
     }
 
-    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
     drop(guard);
     let _ = reader_thread.join();
 
@@ -1076,7 +1077,7 @@ async fn stdio_pollable_fd_writer_syncs_pipe_newline_and_retires_on_epipe() {
         }
         send_fut.await.unwrap();
     }
-    sock_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+    sock_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
     drop(sock_guard);
     let _ = sock_reader_thread.join();
 }
@@ -1303,7 +1304,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         assert_eq!(err_v["id"], 1);
         assert_eq!(err_v["error"]["code"], -32600);
 
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
         let _ = reader_thread.join();
     }
@@ -1376,7 +1377,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         // Release `before_write` promptly so response 1 and the `-32600` error flush.
         drop(before_release_tx);
         ack1.await.unwrap().unwrap();
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
 
         let mut pipe_reader = std::io::BufReader::new(std::fs::File::from(pipe_r));
@@ -1511,7 +1512,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         assert_eq!(err_v["id"], 1);
         assert_eq!(err_v["error"]["code"], -32600, "{err_v}");
 
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
         let _ = reader_thread.join();
     }
@@ -1621,7 +1622,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         }
         ack1.await.unwrap().unwrap();
         drop(pipe_reader);
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
     }
 
@@ -1711,7 +1712,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
         let v1: Value = serde_json::from_str(&line1).unwrap();
         assert_eq!(v1["id"], 1);
         assert!(v1.get("result").is_some(), "{v1}");
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
     }
 
@@ -1782,7 +1783,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
 
         drop(release_tx);
         ack1.await.unwrap().unwrap();
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
 
         let mut pipe_reader = std::io::BufReader::new(std::fs::File::from(pipe_r));
@@ -1903,7 +1904,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
 
         drop(after_commit_release_tx);
         ack1.await.unwrap().unwrap();
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
     }
 
@@ -2113,7 +2114,7 @@ async fn stdio_offloaded_pipe_delayed_completion_allows_reuse_and_rejects_blocke
             other => panic!("{mode:?}: expected id 2, got {other:?}"),
         }
 
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
         let _ = reader_thread.join();
 
@@ -2343,7 +2344,10 @@ async fn stdio_abort_after_offloaded_commit_does_not_retire_task() {
                     );
                 }
                 TeardownMode::DrainTimeoutThenGuardDrop => {
-                    guard.drain(std::time::Duration::from_millis(40)).await;
+                    guard
+                        .drain(std::time::Duration::from_millis(40))
+                        .await
+                        .unwrap_err();
                     assert!(
                         guard.task.is_some(),
                         "{gate:?}/{mode:?}: drain should time out while gate is held"
@@ -2801,7 +2805,7 @@ async fn stdio_receive_cancellation_safe_across_offloaded_commit_wait() {
             other => panic!("expected id 2, got {other:?}"),
         }
         ack1.await.unwrap().unwrap();
-        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
+        guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await.unwrap();
         drop(guard);
     }
 
@@ -3121,7 +3125,8 @@ fn stdio_blocked_offloaded_newline_write_allows_bounded_eof_teardown() {
                     .await
                     .expect(
                         "EOF drain must not deadlock on queue.lock() while stdout write is blocked",
-                    );
+                    )
+                    .unwrap_err();
                     assert!(drain_start.elapsed() >= drain_timeout);
                     assert!(guard.task.is_some());
 
@@ -3270,7 +3275,8 @@ fn stdio_blocked_offloaded_newline_write_allows_bounded_eof_teardown() {
                         guard.drain(drain_timeout),
                     )
                     .await
-                    .expect("EOF drain must not deadlock while kernel write(2) is blocked");
+                    .expect("EOF drain must not deadlock while kernel write(2) is blocked")
+                    .unwrap_err();
                     assert!(guard.task.is_some());
 
                     drop(guard);
