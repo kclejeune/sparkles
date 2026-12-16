@@ -1235,6 +1235,18 @@ let
       + realVendorScript;
     };
 
+  # Cargo validates explicit example targets even in path dependencies.
+  # Reuse Crane's placeholders so example edits do not rebuild bindings.
+  bindingExampleStubs = dummySrc: ''
+    for examples in "${dummySrc}"/crates/*/examples; do
+      if [ -d "$examples" ]; then
+        crate=$(basename "$(dirname "$examples")")
+        chmod u+w "../$crate"
+        cp -r --no-preserve=mode "$examples" "../$crate/"
+      fi
+    done
+  '';
+
   # Strict runtime source for an excluded binding workspace (`crates/sparkles-ffi`,
   # `crates/sparkles-node`, or `crates/sparkles-py`), containing only its `binding-deps`
   # crate closure, the vendored crates, root `Cargo.toml`, and the binding crate itself.
@@ -1297,6 +1309,7 @@ assert lib.assertMsg (missingFmtWasm == [ ])
     fmtWasmCrates
     mkWorkspaceLayerSrc
     mkBindingDummySrc
+    bindingExampleStubs
     mkBindingSrc
     ;
 }

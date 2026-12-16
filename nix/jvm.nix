@@ -10,6 +10,7 @@
 {
   lib,
   stdenv,
+  runCommandLocal,
   craneLib,
   gradle_9,
   jdk17_headless,
@@ -21,12 +22,31 @@ let
   gradle = gradle_9.override { java = jdk17_headless; };
   libName = "libsparkles_ffi${stdenv.hostPlatform.extensions.sharedLibrary}";
 
+  # Askama generates relative include paths from UniFFI's source files
+  # to the canonical location of askama.toml. Keep both in one real
+  # directory so that traversing .. never crosses a Crane symlink.
+  ffiVendor = craneLib.vendorCargoDeps { cargoLock = ../crates/sparkles-ffi/Cargo.lock; };
+  ffiVendorDir = runCommandLocal "sparkles-ffi-vendor" { } ''
+    mkdir -p "$out"
+    substitute "${ffiVendor}/config.toml" "$out/config.toml" --replace-fail "${ffiVendor}" "$out"
+    for registry in "${ffiVendor}"/*/; do
+      dest="$out/$(basename "$registry")"
+      mkdir -p "$dest"
+      for crate in "$registry"*; do
+        case "$(basename "$crate")" in
+          uniffi_bindgen-*) cp -RL "$crate" "$dest/" ;;
+          *) ln -s "$crate" "$dest/" ;;
+        esac
+      done
+    done
+  '';
+
   ffiCommonArgs = {
     pname = "sparkles-ffi";
     inherit (crate) version;
     strictDeps = true;
     sourceRoot = "source/crates/sparkles-ffi";
-    cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../crates/sparkles-ffi/Cargo.lock; };
+    cargoVendorDir = ffiVendorDir;
   };
 
   ffiDeps = craneLib.buildDepsOnly (
@@ -42,6 +62,11 @@ let
   );
 
   ffiSrc = sources.mkBindingSrc {
+    # The JVM library includes these two shared modules by relative path.
+    extraFilesets = [
+      ../crates/sparkles-py/src/export.rs
+      ../crates/sparkles-py/src/inference.rs
+    ];
     bindingCrate = "sparkles-ffi";
     cargoLock = ../crates/sparkles-ffi/Cargo.lock;
   };
@@ -50,6 +75,7 @@ let
     ffiCommonArgs
     // {
       src = ffiSrc;
+      postPatch = sources.bindingExampleStubs ffiDeps.src;
       cargoArtifacts = ffiDeps;
       # one build makes the library and the generator; the feature only adds the generator
       cargoExtraArgs = "--locked --features bindgen";

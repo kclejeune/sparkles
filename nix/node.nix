@@ -47,6 +47,7 @@ let
     nativeCommonArgs
     // {
       src = nativeSrc;
+      postPatch = sources.bindingExampleStubs nativeDeps.src;
       cargoArtifacts = nativeDeps;
       cargoExtraArgs = "--locked";
       doCheck = false;
