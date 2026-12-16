@@ -1033,6 +1033,13 @@ async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
     };
     reload(json!({"datasets":{"one":{"locked":["queryReasoning"]}}})).unwrap();
     configure_query(&st, "two=rdfs").unwrap();
+    configure_query(&st, "one=rdfs-simple").unwrap();
+    // The saved file adds the format field that a fresh HTTP policy omits.
+    let saved = sparkles::reasoning::setting::read(ds.store.root().unwrap()).unwrap();
+    for identical in [policy.clone(), json!(saved)] {
+        let (status, body, _) = send(&app, req("PUT", path, Some(identical))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     for request in [
         req("PUT", path, Some(json!({"default":"false"}))),
         req("DELETE", path, None),
@@ -1040,6 +1047,7 @@ async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
         let (status, body, _) = send(&app, request).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "locked-by-config");
+        assert!(body["error"].as_str().unwrap().ends_with("for /one"));
     }
     assert!(
         configure_query(&st, "one=owl-rl")
@@ -1055,6 +1063,8 @@ async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
     reload(json!({"defaults":{"locked":["queryReasoning"]}})).unwrap();
     assert!(reload(json!({"defaults":{"locked":["queryReasoning.profile"]}})).is_err());
     assert!(configure_query(&st, "two=owl-rl").is_err());
+    let bad_lock = reload(json!({"defaults":{"locked":["missing.field"]}})).unwrap_err();
+    assert!(bad_lock.contains("queryReasoning"));
     reload(json!({})).unwrap();
     assert_eq!(
         send(&app, req("DELETE", path, None)).await.0,

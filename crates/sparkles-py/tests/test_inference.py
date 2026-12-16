@@ -65,6 +65,18 @@ def test_materialized_and_on_read_overrides():
         assert isinstance(asserted, QuerySolutions) and len(list(asserted)) == 1
 
 
+def test_asserted_union_at_head_and_history():
+    ds = Dataset(union_default_graph=True)
+    ds.settings.retention.set(keep_commits=10)
+    ds.load(DATA, "ttl")
+    ds.update("INSERT DATA { GRAPH <urn:people> { <urn:b> a <urn:Person> } }")
+    ds.reasoning.run("rdfs-simple")
+    at = ds.head_commit.seq
+    ds.update("INSERT DATA { GRAPH <urn:other> { <urn:c> a <urn:Person> } }")
+    answers(ds, PEOPLE, ["urn:b", "urn:c"], include_inferred=False)
+    answers(ds, PEOPLE, ["urn:b"], at=at, inference={"mode": "off"})
+
+
 def test_transaction_auto_derives_from_private_changes():
     ds = Dataset()
     ds.load(DATA, "ttl")

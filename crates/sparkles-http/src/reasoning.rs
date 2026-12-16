@@ -343,11 +343,14 @@ fn write_query_setting(
     setting: Option<sparkles::reasoning::QuerySetting>,
 ) -> ApiResult<()> {
     use sparkles_runtime::settings::{QUERY_REASONING, http::locked_error_of};
-    let _guard = st
-        .settings
-        .query_reasoning_write(&ds.name)
-        .ok_or_else(|| locked_error_of(QUERY_REASONING, &[String::new()], &ds.name))?;
-    Ok(ds.dataset.set_query_reasoning(setting)?)
+    if !st.settings.write_query_reasoning(ds, setting)? {
+        return Err(locked_error_of(
+            QUERY_REASONING,
+            &[String::new()],
+            &format!("/{}", ds.name),
+        ));
+    }
+    Ok(())
 }
 
 /// `PUT /$/reason/{ds}/query`: the dataset's query-time reasoning setting (spec F17

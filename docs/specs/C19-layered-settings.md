@@ -573,7 +573,8 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 The whole-setting lock `queryReasoning` protects the policy the library stores in
 `query-reasoning.json`. An entry in `defaults.locked` or `datasets.NAME.locked` prevents
-the server from replacing or clearing the policy. The lock check and write share a
+the server from changing the policy. Repeating the same policy at startup or over
+HTTP succeeds without a write, regardless of the file version. The lock check and write share a
 read guard with settings reload. The library remains the sole owner of the value.
 
 Phases 1, 2 and 3 and the server side of Phase 4 landed on 2026-10-10. The CLI, UI and

@@ -82,6 +82,12 @@ impl Budget {
 }
 
 impl QuerySetting {
+    /// The policy itself, independent of the version of its storage file.
+    pub fn without_format(mut self) -> Self {
+        self.query_reasoning_format = 0;
+        self
+    }
+
     /// Check the setting's values: the mode, the profile with its rules, the stale
     /// policy and the budget.
     pub fn validate(&self) -> Result<()> {

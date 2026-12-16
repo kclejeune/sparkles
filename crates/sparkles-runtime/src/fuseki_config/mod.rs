@@ -431,15 +431,17 @@ pub fn start(
                 .query_reasoning()
                 .is_none_or(|s| s.default.is_none())
         {
-            let _guard = st.settings.query_reasoning_write(name).with_context(|| {
-                format!("--fuseki-config: the settings file locks queryReasoning for /{name}")
-            })?;
             let mut setting = ds.dataset.query_reasoning().unwrap_or_default();
             setting.default = Some(mode.to_string());
             query_profile(&mut setting, r, rules.as_deref())?;
-            ds.dataset
-                .set_query_reasoning(Some(setting))
-                .with_context(|| format!("--fuseki-config: the query-time reasoning of /{name}"))?;
+            anyhow::ensure!(
+                st.settings
+                    .write_query_reasoning(&ds, Some(setting))
+                    .with_context(|| format!(
+                        "--fuseki-config: the query-time reasoning of /{name}"
+                    ))?,
+                "--fuseki-config: the settings file locks queryReasoning for /{name}"
+            );
             tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{name} answers queries with reasoning={mode}");
         }
         if r.demand_only || ds.read_reasoning().is_some() {

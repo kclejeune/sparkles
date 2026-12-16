@@ -1492,7 +1492,7 @@ fn run_admin(
                 ..Default::default()
             })?)?
         }
-        "reasoning.query.get" => value(ds.query_reasoning())?,
+        "reasoning.query.get" => value(ds.query_reasoning().map(sparkles::reasoning::QuerySetting::without_format))?,
         "reasoning.query.set" => {
             let setting = match a.get("setting") {
                 Some(Value::Null) => None,

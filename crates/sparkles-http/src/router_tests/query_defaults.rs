@@ -206,3 +206,73 @@ async fn false_disables_both_inference_sources_at_the_requested_commit() {
         }
     }
 }
+
+#[tokio::test]
+async fn false_excludes_inferred_triples_from_the_default_union() {
+    let s = server_with(
+        StoreOptions {
+            union_default_graph: true,
+            result_cache_min_ms: 0.0,
+            ..Default::default()
+        },
+        |_| {},
+        Some(("ds", DbType::Persistent)),
+    );
+    let ds = &s.state.get("ds").unwrap().dataset;
+    let query = "SELECT ?s { ?s a <urn:Person> } ORDER BY ?s";
+    ds.queries()
+        .put(
+            "people",
+            serde_json::from_value(serde_json::json!({"query":query})).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    ds.update("INSERT DATA { GRAPH <urn:people> { <urn:b> a <urn:Person> } }")
+        .unwrap();
+    ds.load_str_into(
+        "<urn:a> a <urn:Person> .",
+        sparkles::io::RdfFormat::Turtle,
+        INFERRED_GRAPH,
+    )
+    .unwrap();
+    let at = ds.snapshot().commit;
+    ds.update("INSERT DATA { GRAPH <urn:other> { <urn:c> a <urn:Person> } }")
+        .unwrap();
+    let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
+    for path in [
+        format!("/ds/sparql?query={q}"),
+        "/ds/queries/people?".into(),
+    ] {
+        let (baseline, headers) =
+            send_h(&s.app, Request::get(&path).body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            baseline.json()["results"]["bindings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        for execution in ["eager", "streaming", "auto"] {
+            for (history, expected) in [
+                ("".to_owned(), vec!["urn:b", "urn:c"]),
+                (format!("&at=commit:{at}"), vec!["urn:b"]),
+            ] {
+                let uri = format!("{path}&execution={execution}{history}&reasoning=false");
+                let (r, scope) =
+                    send_h(&s.app, Request::get(&uri).body(Body::empty()).unwrap()).await;
+                assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
+                assert_ne!(
+                    headers["sparkles-graph-scope"],
+                    scope["sparkles-graph-scope"]
+                );
+                let result = r.json();
+                let rows = result["results"]["bindings"].as_array().unwrap();
+                let names: Vec<_> = rows
+                    .iter()
+                    .map(|r| r["s"]["value"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, expected, "{uri}");
+            }
+        }
+    }
+}

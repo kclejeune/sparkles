@@ -134,6 +134,7 @@ impl InferenceView {
         if !opts.defaults_applied {
             *opts = self.dataset.with_query_defaults(opts).into_owned();
         }
+        opts.exclude_inferred_from_union = matches!(self.mode, ReasoningMode::Off);
         match &self.mode {
             ReasoningMode::Off => {
                 opts.default_graph_extra.clear();

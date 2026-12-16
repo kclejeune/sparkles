@@ -612,7 +612,7 @@ fn parse_lock(s: &str) -> Result<(&'static str, Vec<String>), String> {
     }
     let k = kind(&p[0]).ok_or_else(|| {
         format!(
-            "locked: {s:?} names no settings kind; use {}",
+            "locked: {s:?} names no settings kind; use {}, {QUERY_REASONING}",
             KINDS.map(|k| k.name).join(", ")
         )
     })?;
@@ -1030,23 +1030,34 @@ impl Settings {
         self.declaration_guard.read_arc_recursive()
     }
 
-    /// Hold the declaration through the library write so a concurrent reload
-    /// cannot install a lock between checking it and replacing the setting.
-    pub fn query_reasoning_write(
+    /// Return false only when a lock refuses a policy change. An identical
+    /// locked policy is a successful no-op, even across a restart (C19 §4.1).
+    pub fn write_query_reasoning(
         &self,
-        dataset: &str,
-    ) -> Option<ArcRwLockReadGuard<RawRwLock, ()>> {
-        let guard = self.declaration_guard.read_arc_recursive();
+        ds: &Dataset,
+        setting: Option<sparkles::reasoning::QuerySetting>,
+    ) -> sparkles::Result<bool> {
+        use sparkles::reasoning::QuerySetting;
+        // A reload cannot install a lock between this check and the write.
+        let _guard = self.declaration_guard.read_arc_recursive();
         let declared = self.declared.load();
         let locked = std::iter::once(&declared.defaults)
-            .chain(declared.datasets.get(dataset))
+            .chain(declared.datasets.get(&ds.name))
             .any(|entry| {
                 entry
                     .locked
                     .iter()
                     .any(|(kind, _)| *kind == QUERY_REASONING)
             });
-        (!locked).then_some(guard)
+        if locked {
+            return Ok(ds
+                .dataset
+                .query_reasoning()
+                .map(QuerySetting::without_format)
+                == setting.map(QuerySetting::without_format));
+        }
+        ds.dataset.set_query_reasoning(setting)?;
+        Ok(true)
     }
 
     fn replace_declared(&self, mut d: Arc<Declared>) {

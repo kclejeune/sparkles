@@ -5496,3 +5496,69 @@ fn checked_keyed_path_chain_releases_superseded_inputs() {
         kept.bytes()
     );
 }
+
+#[test]
+fn asserted_default_union_preserves_graph_permissions_and_explicit_selections() {
+    let store = store();
+    store
+        .load(&[crate::io::Source::from_bytes(
+            b"<urn:x-sparkles:inferred> { <urn:i> <urn:p> 4 . }".to_vec(),
+            crate::io::RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    for restricted in [false, true] {
+        let graphs = restricted.then(|| {
+            Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new(["urn:allowed", crate::INFERRED_GRAPH], &[])),
+                Graphs::none(),
+            ))
+        });
+        let options = QueryOptions {
+            graphs,
+            union_default_graph: Some(true),
+            exclude_inferred_from_union: true,
+            ..Default::default()
+        };
+        let count = if restricted { 1 } else { 2 };
+        let check = |text: &str, opts: &QueryOptions, expected| {
+            assert_eq!(query(snap.clone(), text, opts).unwrap().len(), expected);
+            assert_eq!(
+                query_snapshot_prepared(snap.clone(), text, opts.clone())
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        };
+        let all = "SELECT ?s { ?s <urn:p> ?o }";
+        check(all, &options, count);
+        check(
+            all,
+            &QueryOptions {
+                exclude_inferred_from_union: false,
+                ..options.clone()
+            },
+            count + 1,
+        );
+        check(
+            "SELECT ?s { GRAPH <urn:x-sparkles:inferred> { ?s <urn:p> ?o } }",
+            &options,
+            1,
+        );
+        check(
+            "SELECT ?s FROM <urn:x-sparkles:inferred> { ?s <urn:p> ?o }",
+            &options,
+            1,
+        );
+        check(
+            all,
+            &QueryOptions {
+                union_default_graph: Some(false),
+                default_graph_uris: vec![ctx::UNION_GRAPH_IRI.into()],
+                ..options
+            },
+            count,
+        );
+    }
+}

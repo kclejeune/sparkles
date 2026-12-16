@@ -3169,7 +3169,8 @@ Query parameters beyond the standard protocol:
 * `reasoning=true|false|materialized|demand|auto` controls inference for the query.
   `true` and `materialized` include materialized inferences, the default when the dataset
   has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read) off for the request,
-  so that it reads the asserted data alone. `reasoning=demand` derives the facts the query
+  and excludes `urn:x-sparkles:inferred` from a union default graph. Explicit `GRAPH`
+  and `FROM` clauses keep their usual access checks. `reasoning=demand` derives the facts the query
   needs from the rules instead, and `reasoning=auto` reads a fresh matching
   materialization or derives as needed ([Query-time reasoning](#query-time-reasoning)).
   Both accept `reasoningProfile=auto|rdfs|rdfs-simple|owl-rl|owl-ql` and `maxDerived`.
@@ -10695,9 +10696,10 @@ since only a materialization fetches imports and records them.
 The server accepts `"queryReasoning"` in the `locked` list of `serve --settings`.
 For example, `{"datasets":{"books":{"locked":["queryReasoning"]}}}` protects the
 current policy of `books`. A lock in `defaults.locked` applies to every dataset.
-The lock covers the whole setting, including an absent setting. It rejects `PUT`
-and `DELETE` with HTTP 409 and `locked-by-config`, and refuses startup writes from
-`--query-reasoning` and Fuseki configuration. Queries can still override the mode
+The lock covers the whole setting, including an absent setting. A matching write
+succeeds without changing the policy or its revision. A `PUT` or `DELETE` that would
+change the policy returns HTTP 409 with `locked-by-config`. The server also refuses
+changes from `--query-reasoning` and Fuseki configuration. Queries can still override the mode
 for a single read. The declaration supplies no policy values.
 
 ## Write-time validation

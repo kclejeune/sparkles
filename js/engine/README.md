@@ -53,11 +53,14 @@ updates, loads and transactions accept an abort `signal` and a millisecond
 ## Query inference
 
 `await ds.reasoning.querySetting()` returns the saved policy or `null`.
+The policy omits the file version both before and after reopening a dataset.
 `await ds.reasoning.setQuerySetting({ default: 'auto', profile: 'rdfs-simple' })`
 replaces it. Passing `null` clears it. By default, queries read a recorded
 materialization and any configured RDFS schema.
 
-A query with `includeInferred: false` reads asserted data alone. Setting it to
+A query with `includeInferred: false` reads asserted data alone. With
+`unionDefaultGraph: true`, the default union excludes the inferred graph and
+keeps the other named graphs. Setting `includeInferred` to
 `true` selects materialized inference and RDFS on read. Omission follows the
 current policy, even for prepared queries and historical snapshots.
 Write transactions derive automatic answers from their private changes and

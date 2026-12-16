@@ -88,7 +88,7 @@ graph includes the inferred graph. It gains three values:
 | `materialized` (alias `true`) | Read the inferred graph, as today. |
 | `demand` | Derive on demand with the dataset's query-time rules (§2.2), and do not read the inferred graph. |
 | `auto` | Choose per pattern (§4). |
-| `false` | No reasoning. |
+| `false` | Disable RDFS on read and omit the inferred graph from the default graph, including a union default graph. |
 
 The default stays `materialized` when the dataset has a materialization and `false`
 otherwise, until the dataset sets a query-time default (§2.2). The same values are
@@ -589,6 +589,11 @@ capabilities and remaining work are described by the spec status and Outcome.
   - caching tables across generations.
 
 ## Outcome
+
+With reasoning off, a union default graph excludes `urn:x-sparkles:inferred`.
+The query reuses the caller’s visible graph list when available. Otherwise a
+snapshot containing the inferred IRI needs a temporary list of named graph IDs.
+Explicit `GRAPH` and `FROM` clauses retain their normal graph permissions.
 
 **Phase 1 built** on 2026-10-24 for roadmap item 19. Phases 2 and 3 are not built, and
 `reasoning=auto` answers `400`.
@@ -1252,8 +1257,8 @@ Hybrid Jena rules (§5.2) remain in Phase 2.
 3. A materialization of unknown freshness (an older record, or one of another dataset) is
    treated as stale: it is not read unless the setting allows reading a stale one.
 4. The C19 lock `queryReasoning` freezes the saved policy across server writes and
-   startup configuration. The library still owns the file. The lock leaves explicit
-   per-query overrides available.
+   startup configuration. Reapplying the same policy succeeds without a write.
+   The library still owns the file. The lock leaves explicit per-query overrides available.
 5. Under `auto` with a readable materialization, a pattern reads unless a backward rule
    lies in its cone, rather than by the comparison of §4.3, for the reasons and
    measurements above.

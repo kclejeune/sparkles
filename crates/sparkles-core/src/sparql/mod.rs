@@ -240,6 +240,9 @@ pub struct QueryOptions {
     /// (`None`: the store's setting). Unlike a protocol dataset whose default graph is
     /// `urn:x-arq:UnionGraph`, it leaves the named graphs as they are.
     pub union_default_graph: Option<bool>,
+    /// Omit the materialized inference graph from a default union. Explicit
+    /// GRAPH and FROM selections still follow the caller's graph permissions.
+    pub exclude_inferred_from_union: bool,
     /// How aggregates treat errors and values that are not strings for this request
     /// (`None`: the snapshot's, which is the store's setting). See [`AggregateErrors`].
     pub aggregate_errors: Option<AggregateErrors>,
@@ -1234,11 +1237,29 @@ fn make_ctx_input_policy(
                 .ok_or_else(|| Error::invalid("default dataset size overflow"))?,
         )?);
     }
+    let asserted_union = opts.exclude_inferred_from_union
+        && ds.default.is_none()
+        && (ds.union_default || ctx.snap.union_default_graph);
     ctx.dataset = ds;
     if ctx.read_source.is_some() {
         restrict_source_ctx(&mut ctx, graphs.as_ref())?;
     } else {
         restrict_ctx(&mut ctx, graphs.as_ref())?;
+    }
+    // A restricted union may already be a list of visible graphs. Narrow that
+    // list in place. Otherwise resolve the union on this snapshot only when
+    // the inferred IRI exists. The resulting dataset also keys the result cache.
+    if asserted_union
+        && let Some(inferred) =
+            ctx.lookup_existing_iri_checked(crate::INFERRED_GRAPH, true, true, false)?
+    {
+        let mut ids = match ctx.dataset.default.take() {
+            Some(visible) => visible,
+            None => resolve_all_graphs(&mut ctx)?,
+        };
+        ids.retain(|&id| id != Id::DEFAULT_GRAPH && id != inferred);
+        ctx.dataset.default = Some(ids);
+        ctx.dataset.union_default = false;
     }
     Ok(ctx)
 }

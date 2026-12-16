@@ -232,9 +232,6 @@ pub fn configure_query(st: &AppState, spec: &str) -> anyhow::Result<()> {
         .get(name)
         .cloned()
         .with_context(|| format!("--query-reasoning {spec}: no dataset /{name}"))?;
-    let _guard = st.settings.query_reasoning_write(name).with_context(|| {
-        format!("--query-reasoning: the settings file locks queryReasoning for /{name}")
-    })?;
     let mut setting = ds.dataset.query_reasoning().unwrap_or_default();
     match profile.strip_prefix("rules:") {
         Some(file) => {
@@ -252,7 +249,10 @@ pub fn configure_query(st: &AppState, spec: &str) -> anyhow::Result<()> {
     setting
         .validate()
         .with_context(|| format!("--query-reasoning {spec}"))?;
-    ds.dataset.set_query_reasoning(Some(setting))?;
+    anyhow::ensure!(
+        st.settings.write_query_reasoning(&ds, Some(setting))?,
+        "--query-reasoning: the settings file locks queryReasoning for /{name}"
+    );
     Ok(())
 }
 

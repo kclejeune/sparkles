@@ -67,7 +67,7 @@ Materialization follows `owl:imports` through Jena location maps with crash-safe
 
 #### Query-time reasoning and Datalog rules
 
-HTTP `reasoning=false` and Node `includeInferred: false` disable both the inferred graph overlay and RDFS on read. Omission follows the dataset's current mode, including for historical queries. The [server lock](../API.md#automatic-choice) protects the stored mode and profile while allowing individual queries to override the mode.
+HTTP `reasoning=false` and Node `includeInferred: false` disable both the inferred graph overlay and RDFS on read. A union default graph then includes only the other visible named graphs. Omission follows the dataset's current mode, including for historical queries. The [server lock](../API.md#automatic-choice) protects the stored mode and profile while allowing individual queries to override the mode.
 
 The reasoning handle reads and replaces the policy with `query_setting()` and `set_query_setting()` in Python and `querySetting()` and `setQuerySetting()` in Java and Node. Passing `None` or `null` clears the policy. Without a configured mode, Python and Jena opt in to materialized inferences while Node and HTTP include a recorded materialization by default.
 

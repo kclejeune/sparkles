@@ -324,6 +324,7 @@ fn read_options(
     let mut opts = query_options(v, flag)?;
     let include = v
         .get("includeInferred")
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_bool()
@@ -333,7 +334,7 @@ fn read_options(
     let mut policy = inference::Overrides::default();
     policy.inherit_materialized = true;
     if write_view {
-        if v.get("at").is_some() {
+        if !v["at"].is_null() {
             return Err(EngineError::invalid(
                 "a transaction cannot read a historical snapshot",
             ));

@@ -1321,8 +1321,9 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 The reasoning handle exposes the F17 policy through `querySetting()` and
-`setQuerySetting()`. Explicit `includeInferred: false` disables the materialized
-overlay and RDFS on read. Eager and cursor reads, prepared queries, stored queries
+`setQuerySetting()`. The result omits the storage version even after reopening.
+Explicit `includeInferred: false` disables the materialized overlay and RDFS on read
+and excludes the inferred graph from a union default graph. Eager and cursor reads, prepared queries, stored queries
 and Explain resolve the current policy at execution and use the requested snapshot.
 A write transaction derives automatic answers from its private view.
 

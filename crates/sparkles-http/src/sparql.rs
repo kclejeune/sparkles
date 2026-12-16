@@ -269,7 +269,13 @@ fn graph_scope(ds: &Dataset, opts: &QueryOptions) -> header::HeaderValue {
         .graphs
         .as_deref()
         .filter(|view| !view.reads_everything());
-    if restricted.is_none() && lists.iter().all(|list| list.is_empty()) {
+    let asserted_union = opts.exclude_inferred_from_union
+        && (union
+            || opts
+                .default_graph_uris
+                .iter()
+                .any(|iri| iri == sparkles::sparql::ctx::UNION_GRAPH_IRI));
+    if !asserted_union && restricted.is_none() && lists.iter().all(|list| list.is_empty()) {
         return header::HeaderValue::from_static(scope);
     }
     // Frame both the lists and their elements so moving an IRI between roles
@@ -281,6 +287,9 @@ fn graph_scope(ds: &Dataset, opts: &QueryOptions) -> header::HeaderValue {
             hash.update((iri.len() as u64).to_be_bytes());
             hash.update(iri.as_bytes());
         }
+    }
+    if asserted_union {
+        hash.update(b"asserted-union");
     }
     // A different caller can see a different subset of the same graphs at
     // the same commit. Use the read cache keys, never the caller's credentials.

@@ -419,6 +419,7 @@ test('query settings and inference overrides follow the execution snapshot', asy
     await ds.update('INSERT DATA { <urn:c> a <urn:Student> }');
     await ds.reasoning.rdfs.set('default');
     await check(['urn:a', 'urn:b', 'urn:c']);
+    await check(['urn:a', 'urn:b', 'urn:c'], { at: null, includeInferred: null });
     await check(['urn:b'], { includeInferred: false });
     await check(['urn:a', 'urn:b'], { at });
     await check(['urn:b'], { at, includeInferred: false });
@@ -438,9 +439,7 @@ test('query settings and inference overrides follow the execution snapshot', asy
     await prepared.close();
     await ds.close();
     ds = await Dataset.open(path);
-    const { queryReasoningFormat, ...saved } = await ds.reasoning.querySetting();
-    assert.ok(queryReasoningFormat > 0);
-    assert.deepEqual(saved, policy);
+    assert.deepEqual(await ds.reasoning.querySetting(), policy);
     await ds.reasoning.setQuerySetting(null);
     assert.equal(await ds.reasoning.querySetting(), null);
   } finally {
@@ -462,6 +461,7 @@ test('transaction inference uses private changes and refuses committed view read
       await tx.update('INSERT DATA { <urn:b> a <urn:Student> }');
       const query = 'ASK { <urn:b> a <urn:Person> }';
       assert.equal(await tx.ask(query), true);
+      assert.equal(await tx.ask(query, { at: null, includeInferred: null }), true);
       assert.equal(await tx.ask(query, { includeInferred: false }), false);
       assert.equal(
         await tx.ask('ASK { <urn:a> a <urn:Person> }', { includeInferred: false }),
@@ -478,5 +478,40 @@ test('transaction inference uses private changes and refuses committed view read
     });
   } finally {
     await ds.close();
+  }
+});
+
+test('asserted union reads exclude only the inferred graph at the selected commit', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'sparkles-union-'));
+  const ds = await Dataset.open(path);
+  try {
+    const query = 'SELECT ?x { ?x a <urn:Person> } ORDER BY ?x';
+    await ds.update(`INSERT DATA {
+      <urn:Student> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Person> .
+      <urn:a> a <urn:Student> .
+      GRAPH <urn:people> { <urn:b> a <urn:Person> }
+    }`);
+    await ds.reasoning.run({ profile: 'rdfs-simple' });
+    const at = (await ds.history.commit()).seq;
+    await ds.update('INSERT DATA { GRAPH <urn:other> { <urn:c> a <urn:Person> } }');
+    const prepared = await ds.prepare(query);
+    await ds.queries.put('people', { query });
+    const rows = async (result) => (await (await result).toArray()).map((r) => r.get('x').value);
+    assert.deepEqual(await rows(ds.select(query)), ['urn:a']);
+    for (const execution of ['eager', 'streaming', 'auto']) {
+      for (const [history, expected] of [
+        [{}, ['urn:b', 'urn:c']],
+        [{ at }, ['urn:b']],
+      ]) {
+        const opts = { ...history, execution, unionDefaultGraph: true, includeInferred: false };
+        assert.deepEqual(await rows(ds.select(query, opts)), expected);
+        assert.deepEqual(await rows(prepared.select(undefined, opts)), expected);
+        assert.deepEqual(await rows(ds.queries.run('people', {}, opts)), expected);
+      }
+    }
+    await prepared.close();
+  } finally {
+    await ds.close();
+    await rm(path, { recursive: true, force: true });
   }
 });
