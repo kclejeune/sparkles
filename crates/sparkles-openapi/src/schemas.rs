@@ -776,7 +776,13 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "vars": strings(),
         "rows": array(array(null_or(sref("RdfTerm")))),
         "boolean": boolean(),
-        "triples": array(sref_array("RdfTerm")),
+        "triples": array(sref_array("RdfTerm")) => "A plain CONSTRUCT or DESCRIBE returns triples of subject, predicate and object.",
+        "quads": array(json!({
+            "type": "array",
+            "prefixItems": [sref("RdfTerm"), sref("RdfTerm"), sref("RdfTerm"), null_or(sref("RdfTerm"))],
+            "minItems": 4,
+            "maxItems": 4,
+        })) => "A CONSTRUCT that can name graphs returns all statements here. The fourth term is null for the default graph.",
         *"meta": open_schema! {
             "totalRows": nullable("integer") => "Null when streaming stopped before exhaustion.",
             "status": string_enum(&["complete", "stopped"]) => "Native streaming completion; absent on eager results.",

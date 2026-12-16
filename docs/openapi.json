@@ -536,7 +536,7 @@
         }
       },
       "send": {
-        "description": "The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted.",
+        "description": "The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion.",
         "in": "query",
         "name": "send",
         "schema": {
@@ -31241,6 +31241,36 @@
             },
             "type": "object"
           },
+          "quads": {
+            "description": "A CONSTRUCT that can name graphs returns all statements here. The fourth term is null for the default graph.",
+            "items": {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "$ref": "#/components/schemas/RdfTerm"
+                },
+                {
+                  "$ref": "#/components/schemas/RdfTerm"
+                },
+                {
+                  "$ref": "#/components/schemas/RdfTerm"
+                },
+                {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RdfTerm"
+                    }
+                  ]
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
           "queryType": {
             "enum": [
               "SELECT",
@@ -31267,6 +31297,7 @@
             "type": "array"
           },
           "triples": {
+            "description": "A plain CONSTRUCT or DESCRIBE returns triples of subject, predicate and object.",
             "items": {
               "items": {
                 "$ref": "#/components/schemas/RdfTerm"

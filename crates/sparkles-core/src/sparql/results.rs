@@ -1765,26 +1765,19 @@ impl Serialize for NativeJson<'_> {
             }
             QueryKind::Ask => map.serialize_entry("boolean", &r.boolean)?,
             _ => {
+                let rows = NativeGraphRows {
+                    r,
+                    n: self.n,
+                    sent: self.sent,
+                };
                 map.serialize_entry(
-                    "triples",
-                    &NativeGraphRows {
-                        rows: GraphRows::Triples(
-                            &r.inner.triples[..self.n.min(r.inner.triples.len())],
-                        ),
-                        sent: self.sent,
+                    if r.inner.named_graphs {
+                        "quads"
+                    } else {
+                        "triples"
                     },
+                    &rows,
                 )?;
-                if !r.inner.quads.is_empty() {
-                    let n = self
-                        .n
-                        .saturating_sub(r.inner.triples.len())
-                        .min(r.inner.quads.len());
-                    let rows = NativeGraphRows {
-                        rows: GraphRows::Quads(&r.inner.quads[..n]),
-                        sent: self.sent,
-                    };
-                    map.serialize_entry("quads", &rows)?;
-                }
             }
         }
         if let Err(error) = r.inner.ctx.check_memory_failure() {
@@ -1901,53 +1894,60 @@ fn native_refusal<E: serde::ser::Error>(failure: &RefCell<Option<Error>>, error:
 
 mod output;
 
-enum GraphRows<'a> {
-    Triples(&'a [oxrdf::Triple]),
-    Quads(&'a [oxrdf::Quad]),
-}
-
 struct NativeGraphRows<'a> {
-    rows: GraphRows<'a>,
+    r: &'a QueryResult,
+    n: usize,
     sent: &'a Cell<u64>,
 }
 
 impl Serialize for NativeGraphRows<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(match self.rows {
-            GraphRows::Triples(rows) => rows.len(),
-            GraphRows::Quads(rows) => rows.len(),
-        }))?;
-        match self.rows {
-            GraphRows::Triples(rows) => {
-                for row in rows {
-                    let t = row.as_ref();
-                    seq.serialize_element(&[
-                        NativeTerm(t.subject.into()),
-                        NativeTerm(t.predicate.into()),
-                        NativeTerm(t.object),
-                    ])?;
-                    self.sent.set(self.sent.get() + 1);
-                }
-            }
-            GraphRows::Quads(rows) => {
-                for row in rows {
-                    let q = row.as_ref();
-                    let graph = match q.graph_name {
-                        oxrdf::GraphNameRef::NamedNode(n) => Some(NativeTerm(n.into())),
-                        oxrdf::GraphNameRef::BlankNode(b) => Some(NativeTerm(b.into())),
-                        oxrdf::GraphNameRef::DefaultGraph => None,
-                    };
-                    seq.serialize_element(&[
-                        Some(NativeTerm(q.subject.into())),
-                        Some(NativeTerm(q.predicate.into())),
-                        Some(NativeTerm(q.object)),
-                        graph,
-                    ])?;
-                    self.sent.set(self.sent.get() + 1);
-                }
-            }
+        let mut seq = s.serialize_seq(Some(self.n.min(self.r.len())))?;
+        let rows = self
+            .r
+            .inner
+            .triples
+            .iter()
+            .map(source::Statement::Triple)
+            .chain(self.r.inner.quads.iter().map(source::Statement::Quad));
+        for row in rows.take(self.n) {
+            seq.serialize_element(&NativeStatement(row, self.r.inner.named_graphs))?;
+            self.sent.set(self.sent.get() + 1);
         }
         seq.end()
+    }
+}
+
+/// One statement in the array selected before the first result is read.
+struct NativeStatement<'a>(source::Statement<'a>, bool);
+
+impl Serialize for NativeStatement<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let q = match self.0 {
+            source::Statement::Triple(t) => t.as_ref().in_graph(oxrdf::GraphNameRef::DefaultGraph),
+            source::Statement::Quad(q) => q.as_ref(),
+        };
+        let subject = NativeTerm(q.subject.into());
+        let predicate = NativeTerm(q.predicate.into());
+        let object = NativeTerm(q.object);
+        if !self.1 {
+            debug_assert!(q.graph_name.is_default_graph());
+            return [subject, predicate, object].serialize(s);
+        }
+        let graph = match q.graph_name {
+            oxrdf::GraphNameRef::NamedNode(n) => Some(NativeTerm(n.into())),
+            oxrdf::GraphNameRef::BlankNode(b) => Some(NativeTerm(b.into())),
+            oxrdf::GraphNameRef::DefaultGraph => None,
+        };
+        (subject, predicate, object, graph).serialize(s)
+    }
+}
+
+fn native_graph_header(named_graphs: bool) -> &'static [u8] {
+    if named_graphs {
+        b",\"quads\":["
+    } else {
+        b",\"triples\":["
     }
 }
 

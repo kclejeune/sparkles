@@ -14,4 +14,19 @@
       <plainLiteral>in g</plainLiteral>
     </triple>
   </graph>
+  <graph>
+    <triple>
+      <uri>urn:ex:s3</uri>
+      <uri>urn:ex:q</uri>
+      <plainLiteral>g2</plainLiteral>
+    </triple>
+  </graph>
+  <graph>
+    <uri>urn:ex:g</uri>
+    <triple>
+      <uri>urn:ex:s3</uri>
+      <uri>urn:ex:in</uri>
+      <plainLiteral>g2</plainLiteral>
+    </triple>
+  </graph>
 </trix>

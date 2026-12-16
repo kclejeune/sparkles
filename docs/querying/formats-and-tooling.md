@@ -11,6 +11,7 @@ Sparkles reads and writes W3C and Jena RDF/[SPARQL](README.md) formats across th
 Sparkles supports RDF 1.2 object triple terms, reification, and directional literals across graph, result, and tabular formats ([API.md](../API.md), [USAGE.md](../USAGE.md), [SPARQL conformance](README.md#standards-conformance)).
 
 - Graph and quad syntaxes cover Turtle, TriG, N-Triples, N-Quads, JSON-LD, RDF/XML, TriX, RDF Thrift, RDF Protobuf, RDF/JSON, and OWL 2 Functional-Style Syntax (`.ofn`).
+- [Native JSON](../API.md#applicationx-sparklesjson-ui-result-format) uses a single array for graph answers. Templates that can name graphs use `quads` and put `null` in the graph slot of each default graph statement.
 - SPARQL result formats cover JSON, XML, CSV, TSV, SPARQL Results Thrift, and `application/x-sparkles+json` with executed plans.
 - Tabular and declarative imports cover [CSV and TSV](../specs/C05-tabular-imports.md) via default rules, CSVW, or Tarql (`sparkles load`, `sparkles csv`), and [R2RML, RML, and YARRRML](../specs/F19-mappings-and-virtual-graphs/README.md) via `sparkles map`.
 

@@ -822,7 +822,7 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
             "send",
             "send",
             int(),
-            "The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted.",
+            "The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion.",
         ),
         (
             "nocache",

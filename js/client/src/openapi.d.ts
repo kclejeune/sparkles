@@ -14046,9 +14046,17 @@ export interface components {
             } & {
                 [key: string]: unknown;
             };
+            /** @description A CONSTRUCT that can name graphs returns all statements here. The fourth term is null for the default graph. */
+            quads?: [
+                components["schemas"]["RdfTerm"],
+                components["schemas"]["RdfTerm"],
+                components["schemas"]["RdfTerm"],
+                null | components["schemas"]["RdfTerm"]
+            ][];
             /** @enum {string} */
             queryType: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE";
             rows?: (null | components["schemas"]["RdfTerm"])[][];
+            /** @description A plain CONSTRUCT or DESCRIBE returns triples of subject, predicate and object. */
             triples?: components["schemas"]["RdfTerm"][][];
             vars?: string[];
         };
@@ -15685,7 +15693,7 @@ export interface components {
         remote: string;
         /** @description The backup repository. */
         repo: string;
-        /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+        /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
         send: number;
         /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
         sparklesDatasetId: string;
@@ -30707,7 +30715,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -30921,7 +30929,7 @@ export interface operations {
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33101,7 +33109,7 @@ export interface operations {
                 nocache?: components["parameters"]["nocache"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33174,7 +33182,7 @@ export interface operations {
                 nocache?: components["parameters"]["nocache"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33333,7 +33341,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33421,7 +33429,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33750,7 +33758,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
@@ -33838,7 +33846,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
                 branch?: components["parameters"]["branch"];
-                /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
+                /** @description The most rows serialized. For graph answers only Sparkles JSON honors this limit. Eager metadata reports the full total. Streaming reports a null total if it stops before exhaustion. */
                 send?: components["parameters"]["send"];
                 /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];

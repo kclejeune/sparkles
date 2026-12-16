@@ -439,6 +439,7 @@ struct ResultBacking {
     table: Table,
     triples: Vec<Triple>,
     quads: Vec<Quad>,
+    named_graphs: bool,
     plan: PlanInfo,
     depth: usize,
     ctx: Arc<Ctx>,
@@ -465,6 +466,7 @@ struct ResultParts {
     boolean: bool,
     triples: Vec<Triple>,
     quads: Vec<Quad>,
+    named_graphs: bool,
     plan: PlanInfo,
     timing: Timing,
     mem_peak_bytes: u64,
@@ -518,6 +520,7 @@ impl ResultParts {
                 table: self.table,
                 triples: self.triples,
                 quads: self.quads,
+                named_graphs: self.named_graphs,
                 plan: self.plan,
                 depth,
                 ctx: self.ctx,
@@ -2444,6 +2447,7 @@ fn execute_prepared_parts(
         boolean: false,
         triples: Vec::new(),
         quads: Vec::new(),
+        named_graphs: false,
         plan,
         timing: Timing::default(),
         mem_peak_bytes: 0,
@@ -2474,6 +2478,7 @@ fn execute_prepared_parts(
                 Ok((triples, quads, credit)) => {
                     result.triples = triples;
                     result.quads = quads;
+                    result.named_graphs = can_name_graph(graph_templates);
                     result._graph_credit = Some(credit);
                 }
                 Err(e) => return Err(failed(e, Some(where_plan), Some(stage))),
@@ -2714,6 +2719,19 @@ pub(crate) fn try_instantiate(
             Term::Triple(Box::new(Triple::new(s, p, o)))
         }
     }))
+}
+
+/// The wire layout follows the template even if no graph variable is bound
+/// or the caller requests a prefix before the first named statement.
+fn can_name_graph(graphs: &[GraphTemplate]) -> bool {
+    graphs.iter().any(|g| {
+        let default = matches!(
+            &g.name,
+            spargebra::term::TermPattern::NamedNode(n)
+                if matches!(n.as_str(), ctx::DEFAULT_GRAPH_IRI | ctx::DEFAULT_GRAPH_NODE_IRI)
+        );
+        !default && !g.triples.is_empty()
+    })
 }
 
 /// Instantiate a CONSTRUCT template per solution: the default graph's triples, and the
@@ -5777,6 +5795,7 @@ mod result_backing_tests {
             boolean: true,
             triples: Vec::new(),
             quads: Vec::new(),
+            named_graphs: false,
             plan: PlanInfo::default(),
             timing: Timing::default(),
             mem_peak_bytes: 0,

@@ -1,0 +1,4 @@
+# These fixtures are binary messages. Preserve every byte on checkout.
+*.pb.* binary
+*.rt.* binary
+*.thrift.* binary

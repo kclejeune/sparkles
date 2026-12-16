@@ -310,3 +310,68 @@ async fn a_row_past_the_budget_before_the_commit_is_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graph_layout_is_fixed_before_the_first_row() {
+    let server = server(None);
+    let plain = "CONSTRUCT { <urn:s> <urn:p> <urn:o> } WHERE {}";
+    let mixed = "CONSTRUCT { <urn:s> <urn:p> <urn:o> . GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> } } WHERE {}";
+    let unbound =
+        "CONSTRUCT { <urn:s> <urn:p> <urn:o> . GRAPH ?g { <urn:s> <urn:p> <urn:o> } } WHERE {}";
+    let empty = "CONSTRUCT { GRAPH <urn:g> { ?s ?p ?o } } WHERE { ?s ?p ?o FILTER(false) }";
+    for mode in MODES {
+        for (query, suffix, field, count) in [
+            (plain, "", "triples", 1),
+            ("DESCRIBE <urn:ex:s1>", "&send=1", "triples", 1),
+            (mixed, "", "quads", 2),
+            (mixed, "&send=1", "quads", 1),
+            (mixed, "&send=0", "quads", 0),
+            (unbound, "", "quads", 1),
+            (empty, "", "quads", 0),
+        ] {
+            let uri = format!("/ds/sparql?execution={mode}{suffix}");
+            let (status, _, body) =
+                post(&server.app, &uri, query, "application/x-sparkles+json").await;
+            assert_eq!(status, 200, "{uri}: {}", String::from_utf8_lossy(&body));
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let rows = doc[field]
+                .as_array()
+                .unwrap_or_else(|| panic!("{uri}: {doc}"));
+            assert_eq!(rows.len(), count, "{uri}: {doc}");
+            assert_eq!(doc["meta"]["sentRows"], count);
+            if field == "quads" {
+                assert!(doc.get("triples").is_none());
+                assert!(rows.iter().all(|r| r.as_array().unwrap().len() == 4));
+                if count > 0 {
+                    assert!(rows[0][3].is_null());
+                }
+                if count > 1 {
+                    assert_eq!(rows[1][3]["value"], "urn:g");
+                }
+            } else {
+                assert!(doc.get("quads").is_none());
+                assert_eq!(rows[0].as_array().unwrap().len(), 3);
+            }
+        }
+        // Each binary message uses field 2 for a triple. All terms are short
+        // enough that the Protobuf message size fits in its first octet.
+        for &(format, accept) in GRAPHS {
+            if format == "native" {
+                continue;
+            }
+            let uri = format!("/ds/sparql?execution={mode}");
+            let (status, _, full) = post(&server.app, &uri, plain, accept).await;
+            assert_eq!(status, 200, "{mode} {format}");
+            assert!(!full.is_empty());
+            match format {
+                "rt" => assert_eq!(full[0], 0x2c),
+                "pb" => assert_eq!(full[1], 0x12),
+                _ => {}
+            }
+            let (status, _, limited) =
+                post(&server.app, &format!("{uri}&send=0"), plain, accept).await;
+            assert_eq!(status, 200, "{mode} {format}");
+            assert_eq!(limited, full, "{mode} {format}");
+        }
+    }
+}

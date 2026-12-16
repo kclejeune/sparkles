@@ -3,4 +3,7 @@
 	<rdf:Description rdf:about="urn:ex:s1">
 		<ex:p>in g</ex:p>
 	</rdf:Description>
+	<rdf:Description rdf:about="urn:ex:s3">
+		<ex:q>g2</ex:q>
+	</rdf:Description>
 </rdf:RDF>

@@ -1075,17 +1075,6 @@ pub(super) trait StatementVisitor {
     fn first_batch(&mut self) -> Result<()>;
 }
 
-/// How the native document holds a graph result's statements.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum NativeGraphLayout {
-    /// The triples in `triples`, then the quads in `quads` when the result has any.
-    Split { quads: bool },
-    /// A cursor's statements, which are all quads: the default-graph ones in `triples`,
-    /// as the eager document holds a CONSTRUCT's, until the first named-graph quad, and
-    /// every statement from there on in `quads`.
-    Streamed,
-}
-
 /// The statements of a CONSTRUCT or DESCRIBE, with the checks, the accounting, the
 /// prefix rule and the native layout and trailer of the source they come from.
 pub(super) trait GraphSource {
@@ -1114,7 +1103,7 @@ pub(super) trait GraphSource {
     /// Hand the statements, `send` at most, to `visitor`. A statement that the format
     /// leaves out still counts towards `send`.
     fn drive<V: StatementVisitor>(&mut self, send: Option<usize>, visitor: &mut V) -> Result<()>;
-    fn native_layout(&self) -> NativeGraphLayout;
+    fn named_graphs(&self) -> bool;
     /// The native document's `meta` member and its closing brace, after `sent`
     /// statements.
     fn native_trailer(
@@ -1197,10 +1186,8 @@ impl GraphSource for EagerGraph<'_> {
         Ok(())
     }
 
-    fn native_layout(&self) -> NativeGraphLayout {
-        NativeGraphLayout::Split {
-            quads: !self.r.inner.quads.is_empty(),
-        }
+    fn named_graphs(&self) -> bool {
+        self.r.inner.named_graphs
     }
 
     fn native_trailer(
@@ -1315,8 +1302,8 @@ impl GraphSource for CursorGraph<'_> {
         Ok(())
     }
 
-    fn native_layout(&self) -> NativeGraphLayout {
-        NativeGraphLayout::Streamed
+    fn named_graphs(&self) -> bool {
+        self.cursor.named_graphs()
     }
 
     fn native_trailer(

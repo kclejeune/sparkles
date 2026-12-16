@@ -1604,10 +1604,8 @@ enum GraphState<W: Write + Send + 'static> {
     Native {
         _charge: OwnedCharge,
         sent: u64,
-        section: u64,
         header_written: bool,
-        /// The statements go into `triples` until the first named-graph quad.
-        in_triples: bool,
+        named_graphs: bool,
     },
     Rdf {
         serializer: Option<Box<oxrdfio::WriterQuadSerializer<GraphSink<W>>>>,
@@ -1666,7 +1664,9 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                 prefixes: options.prefixes,
             },
             cursor,
-            send: options.send,
+            send: options
+                .send
+                .filter(|_| matches!(options.format, Format::Solutions(SolutionsFormat::Sparkles))),
             sent: 0,
             metadata: options.metadata,
             ledger: options.ledger,
@@ -1690,9 +1690,8 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                 GraphState::Native {
                     _charge: charge,
                     sent: 0,
-                    section: 0,
                     header_written: false,
-                    in_triples: true,
+                    named_graphs: self.cursor.named_graphs(),
                 }
             }
             Format::Rdf(format) => {
@@ -1908,9 +1907,8 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
         let result = write_buffered_counted(writer, &count, Some(ctx), &mut |out, staged| {
             let GraphState::Native {
                 sent,
-                section,
                 header_written,
-                in_triples,
+                named_graphs,
                 ..
             } = &mut self.state
             else {
@@ -1919,7 +1917,7 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
             if !*header_written {
                 out.write_all(b"{\"queryType\":")?;
                 json(&mut *out, &self.cursor.kind())?;
-                out.write_all(b",\"triples\":[")?;
+                out.write_all(super::native_graph_header(*named_graphs))?;
                 *header_written = true;
                 if limit_bytes.is_some_and(|l| {
                     self.emitted_bytes
@@ -1943,12 +1941,7 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                             .emitted_bytes
                             .saturating_add(out.written_and_buffered());
                         if limit_bytes.is_some_and(|l| {
-                            !native_quad_fits(
-                                quad,
-                                *section,
-                                *in_triples,
-                                l.saturating_sub(current),
-                            )
+                            !native_quad_fits(quad, *sent, *named_graphs, l.saturating_sub(current))
                         }) {
                             let next_idx = next + offset;
                             self.pending = Some(PendingGraphBatch {
@@ -1958,9 +1951,8 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                             paused = true;
                             return Ok(());
                         }
-                        write_native_statement(out, quad, section, in_triples)?;
+                        write_native_statement(out, quad, *sent, *named_graphs)?;
                         staged.set(staged.get() + 1);
-                        *section += 1;
                         *sent += 1;
                         self.sent += 1;
                         if limit_bytes.is_some_and(|l| {
@@ -2000,20 +1992,14 @@ impl<W: Write + Send + 'static> GraphWriter<W> {
                             .emitted_bytes
                             .saturating_add(out.written_and_buffered());
                         if limit_bytes.is_some_and(|l| {
-                            !native_quad_fits(
-                                quad,
-                                *section,
-                                *in_triples,
-                                l.saturating_sub(current),
-                            )
+                            !native_quad_fits(quad, *sent, *named_graphs, l.saturating_sub(current))
                         }) {
                             self.pending = Some(PendingGraphBatch { batch, next: i });
                             paused = true;
                             return Ok(());
                         }
-                        write_native_statement(out, quad, section, in_triples)?;
+                        write_native_statement(out, quad, *sent, *named_graphs)?;
                         staged.set(staged.get() + 1);
-                        *section += 1;
                         *sent += 1;
                         self.sent += 1;
                         if limit_bytes.is_some_and(|l| {
@@ -2610,30 +2596,15 @@ fn quad_json_escaped_bytes(quad: &Quad) -> u64 {
         .saturating_add(term_json_escaped_bytes(q.object))
 }
 
-fn native_quad_fits(quad: &Quad, section: u64, in_triples: bool, available: u64) -> bool {
-    // the `],"quads":[` that closes `triples` before the first named-graph quad
-    let switch = if in_triples && !quad.graph_name.is_default_graph() {
-        NATIVE_QUADS_OPEN.len() as u64
-    } else {
-        0
-    };
+fn native_quad_fits(quad: &Quad, sent: u64, named_graphs: bool, available: u64) -> bool {
     let (min_bytes, max_bytes) = quad_size_bounds(quad, LiteralMetaMode::All, 6, true, 64);
-    // the bounds are a quad's, and a triple of `triples` is shorter than its quad
-    let as_quad = !in_triples || !quad.graph_name.is_default_graph();
-    if as_quad && min_bytes.saturating_add(switch) > available {
+    if named_graphs && min_bytes > available {
         return false;
     }
-    if max_bytes.saturating_add(switch) <= available {
+    if max_bytes <= available {
         return true;
     }
-    let (mut section, mut in_triples) = (section, in_triples);
-    write_native_statement_to(
-        &mut SizeLimit::new(available),
-        quad,
-        &mut section,
-        &mut in_triples,
-    )
-    .is_ok()
+    write_native_statement(&mut SizeLimit::new(available), quad, sent, named_graphs).is_ok()
 }
 
 fn sink_quad_fits<W: Write + Send + 'static>(
@@ -2819,68 +2790,19 @@ fn sink_footer_min_bytes<W: Write + Send + 'static>(state: &GraphState<W>) -> u6
     }
 }
 
-fn write_native_quad_to(out: &mut impl Write, quad: &Quad, section: u64) -> Result<()> {
-    if section > 0 {
-        out.write_all(b",")?;
-    }
-    let q = quad.as_ref();
-    let graph = match q.graph_name {
-        oxrdf::GraphNameRef::NamedNode(n) => Some(NativeTerm(n.into())),
-        oxrdf::GraphNameRef::BlankNode(b) => Some(NativeTerm(b.into())),
-        oxrdf::GraphNameRef::DefaultGraph => None,
-    };
-    json(
-        out,
-        &[
-            Some(NativeTerm(q.subject.into())),
-            Some(NativeTerm(q.predicate.into())),
-            Some(NativeTerm(q.object)),
-            graph,
-        ],
-    )
-}
-
-/// What closes `triples` and opens `quads` in a native graph document.
-const NATIVE_QUADS_OPEN: &[u8] = b"],\"quads\":[";
-
-/// Write `quad` into the open array of a native graph document as the eager writer
-/// does: a default-graph statement as a triple of `triples`, and from the first
-/// named-graph quad on, which closes `triples`, every statement as a quad of `quads`.
-fn write_native_statement_to(
+fn write_native_statement(
     out: &mut impl Write,
     quad: &Quad,
-    section: &mut u64,
-    in_triples: &mut bool,
+    sent: u64,
+    named_graphs: bool,
 ) -> Result<()> {
-    if *in_triples && !quad.graph_name.is_default_graph() {
-        out.write_all(NATIVE_QUADS_OPEN)?;
-        *in_triples = false;
-        *section = 0;
-    }
-    if !*in_triples {
-        return write_native_quad_to(out, quad, *section);
-    }
-    if *section > 0 {
+    if sent > 0 {
         out.write_all(b",")?;
     }
-    let q = quad.as_ref();
     json(
         out,
-        &[
-            NativeTerm(q.subject.into()),
-            NativeTerm(q.predicate.into()),
-            NativeTerm(q.object),
-        ],
+        &super::NativeStatement(super::source::Statement::Quad(quad), named_graphs),
     )
-}
-
-fn write_native_statement(
-    out: &mut RowOut<'_>,
-    quad: &Quad,
-    section: &mut u64,
-    in_triples: &mut bool,
-) -> Result<()> {
-    write_native_statement_to(out, quad, section, in_triples)
 }
 
 fn write_sink_quad<W: Write + Send + 'static>(

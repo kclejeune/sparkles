@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Graph query responses
+
+- Native JSON now returns all statements of a CONSTRUCT that can name graphs in
+  `quads`, including default graph statements with a null graph. Clients that read
+  `triples` for those statements must read `quads` instead. Plain CONSTRUCT and
+  DESCRIBE still use `triples`. Both executors ignore `send` for RDF graph formats
+  and encode default graph statements as triples in RDF Thrift and RDF Protobuf.
+  See the [API notes](docs/API.md#applicationx-sparklesjson-ui-result-format).
+
 ### Key matching, OPTIONAL probes and remote calibration
 
 - Item 1527 added selective shared-value postings in `84cfd3bed`. The

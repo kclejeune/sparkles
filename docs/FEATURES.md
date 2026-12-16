@@ -34,7 +34,8 @@ to follow changes to a supported table query. Check [standards coverage](queryin
 and [aggregate errors](querying/README.md#aggregate-errors) when porting a query.
 The [command-line tools](querying/formats-and-tooling.md#command-line) and
 [editor support](querying/formats-and-tooling.md#formatter-and-editor-support)
-help check syntax before execution.
+help check syntax before execution. The [native JSON format](API.md#applicationx-sparklesjson-ui-result-format)
+returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
 ## Storage and history
 

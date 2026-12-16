@@ -6,8 +6,7 @@ use super::encode::{Csv, Json, Tsv, WireFormat, Xml};
 use super::rowout::Explicit;
 use super::source::{
     BatchVisitor, CellView, CursorGraph, CursorSolutions, EagerGraph, EagerMode, EagerSolutions,
-    GraphSource, NativeGraphLayout, RowBatch, RowView, ScratchCell, SolutionSource, Statement,
-    StatementVisitor,
+    GraphSource, RowBatch, RowView, ScratchCell, SolutionSource, Statement, StatementVisitor,
 };
 use super::{
     NativeJsonMetadata, NativeTerm, RowCount, RowOut, Shared, SolutionsFormat, io, json,
@@ -187,12 +186,12 @@ fn write_output(
         // a complete graph result is written whole in the RDF and Jena formats
         (Source::Result(r), Format::Rdf(fmt)) => {
             graphs(&mut EagerGraph { r }, writer, rows, |s, out, staged| {
-                rdf(s, fmt, prefixes, out, staged, None)
+                rdf(s, fmt, prefixes, out, staged)
             })
         }
         (Source::Result(r), Format::Jena(fmt)) => {
             graphs(&mut EagerGraph { r }, writer, rows, |s, out, staged| {
-                jena(s, fmt, out, staged, None)
+                jena(s, fmt, out, staged)
             })
         }
         (Source::Result(r), Format::ResultsThrift) if r.kind == QueryKind::Select => {
@@ -233,13 +232,13 @@ fn write_output(
             &mut CursorGraph { cursor },
             writer,
             rows,
-            |s, out, staged| rdf(s, fmt, prefixes, out, staged, send),
+            |s, out, staged| rdf(s, fmt, prefixes, out, staged),
         ),
         (Source::Graph(cursor), Format::Jena(fmt)) => graphs(
             &mut CursorGraph { cursor },
             writer,
             rows,
-            |s, out, staged| jena(s, fmt, out, staged, send),
+            |s, out, staged| jena(s, fmt, out, staged),
         ),
         (Source::Select(_), _) => Err(Error::invalid(
             "a SELECT cursor is written in a result format",
@@ -845,7 +844,6 @@ fn rdf<S: GraphSource>(
     prefixes: &[(String, String)],
     out: &mut RowOut<'_>,
     staged: &Cell<u64>,
-    send: Option<usize>,
 ) -> Result<()> {
     let _charge = source.charge(
         (128 << 10)
@@ -865,7 +863,7 @@ fn rdf<S: GraphSource>(
             staged,
             flush: Some(|| shared.borrow_mut().flush()),
         };
-        source.drive(send, &mut rows)?;
+        source.drive(None, &mut rows)?;
         rows.writer.finish().map_err(io)?;
     } else {
         let mut rows = RdfRows {
@@ -874,7 +872,7 @@ fn rdf<S: GraphSource>(
             staged,
             flush: None::<fn() -> std::io::Result<()>>,
         };
-        source.drive(send, &mut rows)?;
+        source.drive(None, &mut rows)?;
         rows.writer.finish().map_err(io)?;
     }
     Ok(())
@@ -919,7 +917,6 @@ fn jena<S: GraphSource>(
     format: JenaFormat,
     out: &mut RowOut<'_>,
     staged: &Cell<u64>,
-    send: Option<usize>,
 ) -> Result<()> {
     let charge = source.charge(128 << 10)?;
     // RDF/JSON groups the triples by subject and writes them all at the end, so they
@@ -936,7 +933,7 @@ fn jena<S: GraphSource>(
             staged,
             flush: Some(|| shared.borrow_mut().flush()),
         };
-        source.drive(send, &mut rows)?;
+        source.drive(None, &mut rows)?;
         rows.writer
             .finish_counted(|n| staged.set(staged.get() + n))
             .map_err(io)?;
@@ -949,7 +946,7 @@ fn jena<S: GraphSource>(
             staged,
             flush: None::<fn() -> std::io::Result<()>>,
         };
-        source.drive(send, &mut rows)?;
+        source.drive(None, &mut rows)?;
         rows.writer
             .finish_counted(|n| staged.set(staged.get() + n))
             .map_err(io)?;
@@ -1017,37 +1014,27 @@ fn native_graph<S: GraphSource>(
     let started = Instant::now();
     source.native_start()?;
     let _charge = source.charge(4096)?;
-    let layout = source.native_layout();
+    let named_graphs = source.named_graphs();
     out.write_all(b"{\"queryType\":")?;
     json(&mut *out, &source.kind())?;
-    out.write_all(b",\"triples\":[")?;
+    out.write_all(super::native_graph_header(named_graphs))?;
     let mut rows = NativeGraphRows {
         out: &mut *out,
         staged,
-        in_triples: true,
-        fold_default: layout == NativeGraphLayout::Streamed,
-        section: 0,
+        named_graphs,
         sent: 0,
         flush: S::FLUSH_FIRST,
     };
     source.drive(send, &mut rows)?;
-    let (sent, in_triples) = (rows.sent, rows.in_triples);
+    let sent = rows.sent;
     out.write_all(b"]")?;
-    if in_triples && layout == (NativeGraphLayout::Split { quads: true }) {
-        out.write_all(b",\"quads\":[]")?;
-    }
     source.native_trailer(out, sent, send, metadata, started)
 }
 
 struct NativeGraphRows<'o, 'w> {
     out: &'o mut RowOut<'w>,
     staged: &'o Cell<u64>,
-    /// the statements go into `triples`, until the first quad of a split layout
-    in_triples: bool,
-    /// a default-graph quad goes into `triples` while it is open, for a cursor's layout
-    fold_default: bool,
-    /// the statements written into the open array
-    section: u64,
+    named_graphs: bool,
     sent: u64,
     /// flush after the first batch
     flush: bool,
@@ -1056,78 +1043,14 @@ struct NativeGraphRows<'o, 'w> {
 impl StatementVisitor for NativeGraphRows<'_, '_> {
     #[inline]
     fn statement(&mut self, statement: Statement<'_>) -> Result<()> {
-        let out = &mut *self.out;
-        match statement {
-            Statement::Triple(t) => {
-                if self.section > 0 {
-                    out.write_all(b",")?;
-                }
-                let t = t.as_ref();
-                if self.in_triples {
-                    json(
-                        &mut *out,
-                        &[
-                            NativeTerm(t.subject.into()),
-                            NativeTerm(t.predicate.into()),
-                            NativeTerm(t.object),
-                        ],
-                    )?;
-                } else {
-                    json(
-                        &mut *out,
-                        &[
-                            Some(NativeTerm(t.subject.into())),
-                            Some(NativeTerm(t.predicate.into())),
-                            Some(NativeTerm(t.object)),
-                            None,
-                        ],
-                    )?;
-                }
-            }
-            // a cursor's default-graph statement belongs in `triples` while it is open
-            Statement::Quad(q)
-                if self.fold_default && self.in_triples && q.graph_name.is_default_graph() =>
-            {
-                if self.section > 0 {
-                    out.write_all(b",")?;
-                }
-                let q = q.as_ref();
-                json(
-                    &mut *out,
-                    &[
-                        NativeTerm(q.subject.into()),
-                        NativeTerm(q.predicate.into()),
-                        NativeTerm(q.object),
-                    ],
-                )?;
-            }
-            Statement::Quad(q) => {
-                if std::mem::take(&mut self.in_triples) {
-                    out.write_all(b"],\"quads\":[")?;
-                    self.section = 0;
-                }
-                if self.section > 0 {
-                    out.write_all(b",")?;
-                }
-                let q = q.as_ref();
-                let graph = match q.graph_name {
-                    oxrdf::GraphNameRef::NamedNode(n) => Some(NativeTerm(n.into())),
-                    oxrdf::GraphNameRef::BlankNode(b) => Some(NativeTerm(b.into())),
-                    oxrdf::GraphNameRef::DefaultGraph => None,
-                };
-                json(
-                    &mut *out,
-                    &[
-                        Some(NativeTerm(q.subject.into())),
-                        Some(NativeTerm(q.predicate.into())),
-                        Some(NativeTerm(q.object)),
-                        graph,
-                    ],
-                )?;
-            }
+        if self.sent > 0 {
+            self.out.write_all(b",")?;
         }
+        json(
+            &mut *self.out,
+            &super::NativeStatement(statement, self.named_graphs),
+        )?;
         self.staged.set(self.staged.get() + 1);
-        self.section += 1;
         self.sent += 1;
         Ok(())
     }

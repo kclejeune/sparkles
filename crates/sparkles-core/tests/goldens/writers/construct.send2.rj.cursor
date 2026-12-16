@@ -1,1 +1,2 @@
-{"urn:ex:s1":{"urn:ex:p":[{"datatype":"http://www.w3.org/2001/XMLSchema#boolean","type":"literal","value":"true"},{"datatype":"http://www.w3.org/2001/XMLSchema#integer","type":"literal","value":"42"}]}}
+
+!ERROR: I/O error: RDF/JSON cannot hold a triple term

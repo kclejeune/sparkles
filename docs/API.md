@@ -3616,8 +3616,10 @@ WHERE { GRAPH ?g { ?s ?p ?o } }
   returns the named graphs' quads with the default graph's triples, and a graph format
   (Turtle, N-Triples, RDF/XML, RDF/JSON) returns the default graph only. Ask for
   `Accept: application/trig` or `application/n-quads` to get the quads.
-* The `application/x-sparkles+json` document adds a `quads` array of
-  `[subject, predicate, object, graph]` beside `triples`.
+* A template that can name graphs puts every statement in the native JSON
+  `quads` array as `[subject, predicate, object, graph]`. The default graph is
+  `null`. RDF Thrift and RDF Protobuf encode each default graph statement as
+  a triple message and each named graph statement as a quad message.
 * `sparkles query --results trig` or `--results nq` prints the quads. In Rust,
   `QueryResult::quads` holds them and `Dataset::construct_quads` returns everything as
   quads. In Python, `construct()` returns the triples and their `quads` attribute holds
@@ -4939,8 +4941,8 @@ type SparklesResult = {
   vars?: string[];                        // SELECT
   rows?: (Term | null)[][];               // SELECT; null = unbound
   boolean?: boolean;                      // ASK
-  triples?: [Term, Term, Term][];         // CONSTRUCT / DESCRIBE
-  quads?: [Term, Term, Term, Term | null][]; // named-graph statements; null default graph
+  triples?: [Term, Term, Term][];         // plain CONSTRUCT or DESCRIBE
+  quads?: [Term, Term, Term, Term | null][]; // graph templates, null for the default graph
   meta: {
     totalRows: number | null; sentRows: number;
     status?: "complete" | "stopped";        // streaming only; totalRows null when stopped
@@ -4981,10 +4983,10 @@ A native streaming response puts `rows` before `meta`. It includes the final cou
 capabilities only when the query has produced every row successfully. When the query or
 the serialization fails, the response carries no success metadata. `commit` and
 `datasetId` identify the snapshot the query read, as they do on eager HTTP responses. A
-streamed graph answer starts with default graph statements in `triples`. From the first
-named graph statement onward it uses `quads`, with a null graph for later default graph
-statements. An eager answer groups all default graph statements in `triples`. Read
-`triples` followed by `quads` and count both arrays against the same limit.
+plain CONSTRUCT or DESCRIBE uses only `triples`. A CONSTRUCT whose template can name
+graphs uses only `quads`, with a null graph for every default graph statement. Both
+executors choose the array from the template even when no named statement is returned
+or `send` stops the answer before the first one.
 
 A streaming plan has this shape:
 

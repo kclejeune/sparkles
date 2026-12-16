@@ -2337,8 +2337,14 @@ result-size budgets. SPARQL Results Thrift moved from `sparkles-server` into
 eager answer and no longer returns `501`. The result buffer records row ends in a
 `RowLedger` rather than checking the row count on every write, and a streamed HTTP
 response credits a row once the transport has handed over the bytes up to its end, so a
-failed final send excludes the unsent chunk's rows. The in-place cursor hand-off shipped under item 534, where valid twelve-thread and sub-0.3 ms timing confirmation remain open, graph response shape unification remains under item 1111, and the
+failed final send excludes the unsent chunk's rows. The in-place cursor hand-off shipped under item 534, where valid twelve-thread and sub-0.3 ms timing confirmation remain open. The
 per-row cost of whole-row output remains under item 1195.
+
+Item 1111 made the graph template select a single native array before either executor
+writes a row. A template that can name graphs uses `quads` with a null default graph.
+Plain CONSTRUCT and DESCRIBE use `triples`. RDF Thrift and RDF Protobuf use a triple
+message for every default graph statement. Only native JSON limits graph output to
+`send` and reports that limit in its metadata.
 
 Initial quiet `atlas` timing of `fd47b7ae` against `726563ad` confirmed a 1.1919×
 regression (+43.73 ms, 16/16 slower) on 12-thread native streaming `optional-chain`

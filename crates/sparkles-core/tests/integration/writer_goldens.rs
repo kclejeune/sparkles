@@ -562,3 +562,27 @@ fn large_answers_match_their_golden() {
     }
     g.finish("manifest-large.txt");
 }
+
+#[test]
+fn graph_documents_and_cursor_prefixes_use_the_template_layout() {
+    let s = store();
+    let opts = options(true);
+    let q = "CONSTRUCT { <urn:s> <urn:p> <urn:o> . GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> } } WHERE {}";
+    let eager = query(s.snapshot(), q, &opts).unwrap();
+    for send in [Some(0), Some(1), None] {
+        let doc = results::sparkles_json_application_value(&eager, send, 1).unwrap();
+        assert!(doc.get("triples").is_none());
+        let rows = doc["quads"].as_array().unwrap();
+        assert_eq!(rows.len(), send.unwrap_or(2));
+        assert!(rows.iter().all(|r| r.as_array().unwrap().len() == 4));
+        if !rows.is_empty() {
+            assert!(rows[0][3].is_null());
+        }
+        let mut cursor = graph_cursor(s.snapshot(), q, &opts, &cursor_options(1)).unwrap();
+        let mut buf = Vec::new();
+        results::write_cursor_graph_native_json(&mut cursor, &mut buf, send, None).unwrap();
+        let cursor: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert!(cursor.get("triples").is_none());
+        assert_eq!(cursor["quads"], doc["quads"]);
+    }
+}

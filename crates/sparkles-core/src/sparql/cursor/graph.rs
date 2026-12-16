@@ -361,6 +361,10 @@ impl GraphCursor {
     pub fn kind(&self) -> QueryKind {
         self.spec.kind()
     }
+    pub(in crate::sparql) fn named_graphs(&self) -> bool {
+        matches!(&self.spec, Spec::Construct { graphs, .. } if crate::sparql::can_name_graph(graphs))
+    }
+
     pub(super) fn for_view(
         where_cursor: QueryCursor,
         mut spec: Spec,
@@ -824,8 +828,9 @@ impl Drop for GraphCursor {
     }
 }
 
-/// Stream graph terms without collecting the completed result. Prefix/send limits
-/// stop upstream execution. Writer failures fuse the cursor and leave partial output.
+/// Stream graph terms without collecting the completed result. The RDF formats
+/// have no truncation marker and ignore the send limit.
+/// Writer failures fuse the cursor and leave partial output.
 pub fn write_cursor_graph(
     cursor: &mut GraphCursor,
     format: oxrdfio::RdfFormat,
