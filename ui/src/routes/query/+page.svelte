@@ -94,6 +94,7 @@
     queryVariables,
     runValues,
     saveProblems,
+    savedSource,
     type FormValue,
     type ParamRow,
   } from '$lib/stored-queries';
@@ -167,6 +168,7 @@
     execution?: api.QueryOptions['execution'];
     progress?: Progress;
     storedName?: string;
+    savedErrorSource?: ReturnType<typeof savedSource>;
     explainError?: { message: string; query: string };
     graphFilter?: string;
     /** In compare mode: the same query read at the left handle's commit. */
@@ -927,6 +929,7 @@
       name: d.name,
       version: d.version.version,
       digest: d.version.digest,
+      query: d.query,
       kind: savedKind,
       values,
     });
@@ -1957,6 +1960,7 @@
     applyMissingPrefixes(tab, text, app.prefixes(dsName));
 
   type StoredRun = {
+    query?: string;
     name: string;
     version: number;
     digest: string;
@@ -2277,6 +2281,7 @@
         branch: dsBranch,
         kind: k,
         error: e as Error,
+        savedErrorSource: stored && savedSource(stored),
         selection: k === 'UPDATE' ? undefined : selection,
         notice: !current && gone ? gone : undefined,
         view: 'table',
@@ -4627,7 +4632,13 @@
                 <span class="muted"
                   >at line {err.line}{#if err.column}, column {err.column}{/if}</span
                 >
-                {#if outcome.query === active.query}
+                {#if outcome.savedErrorSource}
+                  {@const source = outcome.savedErrorSource}
+                  <details open>
+                    <summary>Saved query {source.name} (version {source.version})</summary>
+                    {#if source.query}<pre>{source.query}</pre>{/if}
+                  </details>
+                {:else if outcome.query === active.query}
                   <button
                     class="btn sm ghost"
                     onclick={() =>

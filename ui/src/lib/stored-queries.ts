@@ -198,3 +198,8 @@ export function saveProblems(name: string, rows: ParamRow[]): string[] {
   for (const n of names) if (RESERVED.has(n)) out.push(`?${n} is a reserved name.`);
   return out;
 }
+
+/** Keep only the submitted definition in diagnostics. Bindings may contain private values. */
+export function savedSource(run: { name: string; version: number; query?: string }) {
+  return { name: run.name, version: run.version, query: run.query };
+}

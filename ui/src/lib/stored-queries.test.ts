@@ -6,6 +6,7 @@ import {
   queryVariables,
   runValues,
   saveProblems,
+  savedSource,
   validName,
 } from './stored-queries';
 
@@ -105,4 +106,12 @@ describe('saving', () => {
     for (const name of ['reasoningProfile', 'maxDerived', 'execution'])
       expect(saveProblems('ok', [{ ...row, name }])).toEqual([`?${name} is a reserved name.`]);
   });
+});
+
+it('keeps the saved definition and version without retaining run parameters', () => {
+  const run = { name: 'example', version: 4, query: 'ASK {}', values: { name: 'private' } };
+  const source = savedSource(run);
+  run.query = 'SELECT * {}';
+  run.version++;
+  expect(source).toEqual({ name: 'example', version: 4, query: 'ASK {}' });
 });

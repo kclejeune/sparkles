@@ -384,3 +384,21 @@ test('a delayed formatter refusal still runs the explicitly requested unchanged 
   await expect(page.getByText(/1 quad inserted/)).toBeVisible();
   expect(runs).toEqual([`/org/update ${update}`]);
 });
+
+test('a saved query error identifies the submitted version and text without its bindings', async ({
+  page,
+}) => {
+  await workbench(page, 'SELECT');
+  await page.route('**/org/queries/named?**', (route) =>
+    route.fulfill({ status: 400, json: { error: 'Invalid expression', line: 1, column: 8 } }),
+  );
+  await setEditorText(page, update);
+  await params(page).getByRole('textbox').fill('private-value');
+  await params(page).getByRole('button', { name: 'Run saved query' }).click();
+  const error = page.locator('.error-box');
+  await expect(error).toContainText('named (version 1)');
+  await expect(error.locator('pre')).toHaveText('SELECT ?s WHERE { ?s ?p ?wanted }');
+  await expect(error).not.toContainText('private-value');
+  await expect(error.getByText('Show in editor')).toHaveCount(0);
+  await expect(editor(page)).toHaveText(update);
+});
