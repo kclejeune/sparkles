@@ -3448,9 +3448,10 @@
               </div>
             {:else if sideTab === 'memory' && ds}
               <div class="side-body scroll">
-                {#key n.iri}
+                {#key JSON.stringify([resourceTarget, n.iri, timeActive ? exAt : ''])}
                   <MemoryTab
                     ds={resourceTarget ?? ds}
+                    at={timeActive ? exAt : ''}
                     iri={n.iri}
                     {prefixes}
                     onopen={(iri) => focusOn(iri)}

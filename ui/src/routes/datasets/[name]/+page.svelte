@@ -669,6 +669,7 @@ ex:PersonShape a sh:NodeShape ;
   function openQuery() {
     app.setDataset(name);
     app.queryBranch = branch ?? '';
+    app.queryAt = '';
     goto(resolve('/query'));
   }
   const explore = (iri: string) =>
@@ -1500,12 +1501,11 @@ ex:PersonShape a sh:NodeShape ;
                   class="drop"
                   class:over={draft.dragging}
                   role="button"
-                  tabindex={uploading ? -1 : 0}
-                  aria-disabled={uploading}
+                  tabindex="0"
                   aria-label="Drop RDF files here or press to choose files"
                   ondragover={(e) => {
                     e.preventDefault();
-                    if (!uploading) draft.dragging = true;
+                    draft.dragging = true;
                   }}
                   ondragleave={() => (draft.dragging = false)}
                   ondrop={(e) => {
@@ -1513,15 +1513,16 @@ ex:PersonShape a sh:NodeShape ;
                     draft.dragging = false;
                     addFiles(draft, e.dataTransfer?.files);
                   }}
-                  onclick={() => !uploading && fileInput?.click()}
+                  onclick={() => fileInput?.click()}
                   onkeydown={(e) => {
                     if (e.key !== 'Enter' && e.key !== ' ') return;
                     e.preventDefault();
-                    if (!uploading) fileInput?.click();
+                    fileInput?.click();
                   }}
                 >
                   <Icon name="upload" size={20} />
                   <span><strong>Drop RDF files</strong> or click to choose</span>
+                  {#if uploading}<span>New files will wait for the next upload.</span>{/if}
                   <span class="faint"
                     >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift,
                     RDF Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file
@@ -1534,7 +1535,6 @@ ex:PersonShape a sh:NodeShape ;
                   multiple
                   accept={UPLOAD_ACCEPT}
                   hidden
-                  disabled={uploading}
                   onchange={(e) => {
                     addFiles(draft, e.currentTarget.files);
                     e.currentTarget.value = '';
@@ -1691,6 +1691,9 @@ ex:PersonShape a sh:NodeShape ;
                     <p>
                       {outcome.message} The server may have committed this batch.
                     </p>
+                    {#if outcome.graph}<p>
+                        Target graph <span class="mono">{outcome.graph}</span>
+                      </p>{/if}
                     <p class="interrupted-files mono">{outcome.files.join(', ')}</p>
                     <div class="row duplicate">
                       <a
@@ -2198,10 +2201,7 @@ ex:PersonShape a sh:NodeShape ;
     cursor: pointer;
     font-size: var(--fs-sm);
   }
-  .drop[aria-disabled='true'] {
-    cursor: default;
-  }
-  .drop:not([aria-disabled='true']):hover,
+  .drop:hover,
   .drop.over {
     border-color: var(--iri);
     background: color-mix(in srgb, var(--iri) 6%, transparent);

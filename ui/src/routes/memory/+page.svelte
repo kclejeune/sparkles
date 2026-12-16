@@ -4,6 +4,7 @@
   // review branches from the branch list, and the settings from `/$/memory/{ds}`. Search
   // memory runs `recall` as an agent would. The server applies the caller's grants, so the
   // page shows whatever the queries return. The Inbox tab is the review inbox of §8.9.
+  import { untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { base, resolve } from '$app/paths';
   import { page } from '$app/state';
@@ -52,10 +53,12 @@
   }
   const prefixes = $derived(app.prefixes(ds));
 
-  {
+  $effect.pre(() => {
     const urlDs = page.url.searchParams.get('ds');
-    if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
-  }
+    untrack(() => {
+      if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
+    });
+  });
 
   type Row = Record<string, Term | undefined>;
   type Section<T> = { rows: T[]; error: string | null; loading: boolean };
@@ -87,7 +90,15 @@
 
   $effect(() => {
     const name = ds;
+    searching = false;
+    searchError = null;
+    found = null;
+    text = untrack(() => {
+      const params = page.url.searchParams;
+      return params.get('ds') === name ? (params.get('q') ?? '') : '';
+    });
     if (!name) return;
+    const owns = runs.claim('overview');
     void section(
       'agents',
       // the last write of an agent whose activities have a time, when some have none,
@@ -108,7 +119,6 @@
       (s) => (activity = s),
       name,
     );
-    const owns = runs.claim('review');
     review = empty();
     api.branches(name).then(
       (l) => {
@@ -131,7 +141,7 @@
     inboxCount = null;
     reviewApi.inbox(name).then(
       (r) => {
-        if (ds === name) inboxCount = r.open;
+        if (owns() && ds === name) inboxCount = r.open;
       },
       () => {},
     );
@@ -139,16 +149,17 @@
     settingsError = null;
     askApi.memorySettings(name).then(
       (s) => {
-        if (ds === name) settings = s;
+        if (owns() && ds === name) settings = s;
       },
       (e) => {
-        if (ds === name)
+        if (owns() && ds === name)
           settingsError =
             e instanceof api.ApiError && e.status === 404
               ? 'This server has no memory settings.'
               : api.errorMessage(e);
       },
     );
+    return () => runs.abortAll();
   });
 
   /** Activities once each: the query gives a row per label. */
@@ -198,7 +209,7 @@
         key: 'inbox',
         value: fmtInt(inboxCount),
         label: 'open in the inbox',
-        href: `${resolve('/memory')}?tab=inbox`,
+        href: `${resolve('/memory')}?ds=${encodeURIComponent(ds ?? '')}&tab=inbox`,
       });
     return out;
   });
@@ -217,7 +228,7 @@
     searching = true;
     searchError = null;
     try {
-      const r = await askApi.recall(name, { query: q });
+      const r = await askApi.recall(name, { query: q }, runs.signal('search'));
       if (owns()) found = r;
     } catch (e) {
       if (owns()) {

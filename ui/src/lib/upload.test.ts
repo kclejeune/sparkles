@@ -101,6 +101,7 @@ describe('conditional uploads', () => {
     const legacy = (value: unknown, target = 'data') =>
       confirmedUpload(target, 'unreviewed', 200, value, () => null);
     expect(legacy({ count: 0 })).toBe(true);
+    expect(legacy({ count: 2, partial: true })).toBe(false);
     expect(legacy({ quadCount: 1, tripleCount: 1 })).toBe(true);
     expect(legacy({ count: 1 }, 'data@draft')).toBe(false);
     expect(legacy({ quadCount: 1, count: 2 })).toBe(false);
@@ -152,6 +153,10 @@ describe('conditional uploads', () => {
     expect(confirmed(null)).toBe(false);
     for (const changes of [
       { error: 'failed' },
+      { partial: true },
+      { branch: 'main' },
+      { branchId: datasetId },
+      { receipt: {} },
       { dryRun: true },
       { outcome: 'commit' },
       { wouldCommit: true },

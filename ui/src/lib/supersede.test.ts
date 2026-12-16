@@ -18,6 +18,18 @@ describe('LatestRun', () => {
     expect(second()).toBe(true);
   });
 
+  it('retires delayed replies even when a new visit has not searched yet', async () => {
+    const runs = new LatestRun();
+    const owns = runs.claim('search');
+    const signal = runs.signal('search');
+    const reply = Promise.resolve().then(owns);
+    runs.abortAll();
+    expect(signal?.aborted).toBe(true);
+    expect(await reply).toBe(false);
+    expect(runs.claim('search')()).toBe(true);
+    expect(owns()).toBe(false);
+  });
+
   it('keys are independent', () => {
     const runs = new LatestRun();
     const a = runs.claim('tab1');

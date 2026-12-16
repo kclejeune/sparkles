@@ -247,13 +247,13 @@
   const previousDataset = app.current;
   const urlParams = page.url.searchParams;
   const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
-  if (fromUrl || urlParams.has('ds') || urlParams.has('branch')) {
-    const urlDs = urlParams.get('ds');
+  if (fromUrl || urlParams.has('ds') || urlParams.has('branch')) readScope(urlParams);
+
+  function readScope(params: URLSearchParams) {
+    const urlDs = params.get('ds');
     if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
-    const urlBranch = urlParams.get('branch');
-    // a link without `branch` is on main, whatever branch the page was left on
-    app.queryBranch = !urlBranch || urlBranch === MAIN ? '' : urlBranch;
-    app.queryAt = urlParams.get('at') ?? '';
+    app.queryBranch = branchParam(params.get('branch')) ?? '';
+    app.queryAt = params.get('at') ?? '';
   }
 
   let scopeKey = $state(draftKey(app.current, app.queryBranch));
@@ -744,11 +744,12 @@
             delete lastShown[id];
           }
           outcomes = {};
-          forms = {};
           reasoningSnapshots = {};
           compare = false;
           timeFrom = timeAgainst = '';
         }
+        // Restored tabs can reuse an id from another branch. Bindings belong to the old tab.
+        forms = {};
         const id = sameDataset ? activeId : newId();
         tabs = restored.tabs.length
           ? restored.tabs
@@ -812,15 +813,19 @@
   $effect(() => {
     const name = ds;
     const stored = active.stored;
-    const tabId = active.id;
+    const tab = active;
     if (!name || !stored || storedDefs[`${name}/${stored}`]) return;
+    let current = true;
     api.storedQuery(name, stored).then(
       (d) => {
-        storedDefs[`${name}/${stored}`] = d;
-        forms[tabId] ??= formDefaults(d.parameters);
+        if (current && active === tab && tab.stored === stored && ds === name)
+          storedDefs[`${name}/${stored}`] ??= d;
       },
       () => {},
     );
+    return () => {
+      current = false;
+    };
   });
 
   // a tab whose definition is known gets its parameter form
@@ -829,15 +834,17 @@
     if (d && !forms[activeId]) forms[activeId] = formDefaults(d.parameters);
   });
 
+  const savedReads = new LatestRun();
+  onDestroy(() => savedReads.abortAll());
   async function openSaved(item: api.StoredQuery) {
     savedOpen = false;
     if (!ds) return;
+    const owns = savedReads.claim('open');
+    const draft = captureDraft();
+    const current = () => owns() && isCurrentDraft(draft);
     try {
-      const name = ds,
-        key = scopeKey,
-        current = active;
-      const d = await api.storedQuery(name, item.name);
-      if (ds !== name || key !== scopeKey || active !== current) return;
+      const d = await api.storedQuery(ds, item.name);
+      if (!current()) return;
       storedDefs[`${ds}/${item.name}`] = d;
       const cur = active;
       if (!cur.query.trim() || cur.query === DEFAULT_QUERY) {
@@ -850,7 +857,7 @@
       }
       forms[activeId] = formDefaults(d.parameters);
     } catch (e) {
-      toasts.error(`Could not open the saved query ${item.name}`, e);
+      if (current()) toasts.error(`Could not open the saved query ${item.name}`, e);
     }
   }
 
@@ -1043,14 +1050,14 @@
     try {
       const name = ds,
         title = saveName,
-        owner = active;
+        draft = captureDraft();
       const r = await api.putStoredQuery(name, title, def);
       app.libraryVersion++;
       if (ds !== name) return;
       storedDefs[`${name}/${title}`] = r;
-      if (!ex) {
-        owner.stored = title;
-        forms[owner.id] = formDefaults(r.parameters);
+      if (!ex && isCurrentDraft(draft)) {
+        active.stored = title;
+        forms[activeId] = formDefaults(r.parameters);
       }
       saveOpen = false;
       toasts.push(
@@ -2776,7 +2783,27 @@
   // the slider's state is in the address while the bar is open, so that a link reproduces it
   // the router takes `replaceState` once the first navigation has finished
   let mounted = $state(false);
-  afterNavigate(() => (mounted = true));
+  // The router reuses this page on Back, Forward and links to other query scopes.
+  // Shallow changes from the controls below do not trigger afterNavigate.
+  afterNavigate(({ from, to }) => {
+    mounted = true;
+    if (!to) return;
+    const params = to.url.searchParams;
+    if (from?.route.id === to.route.id) {
+      readScope(params);
+      timeFrom = params.get('from') ?? '';
+      timeAgainst = params.get('against') ?? '';
+      compare = !!(timeFrom || timeAgainst);
+      timeOpen = !!app.queryAt || compare;
+    }
+    const savedName = params.get('saved');
+    if (!savedName) return;
+    const url = new URL(to.url);
+    url.searchParams.delete('saved');
+    replaceState(url, page.state);
+    // Let the scope effect restore the destination tabs before capturing the draft.
+    void tick().then(() => openSaved({ name: savedName } as api.StoredQuery));
+  });
   $effect(() => {
     if (!mounted) return;
     const open = timeOpen;
@@ -3332,24 +3359,6 @@
       choose: (n) => (app.queryBranch = n === MAIN ? '' : n),
     }),
   );
-  // `?saved=NAME` (the palette's saved queries) opens that stored query once
-  $effect(() => {
-    const name = page.url.searchParams.get('saved');
-    if (!name) return;
-    untrack(() => {
-      const urlDs = page.url.searchParams.get('ds');
-      if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
-      const url = new URL(page.url);
-      url.searchParams.delete('saved');
-      try {
-        replaceState(url, page.state);
-      } catch {
-        history.replaceState(history.state, '', url);
-      }
-      void openSaved({ name } as api.StoredQuery);
-    });
-  });
-
   onMount(() => {
     webglOk = hasWebGL2();
     if (app.pendingQuery) {

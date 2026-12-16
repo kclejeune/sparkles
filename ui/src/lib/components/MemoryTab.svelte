@@ -19,11 +19,13 @@
   let {
     ds,
     iri,
+    at = '',
     prefixes,
     onopen,
   }: {
     ds: string;
     iri: string;
+    at?: string;
     prefixes: PrefixMap;
     onopen?: (iri: string) => void;
   } = $props();
@@ -92,7 +94,7 @@
   $effect(() => {
     // comparing reads the facts at both handles
     const earlier = timeOpen && compare && from ? from : null;
-    void load(ds, iri, timeOpen ? asOf : '', earlier);
+    void load(ds, iri, timeOpen ? asOf : at, earlier);
   });
 
   const choices = $derived(result ? filterChoices(result) : { graphs: [], agents: [] });
@@ -160,7 +162,8 @@
       title="Show memory as of an earlier commit"
       onclick={() => {
         timeOpen = !timeOpen;
-        if (!timeOpen) {
+        if (timeOpen) asOf = at;
+        else {
           compare = false;
           from = '';
           asOf = '';

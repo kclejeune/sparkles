@@ -9,6 +9,7 @@ import { hasReceiptFields } from './reviewed-revision';
 import { fmtCount } from './format';
 import { loadRaw, saveRaw } from './storage';
 import {
+  partialUpload,
   queueFiles,
   selectedForUpload,
   snapshotUpload,
@@ -24,7 +25,7 @@ import {
 type UploadOutcome =
   | { kind: 'accepted'; count: number; summary: string; receipt?: api.Receipt }
   | { kind: 'rejected'; message: string }
-  | { kind: 'unknown'; files: string[]; message: string };
+  | { kind: 'unknown'; graph?: string; files: string[]; message: string };
 
 function draftKey(target: string, destination: UploadDestination) {
   return JSON.stringify(
@@ -185,7 +186,8 @@ class UploadDrafts {
   }
 
   addFiles(draft: UploadDraft, list: FileList) {
-    if (!this.#owns(draft) || draft.stage) return;
+    // A running request owns only its snapshot. Later additions belong to the next batch.
+    if (!this.#owns(draft)) return;
     draft.queue = queueFiles(draft.queue, list, this.#nextId);
     this.#nextId += list.length;
   }
@@ -216,6 +218,7 @@ class UploadDrafts {
     const unknown = (message: string): UploadOutcome => ({
       kind: 'unknown',
       message,
+      graph: batch.graph,
       files: batch.files.map((file) => file.name),
     });
     const count = batch.files.length;
@@ -255,6 +258,7 @@ class UploadDrafts {
       const rows = tables.reduce((sum, table) => sum + (table.rows ?? 0), 0);
       const summary = [
         receipt ? receiptSummary(receipt) : quads != null ? fmtCount(quads, 'quad') + ' added' : '',
+        batch.graph ? `Target graph ${batch.graph}` : '',
         tables.length ? `${fmtCount(rows, 'row')} from ${fmtCount(tables.length, 'table')}` : '',
       ]
         .filter(Boolean)
@@ -278,7 +282,8 @@ class UploadDrafts {
       if (e instanceof api.ApiError && e.status === 401) await auth.unauthorized();
       if (!current()) return;
       // A lost response, including a gateway timeout, can arrive after the server commits.
-      const refusal = e instanceof api.ApiError && e.body && !hasReceiptFields(e.body);
+      const refusal =
+        e instanceof api.ApiError && e.body && !hasReceiptFields(e.body) && !partialUpload(e.body);
       if (
         refusal &&
         batch.destination !== 'unreviewed' &&

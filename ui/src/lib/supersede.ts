@@ -25,9 +25,11 @@ export class LatestRun {
     return this.#controllers.get(key)?.signal;
   }
 
-  /** Abort every execution that is still running, for a view that goes away. */
+  /** Retire the view, including replies already queued when cancellation arrives. */
   abortAll(): void {
+    this.#latest.clear();
     for (const c of this.#controllers.values()) c.abort();
+    this.#controllers.clear();
   }
 }
 

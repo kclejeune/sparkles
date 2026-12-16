@@ -51,6 +51,14 @@ export function uploadRevision(target: string, list: BranchList): UploadRevision
   };
 }
 
+// A partial write is neither a clean refusal nor confirmation of the whole batch.
+export function partialUpload(body: object): boolean {
+  return (
+    ('partial' in body && body.partial !== false) ||
+    ('outcome' in body && body.outcome === 'partial')
+  );
+}
+
 /** Check the raw receipt before the generic receipt decoder can coerce its fields. */
 export function confirmedUpload(
   target: string,
@@ -64,7 +72,9 @@ export function confirmedUpload(
     status !== 200 ||
     !body ||
     typeof body !== 'object' ||
+    partialUpload(body) ||
     'error' in body ||
+    'receipt' in body ||
     'dryRun' in body ||
     'wouldCommit' in body ||
     'outcome' in body ||
@@ -104,6 +114,8 @@ export function confirmedUpload(
   const c = r.commit;
   if (
     !c ||
+    ('branch' in body && body.branch !== branch) ||
+    ('branchId' in body && body.branchId !== branchId) ||
     r.dataset !== name ||
     r.datasetId !== datasetId ||
     header('Sparkles-Dataset-Id') !== datasetId ||

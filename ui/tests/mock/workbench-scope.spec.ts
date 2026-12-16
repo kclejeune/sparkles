@@ -1,0 +1,112 @@
+import { expect, test, type Page } from '@playwright/test';
+import { editor, setEditorText } from '../helpers/query';
+
+const definition = (name: string) => ({
+  name,
+  kind: 'SELECT',
+  query: `SELECT ?s WHERE { ?s <urn:${name}> ?o }`,
+  version: { version: 1, digest: name },
+});
+
+async function chooseDataset(page: Page, name: string) {
+  await page.locator('.scope .ds-button').click();
+  await page.getByRole('option', { name: new RegExp(`^${name}\\b`) }).click();
+  await expect(page.locator('.scope .ds-name')).toHaveText(name);
+}
+
+test('Back and refresh restore the dataset, branch, revision and draft together', async ({
+  page,
+}) => {
+  await page.goto('/ui/query?ds=foaf&branch=dev&at=commit:60');
+  await expect(editor(page)).toBeVisible();
+  await expect(page).toHaveTitle(/foaf@dev · commit:60/);
+  await setEditorText(page, 'ASK { <urn:dev-draft> ?p ?o }');
+  await chooseDataset(page, 'org');
+  await expect(editor(page)).not.toContainText('dev-draft');
+  await expect(page).toHaveTitle(/ · org \|/);
+  await expect(page).toHaveURL(/query\?ds=org$/);
+  await page.goBack();
+  await expect(page).toHaveTitle(/foaf@dev · commit:60/);
+  await expect(editor(page)).toContainText('dev-draft');
+  await page.reload();
+  await expect(editor(page)).toContainText('dev-draft');
+  await expect(page).toHaveTitle(/foaf@dev · commit:60/);
+  await page.getByRole('button', { name: /^Options/ }).click();
+  await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('dev');
+  await expect(page.locator('input[list="at-options"]')).toHaveValue('commit:60');
+});
+
+for (const change of ['revision', 'newer query']) {
+  test(`a delayed saved query cannot replace a ${change} selection`, async ({ page }) => {
+    const held = Promise.withResolvers<void>();
+    await page.route('**/$/queries/foaf', (route) =>
+      route.fulfill({
+        json: { queries: [definition('slower'), definition('newer')] },
+      }),
+    );
+    await page.route('**/$/queries/foaf/slower', async (route) => {
+      await held.promise;
+      await route.fulfill({ json: definition('slower') });
+    });
+    await page.route('**/$/queries/foaf/newer', (route) =>
+      route.fulfill({ json: definition('newer') }),
+    );
+    const pending = page.waitForRequest('**/$/queries/foaf/slower');
+    await page.goto('/ui/query?ds=foaf&branch=dev&saved=slower');
+    await pending;
+    const delivered = page.waitForResponse('**/$/queries/foaf/slower');
+    try {
+      if (change === 'revision') {
+        await page.getByRole('button', { name: /^Options/ }).click();
+        await page.locator('input[list="at-options"]').fill('commit:1');
+        await expect(page).toHaveTitle(/foaf@dev · commit:1/);
+      } else {
+        await page.getByRole('button', { name: 'Library', exact: true }).click();
+        await page.getByRole('menuitem', { name: /newer/ }).click();
+        await expect(editor(page)).toContainText('urn:newer');
+      }
+    } finally {
+      held.resolve();
+    }
+    await (await delivered).finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await expect(editor(page)).not.toContainText('urn:slower');
+    await expect(
+      page.getByLabel('Saved query parameters').filter({ hasText: 'slower' }),
+    ).toHaveCount(0);
+    if (change === 'newer query') await expect(editor(page)).toContainText('urn:newer');
+  });
+}
+
+test('a Memory search cannot publish after switching away and back', async ({ page }) => {
+  const held = Promise.withResolvers<void>();
+  await page.route('**/org/recall', async (route) => {
+    await held.promise;
+    await route.fulfill({ json: { entities: [] } });
+  });
+  await page.goto('/ui/memory?ds=org');
+  const box = page.getByRole('searchbox', { name: 'Search memory' });
+  await box.fill('payments');
+  const sent = page.waitForRequest('**/org/recall');
+  await box.press('Enter');
+  await sent;
+  try {
+    await chooseDataset(page, 'foaf');
+    await expect(box).toHaveValue('');
+    await page.goBack();
+    await expect(page.locator('.scope .ds-name')).toHaveText('org');
+  } finally {
+    held.resolve();
+  }
+  await expect(page.getByRole('region', { name: 'Agents' })).toContainText('agent-7');
+  await expect(page.getByRole('search', { name: 'Search memory' }).locator('.spinner')).toHaveCount(
+    0,
+  );
+  await expect(page.getByRole('region', { name: 'Memory search results' })).toHaveCount(0);
+});
+
+test('resource memory uses the branch and commit from the Explore link', async ({ page }) => {
+  const recall = page.waitForRequest('**/foaf@dev/recall');
+  await page.goto('/ui/explore?ds=foaf&branch=dev&at=commit:60&iri=urn%3Aperson&view=memory');
+  expect((await recall).postDataJSON()).toMatchObject({ at: 'commit:60', seeds: ['urn:person'] });
+});

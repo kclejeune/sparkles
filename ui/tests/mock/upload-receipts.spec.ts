@@ -102,7 +102,9 @@ test('a late drop cannot join the submitted batch or its receipt', async ({ page
   const request = await sent;
   try {
     await dropFiles(page, [{ name: 'late.ttl', contents: turtle }]);
-    await expect(upload.getByText('late.ttl')).toHaveCount(0);
+    await expect(upload.getByText('late.ttl')).toBeVisible();
+    await chooser(upload).setInputFiles(file('submitted.ttl', turtle.replace('"a"', '"b"')));
+    await expect(upload.getByText('Possible duplicate')).toBeVisible();
   } finally {
     release.resolve();
   }
@@ -110,6 +112,12 @@ test('a late drop cannot join the submitted batch or its receipt', async ({ page
   expect(request.postData()).not.toContain('late.ttl');
   await expect(upload).toContainText('Uploaded 1 file');
   await expect(upload).not.toContainText('Uploaded 2 files');
+  await expect(upload.getByRole('listitem')).toHaveCount(2);
+  await expect(upload.getByText('late.ttl')).toBeVisible();
+  await expect(upload.getByText('submitted.ttl')).toBeVisible();
+  await expect(submit(upload)).toBeDisabled();
+  await upload.getByRole('button', { name: 'Skip', exact: true }).click();
+  await expect(submit(upload)).toHaveText('Upload 1 file');
 });
 
 test('a committed upload without a predecessor stays unknown', async ({ page }) => {
@@ -157,12 +165,12 @@ test('an in-flight batch stays with its original branch and receipt', async ({ p
   const request = await sent;
   expect(new URL(request.url()).searchParams.get('base')).toBe('http://example.org/people/');
   expect(request.postData()).toContain('urn:upload:dev');
-  await expect(chooser(upload)).toBeDisabled();
+  await expect(chooser(upload)).toBeEnabled();
   await expect(base).toBeDisabled();
   await expect(graph).toBeDisabled();
   await expect(upload.getByRole('button', { name: 'Choose a file' })).toBeDisabled();
   await dropFiles(page, [{ name: 'late.ttl', contents: turtle }]);
-  await expect(upload.getByText('late.ttl')).toHaveCount(0);
+  await expect(upload.getByText('late.ttl')).toBeVisible();
 
   await branchPicker(page).selectOption('main');
   await expect(upload.getByText('main.ttl')).toBeVisible();
@@ -174,8 +182,10 @@ test('an in-flight batch stays with its original branch and receipt', async ({ p
 
   await branchPicker(page).selectOption('dev');
   await expect(upload).toContainText('Uploaded 1 file');
-  await expect(upload.getByText('late.ttl')).toHaveCount(0);
+  await expect(upload.getByText('late.ttl')).toBeVisible();
   await expect(upload.getByText('people.csv')).toHaveCount(0);
+  await upload.getByRole('textbox', { name: /Target graph/ }).fill('urn:next');
+  await expect(upload.locator('.receipt')).toContainText('urn:upload:dev');
   const diff = await upload.getByRole('link', { name: 'Show on graph' }).getAttribute('href');
   const params = new URL(diff!, page.url()).searchParams;
   expect(params.get('diff')).toBe('commit:103');
@@ -1335,3 +1345,34 @@ test('a reviewed 401 refreshes the current caller once without retrying the uplo
   expect(reads).toBe(initial + 1);
   expect(posts).toBe(1);
 });
+
+for (const status of [200, 422]) {
+  test(`a partial upload reply (HTTP ${status}) retains the files and original graph`, async ({
+    page,
+  }) => {
+    const receipt = await devReceipt(page, 118);
+    await page.route('**/foaf@dev/upload?**', (route) =>
+      route.fulfill({
+        status,
+        headers: receipt.headers,
+        json: {
+          ...(status === 200 ? receipt.json : { error: 'Failed to parse second file' }),
+          partial: true,
+        },
+      }),
+    );
+    await page.goto('/ui/datasets/foaf?branch=dev');
+    const upload = panel(page);
+    await chooser(upload).setInputFiles([file('first.ttl'), file('second.ttl')]);
+    const graph = upload.getByRole('textbox', { name: /Target graph/ });
+    await graph.fill('urn:first');
+    await submit(upload).click();
+    await expect(upload.getByRole('status')).toContainText('Upload outcome unknown');
+    await graph.fill('urn:second');
+    await expect(upload.locator('.error-box')).toContainText('urn:first');
+    await expect(upload.locator('.error-box')).toContainText('first.ttl, second.ttl');
+    await expect(upload.getByRole('listitem')).toHaveCount(2);
+    await expect(submit(upload)).toBeDisabled();
+    await expect(upload.getByRole('link', { name: 'Show on graph' })).toHaveCount(0);
+  });
+}
