@@ -12814,16 +12814,21 @@ impl WriteTxn<'_> {
             }
             self.check_graph(g)?;
             if self.bulk_drop_set.contains(&g) {
-                let staged: rustc_hash::FxHashSet<&[Id; 4]> =
-                    self.bulk.iter().filter(|q| q[3] == g).collect();
-                let staged_runs: u64 =
-                    self.bulk_runs
-                        .iter()
-                        .filter(|(rg, _)| *rg == g)
-                        .fold(0u64, |acc, (_, r)| {
-                            acc.saturating_add(r.exact_len().unwrap_or_else(|| r.upper_bound_len()))
-                        });
-                visible += staged.len() as u64 + staged_runs;
+                // Appends can duplicate rows of a spilled replacement. Count
+                // their sorted union just as an empty replacement does.
+                let appends = self.staged_appends(g)?;
+                let runs = self
+                    .bulk_runs
+                    .iter()
+                    .find(|(graph, _)| *graph == g)
+                    .map(|(_, runs)| runs);
+                visible += diff_staged_runs_checked(
+                    appends.as_ref(),
+                    runs,
+                    &SortedQuadRuns::empty(),
+                    || self.opts.check(),
+                )?
+                .old_count;
                 plan.push(Clear::Staged);
             } else {
                 let base = self.base.count(Perm::Gspo, &[g.0])?;
@@ -13013,7 +13018,10 @@ impl WriteTxn<'_> {
         if runs.has_invalid_term() {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
-        let already_dropped = self.bulk_drop_set.contains(&graph);
+        self.replace_sorted_graph(graph, runs, false)
+    }
+
+    fn staged_appends(&self, graph: Id) -> Result<Option<SortedQuadRuns>> {
         // Poll even when the entire append buffer belongs to other graphs.
         let mut spooler = None;
         for (i, q) in self.bulk.iter().enumerate() {
@@ -13026,9 +13034,19 @@ impl WriteTxn<'_> {
                     .push_checked(*q, || self.opts.check())?;
             }
         }
-        let prev_bulk_runs = spooler
+        spooler
             .map(|s| s.finish_checked(|| self.opts.check()))
-            .transpose()?;
+            .transpose()
+    }
+
+    fn replace_sorted_graph(
+        &mut self,
+        graph: Id,
+        runs: SortedQuadRuns,
+        editable: bool,
+    ) -> Result<GraphReplaceOutcome> {
+        let already_dropped = self.bulk_drop_set.contains(&graph);
+        let prev_bulk_runs = self.staged_appends(graph)?;
         let (diff, wal_edits) = if already_dropped {
             let prev_runs = self
                 .bulk_runs
@@ -13049,7 +13067,12 @@ impl WriteTxn<'_> {
         };
         drop(prev_bulk_runs);
         if diff.added == 0 && diff.removed == 0 {
-            drop(runs);
+            // A vector replacement restores per-quad edits even when the
+            // prior spilled replacement happened to contain exactly these rows.
+            if editable && self.has_bulk_runs_for(graph) {
+                self.clear_staged_for_graph(graph);
+                self.bulk.extend(runs.into_graph());
+            }
             return Ok(GraphReplaceOutcome {
                 old_count: diff.old_count,
                 new_count: diff.new_count,
@@ -13128,7 +13151,14 @@ impl WriteTxn<'_> {
         if let Some(base_count) = base_drop_count {
             self.stage_graph_drop(graph, base_count);
         }
-        if !runs.is_empty() {
+        if editable {
+            let quads = runs.into_graph();
+            if self.bulk.is_empty() {
+                self.bulk = quads;
+            } else {
+                self.bulk.extend(quads);
+            }
+        } else if !runs.is_empty() {
             self.bulk_runs.push((graph, runs));
             self.bulk_runs_rev = self.bulk_runs_rev.wrapping_add(1);
         }
@@ -13246,7 +13276,7 @@ impl WriteTxn<'_> {
 
     /// Replace every quad in `graph` with `quads` (all of which must belong to `graph`).
     ///
-    /// When the replacement exceeds `bulk_threshold` and the transaction is eligible for a
+    /// When the exact WAL edit count exceeds `bulk_threshold` and the transaction is eligible for a
     /// bulk rebuild, `graph` is dropped wholesale during generation rebuild and ownership
     /// of `quads` is transferred directly into the bulk staging buffer without per-quad
     /// delta deletions or WAL log entries. Otherwise, the replacement falls back to
@@ -13264,68 +13294,8 @@ impl WriteTxn<'_> {
         }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
-        let already_dropped = self.bulk_drop_set.contains(&graph);
-        let base_count = self.base.count(Perm::Gspo, &[graph.0])? as usize;
-        if !already_dropped && !self.will_bulk_replace(base_count, quads.len()) {
-            // Drop any prior `insert_bulk` / `bulk_runs` entries for `graph` before
-            // transactional replacement.
-            self.clear_staged_for_graph(graph);
-            let mut existing = Vec::with_capacity(base_count);
-            if self.log.is_empty() {
-                self.base.for_each_quad_in(&[graph.0], |q| {
-                    existing.push(*q);
-                    Ok(())
-                })?;
-            } else {
-                let view = self.view();
-                view.for_each_quad_in(&[graph.0], |q| {
-                    existing.push(*q);
-                    Ok(())
-                })?;
-            }
-            for q in existing {
-                self.delete(q)?;
-            }
-            for q in quads {
-                self.insert(q)?;
-            }
-            return Ok(());
-        }
-        // Always clear any prior bulk entries for `graph` (including earlier `insert_bulk`
-        // calls or an earlier `replace_graph_bulk` / `replace_graph_runs` on the same graph).
-        self.clear_staged_for_graph(graph);
-        // Revert any earlier per-quad log entries for `graph` so commit counts and preview
-        // tallies reflect only the committed `base` rows dropped and the final replacement.
-        if !self.log.is_empty() {
-            let mut net_for_graph: rustc_hash::FxHashMap<[Id; 4], u8> = Default::default();
-            for &(op, q) in &self.log {
-                if q[3] == graph {
-                    net_for_graph.insert(q, op);
-                }
-            }
-            if !net_for_graph.is_empty() {
-                for (q, op) in net_for_graph {
-                    let was_present = self.base.contains(&q)?;
-                    if op == WAL_INSERT && !was_present {
-                        self.net_ins -= 1;
-                    } else if op == WAL_DELETE && was_present {
-                        self.net_del -= 1;
-                    }
-                }
-                self.log.retain(|(_, q)| q[3] != graph);
-            }
-        }
-        if !already_dropped {
-            self.stage_graph_drop(graph, base_count as u64);
-        }
-        if !quads.is_empty() {
-            if self.bulk.is_empty() {
-                self.bulk = quads;
-            } else {
-                self.bulk.extend(quads);
-            }
-            self.bulk_index = None;
-        }
+        self.opts.check()?;
+        self.replace_sorted_graph(graph, SortedQuadRuns::from_graph(graph, quads), true)?;
         Ok(())
     }
 

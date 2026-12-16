@@ -775,6 +775,33 @@ impl std::fmt::Debug for SortedQuadRuns {
 }
 
 impl SortedQuadRuns {
+    /// Turn an owned, validated single-graph replacement into one sorted run.
+    pub(crate) fn from_graph(graph: Id, quads: Vec<[Id; 4]>) -> Self {
+        if quads.is_empty() {
+            return Self::empty();
+        }
+        let mut keys = quads.into_iter().map(|q| Perm::Gspo.to_key(&q)).collect();
+        sort_and_dedup(&mut keys);
+        let len = keys.len() as u64;
+        Self {
+            storage: Storage::Memory(keys),
+            exact_len: AtomicU64::new(len),
+            min_len: len,
+            upper_bound_len: len,
+            graph_scope: GraphScope::Single(graph),
+            has_default_graph: graph == Id::DEFAULT_GRAPH,
+            ..Self::empty()
+        }
+    }
+
+    /// Return the vector backing a replacement created by `from_graph`.
+    pub(crate) fn into_graph(self) -> Vec<[Id; 4]> {
+        let Storage::Memory(keys) = self.storage else {
+            unreachable!("vector replacements never spill")
+        };
+        keys.into_iter().map(|k| Perm::Gspo.to_quad(&k)).collect()
+    }
+
     /// An empty `SortedQuadRuns` with zero allocations and no temporary files.
     pub fn empty() -> Self {
         Self {

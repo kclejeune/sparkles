@@ -1369,3 +1369,66 @@ fn replace_graph_runs_streams_changelog_candidates_without_full_state_diff() {
     assert_all_perms_consistent(&store.snapshot());
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
 }
+
+#[test]
+fn vector_replacement_shares_run_diffs_and_restores_editable_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_base_store(&dir.path().join("db"), 3);
+    let before = assert_all_perms_consistent(&store.snapshot());
+    for rollback in [true, false] {
+        let mut w = store.write();
+        let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+        let rows = make_dataset_quads(&mut w, g, 1..6, false);
+        w.replace_graph_runs(g, build_runs(&rows, 2, 2, dir.path()))
+            .unwrap();
+        w.replace_graph_bulk(g, rows.clone()).unwrap();
+        assert!(w.delete(rows[0]).unwrap());
+        assert!(w.insert(rows[0]).unwrap());
+        w.replace_graph_bulk(g, vec![]).unwrap();
+        assert!(!w.contains(&rows[0]).unwrap());
+        w.replace_graph_bulk(g, rows.clone()).unwrap();
+        let outcome = w
+            .replace_graph_runs(g, build_runs(&rows[1..], 2, 2, dir.path()))
+            .unwrap();
+        assert_eq!((outcome.added, outcome.removed), (0, 1));
+        if rollback {
+            drop(w);
+            assert_eq!(assert_all_perms_consistent(&store.snapshot()), before);
+        } else {
+            w.commit().unwrap();
+            let after = assert_all_perms_consistent(&store.snapshot());
+            assert!(before.is_subset(&after));
+            assert_eq!(after.len(), before.len() + rows.len() - 1);
+        }
+    }
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, g, 1..6, false);
+    w.replace_graph_bulk(g, rows[1..].to_vec()).unwrap();
+    assert!(!w.is_dirty());
+}
+
+#[test]
+fn clear_counts_the_union_of_a_dropped_graph_and_overlapping_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 2,
+        ..Default::default()
+    });
+    let mut w = store.write();
+    let graph = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let other = w.intern(&iri(OTHER_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, graph, 1..10, false);
+    let mut keep = rows[0];
+    keep[3] = other;
+    w.replace_graph_runs(graph, build_runs(&rows, 2, 2, dir.path()))
+        .unwrap();
+    w.insert_bulk(vec![rows[0], rows[1], keep]).unwrap();
+    assert_eq!(
+        w.clear_graphs_bulk(&[graph, graph]).unwrap(),
+        Some(rows.len() as u64)
+    );
+    w.commit().unwrap();
+    assert_eq!(assert_all_perms_consistent(&store.snapshot()).len(), 1);
+    assert!(store.snapshot().lookup_iri(OTHER_GRAPH).is_some());
+}
