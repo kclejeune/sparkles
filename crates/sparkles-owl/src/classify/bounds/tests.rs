@@ -237,14 +237,14 @@ fn an_inconsistent_lower_bound_settles_the_answer() {
 }
 
 #[test]
-fn a_kept_lower_bound_answers_without_a_final_run() {
-    // A caller without a bound on time or work keeps the saturation of a compact lower
-    // bound, and the call returns it when the bounds prove no further row.
-    // X is below Y, so neither pick adds a class that the lower bound lacks.
+fn the_first_closing_upper_bound_ends_the_picks_and_the_kept_lower_bound_answers() {
+    // X is below Y, so the pick of Y adds no class to a row: the bounds are closed
+    // after it, the pick of Z does not run, and the lower bound's saturation, which a
+    // caller without a bound on time or work keeps, is the answer without a final run.
     let closing = "SubClassOf(:X ObjectUnionOf(:Y :Z)) SubClassOf(:X :Y)
          SubClassOf(:Y :V) SubClassOf(:Z :W)";
-    // Each pick adds its disjunct to the row of X, and the common superclass refines
-    // the lower bound.
+    // Each pick adds its disjunct to the row of X, so both run, and the common
+    // superclass refines the lower bound.
     let open = "SubClassOf(:X ObjectUnionOf(:Y :Z)) SubClassOf(:Y :V) SubClassOf(:Z :V)";
     let runs = |body: &str| {
         let axioms = ontology(body);
@@ -279,8 +279,8 @@ fn a_kept_lower_bound_answers_without_a_final_run() {
         }
         runs.unwrap()
     };
-    // the lower bound and both picks
-    assert_eq!(runs(closing), 3);
+    // the lower bound and the pick of Y
+    assert_eq!(runs(closing), 2);
     // the lower bound, both picks and the refined lower bound, which is kept as well
     assert_eq!(runs(open), 4);
 }

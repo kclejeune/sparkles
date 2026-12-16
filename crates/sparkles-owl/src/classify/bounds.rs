@@ -97,6 +97,9 @@ const GUARDED: usize = 4;
 const AVOIDING: usize = 8;
 /// The most lower bounds refined by the common superclasses of an earlier one.
 const ROUNDS: usize = 4;
+/// The most nodes of a lower bound whose plain upper bounds are compared with it after
+/// each pick, so that the picks end with the first bound that closes every row.
+const CLOSED_EARLY_NODES: usize = 4096;
 /// The most nodes of one axiom's expressions that a rewrite visits.
 const EXPR_NODES: usize = 32_768;
 /// The most entries of the rows that the closures and comparisons of one call read.
@@ -6361,6 +6364,21 @@ fn classify_inner(
                 bytes,
             },
         )?;
+        // An upper bound that adds no class to a row of the lower bound and no type
+        // to an individual closes the bounds, and a further pick could only repeat
+        // that. The check reads every row, so only a small taxonomy makes it early.
+        if pick < picks && low_tax.nodes().len() <= CLOSED_EARLY_NODES {
+            let Some((now_open, now_apart)) = gaps(&low_tax, &low_rows, &low_types, &uppers, &s)?
+            else {
+                return Ok(None);
+            };
+            let closed = now_open.is_empty() && !now_apart;
+            meter.free(vec_bytes(&now_open));
+            drop(now_open);
+            if closed {
+                break;
+            }
+        }
     }
     drop(seen_plain);
 
