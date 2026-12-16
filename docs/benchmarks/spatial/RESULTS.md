@@ -71,3 +71,10 @@ The 19 failing queries reflect deliberate semantic differences:
 - R13 and R16 (4 queries) treat empty geometries as `sfEquals`, while Sparkles (like Jena) treats them as disjoint.
 - Six R19 queries expect non-geodesic/non-haversine distances or a 10-degree buffer for 10 meters.
 - Nine R28–R30 queries expect relations inconsistent with DE-9IM (such as a region being a tangential proper part of itself or a feature excluding its own geometries from `sfIntersects`).
+
+## Run environment
+
+| Run | Host | Harness | Record |
+|---|---|---|---|
+| Spatial indexed vs. unindexed queries | Historical manual run (no host or commit record archived) | `scripts/bench-geo.sh` | Summary table above ([empty run catalog](RUNS.json)) |
+| GeoSPARQL 1.0 compliance (206 queries) | Historical manual run (no host or commit record archived) | `scripts/geosparql-benchmark.sh` | Summary table above ([empty run catalog](RUNS.json)) |

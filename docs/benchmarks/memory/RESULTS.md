@@ -10,8 +10,8 @@ description: Published memory and disk measurements for Sparkles across index, c
 
 Sparkles trades resident memory (decoded-block cache, eager execution and mimalloc) for
 query speed, typically using more RAM than QLever and less than Jena and Oxigraph. Result
-caching (`--result-cache-mb`, 512 MiB default) was off throughout. See
-[Run environment](#run-environment) for revisions and records.
+caching (`--result-cache-mb`, 256 MiB default shared across datasets, 64 MiB in `small`)
+was off throughout. See [Run environment](#run-environment) for revisions and records.
 
 ### Server memory and index size
 
