@@ -3477,20 +3477,79 @@ pub fn singular<S: Sink>(ix: &Index, me: Ex, st: &mut State, counted: bool, out:
     }
 }
 
+/// A lifted restriction can count a predecessor only on the inverse
+/// of a backward link or a superrole of that inverse. With a large
+/// table and few links, look up those roles instead of scanning the
+/// table for every new link. Fall back before sending anything when
+/// the role or restriction fan-out exceeds the fixed scratch space.
+fn lifted_predecessor_slots<'a>(
+    ix: &Index,
+    st: &State,
+    slots: &'a mut [usize; 32],
+) -> Option<&'a [usize]> {
+    let top = top_atmost(ix);
+    if top.len() < 64 || st.back.len() > slots.len() {
+        return None;
+    }
+    let mut room = slots.len();
+    let mut len = 0;
+    for (r, _) in &st.back {
+        let Some(inv) = ix.roles.inv(*r) else {
+            continue;
+        };
+        let supers = ix
+            .roles
+            .sup
+            .get(inv as usize)
+            .map_or(&[][..], Vec::as_slice);
+        room = room.checked_sub(1 + supers.len())?;
+        // Roles::sub also admits identity when the closure omits it.
+        for p in std::iter::once(inv).chain(supers.iter().copied().filter(|&p| p != inv)) {
+            let mut i = top.partition_point(|&(role, _)| role < p);
+            while top.get(i).is_some_and(|&(role, _)| role == p) {
+                *slots.get_mut(len)? = i;
+                len += 1;
+                i += 1;
+            }
+        }
+    }
+    slots[..len].sort_unstable();
+    Some(&slots[..len])
+}
+
 /// Tells each predecessor that an at-most restriction of this singular context counts
 /// that it is singular.
 fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
-    if !is_singular(st) {
+    if !is_singular(st) || st.back.is_empty() {
         return;
     }
-    let mut i = 0;
-    while let Some((s, b)) = atmost_at(ix, st, i) {
+    let mut slots = [0; 32];
+    let selected = lifted_predecessor_slots(ix, st, &mut slots);
+    let mut i = if selected.is_some() {
+        top_atmost(ix).len()
+    } else {
+        0
+    };
+    let mut previous = None;
+    let mut selected = selected.unwrap_or_default().iter().copied();
+    loop {
+        let (s, b) = if let Some(slot) = selected.next() {
+            if previous == Some(slot) {
+                continue;
+            }
+            previous = Some(slot);
+            top_atmost(ix)[slot]
+        } else if let Some(pair) = atmost_at(ix, st, i) {
+            i += 1;
+            pair
+        } else {
+            break;
+        };
         for (m, _) in preds(ix, st, s, b) {
             if hs(st).told_singular.insert(m) {
                 out.send(m, Concl::Singular);
             }
         }
-        i += 1;
     }
 }
 
@@ -4041,6 +4100,40 @@ mod tests {
         assert!(succ(&ix, me, &mut st, 1, n, false, &mut out));
         assert!(succ(&ix, me, &mut st, 0, n, false, &mut out));
         assert_eq!(hs(&mut st).succ.list, vec![(1, n), (0, n)]);
+    }
+
+    #[test]
+    fn singular_filters_lifted_roles_but_keeps_qualifiers_and_local_counts() {
+        let (mut ix, me, n) = roles_index();
+        ix.roles.sup[0] = vec![1];
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        st.back.push((2, Small::default()));
+        st.back[0].1.insert(me);
+        st.back[0].1.insert(n);
+        st.back.push((0, Small::default()));
+        st.back[1].1.insert(TOP);
+        let mut top: Vec<_> = (3..80).map(|r| (r, TOP)).collect();
+        top.extend([(0, me), (1, n)]);
+        top.sort_unstable();
+        ix.horn.as_mut().unwrap().top_atmost = top;
+        assert_eq!(
+            lifted_predecessor_slots(&ix, &st, &mut [0; 32]),
+            Some(&[0usize, 1][..])
+        );
+        hs(&mut st).pred_in.insert((n, n));
+        hs(&mut st).atmost.push((2, TOP));
+        let mut out = Polled::new();
+        propagate_singular(&ix, &mut st, &mut out);
+        assert_eq!(out.sent, [(n, Concl::Singular), (TOP, Concl::Singular)]);
+        hs(&mut st).pred_in.insert((me, me));
+        propagate_singular(&ix, &mut st, &mut out);
+        assert_eq!(&out.sent[2..], [(me, Concl::Singular)]);
+        ix.roles.sup[0] = (0..40).collect();
+        assert!(lifted_predecessor_slots(&ix, &st, &mut [0; 32]).is_none());
+        ix.roles.sup[0].clear();
+        ix.horn.as_mut().unwrap().top_atmost = (0..64).map(|b| (0, b)).collect();
+        assert!(lifted_predecessor_slots(&ix, &st, &mut [0; 32]).is_none());
     }
 
     /// R7 at a singular context searches for no pair and checks no bound for a
