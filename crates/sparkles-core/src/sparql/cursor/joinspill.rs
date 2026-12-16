@@ -59,6 +59,17 @@ const MAX_OUTPUT_RUNS: usize = 2 * FAN_IN;
 /// The fewest rows of an output file's frames.
 const MIN_SPOOL_ROWS: usize = 16;
 
+/// Only the current build chunk needs compact addresses. The first chunk
+/// also holds the unbound rows, and its last frame can overshoot the budget.
+fn chunk_end(rows: u64, unbound: usize) -> Result<usize> {
+    let end = usize::try_from(rows)
+        .ok()
+        .and_then(|n| n.checked_add(unbound))
+        .ok_or_else(|| Error::invalid("spilled join chunk length overflow"))?;
+    crate::sparql::table::row_end(end)?;
+    Ok(end)
+}
+
 /// The partition of `key` at partitioning level `level`, among `fanout` partitions.
 /// Each level mixes the key with its own seed, so that the rows of one partition spread
 /// evenly over the partitions of the next level.
@@ -983,7 +994,7 @@ impl JoinSpill {
         binary.clear_index();
         binary.build = None;
         let width = binary.build_vars.len();
-        let limit = self.chunk_rows(ctx, width) as usize;
+        let limit = self.chunk_rows(ctx, width);
         let pass = self.pass.as_mut().expect("a running pass");
         let first = !pass.chunks.started;
         pass.chunks.started = true;
@@ -992,9 +1003,9 @@ impl JoinSpill {
             .iter()
             .map(|run| run.rows())
             .sum();
-        let want = (left as usize).min(limit).saturating_add(unbound);
-        let mut table = Buffer::new(ctx, &binary.build_vars, want.min(limit + unbound))?;
-        let mut rows = 0usize;
+        let want = chunk_end(left.min(limit), unbound)?;
+        let mut table = Buffer::new(ctx, &binary.build_vars, want)?;
+        let mut rows = 0u64;
         while rows < limit {
             if pass.chunks.reader.is_none() {
                 let Some(run) = pass.chunks.runs.get(pass.chunks.at) else {
@@ -1011,7 +1022,8 @@ impl JoinSpill {
                 .next_frame()?
             {
                 Some((columns, n)) => {
-                    let len = table.table.len + n;
+                    rows += n as u64;
+                    let len = chunk_end(rows, unbound)? - unbound;
                     ctx.check_rows(len)?;
                     if table.table.cols.iter().any(|c| c.capacity() < len) {
                         table.charge.resize(
@@ -1025,7 +1037,6 @@ impl JoinSpill {
                     }
                     table.table.len = len;
                     table.reconcile()?;
-                    rows += n;
                 }
                 None => {
                     pass.chunks.reader = None;
@@ -1443,6 +1454,15 @@ mod tests {
     const SHARED: VarId = 1;
     const LEFT: VarId = 2;
     const RIGHT: VarId = 3;
+
+    #[test]
+    fn checked_row_addresses_include_unbound_rows_and_frame_overhang() {
+        let limit = u64::from(u32::MAX);
+        assert_eq!(chunk_end(limit - 1, 1).unwrap(), u32::MAX as usize);
+        assert!(chunk_end(limit, 1).is_err());
+        assert!(chunk_end(limit + 1, 0).is_err());
+        assert!(chunk_end(u64::MAX, 1).is_err());
+    }
 
     /// The keys of one partition spread evenly over the partitions of the next level,
     /// both for dictionary ids that differ in their low bits and for inline integers.
