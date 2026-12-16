@@ -6728,15 +6728,18 @@ fn classify_inner(
                 None
             };
             let mut seen_split = SeenUppers::new(&meter);
-            // Pre-compute the invariant marked base/class/individual axioms for
-            // `plain_roles && only_enumerations` so subsequent `cls_only` split runs
-            // can reuse a single `LocalityIndex` instead of rebuilding it on every pick.
-            let pre_base_marked: Option<split::Marked<'_>> = if cache
+            // Keep the full cache for ordinary picks. On large assertion
+            // graphs root alternates would bypass it, so partition the
+            // terminology after the first class-only upper instead.
+            let local = cache
                 && limits.charge.is_none()
                 && plain_roles
                 && only_enumerations
                 && held.len() >= 150_000
-                && low_tax.nodes().len() >= 1024
+                && low_tax.nodes().len() >= 1024;
+            let partitioned = local && individuals.len() >= 1024;
+            let pre_base_marked = if local
+                && !partitioned
                 && limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2)
             {
                 let start_mark = meter.mark();
@@ -6761,6 +6764,7 @@ fn classify_inner(
             } else {
                 None
             };
+            let local_base = OnceCell::new();
             let mut pre_base_loc: Option<LocalityIndex<'_>> = None;
             let mut pre_base_loc_tried = false;
             // Lazily cache the invariant marked base/class/individual axioms across split
@@ -6907,10 +6911,21 @@ fn classify_inner(
                         || limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2));
                 // Only retry while preparing or running a pick, before it
                 // can change the intersection of the upper bounds.
-                retry_uncached.set(pre_base_marked.is_some());
+                retry_uncached.set(partitioned || pre_base_marked.is_some());
                 let (outcome, classes_only) = loop {
-                    if root_alt_cfg.is_none()
-                        && let Some(bm) = pre_base_marked.as_ref()
+                    if partitioned
+                        && cap.count > 0
+                        && !cap.apart()
+                        && local_base.get().is_none()
+                        && limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2)
+                    {
+                        let built =
+                            split::LocalBase::build(&held, &slots, &plain, cap, &low_rows, &s)?;
+                        let _ = local_base.set(built);
+                    }
+                    let want_mod = cap.count > 0 && !cap.apart();
+                    let inputs = if let Some(bm) = pre_base_marked.as_ref()
+                        && root_alt_cfg.is_none()
                     {
                         let Some(picked) =
                             split::marked_inputs(&[], &owned, &slots, &plain, None, &s)?
@@ -6918,9 +6933,34 @@ fn classify_inner(
                             meter.free(owned_after_heap + owned_before_vec);
                             return Ok(SplitRun::Stop);
                         };
-                        let want_mod =
-                            cap.count > 0 && !cap.apart() && low_tax.nodes().len() >= 1024;
-                        if want_mod && !pre_base_loc_tried {
+                        Some((bm, picked))
+                    } else if let Some(Some(partition)) = local_base.get()
+                        && want_mod
+                    {
+                        partition
+                            .delta(&owned, &slots, &plain, root_alt_cfg.as_ref(), &s)?
+                            .map(|picked| (&partition.fixed, picked))
+                    } else {
+                        None
+                    };
+                    if let Some((bm, picked)) = inputs {
+                        let bytes = heap(&picked.owned)
+                            + vec_bytes(&picked.owned)
+                            + vec_bytes(&picked.kept);
+                        if !want_mod {
+                            let outcome = run_on_sat_outcome(
+                                &bm.kept,
+                                &picked.kept,
+                                &bm.owned,
+                                &picked.owned,
+                                0,
+                                runs,
+                            )?;
+                            drop(picked);
+                            meter.free(bytes);
+                            break (outcome, false);
+                        }
+                        if !pre_base_loc_tried {
                             pre_base_loc_tried = true;
                             let mut given: Vec<&K> = Vec::new();
                             let mut given_held = Held::new(&meter);
@@ -6951,8 +6991,7 @@ fn classify_inner(
                                 }
                             }
                         }
-                        if want_mod
-                            && let Some(loc) = pre_base_loc.as_mut()
+                        let module_outcome = if let Some(loc) = pre_base_loc.as_mut()
                             && let Some((module, names)) = match open_split_module_cached(
                                 loc,
                                 &picked.kept,
@@ -6965,8 +7004,7 @@ fn classify_inner(
                                 Ok(m) => m,
                                 Err(Error::Memory { .. }) => None,
                                 Err(e) => return Err(e),
-                            }
-                        {
+                            } {
                             let outcome = run_on_sat_outcome(
                                 &module,
                                 &[],
@@ -6975,35 +7013,14 @@ fn classify_inner(
                                 names.len() - enumerations.len(),
                                 runs,
                             )?;
-                            drop((module, names));
-                            meter.free(
-                                heap(&picked.owned)
-                                    + vec_bytes(&picked.owned)
-                                    + vec_bytes(&picked.kept),
-                            );
-                            break (outcome, true);
-                        }
-                        if !want_mod {
-                            let outcome = run_on_sat_outcome(
-                                &bm.kept,
-                                &picked.kept,
-                                &bm.owned,
-                                &picked.owned,
-                                0,
-                                runs,
-                            )?;
-                            meter.free(
-                                heap(&picked.owned)
-                                    + vec_bytes(&picked.owned)
-                                    + vec_bytes(&picked.kept),
-                            );
-                            break (outcome, false);
+                            Some(outcome)
                         } else {
-                            meter.free(
-                                heap(&picked.owned)
-                                    + vec_bytes(&picked.owned)
-                                    + vec_bytes(&picked.kept),
-                            );
+                            None
+                        };
+                        drop(picked);
+                        meter.free(bytes);
+                        if let Some(outcome) = module_outcome {
+                            break (outcome, true);
                         }
                     }
                     if cached && cache_base_marked {
@@ -7977,6 +7994,7 @@ fn classify_inner(
             if let Some(mut loc) = pre_base_loc.take() {
                 loc.free(&meter);
             }
+            drop(local_base);
             drop(pre_base_marked);
             drop(seen_split);
             Ok(Some(()))

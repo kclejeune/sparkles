@@ -4460,6 +4460,140 @@ pub(super) fn marked_inputs<'a>(
     Ok(Some(Marked { kept, owned }))
 }
 
+/// The first class-only pick fixes an upper bound on all future open
+/// ancestors. A root alternate can change a filler only if the input
+/// mentions such a class, and a class mark only at such a node or one
+/// of its children (which can lose an inherited mark). Partition before
+/// marking so the locality index never contains a superseded axiom.
+pub(super) struct LocalBase<'a> {
+    pub(super) fixed: Marked<'a>,
+    variable: Vec<&'a K>,
+    ancestors: Vec<bool>,
+    affected: Vec<bool>,
+}
+
+impl<'a> LocalBase<'a> {
+    pub(super) fn build(
+        base: &[&'a K],
+        slots: &Slots,
+        plain: &Plain<'_>,
+        cap: &Cap,
+        rows: &Closure,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Self>, Error> {
+        let n = plain.tax.nodes().len();
+        let mut scan = TerminologyScan {
+            limits: s.limits,
+            steps: 0,
+        };
+        s.grow(n.saturating_mul(2))?;
+        let mut ancestors = vec![false; n];
+        for (x, slot) in cap.extras.iter().enumerate() {
+            scan.step()?;
+            if x != rows.top as usize
+                && x != rows.bottom as usize
+                && slot.as_ref().is_none_or(|v| !v.is_empty())
+            {
+                ancestors[x] = true;
+                for &p in rows.above[x].iter() {
+                    scan.step()?;
+                    ancestors[p as usize] = true;
+                }
+            }
+        }
+        let mut affected = ancestors.clone();
+        for (x, node) in plain.tax.nodes().iter().enumerate() {
+            scan.step()?;
+            for &p in &node.parents {
+                scan.step()?;
+                affected[x] |= ancestors[p];
+            }
+        }
+        let mut fixed = Vec::new();
+        let mut temporary = Held::new(s.meter);
+        let mut variable = Vec::new();
+        for &ax in base {
+            scan.step()?;
+            // Only the terminology of the marked bound is queried. The
+            // individual pass emits assertions exclusively. Keep enumeration
+            // rows until after marking, which can split equivalences.
+            if assertion(ax) {
+                continue;
+            }
+            let mut changes = false;
+            if !matches!(ax, K::Declaration(_)) {
+                visit_axiom_entities(ax, &mut |e| {
+                    scan.step()?;
+                    if let EntityRef::Class(c) = e {
+                        changes |= plain.node_of(c).is_some_and(|x| ancestors[x]);
+                    }
+                    Ok::<(), Error>(())
+                })?;
+            }
+            if changes {
+                s.push(&mut variable, ax)?;
+            } else {
+                temporary.push_vec(&mut fixed, ax, s)?;
+            }
+        }
+        let Some(fixed) = marked_part(
+            &fixed,
+            &[],
+            slots,
+            plain,
+            None,
+            &[],
+            &[],
+            &[],
+            Some((&affected, false)),
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            fixed,
+            variable,
+            ancestors,
+            affected,
+        }))
+    }
+
+    pub(super) fn delta<'b>(
+        &'b self,
+        picked: &'b [K],
+        slots: &Slots,
+        plain: &Plain<'_>,
+        alt: Option<&RootAlt>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Marked<'b>>, Error> {
+        if let Some(ra) = alt {
+            let mut scan = TerminologyScan {
+                limits: s.limits,
+                steps: 0,
+            };
+            for (i, &active) in ra.open_ancestors.iter().enumerate() {
+                scan.step()?;
+                if active && !self.ancestors[i] {
+                    return Ok(None);
+                }
+            }
+        }
+        marked_part(
+            &self.variable,
+            picked,
+            slots,
+            plain,
+            alt,
+            &[],
+            &[],
+            &[],
+            Some((&self.affected, true)),
+            s,
+        )
+    }
+}
+
 /// Marks the axioms of a bound, `base` and the strengthened axioms `picked`, and adds
 /// the axioms of the slots and the guards, the marks of the classes, the probes and the
 /// marks of the individuals, whose types in the lower bound are `types`, pairs of an
@@ -4477,73 +4611,104 @@ pub(super) fn marked<'a>(
     nameless: &[&Individual],
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
+    marked_part(
+        base,
+        picked,
+        slots,
+        plain,
+        root_alt,
+        individuals,
+        types,
+        nameless,
+        None,
+        s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn marked_part<'a>(
+    base: &[&'a K],
+    picked: &'a [K],
+    slots: &Slots,
+    plain: &Plain<'_>,
+    root_alt: Option<&RootAlt>,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    nameless: &[&Individual],
+    part_nodes: Option<(&[bool], bool)>,
+    s: &Scratch<'_>,
+) -> Result<Option<Marked<'a>>, Error> {
     let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
     let Some(Marked { kept, mut owned }) = marked_inputs(base, picked, slots, plain, root_alt, s)?
     else {
         return Ok(None);
     };
-    let n = slots.list.len();
-    for (a, slot) in slots.list.iter().enumerate() {
-        let filler = slots.filler(a);
-        below(&mut owned, and([filler.clone(), made()]), part(a, 1), s)?;
-        if n > 1 {
-            below(&mut owned, and([filler.clone(), first(a)]), part(a, 1), s)?;
+    let count = plain.zones.len();
+    if !matches!(part_nodes, Some((_, true))) {
+        let n = slots.list.len();
+        for (a, slot) in slots.list.iter().enumerate() {
+            let filler = slots.filler(a);
+            below(&mut owned, and([filler.clone(), made()]), part(a, 1), s)?;
+            if n > 1 {
+                below(&mut owned, and([filler.clone(), first(a)]), part(a, 1), s)?;
+            }
+            // a later witness of another slot takes the part of its number in this slot
+            // when the two are aligned, and the first part otherwise
+            for (b, other) in slots.list.iter().enumerate() {
+                if a == b {
+                    continue;
+                }
+                if !s.spend(1 + other.parts as usize)? {
+                    return Ok(None);
+                }
+                if plain.aligned[b * n + a] {
+                    for k in 2..=other.parts {
+                        below(
+                            &mut owned,
+                            and([filler.clone(), part(b, k)]),
+                            part(a, k.min(slot.parts)),
+                            s,
+                        )?;
+                    }
+                } else {
+                    below(&mut owned, rest(b), first(a), s)?;
+                }
+            }
+            let mut parts: Vec<C> = (1..=slot.parts).map(|k| part(a, k)).collect();
+            parts.sort();
+            keep(
+                &mut owned,
+                K::DisjointClasses(Multiset::from_sorted_vec(parts)),
+                s,
+            )?;
         }
-        // a later witness of another slot takes the part of its number in this slot
-        // when the two are aligned, and the first part otherwise
-        for (b, other) in slots.list.iter().enumerate() {
-            if a == b {
-                continue;
-            }
-            if !s.spend(1 + other.parts as usize)? {
-                return Ok(None);
-            }
-            if plain.aligned[b * n + a] {
-                for k in 2..=other.parts {
-                    below(
-                        &mut owned,
-                        and([filler.clone(), part(b, k)]),
-                        part(a, k.min(slot.parts)),
-                        s,
-                    )?;
+        if count > 0 && plain.made_roles.is_none() {
+            below(&mut owned, all_marks(), made(), s)?;
+            below(&mut owned, all_marks(), span(0, count), s)?;
+        }
+        // The probe of `owl:Thing` takes every mark. Each named class that the lower bound
+        // leaves satisfiable takes each mark from an axiom, from the lower bound or on a
+        // probe.
+        {
+            let _tmp = probe_scratch(crate::vocab::OWL_THING, false, s)?;
+            let top = probe(&Class::thing());
+            let top_marks = plain.all();
+            if top_marks.is_empty() {
+                if !probe_below(&mut owned, &top, &[], &thing(), s)? {
+                    return Ok(None);
                 }
             } else {
-                below(&mut owned, rest(b), first(a), s)?;
-            }
-        }
-        let mut parts: Vec<C> = (1..=slot.parts).map(|k| part(a, k)).collect();
-        parts.sort();
-        keep(
-            &mut owned,
-            K::DisjointClasses(Multiset::from_sorted_vec(parts)),
-            s,
-        )?;
-    }
-    let count = plain.zones.len();
-    if count > 0 && plain.made_roles.is_none() {
-        below(&mut owned, all_marks(), made(), s)?;
-        below(&mut owned, all_marks(), span(0, count), s)?;
-    }
-    // The probe of `owl:Thing` takes every mark. Each named class that the lower bound
-    // leaves satisfiable takes each mark from an axiom, from the lower bound or on a
-    // probe.
-    {
-        let _tmp = probe_scratch(crate::vocab::OWL_THING, false, s)?;
-        let top = probe(&Class::thing());
-        let top_marks = plain.all();
-        if top_marks.is_empty() {
-            if !probe_below(&mut owned, &top, &[], &thing(), s)? {
-                return Ok(None);
-            }
-        } else {
-            for mark in &top_marks {
-                if !probe_below(&mut owned, &top, &[], mark, s)? {
-                    return Ok(None);
+                for mark in &top_marks {
+                    if !probe_below(&mut owned, &top, &[], mark, s)? {
+                        return Ok(None);
+                    }
                 }
             }
         }
     }
     let node_count = plain.tax.nodes().len();
+    let mut class_charge = Held::new(s.meter);
+    class_charge.grow(node_count, s)?;
     let has_real_class: Vec<bool> = plain
         .tax
         .nodes()
@@ -4569,7 +4734,7 @@ pub(super) fn marked<'a>(
         }
     };
     for (x, node) in plain.tax.nodes().iter().enumerate() {
-        if x == plain.bottom {
+        if x == plain.bottom || part_nodes.is_some_and(|(mask, want)| mask[x] != want) {
             continue;
         }
         if !s.spend_with_poll_interval(1, 32)? {
@@ -5067,6 +5232,85 @@ fn guarded_union_admission_stops_before_publishing() {
 mod leaf_tests {
     use super::super::tests::{class, classify, ontology};
     use super::*;
+
+    #[test]
+    fn root_alternate_delta_reconstructs_the_full_marked_terminology() {
+        let input = ontology(
+            "SubClassOf(:A ObjectUnionOf(:P :Q))
+             SubClassOf(:Child :A) SubClassOf(:Sibling :A)
+             SubClassOf(:B ObjectSomeValuesFrom(:r :A))
+             SubClassOf(:D ObjectSomeValuesFrom(:r :F))
+             ClassAssertion(:B :i) Declaration(NamedIndividual(:i))",
+        );
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let (base, triggers): (Vec<_>, Vec<_>) = refs
+            .into_iter()
+            .partition(|ax| dl::is_horn_polled(ax, &mut || Ok::<(), Error>(())).unwrap());
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        let heads = heads(&triggers, true, true, &s).unwrap().unwrap();
+        let plain = plain(
+            &slots,
+            &heads,
+            &base,
+            base.len(),
+            &triggers,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        let n = tax.nodes().len();
+        let child = tax.node_of(&class("Child")).unwrap();
+        let mut cap = Cap::new(n, &s).unwrap();
+        cap.extras.fill(Some(Vec::new()));
+        cap.extras[child] = None;
+        let local = LocalBase::build(&base, &slots, &plain, &cap, &rows, &s)
+            .unwrap()
+            .unwrap();
+        assert!(local.affected[tax.node_of(&class("Sibling")).unwrap()]);
+        let mut ra = RootAlt {
+            alt_zones: vec![true; plain.zones.len()],
+            open_nodes: vec![false; n],
+            open_ancestors: local.ancestors.clone(),
+        };
+        ra.open_nodes[child] = true;
+        let collect = |parts: &[&Marked<'_>]| {
+            let mut out: Vec<_> = parts
+                .iter()
+                .flat_map(|p| p.kept.iter().copied().chain(&p.owned))
+                .filter(|k| !assertion(k))
+                .cloned()
+                .collect();
+            out.sort();
+            out
+        };
+        for alt in [Some(&ra), None] {
+            let whole = marked(&base, &[], &slots, &plain, alt, &[], &[], &[], &s)
+                .unwrap()
+                .unwrap();
+            let delta = local.delta(&[], &slots, &plain, alt, &s).unwrap().unwrap();
+            assert_eq!(collect(&[&whole]), collect(&[&local.fixed, &delta]));
+        }
+        ra.open_ancestors[tax.node_of(&class("D")).unwrap()] = true;
+        assert!(
+            local
+                .delta(&[], &slots, &plain, Some(&ra), &s)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn result_probes_keep_guards_off_nested_targets_and_mark_their_children() {
