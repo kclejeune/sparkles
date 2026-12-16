@@ -1647,8 +1647,9 @@ of the `recompute` node it was before.
   result is installed, but not within the sort or within one key's decoding. A pass that
   fails while it places the rows leaves the window empty with the input's total, a
   consistent state, and the runtime then fails the view, which a rebuild starts again
-  from the input. A named view that starts its own circuit builds without a memory
-  limit, for this operator as for every other, which item 1298 takes.
+  from the input. Item 1298 covers builds and refills with the view's `memoryBytes`.
+  A shared circuit uses the largest active consumer budget during a pass and
+  checks the retained state against each consumer's own budget.
 - Rows that the order does not tell apart keep the order in which they entered the kept
   rows. The vector is saved in order and the keys depend on the terms, so a checkpoint
   and a generation switch keep it. Keys whose order is not total, such as dates with and

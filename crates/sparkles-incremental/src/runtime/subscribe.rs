@@ -105,10 +105,9 @@ impl Runtime {
                         retry_mode = true;
                         return Ok(());
                     }
-                    let next_limit = st
-                        .circuit
-                        .local_limit()
-                        .map_or(budget, |cur| cur.max(budget));
+                    // A departed subscriber must not lend its budget to the
+                    // named views while the new subscriber triggers a rebuild.
+                    let next_limit = st.active_limit().map_or(budget, |cur| cur.max(budget));
                     st.circuit.set_local_limit(Some(next_limit));
                     let status = cell.info.lock().status.clone();
                     let ev_mismatch = st.evidence_mismatch(&store.snapshot());

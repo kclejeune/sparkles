@@ -39,6 +39,7 @@ Sparkles enforces dataset grants and explicit memory limits on view reads and li
 
 - View reads succeed when caller grants cover all quads, match the view principal, or include `view:{name}` for declassification (`403 view-access` otherwise, with a 1,024-entry cache per caller and view and audit logs that omit graph names).
 - `SERVICE view:read` streams current or stale versions and rewinds retained history, charging paused readers' pinned versions to the view pool while sharing credit for shared term keys.
+- A named view applies `memoryBytes` during builds and refills. A circuit shared with live queries or other views uses the largest active budget during a pass and checks the resulting state against each consumer’s limit.
 - Circuits charge operator state and scratch space to local and query pools and release credit on drop. Live-queue overflow triggers `reset`, and unrecoverable snapshot or diff overflow fails with `over-budget`.
 - `SERVICE view:read` reruns use caller budgets and grants, and reads spanning inference or aggregate-error mode changes honor deadlines and cancellation without holding the registry lock ([spec](../specs/F13-incremental-views-and-provenance.md#view-read-deadlines-across-mode-changes)).
 

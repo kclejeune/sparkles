@@ -157,21 +157,20 @@ impl Slot {
     /// Recompute the shared circuit's local byte limit from its currently attached views
     /// and live subscribers so detaching a larger consumer lowers the ceiling.
     pub(super) fn recompute_local_limit(&mut self) {
-        let max_view = self.view_limits.values().copied().max();
-        let max_sub = self
-            .subs
-            .iter()
-            .filter(|s| s.shared.upgrade().is_some_and(|sh| !sh.is_closed()))
-            .map(|s| s.budget)
-            .max();
-        let effective = match (max_view, max_sub) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(limit) = effective {
+        if let Some(limit) = self.active_limit() {
             self.circuit.set_local_limit(Some(limit));
         }
     }
+
+    pub(super) fn active_limit(&self) -> Option<u64> {
+        let subscribers = self
+            .subs
+            .iter()
+            .filter(|s| s.shared.upgrade().is_some_and(|sh| !sh.is_closed()))
+            .map(|s| s.budget);
+        self.view_limits.values().copied().chain(subscribers).max()
+    }
+
     /// Why the whole query is evaluated again: protections that depend on the data, or
     /// the dataset's inference.
     pub(super) fn whole_reason(&self, inference: Option<&Inference>) -> Option<String> {
@@ -187,7 +186,9 @@ impl Slot {
             compile(&self.query, whole.as_deref())?,
             self.circuit.access.clone(),
         );
-        c.max_memory_bytes = self.circuit.max_memory_bytes;
+        // A fresh circuit may reserve scratch before its first pass. Carry the
+        // shared ceiling into the budget as well as the pass configuration.
+        c.set_local_limit(self.circuit.local_limit());
         c.version_pool = self.circuit.version_pool.clone();
         c.inference = inference;
         c.aggregate_errors = self.circuit.aggregate_errors;

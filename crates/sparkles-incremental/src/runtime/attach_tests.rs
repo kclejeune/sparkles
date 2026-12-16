@@ -2137,3 +2137,66 @@ fn budgets_group_the_views_of_each_cell() {
     }
     assert!(suspended("d01").is_none());
 }
+
+#[test]
+fn named_view_limit_refuses_the_build_before_publication() {
+    let s = Store::in_memory(StoreOptions::default());
+    sparkles_core::sparql::update::update(
+        &s,
+        "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+    rt.set_host(Arc::new(OpenHost));
+    let mut def = crate::views::ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.memory_bytes = 1;
+    rt.put(&s, "tiny", def).unwrap();
+    let cell = rt.reg.lock().views["tiny"].cell.clone().unwrap();
+    let attempts = cell.state.lock().circuit.version_publish_attempts;
+    rt.round(&s);
+    let info = cell.info.lock().clone();
+    assert!(
+        matches!(&info.status, Status::Failed { code, .. } if code == "over-budget"),
+        "{info:?}"
+    );
+    assert_eq!(info.passes, 0);
+    assert_eq!(cell.state.lock().circuit.version_publish_attempts, attempts);
+}
+
+#[test]
+fn named_view_limit_follows_shared_circuit_consumers_and_rebuilds() {
+    let s = Store::in_memory(StoreOptions::default());
+    let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+    rt.set_host(Arc::new(OpenHost));
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?o }";
+    let mut def = crate::views::ViewDef::table(query);
+    def.memory_bytes = 1 << 20;
+    rt.put(&s, "named", def).unwrap();
+    let cell = rt.reg.lock().views["named"].cell.clone().unwrap();
+    let check = |limit| {
+        let st = cell.state.lock();
+        assert_eq!(st.circuit.local_limit(), Some(limit));
+        let fresh = st.fresh(None).unwrap();
+        assert_eq!(fresh.local_limit(), Some(limit));
+        assert_eq!(fresh.max_memory_bytes, Some(limit));
+    };
+    check(1 << 20);
+    let live = rt
+        .live(
+            &s,
+            query,
+            None,
+            &LiveOptions {
+                max_memory_bytes: Some(4 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(rt.reg.lock().cells.len(), 1);
+    check(4 << 20);
+    live.close();
+    assert_eq!(cell.state.lock().active_limit(), Some(1 << 20));
+    rt.round(&s);
+    check(1 << 20);
+}
