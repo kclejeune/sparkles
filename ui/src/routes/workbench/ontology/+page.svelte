@@ -26,6 +26,8 @@
     classJustificationScopeNotice,
     collectAssertedLevelCoverage,
     diffNodeBadge,
+    edgeKey,
+    parentsFromChildrenMap,
     mergeHierarchyDiff,
     RDFS_SUBCLASS_OF,
     type HierarchyViewMode,
@@ -958,6 +960,27 @@
         })
       : null,
   );
+  const diffKeep = $derived.by(() => {
+    const d = mergedDiff;
+    if (!d || hierarchyMode !== 'diff' || !filter.trim()) return null;
+    return filterTree(
+      {
+        roots: d.roots,
+        children: d.children,
+        nodes: new Set(d.meta.keys()),
+        parents: parentsFromChildrenMap(d.roots, d.children),
+      },
+      (id) => preferredLabel(explicit.labels.get(id), langs) ?? nameOf(id),
+      filter,
+    );
+  });
+  function diffBadge(id: string, parent: string | null) {
+    return diffNodeBadge(
+      mergedDiff?.meta.get(id),
+      'diff',
+      parent ? mergedDiff?.edgeOrigin.get(edgeKey(parent, id)) : undefined,
+    );
+  }
   function setHierarchyMode(mode: HierarchyViewMode) {
     if (mode === 'asserted') {
       void nav({ inferred: null, hierarchy: null });
@@ -965,10 +988,6 @@
       void nav({ inferred: '1', hierarchy: null });
     } else {
       void nav({ inferred: '1', hierarchy: 'diff' });
-      // Explicit click into Diff mode triggers on-demand classification when none is loaded yet.
-      if (kindTab === 'Class' && summary && !classification && !classifying) {
-        void classify();
-      }
     }
   }
   $effect(() => {
@@ -2055,16 +2074,11 @@
                       <span class="faint">{classificationNote(classification)}</span>
                     {/if}
                   </h2>
-                  <button
-                    type="button"
-                    class="btn sm ghost"
-                    disabled={classifying || !summary || !!parsedDeadline.error}
-                    onclick={() => void classify()}
-                  >
-                    {#if classifying}<span class="spinner"></span>{/if}
-                    {classification ? 'Re-classify' : 'Classify tree'}
-                  </button>
                 </div>
+                {@render comparisonControls()}
+                {#if inferredConsistency}<p class="small pad-x">
+                    {inferredConsistency.label} · {inferredConsistency.detail}
+                  </p>{/if}
                 {#if classifyError}
                   <p class="error-box pad-x" role="alert">{classifyError}</p>
                 {/if}
@@ -2150,8 +2164,9 @@
                       children={(id) => mergedDiff?.children.get(id) ?? []}
                       name={(id) => inferredIriName(id)}
                       sub={subOf}
-                      badge={(id) => diffNodeBadge(mergedDiff?.meta.get(id), 'diff').text}
-                      badgeTone={(id) => diffNodeBadge(mergedDiff?.meta.get(id), 'diff').tone}
+                      keep={diffKeep}
+                      badge={(id, parent) => diffBadge(id, parent).text}
+                      badgeTone={(id, parent) => diffBadge(id, parent).tone}
                       open={openSet('diff')}
                       {selected}
                       onselect={(id) => nav({ iri: id })}
@@ -2292,50 +2307,7 @@
                             >{classificationNote(classification)}</span
                           >{/if}
                       </h2>
-                      <div class="classify-controls">
-                        <label
-                          class="check"
-                          title="Ask the disjunctive classifier to return proved subsumptions if the deadline stops it"
-                        >
-                          <input type="checkbox" bind:checked={explicit.partial} />
-                          Allow partial
-                        </label>
-                        <label class="classify-field">
-                          <span>Deadline (s)</span>
-                          <input
-                            class="input sm"
-                            type="text"
-                            inputmode="decimal"
-                            size="12"
-                            placeholder="Server default"
-                            aria-label="Classification deadline in seconds"
-                            aria-invalid={!!parsedDeadline.error}
-                            bind:value={explicit.deadline}
-                          />
-                        </label>
-                        <label class="classify-field">
-                          <span>Expansion</span>
-                          <select
-                            class="select sm"
-                            aria-label="Expansion strategy"
-                            bind:value={explicit.expansion}
-                          >
-                            <option value="cautious">Cautious</option>
-                            <option value="eager">Eager</option>
-                          </select>
-                        </label>
-                        <button
-                          class="btn sm ghost"
-                          disabled={classifying || !summary || !!parsedDeadline.error}
-                          onclick={() => void classify()}>Classify tree</button
-                        >
-                      </div>
-                      {#if parsedDeadline.error}<p class="problem pad-x" role="alert">
-                          {parsedDeadline.error}
-                        </p>{/if}
-                      <p class="faint pad-x small">
-                        This explicit action reads the taxonomy in POST pages.
-                      </p>
+                      {@render comparisonControls()}
                       {#if classification?.nodesTruncated}<p class="note pad-x">
                           {classification.partial
                             ? 'This partial classification is not retained across pages, so only its first page of taxonomy nodes is shown.'
@@ -2892,6 +2864,55 @@
   onclose={() => (whyTarget = null)}
 />
 
+{#snippet comparisonControls()}
+  <div class="classify-controls">
+    <label
+      class="check"
+      title="Ask the disjunctive classifier to return proved subsumptions if the deadline stops it"
+    >
+      <input type="checkbox" bind:checked={explicit.partial} />
+      Allow partial
+    </label>
+    <label class="classify-field">
+      <span>Deadline (s)</span>
+      <input
+        class="input sm"
+        type="text"
+        inputmode="decimal"
+        size="12"
+        placeholder="Server default"
+        aria-label="Classification deadline in seconds"
+        aria-invalid={!!parsedDeadline.error}
+        bind:value={explicit.deadline}
+      />
+    </label>
+    <label class="classify-field">
+      <span>Expansion</span>
+      <select class="select sm" aria-label="Expansion strategy" bind:value={explicit.expansion}>
+        <option value="cautious">Cautious</option>
+        <option value="eager">Eager</option>
+      </select>
+    </label>
+    <button
+      class="btn sm ghost"
+      disabled={classifying || !summary || !!parsedDeadline.error}
+      onclick={() => void classify()}
+      >{hierarchyMode === 'diff' && classification ? 'Re-classify' : 'Classify tree'}</button
+    >
+    {#if classifying}<button class="btn sm" onclick={() => explicit.abort()}
+        >Cancel classification</button
+      >{/if}
+  </div>
+  {#if parsedDeadline.error}<p class="problem pad-x" role="alert">
+      {parsedDeadline.error}
+    </p>{/if}
+  <p class="faint pad-x small">
+    Classification can be expensive. It reads the taxonomy in pages. Without partial results a
+    deadline stops the run without a new tree.
+  </p>
+
+  {#if explicit.notice}<p role="status" class="small pad-x">{explicit.notice}</p>{/if}
+{/snippet}
 {#snippet dlList(key: DlAnswer, title: string)}
   {@const list = dlResult?.[key]}
   {#if list}

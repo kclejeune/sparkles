@@ -25,6 +25,17 @@ const base = {
 };
 
 describe('flattenTree', () => {
+  test('a filter opens deep class chains without recursive stack overflow', () => {
+    const keep = new Set(Array.from({ length: 12000 }, (_, i) => String(i)));
+    const rows = flattenTree({
+      roots: ['0'],
+      name: (id) => id,
+      open: () => false,
+      children: (id) => [String(Number(id) + 1)],
+      keep,
+    });
+    expect(rows.at(-1)).toMatchObject({ depth: 11999, id: '11999' });
+  });
   test('lists the open nodes depth first, each level in name order', () => {
     const t = treeOf({ a: ['a2', 'a1'], b: ['b1'] });
     const rows = flattenTree({ roots: ['b', 'a'], ...t, ...base });

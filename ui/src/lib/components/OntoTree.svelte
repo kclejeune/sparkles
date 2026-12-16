@@ -83,9 +83,9 @@
     name: (id: string) => string;
     /** A second, fainter line: the prefixed name of a labelled entity. */
     sub?: (id: string) => string | null;
-    badge?: (id: string) => string | null;
+    badge?: (id: string, parent: string | null) => string | null;
     /** Optional semantic tone for a node's badge. */
-    badgeTone?: (id: string) => 'warn' | 'danger' | null;
+    badgeTone?: (id: string, parent: string | null) => 'warn' | 'danger' | null;
     /** A known total child count when only one page is loaded. */
     count?: (id: string) => number | undefined;
     open: Set<string>;
@@ -429,8 +429,10 @@
       {:else}
         {@const id = row.id}
         {@const s = sub?.(id)}
-        {@const b = badge?.(id)}
-        {@const bt = badgeTone?.(id) ?? null}
+        {@const parentRow = rows[row.parent]}
+        {@const parent = parentRow?.kind === 'node' ? parentRow.id : null}
+        {@const b = badge?.(id, parent)}
+        {@const bt = badgeTone?.(id, parent) ?? null}
         {@const childCount = count?.(id) ?? row.kids}
         <li
           role="treeitem"

@@ -606,6 +606,7 @@ export type ClassDiffMeta = {
   supersededParents: string[];
   /** Other classes in the same inferred equivalence class. */
   equivalents: string[];
+  equivalentCount?: number;
   /** Known asserted disjoint partner classes, when available. */
   disjoints: string[];
   unsatisfiable: boolean;
@@ -737,9 +738,8 @@ export function mergeHierarchyDiff(input: {
       const named = n.classes.filter((c) => c !== OWL_THING && c !== OWL_NOTHING);
       if (named.length > 1 && !n.classes.includes(OWL_NOTHING)) equivalentGroups++;
       for (const c of named) {
-        const eq = named.filter((other) => other !== c);
-        if (eq.length && !n.classes.includes(OWL_NOTHING)) {
-          equivalentsMap.set(c, eq);
+        if (named.length > 1 && !n.classes.includes(OWL_NOTHING)) {
+          equivalentsMap.set(c, named);
         }
         const ps = inferredParentsMap.get(c) ?? new Set<string>();
         for (const pNodeId of n.parents) {
@@ -827,7 +827,11 @@ export function mergeHierarchyDiff(input: {
       newParents,
       uncomparedParents,
       supersededParents,
-      equivalents: equivalentsMap.get(c) ?? [],
+      // The tree only needs the group size. Materialize peers only for a detail read.
+      get equivalents() {
+        return equivalentsMap.get(c)?.filter((other) => other !== c) ?? [];
+      },
+      equivalentCount: (equivalentsMap.get(c)?.length ?? 1) - 1,
       disjoints: [...new Set((disjoints?.get(c) ?? []).filter((d) => d !== c))].sort(),
       unsatisfiable: unsatSet.has(c),
       unsatRole: unsatReport.roleOf.get(c) ?? null,
@@ -954,6 +958,7 @@ export function mergeHierarchyDiff(input: {
 export function diffNodeBadge(
   m: ClassDiffMeta | undefined,
   mode: HierarchyViewMode,
+  origin?: HierarchyEdgeOrigin,
 ): { text: string | null; tone: 'warn' | 'danger' | null } {
   if (!m) return { text: null, tone: null };
   const parts: string[] = [];
@@ -963,12 +968,18 @@ export function diffNodeBadge(
     parts.push(m.unsatRole === 'root' ? 'Unsat root' : 'Unsat');
     tone = m.unsatRole === 'root' ? 'danger' : 'warn';
   }
-  if (mode !== 'asserted' && m.newParents.length > 0) {
+  if (origin) {
+    parts.push(
+      origin === 'unknown' ? 'uncompared' : origin === 'redundant' ? 'asserted only' : origin,
+    );
+    if (origin === 'inferred') tone ??= 'warn';
+  } else if (mode !== 'asserted' && m.newParents.length > 0) {
     parts.push(`+${m.newParents.length} inferred`);
     if (!tone) tone = 'warn';
   }
-  if (m.equivalents.length > 0) {
-    parts.push(`≡ ${m.equivalents.length + 1}`);
+  const peers = m.equivalentCount ?? m.equivalents.length;
+  if (peers > 0) {
+    parts.push(`≡ ${peers + 1}`);
   }
   if (m.disjoints.length > 0) {
     parts.push(`⊥ ${m.disjoints.length}`);

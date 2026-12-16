@@ -181,6 +181,7 @@
     explain?: api.ExplainResult &
       Pick<api.QueryOptions, 'reasoning' | 'reasoningProfile'> & {
         ds: string;
+        evidence?: api.QueryReasoningConfig | null;
         branch: string | null;
       };
     updated?: { ms: number; result: api.UpdateResult | null };
@@ -191,6 +192,7 @@
     reasoning?: api.Reasoning | null;
     /** The `reasoningProfile=` the query ran with. */
     reasoningProfile?: api.QueryTimeProfile;
+    evidence?: api.QueryReasoningConfig | null;
     error?: api.ApiError | Error;
     view: View;
     startedAt: number;
@@ -604,9 +606,9 @@
       explain: explaining ? o.explain : undefined,
       plan: result?.meta.plan,
       derivation: result?.derivation,
-      owlQl: queryReasoningConfig?.owlQl ?? null,
+      owlQl: settings?.evidence?.owlQl ?? null,
       reasoning: settings?.reasoning,
-      profile: settings?.reasoningProfile ?? queryReasoningConfig?.profile,
+      profile: settings?.reasoningProfile ?? settings?.evidence?.profile,
     });
   });
   /** The run options that differ from their defaults, on the Options button. */
@@ -1304,6 +1306,7 @@
     const name = ds;
     if (!name) return null;
     const submittedBranch = branch;
+    const evidence = queryReasoningConfig;
     const at = (() => {
       try {
         return normalizeAt(app.queryAt) ?? undefined;
@@ -1379,6 +1382,7 @@
               status: 'done',
               ds: name,
               branch: submittedBranch,
+              evidence,
               query: r.query,
               at,
               kind: res.queryType,
@@ -1541,8 +1545,7 @@
         view: cols ? 'graph' : defaultView(o.result),
         startedAt: performance.now(),
         elapsed: 0,
-        reasoning: reasoningFor(name),
-        reasoningProfile: profileFor(reasoningFor(name)),
+        // A restored answer without recorded settings has unknown reasoning.
       };
       if (cols) gCols = cols;
       else autoPickColumns(o.result);
@@ -1983,6 +1986,7 @@
     const draft = captureDraft();
     const reasoning = reasoningFor(dsName);
     const reasoningProfile = profileFor(reasoning);
+    const evidence = queryReasoningConfig;
     const runLimit = limit;
     const answer = tab.ask;
     const edited = answer && draft.text !== answer.original;
@@ -2218,6 +2222,7 @@
           elapsed,
           reasoning,
           reasoningProfile,
+          evidence,
           query: stored ? undefined : text,
           selection,
           at,
@@ -2332,6 +2337,7 @@
     const tab = active,
       original = tab.query;
     const reasoning = reasoningFor(dsName);
+    const evidence = queryReasoningConfig;
     const settings = { reasoning, reasoningProfile: profileFor(reasoning) };
     const owns = claim(tabId);
     const controller = new AbortController();
@@ -2379,7 +2385,7 @@
         status: 'done',
         runningSince: undefined,
         explainQuery: text,
-        explain: { ...ex, ...settings, ds: dsName, branch: dsBranch },
+        explain: { ...ex, ...settings, evidence, ds: dsName, branch: dsBranch },
       };
     } catch (e) {
       if (!owns() || controller.signal.aborted) return;
@@ -2960,7 +2966,7 @@
   );
   const activeRuleBadge = $derived(
     outcome?.reasoningProfile ??
-      reasoningInfo?.profile ??
+      outcome?.evidence?.profile ??
       (outcome?.result?.derivation?.mode ? outcome.result.derivation.mode : undefined),
   );
   const sameAsGraph = $derived.by(() => {

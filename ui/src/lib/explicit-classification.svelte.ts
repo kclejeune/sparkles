@@ -88,6 +88,7 @@ export class ExplicitClassification {
     expansion: this.expansion,
   });
   readonly labels = new SvelteMap<string, Lit[]>();
+  notice = $state('');
   #seq = 0;
   #abort: AbortController | null = null;
   #scope: { target: string; selection: Selection; commit: number } | null = null;
@@ -118,10 +119,18 @@ export class ExplicitClassification {
   }
 
   abort() {
-    this.#abort?.abort();
+    if (!this.#abort) return;
+    this.#seq++;
+    this.#abort.abort();
+    this.#abort = null;
+    this.classifying = false;
+    this.notice = this.classification
+      ? 'Cancelled. Showing the previous classification.'
+      : 'Classification cancelled.';
   }
 
   clear() {
+    this.notice = '';
     this.#seq++;
     this.#abort?.abort();
     this.#abort = null;
@@ -151,10 +160,21 @@ export class ExplicitClassification {
     this.#abort?.abort();
     const abort = new AbortController();
     this.#abort = abort;
-    this.classification = null;
-    this.#scope = null;
-    this.#batch.reset();
-    this.labels.clear();
+    const previous = this.#scope;
+    if (
+      !previous ||
+      previous.target !== target ||
+      previous.commit !== commit ||
+      previous.selection.graph !== selection.graph ||
+      previous.selection.imports !== selection.imports ||
+      this.classification?.partial
+    ) {
+      this.classification = null;
+      this.#scope = null;
+      this.#batch.reset();
+      this.labels.clear();
+    }
+    this.notice = this.classification ? 'Showing the previous classification while comparing.' : '';
     this.classifying = true;
     this.error = null;
     try {
@@ -166,16 +186,28 @@ export class ExplicitClassification {
         options,
       );
       if (my !== this.#seq) return;
+      if (c.commit !== commit) throw new Error('The classification returned a different revision.');
+      if (
+        c.partial &&
+        this.classification &&
+        this.classification.classificationSource?.inputFingerprint &&
+        this.classification.classificationSource.inputFingerprint ===
+          c.classificationSource?.inputFingerprint &&
+        this.classification.classificationSource.boundStoreId ===
+          c.classificationSource.boundStoreId &&
+        this.classification.classificationSource.familyId === c.classificationSource.familyId
+      ) {
+        this.notice = 'Partial run. Showing the previous classification for the same input.';
+        return;
+      }
+      this.notice = '';
       this.#scope = { ...input, commit: c.commit };
       this.#batch.reset();
       this.labels.clear();
       this.classification = c;
     } catch (e) {
       if (my === this.#seq) {
-        this.classification = null;
-        this.#scope = null;
-        this.#batch.reset();
-        this.labels.clear();
+        this.notice = this.classification ? 'Showing the previous classification.' : '';
         this.error = errorMessage(e);
       }
     } finally {

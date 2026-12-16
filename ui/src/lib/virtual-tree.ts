@@ -69,53 +69,58 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
   const rows: TreeRow[] = [];
   const onPath = new Set<string>();
 
-  function level(ids: readonly string[], depth: number, parent: number, of: string | null) {
-    const kept = keep ? ids.filter((i) => keep.has(i)) : ids;
-    const sorted = sortByName(kept, name);
-    const shownIds = sorted.filter((id) => !onPath.has(id));
-    const size = shownIds.length;
+  // Keep traversal off the call stack even when a filter opens a deep taxonomy.
+  function level(ids: readonly string[], parent: number, of: string | null) {
+    const shown = sortByName(
+      ids.filter((id) => !onPath.has(id) && (!keep || keep.has(id))),
+      name,
+    );
+    return { shown, parent, of, index: 0 };
+  }
+  const stack = [level(input.roots, -1, null)];
+  while (stack.length) {
+    const depth = stack.length - 1;
+    const frame = stack[depth];
+    const { parent, of, shown } = frame;
     const prefix = parent < 0 ? '' : `${rows[parent].key}\u0001`;
-    let pos = 0;
-    for (const id of shownIds) {
-      const kids = children(id);
-      const kept = keep ? kids.filter((k) => keep.has(k)) : kids;
-      const live = kept.filter((k) => !onPath.has(k));
-      const hasKids = live.length > 0 || (!keep && !!more?.(id));
-      const isOpen = keep ? true : open(id);
-      const at = rows.length;
-      rows.push({
-        kind: 'node',
-        key: `${prefix}${id}`,
-        id,
-        depth,
-        parent,
-        hasKids,
-        open: isOpen,
-        kids: live.length,
-        pos: ++pos,
-        size,
-      });
-      if (live.length && isOpen) {
-        onPath.add(id);
-        level(live, depth + 1, at, id);
-        onPath.delete(id);
+    if (frame.index === shown.length) {
+      const clip = !keep ? (clipped?.(of) ?? null) : null;
+      if (clip && clip.shown < clip.total) {
+        rows.push({
+          kind: 'more',
+          key: `${prefix}\u0002more`,
+          of,
+          depth,
+          parent,
+          shown: clip.shown,
+          total: clip.total,
+        });
       }
+      if (of !== null) onPath.delete(of);
+      stack.pop();
+      continue;
     }
-    const clip = !keep ? (clipped?.(of) ?? null) : null;
-    if (clip && clip.shown < clip.total) {
-      rows.push({
-        kind: 'more',
-        key: `${prefix}\u0002more`,
-        of,
-        depth,
-        parent,
-        shown: clip.shown,
-        total: clip.total,
-      });
+    const id = shown[frame.index++];
+    const live = children(id).filter((k) => k !== id && !onPath.has(k) && (!keep || keep.has(k)));
+    const isOpen = !!keep || open(id);
+    const at = rows.length;
+    rows.push({
+      kind: 'node',
+      key: `${prefix}${id}`,
+      id,
+      depth,
+      parent,
+      hasKids: live.length > 0 || (!keep && !!more?.(id)),
+      open: isOpen,
+      kids: live.length,
+      pos: frame.index,
+      size: shown.length,
+    });
+    if (live.length && isOpen) {
+      onPath.add(id);
+      stack.push(level(live, at, id));
     }
   }
-
-  level(input.roots, 0, -1, null);
   return rows;
 }
 

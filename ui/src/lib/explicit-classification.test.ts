@@ -237,3 +237,32 @@ describe('ClassifyOptionsState synchronization', () => {
     expect(opts.partial).toBe(false);
   });
 });
+
+it('keeps a matching tree on partial and cancelled reruns but never across scopes', async () => {
+  const pending = deferred<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce(partialResponse({ partial: false, complete: true }))
+      .mockResolvedValueOnce(partialResponse())
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(partialResponse()),
+  );
+  const state = new ExplicitClassification();
+  const selection = { graph: null, imports: true };
+  await state.run('uni', selection, 7);
+  state.partial = true;
+  const first = state.classification;
+  expect(first?.complete).toBe(true);
+  await state.run('uni', selection, 7);
+  expect(state.classification).toBe(first);
+  const rerun = state.run('uni', selection, 7);
+  state.abort();
+  pending.resolve(partialResponse({ partial: false }));
+  await rerun;
+  expect(state.classification).toBe(first);
+  expect(state.notice).toMatch(/Cancelled/);
+  await state.run('uni', { ...selection, imports: false }, 7);
+  expect(state.classification?.partial).toBe(true);
+});

@@ -342,6 +342,10 @@ describe('mergeHierarchyDiff', () => {
     const whaleBadge = diffNodeBadge(merged.meta.get(`${EX}Whale`), 'diff');
     expect(whaleBadge.text).toContain('+1 inferred');
     expect(whaleBadge.text).toContain('open');
+    const whale = merged.meta.get(`${EX}Whale`);
+    expect(diffNodeBadge(whale, 'diff', 'asserted').text).not.toContain('inferred');
+    expect(diffNodeBadge(whale, 'diff', 'inferred').text).toContain('inferred');
+    expect(diffNodeBadge(whale, 'diff', 'unknown').text).toContain('uncompared');
     expect(whaleBadge.tone).toBe('warn');
 
     const mammalBadge = diffNodeBadge(merged.meta.get(`${EX}Mammal`), 'diff');
