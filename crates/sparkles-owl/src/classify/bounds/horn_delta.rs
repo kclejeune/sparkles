@@ -78,7 +78,7 @@ pub(super) fn extend<'m>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::ontology;
+    use super::super::tests::{class, ontology};
     use super::*;
 
     #[test]
@@ -95,7 +95,10 @@ mod tests {
             .copied()
             .chain(extra.iter().map(|a| &a.kind))
             .collect();
-        let limits = Limits::default();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
         let session = Session {
             limits: &limits,
             admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
@@ -130,6 +133,177 @@ mod tests {
             for b in reference.classes() {
                 assert_eq!(tax.is_subclass(a, b), reference.is_subclass(a, b));
             }
+        }
+    }
+
+    #[test]
+    fn static_el_reuse_keeps_existential_disjointness_class_satisfiable() {
+        let initial = ontology(
+            "InverseObjectProperties(:p :q)
+             SubClassOf(:A ObjectSomeValuesFrom(:r :C))
+             Declaration(Class(:D))",
+        );
+        let extra = ontology("DisjointClasses(:D ObjectSomeValuesFrom(:r :C))");
+        let before: Vec<_> = initial.iter().map(|a| &a.kind).collect();
+        let after: Vec<_> = before
+            .iter()
+            .copied()
+            .chain(extra.iter().map(|a| &a.kind))
+            .collect();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let mut sat = Saturation::new();
+        sat.horn_lower = true;
+        session
+            .exact(&mut sat, &before, None, 0, true)
+            .unwrap()
+            .unwrap();
+        let changes = Changes {
+            added: &after[before.len()..],
+            removed: &[],
+        };
+        let (ok, tax, _) = session
+            .exact(&mut sat, &after, Some(changes), 0, true)
+            .unwrap()
+            .unwrap();
+        let (expected, reference, _) = session
+            .exact(&mut Saturation::new(), &after, None, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, expected);
+        let a = class("A");
+        assert!(
+            !tax.is_unsatisfiable(&a),
+            ":A must remain satisfiable when adding disjointness with an existential"
+        );
+        for c1 in reference.classes() {
+            for c2 in reference.classes() {
+                assert_eq!(tax.is_subclass(c1, c2), reference.is_subclass(c1, c2));
+            }
+        }
+    }
+
+    #[test]
+    fn horn_continuation_admits_high_fanout_todo_capacity_and_worker_queue() {
+        let mut src = String::from(
+            "SubClassOf(:Seed ObjectSomeValuesFrom(:p :B))
+             SubClassOf(:Seed ObjectAllValuesFrom(:p :C))
+             Declaration(Class(:Target)) ",
+        );
+        for i in 0..512 {
+            src.push_str(&format!("SubClassOf(:N{i} :Seed) "));
+        }
+        let initial = ontology(&src);
+        let mut extra_src = String::new();
+        for i in 0..512 {
+            extra_src.push_str(&format!("SubClassOf(:N{i} :Target) "));
+        }
+        let extra = ontology(&extra_src);
+        let before: Vec<_> = initial.iter().map(|a| &a.kind).collect();
+        let after: Vec<_> = before
+            .iter()
+            .copied()
+            .chain(extra.iter().map(|a| &a.kind))
+            .collect();
+
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut peak = 0usize;
+        let mut sat = Saturation::new();
+        sat.horn_lower = true;
+        sat.skip_dl = true;
+        sat.run(
+            &before,
+            None,
+            0,
+            &limits,
+            &admitted,
+            &mut peak,
+            false,
+            AttemptProvenance::Ineligible,
+        )
+        .unwrap();
+        let changes = Changes {
+            added: &after[before.len()..],
+            removed: &[],
+        };
+        let mut cont_peak = 0usize;
+        let (ok, _, stats) = sat
+            .run(
+                &after,
+                Some(changes),
+                0,
+                &limits,
+                &std::sync::Arc::new(AtomicUsize::new(0)),
+                &mut cont_peak,
+                false,
+                AttemptProvenance::Ineligible,
+            )
+            .unwrap();
+        assert!(stats.incremental);
+        assert_eq!(stats.cleared, 0);
+        assert!(ok);
+        let peak_unbounded = stats.peak_memory;
+        assert!(
+            peak_unbounded > stats.memory,
+            "expected continuation peak ({peak_unbounded}) to exceed steady memory ({})",
+            stats.memory
+        );
+
+        // Re-run the same continuation under a memory limit one byte below its
+        // admitted peak; it must refuse the incremental continuation cleanly (or
+        // fall back to a cold run whose peak stays within the limit).
+        let mut sat2 = Saturation::new();
+        sat2.horn_lower = true;
+        sat2.skip_dl = true;
+        sat2.run(
+            &before,
+            None,
+            0,
+            &limits,
+            &std::sync::Arc::new(AtomicUsize::new(0)),
+            &mut 0usize,
+            false,
+            AttemptProvenance::Ineligible,
+        )
+        .unwrap();
+        let cap = peak_unbounded.saturating_sub(1);
+        let tight_limits = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        match sat2.run(
+            &after,
+            Some(changes),
+            0,
+            &tight_limits,
+            &std::sync::Arc::new(AtomicUsize::new(0)),
+            &mut 0usize,
+            false,
+            AttemptProvenance::Ineligible,
+        ) {
+            Err(Error::Memory { .. }) => {}
+            Ok((_, _, tight_stats)) => {
+                assert!(
+                    !tight_stats.incremental,
+                    "incremental continuation must refuse below its admitted peak"
+                );
+                assert!(tight_stats.peak_memory <= cap);
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
         }
     }
 

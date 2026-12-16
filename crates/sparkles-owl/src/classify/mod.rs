@@ -16747,11 +16747,12 @@ impl Saturation {
         let mut el_old_diff = ElOldDiff::default();
         let mut diff_seeds: Vec<Ex> = Vec::new();
         let mut diff_seed_count: usize = 0;
+        let mut diff_seed_extra_bytes: usize = 0;
         let mut diff_new_roots: Vec<Ex> = Vec::new();
         let normalized_el = self.horn_lower
             && self.skip_dl
             && reuse
-            && additive_disjoint_prefix_ok
+            && !renumbered
             && self.worlds.is_empty()
             && !el_indiv_reuse
             && changes
@@ -16810,6 +16811,7 @@ impl Saturation {
             self.last_roots = Vec::new();
             diff_seeds = outcome.seeds;
             diff_seed_count = outcome.seed_count;
+            diff_seed_extra_bytes = outcome.extra_bytes;
             None
         } else if use_additive_diff {
             #[cfg(test)]
@@ -17916,6 +17918,10 @@ impl Saturation {
         };
         if let Some(o) = &observer {
             base += o.bytes();
+            peak_after_pre = peak_after_pre.max(base);
+        }
+        if diff_seed_extra_bytes > 0 {
+            base = base.saturating_add(diff_seed_extra_bytes);
             peak_after_pre = peak_after_pre.max(base);
         }
         let bounds = Bounds {

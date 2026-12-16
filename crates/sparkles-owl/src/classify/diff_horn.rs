@@ -2,11 +2,17 @@
 //! The caller has already compared the unkeyed tables. Require every
 //! old compiled rule to survive, including the negative existential
 //! markers. A changed normal form is a reason to start cold.
-use super::diff_el::{DiffBudget, SeedOutcome, diff_sorted_subset};
+use super::diff_el::{DiffBudget, diff_sorted_subset};
 use super::horn::HornIx;
 use super::index::Role;
 use super::saturate::{Concl, Contexts, Dynamic};
 use super::*;
+
+pub(super) struct HornSeedOutcome {
+    pub seeds: Vec<Ex>,
+    pub seed_count: usize,
+    pub extra_bytes: usize,
+}
 
 #[derive(Clone, Copy)]
 enum Rule {
@@ -159,7 +165,7 @@ pub(super) fn seed(
     renumbered: bool,
     limits: &Limits,
     budget: &mut DiffBudget<'_>,
-) -> Result<Option<SeedOutcome>, Error> {
+) -> Result<Option<HornSeedOutcome>, Error> {
     let mut work = 0usize;
     let mut tick = |n: usize| {
         work = work.saturating_add(n);
@@ -332,6 +338,7 @@ pub(super) fn seed(
             budget.push_vec(&mut seeds, me)?;
         }
     }
+    let mut todo_cap_delta: usize = 0;
     for &(target, conclusion) in &pending {
         tick(1)?;
         let Some(c) = get(target) else {
@@ -341,12 +348,25 @@ pub(super) fn seed(
         if todo.is_empty() {
             budget.push_vec(&mut seeds, target)?;
         }
+        let before = todo.capacity();
         append(budget, &mut todo, conclusion)?;
+        todo_cap_delta = todo_cap_delta.saturating_add(
+            todo.capacity()
+                .saturating_sub(before)
+                .saturating_mul(size_of::<Concl>()),
+        );
     }
-    budget.check_peak(pending.len().saturating_mul(size_of::<Concl>()))?;
+    let pending_bytes = pending.len().saturating_mul(size_of::<Concl>());
+    let queue_bytes = seeds
+        .len()
+        .next_power_of_two()
+        .saturating_mul(size_of::<Ex>());
+    let todo_spare_bytes = todo_cap_delta.saturating_sub(pending_bytes);
+    budget.check_peak(todo_cap_delta.saturating_add(queue_bytes))?;
 
-    Ok(Some(SeedOutcome {
+    Ok(Some(HornSeedOutcome {
         seeds,
         seed_count: pending.len(),
+        extra_bytes: todo_spare_bytes.saturating_add(queue_bytes),
     }))
 }

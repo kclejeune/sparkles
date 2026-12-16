@@ -11053,32 +11053,34 @@ fn classify_inner(
                 let open = cap.open(&low_tax, &low_rows, &s)?;
                 if !open.is_empty() && open.len() <= 1024 {
                     tried_wide_terminology = true;
-                    let mark = meter.mark();
-                    let result = settle(
-                        &open,
-                        &cap,
-                        false,
-                        &mut effort.runs,
-                        &mut effort.settled,
-                        &mut effort.tableau,
-                    );
-                    let kept = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|r| r.as_ref())
-                        .map_or(0, Rows::bytes);
-                    meter.settle(mark, 0, kept);
-                    match result {
-                        Ok(Some(rows)) => {
-                            meter.free(vec_bytes(&open));
-                            generators = rows;
-                            break;
+                    if s.spend_and_poll(rows.len().saturating_mul(2))? {
+                        let mark = meter.mark();
+                        let result = settle(
+                            &open,
+                            &cap,
+                            false,
+                            &mut effort.runs,
+                            &mut effort.settled,
+                            &mut effort.tableau,
+                        );
+                        let kept = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|r| r.as_ref())
+                            .map_or(0, Rows::bytes);
+                        meter.settle(mark, 0, kept);
+                        match result {
+                            Ok(Some(rows)) => {
+                                meter.free(vec_bytes(&open));
+                                generators = rows;
+                                break;
+                            }
+                            Ok(None) | Err(Error::Memory { .. }) => {
+                                effort.settled = 0;
+                                effort.tableau = 0;
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Ok(None) | Err(Error::Memory { .. }) => {
-                            effort.settled = 0;
-                            effort.tableau = 0;
-                        }
-                        Err(e) => return Err(e),
                     }
                 }
                 meter.free(vec_bytes(&open));
