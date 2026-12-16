@@ -69,6 +69,8 @@ When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.m
 includes portraits in a query for paintings without duplicating asserted triples.
 An explanation traces a derived fact to the assertions and rules that support it.
 OWL 2 RL rules derive facts, and OWL 2 QL rewrites queries at evaluation time.
+The server can [lock a dataset's query defaults](API.md#automatic-choice) while
+allowing individual queries to request asserted data alone.
 
 [Classify an ontology](reasoning/owl-classification.md#owl-2-ontologies) to find
 class relationships. The [report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)

@@ -431,6 +431,9 @@ pub fn start(
                 .query_reasoning()
                 .is_none_or(|s| s.default.is_none())
         {
+            let _guard = st.settings.query_reasoning_write(name).with_context(|| {
+                format!("--fuseki-config: the settings file locks queryReasoning for /{name}")
+            })?;
             let mut setting = ds.dataset.query_reasoning().unwrap_or_default();
             setting.default = Some(mode.to_string());
             query_profile(&mut setting, r, rules.as_deref())?;

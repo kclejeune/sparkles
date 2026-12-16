@@ -1009,3 +1009,56 @@ fn a_repair_setting_can_be_locked() {
     assert_eq!(r.effective["repairs"]["drafts"], 1);
     assert_eq!(r.effective["repairs"]["shapeCheck"], true);
 }
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn query_reasoning_lock_protects_the_saved_policy_across_reload() {
+    use sparkles_runtime::reasoning::configure_query;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    std::fs::write(&file, "{}").unwrap();
+    let st = state(&dir.path().join("data"), Some(&file));
+    st.create("one", DbType::Persistent).unwrap();
+    st.create("two", DbType::Mem).unwrap();
+    let app = crate::router(st.clone());
+    let path = "/$/reason/one/query";
+    let policy = json!({"default": "demand", "profile": "rdfs-simple"});
+    let (status, _, _) = send(&app, req("PUT", path, Some(policy.clone()))).await;
+    assert_eq!(status, StatusCode::OK);
+    let ds = st.get("one").unwrap();
+    let revision = ds.dataset.query_config_revision();
+    let reload = |v: Value| {
+        std::fs::write(&file, v.to_string()).unwrap();
+        st.settings.reload(None)
+    };
+    reload(json!({"datasets":{"one":{"locked":["queryReasoning"]}}})).unwrap();
+    configure_query(&st, "two=rdfs").unwrap();
+    for request in [
+        req("PUT", path, Some(json!({"default":"false"}))),
+        req("DELETE", path, None),
+    ] {
+        let (status, body, _) = send(&app, request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "locked-by-config");
+    }
+    assert!(
+        configure_query(&st, "one=owl-rl")
+            .unwrap_err()
+            .to_string()
+            .contains("queryReasoning")
+    );
+    assert_eq!(ds.dataset.query_config_revision(), revision);
+    let (status, body, _) = send(&app, req("GET", path, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["default"], policy["default"]);
+    assert_eq!(body["profile"], policy["profile"]);
+    reload(json!({"defaults":{"locked":["queryReasoning"]}})).unwrap();
+    assert!(reload(json!({"defaults":{"locked":["queryReasoning.profile"]}})).is_err());
+    assert!(configure_query(&st, "two=owl-rl").is_err());
+    reload(json!({})).unwrap();
+    assert_eq!(
+        send(&app, req("DELETE", path, None)).await.0,
+        StatusCode::OK
+    );
+    assert!(ds.dataset.query_reasoning().is_none());
+}

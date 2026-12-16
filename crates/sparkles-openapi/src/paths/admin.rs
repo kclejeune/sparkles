@@ -580,11 +580,12 @@ pub(super) fn admin(p: &mut Paths) {
             .see("automatic-choice")
             .json_req("QueryReasoningSetting")
             .ok("The setting.", "QueryReasoningSetting")
-            .errors(&[400]);
+            .errors(&[400, 409]);
 
         DELETE "/$/reason/{ds}/query" => "clearQueryReasoning", "Remove the dataset's query-time reasoning setting"
             .see("automatic-choice")
-            .ok("The setting, now empty.", "QueryReasoningSetting");
+            .ok("The setting, now empty.", "QueryReasoningSetting")
+            .errors(&[409]);
 
         GET "/$/reason/{ds}/diagnostics" => "reasoningDiagnostics", "Inconsistency diagnostics"
             .doc("OWL 2 RL inconsistency checks. With justify=true, attach the first subset-minimal support to each finding under one deadline and check budget.")

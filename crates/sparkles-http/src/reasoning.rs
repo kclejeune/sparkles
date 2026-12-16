@@ -337,6 +337,19 @@ async fn set_auto(
     Ok(Json(sparkles_runtime::reasoning::status_json(st, &ds)))
 }
 
+fn write_query_setting(
+    st: &AppState,
+    ds: &Dataset,
+    setting: Option<sparkles::reasoning::QuerySetting>,
+) -> ApiResult<()> {
+    use sparkles_runtime::settings::{QUERY_REASONING, http::locked_error_of};
+    let _guard = st
+        .settings
+        .query_reasoning_write(&ds.name)
+        .ok_or_else(|| locked_error_of(QUERY_REASONING, &[String::new()], &ds.name))?;
+    Ok(ds.dataset.set_query_reasoning(setting)?)
+}
+
 /// `PUT /$/reason/{ds}/query`: the dataset's query-time reasoning setting (spec F17
 /// §2.2): the mode of a query that names none, the profile and rules that derive on
 /// demand, the input graphs, the derivation budget and whether `auto` reads a stale
@@ -358,7 +371,7 @@ pub(super) async fn reason_query_set(
         .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-setting", e.to_string()))?;
     let st2 = st.clone();
     blocking(move || {
-        ds.dataset.set_query_reasoning(Some(setting))?;
+        write_query_setting(&st2, &ds, Some(setting))?;
         Ok(Json(query_setting_json(Some(&*st2), &ds, &p)))
     })
     .await
@@ -387,9 +400,11 @@ pub(super) async fn reason_query_clear(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
-    let ds2 = ds.clone();
-    blocking(move || Ok(ds2.dataset.set_query_reasoning(None)?)).await?;
-    Ok(Json(query_setting_json(None, &ds, &p)))
+    blocking(move || {
+        write_query_setting(&st, &ds, None)?;
+        Ok(Json(query_setting_json(None, &ds, &p)))
+    })
+    .await
 }
 
 /// The query-time reasoning setting as `GET /$/reason/{ds}/query` answers it: the

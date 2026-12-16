@@ -589,10 +589,16 @@ fn parse_server(v: &Value) -> Result<ServerEntry, String> {
     Ok((out, values))
 }
 
+/// A whole-setting lock. The library owns the value in query-reasoning.json.
+pub const QUERY_REASONING: &str = "queryReasoning";
+
 /// A locked field, such as `assistant.send` (§4.1).
 fn parse_lock(s: &str) -> Result<(&'static str, Vec<String>), String> {
     let bad = || format!("locked: {s:?} is not a field such as \"assistant.send\"");
     let mut p = parse_path(s).ok_or_else(bad)?;
+    if s == QUERY_REASONING {
+        return Ok((QUERY_REASONING, Vec::new()));
+    }
     // `prefixes` locks every prefix, and `prefixes.NAME` one (spec C20 §3.3).
     // `evidence` locks every evidence setting, and `evidence.FIELD` one (spec C25).
     if p.len() == 1 && p[0] == prefixes::NAME {
@@ -958,8 +964,8 @@ pub struct Settings {
     /// shared with the stores' prefix filters ([`prefixes::filter`]), so a start keeps
     /// the handle and a reload swaps what it holds
     declared: Arc<ArcSwap<Declared>>,
-    // Order declared settings reloads with evidence administration and publication.
-    evidence_declarations: Arc<RwLock<()>>,
+    // Order reloads with evidence publication and query reasoning writes.
+    declaration_guard: Arc<RwLock<()>>,
     status: Mutex<FileStatus>,
     /// `--model-config` and its reads (§7)
     models_file: Option<PathBuf>,
@@ -1021,11 +1027,30 @@ impl Settings {
     pub fn hold_evidence_declarations(&self) -> ArcRwLockReadGuard<RawRwLock, ()> {
         // Evidence administration can hold a read guard while waiting on the store
         // lock. A publisher already holding that lock must still be able to enter.
-        self.evidence_declarations.read_arc_recursive()
+        self.declaration_guard.read_arc_recursive()
+    }
+
+    /// Hold the declaration through the library write so a concurrent reload
+    /// cannot install a lock between checking it and replacing the setting.
+    pub fn query_reasoning_write(
+        &self,
+        dataset: &str,
+    ) -> Option<ArcRwLockReadGuard<RawRwLock, ()>> {
+        let guard = self.declaration_guard.read_arc_recursive();
+        let declared = self.declared.load();
+        let locked = std::iter::once(&declared.defaults)
+            .chain(declared.datasets.get(dataset))
+            .any(|entry| {
+                entry
+                    .locked
+                    .iter()
+                    .any(|(kind, _)| *kind == QUERY_REASONING)
+            });
+        (!locked).then_some(guard)
     }
 
     fn replace_declared(&self, mut d: Arc<Declared>) {
-        let _guard = self.evidence_declarations.write();
+        let _guard = self.declaration_guard.write();
         Arc::make_mut(&mut d).index_defaults = self.declared.load().index_defaults;
         self.declared.store(d);
     }

@@ -10692,6 +10692,14 @@ setting's profile, rules and inputs, and materializes nothing, which suits a rul
 whose queries all derive on demand. It refuses `--imports fetch` and `--refresh-imports`,
 since only a materialization fetches imports and records them.
 
+The server accepts `"queryReasoning"` in the `locked` list of `serve --settings`.
+For example, `{"datasets":{"books":{"locked":["queryReasoning"]}}}` protects the
+current policy of `books`. A lock in `defaults.locked` applies to every dataset.
+The lock covers the whole setting, including an absent setting. It rejects `PUT`
+and `DELETE` with HTTP 409 and `locked-by-config`, and refuses startup writes from
+`--query-reasoning` and Fuseki configuration. Queries can still override the mode
+for a single read. The declaration supplies no policy values.
+
 ## Write-time validation
 
 A dataset can validate every write against [SHACL shapes](specs/C10-write-time-validation.md),

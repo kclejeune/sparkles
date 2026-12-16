@@ -112,8 +112,8 @@ on the UI's query page.
 dataset has a materialization, the query-time profile defaults to the materialization's
 profile and inputs, so `auto` compares like with like. A different profile is allowed,
 and then `auto` never reads the materialization (§4.1). The setting is stored in
-`reasoning.json` next to the C08 record, and `serve --query-reasoning NAME=PROFILE` sets
-it at startup. A server locks it through C19 settings like other dataset settings.
+`query-reasoning.json` next to the C08 record, and `serve --query-reasoning NAME=PROFILE`
+sets the profile at startup. C19 accepts a whole-setting lock named `queryReasoning`.
 
 ### 2.3 Responses
 
@@ -1251,9 +1251,9 @@ Hybrid Jena rules (§5.2) remain in Phase 2.
    tell the mode that derived.
 3. A materialization of unknown freshness (an older record, or one of another dataset) is
    treated as stale: it is not read unless the setting allows reading a stale one.
-4. The setting is not yet locked through C19's declared settings, whose kinds own their
-   files through the server's settings layer while the library owns this one. Roadmap
-   item 909 covers the lock.
+4. The C19 lock `queryReasoning` freezes the saved policy across server writes and
+   startup configuration. The library still owns the file. The lock leaves explicit
+   per-query overrides available.
 5. Under `auto` with a readable materialization, a pattern reads unless a backward rule
    lies in its cone, rather than by the comparison of §4.3, for the reasons and
    measurements above.
