@@ -760,6 +760,35 @@ describe('workbench downloads', () => {
     expect(run.result.rows).toEqual(answer.rows);
   });
 
+  it('flags a contradictory Sparkles-At even without commit metadata and preserves the answer', async () => {
+    stubFetch(() => native({ 'Sparkles-At': 'commit:60' }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}', { at: 'commit:59' });
+    expect(run.identityConflict).toBe(true);
+    expect(run.replay).toBeUndefined();
+    expect(run.result).toMatchObject({ ...answer, at: { selector: 'commit:60', commit: null } });
+  });
+
+  it('checks Sparkles-At against the served commit on the initial read and replay', async () => {
+    stubFetch(() => native({ ...source, 'Sparkles-At': 'commit:42' }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}');
+    expect(run.identityConflict).toBe(true);
+    stubFetch((url) =>
+      native(url.includes('at=') ? { ...source, 'Sparkles-At': 'commit:42' } : source),
+    );
+    const original = await api.queryWithReplay('ds@review', 'SELECT * {}');
+    await expect(original.replay!.download('text/csv')).rejects.toThrow('did not confirm');
+  });
+
+  it.each([
+    ['0041', 'commit:41'],
+    ['time:2026-09-30T16:03:11+02:00', 'time:2026-09-30T14:03:11.000Z'],
+  ])('accepts the canonical Sparkles-At for %s', async (at, selector) => {
+    stubFetch(() => native({ ...source, 'Sparkles-At': selector }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}', { at });
+    expect(run.identityConflict).toBeUndefined();
+    expect(run.replay?.commit).toBe('41');
+  });
+
   it('withholds replay when the branch, revision or native graph scope disagrees', async () => {
     stubFetch(() => native(source));
     for (const ds of ['ds', 'ds@other', 'ds@review']) {

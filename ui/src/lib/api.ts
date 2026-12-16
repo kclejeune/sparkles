@@ -1329,6 +1329,15 @@ export type QueryReplay = {
   compareOff: (preview: Preview, signal: AbortSignal) => Promise<SparklesResult>;
 };
 
+/** The server expands numeric selectors and renders instants in UTC to milliseconds. */
+function canonicalSelector(selector: string): string {
+  if (selector.startsWith('time:')) {
+    const ms = Date.parse(selector.slice(5));
+    if (Number.isFinite(ms)) return 'time:' + new Date(ms).toISOString();
+  }
+  return selector.replace(/^(?:commit:)?0*(\d+)$/, 'commit:$1');
+}
+
 /** Keep the actual POST body private to the run, outside the result, history and URLs. */
 export async function queryWithReplay(
   ds: string,
@@ -1343,14 +1352,15 @@ export async function queryWithReplay(
   const payload = stored ? new URLSearchParams(input.values).toString() : input;
   // A saved read must stay read-only even on older servers. Writes reject
   // every explicit at selector, including head. Keep parameter values in POST.
+  const requestedAt = opts.at || (stored ? 'head' : undefined);
   const params = queryParams({
     execution: 'eager',
     ...opts,
-    at: opts.at || (stored ? 'head' : undefined),
+    at: requestedAt,
   });
   const expected = stored ? input.digest : undefined;
   const requestedVersion = stored ? input.version : undefined;
-  const requestedCommit = /^(?:commit:)?(\d+)$/.exec(opts.at ?? '')?.[1];
+  const requestedSelector = requestedAt && canonicalSelector(requestedAt);
   const post = (
     suffix: string,
     accept: string,
@@ -1418,9 +1428,14 @@ export async function queryWithReplay(
   // evidence disqualifies the received rows from a comparison.
   const servingId = selected === MAIN ? dataset : branch;
   const servedCommit = commit == null ? result.meta.commit : Number(commit);
+  const returnedSelector = at && canonicalSelector(at.selector);
+  const selector = returnedSelector ?? requestedSelector;
   if (
     (commit != null && (!/^(0|[1-9]\d*)$/.test(commit) || !Number.isSafeInteger(servedCommit))) ||
-    (requestedCommit != null && servedCommit != null && Number(requestedCommit) !== servedCommit) ||
+    (requestedSelector && returnedSelector && requestedSelector !== returnedSelector) ||
+    (selector?.startsWith('commit:') &&
+      servedCommit != null &&
+      selector !== `commit:${servedCommit}`) ||
     (result.meta.commit != null && result.meta.commit !== servedCommit) ||
     (scope != null && result.meta.graphScope !== scope) ||
     (selected === MAIN
@@ -1453,8 +1468,10 @@ export async function queryWithReplay(
       stored ? (digest ?? undefined) : undefined,
     );
     const headers = response.headers;
+    const replayAt = headers.get('Sparkles-At');
     if (
       response.status !== 200 ||
+      (replayAt != null && canonicalSelector(replayAt) !== `commit:${commit}`) ||
       headers.get('Sparkles-Branch') !== branchName ||
       headers.get('Sparkles-Commit') !== commit ||
       headers.get('Sparkles-Dataset-Id') !== dataset ||
