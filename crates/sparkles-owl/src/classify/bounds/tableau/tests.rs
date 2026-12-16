@@ -3231,6 +3231,7 @@ fn shard_regression_step_three_polls_inside_proved_rows() {
                     &closed,
                     Some(&extras),
                     &[],
+                    &[],
                     &AtomicUsize::new(0),
                     &mut { WORK },
                     s,
@@ -3547,5 +3548,25 @@ fn a_frozen_completion_gives_independent_workers_the_same_nominal_model() {
             test(&mut a, &[c, d], &mut Vec::new(), &mut work, &mut 0, s).unwrap(),
             Some(false)
         );
+    });
+}
+
+#[test]
+fn full_roots_visit_descendants_before_ancestors_and_keep_ties_stable() {
+    let axioms = ontology("SubClassOf(:B :A) SubClassOf(:C :B) SubClassOf(:D :B)");
+    let refs: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
+    let low = Saturation::new()
+        .classify(&refs, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    scratch(|s| {
+        let rows = closure(&low, false, s).unwrap().unwrap();
+        let mut nodes = ["A", "C", "B", "D"]
+            .map(|a| low.node_of(&class(a)).unwrap() as u32)
+            .to_vec();
+        nodes.push(u32::MAX);
+        let mut ids = [0; 5];
+        order_full_roots(&mut ids, &nodes, &rows, s.limits).unwrap();
+        assert_eq!(ids, [1, 3, 2, 0, 4]);
     });
 }

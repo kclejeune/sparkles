@@ -14115,6 +14115,30 @@ fn clone_candidates<'m>(
     Ok((copy, held))
 }
 
+/// A model of a specific class can also witness its ancestors. In a
+/// small nominal problem start with the roots that have most ancestors.
+/// Parallel workers must consume the same permutation, including ties.
+fn order_full_roots(
+    ids: &mut [u32],
+    node_of: &[u32],
+    rows: &Closure,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let mut scan = TerminologyScan { limits, steps: 0 };
+    for (i, id) in ids.iter_mut().enumerate() {
+        scan.step()?;
+        *id = i as u32;
+    }
+    let key = |i: &u32| {
+        let depth = rows
+            .above
+            .get(node_of[*i as usize] as usize)
+            .map_or(0, |v| v.len());
+        (std::cmp::Reverse(depth), *i)
+    };
+    dl_rules::sort_polled_by(ids, |a, b| key(a) < key(b), &mut |_| scan.step())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn full_of(
     kb: &mut Kb,
@@ -14399,6 +14423,20 @@ fn full_of(
     // When multiple threads are available and enough classes exist, fan out Step 3 across worker
     // threads pre-warmed with the Step 1+2 harvested models.
     let total_real = kb.atoms.len();
+    let mut ids = [0u32; 256];
+    let order = if kb.has_nominals
+        && (32..=ids.len()).contains(&total_real)
+        && s.limits.charge.is_none()
+        && s.limits.dl_work.is_none()
+        && s.limits.dl_attempt_work.is_none()
+        && s.limits.deadline.is_none()
+        && s.limits.cancelled.is_none()
+    {
+        order_full_roots(&mut ids[..total_real], &node_of, rows, s.limits)?;
+        &ids[..total_real]
+    } else {
+        &[][..]
+    };
     if let Some(pool) = par
         && pool.threads > 1
         && total_real >= 32
@@ -14425,6 +14463,7 @@ fn full_of(
                 rows,
                 cap_extras,
                 seed_labels,
+                order,
                 &next_cls,
                 budget,
                 ws,
@@ -14464,7 +14503,7 @@ fn full_of(
         let (me, mine, below) = if idx == 0 {
             (None, rows.top, thing())
         } else {
-            let a = (idx - 1) as u32;
+            let a = order.get(idx - 1).copied().unwrap_or((idx - 1) as u32);
             let mine = node_of[a as usize];
             if mine == u32::MAX || mine == rows.bottom {
                 continue;
@@ -14785,6 +14824,7 @@ fn full_of_classes(
     rows: &Closure,
     cap_extras: Option<&[Option<Vec<u32>>]>,
     seed_labels: &[Box<[u32]>],
+    order: &[u32],
     next_cls: &std::sync::atomic::AtomicUsize,
     work: &mut usize,
     s: &Scratch<'_>,
@@ -14837,7 +14877,7 @@ fn full_of_classes(
         let (me, mine, below) = if idx == 0 {
             (None, rows.top, thing())
         } else {
-            let a = (idx - 1) as u32;
+            let a = order.get(idx - 1).copied().unwrap_or((idx - 1) as u32);
             let mine = node_of[a as usize];
             if mine == u32::MAX || mine == rows.bottom {
                 continue;
