@@ -84,6 +84,7 @@
 //! named type of an individual in the ontology is one in `U`, and every named class
 //! above `X` in the ontology is above the probe `X°` in `U`.
 use super::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// The prefix of the classes that the bound makes up.
@@ -2015,8 +2016,6 @@ fn strengthened(
 pub(super) type SpecializeOut = (Vec<K>, Vec<K>);
 pub(super) type RefutationTables = (Vec<(u32, u32)>, Vec<(u32, u32)>);
 type DiffInds = (Vec<(u32, u32)>, Vec<u32>);
-type CardEntry = (AllSubj, u32, Option<C>);
-type CardMap = BTreeMap<ObjectPropertyExpression, Vec<CardEntry>>;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn specialize_existentials(
@@ -3874,184 +3873,189 @@ enum AllSubj {
     Ind(u32),
 }
 
-/// Universal (`subj ⊑ ∀p.f`, including via `FunctionalObjectProperty`) and existential
-/// (`subj ⊑ ∃p.g`) constraints indexed by property `p`.
-struct PropConstraints<'m> {
-    all_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
-    ex_by_prop: BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
+type Role<'a> = &'a ObjectPropertyExpression;
+type PropMap<'a> = BTreeMap<Role<'a>, Vec<(AllSubj, Cow<'a, C>)>>;
+type CardMap<'a> = BTreeMap<Role<'a>, Vec<(AllSubj, u32, Option<Cow<'a, C>>)>>;
+
+struct PropConstraints<'a, 'm> {
+    all_by_prop: PropMap<'a>,
+    ex_by_prop: PropMap<'a>,
     held: Held<'m>,
 }
 
-impl<'m> PropConstraints<'m> {
-    fn empty(meter: &'m Meter<'m>) -> Self {
-        Self {
-            all_by_prop: BTreeMap::new(),
-            ex_by_prop: BTreeMap::new(),
-            held: Held::new(meter),
-        }
-    }
+struct CardConstraints<'a, 'm> {
+    max_by_prop: CardMap<'a>,
+    min_by_prop: CardMap<'a>,
+    functional: FxHashSet<Role<'a>>,
+    held: Held<'m>,
+}
 
-    fn push_into(
-        map: &mut BTreeMap<ObjectPropertyExpression, Vec<(AllSubj, C)>>,
-        held: &mut Held<'_>,
-        p: &ObjectPropertyExpression,
-        subj: AllSubj,
-        f: C,
-        s: &Scratch<'_>,
-    ) -> Result<(), Error> {
-        if !map.contains_key(p) {
-            let entry_bytes = (size_of::<ObjectPropertyExpression>()
-                + size_of::<Vec<(AllSubj, C)>>())
-            .saturating_mul(2)
-            .saturating_add(p.named().as_str().len());
-            held.grow(entry_bytes, s)?;
-            map.insert(p.clone(), Vec::new());
-        }
-        let ce_bytes = dl_reduce::ce_retained_bytes(&f);
-        let entry = map.get_mut(p).expect("just inserted");
-        s.grow(ce_bytes)?;
-        let old = vec_bytes(entry);
-        if let Err(e) = s.push(entry, (subj, f)) {
-            s.meter.free(ce_bytes);
-            return Err(e);
-        }
-        let new = vec_bytes(entry);
-        held.bytes = held
-            .bytes
-            .saturating_add(ce_bytes)
-            .saturating_add(new.saturating_sub(old));
-        Ok(())
-    }
-
-    fn push_all(
-        &mut self,
-        p: &ObjectPropertyExpression,
-        subj: AllSubj,
-        f: C,
-        s: &Scratch<'_>,
-    ) -> Result<(), Error> {
-        Self::push_into(&mut self.all_by_prop, &mut self.held, p, subj, f, s)
-    }
-
-    fn push_ex(
-        &mut self,
-        p: &ObjectPropertyExpression,
-        subj: AllSubj,
-        f: C,
-        s: &Scratch<'_>,
-    ) -> Result<(), Error> {
-        Self::push_into(&mut self.ex_by_prop, &mut self.held, p, subj, f, s)
+impl CardConstraints<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.max_by_prop.is_empty() && self.min_by_prop.is_empty() && self.functional.is_empty()
     }
 }
 
-/// Collects universal (`subj ⊑ ∀p.f`, including those implied by `FunctionalObjectProperty(p)`
-/// with `∃p.f`, `∃p.{b}`, or `p(a, b)`) and existential (`subj ⊑ ∃p.g`) constraints indexed by `p`.
-#[allow(clippy::too_many_arguments)]
-fn universal_constraints<'a, 'm>(
+fn push_constraint<'a, T>(
+    map: &mut BTreeMap<Role<'a>, Vec<T>>,
+    held: &mut Held<'_>,
+    p: Role<'a>,
+    item: T,
+    s: &Scratch<'_>,
+) -> Result<(), Error> {
+    if !map.contains_key(p) {
+        let bytes = dl_reduce::btree_map_bytes::<Role<'_>, Vec<T>>;
+        held.grow(bytes(map.len() + 1).saturating_sub(bytes(map.len())), s)?;
+    }
+    held.push_vec(map.entry(p).or_default(), item, s)
+}
+
+fn singleton<'a>(
+    i: &Individual,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<Cow<'a, C>, Error> {
+    held.grow(
+        dl_reduce::btree_set_bytes::<Individual>(1)
+            .saturating_add(dl_reduce::ind_retained_bytes(i)),
+        s,
+    )?;
+    Ok(Cow::Owned(C::ObjectOneOf(
+        [i.clone()].into_iter().collect(),
+    )))
+}
+
+/// Preserve the reverse depth-first order and the 64-expression limit of
+/// the two collectors. A wide intersection needs no temporary vector.
+fn visit_restrictions<'a>(
+    rhs: &'a C,
+    left: &mut usize,
+    visit: &mut impl FnMut(&'a C) -> Result<(), Error>,
+) -> Result<(), Error> {
+    *left -= 1;
+    if let C::ObjectIntersectionOf(cs) = rhs {
+        for c in cs.iter().rev() {
+            if *left == 0 {
+                break;
+            }
+            visit_restrictions(c, left, visit)?;
+        }
+    } else {
+        visit(rhs)?;
+    }
+    Ok(())
+}
+
+fn upper_role(c: &C) -> Option<Role<'_>> {
+    match c {
+        C::ObjectMaxCardinality(_, p, _) | C::ObjectExactCardinality(_, p, _) => Some(p),
+        C::ObjectComplementOf(inner) => match inner.as_ref() {
+            C::ObjectSomeValuesFrom(p, _) => Some(p),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Only properties with an upper constraint can consume lower constraints.
+/// Discover those properties first, including maxima tested by the clauses.
+/// The lemma pass needs class subjects only. The refutation pass also indexes
+/// individuals. Both still use the full individual dictionary to read fillers.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn constraints<'a, 'm>(
     axioms: &[&'a K],
     beside: &'a [K],
-    horn: &'a [K],
+    clauses: &'a Clauses,
     triggers: &[&'a K],
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
+    need_props: bool,
+    need_cards: bool,
     s: &Scratch<'m>,
-) -> Result<Option<PropConstraints<'m>>, Error> {
-    let mut functional: BTreeSet<&ObjectPropertyExpression> = BTreeSet::new();
-    let mut func_held = Held::new(s.meter);
-    for &ax in axioms.iter().chain(triggers.iter()) {
+) -> Result<Option<(PropConstraints<'a, 'm>, CardConstraints<'a, 'm>)>, Error> {
+    let mut props = PropConstraints {
+        all_by_prop: BTreeMap::new(),
+        ex_by_prop: BTreeMap::new(),
+        held: Held::new(s.meter),
+    };
+    let mut cards = CardConstraints {
+        max_by_prop: BTreeMap::new(),
+        min_by_prop: BTreeMap::new(),
+        functional: FxHashSet::default(),
+        held: Held::new(s.meter),
+    };
+    if !need_props && !need_cards {
+        return Ok(Some((props, cards)));
+    }
+    let mut wanted = FxHashSet::default();
+    let mut held = Held::new(s.meter);
+    let inputs = || {
+        axioms
+            .iter()
+            .copied()
+            .chain(beside)
+            .chain(&clauses.horn)
+            .chain(triggers.iter().copied())
+    };
+    let role = |c: &'a C| match c {
+        C::ObjectAllValuesFrom(p, _) if need_props => Some(p),
+        _ => upper_role(c),
+    };
+    let mut insert = |p: Option<Role<'a>>| -> Result<(), Error> {
+        if let Some(p) = p {
+            held.insert_set(&mut wanted, p, s)?;
+        }
+        Ok(())
+    };
+    for right in &clauses.rights {
+        for d in right {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if let C::ObjectIntersectionOf(cs) = d {
+                for c in cs {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    insert(role(c))?;
+                }
+            } else {
+                insert(role(d))?;
+            }
+        }
+    }
+    for ax in inputs() {
         if !s.spend(1)? {
             return Ok(None);
         }
-        if let K::FunctionalObjectProperty(p) = ax
-            && functional.insert(p)
-        {
-            func_held.grow(size_of::<&ObjectPropertyExpression>().saturating_mul(2), s)?;
+        match ax {
+            K::FunctionalObjectProperty(p) => {
+                cards.held.insert_set(&mut cards.functional, p, s)?;
+            }
+            K::ObjectPropertyRange(p, _) if need_props => {
+                insert(Some(p))?;
+            }
+            K::SubClassOf(C::Class(_), r) => {
+                visit_restrictions(r, &mut 64, &mut |c| insert(role(c)))?
+            }
+            K::ClassAssertion(r, Individual::Named(_)) if !individuals.is_empty() => {
+                visit_restrictions(r, &mut 64, &mut |c| insert(role(c)))?;
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    visit_restrictions(c, &mut 64, &mut |c| insert(role(c)))?;
+                }
+            }
+            _ => {}
         }
     }
-    let mut props = PropConstraints::empty(s.meter);
-    let add_all = |props: &mut PropConstraints<'m>,
-                   subj: AllSubj,
-                   p: &ObjectPropertyExpression,
-                   f: C|
-     -> Result<bool, Error> {
-        if !s.spend(1)? {
-            return Ok(false);
-        }
-        props.push_all(p, subj, f, s)?;
-        Ok(true)
-    };
-    let add_ex = |props: &mut PropConstraints<'m>,
-                  subj: AllSubj,
-                  p: &ObjectPropertyExpression,
-                  f: C|
-     -> Result<bool, Error> {
-        if !s.spend(1)? {
-            return Ok(false);
-        }
-        props.push_ex(p, subj, f, s)?;
-        Ok(true)
-    };
-    let visit_rhs = |props: &mut PropConstraints<'m>,
-                     subj: AllSubj,
-                     rhs: &C|
-     -> Result<bool, Error> {
-        let mut stack = vec![rhs];
-        let mut steps = 0usize;
-        while let Some(e) = stack.pop() {
-            steps += 1;
-            if steps > 64 {
-                break;
-            }
-            match e {
-                C::ObjectIntersectionOf(cs) => {
-                    for c in cs {
-                        stack.push(c);
-                    }
-                }
-                C::ObjectAllValuesFrom(p, f) => {
-                    if !add_all(props, subj, p, (**f).clone())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectMaxCardinality(0, p, None) => {
-                    if !add_all(props, subj, p, nothing())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectSomeValuesFrom(p, f) => {
-                    if !is(f, crate::vocab::OWL_THING) && !add_ex(props, subj, p, (**f).clone())? {
-                        return Ok(false);
-                    }
-                    if functional.contains(p) && !add_all(props, subj, p, (**f).clone())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectMinCardinality(m, p, Some(f))
-                | C::ObjectExactCardinality(m, p, Some(f))
-                    if *m >= 1 =>
-                {
-                    if !is(f, crate::vocab::OWL_THING) && !add_ex(props, subj, p, (**f).clone())? {
-                        return Ok(false);
-                    }
-                    if functional.contains(p) && !add_all(props, subj, p, (**f).clone())? {
-                        return Ok(false);
-                    }
-                }
-                C::ObjectHasValue(p, i) => {
-                    let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
-                    if !add_ex(props, subj, p, filler.clone())? {
-                        return Ok(false);
-                    }
-                    if functional.contains(p) && !add_all(props, subj, p, filler)? {
-                        return Ok(false);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(true)
-    };
+    if wanted.is_empty() && cards.functional.is_empty() {
+        return Ok(Some((props, cards)));
+    }
     let names = NodeNames::new(tax, s)?;
     let node_of = |k: &Class| {
         names
@@ -4059,23 +4063,140 @@ fn universal_constraints<'a, 'm>(
             .map(|n| n as u32)
             .filter(|&n| n != rows.top && n != rows.bottom)
     };
-    for ax in axioms
-        .iter()
-        .copied()
-        .chain(beside.iter())
-        .chain(horn.iter())
-        .chain(triggers.iter().copied())
-    {
+    let relevant = |p: Role<'_>| wanted.contains(p) || cards.functional.contains(p);
+    for ax in inputs() {
         if !s.spend(1)? {
             return Ok(None);
         }
-        match ax {
-            K::ObjectPropertyRange(p, r) => {
-                if !is(r, crate::vocab::OWL_THING)
-                    && !add_all(&mut props, AllSubj::Node(rows.top), p, r.clone())?
-                {
-                    return Ok(None);
+        let mut visit_rhs = |subj: AllSubj, rhs: &'a C| {
+            let global = matches!(subj, AllSubj::Node(n) if n == rows.top);
+            visit_restrictions(rhs, &mut 64, &mut |c| {
+                if !global {
+                    let max = match c {
+                        C::ObjectMaxCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f) => {
+                            Some((p, *n, f.as_deref()))
+                        }
+                        C::ObjectComplementOf(inner) => match inner.as_ref() {
+                            C::ObjectSomeValuesFrom(p, f) => Some((p, 0, Some(f.as_ref()))),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((p, n, f)) = max {
+                        push_constraint(
+                            &mut cards.max_by_prop,
+                            &mut cards.held,
+                            p,
+                            (subj, n, f.map(Cow::Borrowed)),
+                            s,
+                        )?;
+                    }
                 }
+                match c {
+                    C::ObjectAllValuesFrom(p, f) if need_props => push_constraint(
+                        &mut props.all_by_prop,
+                        &mut props.held,
+                        p,
+                        (subj, Cow::Borrowed(f.as_ref())),
+                        s,
+                    )?,
+                    C::ObjectMaxCardinality(0, p, None) if need_props => {
+                        props.held.grow(crate::vocab::OWL_NOTHING.len(), s)?;
+                        push_constraint(
+                            &mut props.all_by_prop,
+                            &mut props.held,
+                            p,
+                            (subj, Cow::Owned(nothing())),
+                            s,
+                        )?;
+                    }
+                    _ => {}
+                }
+                let (p, n, f) = match c {
+                    C::ObjectMinCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f)
+                        if *n >= 1 =>
+                    {
+                        (p, *n, f.as_deref())
+                    }
+                    C::ObjectSomeValuesFrom(p, f) => (p, 1, Some(f.as_ref())),
+                    C::ObjectHasValue(p, i) if relevant(p) => {
+                        if !global {
+                            let f = singleton(i, &mut cards.held, s)?;
+                            push_constraint(
+                                &mut cards.min_by_prop,
+                                &mut cards.held,
+                                p,
+                                (subj, 1, Some(f)),
+                                s,
+                            )?;
+                        }
+                        if need_props {
+                            let f = singleton(i, &mut props.held, s)?;
+                            push_constraint(
+                                &mut props.ex_by_prop,
+                                &mut props.held,
+                                p,
+                                (subj, f),
+                                s,
+                            )?;
+                            if cards.functional.contains(p) {
+                                let f = singleton(i, &mut props.held, s)?;
+                                push_constraint(
+                                    &mut props.all_by_prop,
+                                    &mut props.held,
+                                    p,
+                                    (subj, f),
+                                    s,
+                                )?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                };
+                if relevant(p) {
+                    if !global {
+                        push_constraint(
+                            &mut cards.min_by_prop,
+                            &mut cards.held,
+                            p,
+                            (subj, n, f.map(Cow::Borrowed)),
+                            s,
+                        )?;
+                    }
+                    if need_props && let Some(f) = f {
+                        if !is(f, crate::vocab::OWL_THING) {
+                            push_constraint(
+                                &mut props.ex_by_prop,
+                                &mut props.held,
+                                p,
+                                (subj, Cow::Borrowed(f)),
+                                s,
+                            )?;
+                        }
+                        if cards.functional.contains(p) {
+                            push_constraint(
+                                &mut props.all_by_prop,
+                                &mut props.held,
+                                p,
+                                (subj, Cow::Borrowed(f)),
+                                s,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        match ax {
+            K::ObjectPropertyRange(p, r) if need_props && !is(r, crate::vocab::OWL_THING) => {
+                push_constraint(
+                    &mut props.all_by_prop,
+                    &mut props.held,
+                    p,
+                    (AllSubj::Node(rows.top), Cow::Borrowed(r)),
+                    s,
+                )?;
             }
             K::SubClassOf(C::Class(k), r) => {
                 let subj = if k.as_str() == crate::vocab::OWL_THING {
@@ -4083,10 +4204,8 @@ fn universal_constraints<'a, 'm>(
                 } else {
                     node_of(k)
                 };
-                if let Some(n) = subj
-                    && !visit_rhs(&mut props, AllSubj::Node(n), r)?
-                {
-                    return Ok(None);
+                if let Some(n) = subj {
+                    visit_rhs(AllSubj::Node(n), r)?;
                 }
             }
             K::EquivalentClasses(cs) => {
@@ -4095,47 +4214,62 @@ fn universal_constraints<'a, 'm>(
                         && let Some(n) = node_of(k)
                     {
                         for other in cs {
-                            if !std::ptr::eq(c, other)
-                                && !visit_rhs(&mut props, AllSubj::Node(n), other)?
-                            {
+                            if !s.spend(1)? {
                                 return Ok(None);
+                            }
+                            if !std::ptr::eq(c, other) {
+                                visit_rhs(AllSubj::Node(n), other)?;
                             }
                         }
                     }
                 }
             }
             K::ClassAssertion(r, Individual::Named(name)) => {
-                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
-                    && !visit_rhs(&mut props, AllSubj::Ind(idx as u32), r)?
-                {
-                    return Ok(None);
+                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str())) {
+                    visit_rhs(AllSubj::Ind(idx as u32), r)?;
                 }
             }
-            K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
+            K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_))
+                if relevant(p) =>
+            {
                 if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
-                    let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
-                    if !add_ex(&mut props, AllSubj::Ind(idx as u32), p, filler.clone())? {
-                        return Ok(None);
-                    }
-                    if functional.contains(p)
-                        && !add_all(&mut props, AllSubj::Ind(idx as u32), p, filler)?
-                    {
-                        return Ok(None);
+                    let subj = AllSubj::Ind(idx as u32);
+                    let f = singleton(b, &mut cards.held, s)?;
+                    push_constraint(
+                        &mut cards.min_by_prop,
+                        &mut cards.held,
+                        p,
+                        (subj, 1, Some(f)),
+                        s,
+                    )?;
+                    if need_props {
+                        let f = singleton(b, &mut props.held, s)?;
+                        push_constraint(&mut props.ex_by_prop, &mut props.held, p, (subj, f), s)?;
+                        if cards.functional.contains(p) {
+                            let f = singleton(b, &mut props.held, s)?;
+                            push_constraint(
+                                &mut props.all_by_prop,
+                                &mut props.held,
+                                p,
+                                (subj, f),
+                                s,
+                            )?;
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    Ok(Some(props))
+    Ok(Some((props, cards)))
 }
 
 /// Extends `all_by_prop` with universal constraints implied by local functionality: if a
 /// subject has `≤1 p.⊤` (directly or via a superclass/type in `rows`/`types`) and `∃p.G`,
 /// then `O ⊨ subj ⊑ ∀p.G`.
-fn add_local_functional_universals(
-    props: &mut PropConstraints<'_>,
-    cards: &CardConstraints<'_>,
+fn add_local_functional_universals<'a>(
+    props: &mut PropConstraints<'a, '_>,
+    cards: &CardConstraints<'a, '_>,
     rows: &Closure,
     types: &[u64],
     s: &Scratch<'_>,
@@ -4143,8 +4277,7 @@ fn add_local_functional_universals(
     if cards.max_by_prop.is_empty() || props.ex_by_prop.is_empty() {
         return Ok(true);
     }
-    let mut scratch_held = Held::new(s.meter);
-    let mut to_add: Vec<(ObjectPropertyExpression, AllSubj, C)> = Vec::new();
+
     for (p, maxs) in &cards.max_by_prop {
         let Some(exs) = props.ex_by_prop.get(p) else {
             continue;
@@ -4191,18 +4324,18 @@ fn add_local_functional_universals(
                 }
             };
             if is_func {
-                let extra = p
-                    .named()
-                    .as_str()
-                    .len()
-                    .saturating_add(dl_reduce::ce_retained_bytes(g));
-                scratch_held.grow(extra, s)?;
-                scratch_held.push_vec(&mut to_add, (p.clone(), *subj, g.clone()), s)?;
+                if let Cow::Owned(f) = g {
+                    props.held.grow(dl_reduce::ce_retained_bytes(f), s)?;
+                }
+                push_constraint(
+                    &mut props.all_by_prop,
+                    &mut props.held,
+                    p,
+                    (*subj, g.clone()),
+                    s,
+                )?;
             }
         }
-    }
-    for (p, subj, g) in to_add {
-        props.push_all(&p, subj, g, s)?;
     }
     Ok(true)
 }
@@ -4213,8 +4346,8 @@ fn add_local_functional_universals(
 /// `m > n` and `G ⊑ F`.
 #[allow(clippy::too_many_arguments)]
 fn derive_prop_disjointness(
-    props: &PropConstraints<'_>,
-    cards: &CardConstraints<'_>,
+    props: &PropConstraints<'_, '_>,
+    cards: &CardConstraints<'_, '_>,
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
@@ -4310,7 +4443,7 @@ fn derive_prop_disjointness(
                     }
                     match (*sa, *sb) {
                         (AllSubj::Node(na), AllSubj::Node(nb)) => {
-                            if na != nb && opt_implies(g.as_ref(), f.as_ref()) {
+                            if na != nb && opt_implies(g.as_deref(), f.as_deref()) {
                                 s.push(&mut added, (na, nb))?;
                                 s.push(&mut added, (nb, na))?;
                             }
@@ -4318,7 +4451,7 @@ fn derive_prop_disjointness(
                         (AllSubj::Ind(ia), AllSubj::Node(nb))
                         | (AllSubj::Node(nb), AllSubj::Ind(ia)) => {
                             if let Some(id) = ind_disj.as_deref_mut()
-                                && opt_implies(g.as_ref(), f.as_ref())
+                                && opt_implies(g.as_deref(), f.as_deref())
                             {
                                 s.push(id, (nb, ia))?;
                             }
@@ -4341,65 +4474,6 @@ fn derive_prop_disjointness(
         id.dedup();
     }
     Ok(true)
-}
-
-/// Cardinality constraints collected per object property from the ontology.
-struct CardConstraints<'m> {
-    /// `subj ⊑ ≤n p.f` (`None` filler means `owl:Thing`).
-    max_by_prop: CardMap,
-    /// `subj ⊑ ≥m p.g` (`None` filler means `owl:Thing`).
-    min_by_prop: CardMap,
-    /// Object properties declared `FunctionalObjectProperty(p)` (`⊤ ⊑ ≤1 p.⊤`).
-    functional: BTreeSet<ObjectPropertyExpression>,
-    held: Held<'m>,
-}
-
-impl<'m> CardConstraints<'m> {
-    fn empty(meter: &'m Meter<'m>) -> Self {
-        Self {
-            max_by_prop: BTreeMap::new(),
-            min_by_prop: BTreeMap::new(),
-            functional: BTreeSet::new(),
-            held: Held::new(meter),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.max_by_prop.is_empty() && self.min_by_prop.is_empty() && self.functional.is_empty()
-    }
-
-    fn push_into(
-        map: &mut CardMap,
-        held: &mut Held<'_>,
-        p: &ObjectPropertyExpression,
-        subj: AllSubj,
-        n: u32,
-        f: Option<C>,
-        s: &Scratch<'_>,
-    ) -> Result<(), Error> {
-        if !map.contains_key(p) {
-            let entry_bytes = (size_of::<ObjectPropertyExpression>()
-                + size_of::<Vec<(AllSubj, u32, Option<C>)>>())
-            .saturating_mul(2)
-            .saturating_add(p.named().as_str().len());
-            held.grow(entry_bytes, s)?;
-            map.insert(p.clone(), Vec::new());
-        }
-        let ce_bytes = f.as_ref().map_or(0, dl_reduce::ce_retained_bytes);
-        let entry = map.get_mut(p).expect("just inserted");
-        s.grow(ce_bytes)?;
-        let old = vec_bytes(entry);
-        if let Err(e) = s.push(entry, (subj, n, f)) {
-            s.meter.free(ce_bytes);
-            return Err(e);
-        }
-        let new = vec_bytes(entry);
-        held.bytes = held
-            .bytes
-            .saturating_add(ce_bytes)
-            .saturating_add(new.saturating_sub(old));
-        Ok(())
-    }
 }
 
 /// Checks whether a disjunct expression (or one of its conjuncts) contains an existential
@@ -4437,173 +4511,6 @@ fn disjunct_needs_prop_constraints(e: &C) -> (bool, bool) {
     (has_exist, has_card)
 }
 
-/// Collects cardinality constraints `subj ⊑ ≤n p.f`, `subj ⊑ ≥m p.g`, and
-/// `FunctionalObjectProperty(p)` from `axioms`, `beside`, `horn`, and `triggers`.
-#[allow(clippy::too_many_arguments)]
-fn cardinality_constraints<'a, 'm>(
-    axioms: &[&'a K],
-    beside: &'a [K],
-    horn: &'a [K],
-    triggers: &[&'a K],
-    tax: &Taxonomy,
-    rows: &Closure,
-    individuals: &[&NamedIndividual],
-    s: &Scratch<'m>,
-) -> Result<Option<CardConstraints<'m>>, Error> {
-    let mut out = CardConstraints::empty(s.meter);
-    let add_max = |out: &mut CardConstraints<'m>,
-                   subj: AllSubj,
-                   p: &ObjectPropertyExpression,
-                   n: u32,
-                   f: Option<C>|
-     -> Result<bool, Error> {
-        if !s.spend(1)? {
-            return Ok(false);
-        }
-        CardConstraints::push_into(&mut out.max_by_prop, &mut out.held, p, subj, n, f, s)?;
-        Ok(true)
-    };
-    let add_min = |out: &mut CardConstraints<'m>,
-                   subj: AllSubj,
-                   p: &ObjectPropertyExpression,
-                   n: u32,
-                   f: Option<C>|
-     -> Result<bool, Error> {
-        if !s.spend(1)? {
-            return Ok(false);
-        }
-        CardConstraints::push_into(&mut out.min_by_prop, &mut out.held, p, subj, n, f, s)?;
-        Ok(true)
-    };
-    let visit_rhs =
-        |out: &mut CardConstraints<'m>, subj: AllSubj, rhs: &C| -> Result<bool, Error> {
-            let mut stack = vec![rhs];
-            let mut steps = 0usize;
-            while let Some(e) = stack.pop() {
-                steps += 1;
-                if steps > 64 {
-                    break;
-                }
-                match e {
-                    C::ObjectIntersectionOf(cs) => {
-                        for c in cs {
-                            stack.push(c);
-                        }
-                    }
-                    C::ObjectMaxCardinality(n, p, f) => {
-                        if !add_max(out, subj, p, *n, f.as_deref().cloned())? {
-                            return Ok(false);
-                        }
-                    }
-                    C::ObjectMinCardinality(m, p, g) if *m >= 1 => {
-                        if !add_min(out, subj, p, *m, g.as_deref().cloned())? {
-                            return Ok(false);
-                        }
-                    }
-                    C::ObjectExactCardinality(k, p, fg) => {
-                        let fg = fg.as_deref().cloned();
-                        if !add_max(out, subj, p, *k, fg.clone())? {
-                            return Ok(false);
-                        }
-                        if *k >= 1 && !add_min(out, subj, p, *k, fg)? {
-                            return Ok(false);
-                        }
-                    }
-                    C::ObjectSomeValuesFrom(p, g) => {
-                        if !add_min(out, subj, p, 1, Some((**g).clone()))? {
-                            return Ok(false);
-                        }
-                    }
-                    C::ObjectHasValue(p, i) => {
-                        let filler = C::ObjectOneOf([i.clone()].into_iter().collect());
-                        if !add_min(out, subj, p, 1, Some(filler))? {
-                            return Ok(false);
-                        }
-                    }
-                    C::ObjectComplementOf(inner) => {
-                        if let C::ObjectSomeValuesFrom(p, f) = inner.as_ref()
-                            && !add_max(out, subj, p, 0, Some((**f).clone()))?
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(true)
-        };
-    let names = NodeNames::new(tax, s)?;
-    let node_of = |k: &Class| {
-        names
-            .node_of(k)
-            .map(|n| n as u32)
-            .filter(|&n| n != rows.top && n != rows.bottom)
-    };
-    for ax in axioms
-        .iter()
-        .copied()
-        .chain(beside.iter())
-        .chain(horn.iter())
-        .chain(triggers.iter().copied())
-    {
-        if !s.spend(1)? {
-            return Ok(None);
-        }
-        match ax {
-            K::FunctionalObjectProperty(p) => {
-                if !out.functional.contains(p) {
-                    out.held.grow(
-                        size_of::<ObjectPropertyExpression>()
-                            .saturating_mul(2)
-                            .saturating_add(p.named().as_str().len()),
-                        s,
-                    )?;
-                    out.functional.insert(p.clone());
-                }
-            }
-            K::SubClassOf(C::Class(k), r) => {
-                if let Some(n) = node_of(k)
-                    && !visit_rhs(&mut out, AllSubj::Node(n), r)?
-                {
-                    return Ok(None);
-                }
-            }
-            K::EquivalentClasses(cs) => {
-                for c in cs {
-                    if let C::Class(k) = c
-                        && let Some(n) = node_of(k)
-                    {
-                        for other in cs {
-                            if !std::ptr::eq(c, other)
-                                && !visit_rhs(&mut out, AllSubj::Node(n), other)?
-                            {
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
-            }
-            K::ClassAssertion(r, Individual::Named(name)) => {
-                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(name.as_str()))
-                    && !visit_rhs(&mut out, AllSubj::Ind(idx as u32), r)?
-                {
-                    return Ok(None);
-                }
-            }
-            K::ObjectPropertyAssertion(p, Individual::Named(a), b @ Individual::Named(_)) => {
-                if let Ok(idx) = individuals.binary_search_by(|x| x.as_str().cmp(a.as_str())) {
-                    let filler = C::ObjectOneOf([b.clone()].into_iter().collect());
-                    if !add_min(&mut out, AllSubj::Ind(idx as u32), p, 1, Some(filler))? {
-                        return Ok(None);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(Some(out))
-}
-
 /// Checks whether a disjunct `k` contradicts `cards` (cardinality constraints) and appends
 /// refuting subjects to `out` (class nodes, including `rows.top` for global refutation by
 /// `FunctionalObjectProperty`) and `ind_out` (when `Some`). `false` past the work bound.
@@ -4611,7 +4518,7 @@ fn cardinality_constraints<'a, 'm>(
 fn refute_cardinality(
     k: &C,
     tag: u32,
-    cards: &CardConstraints<'_>,
+    cards: &CardConstraints<'_, '_>,
     tax: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
@@ -4655,7 +4562,7 @@ fn refute_cardinality(
                 if !s.spend(1)? {
                     return Ok(false);
                 }
-                if opt_implies(g, f.as_ref()) {
+                if opt_implies(g, f.as_deref()) {
                     match *subj {
                         AllSubj::Node(node) => s.push(out, (node, tag))?,
                         AllSubj::Ind(idx) => {
@@ -4683,7 +4590,7 @@ fn refute_cardinality(
                 if !s.spend(1)? {
                     return Ok(false);
                 }
-                if opt_implies(g.as_ref(), f) {
+                if opt_implies(g.as_deref(), f) {
                     match *subj {
                         AllSubj::Node(node) => s.push(out, (node, tag))?,
                         AllSubj::Ind(idx) => {
@@ -4764,41 +4671,20 @@ pub(super) fn refutations<'a>(
     }
     let need_props = has_exist_disjunct
         || (has_multi_right && (!diff.is_empty() || (!pairs.is_empty() && axioms.len() <= 20_000)));
-    let mut props = if need_props {
-        let Some(m) = universal_constraints(
-            axioms,
-            beside,
-            &clauses.horn,
-            triggers,
-            tax,
-            rows,
-            individuals,
-            s,
-        )?
-        else {
-            return Ok(None);
-        };
-        m
-    } else {
-        PropConstraints::empty(s.meter)
-    };
-    let cards = if has_card_disjunct || need_props {
-        let Some(c) = cardinality_constraints(
-            axioms,
-            beside,
-            &clauses.horn,
-            triggers,
-            tax,
-            rows,
-            individuals,
-            s,
-        )?
-        else {
-            return Ok(None);
-        };
-        c
-    } else {
-        CardConstraints::empty(s.meter)
+    let Some((mut props, cards)) = constraints(
+        axioms,
+        beside,
+        clauses,
+        triggers,
+        tax,
+        rows,
+        individuals,
+        need_props,
+        has_card_disjunct,
+        s,
+    )?
+    else {
+        return Ok(None);
     };
     if !add_local_functional_universals(&mut props, &cards, rows, types, s)? {
         return Ok(None);
@@ -5227,41 +5113,20 @@ pub(super) fn lemmas<'a, 'm>(
     let need_props = has_exist_disjunct
         || (has_multi_right
             && (!diff.is_empty() || (!pairs.vec.is_empty() && axioms.len() <= 20_000)));
-    let mut props = if need_props {
-        let Some(m) = universal_constraints(
-            axioms,
-            &[],
-            &clauses.horn,
-            triggers,
-            tax,
-            rows,
-            common.names,
-            s,
-        )?
-        else {
-            return Ok(None);
-        };
-        m
-    } else {
-        PropConstraints::empty(s.meter)
-    };
-    let cards = if has_card_disjunct || need_props {
-        let Some(c) = cardinality_constraints(
-            axioms,
-            &[],
-            &clauses.horn,
-            triggers,
-            tax,
-            rows,
-            common.names,
-            s,
-        )?
-        else {
-            return Ok(None);
-        };
-        c
-    } else {
-        CardConstraints::empty(s.meter)
+    let Some((mut props, cards)) = constraints(
+        axioms,
+        &[],
+        clauses,
+        triggers,
+        tax,
+        rows,
+        &[],
+        need_props,
+        has_card_disjunct,
+        s,
+    )?
+    else {
+        return Ok(None);
     };
     if !add_local_functional_universals(&mut props, &cards, rows, common.types, s)? {
         return Ok(None);
@@ -7519,5 +7384,65 @@ fn assigned_guard_deduplication_preserves_taxonomy_and_realization() {
         assert!(got.complete);
         assert_eq!(got.taxonomy.nodes(), reference.taxonomy.nodes());
         assert_eq!(sat.realization(), orig.realization());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_constraint_indexes_borrow_fillers_and_filter_subjects_and_roles() {
+    let doc = tests::ontology(
+        "
+        SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+        SubClassOf(:C ObjectAllValuesFrom(:r :D))
+        SubClassOf(:A ObjectSomeValuesFrom(:unused :B))
+        ClassAssertion(ObjectSomeValuesFrom(:r :B) :i)
+        SubClassOf(:A ObjectHasValue(:f :i))
+        FunctionalObjectProperty(:f)
+        SubClassOf(:A ObjectExactCardinality(2 :s :B))",
+    );
+    let mut input: Vec<_> = doc.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let tax = tests::classify(&input, &limits).0.taxonomy;
+    input.extend([&doc[3].kind; 5000]);
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let clauses = Clauses::default();
+    let mark = meter.mark();
+    let role = |name: &str| {
+        ObjectPropertyExpression::Property(ObjectProperty::new(format!("urn:bounds:{name}")))
+    };
+    let i = NamedIndividual::new("urn:bounds:i");
+    for (subjects, count) in [(&[][..], 1), (&[&i][..], 5002)] {
+        let (props, cards) = constraints(
+            &input,
+            &[],
+            &clauses,
+            &[],
+            &tax,
+            &rows,
+            subjects,
+            true,
+            true,
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(props.ex_by_prop[&role("r")].len(), count);
+        assert!(matches!(
+            props.ex_by_prop[&role("r")][0].1,
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(props.all_by_prop[&role("f")][0].1, Cow::Owned(_)));
+        assert!(!props.ex_by_prop.contains_key(&role("unused")));
+        assert!(!cards.min_by_prop.contains_key(&role("unused")));
+        assert_eq!(cards.max_by_prop[&role("s")][0].1, 2);
+        assert_eq!(cards.min_by_prop[&role("s")][0].1, 2);
+        drop((props, cards));
+        assert_eq!(meter.mark(), mark);
     }
 }
