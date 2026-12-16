@@ -1320,6 +1320,12 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The reasoning handle exposes the F17 policy through `querySetting()` and
+`setQuerySetting()`. Explicit `includeInferred: false` disables the materialized
+overlay and RDFS on read. Eager and cursor reads, prepared queries, stored queries
+and Explain resolve the current policy at execution and use the requested snapshot.
+A write transaction derives automatic answers from its private view.
+
 The workspace now builds `@sparkles-rdf/common`, `@sparkles-rdf/engine` and
 `@sparkles-rdf/client`. The engine uses a separate Node-API Cargo workspace and
 keeps JavaScript handles local to their environment. Rust-only persistent store

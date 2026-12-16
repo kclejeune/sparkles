@@ -10,6 +10,8 @@ mod admin;
 mod backups;
 mod catalog;
 mod environment;
+#[path = "../../sparkles-py/src/inference.rs"]
+mod inference;
 mod input;
 mod prepared;
 mod progress;
@@ -308,11 +310,64 @@ fn query_options(v: &Value, flag: Arc<AtomicBool>) -> sparkles::Result<QueryOpti
             }
         }
     }
-    if v["includeInferred"].as_bool() == Some(true) {
-        o.default_graph_extra
-            .push(sparkles::reasoning::INFERRED_GRAPH.into());
-    }
     Ok(o)
+}
+
+/// Apply the view after resolving defaults, so an explicit false cannot be
+/// undone when a dataset or transaction fills in missing query options.
+fn read_options(
+    ds: &Dataset,
+    v: &Value,
+    flag: Arc<AtomicBool>,
+    write_view: bool,
+) -> sparkles::Result<QueryOptions> {
+    let mut opts = query_options(v, flag)?;
+    let include = v
+        .get("includeInferred")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| EngineError::invalid("includeInferred must be boolean"))
+        })
+        .transpose()?;
+    let mut policy = inference::Overrides::default();
+    policy.inherit_materialized = true;
+    if write_view {
+        if v.get("at").is_some() {
+            return Err(EngineError::invalid(
+                "a transaction cannot read a historical snapshot",
+            ));
+        }
+        policy.apply_write(ds, include, &mut opts)?;
+    } else {
+        policy.apply(ds, include, &mut opts)?;
+    }
+    Ok(opts)
+}
+
+fn query_snapshot(
+    ds: &Dataset,
+    v: &Value,
+    opts: &QueryOptions,
+) -> sparkles::Result<Arc<sparkles::store::Snapshot>> {
+    let Some(at) = v["at"].as_str() else {
+        return Ok(ds.snapshot());
+    };
+    let history = sparkles::history::HistoryOptions {
+        cancel: opts.cancel.clone(),
+        deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
+    };
+    Ok(ds.store().snapshot_at(&at.parse()?, &history)?.0)
+}
+
+fn eager_query(
+    ds: &Dataset,
+    text: &str,
+    v: &Value,
+    flag: Arc<AtomicBool>,
+) -> sparkles::Result<QueryResult> {
+    let opts = read_options(ds, v, flag, false)?;
+    sparkles::sparql::query(query_snapshot(ds, v, &opts)?, text, &opts)
 }
 /// How a query with options `v` runs, by the one execution policy. The default is
 /// automatic execution, and a write transaction (`in_transaction`) has no cursors.
@@ -343,7 +398,17 @@ fn open_query_cursor(
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<sparkles::sparql::QueryExecution> {
-    let opts = query_options(v, flag)?;
+    let opts = read_options(ds, v, flag, false)?;
+    open_cursor_with(ds, text, v, &opts, mode)
+}
+
+fn open_cursor_with(
+    ds: &Dataset,
+    text: &str,
+    v: &Value,
+    opts: &QueryOptions,
+    mode: sparkles::sparql::ExecutionMode,
+) -> sparkles::Result<sparkles::sparql::QueryExecution> {
     let cursor_opts = sparkles::sparql::CursorOptions {
         batch_rows: v["batchSize"]
             .as_u64()
@@ -361,22 +426,7 @@ fn open_query_cursor(
             sparkles::sparql::FallbackPolicy::AllowMaterialization
         },
     };
-    if let Some(at) = v["at"].as_str() {
-        let history = sparkles::history::HistoryOptions {
-            cancel: opts.cancel.clone(),
-            deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
-        };
-        let snapshot = ds.store().snapshot_at(&at.parse()?, &history)?.0;
-        sparkles::sparql::query_execution(
-            snapshot,
-            text,
-            &ds.with_query_defaults(&opts),
-            &cursor_opts,
-            mode,
-        )
-    } else {
-        ds.query_execution_with(text, &opts, &cursor_opts, mode)
-    }
+    sparkles::sparql::query_execution(query_snapshot(ds, v, opts)?, text, opts, &cursor_opts, mode)
 }
 fn normalize_store_options(mut v: Value) -> Value {
     let defaults = sparkles::store::StoreOptions::default();
@@ -645,20 +695,8 @@ impl NativeDataset {
         let _permit = query_permit(&v, &flag).await?;
         let first = first_batch_option(&v);
         let result = blocking(move || {
-            let opts = query_options(&v, flag)?;
-            if let Some(at) = v["at"].as_str() {
-                let (snapshot, _) = shared.ds.store().snapshot_at(
-                    &at.parse()?,
-                    &sparkles::history::HistoryOptions {
-                        cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
-                    },
-                )?;
-                sparkles::sparql::query(snapshot, &text, &shared.ds.with_query_defaults(&opts))
-            } else {
-                shared.ds.query_with(&text, &opts)
-            }
-            .and_then(|result| NativeResult::query(result).with_first(first))
+            eager_query(&shared.ds, &text, &v, flag)
+                .and_then(|result| NativeResult::query(result).with_first(first))
         })
         .await?;
         Ok(result)
@@ -676,6 +714,7 @@ impl NativeDataset {
         let resources = cancel.resources.clone();
         let handles = self.handles.clone();
         let memory = shared.ds.store().root().is_none();
+        let dataset = Arc::downgrade(&shared);
         env.spawn_future(async move {
             let permit = permit(shared.writers.clone(), &v, &flag).await?;
             let worker =
@@ -699,6 +738,7 @@ impl NativeDataset {
                 }
             });
             Ok(NativeTransaction {
+                dataset,
                 inner,
                 permit: Arc::new(Mutex::new(Some(permit))),
                 poisoned: Arc::new(AtomicBool::new(false)),
@@ -1833,6 +1873,7 @@ fn deliver<R>(handoff: &Mutex<Handoff<R>>, r: sparkles::Result<R>) {
 
 #[napi]
 pub struct NativeTransaction {
+    dataset: Weak<Shared>,
     inner: Arc<Mutex<Option<TxnWorker>>>,
     permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     poisoned: Arc<AtomicBool>,
@@ -1969,6 +2010,10 @@ impl NativeTransaction {
         let worker = self.inner.clone();
         let v = parse(&options)?;
         execution(&v, true)?;
+        let dataset = self
+            .dataset
+            .upgrade()
+            .ok_or_else(|| invalid("the dataset is closed"))?;
         let flag = cancel.flag.clone();
         let first = first_batch_option(&v);
         blocking(move || {
@@ -1976,7 +2021,7 @@ impl NativeTransaction {
             worker
                 .as_ref()
                 .ok_or_else(|| EngineError::invalid("transaction ended"))?
-                .run(move |tx| tx.query_with(&text, &query_options(&v, flag)?))
+                .run(move |tx| tx.query_with(&text, &read_options(&dataset.ds, &v, flag, true)?))
                 .and_then(|result| NativeResult::query(result).with_first(first))
         })
         .await

@@ -67,6 +67,10 @@ Materialization follows `owl:imports` through Jena location maps with crash-safe
 
 #### Query-time reasoning and Datalog rules
 
+HTTP `reasoning=false` and Node `includeInferred: false` disable both the inferred graph overlay and RDFS on read. Omission follows the dataset's current mode, including for historical queries. The [server lock](../API.md#automatic-choice) protects the stored mode and profile while allowing individual queries to override the mode.
+
+The reasoning handle reads and replaces the policy with `query_setting()` and `set_query_setting()` in Python and `querySetting()` and `setQuerySetting()` in Java and Node. Passing `None` or `null` clears the policy. Without a configured mode, Python and Jena opt in to materialized inferences while Node and HTTP include a recorded materialization by default.
+
 Query-time modes evaluate rules or rewrite queries without maintaining a materialized closure. Select modes through HTTP `reasoning` and `reasoningProfile`, CLI `--reasoning` and `--profile`, MCP, Rust `ReasoningMode`, Fuseki `jr:ruleMode`, or the [Query UI selector](../visualization/explore-and-query.md#reasoning-selector).
 
 - `PUT /$/rdfs/{ds}`, `serve --rdfs`, and `query --rdfs` provide Fuseki-compatible RDFS on read over an uploaded schema or named graph ([API.md](../API.md#rdfs-on-read)).

@@ -1017,19 +1017,19 @@ jvm = "planned: a typed handle after the Python and Node.js ones"
 node = "Dataset.reasoning.explain"
 
 ["reasoning.query.clear"]
-python = "planned: the query-time reasoning setting in the bindings under item 913"
-jvm = "planned: the query-time reasoning setting in the bindings under item 913"
-node = "planned: the query-time reasoning setting in the bindings under item 913"
+python = "Dataset.reasoning.set_query_setting"
+jvm = "SparklesReasoning.setQuerySetting"
+node = "Dataset.reasoning.setQuerySetting"
 
 ["reasoning.query.get"]
-python = "planned: the query-time reasoning setting in the bindings under item 913"
-jvm = "planned: the query-time reasoning setting in the bindings under item 913"
-node = "planned: the query-time reasoning setting in the bindings under item 913"
+python = "Dataset.reasoning.query_setting"
+jvm = "SparklesReasoning.querySetting"
+node = "Dataset.reasoning.querySetting"
 
 ["reasoning.query.set"]
-python = "planned: the query-time reasoning setting in the bindings under item 913"
-jvm = "planned: the query-time reasoning setting in the bindings under item 913"
-node = "planned: the query-time reasoning setting in the bindings under item 913"
+python = "Dataset.reasoning.set_query_setting"
+jvm = "SparklesReasoning.setQuerySetting"
+node = "Dataset.reasoning.setQuerySetting"
 
 ["reasoning.rdfs.get"]
 python = "Dataset.reasoning.rdfs.get"

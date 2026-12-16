@@ -76,9 +76,6 @@ DEFERRED = {
     "jobs.submit",
     "ontology.patterns.apply",
     "ontology.patterns.preview",
-    "reasoning.query.clear",
-    "reasoning.query.get",
-    "reasoning.query.set",
     "snapshots.drop_text",
     "snapshots.rebuild_text",
 }

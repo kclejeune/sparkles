@@ -779,9 +779,7 @@ impl NativeDataset {
             let flag = flag.clone();
             let v = v.clone();
             move || match mode {
-                sparkles::sparql::ExecutionMode::Eager => shared
-                    .ds
-                    .query_with(&text, &query_options(&v, flag)?)
+                sparkles::sparql::ExecutionMode::Eager => eager_query(&shared.ds, &text, &v, flag)
                     .map(|r| StreamResult::Eager(Box::new(r))),
                 mode => open_query_cursor(&shared.ds, &text, &v, flag, mode)
                     .map(StreamResult::Streaming),

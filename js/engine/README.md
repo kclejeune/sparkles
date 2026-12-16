@@ -50,6 +50,19 @@ sets the process limit, which defaults to the number of cores. Queries,
 updates, loads and transactions accept an abort `signal` and a millisecond
 `timeout`.
 
+## Query inference
+
+`await ds.reasoning.querySetting()` returns the saved policy or `null`.
+`await ds.reasoning.setQuerySetting({ default: 'auto', profile: 'rdfs-simple' })`
+replaces it. Passing `null` clears it. By default, queries read a recorded
+materialization and any configured RDFS schema.
+
+A query with `includeInferred: false` reads asserted data alone. Setting it to
+`true` selects materialized inference and RDFS on read. Omission follows the
+current policy, even for prepared queries and historical snapshots.
+Write transactions derive automatic answers from their private changes and
+refuse historical snapshots and stored view reads.
+
 ## Transactions
 
 A callback reads its own pending changes through `tx`. Returning successfully

@@ -384,6 +384,7 @@ fn writes(op: &str) -> bool {
             | "indexes.vector.list"
             | "indexes.vector.get"
             | "indexes.text.search"
+            | "reasoning.query.get"
             | "reasoning.rdfs.get"
             | "validation.shacl"
             | "validation.shex"
@@ -462,7 +463,7 @@ impl NativeDataset {
         let flag = cancel.flag.clone();
         let _permit = query_permit(&v, &flag).await?;
         let result = blocking(move || {
-            shared.ds.queries().run_version(
+            let (stored, bindings) = shared.ds.queries().bind(
                 &name,
                 version
                     .map(|n| {
@@ -471,7 +472,19 @@ impl NativeDataset {
                     })
                     .transpose()?,
                 &serde_json::from_value(params).map_err(|e| EngineError::invalid(e.to_string()))?,
-                &query_options(&v, flag)?,
+            )?;
+            if stored.definition.kind == sparkles::stored::DefKind::Update {
+                return Err(EngineError::invalid(format!(
+                    "'{name}' is a stored update: run it with update_version"
+                )));
+            }
+            let mut opts = read_options(&shared.ds, &v, flag, false)?;
+            opts.initial_bindings.extend(bindings.initial);
+            opts.list_bindings.extend(bindings.lists);
+            sparkles::sparql::query(
+                query_snapshot(&shared.ds, &v, &opts)?,
+                &stored.definition.query,
+                &opts,
             )
         })
         .await?;
@@ -822,7 +835,7 @@ fn run_admin(
         )?)?,
         "graph.groups" => {
             let req = sparkles::overview::GroupsRequest::from_json(&a["request"])?;
-            let mut opts = query_options(v, flag)?;
+            let mut opts = read_options(ds, v, flag, false)?;
             // Every overview query shares the administration operation's deadline.
             opts.deadline = ctl.deadline;
             ds.graph().groups(&req, &opts)?
@@ -965,7 +978,8 @@ fn run_admin(
             deadline: ctl.deadline,
         })?)?,
         "explain" => {
-            let (text, plan) = ds.explain(text(a, "query")?, &query_options(v, flag.clone())?)?;
+            let opts = read_options(ds, v, flag, false)?;
+            let (text, plan) = sparkles::sparql::explain(query_snapshot(ds, v, &opts)?, text(a, "query")?, &opts)?;
             json!({ "text": text, "plan": plan })
         }
         "clearCache" => {
@@ -1335,7 +1349,7 @@ fn run_admin(
                     variables: a["variables"].as_object().cloned().unwrap_or_default(),
                 },
                 &sparkles::handles::graphql::Options {
-                    query: query_options(v, flag.clone())?,
+                    query: read_options(ds, v, flag.clone(), false)?,
                     ..Default::default()
                 },
             )?;
@@ -1477,6 +1491,16 @@ fn run_admin(
                 lang: a["lang"].as_str().map(String::from),
                 ..Default::default()
             })?)?
+        }
+        "reasoning.query.get" => value(ds.query_reasoning())?,
+        "reasoning.query.set" => {
+            let setting = match a.get("setting") {
+                Some(Value::Null) => None,
+                Some(setting) => Some(inference::setting(setting.clone())?),
+                None => return Err(EngineError::invalid("missing query setting")),
+            };
+            ds.set_query_reasoning(setting)?;
+            Value::Null
         }
         "reasoning.rdfs.get" => json!({ "enabled": ds.reasoning().rdfs().get().is_some() }),
         "reasoning.rdfs.set" => {

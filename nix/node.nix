@@ -39,6 +39,7 @@ let
   );
 
   nativeSrc = sources.mkBindingSrc {
+    extraFilesets = [ ../crates/sparkles-py/src/inference.rs ];
     bindingCrate = "sparkles-node";
     cargoLock = ../crates/sparkles-node/Cargo.lock;
   };

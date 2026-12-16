@@ -383,3 +383,100 @@ test('long-held write transaction emits SPARKLES_LONG_TRANSACTION warning when t
     await ds.close();
   }
 });
+
+test('query settings and inference overrides follow the execution snapshot', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'sparkles-policy-'));
+  const query = 'SELECT ?x { ?x a <urn:Person> } ORDER BY ?x';
+  const policy = {
+    default: 'demand',
+    profile: 'rdfs-simple',
+    budget: { maxDerived: 100, maxUnion: 64 },
+    stale: 'derive',
+  };
+  let ds = await Dataset.open(path);
+  try {
+    await ds.update(`INSERT DATA {
+      <urn:Student> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Person> .
+      <urn:a> a <urn:Student> . <urn:b> a <urn:Person> .
+    }`);
+    const prepared = await ds.prepare(query);
+    await ds.queries.put('people', { query });
+    const check = async (expected, options = {}) => {
+      const rows = async (result) => (await (await result).toArray()).map((r) => r.get('x').value);
+      for (const execution of ['eager', 'streaming', 'auto']) {
+        const opts = { ...options, execution, batchSize: 1 };
+        assert.deepEqual(await rows(ds.select(query, opts)), expected);
+        assert.deepEqual(await rows(prepared.select(undefined, opts)), expected);
+      }
+      assert.deepEqual(await rows(ds.queries.run('people', {}, options)), expected);
+    };
+    assert.equal(await ds.reasoning.querySetting(), null);
+    await check(['urn:b']);
+    await ds.reasoning.run({ profile: 'rdfs-simple' });
+    const at = (await ds.history.commit()).seq;
+    await check(['urn:a', 'urn:b']);
+    await check(['urn:b'], { includeInferred: false });
+    await ds.update('INSERT DATA { <urn:c> a <urn:Student> }');
+    await ds.reasoning.rdfs.set('default');
+    await check(['urn:a', 'urn:b', 'urn:c']);
+    await check(['urn:b'], { includeInferred: false });
+    await check(['urn:a', 'urn:b'], { at });
+    await check(['urn:b'], { at, includeInferred: false });
+    await ds.reasoning.setQuerySetting({ default: 'false' });
+    await check(['urn:b']);
+    await check(['urn:a', 'urn:b'], { at, includeInferred: true });
+    await ds.reasoning.rdfs.reset();
+    await ds.reasoning.setQuerySetting(policy);
+    assert.deepEqual(await ds.reasoning.querySetting(), policy);
+    await check(['urn:a', 'urn:b', 'urn:c']);
+    await check(['urn:b'], { includeInferred: false });
+    await check(['urn:a', 'urn:b'], { at });
+    for (const bad of [{ default: 'invalid' }, { budget: { maxDerived: 0 } }, { typo: 1 }]) {
+      await assert.rejects(ds.reasoning.setQuerySetting(bad), InvalidInputError);
+    }
+    assert.deepEqual(await ds.reasoning.querySetting(), policy);
+    await prepared.close();
+    await ds.close();
+    ds = await Dataset.open(path);
+    const { queryReasoningFormat, ...saved } = await ds.reasoning.querySetting();
+    assert.ok(queryReasoningFormat > 0);
+    assert.deepEqual(saved, policy);
+    await ds.reasoning.setQuerySetting(null);
+    assert.equal(await ds.reasoning.querySetting(), null);
+  } finally {
+    await ds.close();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('transaction inference uses private changes and refuses committed view reads', async () => {
+  const ds = Dataset.memory();
+  try {
+    await ds.update(`INSERT DATA {
+      <urn:Student> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Person> .
+      <urn:a> a <urn:Student> .
+    }`);
+    await ds.reasoning.run({ profile: 'rdfs-simple' });
+    await ds.reasoning.setQuerySetting({ default: 'auto', profile: 'rdfs-simple' });
+    await ds.transaction(async (tx) => {
+      await tx.update('INSERT DATA { <urn:b> a <urn:Student> }');
+      const query = 'ASK { <urn:b> a <urn:Person> }';
+      assert.equal(await tx.ask(query), true);
+      assert.equal(await tx.ask(query, { includeInferred: false }), false);
+      assert.equal(
+        await tx.ask('ASK { <urn:a> a <urn:Person> }', { includeInferred: false }),
+        false,
+      );
+      await assert.rejects(tx.ask(query, { at: 'head' }), InvalidInputError);
+      await assert.rejects(
+        tx.select(
+          'PREFIX view: <urn:x-sparkles:view#> SELECT ?x { SERVICE view:read { [] view:name "people" ; view:bind ?x } }',
+          { includeInferred: false },
+        ),
+        /view/i,
+      );
+    });
+  } finally {
+    await ds.close();
+  }
+});

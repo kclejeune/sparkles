@@ -1,4 +1,4 @@
-//! The Python and JVM query adapters share one mapping to the engine's inference
+//! The Python, JVM and Node query adapters share one mapping to the engine's inference
 //! view. Historical snapshots use today's query setting, like the HTTP endpoint.
 use serde::{Deserialize, Serialize};
 use sparkles::reasoning::{INFERRED_GRAPH, QuerySetting, ReasoningMode};
@@ -21,6 +21,10 @@ pub enum Mode {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Overrides {
+    /// Node inherits the dataset's materialized graph by default. Python
+    /// and Jena opt in unless the dataset sets a mode.
+    #[serde(skip)]
+    pub inherit_materialized: bool,
     mode: Option<Mode>,
     profile: Option<String>,
     #[serde(alias = "max_derived")]
@@ -144,7 +148,7 @@ impl Overrides {
                     // materialized graph, but still inherit RDFS on read.
                     if requested.is_some() || setting.default.is_some() {
                         opts.default_graph_extra = vec![INFERRED_GRAPH.to_owned()];
-                    } else {
+                    } else if !self.inherit_materialized {
                         opts.default_graph_extra.clear();
                     }
                 }

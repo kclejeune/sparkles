@@ -39,43 +39,11 @@ fn open_prepared_cursor(
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<sparkles::sparql::QueryExecution> {
-    let mut opts = query_options(v, flag)?;
+    let mut opts = read_options(ds, v, flag, false)?;
     if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
         promote_graph_bindings(&mut opts);
     }
-    let cursor_opts = sparkles::sparql::CursorOptions {
-        batch_rows: v["batchSize"]
-            .as_u64()
-            .unwrap_or(4096)
-            .try_into()
-            .map_err(|_| EngineError::invalid("batchSize is too large"))?,
-        batch_bytes: v["batchBytes"]
-            .as_u64()
-            .unwrap_or(1 << 20)
-            .try_into()
-            .map_err(|_| EngineError::invalid("batchBytes is too large"))?,
-        fallback: if v["allowMaterialization"].as_bool() == Some(false) {
-            sparkles::sparql::FallbackPolicy::RejectMaterialization
-        } else {
-            sparkles::sparql::FallbackPolicy::AllowMaterialization
-        },
-    };
-    if let Some(at) = v["at"].as_str() {
-        let history = sparkles::history::HistoryOptions {
-            cancel: opts.cancel.clone(),
-            deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
-        };
-        let snapshot = ds.store().snapshot_at(&at.parse()?, &history)?.0;
-        sparkles::sparql::query_execution(
-            snapshot,
-            text,
-            &ds.with_query_defaults(&opts),
-            &cursor_opts,
-            mode,
-        )
-    } else {
-        ds.query_execution_with(text, &opts, &cursor_opts, mode)
-    }
+    open_cursor_with(ds, text, v, &opts, mode)
 }
 
 #[napi]
@@ -197,23 +165,8 @@ impl NativePreparedQuery {
             let _permit = query_permit(&v, &flag).await?;
             let first = first_batch_option(&v);
             blocking(move || {
-                let opts = query_options(&v, flag)?;
-                let snap = if let Some(at) = v["at"].as_str() {
-                    shared
-                        .ds
-                        .store()
-                        .snapshot_at(
-                            &at.parse()?,
-                            &sparkles::history::HistoryOptions {
-                                cancel: opts.cancel.clone(),
-                                deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
-                            },
-                        )?
-                        .0
-                } else {
-                    shared.ds.snapshot()
-                };
-                let applied = shared.ds.with_query_defaults(&opts).into_owned();
+                let applied = read_options(&shared.ds, &v, flag, false)?;
+                let snap = query_snapshot(&shared.ds, &v, &applied)?;
                 let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
                 NativeResult::query(result).with_first(first)
             })

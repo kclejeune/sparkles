@@ -93,11 +93,21 @@ def test_service_view_reads_the_query_commit():
     ds.update("INSERT DATA { <urn:b> a <urn:Person> }")
     answers(ds, VIEW, ["urn:a", "urn:b"])
     answers(ds, VIEW, ["urn:a"], at=at)
-    with pytest.raises(NotFoundError):
-        ds.select(VIEW, at=at + 100)
+    # The outer query's override leaves the stored view's own inference
+    # settings intact, including when rewinding a view that has advanced.
+    answers(ds, PEOPLE, [], at=at, include_inferred=False)
+    answers(ds, VIEW, ["urn:a"], at=at, include_inferred=False)
+    prepared = ds.prepare(VIEW)
+    for read in (ds.select, ds.select_cursor):
+        with pytest.raises(NotFoundError):
+            list(read(VIEW, at=at + 100))
+    for read_prepared in (prepared.select, prepared.select_cursor):
+        with pytest.raises(NotFoundError):
+            list(read_prepared(at=at + 100))
     with ds.transaction() as tx:
-        with pytest.raises(SparklesError, match="view"):
-            tx.query(VIEW)
+        for include in (None, False, True):
+            with pytest.raises(SparklesError, match="view"):
+                tx.query(VIEW, include_inferred=include)
 
 
 def test_sparse_policy_query_and_explain():

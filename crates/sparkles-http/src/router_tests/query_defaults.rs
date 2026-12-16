@@ -155,3 +155,54 @@ async fn graph_scope_pins_union_and_protocol_dataset_across_formats() {
     assert_eq!(scopes[0].0, scopes[1].0);
     assert_ne!(scopes[0].1, scopes[1].1);
 }
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn false_disables_both_inference_sources_at_the_requested_commit() {
+    let s = server_with_type(DbType::Persistent);
+    let ds = &s.state.get("ds").unwrap().dataset;
+    let query = "SELECT ?s WHERE { ?s a <http://example.org/Person> } ORDER BY ?s";
+    ds.queries()
+        .put(
+            "people",
+            serde_json::from_value(serde_json::json!({"query":query})).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    ds.reasoning().run(&Default::default()).unwrap();
+    ds.reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("default".into()))
+        .unwrap();
+    let at = ds.snapshot().commit;
+    ds.update("INSERT DATA { <urn:eve> a <http://example.org/Student> }")
+        .unwrap();
+    let q = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
+    for path in [
+        format!("/ds/sparql?query={q}"),
+        "/ds/queries/people?".into(),
+    ] {
+        for execution in ["eager", "streaming", "auto"] {
+            for (history, inferred) in [("".to_owned(), 3), (format!("&at=commit:{at}"), 2)] {
+                for (override_, expected) in [
+                    ("", inferred),
+                    ("&reasoning=false", 1),
+                    ("&reasoning=true", inferred),
+                ] {
+                    let uri = format!("{path}&execution={execution}{history}{override_}");
+                    let (r, headers) =
+                        send_h(&s.app, Request::get(&uri).body(Body::empty()).unwrap()).await;
+                    assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text());
+                    let result = r.json();
+                    let rows = result["results"]["bindings"].as_array().unwrap();
+                    assert_eq!(rows.len(), expected, "{uri}: {result}");
+                    if expected == 1 {
+                        assert_eq!(rows[0]["s"]["value"], "http://example.org/bob");
+                        assert!(!headers.contains_key("sparkles-inferences"));
+                        assert!(!headers.contains_key("sparkles-reasoning"));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -696,6 +696,7 @@ export interface QueryOptions extends OperationOptions {
   bindings?: Record<string, RDF.Term> | Bindings;
   defaultGraph?: string[];
   namedGraphs?: string[];
+  /** Omit to inherit the dataset policy. False disables materialized and on-read inference. */
   includeInferred?: boolean;
   at?: number | bigint | Date | string;
   maxRows?: number;

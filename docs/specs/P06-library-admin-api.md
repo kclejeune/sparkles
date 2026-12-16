@@ -1508,6 +1508,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The Python, JVM and Node reasoning handles expose the F17 dataset policy.
+Python uses `query_setting` and `set_query_setting`. JVM and Node use `querySetting`
+and `setQuerySetting`. They share validation of the library's JSON document and
+accept a null setting to restore the binding defaults.
+
 **Incremental SELECT surface.** [X05](X05-streaming-query-execution.md) adds the
 opt-in `Dataset::select_cursor` and `select_cursor_with` methods. They capture the
 same dataset defaults as `query_with` and return snapshot-owning ID batches with term

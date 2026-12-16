@@ -8,6 +8,18 @@ import type {
 } from '@sparkles-rdf/common';
 import { InvalidInputError, QueryTimeoutError, decodeTerm, unsigned } from '@sparkles-rdf/common';
 export type Configuration = Record<string, unknown>;
+export type InferenceProfile = 'auto' | 'rdfs' | 'rdfs-simple' | 'owl-rl' | 'owl-ql' | 'rules';
+/** The dataset's query-time reasoning setting in its HTTP JSON form. */
+export interface InferencePolicy {
+  default?: 'false' | 'materialized' | 'demand' | 'auto';
+  profile?: InferenceProfile;
+  requestedProfile?: InferenceProfile;
+  rules?: string;
+  inputs?: Configuration;
+  budget?: { maxDerived?: number; maxMillis?: number; maxUnion?: number };
+  stale?: 'derive' | 'allow';
+  queryReasoningFormat?: number;
+}
 export interface CommitInfo {
   seq: bigint;
   parent?: bigint | null;
@@ -1927,6 +1939,11 @@ export class Administration {
       },
     };
     this.reasoning = {
+      querySetting: (o?: OperationOptions) =>
+        call<InferencePolicy | null>('reasoning.query.get', {}, o, false),
+      /** Replace the saved policy, or clear it with null. */
+      setQuerySetting: (setting: InferencePolicy | null, o?: OperationOptions) =>
+        call<void>('reasoning.query.set', { setting }, o, true),
       diagnostics: (
         options: OperationOptions & {
           checks?: string[];
