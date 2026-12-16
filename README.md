@@ -18,6 +18,9 @@ in one cohesive toolset.
 
 ## Design principles
 
+Sparkles is built to feel cohesive end to end, pairing semantic web standards with
+modern database engineering. To this end, we follow four core design principles:
+
 * **Shared core across CLI, server, and bindings.** Semantic web stacks often split
   across separate stores, external reasoners, and divergent client libraries, causing
   subtle drift between local scripts, embedded apps, and production services. Running
