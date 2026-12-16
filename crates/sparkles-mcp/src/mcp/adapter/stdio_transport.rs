@@ -252,7 +252,10 @@ where
                     .try_enqueue_raw_error(self.session_id, err_bytes)
                 {
                     EnqueueRaw::Queued => self.error_deadline = None,
-                    EnqueueRaw::Closed => return None,
+                    EnqueueRaw::Closed => {
+                        self.eof = true;
+                        return None;
+                    }
                     EnqueueRaw::Full(err_bytes) => {
                         let needed = err_bytes.len();
                         self.pending_error = Some(err_bytes);
@@ -267,6 +270,7 @@ where
                             .await,
                             Ok(true)
                         ) {
+                            self.eof = true;
                             *self.input_error.lock() =
                                 Some(std::io::Error::other("MCP stdio error queue stalled"));
                             return None;
@@ -305,6 +309,7 @@ where
                         InFlightCheck::Free => false,
                         InFlightCheck::Duplicate => true,
                         InFlightCheck::Closed => {
+                            self.eof = true;
                             self.pending_request = None;
                             return None;
                         }

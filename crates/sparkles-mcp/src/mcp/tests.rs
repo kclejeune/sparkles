@@ -2979,6 +2979,15 @@ async fn stdio_does_not_wait_forever_for_a_pre_init_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn stdio_stalled_unknown_outcome_fails_after_initialization() {
+    stalled_write_outcome(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stdio_stalled_protocol_error_queue_reports_pending_write() {
+    stalled_write_outcome(true).await;
+}
+
+async fn stalled_write_outcome(stall_error_queue: bool) {
     let cfg = McpConfig {
         max_concurrent: 1,
         allow_update: true,
@@ -3010,16 +3019,27 @@ async fn stdio_stalled_unknown_outcome_fails_after_initialization() {
         .write_all(format!("{update}\n").as_bytes())
         .await
         .unwrap();
-    stdin.shutdown().await.unwrap();
-    let error = tokio::time::timeout(
-        STDIO_EOF_DRAIN_TIMEOUT * 2 + Duration::from_secs(1),
-        serving,
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap_err()
-    .to_string();
+    let deadline = if stall_error_queue {
+        // Keep stdin open. More than 64 protocol errors fill the queue behind
+        // a partial first frame while the write is still waiting for a slot.
+        stdin
+            .write_all(&b"{\"jsonrpc\":\"2.0\"}\n".repeat(128))
+            .await
+            .unwrap();
+        STDIO_EOF_DRAIN_TIMEOUT * 3
+    } else {
+        stdin.shutdown().await.unwrap();
+        STDIO_EOF_DRAIN_TIMEOUT * 2
+    };
+    let error = tokio::time::timeout(deadline + Duration::from_secs(1), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    if stall_error_queue {
+        assert!(error.contains("error queue stalled"), "{error}");
+    }
     assert!(
         error.contains("timed out") && error.contains("unconfirmed") && error.contains("unknown"),
         "{error}"
