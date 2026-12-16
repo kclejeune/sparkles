@@ -80,3 +80,9 @@ it('sorts repeated IRIs by the label at each comparison row’s revision', () =>
   const labels = ['Zulu', 'Alpha', 'Zulu'];
   expect(sortedOrder(rows, { col: 0, dir: 1 }, {}, (_, row) => labels[row])).toEqual([1, 0, 2]);
 });
+
+it('breaks equally collating text ties by row index in both directions', () => {
+  const rows = [[str('A')], [str('a')], [str('A')]];
+  expect(sortedOrder(rows, { col: 0, dir: 1 }, {})).toEqual([0, 1, 2]);
+  expect(sortedOrder(rows, { col: 0, dir: -1 }, {})).toEqual([0, 1, 2]);
+});

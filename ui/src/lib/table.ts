@@ -49,7 +49,7 @@ export function sortedOrder(
     // Mixing numeric comparison with text collation can create cycles for negative values.
     if (typeof ka === 'number') return -dir;
     if (typeof kb === 'number') return dir;
-    return coll.compare(ka, kb) * dir;
+    return coll.compare(ka, kb) * dir || a - b;
   });
   return idx;
 }
