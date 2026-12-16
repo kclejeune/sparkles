@@ -487,7 +487,7 @@ test('Similar keeps branch handoffs in query and embedding pages', async ({ page
   );
 });
 
-test('Similar invalidates a pending branch response when sidebar navigation selects main', async ({
+test('Similar invalidates a pending branch response when the dataset picker selects main', async ({
   page,
   request,
 }) => {
@@ -519,7 +519,12 @@ test('Similar invalidates a pending branch response when sidebar navigation sele
   await query.getByLabel(/^Vector/).fill('[0.9, 0.1, -0.7, -1.1, -0.6, 0.4, 1.1, 0.9]');
   await query.getByRole('button', { name: 'Search', exact: true }).click();
   await start;
-  await page.getByRole('navigation').getByRole('link', { name: 'Similar', exact: true }).click();
+  // The sidebar preserves the branch. Re-selecting the dataset opens its main branch.
+  const similar = page.getByRole('navigation').getByRole('link', { name: 'Similar', exact: true });
+  await expect(similar).toHaveAttribute('href', '/ui/similar?ds=foaf&branch=dev');
+  await page.locator('.scope .ds-button').press('ArrowDown');
+  await expect(page.getByRole('option', { name: /^foaf\b/, selected: true })).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(page).toHaveURL(
     (url) => url.pathname === '/ui/similar' && !url.searchParams.has('branch'),
   );

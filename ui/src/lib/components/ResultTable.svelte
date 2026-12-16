@@ -23,6 +23,8 @@
   let {
     target,
     at,
+    baseTarget,
+    baseAt,
     vars,
     rows,
     graphColumn = false,
@@ -36,6 +38,9 @@
     /** Dataset and branch, and immutable state of the result to label. */
     target?: string;
     at?: string;
+    /** Removed rows belong to the comparison's earlier read. */
+    baseTarget?: string;
+    baseAt?: string;
     vars: string[];
     rows: (Term | null)[][];
     graphColumn?: boolean;
@@ -55,36 +60,47 @@
     marks?: readonly Mark[];
   } = $props();
 
-  let labels = $state<ReadonlyMap<string, Lit[]>>(new Map());
-  let batch = $state.raw<LabelBatch | null>(null);
-  $effect(() => {
-    const t = target;
-    const state = at;
-    void rows;
-    const mode = iriForm.mode;
-    const ctl = new AbortController();
-    labels = new Map();
-    const b =
-      t && mode === 'label'
-        ? new LabelBatch(
-            async (iris) =>
-              labelsOfBindings(
-                (await select(t, resultLabelsQuery(iris), {
-                  at: state,
-                  signal: ctl.signal,
-                })) as never,
-              ),
-            (more) => {
-              labels = new Map([...labels, ...more]);
-            },
-          )
-        : null;
-    batch = b;
-    return () => {
-      ctl.abort();
-      b?.reset();
+  function labelSource(scope: () => [string | undefined, string | undefined]) {
+    let labels = $state<ReadonlyMap<string, Lit[]>>(new Map());
+    let batch = $state.raw<LabelBatch | null>(null);
+    $effect(() => {
+      const [ds, revision] = scope();
+      void rows;
+      labels = new Map();
+      batch = null;
+      if (!ds || iriForm.mode !== 'label') return;
+      const ctl = new AbortController();
+      const reader = new LabelBatch(
+        async (iris) =>
+          labelsOfBindings(
+            (await select(ds, resultLabelsQuery(iris), {
+              at: revision,
+              signal: ctl.signal,
+            })) as never,
+          ),
+        (more) => {
+          labels = new Map([...labels, ...more]);
+        },
+      );
+      batch = reader;
+      return () => {
+        ctl.abort();
+        reader.reset();
+      };
+    });
+    return {
+      get labels() {
+        return labels;
+      },
+      get batch() {
+        return batch;
+      },
     };
-  });
+  }
+
+  const current = labelSource(() => [target, at]);
+  const earlier = labelSource(() => [baseTarget, baseAt]);
+  const source = (row: number) => (marks?.[row] === 'removed' ? earlier : current);
 
   const ROW_H = 26;
   const OVERSCAN = 12;
@@ -97,7 +113,8 @@
   let sort = $state<SortSpec | null>(null);
   let widths = $state<number[]>([]);
 
-  const entityName = (iri: string) => displayEntity(iri, prefixes, labels.get(iri));
+  const entityName = (iri: string, row: number) =>
+    displayEntity(iri, prefixes, source(row).labels.get(iri));
 
   // Reset sorting and scroll only when the result changes, not when labels arrive.
   $effect(() => {
@@ -122,7 +139,7 @@
                 ? Math.ceil((displayIri(t.datatype, prefixes).length + 3) * 0.85)
                 : 0
             : 0;
-        const len = displayTerm(t, prefixes, entityName).length + suffix;
+        const len = displayTerm(t, prefixes, (iri) => entityName(iri, i)).length + suffix;
         if (len > max) max = len;
       }
       return Math.round(Math.min(460, Math.max(90, max * 7.4 + 28)));
@@ -154,11 +171,11 @@
   );
   const visible = $derived(order.slice(start, end));
   $effect(() => {
-    const b = batch;
-    const wanted = visible.flatMap((i) => rows[i].flatMap(termIris));
-    untrack(() => {
-      for (const iri of wanted) b?.want(iri);
-    });
+    for (const i of visible) {
+      const batch = source(i).batch;
+      if (!batch) continue;
+      for (const iri of rows[i].flatMap(termIris)) batch.want(iri);
+    }
   });
   const rnWidth = $derived(Math.max(44, String(rows.length).length * 8 + 20));
   const CHG_W = 34;
@@ -366,7 +383,7 @@
             >
               <span class="val">
                 {#if graphColumn && c === 3 && !term}Default graph{:else}<TermView
-                    {labels}
+                    labels={source(ri).labels}
                     {term}
                     {prefixes}
                     onopen={onopen ? (iri) => onopen?.(iri, marks?.[ri]) : undefined}

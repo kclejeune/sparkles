@@ -141,7 +141,7 @@ test('a delete refusal stays out of the creation form', async ({ page }) => {
     route.fulfill({ status: 403, json: { error: 'Deleting foaf was refused' } }),
   );
   await page.goto('/ui/datasets');
-  await page.getByRole('button', { name: 'Delete foaf' }).click();
+  await page.getByRole('button', { name: 'Delete foaf', exact: true }).click();
   const deletion = page.getByRole('dialog', { name: 'Delete dataset?' });
   await deletion.getByRole('textbox', { name: /Type the dataset name/ }).fill('foaf');
   await deletion.getByRole('button', { name: 'Delete foaf' }).click();

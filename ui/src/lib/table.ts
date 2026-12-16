@@ -30,12 +30,14 @@ export function sortedOrder(
   rows: (Term | null)[][],
   sort: SortSpec | null,
   prefixes: PrefixMap,
-  entity?: (iri: string) => string,
+  entity?: (iri: string, row: number) => string,
 ): number[] {
   const idx = Array.from({ length: rows.length }, (_, i) => i);
   if (!sort) return idx;
   const { col, dir } = sort;
-  const keys = rows.map((r) => sortKey(r[col] ?? null, prefixes, entity));
+  const keys = rows.map((r, i) =>
+    sortKey(r[col] ?? null, prefixes, entity && ((iri) => entity(iri, i))),
+  );
   const coll = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   idx.sort((a, b) => {
     const ka = keys[a];

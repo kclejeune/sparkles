@@ -10,13 +10,29 @@ const definition = (name: string) => ({
 
 async function chooseDataset(page: Page, name: string) {
   await page.locator('.scope .ds-button').click();
-  await page.getByRole('option', { name: new RegExp(`^${name}\\b`) }).click();
+  await page.getByRole('option', { name: new RegExp(`^${name}\\s`) }).click();
   await expect(page.locator('.scope .ds-name')).toHaveText(name);
 }
 
 test('Back and refresh restore the dataset, branch, revision and draft together', async ({
   page,
 }) => {
+  // A restore in the shared mock can replace main while dev still belongs to the old dataset.
+  // Supply a consistent pair and check that navigation requests the right selectors.
+  await page.route(/\/foaf(?:@dev)?\/sparql\?/, (route) => {
+    const url = new URL(route.request().url());
+    if (!route.request().postData()?.includes('<urn:dev-draft>')) return route.fallback();
+    const dev = url.pathname === '/foaf@dev/sparql';
+    if (url.searchParams.get('at') !== (dev ? 'commit:60' : null)) return route.fallback();
+    return route.fulfill({
+      json: {
+        queryType: 'SELECT',
+        vars: ['s'],
+        rows: [[{ type: 'uri', value: dev ? 'urn:dev' : 'urn:main' }]],
+        meta: { commit: dev ? 60 : 58, totalRows: 1, sentRows: 1 },
+      },
+    });
+  });
   await page.goto('/ui/query?ds=foaf&branch=dev&at=commit:60&against=main');
   await expect(editor(page)).toBeVisible();
   await expect(page).toHaveTitle(/foaf@dev · commit:60/);
@@ -29,7 +45,11 @@ test('Back and refresh restore the dataset, branch, revision and draft together'
   await expect(page).toHaveTitle(/foaf@dev · commit:60/);
   await expect(editor(page)).toContainText('dev-draft');
   await expect(page).toHaveURL(/against=main/);
-  await expect(page.getByRole('group', { name: 'Changes between the two commits' })).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Changes between the two commits' })).toContainText(
+    /added\s*1\s*removed\s*1/,
+  );
+  await expect(page.getByRole('grid')).toContainText('urn:dev');
+  await expect(page.getByRole('grid')).toContainText('urn:main');
   await page.reload();
   await expect(page).toHaveURL(/against=main/);
   await expect(editor(page)).toContainText('dev-draft');

@@ -12,6 +12,7 @@ import {
   type Request,
   type Route,
 } from '@playwright/test';
+import { draftKey } from '../../src/lib/query-drafts';
 import {
   atField,
   historySlider as slider,
@@ -384,6 +385,18 @@ test('U2: reopening History after a refusal can step to a newer commit', async (
       return refuseCommit(route, 2);
     return route.continue();
   });
+  // The shared legacy draft belongs to chrono. This fixture has its own scope.
+  await page.addInitScript(
+    ([key, query]) =>
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          tabs: [{ id: 't1', title: 'Query 1', query }],
+          active: 't1',
+        }),
+      ),
+    [draftKey(dataset, ''), QUERY],
+  );
   await page.goto(`/ui/query?ds=${dataset}&at=`);
   await expect(grid(page)).toContainText('/carol');
   await expect(right(page)).toHaveAttribute('aria-valuenow', '3');

@@ -2206,7 +2206,7 @@
                   ? diffReasoning
                   : undefined,
                 baseFrom: against
-                  ? { ds: onBranch(dsName, against), at: '', against }
+                  ? { ds: onBranch(dsName, against), at: resultState(base) ?? '', against }
                   : {
                       ds: dsTarget,
                       at: resultState(base) ?? (readAt(base.at) || fromAt || 'head'),
@@ -2740,7 +2740,13 @@
    */
   const needsServer = $derived.by(() => {
     const o = outcome;
-    if (!comparing || o?.result?.queryType !== 'SELECT' || !o.baseFrom?.at || !o.query)
+    if (
+      !comparing ||
+      o?.result?.queryType !== 'SELECT' ||
+      !o.baseFrom?.at ||
+      o.baseFrom.against ||
+      !o.query
+    )
       return false;
     return !!diffView && isTooLarge(diffView);
   });
@@ -2901,7 +2907,7 @@
     if (!r || !vars || !rows || mapColumns.length || timeOpen) return;
     const cols = entityColumns(vars, rows);
     if (cols.length < 2) return;
-    const at = readAt(r.at) || undefined;
+    const at = resultState(r) ?? (readAt(r.at) || outcome?.at);
     const iris: string[] = [];
     const idx = cols.map((c) => vars.indexOf(c));
     for (const row of rows) {
@@ -4762,6 +4768,12 @@
           {/if}
         {:else if outcome.result}
           {@const r = outcome.result}
+          {@const tableScope = {
+            target: onBranch(outcome.ds, outcome.branch),
+            at: resultState(r) ?? (readAt(r.at) || outcome.at),
+            baseTarget: outcome.baseFrom?.ds,
+            baseAt: outcome.baseFrom?.at,
+          }}
           {#if !comparing && !emptyPreview(r) && (isEmptyResult(r) || (statements && !statements.length))}
             <div class="notice" role="status">
               <span>{r.queryType === 'ASK' ? 'ASK returned false.' : 'No matches.'}</span>
@@ -4793,8 +4805,7 @@
             {:else if serverTable}
               {#if serverTable.rows.length}
                 <ResultTable
-                  target={onBranch(outcome.ds, outcome.branch)}
-                  at={resultState(r) ?? undefined}
+                  {...tableScope}
                   vars={serverTable.vars}
                   rows={serverTable.rows}
                   marks={serverTable.marks}
@@ -4807,8 +4818,7 @@
             {:else if statements}
               {#if (shownDiff ? shownDiff.rows : statements).length}
                 <ResultTable
-                  target={onBranch(outcome.ds, outcome.branch)}
-                  at={resultState(r) ?? undefined}
+                  {...tableScope}
                   vars={['subject', 'predicate', 'object', 'graph']}
                   graphColumn
                   rows={shownDiff ? shownDiff.rows : statements}
@@ -4823,8 +4833,7 @@
               {/if}
             {:else if (shownDiff ? shownDiff.rows.length : r.rows?.length) ?? 0}
               <ResultTable
-                target={onBranch(outcome.ds, outcome.branch)}
-                at={resultState(r) ?? undefined}
+                {...tableScope}
                 vars={r.vars ?? []}
                 rows={shownDiff ? shownDiff.rows : (r.rows ?? [])}
                 marks={shownDiff?.marks}
@@ -5123,7 +5132,7 @@
               {prefixes}
               onopen={openIri}
               ds={onBranch(outcome.ds, outcome.branch)}
-              at={readAt(r.at)}
+              at={tableScope.at ?? ''}
               baseDs={mapDiff ? outcome.baseFrom?.ds : undefined}
               baseAt={mapDiff ? outcome.baseFrom?.at : undefined}
             />
@@ -5133,7 +5142,7 @@
                 ds={onBranch(outcome.ds, outcome.branch)}
                 within={facetWithin}
                 setLabel={`values of ?${facetVarShown}`}
-                at={readAt(r.at)}
+                at={tableScope.at ?? ''}
                 {prefixes}
                 drawn={facetDrawn}
                 reasoning={inferencesOf(outcome.reasoning)}

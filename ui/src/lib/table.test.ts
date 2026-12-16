@@ -74,3 +74,9 @@ it('orders mixed keys consistently and preserves numeric ties in both directions
   expect(sortedOrder(mixed, { col: 0, dir: 1 }, {})).toEqual([2, 0, 3, 1, 4]);
   expect(sortedOrder(mixed, { col: 0, dir: -1 }, {})).toEqual([1, 0, 3, 2, 4]);
 });
+
+it('sorts repeated IRIs by the label at each comparison row’s revision', () => {
+  const rows = [[iri('urn:s')], [iri('urn:s')], [iri('urn:s')]];
+  const labels = ['Zulu', 'Alpha', 'Zulu'];
+  expect(sortedOrder(rows, { col: 0, dir: 1 }, {}, (_, row) => labels[row])).toEqual([1, 0, 2]);
+});

@@ -237,3 +237,38 @@ test('contradictory branch evidence offers received rows and labels fresh runs',
     [...triple, iri('urn:other')],
   ]);
 });
+
+test('added and removed rows label the same IRI at their own commits', async ({ page }) => {
+  await seedQueryTab(page, 'foaf', 'SELECT ?s ?o WHERE { ?s <urn:p> ?o }');
+  await page.route('**/foaf@dev/sparql?**', (route) => {
+    const req = route.request();
+    const commit = new URL(req.url()).searchParams.get('at') === 'commit:59' ? 59 : 60;
+    const labels = req.postData()?.startsWith('SELECT DISTINCT ?s ?p ?l');
+    return route.fulfill({
+      headers: { ...headers, 'Sparkles-Commit': String(commit) },
+      json: {
+        queryType: 'SELECT',
+        vars: labels ? ['s', 'p', 'l'] : ['s', 'o'],
+        rows: [
+          labels
+            ? [
+                iri('urn:s'),
+                iri('http://www.w3.org/2000/01/rdf-schema#label'),
+                { type: 'literal', value: commit === 59 ? 'Old name' : 'New name' },
+              ]
+            : [iri('urn:s'), { type: 'literal', value: String(commit) }],
+        ],
+        meta: { sentRows: 1, totalRows: 1, commit },
+      },
+    });
+  });
+  await page.goto('/ui/query?ds=foaf&branch=dev&from=commit:59&at=commit:60');
+  const grid = resultsGrid(page);
+  await expect(grid.getByRole('row').filter({ has: gridcell(page, 'added') })).toContainText(
+    'New name',
+  );
+  const removed = grid.getByRole('row').filter({ has: gridcell(page, 'removed') });
+  await expect(removed).toContainText('Old name');
+  await removed.getByRole('button', { name: 'Old name' }).click();
+  await expect(page).toHaveURL(/explore\?ds=foaf&iri=urn%3As&branch=dev&at=commit%3A59/);
+});

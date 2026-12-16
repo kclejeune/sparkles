@@ -415,10 +415,10 @@ test('a result with two entity columns offers Arcs when the entities have geomet
   await expect(arcmap).toHaveAttribute('data-arc-summary', /:\?person → \?org:10/);
   await expect(arcmap).toContainText('15 located');
   await expect(results.getByText('14 of 15 rows drawn')).toBeVisible();
-  // the lookups ran on the dataset, at the head, in batches of VALUES
+  // The head read resolved to commit 2. Both labels and geometry must stay there.
   const lookups = asked.filter((r) => r.body.includes('VALUES ?s'));
   expect(lookups.length).toBeGreaterThan(0);
-  expect(lookups.every((r) => r.at === null && r.path.endsWith('/flows/sparql'))).toBe(true);
+  expect(lookups.every((r) => r.at === 'commit:2' && r.path.endsWith('/flows/sparql'))).toBe(true);
 });
 
 test('on a branch the lookups ask the branch, and the arcs show what the branch has', async ({
@@ -450,6 +450,7 @@ INSERT DATA { ex:lyon12 ex:worksIn ex:acme ; geo:hasDefaultGeometry ex:lyon12Geo
   await page.goto('/ui/query');
   await page.getByRole('button', { name: /^Options/ }).click();
   await page.getByRole('combobox', { name: 'Branch' }).selectOption('rerouted');
+  await page.getByRole('button', { name: /^Options/ }).click();
   const editor = page.locator('.cm-content');
   await editor.click();
   await page.keyboard.press('ControlOrMeta+a');
