@@ -5269,6 +5269,14 @@ fn axiom_has_unqualified_card(ax: &K, scan: &mut TerminologyScan<'_>) -> Result<
         | K::ObjectPropertyDomain(_, c)
         | K::ObjectPropertyRange(_, c)
         | K::DataPropertyDomain(_, c) => expr_has_unqualified_card(c, scan),
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+            for c in cs {
+                if expr_has_unqualified_card(c, scan)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         _ => Ok(false),
     }
 }
@@ -5364,6 +5372,8 @@ mod leaf_tests {
              SubClassOf(:Child :A)
              SubClassOf(:W ObjectMaxCardinality(2 :p))
              SubClassOf(:W ObjectMinCardinality(2 :p))
+             DisjointClasses(:W2 ObjectComplementOf(ObjectMinCardinality(2 :p)))
+             SubClassOf(:W2 ObjectMaxCardinality(2 :p))
              Declaration(Class(:P)) Declaration(Class(:Q)) Declaration(Class(:A))",
         );
         let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
