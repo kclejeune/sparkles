@@ -287,6 +287,20 @@ async fn async_client_against_a_server() {
     assert_eq!(r.commit_seq, Some(head + 1));
     assert_eq!(r.commit.unwrap().inserted, Some(2));
 
+    // The first operation runs before LOAD fails. Neither it nor the last
+    // operation may be visible, and there must be no commit to roll back.
+    let rejected = ds
+        .batch()
+        .update("PREFIX e: <urn:> INSERT DATA { e:partial e:p 1 } ; # trailing comment")
+        .update("LOAD <urn:unsupported-scheme>")
+        .update("INSERT DATA { e:partial e:p 2 }")
+        .commit()
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("LOAD"), "{rejected}");
+    assert_eq!(ds.info().await.unwrap().head, Some(head + 1));
+    assert!(!ds.ask("ASK { <urn:partial> ?p ?o }").await.unwrap());
+
     // A7: a stored query by name, with a typed parameter
     ds.put_stored_query(
         "older",

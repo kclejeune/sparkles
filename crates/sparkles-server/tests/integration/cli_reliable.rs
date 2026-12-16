@@ -730,6 +730,7 @@ mod remote {
     #[test]
     fn preview_needs_an_advertisement_and_a_typed_summary() {
         let d = tempfile::tempdir().unwrap();
+        const TEXT: &str = r#"INSERT DATA { <urn:a> <urn:p> "&update=DROP+ALL&query=x" }"#;
         let preview = |probe: &HttpProbe| {
             run(
                 d.path(),
@@ -741,7 +742,7 @@ mod remote {
                     "--dry-run",
                     "--format",
                     "json",
-                    INSERT,
+                    TEXT,
                 ],
             )
         };
@@ -756,7 +757,7 @@ mod remote {
                     ("200 OK", DISCOVERY)
                 } else {
                     (
-                        "200 OK\r\nSparkles-Dry-Run: true",
+                        "200 OK\r\nSparkles-Dry-Run: true\r\nSparkles-Dry-Run-Outcome: commit",
                         r#"{"dryRun":true,"committed":false,"wouldCommit":true,"head":2,"outcome":"commit","graphs":[{"graph":null,"inserted":"1","deleted":0}]}"#,
                     )
                 })
@@ -772,10 +773,28 @@ mod remote {
                 .iter()
                 .any(|h| h == "content-type: application/vnd.sparkles.update-preview+json")
         );
+        assert!(!req[1].body.contains(&b'&'));
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&req[1].body).unwrap()["previewUpdate"],
-            INSERT
+            TEXT
         );
+        let probe = HttpProbe::responses(
+            |i| {
+                Some(if i == 0 {
+                    ("200 OK", DISCOVERY)
+                } else {
+                    (
+                        "200 OK\r\nSparkles-Dry-Run: true\r\nSparkles-Dry-Run-Outcome: no-change",
+                        r#"{"dryRun":true,"committed":false,"wouldCommit":true,"head":2,"outcome":"commit","graphs":[{"graph":null,"inserted":1,"deleted":0}]}"#,
+                    )
+                })
+            },
+            "application/json",
+        );
+        let output = preview(&probe);
+        assert!(expect(&output, 1).contains("invalid preview summary"));
+        assert!(output.stdout.is_empty());
+        assert_eq!(probe.finish().len(), 2);
     }
 }
 

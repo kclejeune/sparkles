@@ -469,6 +469,14 @@ pub struct UpdateBatch {
 }
 
 impl UpdateBatch {
+    /// Limit the assembled UTF-8 body, including declarations and separators.
+    pub fn max_request_bytes(self, limit: usize) -> Self {
+        Self {
+            inner: self.inner.max_request_bytes(limit),
+            rt: self.rt,
+        }
+    }
+
     pub fn update(self, update: &str) -> Self {
         UpdateBatch {
             inner: self.inner.update(update),

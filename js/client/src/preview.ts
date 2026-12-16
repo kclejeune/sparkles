@@ -45,6 +45,15 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+export const previewMediaType = 'application/vnd.sparkles.update-preview+json';
+
+export function advertisesPreview(document: unknown): boolean {
+  let entry = record(document);
+  for (const key of ['paths', '/{ds}/update', 'post', 'requestBody', 'content', previewMediaType])
+    entry = record(entry?.[key]);
+  return entry !== undefined;
+}
+
 const previewStatus = {
   commit: 200,
   'no-change': 200,
@@ -69,8 +78,7 @@ function invalid(): never {
 }
 
 function count(value: unknown, field: string): bigint {
-  if (typeof value === 'string' && /^\d{1,20}(?![\s\S])/.test(value)) value = BigInt(value);
-  if (typeof value !== 'number' && typeof value !== 'bigint') invalid();
+  if (typeof value !== 'number') invalid();
   return BigInt(unsigned(value, `Preview ${field}`));
 }
 
@@ -239,6 +247,8 @@ const entailmentFields = {
   warnings: list(string),
 };
 const reportFields = {
+  branch: optional(string),
+  branchId: optional(string),
   dataset: string,
   datasetId: string,
   storage: (value: unknown) => fields(value, storageFields),

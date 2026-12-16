@@ -13,6 +13,20 @@ function dataset(response) {
   return new SparklesClient('http://example.test', {
     fetch: async (input, init) => {
       const request = new Request(input, init);
+      if (request.method === 'GET')
+        return Response.json({
+          paths: {
+            '/{ds}/update': {
+              post: {
+                requestBody: {
+                  content: {
+                    'application/vnd.sparkles.update-preview+json': {},
+                  },
+                },
+              },
+            },
+          },
+        });
       assert.equal(request.method, 'POST');
       assert.equal(request.url, 'http://example.test/wiki/update');
       assert.deepEqual(await request.json(), { previewUpdate: update });

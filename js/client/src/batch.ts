@@ -3,6 +3,15 @@ import { InvalidInputError, UnsupportedError } from '@sparkles-rdf/common';
 const trivia = /(?:[ \t\r\n]+|#[^\r\n]*)*/y;
 const iri = /<(?:[^<>"{}|^`\\\u0000-\u0020]|\\u[\da-fA-F]{4}|\\U[\da-fA-F]{8})*>/y;
 const word = /[a-z]+(?![\w:\u0080-\uFFFF-])/iy;
+const base =
+  'A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const prefixName = new RegExp(
+  `^[${base}](?:[${base}_0-9\\-\\u00b7\\u0300-\\u036f\\u203f\\u2040.]*[${base}_0-9\\-\\u00b7\\u0300-\\u036f\\u203f\\u2040])?$`,
+  'u',
+);
+export function validPrefix(label: string): boolean {
+  return label === '' || prefixName.test(label);
+}
 const prefix = /[^\s:#<>]*:/y;
 const escapedLocal = /\\[_~.\-!$&'()*+,;=/?#@%]/y;
 const operations = new Set([
@@ -62,6 +71,7 @@ function mismatchedSeparator(
     at = afterTrivia(text, at + keyword.length);
     if (keyword === 'PREFIX') {
       const label = matchAt(prefix, text, at) ?? invalid('expected a prefix label');
+      if (!validPrefix(label.slice(0, -1))) invalid('invalid prefix label');
       at = afterTrivia(text, at + label.length);
     }
     if (keyword === 'VERSION') {

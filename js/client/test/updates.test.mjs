@@ -19,13 +19,65 @@ const previewMediaType = 'application/vnd.sparkles.update-preview+json';
 const insert = 'INSERT DATA { <urn:s> <urn:p> "é" }';
 const remove = 'DELETE DATA { <urn:s> <urn:p> "é" }';
 const unsupportedLoad = 'LOAD <urn:unsupported-scheme>';
-const noOp = 'INSERT DATA {}';
 const noContent = () => new Response(null, { status: 204 });
-const dataset = (fetch) =>
+const endpoint = (fetch) =>
   new SparklesClient('https://example.test/service', { fetch, maxRetries: 1 }).dataset(
     'wiki',
     'dev',
   );
+
+const advertised = () =>
+  Response.json({
+    paths: { '/{ds}/update': { post: { requestBody: { content: { [previewMediaType]: {} } } } } },
+  });
+const dataset = (fetch) =>
+  endpoint((request) => (request.method === 'GET' ? advertised() : fetch(request)));
+
+test('only an advertised preview representation on the update POST admits a preview', async () => {
+  for (const response of [
+    new Response(null, { status: 404 }),
+    new Response(null, { status: 405 }),
+    new Response('not JSON'),
+    Response.json({ paths: {} }),
+    Response.json({
+      paths: {
+        '/{ds}/update': {
+          post: {
+            requestBody: {
+              content: {
+                'application/sparql-update': {},
+                [previewMediaType]: [],
+              },
+            },
+          },
+        },
+      },
+    }),
+    Response.json({
+      paths: {
+        '/{ds}/sparql': {
+          post: {
+            requestBody: {
+              content: {
+                [previewMediaType]: {},
+              },
+            },
+          },
+        },
+      },
+    }),
+  ]) {
+    const requests = [];
+    const ds = endpoint((request) => {
+      requests.push([request.method, request.url, request.redirect, request.body]);
+      return response;
+    });
+    await assert.rejects(ds.previewUpdate(insert), UnsupportedError);
+    assert.deepEqual(requests, [
+      ['GET', 'https://example.test/service/$/openapi.json', 'error', null],
+    ]);
+  }
+});
 
 function preview(outcome, options = {}) {
   const candidate = outcome !== 'no-change';
@@ -113,19 +165,17 @@ test('preview uses a single preview-only envelope for the named branch and prese
   assert.equal(result.changes.total, 1n);
 });
 
-test('a legacy backend has no update selector even if disclosure and a no-op reach a capable backend', async () => {
+test('a legacy backend has no update selector when discovery reaches a capable backend', async () => {
   const text = 'INSERT DATA { <urn:legacy> <urn:p> "&update=other&query=old" }';
   for (const rewrite of [undefined, '', 'application/x-www-form-urlencoded']) {
     const requests = [];
     const legacyData = new Set();
     let legacyHead = 7;
-    const ds = dataset(async (request) => {
+    const ds = endpoint(async (request) => {
       const url = new URL(request.url);
       const raw = await request.text();
       requests.push([request.method, raw]);
       if (request.method === 'GET') return Response.json(api);
-      // A rolling deployment sends the legacy probe to the capable backend.
-      if (raw === noOp) return preview('no-change');
       const contentType = rewrite ?? request.headers.get('content-type');
       const fields = new URLSearchParams(url.search);
       if (contentType === 'application/x-www-form-urlencoded')
@@ -140,9 +190,11 @@ test('a legacy backend has no update selector even if disclosure and a no-op rea
     const outcome = await ds.previewUpdate(text).catch((error) => error);
     assert.deepEqual([...legacyData], []);
     assert.equal(legacyHead, 7);
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0][0], 'POST');
-    assert.deepEqual(JSON.parse(requests[0][1]), { previewUpdate: text });
+    assert.deepEqual(
+      requests.map(([method]) => method),
+      ['GET', 'POST'],
+    );
+    assert.deepEqual(JSON.parse(requests[1][1]), { previewUpdate: text });
     assert(outcome instanceof UnsupportedError);
     assert.equal(outcome.details.status, 400);
   }
@@ -204,7 +256,19 @@ test('preview does not follow 307 or 308, retry, or fall back to a raw update', 
   }
 });
 
-test('aborting a preview cancels its only request even with a stalled injected fetch', async () => {
+test('advertisement is rechecked before each preview, even on the same dataset', async () => {
+  const methods = [];
+  const ds = endpoint(async (request) => {
+    methods.push(request.method);
+    if (request.method === 'POST') return preview('commit');
+    return methods.length === 1 ? advertised() : Response.json({ paths: {} });
+  });
+  await ds.previewUpdate(insert);
+  await assert.rejects(ds.previewUpdate(insert), UnsupportedError);
+  assert.deepEqual(methods, ['GET', 'POST', 'GET']);
+});
+
+test('aborting a preview cancels its POST even with a stalled injected fetch', async () => {
   const controller = new AbortController();
   let dispatched;
   const started = new Promise((resolve) => {
@@ -249,6 +313,8 @@ test('batch rejects empty, incomplete and multiple statements before dispatch', 
     ['', insert],
     ['# a comment', insert],
     ['PREFIX ex: <urn:>'],
+    ['PREFIX a;bad: <urn:> INSERT DATA {}'],
+    ['PREFIX a.: <urn:> INSERT DATA {}'],
     [insert + '; ' + remove],
     [insert + ';;'],
     ['INSERT DATA {', '}'],
@@ -414,4 +480,33 @@ test('a payload refusal reports the actual batch request size and statement coun
       error.details.statements === 2 &&
       error.details.requestBytes === requestBytes,
   );
+});
+
+test('both batch overloads bound the final UTF-8 request including declarations and separators', async () => {
+  const bodies = [];
+  const ds = dataset(async (request) => {
+    bodies.push(await request.text());
+    return noContent();
+  });
+  const body = 'PREFIX ex: <urn:>\n' + insert + '\n;\n' + remove;
+  const bytes = Buffer.byteLength(body);
+  const options = { prefixes: { ex: 'urn:' } };
+  for (const input of [
+    [insert + ';', remove],
+    (batch) => {
+      batch.update(insert);
+      batch.update(remove);
+    },
+  ]) {
+    await assert.rejects(
+      ds.batch(input, { ...options, maxRequestBytes: bytes - 1 }),
+      (e) =>
+        e instanceof BudgetExceededError &&
+        e.details.requestBytes === bytes &&
+        e.details.statements === 2,
+    );
+    await assert.rejects(ds.batch(input, { maxRequestBytes: -1 }), InvalidInputError);
+    await ds.batch(input, { ...options, maxRequestBytes: bytes });
+  }
+  assert.deepEqual(bodies, [body, body]);
 });

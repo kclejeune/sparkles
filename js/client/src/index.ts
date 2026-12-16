@@ -27,8 +27,10 @@ import {
   type SparqlDataset,
 } from '@sparkles-rdf/common';
 import { jsonRows, parseNQuad } from './parsers.js';
-import { batchText } from './batch.js';
+import { batchText, validPrefix } from './batch.js';
 import {
+  advertisesPreview,
+  previewMediaType,
   previewOutcome,
   readUpdatePreview,
   type UpdatePreview,
@@ -45,6 +47,11 @@ import {
 export * from '@sparkles-rdf/common';
 export type { paths, components };
 export type { UpdatePreview, UpdatePreviewOptions };
+
+export interface BatchOptions extends UpdateOptions {
+  /** Refuse the complete request locally if its UTF-8 body exceeds this many bytes. */
+  maxRequestBytes?: number;
+}
 
 type BatchCollector = { update(text: string): void };
 
@@ -162,17 +169,10 @@ function withParams(path: string, params: URLSearchParams): string {
 function prologue(text: string, options: QueryOptions | UpdateOptions): string {
   if (typeof text !== 'string') throw new InvalidInputError('SPARQL text must be a string');
   const lines: string[] = [];
-  const base =
-    'A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
-  const prefixName = new RegExp(
-    `^[${base}](?:[${base}_0-9\\-\\u00b7\\u0300-\\u036f\\u203f\\u2040.]*[${base}_0-9\\-\\u00b7\\u0300-\\u036f\\u203f\\u2040])?$`,
-    'u',
-  );
   if (options.baseIri !== undefined) lines.push(`BASE <${absoluteIri(options.baseIri)}>`);
   for (const [prefix, iri] of Object.entries(options.prefixes ?? {})) {
     // SPARQL PN_PREFIX. Its final character cannot be a dot.
-    if (prefix !== '' && !prefixName.test(prefix))
-      throw new InvalidInputError('Invalid SPARQL prefix name');
+    if (!validPrefix(prefix)) throw new InvalidInputError('Invalid SPARQL prefix name');
     lines.push(`PREFIX ${prefix}: <${absoluteIri(iri)}>`);
   }
   return lines.length ? lines.join('\n') + '\n' + text : text;
@@ -638,7 +638,7 @@ export class RemoteDataset implements SparqlDataset {
   }
   private async submitUpdate(
     text: string,
-    options: UpdateOptions,
+    options: BatchOptions,
     statements?: number,
   ): Promise<UpdateResult> {
     const signal = operationSignal(options),
@@ -648,6 +648,16 @@ export class RemoteDataset implements SparqlDataset {
     headers.set('content-type', 'application/sparql-update');
     headers.set('accept', 'application/json');
     const bodyText = prologue(text, options);
+    if (statements !== undefined && options.maxRequestBytes !== undefined) {
+      const limit = options.maxRequestBytes;
+      positive(limit, 'maxRequestBytes');
+      const requestBytes = new TextEncoder().encode(bodyText).byteLength;
+      if (requestBytes > limit)
+        throw new BudgetExceededError(
+          `Batch of ${statements} statements needs ${requestBytes} UTF-8 bytes, limit ${limit}`,
+          { statements, requestBytes, limit },
+        );
+    }
     let response: Response;
     try {
       response = await this.client.request(withParams(this.path('update'), p), {
@@ -689,7 +699,23 @@ export class RemoteDataset implements SparqlDataset {
         throw new InvalidInputError('changes must be an integer between 0 and 10000');
       p.set('changes', String(options.changes));
     }
-    headers.set('content-type', 'application/vnd.sparkles.update-preview+json');
+    const discovery = await this.client.request(
+      '/$/openapi.json',
+      { signal, headers: { accept: 'application/json' }, redirect: 'error', cache: 'no-store' },
+      false,
+      (reply) => reply.status === 404 || reply.status === 405,
+    );
+    let advertised = false;
+    if (discovery.ok) {
+      try {
+        advertised = advertisesPreview(await discovery.json());
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    } else await discovery.body?.cancel();
+    if (!advertised)
+      throw new UnsupportedError('The server does not advertise Sparkles update previews');
+    headers.set('content-type', previewMediaType);
     headers.set('accept', 'application/json');
     // Keep form delimiters out of the envelope even if a component mislabels its media type.
     const envelope = JSON.stringify({ previewUpdate: body }).replaceAll('&', '\\u0026');
@@ -718,17 +744,17 @@ export class RemoteDataset implements SparqlDataset {
     return readUpdatePreview(response);
   }
   /** Assemble one SPARQL Update request from individual statements. */
-  batch(updates: readonly string[], options?: UpdateOptions): Promise<UpdateResult>;
+  batch(updates: readonly string[], options?: BatchOptions): Promise<UpdateResult>;
   /** Collect statements synchronously, then submit one SPARQL Update request. */
   batch<T>(
     callback: (
       batch: BatchCollector,
     ) => T & (Extract<T, PromiseLike<unknown>> extends never ? unknown : never),
-    options?: UpdateOptions,
+    options?: BatchOptions,
   ): Promise<UpdateResult>;
   async batch(
     input: readonly string[] | ((batch: BatchCollector) => unknown),
-    options: UpdateOptions = {},
+    options: BatchOptions = {},
   ): Promise<UpdateResult> {
     if (options.dryRun) throw new UnsupportedError('Remote writes do not support dryRun');
     let updates: readonly string[];

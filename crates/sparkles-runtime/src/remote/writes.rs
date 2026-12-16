@@ -79,7 +79,12 @@ pub fn preview_update(
         .req(Method::POST, &path)
         .header("content-type", PREVIEW)
         .header("accept", "application/json")
-        .body(json!({"previewUpdate":update}).to_string());
+        // A legacy form decoder must never see an update selector in the payload.
+        .body(
+            json!({"previewUpdate":update})
+                .to_string()
+                .replace('&', r"\u0026"),
+        );
     let response = with_message(req, message).send()?;
     if !response
         .headers()
@@ -90,6 +95,13 @@ pub fn preview_update(
         bail!("server did not confirm a dry run");
     }
     let status = response.status();
+    let outcome = response.headers().get("sparkles-dry-run-outcome").cloned();
+    let json = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
     let doc = document(response)?;
     let (name, branch) = ds.split_once('@').unwrap_or((ds, "main"));
     check_target(&doc, name, branch)?;
@@ -107,6 +119,9 @@ pub fn preview_update(
         preview.dry_run
             && !preview.committed
             && status == expected
+            && json
+            && outcome.is_some_and(|value| value == preview.outcome.as_str())
+            && (status.is_success() || doc["error"].is_string())
             && preview
                 .graphs
                 .iter()

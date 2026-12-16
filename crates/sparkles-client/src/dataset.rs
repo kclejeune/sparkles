@@ -113,16 +113,28 @@ pub struct UpdateBatch {
     dataset: Dataset,
     text: String,
     count: usize,
+    invalid: Option<usize>,
+    max_request_bytes: Option<usize>,
     options: UpdateOptions,
 }
 
 impl UpdateBatch {
     fn push(&mut self, op: &str) {
-        if self.count > 0 {
-            self.text.push_str(" ;\n");
-        }
-        self.text.push_str(op.trim().trim_end_matches(';'));
+        let entry = crate::batch::entry(op, self.count == 0);
         self.count += 1;
+        if self.count > 1 {
+            self.text.push_str("\n;\n");
+        }
+        if entry.is_none() {
+            self.invalid.get_or_insert(self.count);
+        }
+        self.text.push_str(entry.unwrap_or(op));
+    }
+
+    /// Limit the assembled UTF-8 body, including declarations and separators.
+    pub fn max_request_bytes(mut self, limit: usize) -> Self {
+        self.max_request_bytes = Some(limit);
+        self
     }
 
     /// Add a SPARQL update operation (or several, separated by `;`).
@@ -174,6 +186,20 @@ impl UpdateBatch {
         if self.count == 0 {
             return Err(Error::config("the batch is empty"));
         }
+        if let Some(index) = self.invalid {
+            return Err(Error::config(format!(
+                "invalid batch entry {index}: expected complete operations with declarations only at the start of the batch"
+            )));
+        }
+        if let Some(limit) = self.max_request_bytes
+            && self.text.len() > limit
+        {
+            return Err(Error::config(format!(
+                "batch of {} entries needs {} UTF-8 bytes, limit {limit}",
+                self.count,
+                self.text.len()
+            )));
+        }
         self.dataset.update_with(&self.text, &self.options).await
     }
 }
@@ -224,6 +250,8 @@ impl Dataset {
             dataset: self.clone(),
             text: String::new(),
             count: 0,
+            invalid: None,
+            max_request_bytes: None,
             options: UpdateOptions::default(),
         }
     }
@@ -502,11 +530,57 @@ mod tests {
         assert_eq!(
             b.to_sparql(),
             "INSERT DATA {\n  <http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n  \
-             GRAPH <http://e/g> {\n  <http://e/s> <http://e/p> \"a\" .\n  <http://e/s> <http://e/p> \"b\" .\n  }\n} ;\n\
-             DELETE WHERE { ?s <http://e/q> ?o } ;\n\
+             GRAPH <http://e/g> {\n  <http://e/s> <http://e/p> \"a\" .\n  <http://e/s> <http://e/p> \"b\" .\n  }\n}\n;\n\
+             DELETE WHERE { ?s <http://e/q> ?o }\n;\n\
              DELETE DATA {\n  <http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n}"
         );
         assert!(c.dataset("ds").batch().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_boundaries_and_size_are_checked_before_dispatch() {
+        let ds = Client::new("http://localhost:1").unwrap().dataset("ds");
+        let first = r#"PREFIX e: <urn:> INSERT DATA { e:s e:p "é;#"; e:q <urn:;#iri> } # trailing"#;
+        let batch = ds.batch().update(first).update("CLEAR DEFAULT; # done");
+        assert_eq!(batch.to_sparql(), format!("{first}\n;\nCLEAR DEFAULT"));
+        let bytes = batch.to_sparql().len();
+        let error = batch
+            .max_request_bytes(bytes - 1)
+            .commit()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
+        assert!(error.to_string().contains(&format!("{bytes} UTF-8 bytes")));
+        for invalid in [
+            "",
+            "# empty",
+            "PREFIX x: <urn:>",
+            "PREFIX 1bad: <urn:> CLEAR DEFAULT",
+            "PREFIX bad.: <urn:> CLEAR DEFAULT",
+            "INSERT DATA {",
+            "CLEAR DEFAULT;;",
+            "DELETE DATA { 'open }",
+        ] {
+            assert!(
+                matches!(
+                    ds.batch().update(invalid).commit().await,
+                    Err(Error::Config(_))
+                ),
+                "{invalid}"
+            );
+        }
+        for late in [
+            "# late\nPREFIX e: <urn:> CLEAR ALL",
+            "BASE <urn:> CLEAR ALL",
+            "VERSION \"1.2\" CLEAR ALL",
+        ] {
+            assert!(matches!(
+                ds.batch().update(first).update(late).commit().await,
+                Err(Error::Config(_))
+            ));
+        }
+        let multi = "CLEAR DEFAULT; INSERT DATA {}";
+        assert_eq!(crate::batch::entry(multi, true), Some(multi));
     }
 
     #[test]

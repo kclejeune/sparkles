@@ -59,6 +59,10 @@ test('preview decoder keeps named candidate fields and permits omitted graph-res
 
 test('preview decoder rejects malformed values rather than exposing typed report fields', async () => {
   for (const body of [
+    { graphs: undefined },
+    { graphs: [{ graph: null, inserted: '1', deleted: 0 }] },
+    { graphs: [{ graph: 0, inserted: 1, deleted: 0 }] },
+    { graphs: [{ graph: 'urn:g', inserted: 1 }] },
     { commit: { seq: 8, parent: 7, kind: 'update' } },
     { commit: { ...candidate, bulk: 'no' } },
     { commit: { ...candidate, exact: 1 } },

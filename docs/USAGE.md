@@ -7818,7 +7818,8 @@ An update returns a `Receipt` with the commit it produced, the commit's counts a
 server's whole JSON answer. `UpdateOptions` sets a commit message, a dry run,
 `using-graph-uri` and the server's `timeout`. `ds.batch()` collects updates and quads
 for `INSERT DATA` and `DELETE DATA`, and sends them as one request, which commits all of
-them or none.
+them or none. Declarations belong at the start of the first entry. The optional
+`max_request_bytes(n)` limit counts the complete UTF-8 body including separators.
 
 The names follow Jena's `RDFConnection`:
 

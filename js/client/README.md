@@ -67,7 +67,7 @@ local `timeout` in milliseconds cover the request and body consumption.
 
 ## Preview a change
 
-On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client sends one request using the Sparkles preview media type and requires a marked preview response. This representation requires server support. Older Sparkles servers reject the request before evaluating the update. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The storage byte fields and the refusal's `limit` and `requested` fields are JavaScript numbers. Values outside the safe integer range can be rounded by JSON decoding.
+On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/$/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The storage byte fields and the refusal's `limit` and `requested` fields are JavaScript numbers. Values outside the safe integer range can be rounded by JSON decoding.
 
 Batch and preview POSTs refuse redirects.
 
@@ -76,7 +76,8 @@ Batch and preview POSTs refuse redirects.
 `batch([first, second])` submits one request. Each update may end in a semicolon.
 Sparkles accepts declarations in the first entry or shared `baseIri` and `prefixes`
 options. Sparkles rolls back the whole batch if any operation fails. Other servers
-control their own atomicity. A body-size refusal reports the statement count and UTF-8 size.
+control their own atomicity. The optional `maxRequestBytes` limit applies before dispatch to the complete UTF-8 body,
+including shared declarations and separators. A body-size refusal reports the statement count and UTF-8 size.
 
 `batch(callback)` joins synchronous `batch.update(text)` calls into one SPARQL
 Update request. It rejects empty batches and asynchronous callbacks. For

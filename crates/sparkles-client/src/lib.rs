@@ -47,6 +47,7 @@
 //! [`CancellationToken`].
 
 mod admin;
+mod batch;
 mod body;
 mod client;
 pub mod credentials;
