@@ -188,7 +188,7 @@ impl Reserve {
         Ok(())
     }
 
-    fn push<T>(&mut self, v: &mut Vec<T>, entry: T, s: &Scratch<'_>) -> Result<(), Error> {
+    fn reserve_one<T>(&mut self, v: &mut Vec<T>, s: &Scratch<'_>) -> Result<(), Error> {
         if v.len() == v.capacity() {
             let old = v.capacity();
             let new = old.saturating_mul(2).max(4);
@@ -196,6 +196,35 @@ impl Reserve {
             v.reserve_exact(new - old);
             self.release(old * size_of::<T>(), s);
         }
+        Ok(())
+    }
+
+    fn reserve_map_one<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut HashMap<K, V>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        if map.len() == map.capacity() {
+            let entry = size_of::<(K, V)>();
+            let cap = map.capacity();
+            let old = crate::classify::hash_table_size(cap, entry);
+            let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            // Admit the new hash table while the old table is still live during rehash.
+            self.need(new, s)?;
+            map.reserve(1);
+            let actual = crate::classify::hash_table_size(map.capacity(), entry);
+            self.release(old, s);
+            if actual < new {
+                self.release(new - actual, s);
+            } else if actual > new {
+                self.need(actual - new, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push<T>(&mut self, v: &mut Vec<T>, entry: T, s: &Scratch<'_>) -> Result<(), Error> {
+        self.reserve_one(v, s)?;
         v.push(entry);
         Ok(())
     }
@@ -594,6 +623,16 @@ impl Kb {
 impl WorkerSeed<'_> {
     fn worker(&self, s: &Scratch<'_>) -> Result<Kb, Error> {
         s.grow(self.bytes)?;
+        let complete_abox = match &self.snapshot {
+            Some(snapshot) => match snapshot.restore(s) {
+                Ok(state) => state,
+                Err(e) => {
+                    s.meter.free(self.bytes);
+                    return Err(e);
+                }
+            },
+            None => CompleteAboxState::Unbuilt,
+        };
         Ok(Kb {
             core: Arc::clone(self.core),
             cons: Concepts {
@@ -609,10 +648,7 @@ impl WorkerSeed<'_> {
             data_problems: self.data_problems.clone(),
             data_cache: HashMap::new(),
             base_abox: BaseAboxState::Unbuilt,
-            complete_abox: match &self.snapshot {
-                Some(snapshot) => snapshot.restore(s)?,
-                None => CompleteAboxState::Unbuilt,
-            },
+            complete_abox,
             mem: Reserve {
                 used: self.bytes,
                 reserved: self.bytes,
@@ -849,14 +885,21 @@ impl Kb {
             Con::And(cs) | Con::Or(cs) => cs.len() * size_of::<u32>(),
             _ => 0,
         };
-        // the concept is held by the list and by the index, with its negation and mark
-        self.mem
-            .need(4 * size_of::<Con>() + 2 * parts + 4 * size_of::<u32>(), s)?;
+        // Reserve all backing storage before mutating any dictionary table so
+        // a memory refusal leaves `cons`, `neg`, and `quals` aligned and
+        // meters worker-local pool and hash-table growth before allocation.
+        self.mem.reserve_one(&mut self.cons.local.cons, s)?;
+        self.mem.reserve_map_one(&mut self.cons.local.index, s)?;
+        self.mem.reserve_one(&mut self.neg, s)?;
+        self.mem.reserve_one(&mut self.quals, s)?;
+        if parts > 0 {
+            self.mem.need(2 * parts, s)?;
+        }
         let at = self.cons.len() as u32;
         self.cons.local.cons.push(c.clone());
         self.cons.local.index.insert(c, at);
-        self.mem.push(&mut self.neg, u32::MAX, s)?;
-        self.mem.push(&mut self.quals, false, s)?;
+        self.neg.push(u32::MAX);
+        self.quals.push(false);
         Ok(at)
     }
 

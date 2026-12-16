@@ -4509,6 +4509,7 @@ impl<'a> LocalBase<'a> {
                 affected[x] |= ancestors[p];
             }
         }
+        let top_ancestor = plain.node(&Class::thing()).is_some_and(|x| ancestors[x]);
         let mut fixed = Vec::new();
         let mut temporary = Held::new(s.meter);
         let mut variable = Vec::new();
@@ -4529,6 +4530,9 @@ impl<'a> LocalBase<'a> {
                     }
                     Ok::<(), Error>(())
                 })?;
+                if !changes && top_ancestor && axiom_has_unqualified_card(ax, &mut scan)? {
+                    changes = true;
+                }
             }
             if changes {
                 s.push(&mut variable, ax)?;
@@ -5228,6 +5232,47 @@ fn guarded_union_admission_stops_before_publishing() {
     assert!(matches!(run(0, false, false), Err(Error::Memory { .. })));
 }
 
+fn expr_has_unqualified_card(e: &C, scan: &mut TerminologyScan<'_>) -> Result<bool, Error> {
+    scan.step()?;
+    match e {
+        C::ObjectMinCardinality(_, _, None) | C::ObjectExactCardinality(_, _, None) => Ok(true),
+        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+            for c in cs {
+                if expr_has_unqualified_card(c, scan)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        C::ObjectComplementOf(c) | C::ObjectSomeValuesFrom(_, c) | C::ObjectAllValuesFrom(_, c) => {
+            expr_has_unqualified_card(c, scan)
+        }
+        C::ObjectMinCardinality(_, _, Some(f))
+        | C::ObjectMaxCardinality(_, _, Some(f))
+        | C::ObjectExactCardinality(_, _, Some(f)) => expr_has_unqualified_card(f, scan),
+        _ => Ok(false),
+    }
+}
+
+fn axiom_has_unqualified_card(ax: &K, scan: &mut TerminologyScan<'_>) -> Result<bool, Error> {
+    scan.step()?;
+    if let Some(read) = inclusions(ax) {
+        for (l, r) in read {
+            if expr_has_unqualified_card(l, scan)? || expr_has_unqualified_card(r, scan)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    match ax {
+        K::ClassAssertion(c, _)
+        | K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c) => expr_has_unqualified_card(c, scan),
+        _ => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod leaf_tests {
     use super::super::tests::{class, classify, ontology};
@@ -5310,6 +5355,77 @@ mod leaf_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn root_alternate_delta_reconstructs_unqualified_cardinality_witnesses() {
+        let input = ontology(
+            "SubClassOf(owl:Thing ObjectUnionOf(ObjectSomeValuesFrom(:q :P) ObjectSomeValuesFrom(:q :Q)))
+             SubClassOf(:Child :A)
+             SubClassOf(:W ObjectMaxCardinality(2 :p))
+             SubClassOf(:W ObjectMinCardinality(2 :p))
+             Declaration(Class(:P)) Declaration(Class(:Q)) Declaration(Class(:A))",
+        );
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let (base, triggers): (Vec<_>, Vec<_>) = refs
+            .into_iter()
+            .partition(|ax| dl::is_horn_polled(ax, &mut || Ok::<(), Error>(())).unwrap());
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        let heads = heads(&triggers, true, true, &s).unwrap().unwrap();
+        let plain = plain(
+            &slots,
+            &heads,
+            &base,
+            base.len(),
+            &triggers,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        let n = tax.nodes().len();
+        let child = tax.node_of(&class("Child")).unwrap();
+        let mut cap = Cap::new(n, &s).unwrap();
+        cap.extras.fill(Some(Vec::new()));
+        cap.extras[child] = None;
+        let local = LocalBase::build(&base, &slots, &plain, &cap, &rows, &s)
+            .unwrap()
+            .unwrap();
+        let mut ra = RootAlt {
+            alt_zones: vec![true; plain.zones.len()],
+            open_nodes: vec![false; n],
+            open_ancestors: local.ancestors.clone(),
+        };
+        ra.open_nodes[child] = true;
+        let collect = |parts: &[&Marked<'_>]| {
+            let mut out: Vec<_> = parts
+                .iter()
+                .flat_map(|p| p.kept.iter().copied().chain(&p.owned))
+                .filter(|k| !assertion(k))
+                .cloned()
+                .collect();
+            out.sort();
+            out
+        };
+        for alt in [Some(&ra), None] {
+            let whole = marked(&base, &[], &slots, &plain, alt, &[], &[], &[], &s)
+                .unwrap()
+                .unwrap();
+            let delta = local.delta(&[], &slots, &plain, alt, &s).unwrap().unwrap();
+            assert_eq!(collect(&[&whole]), collect(&[&local.fixed, &delta]));
+        }
     }
 
     #[test]

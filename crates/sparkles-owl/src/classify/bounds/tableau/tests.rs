@@ -3576,3 +3576,86 @@ fn full_roots_visit_descendants_before_ancestors_and_keep_ties_stable() {
         assert_eq!(ids, [1, 3, 2, 0, 4]);
     });
 }
+
+#[test]
+fn intern_memory_refusal_keeps_dictionary_tables_aligned_for_retry() {
+    let axs = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        // Fill until `neg` is at capacity so the next intern must grow `neg`.
+        let mut next_atom = 10_000u32;
+        while kb.neg.len() < kb.neg.capacity() {
+            kb.intern(Con::Atom(next_atom), s).unwrap();
+            next_atom += 1;
+        }
+        // Exhaust the current reserve chunk so `reserve_one(&mut self.neg)` must ask the meter.
+        let refuse = |_: usize| false;
+        let zero = Meter::new(Some(&refuse));
+        let tight = Scratch {
+            meter: &zero,
+            limits: s.limits,
+            work: Cell::new(0),
+        };
+        kb.mem.used = kb.mem.reserved;
+        let before = (kb.cons.len(), kb.neg.len(), kb.quals.len());
+        let candidate = Con::Atom(next_atom);
+        assert!(matches!(
+            kb.intern(candidate.clone(), &tight),
+            Err(Error::Memory { .. })
+        ));
+        assert_eq!((kb.cons.len(), kb.neg.len(), kb.quals.len()), before);
+        assert!(kb.cons.lookup(&candidate).is_none());
+
+        // Retry with headroom succeeds and `not()` does not panic out of bounds.
+        let id = kb.intern(candidate, s).unwrap();
+        let neg_id = kb.not(id, s).unwrap();
+        assert_eq!(kb.neg[id as usize], neg_id);
+        assert_eq!(kb.cons.len(), kb.neg.len());
+        assert_eq!(kb.cons.len(), kb.quals.len());
+        kb.free(s);
+    });
+}
+
+#[test]
+fn worker_local_concept_pool_growth_admits_vec_and_hashmap_rehash() {
+    let axs = ontology("Declaration(Class(:A))");
+    let rows: Vec<_> = axs.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let seed = kb.workers(s).unwrap();
+        // Trigger multiple `cons.local.cons` Vec doublings and `cons.local.index` rehashes
+        // in a worker under a tight meter cap; admission must fail before exceeding the cap.
+        let cap_bytes = seed.bytes.saturating_add(512 * 1024);
+        let allow = |bytes: usize| bytes <= cap_bytes;
+        let bounded = Meter::new(Some(&allow));
+        let bs = Scratch {
+            meter: &bounded,
+            limits: s.limits,
+            work: Cell::new(0),
+        };
+        let mut worker = seed.worker(&bs).unwrap();
+        let mut refused = false;
+        for i in 0..20_000u32 {
+            match worker.intern(Con::Atom(100_000 + i), &bs) {
+                Ok(_) => {
+                    assert_eq!(worker.cons.len(), worker.neg.len());
+                    assert_eq!(worker.cons.len(), worker.quals.len());
+                    assert!(bounded.mark() <= cap_bytes);
+                }
+                Err(Error::Memory { .. }) => {
+                    refused = true;
+                    assert_eq!(worker.cons.len(), worker.neg.len());
+                    assert_eq!(worker.cons.len(), worker.quals.len());
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(refused, "worker concept pool should hit the bounded meter");
+        worker.free(&bs);
+        assert_eq!(bounded.mark(), 0);
+        drop(seed);
+        kb.free(s);
+    });
+}

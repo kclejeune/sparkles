@@ -1687,6 +1687,9 @@ pub fn undefer(st: &mut State) {
     {
         x.horn.lazy = false;
         x.horn.dirty = true;
+        x.horn.flushed_alls = 0;
+        x.horn.flushed_holders = 0;
+        x.horn.flushed_succ = 0;
     }
 }
 
