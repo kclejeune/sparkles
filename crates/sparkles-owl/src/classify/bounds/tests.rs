@@ -6996,7 +6996,8 @@ fn medium_tableau_handles_a_universal_under_a_negated_existential() {
     let (true, tax, _) = answer.unwrap() else {
         panic!()
     };
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 1);
+    assert!(sat.split_answer.is_some());
     assert!(tax.is_subclass(&class("X"), &Class::new(crate::vocab::OWL_NOTHING)));
 }
 

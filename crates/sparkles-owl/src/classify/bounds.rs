@@ -6098,6 +6098,27 @@ fn classify_inner(
     let Some(mut low_types) = types(&low.sat, &low_tax, &individuals, false, &s)? else {
         return Ok(None);
     };
+    // Ground class and type generators cannot change the told role
+    // hierarchy. Capture it while the corresponding lower index is live.
+    let direct = effort.probes.is_none()
+        && subset.is_none()
+        && nameless.is_empty()
+        && individuals.len() < u32::MAX as usize
+        && limits.charge.is_none()
+        && limits.deadline.is_none()
+        && limits.cancelled.is_none()
+        && limits.dl_work.is_none()
+        && limits.dl_attempt_work.is_none()
+        && limits.dl_attempt_width.is_none()
+        && limits.max_memory.is_none_or(|m| m >= 256 << 20);
+    let capture = |low: &Live<'_>| {
+        if direct && low.sat.index.is_some() {
+            publish::capture(&low.sat, &s)
+        } else {
+            Ok(None)
+        }
+    };
+    let mut roles = capture(&low)?;
     let lower_bytes = Cell::new(low.held.bytes);
     let mut saved_low = if can_keep_low(low.held.bytes, &meter) {
         Some((low, low_stats, low_with))
@@ -6235,6 +6256,25 @@ fn classify_inner(
                     proved.dedup();
                     let after_heap = heap(&proved);
                     meter.free(before_heap.saturating_sub(after_heap));
+                    if (!proved.is_empty() || saved_low.is_none())
+                        && let Some(answer) = (publish::Settlement {
+                            low: &low_tax,
+                            names: &individuals,
+                            types: &low_types,
+                            proved: &proved,
+                        })
+                        .publish(
+                            sat,
+                            roles.take(),
+                            rows,
+                            session,
+                            retained,
+                            start,
+                            &s,
+                        )?
+                    {
+                        return Ok(Some(answer));
+                    }
                     meter.free(
                         low_tax
                             .estimated_bytes()
@@ -6519,6 +6559,8 @@ fn classify_inner(
             && limits.max_memory.is_some_and(|m| {
                 m >= super::HORN_MEMORY_CEILING.saturating_mul(2) && live_bytes(&meter) <= m / 4
             });
+        drop(roles.take());
+        roles = capture(&next)?;
         lower_bytes.set(lower_bytes.get().max(next.held.bytes));
         saved_low = if retain_refined || can_keep_low(next.held.bytes, &meter) {
             Some((next, stats, with))
@@ -11263,6 +11305,25 @@ fn classify_inner(
         }
     }
     effort.guarded = cap.guarded;
+    // Only a completed, unrestricted ledger reaches this point. A
+    // partial batch cannot leave its worklist until all obligations, including
+    // type and bottom questions, have been decided. Do not use partial
+    // answers or any proof suppressed by a projection mask here.
+    if !cap.broken
+        && cap.count > 0
+        && cap.extra_types.is_some()
+        && (!generators.axioms.is_empty() || saved_low.is_none())
+        && let Some(answer) = (publish::Settlement {
+            low: &low_tax,
+            names: &individuals,
+            types: &low_types,
+            proved: &generators.axioms,
+        })
+        .publish(sat, roles.take(), rows, session, retained, start, &s)?
+    {
+        return Ok(Some(answer));
+    }
+    drop(roles);
     cap.free(&meter);
     meter.free(
         low_tax
@@ -11341,6 +11402,7 @@ pub(super) fn covered_candidate(ax: &K) -> bool {
 pub(super) mod finite;
 mod guarded;
 mod inactive;
+mod publish;
 mod split;
 mod tableau;
 #[cfg(test)]

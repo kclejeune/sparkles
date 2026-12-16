@@ -4463,7 +4463,7 @@ fn run_source_block(
 }
 
 /// Executes a budgeted taxonomy build step against `session` + `meter`.
-fn build_taxonomy_with_session<T>(
+pub(super) fn build_taxonomy_with_session<T>(
     session: &Session<'_>,
     retained: usize,
     meter: &Meter<'_>,
