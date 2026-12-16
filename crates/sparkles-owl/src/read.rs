@@ -252,14 +252,14 @@ pub struct ReadOptions {
     pub max_diagnostics: usize,
 }
 
-/// A note about the read: a repair made in lenient mode, or an error of a strict read.
+/// A repair or warning from a lenient read, or an error from a strict read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
     /// what the note is about: `undeclared` (an entity typed from its use), `shared` (a
     /// structure used more than once), `untyped` (an expression node without its
     /// `rdf:type`), `header` (several ontology nodes), `missing-main` (an `owl:Axiom`
-    /// node whose triple is absent) or `unmapped` (a triple a strict read cannot map)
+    /// node whose triple is absent) or `unmapped` (an unmapped triple or n-ary axiom).
     pub code: &'static str,
     pub message: String,
     /// indices of the triples involved, into [`Ontology::triples`]
@@ -1683,6 +1683,44 @@ impl<'a> Parser<'a> {
     fn infer(&mut self) {
         if !self.admit(0) {
             return;
+        }
+        // Class membership is unambiguous here, even for reserved vocabulary
+        // such as rdf:Statement. Establish it before rules that inspect fillers.
+        // A property list alone cannot distinguish object from data properties.
+        for &i in self.idx.pred(v::OWL_MEMBERS) {
+            if !self.inference_step() {
+                return;
+            }
+            let tr = &self.idx.t[i];
+            if (self.terms && !self.reach[i])
+                || !matches!(tr.subject, NamedOrBlankNode::BlankNode(_))
+                || !self.inference_type(tr.subject.as_ref(), v::OWL_ALL_DISJOINT_CLASSES)
+            {
+                continue;
+            }
+            for item in self.list_items_loose(tr.object.as_ref()) {
+                if !self.inference_step() {
+                    return;
+                }
+                let TermRef::NamedNode(n) = item else {
+                    continue;
+                };
+                let iri = n.as_str();
+                let kinds = self.typing.kinds(iri);
+                if !kinds.has(EntityKind::Class)
+                    && !kinds.has(EntityKind::Datatype)
+                    && builtin_kind(iri).is_none()
+                {
+                    if !self.admit(160 + iri.len()) {
+                        return;
+                    }
+                    self.typing
+                        .inferred
+                        .entry(iri.to_owned())
+                        .or_default()
+                        .add(EntityKind::Class);
+                }
+            }
         }
         let mut incident: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         let mut pending = FxHashMap::default();
@@ -3698,6 +3736,7 @@ impl<'a> Parser<'a> {
                 nodes.push((i, b.as_ref(), o.as_str()));
             }
         }
+        let mut unmapped = BTreeMap::new();
         for (ti, x, ty) in nodes {
             if self.refused.get() {
                 return;
@@ -3720,6 +3759,13 @@ impl<'a> Parser<'a> {
                 self.members_axiom(xk, ty)
             };
             let Some((kind, mut ts)) = parsed else {
+                if !self.strict && !self.terms && ty != v::OWL_NEGATIVE_PROPERTY_ASSERTION {
+                    // Order the warnings independently of the order of the type triples.
+                    if !self.admit(if unmapped.is_empty() { 1024 } else { 256 }) {
+                        return;
+                    }
+                    unmapped.insert((ty, x.as_str()), ti);
+                }
                 continue;
             };
             ts.push(ti);
@@ -3728,6 +3774,16 @@ impl<'a> Parser<'a> {
             // the node's type triple is the root of the axiom, which has no main triple
             self.account(ti, &kind);
             self.commit(kind, anns, ts, None);
+        }
+        for ((ty, node), ti) in unmapped {
+            if !self.admit(256 + ty.len() + node.len()) {
+                return;
+            }
+            self.warn(
+                "unmapped",
+                format!("<{ty}> at _:{node} has unmappable members and was left unmapped"),
+                vec![ti],
+            );
         }
     }
 

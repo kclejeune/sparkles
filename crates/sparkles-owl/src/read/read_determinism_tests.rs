@@ -1305,3 +1305,74 @@ fn inference_polls_across_short_scans_and_inside_absent_postings() {
     assert_eq!(parser.inference_steps.get(), 32);
     assert!(parser.diags.is_empty());
 }
+
+#[test]
+fn lenient_disjoint_classes_in_an_import_keep_reserved_members() {
+    let mut triples = parse_ttl(":root a owl:Ontology ; owl:imports :import . :A a owl:Class .");
+    let mut graphs = vec![0; triples.len()];
+    triples.extend(parse_ttl(
+        ":import a owl:Ontology . [] a owl:AllDisjointClasses ; owl:members (:A rdf:Statement :B) .",
+    ));
+    graphs.resize(triples.len(), 1);
+    let statement = "http://www.w3.org/1999/02/22-rdf-syntax-ns#Statement";
+    let mapped = |o: &super::Ontology| {
+        o.axiom_set().any(|a| {
+            matches!(&a.kind, AxiomKind::DisjointClasses(items)
+            if items.len() == 3 && items.iter().any(|c| matches!(c,
+                ClassExpression::Class(Class(iri)) if iri.as_str() == statement)))
+        })
+    };
+    let strict = read(
+        triples.clone(),
+        graphs.clone(),
+        &[0],
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
+    assert!(!mapped(&strict));
+    assert!(strict.error_count > 0);
+    for _ in 0..2 {
+        let o = read(
+            triples.clone(),
+            graphs.clone(),
+            &[0],
+            ReadOptions::default(),
+        );
+        assert!(mapped(&o), "{:?}", o.diagnostics);
+        let warnings: Vec<_> = o
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "undeclared")
+            .collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].message.contains("example.org/B"));
+        assert!(warnings[1].message.contains(statement));
+        triples.reverse();
+        graphs.reverse();
+    }
+}
+
+#[test]
+fn unmapped_property_lists_warn_once_per_axiom_in_lexical_order() {
+    let mut triples = parse_ttl(
+        "_:z a owl:AllDisjointProperties ; owl:members (:a :b) .
+         _:a a owl:AllDisjointProperties ; owl:members (:p :q) .",
+    );
+    for _ in 0..2 {
+        let o = read_graph(triples.clone(), ReadOptions::default());
+        let warnings: Vec<_> = o
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "unmapped")
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        for (d, label) in warnings.iter().zip(["_:a", "_:z"]) {
+            assert!(d.message.contains(label));
+            assert_eq!(d.triples.len(), 1);
+            assert_eq!(triples[d.triples[0]].subject.to_string(), label);
+        }
+        triples.reverse();
+    }
+}

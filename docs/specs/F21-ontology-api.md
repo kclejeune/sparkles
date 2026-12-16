@@ -615,6 +615,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Item 973 infers each undeclared named class in an `owl:AllDisjointClasses` list
+during a lenient read, including `rdf:Statement` in an imported graph. An n-ary
+axiom that still cannot be mapped receives an `unmapped` warning in a full
+lenient read. Strict reads continue to require the declared roles.
+
 The adopted ontology API includes typed axiom and inferred named-class reads,
 functional and Manchester expression or frame syntax, and term and hierarchy
 operations across the API, CLI and MCP where those operations are exposed. Items
