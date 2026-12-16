@@ -195,6 +195,11 @@ pub(super) fn seed(
         let Some(c) = get(me) else { continue };
         let mut st = c.st.lock();
         if !st.init || st.bottom {
+            // A closed row no longer propagates. Do not retain an Arc
+            // whose storage is billed to the retiring dictionary.
+            if st.props.is_shared() {
+                st.props = Default::default();
+            }
             continue;
         }
         if st
@@ -209,9 +214,10 @@ pub(super) fn seed(
         if renumbered {
             st.disj.clear();
         }
+        let mut rebind = st.props.is_shared();
         for &e in &st.subs {
             tick(1)?;
-            if st.props.is_shared()
+            if rebind
                 && let Some(list) = old.shared_exist(e)
                 && st.props.reads(list)
             {
@@ -220,6 +226,7 @@ pub(super) fn seed(
                 };
                 st.props = Default::default();
                 st.props.share(replacement);
+                rebind = false;
             }
             if !watched.has(e) {
                 continue;
@@ -317,6 +324,9 @@ pub(super) fn seed(
                     }
                 }
             }
+        }
+        if rebind {
+            return Ok(None);
         }
         if dirty {
             budget.push_vec(&mut seeds, me)?;

@@ -5456,6 +5456,32 @@ impl Index {
     pub fn exist_of(&self, h: &Head) -> &[(Role, Ex)] {
         h.exist.of(&self.exist)
     }
+    /// Move passive output rules to a suffix of their original allocation.
+    /// The disposable index keeps the other rules in their original order.
+    pub(super) fn detach_outputs(
+        &mut self,
+        f: Ex,
+        passive: impl Fn(&Self, Role, Ex) -> bool,
+    ) -> u32 {
+        let span = self.head(f).exist;
+        let end = span.start + span.len;
+        let mut write = span.start;
+        for read in span.start..end {
+            let (r, e) = self.exist[read as usize];
+            if !passive(self, r, e) {
+                self.exist.swap(write as usize, read as usize);
+                write += 1;
+            }
+        }
+        self.heads[f as usize].exist.len = write - span.start;
+        if write == end { 0 } else { end }
+    }
+
+    pub(super) fn outputs(&self, f: Ex, end: u32) -> &[(Role, Ex)] {
+        let span = self.head(f).exist;
+        &self.exist[(span.start + span.len) as usize..end as usize]
+    }
+
     /// The list of [`Index::exist_of`] for the expression `e` as a shared allocation,
     /// when it is long enough for a context to read it in place of a copy.
     #[inline]

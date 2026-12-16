@@ -17889,6 +17889,23 @@ impl Saturation {
                 let _ = prev_tax_bytes;
             }
         }
+        let observer = if self.skip_dl
+            && !with_taxonomy
+            && !partial
+            && !reuse
+            && n >= 65_536
+            && limits.deadline.is_none()
+            && limits.cancelled.is_none()
+            && charge_fn.is_none()
+        {
+            bounds::observed_targets::TargetObserver::detach(&mut ix, base, max_memory, 4096)
+        } else {
+            None
+        };
+        if let Some(o) = &observer {
+            base += o.bytes();
+            peak_after_pre = peak_after_pre.max(base);
+        }
         let bounds = Bounds {
             threads: saturation_threads,
             deadline: limits.deadline,
@@ -18149,6 +18166,15 @@ impl Saturation {
                 return Err(stopped(s));
             }
         };
+        if let Some(observer) = observer {
+            observer.finish(
+                &ix,
+                &self.ctx,
+                dynamic.as_ref().unwrap(),
+                &mut totals,
+                max_memory,
+            )?;
+        }
         #[cfg(test)]
         if let Some(d) = dl_run.as_ref() {
             // Never trigger merge or split discovery in later marking/test rounds.

@@ -11480,6 +11480,7 @@ pub(super) mod aliases;
 pub(super) mod complement;
 mod covered;
 mod horn_delta;
+pub(super) mod observed_targets;
 
 /// A named conjunctive alternative can close this union in two Horn runs.
 /// Keep its name available until the occurrence check has run.
