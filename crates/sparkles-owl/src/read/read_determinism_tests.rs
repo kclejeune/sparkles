@@ -1376,3 +1376,57 @@ fn unmapped_property_lists_warn_once_per_axiom_in_lexical_order() {
         triples.reverse();
     }
 }
+
+#[test]
+fn disjoint_lists_do_not_retype_reserved_predicates() {
+    let triples = parse_ttl(
+        ":A a owl:Class . _:bad a owl:AllDisjointClasses ; owl:members (:A rdf:type owl:imports) .",
+    );
+    let result = read_graph(triples, ReadOptions::default());
+    for iri in [super::v::RDF_TYPE, super::v::OWL_IMPORTS] {
+        assert!(!result.typing.is(iri, EntityKind::Class));
+    }
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "unmapped")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unmapped_lists_deduplicate_type_triples_and_obey_diagnostic_limits() {
+    let mut triples = parse_ttl(
+        "_:z a owl:AllDisjointProperties ; owl:members (:a :b) .
+         _:a a owl:AllDisjointProperties ; owl:members (:p :q) .",
+    );
+    triples.push(triples[0].clone());
+    for _ in 0..2 {
+        let o = read_graph(
+            triples.clone(),
+            ReadOptions {
+                max_diagnostics: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(o.diagnostics.len(), 1);
+        assert_eq!(o.diagnostics[0].code, "unmapped");
+        assert!(o.diagnostics[0].message.contains("_:a"));
+        assert_eq!(o.diagnostics_dropped, 1);
+        triples.reverse();
+    }
+    let graphs = vec![0; triples.len()];
+    let refuse = |bytes| bytes == 0;
+    let mut parser = super::Parser::new(
+        &triples,
+        &graphs,
+        ReadOptions::default(),
+        super::Scope::All,
+        Some(&refuse),
+    );
+    parser.blank_axioms();
+    assert!(parser.refused.get());
+    assert!(parser.diags.is_empty());
+}

@@ -1707,9 +1707,11 @@ impl<'a> Parser<'a> {
                 };
                 let iri = n.as_str();
                 let kinds = self.typing.kinds(iri);
-                if !kinds.has(EntityKind::Class)
+                // rdf:Statement is an RDF class used in imported closures.
+                // Do not reinterpret reserved syntax such as rdf:type as a class.
+                if (!v::is_reserved(iri) || iri == oxrdf::vocab::rdf::STATEMENT.as_str())
+                    && !kinds.has(EntityKind::Class)
                     && !kinds.has(EntityKind::Datatype)
-                    && builtin_kind(iri).is_none()
                 {
                     if !self.admit(160 + iri.len()) {
                         return;
@@ -3761,10 +3763,15 @@ impl<'a> Parser<'a> {
             let Some((kind, mut ts)) = parsed else {
                 if !self.strict && !self.terms && ty != v::OWL_NEGATIVE_PROPERTY_ASSERTION {
                     // Order the warnings independently of the order of the type triples.
-                    if !self.admit(if unmapped.is_empty() { 1024 } else { 256 }) {
-                        return;
+                    let cost = if unmapped.is_empty() { 1024 } else { 256 };
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        unmapped.entry((ty, x.as_str()))
+                    {
+                        if !self.admit(cost) {
+                            return;
+                        }
+                        entry.insert(ti);
                     }
-                    unmapped.insert((ty, x.as_str()), ti);
                 }
                 continue;
             };
