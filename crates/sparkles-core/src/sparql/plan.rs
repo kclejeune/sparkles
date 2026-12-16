@@ -1090,6 +1090,8 @@ pub struct Planner<'a> {
     default_filter: OnceCell<Arc<PreparedGraphSet>>,
     named_filter: OnceCell<Arc<PreparedGraphSet>>,
     checked_exists: std::cell::RefCell<Option<super::checked_syntax::Sources>>,
+    #[cfg(test)]
+    ordinary_containers: bool,
     root_payload: Option<Reservation>,
     branch_payload: std::cell::RefCell<Option<Reservation>>,
     branch_shared_payload: std::cell::RefCell<Option<Reservation>>,
@@ -1178,6 +1180,8 @@ impl<'a> Planner<'a> {
             default_filter: OnceCell::new(),
             named_filter: OnceCell::new(),
             checked_exists: Default::default(),
+            #[cfg(test)]
+            ordinary_containers: false,
             root_payload: None,
             branch_payload: Default::default(),
             branch_shared_payload: Default::default(),
@@ -1365,22 +1369,25 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Plan `gp` on the default graph as a checked graph branch is planned, with fresh
-    /// credit from `preparation`, for the tests that compare the two routes.
+    /// Remove just the consumed inputs' node storage. Shared backing has
+    /// independent credit and may still be reachable through a candidate.
+    pub(super) fn take_input_credit(&self, a: &Node, b: &Node) -> Result<Reservation> {
+        let mut active = self.branch_payload.borrow_mut();
+        let held = active.as_mut().expect("checked join");
+        let mut used = super::checked_layout::Layout::retained(held.preparation());
+        used.node(a)?;
+        used.node(b)?;
+        Ok(held.split(used.bytes()))
+    }
+
+    /// Keep the checked dataset and optimizer settings while comparing the
+    /// ordinary planning containers with the admitted ones.
     #[cfg(test)]
-    pub(super) fn plan_admitted_for_test(
-        &mut self,
-        gp: &GraphPattern,
-        preparation: &Preparation,
-    ) -> Result<Node> {
-        let previous = self.branch_payload.replace(Some(preparation.reserve(0)?));
-        let previous_shared = self
-            .branch_shared_payload
-            .replace(Some(preparation.reserve(0)?));
-        let node = self.plan(gp, &ActiveGraph::Default, Vec::new());
-        self.branch_payload.replace(previous);
-        self.branch_shared_payload.replace(previous_shared);
-        node
+    pub(super) fn ordinary_for_test(ctx: &'a Ctx) -> Self {
+        Self {
+            ordinary_containers: true,
+            ..Self::new(ctx)
+        }
     }
 
     /// Report a checked planning phase, which rechecks the request's controls. The
@@ -1705,7 +1712,41 @@ impl<'a> Planner<'a> {
     }
 
     pub fn plan(&mut self, gp: &GraphPattern, g: &ActiveGraph, filters: Vec<Expr>) -> Result<Node> {
-        self.plan_inner(gp, g, filters, false)
+        // Activate the checked containers before even the outer projection or
+        // VALUES table allocates. Recursive calls inherit the active charge.
+        // Speculative EXISTS has its own planning charge.
+        #[cfg(test)]
+        if self.ordinary_containers {
+            return self.plan_inner(gp, g, filters, false);
+        }
+        let Some(preparation) = &self.ctx.source_preparation else {
+            return self.plan_inner(gp, g, filters, false);
+        };
+        if self.plan_charge.is_some() || self.branch_payload.get_mut().is_some() {
+            return self.plan_inner(gp, g, filters, false);
+        }
+        let sources = super::checked_syntax::Sources::new(gp, preparation)?;
+        let payload = preparation.reserve(0)?;
+        let shared = preparation.reserve(0)?;
+        self.branch_payload.replace(Some(payload));
+        self.branch_shared_payload.replace(Some(shared));
+        self.checked_exists.replace(Some(sources));
+        let result = self.plan_inner(gp, g, filters, false);
+        self.checked_exists.take();
+        let mut held = self.branch_payload.take().expect("root plan");
+        let shared = self.branch_shared_payload.take().expect("shared root plan");
+        let node = result?;
+        let mut retained = super::checked_layout::Layout::retained(preparation);
+        retained.node(&node)?;
+        held.grow_to(retained.bytes())?;
+        held.release_to(retained.bytes());
+        held.merge(shared);
+        if let Some(root) = &mut self.root_payload {
+            root.merge(held);
+        } else {
+            self.root_payload = Some(held);
+        }
+        Ok(node)
     }
 
     pub(super) fn take_root_payload(&mut self) -> Option<Reservation> {
@@ -1722,39 +1763,6 @@ impl<'a> Planner<'a> {
     ) -> Result<Node> {
         self.ctx.check()?;
         use GraphPattern as GP;
-        // A simple GRAPH is flattened into the surrounding group. Start the same
-        // admission as for a per-graph branch before collecting any of its items.
-        // Speculative EXISTS planning already has a separate planning charge.
-        if let Some(preparation) = &self.ctx.source_preparation
-            && self.plan_charge.is_none()
-            && self.branch_payload.get_mut().is_none()
-            && matches!(
-                gp,
-                GP::Graph { .. } | GP::Join { .. } | GP::Path { .. } | GP::LeftJoin { .. }
-            )
-        {
-            let sources = super::checked_syntax::Sources::new(gp, preparation)?;
-            let payload = preparation.reserve(0)?;
-            let shared = preparation.reserve(0)?;
-            self.branch_payload.replace(Some(payload));
-            self.branch_shared_payload.replace(Some(shared));
-            self.checked_exists.replace(Some(sources));
-            let result = self.plan_inner(gp, g, filters, distinct_count);
-            self.checked_exists.take();
-            let mut held = self.branch_payload.take().expect("root plan");
-            let shared = self.branch_shared_payload.take().expect("shared root plan");
-            let node = result?;
-            let mut retained = super::checked_layout::Layout::retained(preparation);
-            retained.node(&node)?;
-            held.release_to(retained.bytes());
-            held.merge(shared);
-            if let Some(root) = &mut self.root_payload {
-                root.merge(held);
-            } else {
-                self.root_payload = Some(held);
-            }
-            return Ok(node);
-        }
         match gp {
             // QLever's `SERVICE spatialSearch:` joined after a left pattern
             GP::Join { left, right } if super::spatialsearch::is_spatial_search_gp(right) => {
@@ -3329,17 +3337,13 @@ impl<'a> Planner<'a> {
                 ));
             }
             PP::NamedNode(n) => items.push(Item::Triple(Triple {
-                t: [
-                    s,
-                    PT::C(self.ctx.intern_term(&Term::NamedNode(n.clone()))),
-                    o,
-                ],
+                t: [s, PT::C(self.path_predicate(n)?), o],
                 graph: g.clone(),
                 src: src.clone(),
             }))?,
             PP::Reverse(p) => self.collect_path(o, p, s, g, items, src)?,
             PP::Sequence(a, b) => {
-                let mid = PT::V(self.ctx.fresh_var());
+                let mid = PT::V(self.fresh_path_var()?);
                 self.collect_path(s, a, mid, g, items, src)?;
                 self.collect_path(mid, b, o, g, items, src)?;
             }
@@ -3352,7 +3356,7 @@ impl<'a> Planner<'a> {
                     let to = if i + 1 == *min && *max == Some(*min) {
                         o
                     } else {
-                        PT::V(self.ctx.fresh_var())
+                        PT::V(self.fresh_path_var()?)
                     };
                     self.collect_path(from, path, to, g, items, src)?;
                     from = to;
@@ -4970,6 +4974,13 @@ impl<'a> Planner<'a> {
                     if let Some(preparation) = &self.ctx.source_preparation {
                         let names = self.prepare_graph_names(*v, preparation)?;
                         let est = names.table.len() as f64;
+                        // The table carries its own reservation. Its wrapper
+                        // also owns a schema, certainty, estimates and text.
+                        self.admit_payload(|layout| {
+                            layout.slots::<VarId>(2)?;
+                            layout.map::<VarId, f64>(1)?;
+                            layout.add(64)
+                        })?;
                         return Ok(Node::leaf(
                             Kind::GraphNames(names),
                             vec![*v],
@@ -5705,6 +5716,7 @@ impl<'a> Planner<'a> {
         }
         let mut result = if leaves.is_empty() {
             drop(leaves);
+            self.admit_payload(|layout| layout.add("unit".len()))?;
             Node::unit()
         } else if leaves.iter().any(|l| l[0].is_empty()) {
             let mut vars: Vec<VarId> = leaves.iter().flat_map(|l| l[0].vars.clone()).collect();
@@ -5961,7 +5973,10 @@ impl<'a> Planner<'a> {
             }
         }
         let mut leaves: Vec<Option<Vec<Node>>> = leaves.into_iter().map(Some).collect();
-        let mut group_list: Vec<_> = groups.into_values().collect();
+        // FromIterator can allocate a minimum of four slots for a single
+        // group. The checked layout admits at most one slot per leaf.
+        let mut group_list = Vec::with_capacity(groups.len());
+        group_list.extend(groups.into_values());
         // Component member lists are disjoint, nonempty and ascending, so ordering them by
         // their first member equals the lexicographic order and they never tie.
         group_list.sort_unstable_by_key(|members| members[0]);
@@ -6529,37 +6544,78 @@ impl<'a> Planner<'a> {
 
     // --------------------------------------------------------------- paths ------
 
+    fn fresh_path_var(&self) -> Result<VarId> {
+        if let Some(credit) = self.branch_payload.borrow().as_ref() {
+            self.ctx.fresh_var_prepared(credit.preparation())
+        } else {
+            Ok(self.ctx.fresh_var())
+        }
+    }
+
+    fn path_predicate(&self, n: &oxrdf::NamedNode) -> Result<Id> {
+        if self.branch_payload.borrow().is_some() {
+            self.ctx.intern_iri_checked(n.as_str())
+        } else {
+            Ok(self.ctx.intern_term(&Term::NamedNode(n.clone())))
+        }
+    }
+
     /// The predicates of a path that is an alternative of predicates and inverse
     /// predicates, each with whether it is inverted. A predicate that is not in the
     /// store has no edges and is left out. `None` when the path is not such an
     /// alternative, or when a predicate is a term of the query's local facts.
-    fn alt_preds(&mut self, inner: &PropertyPathExpression) -> Option<Vec<(u64, bool)>> {
+    fn alt_preds(&self, inner: &PropertyPathExpression) -> Result<Option<Vec<(u64, bool)>>> {
         use PropertyPathExpression as PP;
         if !matches!(inner, PP::Alternative(..)) {
-            return None;
+            return Ok(None);
         }
-        let mut alts = Vec::new();
-        flatten_alt(inner, &mut alts);
-        let mut preds = Vec::new();
+        let mut alts = self.planning_vec()?;
+        flatten_alt_into(inner, &mut |alt| alts.push(alt))?;
+        let mut preds = self.planning_vec()?;
         for a in alts {
             let (n, rev) = match a {
                 PP::NamedNode(n) => (n, false),
                 PP::Reverse(r) => match &**r {
                     PP::NamedNode(n) => (n, true),
-                    _ => return None,
+                    _ => return Ok(None),
                 },
-                _ => return None,
+                _ => return Ok(None),
             };
-            let id = self.ctx.intern_term(&Term::NamedNode(n.clone()));
+            let id = self.path_predicate(n)?;
             if self.ctx.unknown_const(id) {
                 continue;
             }
             if id.tag() == Tag::Local {
-                return None;
+                return Ok(None);
             }
-            preds.push((id.0, rev));
+            preds.push((id.0, rev))?;
         }
-        Some(preds)
+        let (preds, credit) = preds.into_parts();
+        if let Some(credit) = credit {
+            self.retain_planning(credit);
+        }
+        Ok(Some(preds))
+    }
+
+    fn path_description(&self, p: &PathItem) -> Result<String> {
+        use std::fmt::Write;
+        let mut active = self.branch_payload.borrow_mut();
+        let Some(credit) = active.as_mut() else {
+            return Ok(format!(
+                "{} {} {}",
+                self.pt_str(&p.s),
+                p.path,
+                self.pt_str(&p.o)
+            ));
+        };
+        let preparation = credit.preparation();
+        let mut text = PreparationText::new(preparation)?;
+        self.write_checked_plan_term(&mut text, preparation, p.s)?;
+        let _ = write!(text, " {} ", p.path);
+        self.write_checked_plan_term(&mut text, preparation, p.o)?;
+        let (desc, held) = text.finish()?;
+        credit.merge(held);
+        Ok(desc)
     }
 
     fn attach_path(&mut self, left: Node, p: PathItem) -> Result<Node> {
@@ -6582,11 +6638,15 @@ impl<'a> Planner<'a> {
                     self.collect_path(p.s, a, p.o, &p.graph, &mut items, &p.src)?;
                     branches.push(self.plan_group(items, Vec::new())?)?;
                 }
-                return Ok(join(left, self.union_for_branch(branches)?, self.ctx));
+                return super::joinorder::join_admitted(
+                    left,
+                    self.union_for_branch(branches)?,
+                    self,
+                );
             }
             PP::NegatedPropertySet(set) => {
                 // ?s ?p ?o FILTER(?p NOT IN set) (forward only; spargebra splits inverses)
-                let pv = self.ctx.fresh_var();
+                let pv = self.fresh_path_var()?;
                 let t = Triple {
                     t: [p.s, PT::V(pv), p.o],
                     graph: p.graph.clone(),
@@ -6627,7 +6687,7 @@ impl<'a> Planner<'a> {
                 let mut items = self.planning_vec()?;
                 self.collect_path(p.s, &p.path, p.o, &p.graph, &mut items, &p.src)?;
                 let n = self.plan_group(items, Vec::new())?;
-                return Ok(join(left, n, self.ctx));
+                return super::joinorder::join_admitted(left, n, self);
             }
         };
         let Some((gf, gvar)) = self.graph_filter(&p.graph)? else {
@@ -6638,9 +6698,9 @@ impl<'a> Planner<'a> {
             PT::V(v) => PathEnd::Var(v),
         };
         let simple = match inner {
-            PP::NamedNode(n) => Some((self.ctx.intern_term(&Term::NamedNode(n.clone())), false)),
+            PP::NamedNode(n) => Some((self.path_predicate(n)?, false)),
             PP::Reverse(r) => match &**r {
-                PP::NamedNode(n) => Some((self.ctx.intern_term(&Term::NamedNode(n.clone())), true)),
+                PP::NamedNode(n) => Some((self.path_predicate(n)?, true)),
                 _ => None,
             },
             _ => None,
@@ -6655,10 +6715,12 @@ impl<'a> Planner<'a> {
         // bound or constant end walks from that end by index lookups, rather than
         // reading every edge of the alternative into memory first.
         let preds = match (simple, count) {
-            (None, None) if bound_side || const_end => self.alt_preds(inner),
+            (None, None) if bound_side || const_end => self.alt_preds(inner)?,
             _ => None,
         };
-        let mut children = Vec::new();
+        // Either the edge plan or the binding side, or both, become children.
+        // Charge the exact child slots as each input becomes known.
+        let mut children = self.planning_vec()?;
         let mut edge_vars = None;
         let simple = match simple {
             None if preds.is_some() => None,
@@ -6672,19 +6734,42 @@ impl<'a> Planner<'a> {
             }
             Some((id, rev)) if id.tag() != Tag::Local || self.ctx.local_facts => Some((id.0, rev)),
             _ => {
-                let (a, b) = (self.ctx.fresh_var(), self.ctx.fresh_var());
+                let (a, b) = (self.fresh_path_var()?, self.fresh_path_var()?);
+                // Interning may retire the context's previous name vector.
+                // Observe the edge subplan after that transfer.
+                #[cfg(test)]
+                let _edges = crate::test_alloc::Stage::enter(0);
                 let mut items = self.planning_vec()?;
                 self.collect_path(PT::V(a), inner, PT::V(b), &p.graph, &mut items, &None)?;
                 let edges = self.plan_group(items, Vec::new())?;
-                let mut keep = vec![a, b];
+                self.admit_payload(|layout| layout.slots::<VarId>(3))?;
+                let mut keep = Vec::with_capacity(3);
+                keep.extend([a, b]);
                 if let Some(g) = gvar {
                     keep.push(g);
                 }
-                children.push(project(edges, keep, self.ctx));
+                children.push(self.project_for_branch(edges, keep)?)?;
                 edge_vars = Some((a, b));
                 None
             }
         };
+        // Observe the path's own storage separately from its edge subplan.
+        #[cfg(test)]
+        let _operator = crate::test_alloc::Stage::enter(0);
+        // A path adds at most two endpoints and one graph variable. The
+        // bound traversal also retains the left schema and certainty list.
+        let width = if bound_side { left.vars.len() } else { 0 }.saturating_add(3);
+        self.admit_payload(|layout| {
+            layout.slots::<PathSpec>(1)?;
+            layout.slots::<VarId>(3)?;
+            layout.slots::<VarId>(width)?;
+            if bound_side {
+                layout.slots::<VarId>(left.certain.len().saturating_add(3))?;
+            }
+            layout.map::<VarId, f64>(width)?;
+            layout.graph(&gf)
+        })?;
+        let desc = self.path_description(&p)?;
         let spec = PathSpec {
             subj: to_end(p.s),
             obj: to_end(p.o),
@@ -6698,7 +6783,7 @@ impl<'a> Planner<'a> {
             count,
             src: p.src.clone(),
         };
-        let mut vars = Vec::new();
+        let mut vars = Vec::with_capacity(3);
         for e in [&spec.subj, &spec.obj] {
             if let PathEnd::Var(v) = e
                 && !vars.contains(v)
@@ -6709,24 +6794,29 @@ impl<'a> Planner<'a> {
         if let Some(g) = gvar {
             vars.push(g);
         }
-        let desc = format!("{} {} {}", self.pt_str(&p.s), p.path, self.pt_str(&p.o));
         let fanout = 10.0;
         if let Some(bv) = bound_var
             && bound_side
         {
             // bound-side traversal from the left input (QLever TransitivePath with bound side)
             let est = left.est * fanout;
-            let mut out_vars = left.vars.clone();
+            let mut out_vars = Vec::with_capacity(left.vars.len() + vars.len());
+            out_vars.extend_from_slice(&left.vars);
             for v in &vars {
                 if !out_vars.contains(v) {
                     out_vars.push(*v);
                 }
             }
-            let mut certain = left.certain.clone();
+            let mut certain = Vec::with_capacity(left.certain.len() + vars.len());
+            certain.extend_from_slice(&left.certain);
             certain.extend(vars.iter().copied());
             let dist = out_vars.iter().map(|&v| (v, est)).collect();
             let cost = left.cost + est;
-            children.push(left);
+            children.push(left)?;
+            let (children, slots) = children.into_parts();
+            if let Some(slots) = slots {
+                self.retain_planning(slots);
+            }
             let _ = bv;
             return Ok(Node {
                 kind: Kind::Path {
@@ -6757,12 +6847,19 @@ impl<'a> Planner<'a> {
             est,
             desc,
         );
+        let (children, slots) = children.into_parts();
+        if let Some(slots) = slots {
+            self.retain_planning(slots);
+        }
         n.children = children;
         n.cost = est * 2.0 + n.children.iter().map(|c| c.cost).sum::<f64>();
         if left.vars.is_empty() && matches!(left.kind, Kind::Values(_)) {
             return Ok(n);
         }
-        Ok(join(left, n, self.ctx))
+        // Joining consumes both inputs, whose credit predates this stage.
+        #[cfg(test)]
+        drop(_operator);
+        super::joinorder::join_admitted(left, n, self)
     }
     fn plan_left_join(&self, l: Node, r: Node, expr: Option<Expr>) -> Result<Node> {
         if !l.is_empty()
@@ -10240,15 +10337,6 @@ fn flatten_alt_into<'g>(
     }
 }
 
-fn flatten_alt<'g>(p: &'g PropertyPathExpression, out: &mut Vec<&'g PropertyPathExpression>) {
-    if let PropertyPathExpression::Alternative(a, b) = p {
-        flatten_alt(a, out);
-        flatten_alt(b, out);
-    } else {
-        out.push(p);
-    }
-}
-
 pub(super) fn has_exists(e: &Expression) -> bool {
     let mut found = false;
     fn walk(e: &Expression, f: &mut bool) {
@@ -11167,7 +11255,7 @@ mod reifier_checked_planning_tests {
         planner_ok.branch_payload.replace(None);
         assert_eq!(prep_ok.inner_used(), base_ok);
 
-        // Case 4 (full checked planner end-to-end via plan_admitted_for_test):
+        // Case 4 (full checked planner end-to-end):
         let q_full =
             format!("SELECT ?c ?p ?o WHERE {{ ?c <{RDF_REIFIES}> <<( <urn:o_0> ?p ?o )>> }}");
         let parsed_full = super::super::parse_query(&q_full, None, &[]).unwrap();
@@ -11180,7 +11268,7 @@ mod reifier_checked_planning_tests {
         ctx_full.source_preparation = Some(prep_full.clone());
         let mut planner_full = Planner::new(&ctx_full);
         let plan_full = planner_full
-            .plan_admitted_for_test(gp_full, &prep_full)
+            .plan(gp_full, &ActiveGraph::Default, Vec::new())
             .expect("full checked planning of selective reifier scan must succeed");
         fn has_reifier_scan(n: &Node) -> bool {
             n.operator() == "ReifierScan" || n.children.iter().any(has_reifier_scan)

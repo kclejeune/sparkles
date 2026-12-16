@@ -364,6 +364,8 @@ fn leaf_kept(held: Option<Reservation>) -> Option<Reservation> {
 /// route the join is admitted as [`build_join`] admits one.
 pub(super) fn join_admitted(a: Node, b: Node, pl: &Planner) -> Result<Node> {
     #[cfg(test)]
+    let input_origin = crate::test_alloc::Origin::now();
+    #[cfg(test)]
     let _stage = crate::test_alloc::Stage::enter(7);
     let ctx = pl.ctx;
     let mut keys = 0;
@@ -388,14 +390,20 @@ pub(super) fn join_admitted(a: Node, b: Node, pl: &Planner) -> Result<Node> {
         })
     }))?;
     let keeps_input = held.is_some() && plan::join_keeps_input(&a, &b);
+    // A keyed join selects a copy. Keep its two inputs admitted through
+    // selection, then retire them as soon as join has consumed both nodes.
+    let inputs = (keys > 0)
+        .then(|| pl.take_input_credit(&a, &b))
+        .transpose()?;
+    #[cfg(test)]
+    let inputs = crate::test_alloc::Settled::new(input_origin, inputs);
     let n = plan::join(a, b, ctx);
+    drop(inputs);
     if let Some(mut held) = held {
         if keeps_input {
             drop(held);
         } else if keys > 0 {
-            // Unlike build_join, join selects a candidate made from copies of
-            // both inputs. Keep the entire winner covered until the enclosing
-            // group settles its original inputs against the retained plan.
+            // The winner owns the replacement copies along with its metadata.
             let mut layout = super::checked_layout::Layout::retained(held.preparation());
             layout.node(&n)?;
             debug_assert!(layout.bytes() <= held.bytes());

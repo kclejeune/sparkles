@@ -3722,9 +3722,28 @@ impl Ctx {
             return Ok(id);
         }
 
-        let id = VarId::try_from(names.len()).map_err(|_| preparation.exhausted())?;
         let mut text = PreparationText::new(preparation)?;
         text.push_str(name)?;
+        self.push_prepared_var(&mut names, text, preparation)
+    }
+
+    /// Allocate a path's internal variable under the same query-owned credit
+    /// as a user variable, choosing its name while holding the write lock.
+    pub(super) fn fresh_var_prepared(&self, preparation: &Preparation) -> Result<VarId> {
+        use std::fmt::Write;
+        let mut names = self.var_names.write();
+        let mut text = PreparationText::new(preparation)?;
+        let _ = write!(text, " _{}", names.len());
+        self.push_prepared_var(&mut names, text, preparation)
+    }
+
+    fn push_prepared_var(
+        &self,
+        names: &mut Vec<String>,
+        text: PreparationText,
+        preparation: &Preparation,
+    ) -> Result<VarId> {
+        let id = VarId::try_from(names.len()).map_err(|_| preparation.exhausted())?;
         let mut paid = self.prepared_var_names.lock();
         if names.len() == names.capacity() {
             let capacity = names
@@ -3742,8 +3761,8 @@ impl Ctx {
                 .map_err(|_| preparation.exhausted())?;
             // Reallocation is committed as a unit so cancellation cannot remove
             // names already in use by another part of the query.
-            replacement.append(&mut names);
-            let old = std::mem::replace(&mut *names, replacement);
+            replacement.append(names);
+            let old = std::mem::replace(names, replacement);
             drop(old);
             paid.vector = Some(vector_credit);
         }

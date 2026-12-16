@@ -1806,6 +1806,15 @@ fn transferred_vocabulary_literal_frees_its_buffer_before_original_preparation_c
     assert_eq!(preparation.inner_used(), original);
 }
 
+/// The context keeps projected names even on refusal. Include their
+/// admitted storage in the baseline when measuring only plan credit.
+fn preintern_projection(ctx: &Ctx, names: &[&str]) {
+    let prep = ctx.source_preparation.as_ref().unwrap();
+    for name in names {
+        ctx.var_prepared(name, prep).unwrap();
+    }
+}
+
 #[test]
 fn controlled_default_plan_keeps_graph_filter_memory_admitted() {
     use crate::sparql::ctx::UNION_GRAPH_IRI;
@@ -1835,6 +1844,7 @@ fn controlled_default_plan_keeps_graph_filter_memory_admitted() {
     let snap = store.snapshot();
     let data = DataGraph::new(snap, Some(UNION_GRAPH_IRI), &[], &[]).unwrap();
     let ctx = validation_query_context(&data, opts()).unwrap();
+    preintern_projection(&ctx, &["s"]);
     let preparation = ctx.source_preparation.as_ref().unwrap().clone();
     let before = preparation.inner_used();
     let Query::Select { pattern, .. } = parse_query(
@@ -1906,6 +1916,7 @@ fn checked_non_simple_graph_charges_branches_after_graph_names_fit() {
     drop(twin);
     let dropped = twin_preparation.inner_used();
     let ctx = validation_query_context(&data, opts()).unwrap();
+    preintern_projection(&ctx, &["g"]);
     let preparation = ctx.source_preparation.clone().unwrap();
     let filler = preparation.reserve(preparation.room() - 8192).unwrap();
     let plan_query = |query: &str, refused: bool| {
@@ -2102,6 +2113,7 @@ fn checked_graph_r12_refuses_before_copying_exists() {
     let store = checked_graph_fixture(2);
     let data = physical_default(&store);
     let ctx = validation_query_context(&data, opts()).unwrap();
+    preintern_projection(&ctx, &["g", "hit"]);
     let prep = ctx.source_preparation.as_ref().unwrap();
     let empty = prep.inner_used();
     let filler = prep.reserve(prep.room() - 8192).unwrap();
@@ -2145,6 +2157,7 @@ fn checked_graph_r12_admits_simultaneous_keyed_values_copies() {
     let store = checked_graph_fixture(4);
     let data = physical_default(&store);
     let ctx = validation_query_context(&data, opts()).unwrap();
+    preintern_projection(&ctx, &["g"]);
     let prep = ctx.source_preparation.as_ref().unwrap();
     let empty = prep.inner_used();
     let filler = prep.reserve(prep.room() - ROOM).unwrap();
@@ -3680,14 +3693,14 @@ fn checked_graph_r12_join_order_matches_ordinary_plan_text() {
             unreachable!()
         };
         // A fresh planner per route, since a planner numbers the patterns it plans.
-        let ordinary = Planner::new(&ctx)
+        let ordinary = Planner::ordinary_for_test(&ctx)
             .plan(&pattern, &plan::ActiveGraph::Default, Vec::new())
             .unwrap();
         let before = prep.inner_used();
         let live_before = ctx.live_bytes();
         let rounds = DP_ROUNDS.with(std::cell::Cell::get);
         let checked = Planner::new(&ctx)
-            .plan_admitted_for_test(&pattern, &prep)
+            .plan(&pattern, &plan::ActiveGraph::Default, Vec::new())
             .unwrap();
         let rounds = DP_ROUNDS.with(std::cell::Cell::get) - rounds;
         println!("width {width}: {rounds} rounds");
@@ -4580,7 +4593,7 @@ fn checked_graph_r12_filter_input_lists_match_ordinary() {
         let Query::Select { pattern, .. } = parse_query(&text, None, &[]).unwrap() else {
             unreachable!()
         };
-        let ordinary = Planner::new(&ctx)
+        let ordinary = Planner::ordinary_for_test(&ctx)
             .plan(&pattern, &plan::ActiveGraph::Default, Vec::new())
             .unwrap();
         // The checked plan may take the query context's first growth step for the plan
@@ -4589,7 +4602,7 @@ fn checked_graph_r12_filter_input_lists_match_ordinary() {
         let before = prep.inner_used();
         let live_before = ctx.live_bytes();
         let checked = Planner::new(&ctx)
-            .plan_admitted_for_test(&pattern, &prep)
+            .plan(&pattern, &plan::ActiveGraph::Default, Vec::new())
             .unwrap();
         assert_eq!(ctx.live_bytes(), live_before, "{name}: live bytes");
         ctx.shrink_retained(0).unwrap();
@@ -5342,4 +5355,139 @@ fn ordinary_exists_syntax_admission_refuses_at_boundary() {
     assert!(spec.view_patterns().is_some());
     drop(spec);
     assert_eq!(ok_ctx.live_bytes(), ok_base);
+}
+
+/// A preparation still owns its control block after the query context drops.
+fn idle_source_bytes(data: &crate::validation::DataGraph) -> u64 {
+    let ctx = validation_query_context(data, opts()).unwrap();
+    let prep = ctx.source_preparation.clone().unwrap();
+    drop(ctx);
+    prep.inner_used()
+}
+
+#[test]
+fn checked_root_refuses_standalone_storage_before_allocation() {
+    use plan::{ActiveGraph, Planner};
+
+    let data = physical_default(&store());
+    let values = "1 ".repeat(8192);
+    let triples = (0..512)
+        .map(|i| format!("?x{i} <urn:p> ?x{} . ", i + 1))
+        .collect::<String>();
+    let projection = (0..4096).map(|i| format!("?x{i} ")).collect::<String>();
+    for (name, query) in [
+        (
+            "VALUES",
+            format!("SELECT * WHERE {{ VALUES ?x {{ {values} }} }}"),
+        ),
+        ("BGP", format!("SELECT ?x0 WHERE {{ {triples} }}")),
+        ("projection", format!("SELECT {projection} WHERE {{}}")),
+    ] {
+        let Query::Select { pattern, .. } = parse_query(&query, None, &[]).unwrap() else {
+            unreachable!()
+        };
+        let ctx = validation_query_context(&data, opts()).unwrap();
+        let prep = ctx.source_preparation.as_ref().unwrap().clone();
+        let filler = prep.reserve(prep.room() - 4096).unwrap();
+        let mut result = None;
+        let largest = crate::test_alloc::record_largest(|| {
+            result = Some(Planner::new(&ctx).plan(&pattern, &ActiveGraph::Default, Vec::new()));
+        });
+        assert!(
+            matches!(
+                result,
+                Some(Err(Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::error::BudgetKind::Memory,
+                    ..
+                })))
+            ),
+            "{name} did not refuse under the 4 KiB ceiling, largest allocation {largest}"
+        );
+        assert!(largest <= 4096, "{name} allocated {largest} before refusal");
+        drop(result);
+        drop(filler);
+        drop(ctx);
+        assert_eq!(
+            prep.inner_used(),
+            idle_source_bytes(&data),
+            "{name} left outstanding credit"
+        );
+    }
+}
+
+#[test]
+fn checked_closure_path_admits_construction() {
+    use plan::{ActiveGraph, Planner};
+
+    let data = physical_default(&checked_graph_fixture(2));
+    let ctx = validation_query_context(&data, opts()).unwrap();
+    let prep = ctx.source_preparation.as_ref().unwrap();
+    let Query::Select { pattern, .. } = parse_query(
+        "SELECT * WHERE { GRAPH ?g { ?s (<urn:p>|<urn:q>)* ?o } }",
+        None,
+        &[],
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let mut planner = Planner::new(&ctx);
+    let mut node = None;
+    let excess = crate::test_alloc::record_unadmitted(prep, || {
+        node = Some(
+            planner
+                .plan(&pattern, &ActiveGraph::Default, Vec::new())
+                .unwrap(),
+        );
+    });
+    assert_eq!(excess[0], 0, "{excess:?}");
+    assert!(excess.iter().all(|&bytes| bytes <= 512), "{excess:?}");
+    let mut layout = checked_layout::Layout::retained(prep);
+    layout.node(node.as_ref().unwrap()).unwrap();
+    assert!(planner.take_root_payload().unwrap().bytes() >= layout.bytes());
+}
+
+#[test]
+fn checked_keyed_path_chain_releases_superseded_inputs() {
+    use plan::{ActiveGraph, Planner};
+
+    let data = physical_default(&store());
+    let set = (0..64)
+        .map(|i| format!("<urn:skip:{i}>"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let chain = (0..24)
+        .map(|i| format!("?x{i} !({set}) ?x{} . ", i + 1))
+        .collect::<String>();
+    let query = format!("SELECT * WHERE {{ GRAPH ?g {{ {chain} }} }}");
+    let Query::Select { pattern, .. } = parse_query(&query, None, &[]).unwrap() else {
+        unreachable!()
+    };
+    // The inputs and all candidates fit in two MiB, but the sum of the
+    // discarded winners of earlier joins would exhaust that limit.
+    let ctx = validation_query_context(
+        &data,
+        QueryOptions {
+            max_memory_bytes: Some(2 << 20),
+            ..opts()
+        },
+    )
+    .unwrap();
+    let prep = ctx.source_preparation.as_ref().unwrap().clone();
+    let mut planner = Planner::new(&ctx);
+    let node = planner
+        .plan(&pattern, &ActiveGraph::Default, Vec::new())
+        .unwrap();
+    let mut kept = checked_layout::Layout::retained(&prep);
+    kept.node(&node).unwrap();
+    let peak = prep.test_peak();
+    println!("peak {peak}, retained {}", kept.bytes());
+    drop(node);
+    drop(planner);
+    drop(ctx);
+    assert_eq!(prep.inner_used(), idle_source_bytes(&data));
+    assert!(
+        peak <= 8 * kept.bytes(),
+        "peak {peak}, retained {}",
+        kept.bytes()
+    );
 }
