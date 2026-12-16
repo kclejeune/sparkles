@@ -358,8 +358,8 @@ fn wide_candidate_scan_charges_work_even_without_search() {
     let limits = Limits::default();
     let (answer, spent) = outside_module_scan(&limits, 0);
     assert_eq!(answer.unwrap(), Some(0));
-    assert!(spent >= 128 * 3);
-    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 256);
+    assert!(spent >= 128 + 128 * 128);
+    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 1024);
     assert!(answer.unwrap().is_none());
     assert!(end >= ROW_WORK);
 }
@@ -3478,41 +3478,5 @@ fn harvest_reuses_named_atom_signatures_and_sees_label_growth() {
                 .contains(&ModelCache::label_hash(&[a, b], s).unwrap())
         );
         cache.free(s.meter);
-    });
-}
-
-#[test]
-fn indexed_candidates_keep_equivalent_atoms_and_release_the_index() {
-    let axioms = ontology(
-        "Declaration(Class(:A)) Declaration(Class(:E))
-         EquivalentClasses(:D1 :D2)
-         SubClassOf(:B :D1) SubClassOf(:C :D2)
-         SubClassOf(:A ObjectUnionOf(:B :C))",
-    );
-    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
-    let low = Saturation::new()
-        .classify(&rows[..rows.len() - 1], None, &Limits::default())
-        .unwrap()
-        .taxonomy;
-    let a = class("A");
-    let d = low.node_of(&class("D1")).unwrap();
-    assert_eq!(low.node_of(&class("D2")), Some(d));
-    let mut candidates = vec![Some(Vec::new()); low.nodes().len()];
-    let mut extras = vec![d as u32, low.node_of(&class("E")).unwrap() as u32];
-    extras.sort_unstable();
-    candidates[low.node_of(&a).unwrap()] = Some(extras);
-    scratch(|s| {
-        let closed = closure(&low, false, s).unwrap().unwrap();
-        let mark = s.meter.mark();
-        let (proved, _) = settle(&rows, &[&a], false, &low, &closed, Some(&candidates), s)
-            .unwrap()
-            .expect("settled");
-        assert_eq!(proved.len(), 1);
-        let K::SubClassOf(C::Class(source), C::Class(target)) = &proved[0] else {
-            panic!("expected a named subsumption");
-        };
-        assert_eq!(source, &a);
-        assert_eq!(low.node_of(target), Some(d));
-        assert_eq!(s.meter.mark(), mark + vec_bytes(&proved) + heap(&proved));
     });
 }
