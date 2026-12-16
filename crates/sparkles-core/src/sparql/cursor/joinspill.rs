@@ -1532,6 +1532,18 @@ mod tests {
             batch_rows: 1,
             ..Default::default()
         };
+        // Use the first component as graph scope. The other component
+        // establishes a shared domain, but only within the same graph.
+        let minus = binary(Kind::Minus { scope: Some(0) }, left.clone(), right.clone());
+        let eager = exec::execute_materialized(&ctx, &minus).unwrap().0;
+        assert_eq!(eager.table.cols[3], [value(1), value(3)]);
+        let mut op = Operator::build(&ctx, minus, FallbackPolicy::RejectMaterialization).unwrap();
+        let mut kept = Vec::new();
+        while let Some(batch) = op.next(&ctx, &options, 1).unwrap() {
+            kept.extend_from_slice(&batch.table.cols[3]);
+        }
+        assert_eq!(kept, eager.table.cols[3]);
+
         for optional in [false, true] {
             let kind = if optional {
                 Kind::LeftJoin { expr: None }
@@ -1563,6 +1575,13 @@ mod tests {
                 expected.push((value(3), Id::UNDEF));
             }
             assert_eq!(actual, expected);
+            let eager = exec::execute_materialized(&ctx, &node).unwrap().0;
+            let pairs = eager.table.cols[3]
+                .iter()
+                .copied()
+                .zip(eager.table.cols[4].iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(pairs, expected);
             if !optional {
                 assert_eq!(build().count_input(&ctx, &options).unwrap(), Some(5));
             }

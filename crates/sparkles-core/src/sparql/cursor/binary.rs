@@ -641,7 +641,6 @@ impl Binary {
             build: &self.build.as_ref().expect("captured build").table,
             shared: &self.shared,
             index: self.index.as_ref(),
-            probe_keys: None,
             probe_key_cols: self.index_key.as_ref().and_then(JoinKey::probe_cols),
             equality: self
                 .equality

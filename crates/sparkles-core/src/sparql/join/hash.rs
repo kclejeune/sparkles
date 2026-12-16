@@ -104,7 +104,7 @@ impl HashIndex {
     }
 
     /// Index the build rows on the keys `keys`, one per row, which probe column `probe`
-    /// is compared with unless the probe brings keys of its own ([`Join::probe_keys`]).
+    /// is compared with unless the probe hashes [`Join::probe_key_cols`].
     pub(crate) fn from_keys(ctx: &Ctx, keys: &[Id], probe: usize) -> Result<Self> {
         Self::build(ctx, keys, probe, false)
     }
@@ -494,12 +494,8 @@ pub(crate) struct Join<'a> {
     pub build: &'a Table,
     pub shared: &'a [(usize, usize)],
     pub index: Option<&'a HashIndex>,
-    /// The key of each probe row when the index is keyed on a hash of several columns,
-    /// in place of the probe column the index names. The shared columns are then checked
-    /// on every candidate, since keys of other rows can share the hash.
-    pub probe_keys: Option<&'a [Id]>,
-    /// Probe columns to hash on demand via [`composite_key`] when the index is keyed on
-    /// a composite hash without materializing a probe-key buffer.
+    /// Columns to hash on demand for a composite index. The kernel rechecks
+    /// all shared columns because distinct tuples can share a hash.
     pub probe_key_cols: Option<&'a [usize]>,
     /// A keyed join's equality: the probe column and the index of the build values.
     pub equality: Option<(usize, &'a EqualityIndex)>,
@@ -553,9 +549,7 @@ impl Join<'_> {
         }
         Ok(match self.index {
             Some(index) => {
-                let key = if let Some(keys) = self.probe_keys {
-                    keys[row]
-                } else if let Some(cols) = self.probe_key_cols {
+                let key = if let Some(cols) = self.probe_key_cols {
                     composite_key(cols, |c| self.probe.cols[c][row])
                 } else {
                     self.probe.cols[index.probe][row]
@@ -623,7 +617,7 @@ impl Join<'_> {
         {
             // Every build row binds the key, so a bound probe row matches exactly the rows
             // of its key. Whole rows go into the pairs while they fit, written in place.
-            let keys = self.probe_keys.unwrap_or(&probe.cols[index.probe]);
+            let keys = &probe.cols[index.probe];
             let mut w = lp.len();
             lp.resize(limit, 0);
             rp.resize(limit, 0);

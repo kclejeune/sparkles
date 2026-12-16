@@ -37,6 +37,9 @@ The [command-line tools](querying/formats-and-tooling.md#command-line) and
 help check syntax before execution. The [native JSON format](API.md#applicationx-sparklesjson-ui-result-format)
 returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
+For joins on several variables, [query execution](querying/README.md#planning-and-execution)
+can count matching tuples without storing every pair of rows.
+
 ## Storage and history
 
 A commit number identifies a revision, and reading it requires retained data.

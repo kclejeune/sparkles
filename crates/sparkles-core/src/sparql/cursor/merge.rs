@@ -2013,6 +2013,20 @@ mod tests {
         };
         assert_eq!(op.count_input(&ctx, &options).unwrap(), Some(expected));
         let streamed = ctx.mem_peak();
+
+        // The hash path retains its build and one multiplicity per distinct tuple.
+        // The probe still arrives in batches, even with a constant first key.
+        let hash = context(1 << 20);
+        let mut node = join(side.clone(), side.clone());
+        node.kind = Kind::Join {
+            algo: JoinAlgo::Hash,
+            keys: vec![0, 1],
+        };
+        let mut hashed =
+            Operator::build(&hash, node, FallbackPolicy::RejectMaterialization).unwrap();
+        assert_eq!(hashed.count_input(&hash, &options).unwrap(), Some(expected));
+        let hash_peak = hash.mem_peak();
+
         // Reproduce the retired fallback's live allocations with real pair
         // vectors, excluding the joined table since it only counted pairs.
         let eager = context(u64::MAX);
@@ -2034,10 +2048,11 @@ mod tests {
             .charge(((li.capacity() + rj.capacity()) * size_of::<u32>()) as u64)
             .unwrap();
         eprintln!(
-            "streamed peak {streamed} bytes, both inputs and pairs {} bytes",
+            "merge peak {streamed} bytes, hash peak {hash_peak} bytes, both inputs and pairs {} bytes",
             eager.mem_peak()
         );
         assert!(streamed < eager.mem_peak());
+        assert!(hash_peak < eager.mem_peak());
     }
 
     /// Counting a merge join needs only the lengths of its equal-key runs, so a run

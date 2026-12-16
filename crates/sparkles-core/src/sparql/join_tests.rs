@@ -107,6 +107,35 @@ fn nested_loop(l: &Table, r: &Table, vars: &[VarId], left: bool) -> Vec<Vec<Id>>
     rows
 }
 
+/// An unbound suffix needs compatibility checks even when the other two
+/// columns form an exact key. Only the small build needs a row-sized index.
+#[test]
+fn composite_count_scratch_does_not_scale_with_nullable_probe_rows() {
+    let store = Store::in_memory(Default::default());
+    let mut ctx = ctx_with(&store, Optimizations::ALL);
+    let mut probe = Table::new(vec![0, 1, 2]);
+    for i in 1..=16384 {
+        probe.push_row(&[Id(7), Id(i), if i == 1 { Id::UNDEF } else { Id(10) }]);
+    }
+    let mut build = Table::new(vec![2, 1, 0]);
+    for (suffix, key) in [(11, 1), (11, 1), (10, 2), (11, 2), (0, 3)] {
+        build.push_row(&[Id(suffix), Id(key), Id(7)]);
+    }
+    // Keep the input columns charged. The spare room cannot hold even
+    // one additional Id per probe row.
+    let inputs = probe.capacity_bytes() + build.capacity_bytes();
+    ctx.mem_limit = inputs + (16 << 10);
+    let ctx = ctx.into_shared();
+    let _held = ctx.charge(inputs).unwrap();
+    for (left, right) in [(&probe, &build), (&build, &probe)] {
+        for merge in [false, true] {
+            assert_eq!(exec::join_count(&ctx, left, right, merge).unwrap(), 4);
+            assert_eq!(ctx.live_bytes(), inputs);
+        }
+    }
+    assert!(ctx.mem_peak() <= ctx.mem_limit);
+}
+
 /// One part of the rounds of the flat hash join check. Each round seeds its own stream so
 /// non-matching shards skip table generation and sorting while keeping every round
 /// identical in any split. `(round + round / 10) % parts` spreads the large tables of every

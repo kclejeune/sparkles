@@ -95,6 +95,12 @@ flowchart TD
 
 Eager and streaming share join, grouping, and serialization kernels. Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text, history, GeoSPARQL, paths, and `SERVICE path:search` stream under memory credit and cancel on disconnect ([spec](../specs/X14-unified-executor/SPEC.md#outcome)). Merge `OPTIONAL` tests matched chunks and emits an unbound right row if none pass. **Facets** in the UI brushes values into filters.
 
+Hash joins use the shared variables that both inputs always bind as a tuple key.
+Merge joins match runs in the common sort order. Unbound values remain compatible
+with bound values, and the active graph alone cannot remove a row in `MINUS`.
+When the key determines the whole match, `COUNT(*)` can count duplicate rows by
+multiplying run lengths or looking up multiplicities without storing every pair.
+
 ![Query page Facets tab brushing join years into a FILTER](../images/query-facets.png)
 
 #### Disk spill

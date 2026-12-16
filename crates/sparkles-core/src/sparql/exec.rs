@@ -5946,13 +5946,12 @@ fn hash_filter(ctx: &Ctx, join: &Join) -> Result<Vec<bool>> {
     Ok(keep)
 }
 
-/// The hash table of an eager join's build side: the table itself, the probe side's
-/// composite keys when the table is keyed on several columns, and the charge of the
-/// keys while the probe runs.
+/// Only the build needs a key per row. The probe hashes the bound columns
+/// on demand and checks the shared columns of each candidate for collisions.
 struct EagerIndex<'a> {
     index: Option<HashIndex>,
-    probe_keys: Option<Vec<Id>>,
-    _keys: Option<super::ctx::Charge<'a>>,
+    probe_key_cols: Option<Vec<usize>>,
+    _columns: Option<Charge<'a>>,
 }
 
 impl EagerIndex<'_> {
@@ -5970,8 +5969,7 @@ impl EagerIndex<'_> {
             build,
             shared,
             index: self.index.as_ref(),
-            probe_keys: self.probe_keys.as_deref(),
-            probe_key_cols: None,
+            probe_key_cols: self.probe_key_cols.as_deref(),
             equality: None,
             minus_skip: None,
             range: None,
@@ -5997,36 +5995,37 @@ fn hash_index<'a>(
         // nothing to find: every probe row visits the no rows there are
         return Ok(EagerIndex {
             index: None,
-            probe_keys: None,
-            _keys: None,
+            probe_key_cols: None,
+            _columns: None,
         });
     }
-    let exact: Vec<(usize, usize)> = shared
+    let mut exact = shared
         .iter()
         .copied()
-        .filter(|&(p, b)| !has_undef(probe, p) && !has_undef(build, b))
-        .collect();
-    let (index, probe_keys, keys) = if let [(p, b)] = exact[..] {
-        // the one column neither side leaves unbound is the key
-        (Some(HashIndex::new(ctx, build, b, p)?), None, None)
-    } else if exact.len() > 1 {
-        let keys = ctx.charge((probe.len() + build.len()) as u64 * 8 + 64)?;
-        let composite = |t: &Table, cols: &[usize]| -> Result<Vec<Id>> {
-            map_rows(ctx, t.len(), t.len() >= PAR_THRESHOLD, |i| {
-                hash::composite_key(cols, |c| t.cols[c][i])
-            })
-        };
-        let bcols: Vec<usize> = exact.iter().map(|&(_, b)| b).collect();
-        let pcols: Vec<usize> = exact.iter().map(|&(p, _)| p).collect();
-        let build_keys = composite(build, &bcols)?;
-        let index = HashIndex::from_keys(ctx, &build_keys, usize::MAX)?;
-        drop(build_keys);
-        (Some(index), Some(composite(probe, &pcols)?), Some(keys))
-    } else {
-        match hash::key_column(ctx, probe, build, shared)? {
+        .filter(|&(p, b)| !has_undef(probe, p) && !has_undef(build, b));
+    let (index, probe_key_cols, columns) = match (exact.next(), exact.next()) {
+        (Some(first), Some(second)) => {
+            let column_bytes = crate::algo::memory::bytes::<usize>(shared.len())?;
+            let columns = ctx.charge(column_bytes)?;
+            let _build_cols = ctx.charge(column_bytes)?;
+            let mut pcols = Vec::with_capacity(shared.len());
+            let mut bcols = Vec::with_capacity(shared.len());
+            for (p, b) in [first, second].into_iter().chain(exact) {
+                pcols.push(p);
+                bcols.push(b);
+            }
+            let _scratch = ctx.charge(crate::algo::memory::bytes::<Id>(build.len())?)?;
+            let keys = map_rows(ctx, build.len(), build.len() >= PAR_THRESHOLD, |i| {
+                hash::composite_key(&bcols, |c| build.cols[c][i])
+            })?;
+            let index = HashIndex::from_bound(ctx, &keys, usize::MAX)?;
+            (Some(index), Some(pcols), Some(columns))
+        }
+        (Some((p, b)), None) => (Some(HashIndex::new(ctx, build, b, p)?), None, None),
+        (None, _) => match hash::key_column(ctx, probe, build, shared)? {
             Some((p, b)) => (Some(HashIndex::new(ctx, build, b, p)?), None, None),
             None => (None, None, None),
-        }
+        },
     };
     if let Some(index) = &index {
         *note = Some(format!(
@@ -6037,8 +6036,8 @@ fn hash_index<'a>(
     }
     Ok(EagerIndex {
         index,
-        probe_keys,
-        _keys: keys,
+        probe_key_cols,
+        _columns: columns,
     })
 }
 
@@ -7227,7 +7226,6 @@ fn keyed_join(
         build: r,
         shared: &[],
         index: None,
-        probe_keys: None,
         probe_key_cols: None,
         equality: Some((lc, &index)),
         minus_skip: None,
