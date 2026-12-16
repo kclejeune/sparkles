@@ -2126,16 +2126,16 @@ impl Witnesses<'_> {
 /// an earlier filler that implies this entry. Only live supporters count,
 /// since a later filler may have displaced one with an incomplete proof row.
 /// This preserves the pairwise algorithm's choice even on cycles.
-fn compact_fillers(
+fn compact_fillers<const WORDS: usize, const N: usize>(
     ix: &Index,
     fs: &mut [Ex],
     work: &mut usize,
     out: &impl Sink,
 ) -> Result<usize, ()> {
-    debug_assert!((8..=64).contains(&fs.len()));
-    let mut supporters = [0u64; 64];
-    let mut live = 0u64;
-    let mut nominal = 0u64;
+    debug_assert!(fs.len() <= N && N == 64 * WORDS);
+    let mut supporters = [[0u64; WORDS]; N];
+    let mut live = [0u64; WORDS];
+    let mut nominal = [0u64; WORDS];
     let mut present = 0u64;
     for &v in fs.iter() {
         proof_step(work, out)?;
@@ -2143,21 +2143,21 @@ fn compact_fillers(
     }
     for (i, &v) in fs.iter().enumerate() {
         proof_step(work, out)?;
-        let bit = 1u64 << i;
+        let bit = 1u64 << (i % 64);
         if v == TOP {
             continue;
         }
         if matches!(ix.head(v).node, Node::Nominal(_)) {
-            nominal |= bit;
-        } else if supporters[i] & live != 0 || proves(out, TOP, v) {
+            nominal[i / 64] |= bit;
+        } else if (0..WORDS).any(|w| supporters[i][w] & live[w] != 0) || proves(out, TOP, v) {
             continue;
         }
         let row = out.proven(v).unwrap_or_default();
         let mut hit = |j: usize| {
             if j < i {
-                live &= !(1u64 << j) | nominal;
+                live[j / 64] &= !(1u64 << (j % 64)) | nominal[j / 64];
             } else {
-                supporters[j] |= bit;
+                supporters[j][i / 64] |= bit;
             }
         };
         if row.len() <= fs.len() * 2 {
@@ -2178,14 +2178,16 @@ fn compact_fillers(
                 }
             }
         }
-        live |= bit;
+        live[i / 64] |= bit;
     }
     let mut end = 0;
-    while live != 0 {
-        proof_step(work, out)?;
-        fs[end] = fs[live.trailing_zeros() as usize];
-        end += 1;
-        live &= live - 1;
+    for (w, mut live) in live.into_iter().enumerate() {
+        while live != 0 {
+            proof_step(work, out)?;
+            fs[end] = fs[w * 64 + live.trailing_zeros() as usize];
+            end += 1;
+            live &= live - 1;
+        }
     }
     Ok(end)
 }
@@ -2335,7 +2337,9 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             }
             let prune = end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some();
             if prune && (8..=64).contains(&end) {
-                end = compact_fillers(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+                end = compact_fillers::<1, 64>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+            } else if prune && (65..=256).contains(&end) {
+                end = compact_fillers::<4, 256>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
             } else if prune {
                 let mut out_len = 0usize;
                 'antichain: for i in 0..end {
@@ -5208,8 +5212,8 @@ mod tests {
                 Some(&self.0[e as usize])
             }
         }
-        let (ix, cs) = index(200);
-        let mut p = Proofs(vec![Vec::new(); 256]);
+        let (ix, cs) = index(768);
+        let mut p = Proofs(vec![Vec::new(); 1024]);
         for (i, row) in p.0.iter_mut().enumerate() {
             for &v in &cs {
                 if i.is_multiple_of(17) || (i + v as usize).is_multiple_of(13) {
@@ -5218,7 +5222,7 @@ mod tests {
             }
         }
         p.0[TOP as usize] = vec![cs[1]];
-        for n in 8..=64 {
+        for n in (8..=65).chain([127, 128, 129, 191, 192, 193, 255, 256]) {
             let mut fs: Vec<_> = cs.iter().step_by(3).take(n).copied().collect();
             let mut want = Vec::new();
             for &v in &fs {
@@ -5227,7 +5231,12 @@ mod tests {
                     want.push(v);
                 }
             }
-            let end = compact_fillers(&ix, &mut fs, &mut 0, &p).unwrap();
+            let end = if n <= 64 {
+                compact_fillers::<1, 64>(&ix, &mut fs, &mut 0, &p)
+            } else {
+                compact_fillers::<4, 256>(&ix, &mut fs, &mut 0, &p)
+            }
+            .unwrap();
             assert_eq!(&fs[..end], want);
         }
     }
