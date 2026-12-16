@@ -2648,6 +2648,54 @@ fn consecutive_satisfiable_batches_release_all_result_scratch() {
 }
 
 #[test]
+fn batch_hierarchy_decisions_match_independent_singleton_refutations() {
+    let body = "SubClassOf(:C0 ObjectUnionOf(:C1 :C2))
+                SubClassOf(:C1 :C3) SubClassOf(:C2 :C3)
+                SubClassOf(:C4 :C0) DisjointClasses(:C5 :C0)
+                SubClassOf(:C6 ObjectIntersectionOf(:C4 :C5))";
+    let axioms = ontology(body);
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let pairs: Vec<_> = (0..7)
+        .map(|i| {
+            (
+                nodes[i],
+                (0..7).filter(|&j| i != j).map(|j| nodes[j]).collect(),
+            )
+        })
+        .collect();
+    let queries = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    scratch(|s| {
+        let mut work = BATCH_WORK;
+        let result = settle_batch(&module, &queries, &low, &closed, &[], &mut work, s)
+            .unwrap()
+            .unwrap();
+        assert!(result.complete);
+        assert!(result.proved_unsat.contains(&nodes[6]));
+        let mut proofs = settlement::Proofs::new(s);
+        proofs.record(result.proved.as_slice(), &low, s).unwrap();
+        for i in 0..7 {
+            for j in 0..7 {
+                if i != j {
+                    let actual = proofs.answers(nodes[i], nodes[j], &closed, s).unwrap();
+                    let expected = entails(body, &format!("C{i}"), &format!("C{j}")).unwrap();
+                    assert_eq!(actual, expected, "C{i} ⊑ C{j}");
+                }
+            }
+        }
+        drop(proofs);
+        drop(result);
+        assert_eq!(s.meter.live(), 0);
+    });
+}
+
+#[test]
 fn batch_transfers_only_the_live_proof_heap() {
     let (low, closed, nodes) = batch_test_taxonomy();
     let axioms = ontology("SubClassOf(:C0 :C1)");

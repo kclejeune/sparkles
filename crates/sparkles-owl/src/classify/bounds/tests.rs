@@ -649,6 +649,22 @@ fn open_classes_take_their_rows_from_the_module() {
         assert_eq!(out.stats.bounds_settled, 2);
         assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
         assert_eq!(sat.realization(), whole.realization());
+        if threads == 1 {
+            let cap = out.stats.peak_memory;
+            let (tight, retained) = classify(
+                &rows,
+                &Limits {
+                    max_memory: Some(cap),
+                    threads,
+                    ..rooted.clone()
+                },
+            );
+            assert!(tight.complete && tight.stats.bounds_certified);
+            assert!(tight.stats.peak_memory <= cap);
+            assert_eq!(tight.stats.memory, out.stats.memory);
+            assert_eq!(lines(&tight.taxonomy), lines(&reference.taxonomy));
+            assert_eq!(retained.realization(), whole.realization());
+        }
     }
 }
 

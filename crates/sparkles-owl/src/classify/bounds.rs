@@ -8968,12 +8968,12 @@ fn classify_inner(
 
     // The rows that a run of Tier D on the module of the classes left gives them, or
     // `None` when the module does not settle them.
-    let settle = |open: &[u32],
-                  cap: &Cap,
-                  allow_full: bool,
-                  runs: &mut usize,
-                  settled: &mut usize,
-                  tableau: &mut usize|
+    let settle_module = |open: &[u32],
+                         cap: &Cap,
+                         allow_full: bool,
+                         runs: &mut usize,
+                         settled: &mut usize,
+                         tableau: &mut usize|
      -> Result<Option<Rows>, Error> {
         // whether the row of `owl:Thing` is open, which no class of the seed stands for
         let wide = large_ontology && open.len() > SMALL_OPEN;
@@ -9392,6 +9392,17 @@ fn classify_inner(
         }
     };
 
+    let settle = |open: &[u32],
+                  cap: &Cap,
+                  full,
+                  runs: &mut usize,
+                  settled: &mut usize,
+                  tableau: &mut usize| {
+        settlement::with_rows(&meter, || {
+            settle_module(open, cap, full, runs, settled, tableau)
+        })
+    };
+
     let counted_gap = |s: &Scratch<'_>| {
         if skip_plain_uppers {
             Ok(Some(true))
@@ -9414,8 +9425,8 @@ fn classify_inner(
         if cap.count == 0 {
             return Ok(None);
         }
-        let mark = meter.mark();
-        let run_batches = |shared_work: &mut usize| -> Result<Option<Rows>, Error> {
+        use settlement::{Obl, Queries, retain, sort_unique};
+        let run_batches = |shared_work: &mut usize| -> Result<Option<Rows>, ScanStop> {
             // Keep the wider module budget for ordinary batches. Counted probes
             // share a tableau work bound and need smaller multi-seed modules.
             let Some(large) = counted_gap(&s)? else {
@@ -9446,9 +9457,7 @@ fn classify_inner(
             let classes_only = plain_roles && individual_free_terminology && !cap.apart();
             let mut logical_rows: Vec<&K> = Vec::new();
             for (i, &ax) in rows.iter().enumerate() {
-                if i.is_multiple_of(32) {
-                    poll(limits)?;
-                }
+                s.scan_step()?;
                 if logical(ax)
                     && !eliminated_datatypes.contains(&i)
                     && !(classes_only && assertion(ax))
@@ -9462,55 +9471,25 @@ fn classify_inner(
                 Ok(ix) => ix,
                 Err(Stopped::Memory) => return Ok(None),
                 Err(Stopped::Caller) => {
-                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled).into());
                 }
             };
-            let n_nodes = low_tax.nodes().len();
-            s.grow(n_nodes.saturating_add(n_nodes.saturating_mul(size_of::<Vec<u32>>())))?;
-            let mut kids: Vec<Vec<u32>> = vec![Vec::new(); n_nodes];
-            for (x, node) in low_tax.nodes().iter().enumerate() {
-                if !s.spend(1 + node.parents.len())? {
-                    loc.free(&meter);
-                    return Ok(None);
-                }
-                for &p in &node.parents {
-                    s.push(&mut kids[p], x as u32)?;
-                }
-            }
-            let mut proved_unsat = vec![false; n_nodes];
-            let mark_unsat_subtree = |root: u32, kids: &[Vec<u32>], proved_unsat: &mut [bool]| {
-                if proved_unsat[root as usize] {
-                    return;
-                }
-                let mut stack = vec![root];
-                proved_unsat[root as usize] = true;
-                while let Some(u) = stack.pop() {
-                    for &k in &kids[u as usize] {
-                        if !proved_unsat[k as usize] {
-                            proved_unsat[k as usize] = true;
-                            stack.push(k);
-                        }
-                    }
-                }
-            };
-
+            let mut proofs = settlement::Proofs::new(&s);
             let mut proved_all: Vec<K> = Vec::new();
 
             let mut total_tests = 0usize;
             let mut total_settled = 0usize;
 
-            let push_proved = |proved_all: &mut Vec<K>, items: Vec<K>| -> Result<(), Error> {
-                for ax in items {
-                    s.grow(dl_reduce::axiom_retained_heap_bytes(&ax))?;
-                    s.push(proved_all, ax)?;
-                }
-                Ok(())
+            let push_proved = |proved_all: &mut Vec<K>, ax: K| -> Result<(), Error> {
+                s.grow(dl_reduce::axiom_retained_heap_bytes(&ax))?;
+                s.push(proved_all, ax)
             };
 
             // Collect `unsat_nodes` ordered top-down (ancestors before descendants) so
-            // proving an ancestor `⊑ ⊥` settles its entire descendant subtree immediately.
+            // subsequent queries can inherit a proof of `⊑ ⊥` from an ancestor.
             let mut unsat_nodes: Vec<u32> = Vec::new();
             for (x, node) in low_tax.nodes().iter().enumerate() {
+                s.scan_step()?;
                 let x = x as u32;
                 if x == low_rows.bottom || node.classes.is_empty() {
                     continue;
@@ -9519,7 +9498,10 @@ fn classify_inner(
                     s.push(&mut unsat_nodes, x)?;
                 }
             }
-            unsat_nodes.sort_unstable_by_key(|&x| (low_rows.above[x as usize].len(), x));
+            let rank = |x: u32| (low_rows.above[x as usize].len(), x);
+            dl_rules::sort_polled_by(&mut unsat_nodes, |&a, &b| rank(a) < rank(b), &mut |_| {
+                s.scan_step()
+            })?;
 
             if unsat_nodes.len() > 2048 {
                 loc.free(&meter);
@@ -9530,11 +9512,11 @@ fn classify_inner(
             // in one pass without re-running in Phase 1b; fall back to star modules only if
             // a singleton's bottom module exceeds the cap.
             let mut need_bottom_backup: Vec<u32> = Vec::new();
-            let mut unsat_queue: Vec<Vec<u32>> = unsat_nodes
-                .chunks(UNSAT_BATCH_SIZE)
-                .rev()
-                .map(|c| c.to_vec())
-                .collect();
+            let mut unsat_queue = Vec::new();
+            for part in unsat_nodes.chunks_mut(UNSAT_BATCH_SIZE).rev() {
+                s.scan_step()?;
+                s.push(&mut unsat_queue, part)?;
+            }
             let par_threads = if limits.charge.is_some() {
                 1
             } else {
@@ -9549,8 +9531,8 @@ fn classify_inner(
                     && limits.dl_attempt_work.is_none()
                     && *shared_work > 0
                 {
-                    struct UnsatTask<'a> {
-                        batch: Vec<u32>,
+                    struct UnsatTask<'a, 'b> {
+                        batch: &'b mut [u32],
                         module: crate::transform::ExtractedModule<'a>,
                         pruned: Option<Vec<&'a K>>,
                         is_bottom: bool,
@@ -9565,14 +9547,16 @@ fn classify_inner(
                         tests: usize,
                     }
                     let mut wave_buffers = Held::new(s.meter);
-                    let mut wave: Vec<UnsatTask<'_>> = Vec::new();
+                    let mut wave: Vec<UnsatTask<'_, '_>> = Vec::new();
                     wave_buffers.reserve_vec(&mut wave, par_threads, &s)?;
-                    let mut deferred_serial: Vec<Vec<u32>> = Vec::new();
+                    let mut deferred_serial: Vec<&mut [u32]> = Vec::new();
                     while wave.len() < par_threads {
                         let Some(mut batch) = unsat_queue.pop() else {
                             break;
                         };
-                        batch.retain(|&x| !proved_unsat[x as usize]);
+                        retain(&mut batch, &s, |x| {
+                            Ok(!proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                        })?;
                         if batch.is_empty() {
                             continue;
                         }
@@ -9580,12 +9564,14 @@ fn classify_inner(
                             wave_buffers.push_vec(&mut deferred_serial, batch, &s)?;
                             continue;
                         }
-                        let seed_iris: Vec<&str> = batch
-                            .iter()
-                            .filter_map(|&x| {
-                                low_tax.node(x as usize).classes.first().map(Class::as_str)
-                            })
-                            .collect();
+                        let mut seeds = Held::new(&meter);
+                        let mut seed_iris = Vec::new();
+                        for &x in batch.iter() {
+                            s.scan_step()?;
+                            if let Some(c) = low_tax.node(x as usize).classes.first() {
+                                seeds.push_vec(&mut seed_iris, c.as_str(), &s)?;
+                            }
+                        }
                         let cap_limit = if batch.len() > 1 {
                             Some(max_batch_module)
                         } else {
@@ -9606,16 +9592,16 @@ fn classify_inner(
                                         t.module.free(&meter);
                                     }
                                     loc.free(&meter);
-                                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                                    return Err(stopped
+                                        .into_inner()
+                                        .unwrap_or(Error::Cancelled)
+                                        .into());
                                 }
                             };
                         let extracted = match extracted {
                             Some(m) => Some(m),
                             None if batch.len() > 1 => {
-                                let mid = batch.len() / 2;
-                                let right = batch.split_off(mid);
-                                unsat_queue.push(right);
-                                unsat_queue.push(batch);
+                                settlement::split(batch, &mut unsat_queue, &s)?;
                                 continue;
                             }
                             None => {
@@ -9633,7 +9619,8 @@ fn classify_inner(
                                         loc.free(&meter);
                                         return Err(stopped
                                             .into_inner()
-                                            .unwrap_or(Error::Cancelled));
+                                            .unwrap_or(Error::Cancelled)
+                                            .into());
                                     }
                                 }
                             }
@@ -9660,7 +9647,7 @@ fn classify_inner(
                                         t.module.free(&meter);
                                     }
                                     loc.free(&meter);
-                                    return Err(e);
+                                    return Err(e.into());
                                 }
                             }
                         } else {
@@ -9682,7 +9669,7 @@ fn classify_inner(
                         });
                     }
                     for b in deferred_serial {
-                        unsat_queue.push(b);
+                        s.push(&mut unsat_queue, b)?;
                     }
                     if wave.len() >= 2 {
                         let par = ParallelAdmit::new(session, retained);
@@ -9698,7 +9685,7 @@ fn classify_inner(
                                 let bq = tableau::BatchQueries {
                                     top_candidates: &[],
                                     class_pairs: &[],
-                                    unsat_nodes: &task.batch,
+                                    unsat_nodes: task.batch,
                                     ind_pairs: &[],
                                     is_bottom_module: task.is_bottom,
                                 };
@@ -9731,9 +9718,9 @@ fn classify_inner(
                                 }
                             });
                         par.sync_peak(session);
-                        let (results, _outputs) = dispatched?;
+                        let (results, mut outputs) = dispatched?;
                         let mut wave_err: Option<Error> = None;
-                        let mut fallback_singletons: Vec<Vec<u32>> = Vec::new();
+                        let mut fallback_singletons: Vec<&mut [u32]> = Vec::new();
                         for (mut task, res) in wave.into_iter().zip(results) {
                             let mut batch = task.batch;
                             let is_bottom = task.is_bottom;
@@ -9754,11 +9741,11 @@ fn classify_inner(
                             if let Some(res) = tab_res {
                                 total_tests += res.tests;
                                 for u in res.proved_unsat {
-                                    mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                                    proofs.insert(u, low_rows.bottom, &s)?;
                                 }
                                 if !is_bottom {
                                     for u in res.sat_unsat_open {
-                                        if !proved_unsat[u as usize]
+                                        if !proofs.inherits(u, low_rows.bottom, &low_rows, &s)?
                                             && let Err(e) = s.push(&mut need_bottom_backup, u)
                                         {
                                             wave_err = Some(e);
@@ -9766,12 +9753,15 @@ fn classify_inner(
                                         }
                                     }
                                 }
-                                if wave_err.is_none()
-                                    && let Err(e) = push_proved(&mut proved_all, res.proved)
-                                {
-                                    wave_err = Some(e);
+                                if wave_err.is_some() {
                                     continue;
                                 }
+                                settlement::append_worker(
+                                    &mut proved_all,
+                                    res.proved,
+                                    &mut outputs,
+                                    &s,
+                                )?;
                                 if res.complete {
                                     total_settled += batch.len();
                                     continue;
@@ -9779,44 +9769,38 @@ fn classify_inner(
                                 let mut settled_unsat = res.settled_unsat;
                                 settled_unsat.sort_unstable();
                                 let before_len = batch.len();
-                                batch.retain(|x| {
-                                    !proved_unsat[*x as usize]
-                                        && settled_unsat.binary_search(x).is_err()
-                                });
+                                retain(&mut batch, &s, |x| {
+                                    Ok(settled_unsat.binary_search(&x).is_err()
+                                        && !proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                                })?;
                                 total_settled += before_len.saturating_sub(batch.len());
                                 if batch.is_empty() {
                                     continue;
                                 }
                                 if batch.len() < before_len {
                                     if batch.len() <= 8 {
-                                        for x in batch.into_iter().rev() {
-                                            unsat_queue.push(vec![x]);
+                                        for x in batch.chunks_mut(1).rev() {
+                                            s.push(&mut unsat_queue, x)?;
                                         }
                                     } else {
-                                        let mid = batch.len() / 2;
-                                        let right = batch.split_off(mid);
-                                        unsat_queue.push(right);
-                                        unsat_queue.push(batch);
+                                        settlement::split(batch, &mut unsat_queue, &s)?;
                                     }
                                     continue;
                                 }
                             }
                             if batch.len() > 1 {
-                                let mid = batch.len() / 2;
-                                let right = batch.split_off(mid);
-                                unsat_queue.push(right);
-                                unsat_queue.push(batch);
+                                settlement::split(batch, &mut unsat_queue, &s)?;
                             } else {
-                                no_parallel_singleton.insert(batch[0]);
+                                s.hash_set_insert(&mut no_parallel_singleton, batch[0])?;
                                 wave_buffers.push_vec(&mut fallback_singletons, batch, &s)?;
                             }
                         }
                         if let Some(e) = wave_err {
                             loc.free(&meter);
-                            return Err(e);
+                            return Err(e.into());
                         }
                         for batch in fallback_singletons {
-                            unsat_queue.push(batch);
+                            s.push(&mut unsat_queue, batch)?;
                         }
                         continue;
                     } else if let Some(mut task) = wave.pop() {
@@ -9824,13 +9808,15 @@ fn classify_inner(
                             meter.free(vec_bytes(&p));
                         }
                         task.module.free(&meter);
-                        unsat_queue.push(task.batch);
+                        s.push(&mut unsat_queue, task.batch)?;
                     }
                 }
                 let Some(mut batch) = unsat_queue.pop() else {
                     break;
                 };
-                batch.retain(|&x| !proved_unsat[x as usize]);
+                retain(&mut batch, &s, |x| {
+                    Ok(!proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                })?;
                 if batch.is_empty() {
                     continue;
                 }
@@ -9838,10 +9824,14 @@ fn classify_inner(
                     loc.free(&meter);
                     return Ok(None);
                 }
-                let seed_iris: Vec<&str> = batch
-                    .iter()
-                    .filter_map(|&x| low_tax.node(x as usize).classes.first().map(Class::as_str))
-                    .collect();
+                let mut seeds = Held::new(&meter);
+                let mut seed_iris = Vec::new();
+                for &x in batch.iter() {
+                    s.scan_step()?;
+                    if let Some(c) = low_tax.node(x as usize).classes.first() {
+                        seeds.push_vec(&mut seed_iris, c.as_str(), &s)?;
+                    }
+                }
                 let cap_limit = if batch.len() > 1 {
                     Some(max_batch_module)
                 } else {
@@ -9855,16 +9845,13 @@ fn classify_inner(
                     Err(Stopped::Memory) => None,
                     Err(Stopped::Caller) => {
                         loc.free(&meter);
-                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled).into());
                     }
                 };
                 let extracted = match extracted {
                     Some(m) => Some(m),
                     None if batch.len() > 1 => {
-                        let mid = batch.len() / 2;
-                        let right = batch.split_off(mid);
-                        unsat_queue.push(right);
-                        unsat_queue.push(batch);
+                        settlement::split(batch, &mut unsat_queue, &s)?;
                         continue;
                     }
                     None => {
@@ -9874,7 +9861,10 @@ fn classify_inner(
                             Err(Stopped::Memory) => None,
                             Err(Stopped::Caller) => {
                                 loc.free(&meter);
-                                return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                                return Err(stopped
+                                    .into_inner()
+                                    .unwrap_or(Error::Cancelled)
+                                    .into());
                             }
                         }
                     }
@@ -9889,7 +9879,7 @@ fn classify_inner(
                         Err(e) => {
                             m.free(&meter);
                             loc.free(&meter);
-                            return Err(e);
+                            return Err(e.into());
                         }
                     }
                 } else {
@@ -9899,7 +9889,7 @@ fn classify_inner(
                 let bq = tableau::BatchQueries {
                     top_candidates: &[],
                     class_pairs: &[],
-                    unsat_nodes: &batch,
+                    unsat_nodes: batch,
                     ind_pairs: &[],
                     is_bottom_module: is_bottom,
                 };
@@ -9929,7 +9919,7 @@ fn classify_inner(
                         Err(e) => {
                             m.free(&meter);
                             loc.free(&meter);
-                            return Err(e);
+                            return Err(e.into());
                         }
                     }
                 } else {
@@ -9938,16 +9928,16 @@ fn classify_inner(
                 if let Some(res) = tab_res {
                     total_tests += res.tests;
                     for u in res.proved_unsat {
-                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                        proofs.insert(u, low_rows.bottom, &s)?;
                     }
                     if !is_bottom {
                         for u in res.sat_unsat_open {
-                            if !proved_unsat[u as usize] {
+                            if !proofs.inherits(u, low_rows.bottom, &low_rows, &s)? {
                                 s.push(&mut need_bottom_backup, u)?;
                             }
                         }
                     }
-                    res.proved.transfer_into(&mut proved_all, &s)?;
+                    res.proved.transfer_batch(&mut proved_all, &s)?;
                     if res.complete {
                         total_settled += batch.len();
                         m.free(&meter);
@@ -9956,9 +9946,10 @@ fn classify_inner(
                     let mut settled_unsat = res.settled_unsat;
                     settled_unsat.sort_unstable();
                     let before_len = batch.len();
-                    batch.retain(|x| {
-                        !proved_unsat[*x as usize] && settled_unsat.binary_search(x).is_err()
-                    });
+                    retain(&mut batch, &s, |x| {
+                        Ok(settled_unsat.binary_search(&x).is_err()
+                            && !proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                    })?;
                     total_settled += before_len.saturating_sub(batch.len());
                     if batch.is_empty() {
                         m.free(&meter);
@@ -9967,24 +9958,18 @@ fn classify_inner(
                     if batch.len() < before_len {
                         m.free(&meter);
                         if batch.len() <= 8 {
-                            for x in batch.into_iter().rev() {
-                                unsat_queue.push(vec![x]);
+                            for x in batch.chunks_mut(1).rev() {
+                                s.push(&mut unsat_queue, x)?;
                             }
                         } else {
-                            let mid = batch.len() / 2;
-                            let right = batch.split_off(mid);
-                            unsat_queue.push(right);
-                            unsat_queue.push(batch);
+                            settlement::split(batch, &mut unsat_queue, &s)?;
                         }
                         continue;
                     }
                 }
                 if batch.len() > 1 {
                     m.free(&meter);
-                    let mid = batch.len() / 2;
-                    let right = batch.split_off(mid);
-                    unsat_queue.push(right);
-                    unsat_queue.push(batch);
+                    settlement::split(batch, &mut unsat_queue, &s)?;
                     continue;
                 }
                 // Singleton fallback: Tier D on the module.
@@ -9995,17 +9980,20 @@ fn classify_inner(
                     None => component(session, mod_axioms, beside(&meter), false, false, runs)?,
                 };
                 m.free(&meter);
-                let Some((_, true, hierarchy, _)) = td else {
+                let Some((state, true, hierarchy, _)) = td else {
                     loc.free(&meter);
                     return Ok(None);
                 };
                 total_settled += 1;
+                drop(state);
+                let mut hierarchy_charge = Held::new(&meter);
+                hierarchy_charge.grow(hierarchy.estimated_bytes(), &s)?;
                 let bot = hierarchy.node_of_iri(crate::vocab::OWL_NOTHING);
                 if hierarchy.node_of(c_cls).is_some() && hierarchy.node_of(c_cls) == bot {
-                    mark_unsat_subtree(x, &kids, &mut proved_unsat);
+                    proofs.insert(x, low_rows.bottom, &s)?;
                     push_proved(
                         &mut proved_all,
-                        vec![K::SubClassOf(C::Class(c_cls.clone()), nothing())],
+                        K::SubClassOf(C::Class(c_cls.clone()), nothing()),
                     )?;
                 } else if is_bottom {
                     let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
@@ -10014,24 +10002,24 @@ fn classify_inner(
                         heap: h_rows.bytes() - vec_bytes(&h_rows.axioms),
                         axioms: h_rows.axioms,
                     }
-                    .transfer_into(&mut proved_all, &s)?;
+                    .transfer_batch(&mut proved_all, &s)?;
                 } else {
                     s.push(&mut need_bottom_backup, x)?;
                 }
             }
 
             // Phase 1b: bottom-module backup for any `unsat_in_all` class proved satisfiable.
-            need_bottom_backup.sort_unstable();
-            need_bottom_backup.dedup();
-            need_bottom_backup.retain(|&x| !proved_unsat[x as usize]);
-            let mut backup_queue: Vec<Vec<u32>> = need_bottom_backup
-                .chunks(BACKUP_BATCH_SIZE)
-                .rev()
-                .map(|c| c.to_vec())
-                .collect();
+            sort_unique(&mut need_bottom_backup, &s)?;
+            let mut backup_queue = Vec::new();
+            for part in need_bottom_backup.chunks_mut(BACKUP_BATCH_SIZE).rev() {
+                s.scan_step()?;
+                s.push(&mut backup_queue, part)?;
+            }
             while let Some(mut batch) = backup_queue.pop() {
                 poll(limits)?;
-                batch.retain(|&x| !proved_unsat[x as usize]);
+                retain(&mut batch, &s, |x| {
+                    Ok(!proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                })?;
                 if batch.is_empty() {
                     continue;
                 }
@@ -10039,10 +10027,14 @@ fn classify_inner(
                     loc.free(&meter);
                     return Ok(None);
                 }
-                let seed_iris: Vec<&str> = batch
-                    .iter()
-                    .filter_map(|&x| low_tax.node(x as usize).classes.first().map(Class::as_str))
-                    .collect();
+                let mut seeds = Held::new(&meter);
+                let mut seed_iris = Vec::new();
+                for &x in batch.iter() {
+                    s.scan_step()?;
+                    if let Some(c) = low_tax.node(x as usize).classes.first() {
+                        seeds.push_vec(&mut seed_iris, c.as_str(), &s)?;
+                    }
+                }
                 let cap_limit = if batch.len() > 1 {
                     Some(max_batch_module)
                 } else {
@@ -10055,15 +10047,12 @@ fn classify_inner(
                     Err(Stopped::Memory) => None,
                     Err(Stopped::Caller) => {
                         loc.free(&meter);
-                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled).into());
                     }
                 };
                 let Some(mut m) = extracted else {
                     if batch.len() > 1 {
-                        let mid = batch.len() / 2;
-                        let right = batch.split_off(mid);
-                        backup_queue.push(right);
-                        backup_queue.push(batch);
+                        settlement::split(batch, &mut backup_queue, &s)?;
                         continue;
                     }
                     loc.free(&meter);
@@ -10074,14 +10063,14 @@ fn classify_inner(
                     Err(e) => {
                         m.free(&meter);
                         loc.free(&meter);
-                        return Err(e);
+                        return Err(e.into());
                     }
                 };
                 let backup_axioms: &[&K] = pruned_backup.as_deref().unwrap_or(&m.axioms);
                 let bq = tableau::BatchQueries {
                     top_candidates: &[],
                     class_pairs: &[],
-                    unsat_nodes: &batch,
+                    unsat_nodes: batch,
                     ind_pairs: &[],
                     is_bottom_module: true,
                 };
@@ -10111,7 +10100,7 @@ fn classify_inner(
                         Err(e) => {
                             m.free(&meter);
                             loc.free(&meter);
-                            return Err(e);
+                            return Err(e.into());
                         }
                     }
                 } else {
@@ -10120,9 +10109,9 @@ fn classify_inner(
                 if let Some(res) = tab_res {
                     total_tests += res.tests;
                     for u in res.proved_unsat {
-                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                        proofs.insert(u, low_rows.bottom, &s)?;
                     }
-                    res.proved.transfer_into(&mut proved_all, &s)?;
+                    res.proved.transfer_batch(&mut proved_all, &s)?;
                     if res.complete {
                         m.free(&meter);
                         continue;
@@ -10130,9 +10119,10 @@ fn classify_inner(
                     let mut settled_unsat = res.settled_unsat;
                     settled_unsat.sort_unstable();
                     let before_len = batch.len();
-                    batch.retain(|x| {
-                        !proved_unsat[*x as usize] && settled_unsat.binary_search(x).is_err()
-                    });
+                    retain(&mut batch, &s, |x| {
+                        Ok(settled_unsat.binary_search(&x).is_err()
+                            && !proofs.inherits(x, low_rows.bottom, &low_rows, &s)?)
+                    })?;
                     if batch.is_empty() {
                         m.free(&meter);
                         continue;
@@ -10140,24 +10130,18 @@ fn classify_inner(
                     if batch.len() < before_len {
                         m.free(&meter);
                         if batch.len() <= 8 {
-                            for x in batch.into_iter().rev() {
-                                backup_queue.push(vec![x]);
+                            for x in batch.chunks_mut(1).rev() {
+                                s.push(&mut backup_queue, x)?;
                             }
                         } else {
-                            let mid = batch.len() / 2;
-                            let right = batch.split_off(mid);
-                            backup_queue.push(right);
-                            backup_queue.push(batch);
+                            settlement::split(batch, &mut backup_queue, &s)?;
                         }
                         continue;
                     }
                 }
                 if batch.len() > 1 {
                     m.free(&meter);
-                    let mid = batch.len() / 2;
-                    let right = batch.split_off(mid);
-                    backup_queue.push(right);
-                    backup_queue.push(batch);
+                    settlement::split(batch, &mut backup_queue, &s)?;
                     continue;
                 }
                 let x = batch[0];
@@ -10166,17 +10150,20 @@ fn classify_inner(
                     None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
                 };
                 m.free(&meter);
-                let Some((_, true, hierarchy, _)) = td else {
+                let Some((state, true, hierarchy, _)) = td else {
                     loc.free(&meter);
                     return Ok(None);
                 };
                 let c_cls = &low_tax.node(x as usize).classes[0];
+                drop(state);
+                let mut hierarchy_charge = Held::new(&meter);
+                hierarchy_charge.grow(hierarchy.estimated_bytes(), &s)?;
                 let bot = hierarchy.node_of_iri(crate::vocab::OWL_NOTHING);
                 if hierarchy.node_of(c_cls).is_some() && hierarchy.node_of(c_cls) == bot {
-                    mark_unsat_subtree(x, &kids, &mut proved_unsat);
+                    proofs.insert(x, low_rows.bottom, &s)?;
                     push_proved(
                         &mut proved_all,
-                        vec![K::SubClassOf(C::Class(c_cls.clone()), nothing())],
+                        K::SubClassOf(C::Class(c_cls.clone()), nothing()),
                     )?;
                 } else {
                     let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
@@ -10185,26 +10172,25 @@ fn classify_inner(
                         heap: h_rows.bytes() - vec_bytes(&h_rows.axioms),
                         axioms: h_rows.axioms,
                     }
-                    .transfer_into(&mut proved_all, &s)?;
+                    .transfer_batch(&mut proved_all, &s)?;
                 }
             }
 
             // Phase 2: settle remaining satisfiable class subsumptions (`C ⊑ D`), `owl:Thing`,
             // and open named-individual types (`D(a)`) in shared-signature star-module batches.
-            #[derive(Clone, Copy)]
-            enum Obl {
-                Top(u32),
-                Sub(u32, u32),
-                Ind(usize, u32),
-            }
             let mut obls: Vec<Obl> = Vec::new();
             for (x, node) in low_tax.nodes().iter().enumerate() {
+                s.scan_step()?;
                 let x = x as u32;
-                if x == low_rows.bottom || node.classes.is_empty() || proved_unsat[x as usize] {
+                if x == low_rows.bottom || node.classes.is_empty() {
                     continue;
                 }
-                if let Some(cands) = &cap.extras[x as usize] {
+                if let Some(cands) = &cap.extras[x as usize]
+                    && !cands.is_empty()
+                    && !proofs.inherits(x, low_rows.bottom, &low_rows, &s)?
+                {
                     for &d in cands {
+                        s.scan_step()?;
                         if !low_rows.has(x, d) {
                             if x == low_rows.top {
                                 s.push(&mut obls, Obl::Top(d))?;
@@ -10217,6 +10203,7 @@ fn classify_inner(
             }
             if let Some(et) = &cap.extra_types {
                 for &p in et {
+                    s.scan_step()?;
                     let ind_idx = (p >> 32) as usize;
                     let d = (p & u32::MAX as u64) as u32;
                     if ind_idx < individuals.len()
@@ -10230,75 +10217,59 @@ fn classify_inner(
             }
             // Group obligations top-down by ancestor count and target class so proving
             // `A ⊑ D` automatically settles all descendants of `A` and batches share signatures.
-            obls.sort_unstable_by_key(|o| match *o {
-                Obl::Top(d) => (0u8, 0usize, d, 0usize),
-                Obl::Sub(x, d) => (1u8, low_rows.above[x as usize].len(), d, x as usize),
-                Obl::Ind(i, d) => (2u8, 0usize, d, i),
-            });
-            let mut proved_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
-            let mark_sub_subtree =
-                |sub: u32, sup: u32, kids: &[Vec<u32>], proved_sub: &mut FxHashSet<(u32, u32)>| {
-                    let mut st = vec![sub];
-                    while let Some(u) = st.pop() {
-                        if proved_sub.insert((u, sup)) {
-                            for &ch in &kids[u as usize] {
-                                st.push(ch);
-                            }
-                        }
-                    }
-                };
-            let record_proved_subs =
-                |axioms: &[K],
-                 low_tax: &Taxonomy,
-                 kids: &[Vec<u32>],
-                 proved_sub: &mut FxHashSet<(u32, u32)>| {
-                    for ax in axioms {
-                        if let K::SubClassOf(C::Class(sub), C::Class(sup)) = ax
-                            && let (Some(sn), Some(dn)) =
-                                (low_tax.node_of(sub), low_tax.node_of(sup))
-                        {
-                            mark_sub_subtree(sn as u32, dn as u32, kids, proved_sub);
-                        }
-                    }
-                };
-
+            dl_rules::sort_polled_by(
+                &mut obls,
+                |a, b| a.key(&low_rows) < b.key(&low_rows),
+                &mut |_| s.scan_step(),
+            )?;
+            s.grow(obls.len())?;
             let mut obl_settled = vec![false; obls.len()];
-            let mut worklist: Vec<Vec<usize>> = Vec::new();
-            let mut cur_batch: Vec<usize> = Vec::new();
-            let mut cur_seeds: FxHashSet<&str> = FxHashSet::default();
-            for (idx, &o) in obls.iter().enumerate() {
-                match o {
-                    Obl::Top(d) => {
-                        if let Some(c) = low_tax.node(d as usize).classes.first() {
-                            cur_seeds.insert(c.as_str());
+            let mut indices = Vec::new();
+            s.reserve(&mut indices, obls.len())?;
+            for idx in 0..obls.len() {
+                s.scan_step()?;
+                indices.push(idx);
+            }
+            let mut worklist = Vec::new();
+            let mut rest = indices.as_mut_slice();
+            {
+                let mut seeds = Held::new(&meter);
+                let mut cur_seeds = FxHashSet::default();
+                while !rest.is_empty() {
+                    let mut len = 0;
+                    for &idx in rest.iter().take(QUERY_BATCH_OBLS) {
+                        s.scan_step()?;
+                        for name in obls[idx].seeds(&low_tax, &individuals) {
+                            seeds.insert_set(&mut cur_seeds, name, &s)?;
+                        }
+                        len += 1;
+                        if cur_seeds.len() >= QUERY_BATCH_SEEDS {
+                            break;
                         }
                     }
-                    Obl::Sub(x, d) => {
-                        if let Some(c) = low_tax.node(x as usize).classes.first() {
-                            cur_seeds.insert(c.as_str());
-                        }
-                        if let Some(c) = low_tax.node(d as usize).classes.first() {
-                            cur_seeds.insert(c.as_str());
-                        }
-                    }
-                    Obl::Ind(i, d) => {
-                        cur_seeds.insert(individuals[i].as_str());
-                        if let Some(c) = low_tax.node(d as usize).classes.first() {
-                            cur_seeds.insert(c.as_str());
-                        }
-                    }
-                }
-                cur_batch.push(idx);
-                if cur_batch.len() >= QUERY_BATCH_OBLS || cur_seeds.len() >= QUERY_BATCH_SEEDS {
-                    worklist.push(std::mem::take(&mut cur_batch));
+                    let (batch, tail) = rest.split_at_mut(len);
+                    rest = tail;
+                    s.push(&mut worklist, batch)?;
                     cur_seeds.clear();
                 }
             }
-            if !cur_batch.is_empty() {
-                worklist.push(cur_batch);
+            for i in 0..worklist.len() / 2 {
+                s.scan_step()?;
+                let back = worklist.len() - 1 - i;
+                worklist.swap(i, back);
             }
-            worklist.reverse();
-
+            let pending = |batch: &mut &mut [usize],
+                           settled: &mut [bool],
+                           proofs: &settlement::Proofs<'_>| {
+                retain(batch, &s, |i| {
+                    if !settled[i]
+                        && let Obl::Sub(x, d) = obls[i]
+                    {
+                        settled[i] = proofs.answers(x, d, &low_rows, &s)?;
+                    }
+                    Ok(!settled[i])
+                })
+            };
             let mut next_scan = 0usize;
             let mut no_parallel_obl: FxHashSet<usize> = FxHashSet::default();
             while !worklist.is_empty() {
@@ -10308,12 +10279,10 @@ fn classify_inner(
                     && limits.dl_attempt_work.is_none()
                     && *shared_work > 0
                 {
-                    struct QueryTask<'a> {
-                        batch_idxs: Vec<usize>,
+                    struct QueryTask<'a, 'b> {
+                        batch_idxs: &'b mut [usize],
                         module: crate::transform::ExtractedModule<'a>,
-                        top_cands: Vec<u32>,
-                        class_pairs: Vec<(u32, Vec<u32>)>,
-                        ind_pairs: Vec<(usize, Vec<u32>)>,
+                        queries: Queries,
                         slice_cap: usize,
                     }
                     struct QueryWaveOut {
@@ -10324,25 +10293,14 @@ fn classify_inner(
                         tests: usize,
                     }
                     let mut wave_buffers = Held::new(s.meter);
-                    let mut wave: Vec<QueryTask<'_>> = Vec::new();
+                    let mut wave: Vec<QueryTask<'_, '_>> = Vec::new();
                     wave_buffers.reserve_vec(&mut wave, par_threads, &s)?;
-                    let mut deferred_serial: Vec<Vec<usize>> = Vec::new();
+                    let mut deferred_serial: Vec<&mut [usize]> = Vec::new();
                     while wave.len() < par_threads {
                         let Some(mut batch_idxs) = worklist.pop() else {
                             break;
                         };
-                        batch_idxs.retain(|&idx| {
-                            if obl_settled[idx] {
-                                return false;
-                            }
-                            if let Obl::Sub(x, d) = obls[idx]
-                                && (proved_unsat[x as usize] || proved_sub.contains(&(x, d)))
-                            {
-                                obl_settled[idx] = true;
-                                return false;
-                            }
-                            true
-                        });
+                        pending(&mut batch_idxs, &mut obl_settled, &proofs)?;
                         if batch_idxs.is_empty() {
                             continue;
                         }
@@ -10350,30 +10308,15 @@ fn classify_inner(
                             wave_buffers.push_vec(&mut deferred_serial, batch_idxs, &s)?;
                             continue;
                         }
-                        let mut seed_iris: Vec<&str> = Vec::new();
-                        for &idx in &batch_idxs {
-                            match obls[idx] {
-                                Obl::Top(d) => {
-                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                        seed_iris.push(c.as_str());
-                                    }
-                                }
-                                Obl::Sub(x, d) => {
-                                    if let Some(c) = low_tax.node(x as usize).classes.first() {
-                                        seed_iris.push(c.as_str());
-                                    }
-                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                        seed_iris.push(c.as_str());
-                                    }
-                                }
-                                Obl::Ind(i, d) => {
-                                    seed_iris.push(individuals[i].as_str());
-                                    if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                        seed_iris.push(c.as_str());
-                                    }
-                                }
+                        let mut seeds = Held::new(&meter);
+                        let mut seed_iris = Vec::new();
+                        for &idx in batch_idxs.iter() {
+                            s.scan_step()?;
+                            for name in obls[idx].seeds(&low_tax, &individuals) {
+                                seeds.push_vec(&mut seed_iris, name, &s)?;
                             }
                         }
+                        sort_unique(&mut seed_iris, &s)?;
                         let cap_limit = if batch_idxs.len() > 1 {
                             Some(max_batch_module)
                         } else {
@@ -10390,15 +10333,15 @@ fn classify_inner(
                                         t.module.free(&meter);
                                     }
                                     loc.free(&meter);
-                                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                                    return Err(stopped
+                                        .into_inner()
+                                        .unwrap_or(Error::Cancelled)
+                                        .into());
                                 }
                             };
                         let Some(m) = extracted else {
                             if batch_idxs.len() > 1 {
-                                let mid = batch_idxs.len() / 2;
-                                let right = batch_idxs.split_off(mid);
-                                worklist.push(right);
-                                worklist.push(batch_idxs);
+                                settlement::split(batch_idxs, &mut worklist, &s)?;
                                 continue;
                             }
                             for mut t in wave {
@@ -10407,41 +10350,8 @@ fn classify_inner(
                             loc.free(&meter);
                             return Ok(None);
                         };
-                        let mut top_cands: Vec<u32> = Vec::new();
-                        let mut class_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                        let mut ind_map: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
-                        for &idx in &batch_idxs {
-                            match obls[idx] {
-                                Obl::Top(d) => wave_buffers.push_vec(&mut top_cands, d, &s)?,
-                                Obl::Sub(x, d) => {
-                                    let entry = wave_buffers.map_entry(&mut class_map, x, &s)?;
-                                    wave_buffers.push_vec(entry, d, &s)?;
-                                }
-                                Obl::Ind(i, d) => {
-                                    let entry = wave_buffers.map_entry(&mut ind_map, i, &s)?;
-                                    wave_buffers.push_vec(entry, d, &s)?;
-                                }
-                            }
-                        }
-                        top_cands.sort_unstable();
-                        top_cands.dedup();
-                        let mut class_pairs: Vec<(u32, Vec<u32>)> = Vec::new();
-                        wave_buffers.reserve_vec(&mut class_pairs, class_map.len(), &s)?;
-                        class_pairs.extend(class_map);
-                        class_pairs
-                            .sort_unstable_by_key(|&(x, _)| (low_rows.above[x as usize].len(), x));
-                        for (_, v) in &mut class_pairs {
-                            v.sort_unstable();
-                            v.dedup();
-                        }
-                        let mut ind_pairs: Vec<(usize, Vec<u32>)> = Vec::new();
-                        wave_buffers.reserve_vec(&mut ind_pairs, ind_map.len(), &s)?;
-                        ind_pairs.extend(ind_map);
-                        ind_pairs.sort_unstable_by_key(|&(i, _)| i);
-                        for (_, v) in &mut ind_pairs {
-                            v.sort_unstable();
-                            v.dedup();
-                        }
+                        let queries =
+                            Queries::group(&obls, batch_idxs, &low_rows, &mut wave_buffers, &s)?;
                         let slice_cap = if batch_idxs.len() > 1 {
                             PER_BATCH_WORK
                                 .max(batch_idxs.len().saturating_mul(250_000))
@@ -10452,14 +10362,12 @@ fn classify_inner(
                         wave.push(QueryTask {
                             batch_idxs,
                             module: m,
-                            top_cands,
-                            class_pairs,
-                            ind_pairs,
+                            queries,
                             slice_cap,
                         });
                     }
                     for b in deferred_serial {
-                        worklist.push(b);
+                        s.push(&mut worklist, b)?;
                     }
                     if wave.len() >= 2 {
                         let par = ParallelAdmit::new(session, retained);
@@ -10470,13 +10378,7 @@ fn classify_inner(
                                 let low_rows = &low_rows;
                                 let individuals = &individuals;
 
-                                let bq = tableau::BatchQueries {
-                                    top_candidates: &task.top_cands,
-                                    class_pairs: &task.class_pairs,
-                                    unsat_nodes: &[],
-                                    ind_pairs: &task.ind_pairs,
-                                    is_bottom_module: false,
-                                };
+                                let bq = task.queries.as_batch();
                                 let mut slice = (*budget).min(task.slice_cap);
                                 let before_slice = slice;
                                 let answer = tableau::settle_batch(
@@ -10505,9 +10407,9 @@ fn classify_inner(
                                 }
                             });
                         par.sync_peak(session);
-                        let (results, _outputs) = dispatched?;
+                        let (results, mut outputs) = dispatched?;
                         let mut wave_err: Option<Error> = None;
-                        let mut fallback_singletons: Vec<Vec<usize>> = Vec::new();
+                        let mut fallback_singletons: Vec<&mut [usize]> = Vec::new();
                         for (mut task, res) in wave.into_iter().zip(results) {
                             task.module.free(&meter);
                             if wave_err.is_some() {
@@ -10523,21 +10425,19 @@ fn classify_inner(
                             if let Some(res) = tab_res {
                                 total_tests += res.tests;
                                 for u in res.proved_unsat {
-                                    mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                                    proofs.insert(u, low_rows.bottom, &s)?;
                                 }
-                                record_proved_subs(
-                                    res.proved.as_slice(),
-                                    &low_tax,
-                                    &kids,
-                                    &mut proved_sub,
-                                );
-                                if let Err(e) = push_proved(&mut proved_all, res.proved) {
-                                    wave_err = Some(e);
-                                    continue;
-                                }
+                                proofs.record(res.proved.as_slice(), &low_tax, &s)?;
+                                settlement::append_worker(
+                                    &mut proved_all,
+                                    res.proved,
+                                    &mut outputs,
+                                    &s,
+                                )?;
                                 if res.complete {
                                     total_settled += task.batch_idxs.len();
-                                    for &idx in &task.batch_idxs {
+                                    for &idx in task.batch_idxs.iter() {
+                                        s.scan_step()?;
                                         obl_settled[idx] = true;
                                     }
                                     continue;
@@ -10545,13 +10445,14 @@ fn classify_inner(
                                 if !res.settled_class_pairs.is_empty() {
                                     let mut settled_set = FxHashSet::default();
                                     for pair in res.settled_class_pairs {
+                                        s.scan_step()?;
                                         wave_buffers.insert_set(&mut settled_set, pair, &s)?;
                                     }
-                                    for &idx in &task.batch_idxs {
+                                    for &idx in task.batch_idxs.iter() {
+                                        s.scan_step()?;
                                         if !obl_settled[idx]
                                             && let Obl::Sub(x, d) = obls[idx]
-                                            && (proved_unsat[x as usize]
-                                                || proved_sub.contains(&(x, d))
+                                            && (proofs.answers(x, d, &low_rows, &s)?
                                                 || settled_set.contains(&(x, d)))
                                         {
                                             obl_settled[idx] = true;
@@ -10560,22 +10461,19 @@ fn classify_inner(
                                     }
                                 }
                                 let before_len = task.batch_idxs.len();
-                                task.batch_idxs.retain(|&idx| !obl_settled[idx]);
+                                retain(&mut task.batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                                 if task.batch_idxs.is_empty() {
                                     continue;
                                 }
                                 if task.batch_idxs.len() < before_len {
-                                    worklist.push(task.batch_idxs);
+                                    s.push(&mut worklist, task.batch_idxs)?;
                                     continue;
                                 }
                             }
                             if task.batch_idxs.len() > 1 {
-                                let mid = task.batch_idxs.len() / 2;
-                                let right = task.batch_idxs.split_off(mid);
-                                worklist.push(right);
-                                worklist.push(task.batch_idxs);
+                                settlement::split(task.batch_idxs, &mut worklist, &s)?;
                             } else {
-                                no_parallel_obl.insert(task.batch_idxs[0]);
+                                s.hash_set_insert(&mut no_parallel_obl, task.batch_idxs[0])?;
                                 wave_buffers.push_vec(
                                     &mut fallback_singletons,
                                     task.batch_idxs,
@@ -10585,61 +10483,33 @@ fn classify_inner(
                         }
                         if let Some(e) = wave_err {
                             loc.free(&meter);
-                            return Err(e);
+                            return Err(e.into());
                         }
                         for b in fallback_singletons {
-                            worklist.push(b);
+                            s.push(&mut worklist, b)?;
                         }
                         continue;
                     } else if let Some(mut task) = wave.pop() {
                         task.module.free(&meter);
-                        worklist.push(task.batch_idxs);
+                        s.push(&mut worklist, task.batch_idxs)?;
                     }
                 }
                 let Some(mut batch_idxs) = worklist.pop() else {
                     break;
                 };
-                batch_idxs.retain(|&idx| {
-                    if obl_settled[idx] {
-                        return false;
-                    }
-                    if let Obl::Sub(x, d) = obls[idx]
-                        && (proved_unsat[x as usize] || proved_sub.contains(&(x, d)))
-                    {
-                        obl_settled[idx] = true;
-                        return false;
-                    }
-                    true
-                });
+                pending(&mut batch_idxs, &mut obl_settled, &proofs)?;
                 if batch_idxs.is_empty() {
                     continue;
                 }
-                let mut seed_iris: Vec<&str> = Vec::new();
-                for &idx in &batch_idxs {
-                    match obls[idx] {
-                        Obl::Top(d) => {
-                            if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                seed_iris.push(c.as_str());
-                            }
-                        }
-                        Obl::Sub(x, d) => {
-                            if let Some(c) = low_tax.node(x as usize).classes.first() {
-                                seed_iris.push(c.as_str());
-                            }
-                            if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                seed_iris.push(c.as_str());
-                            }
-                        }
-                        Obl::Ind(i, d) => {
-                            seed_iris.push(individuals[i].as_str());
-                            if let Some(c) = low_tax.node(d as usize).classes.first() {
-                                seed_iris.push(c.as_str());
-                            }
-                        }
+                let mut seeds = Held::new(&meter);
+                let mut seed_iris = Vec::new();
+                for &idx in batch_idxs.iter() {
+                    s.scan_step()?;
+                    for name in obls[idx].seeds(&low_tax, &individuals) {
+                        seeds.push_vec(&mut seed_iris, name, &s)?;
                     }
                 }
-                seed_iris.sort_unstable();
-                seed_iris.dedup();
+                sort_unique(&mut seed_iris, &s)?;
                 let cap_limit = if batch_idxs.len() > 1 {
                     Some(max_batch_module)
                 } else {
@@ -10652,15 +10522,12 @@ fn classify_inner(
                     Err(Stopped::Memory) => None,
                     Err(Stopped::Caller) => {
                         loc.free(&meter);
-                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled).into());
                     }
                 };
                 let Some(mut m) = extracted else {
                     if batch_idxs.len() > 1 {
-                        let mid = batch_idxs.len() / 2;
-                        let right = batch_idxs.split_off(mid);
-                        worklist.push(right);
-                        worklist.push(batch_idxs);
+                        settlement::split(batch_idxs, &mut worklist, &s)?;
                         continue;
                     }
                     loc.free(&meter);
@@ -10669,16 +10536,23 @@ fn classify_inner(
 
                 // Opportunistically pull in pending obligations whose ENTIRE query
                 // signature (both subject and target) is preserved by `m`.
-                let mut extra_idxs: Vec<usize> = Vec::new();
+                let mut scratch = Held::new(&meter);
+                let mut combined = Vec::new();
+                for &idx in batch_idxs.iter() {
+                    s.scan_step()?;
+                    scratch.push_vec(&mut combined, idx, &s)?;
+                }
                 while next_scan < obls.len() && obl_settled[next_scan] {
+                    s.scan_step()?;
                     next_scan += 1;
                 }
                 let scan_end = (next_scan + REUSE_WINDOW).min(obls.len());
                 for scan_idx in next_scan..scan_end {
-                    if extra_idxs.len() >= REUSE_EXTRA_CAP {
+                    s.scan_step()?;
+                    if combined.len() - batch_idxs.len() >= REUSE_EXTRA_CAP {
                         break;
                     }
-                    if obl_settled[scan_idx] || batch_idxs.contains(&scan_idx) {
+                    if obl_settled[scan_idx] || batch_idxs.binary_search(&scan_idx).is_ok() {
                         continue;
                     }
                     let preserved = match obls[scan_idx] {
@@ -10688,7 +10562,7 @@ fn classify_inner(
                             .first()
                             .is_some_and(|c| m.preserves(&loc, c.as_str())),
                         Obl::Sub(x, d) => {
-                            !proved_unsat[x as usize]
+                            !proofs.answers(x, d, &low_rows, &s)?
                                 && low_tax
                                     .node(x as usize)
                                     .classes
@@ -10710,7 +10584,7 @@ fn classify_inner(
                         }
                     };
                     if preserved {
-                        extra_idxs.push(scan_idx);
+                        scratch.push_vec(&mut combined, scan_idx, &s)?;
                     }
                 }
 
@@ -10718,42 +10592,13 @@ fn classify_inner(
                     |idxs: &[usize],
                      module_axioms: &[&K],
                      shared_work: &mut usize|
-                     -> Result<Option<tableau::BatchResult<'_>>, Error> {
-                        let mut top_cands: Vec<u32> = Vec::new();
-                        let mut class_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                        let mut ind_map: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
-                        for &idx in idxs {
-                            match obls[idx] {
-                                Obl::Top(d) => top_cands.push(d),
-                                Obl::Sub(x, d) => class_map.entry(x).or_default().push(d),
-                                Obl::Ind(i, d) => ind_map.entry(i).or_default().push(d),
-                            }
-                        }
-                        top_cands.sort_unstable();
-                        top_cands.dedup();
-                        let mut class_pairs: Vec<(u32, Vec<u32>)> = class_map.into_iter().collect();
-                        class_pairs
-                            .sort_unstable_by_key(|&(x, _)| (low_rows.above[x as usize].len(), x));
-                        for (_, v) in &mut class_pairs {
-                            v.sort_unstable();
-                            v.dedup();
-                        }
-                        let mut ind_pairs: Vec<(usize, Vec<u32>)> = ind_map.into_iter().collect();
-                        ind_pairs.sort_unstable_by_key(|&(i, _)| i);
-                        for (_, v) in &mut ind_pairs {
-                            v.sort_unstable();
-                            v.dedup();
-                        }
-                        let bq = tableau::BatchQueries {
-                            top_candidates: &top_cands,
-                            class_pairs: &class_pairs,
-                            unsat_nodes: &[],
-                            ind_pairs: &ind_pairs,
-                            is_bottom_module: false,
-                        };
+                     -> Result<Option<tableau::BatchResult<'_>>, ScanStop> {
                         if limits.dl_attempt_work.is_some() {
                             return Ok(None);
                         }
+                        let mut buffers = Held::new(&meter);
+                        let queries = Queries::group(&obls, idxs, &low_rows, &mut buffers, &s)?;
+                        let bq = queries.as_batch();
                         let slice_cap = if idxs.len() > 1 {
                             PER_BATCH_WORK
                                 .max(idxs.len().saturating_mul(250_000))
@@ -10776,13 +10621,11 @@ fn classify_inner(
                         match r {
                             Ok(r) => Ok(r),
                             Err(Error::Memory { .. }) => Ok(None),
-                            Err(e) => Err(e),
+                            Err(e) => Err(e.into()),
                         }
                     };
 
-                let mut combined = Vec::with_capacity(batch_idxs.len() + extra_idxs.len());
-                combined.extend_from_slice(&batch_idxs);
-                combined.extend_from_slice(&extra_idxs);
+                let has_extra = combined.len() > batch_idxs.len();
                 let tab_res = match run_query_slice(&combined, &m.axioms, shared_work) {
                     Ok(r) => r,
                     Err(e) => {
@@ -10794,26 +10637,31 @@ fn classify_inner(
                 if let Some(res) = tab_res {
                     total_tests += res.tests;
                     for u in res.proved_unsat {
-                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                        proofs.insert(u, low_rows.bottom, &s)?;
                     }
-                    record_proved_subs(res.proved.as_slice(), &low_tax, &kids, &mut proved_sub);
-                    res.proved.transfer_into(&mut proved_all, &s)?;
+                    proofs.record(res.proved.as_slice(), &low_tax, &s)?;
+                    res.proved.transfer_batch(&mut proved_all, &s)?;
                     if res.complete {
                         total_settled += combined.len();
                         for &idx in &combined {
+                            s.scan_step()?;
                             obl_settled[idx] = true;
                         }
                         m.free(&meter);
                         continue;
                     }
                     if !res.settled_class_pairs.is_empty() {
-                        let settled_set: FxHashSet<(u32, u32)> =
-                            res.settled_class_pairs.into_iter().collect();
+                        let mut pairs = Held::new(&meter);
+                        let mut settled_set = FxHashSet::default();
+                        for pair in res.settled_class_pairs {
+                            s.scan_step()?;
+                            pairs.insert_set(&mut settled_set, pair, &s)?;
+                        }
                         for &idx in &combined {
+                            s.scan_step()?;
                             if !obl_settled[idx]
                                 && let Obl::Sub(x, d) = obls[idx]
-                                && (proved_unsat[x as usize]
-                                    || proved_sub.contains(&(x, d))
+                                && (proofs.answers(x, d, &low_rows, &s)?
                                     || settled_set.contains(&(x, d)))
                             {
                                 obl_settled[idx] = true;
@@ -10822,7 +10670,7 @@ fn classify_inner(
                         }
                     }
                     let before_len = batch_idxs.len();
-                    batch_idxs.retain(|&idx| !obl_settled[idx]);
+                    retain(&mut batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                     if batch_idxs.is_empty() {
                         m.free(&meter);
                         continue;
@@ -10832,13 +10680,15 @@ fn classify_inner(
                         // for only the remaining unsettled obligations instead of repeating
                         // already-settled queries.
                         m.free(&meter);
-                        worklist.push(batch_idxs);
+                        s.push(&mut worklist, batch_idxs)?;
                         continue;
                     }
                 }
-                if !extra_idxs.is_empty() {
+                drop(combined);
+                drop(scratch);
+                if has_extra {
                     // Retry the core batch without opportunistically pulled obligations.
-                    let retry = match run_query_slice(&batch_idxs, &m.axioms, shared_work) {
+                    let retry = match run_query_slice(batch_idxs, &m.axioms, shared_work) {
                         Ok(r) => r,
                         Err(e) => {
                             m.free(&meter);
@@ -10849,26 +10699,31 @@ fn classify_inner(
                     if let Some(res) = retry {
                         total_tests += res.tests;
                         for u in res.proved_unsat {
-                            mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                            proofs.insert(u, low_rows.bottom, &s)?;
                         }
-                        record_proved_subs(res.proved.as_slice(), &low_tax, &kids, &mut proved_sub);
-                        res.proved.transfer_into(&mut proved_all, &s)?;
+                        proofs.record(res.proved.as_slice(), &low_tax, &s)?;
+                        res.proved.transfer_batch(&mut proved_all, &s)?;
                         if res.complete {
                             total_settled += batch_idxs.len();
-                            for &idx in &batch_idxs {
+                            for &idx in batch_idxs.iter() {
+                                s.scan_step()?;
                                 obl_settled[idx] = true;
                             }
                             m.free(&meter);
                             continue;
                         }
                         if !res.settled_class_pairs.is_empty() {
-                            let settled_set: FxHashSet<(u32, u32)> =
-                                res.settled_class_pairs.into_iter().collect();
-                            for &idx in &batch_idxs {
+                            let mut pairs = Held::new(&meter);
+                            let mut settled_set = FxHashSet::default();
+                            for pair in res.settled_class_pairs {
+                                s.scan_step()?;
+                                pairs.insert_set(&mut settled_set, pair, &s)?;
+                            }
+                            for &idx in batch_idxs.iter() {
+                                s.scan_step()?;
                                 if !obl_settled[idx]
                                     && let Obl::Sub(x, d) = obls[idx]
-                                    && (proved_unsat[x as usize]
-                                        || proved_sub.contains(&(x, d))
+                                    && (proofs.answers(x, d, &low_rows, &s)?
                                         || settled_set.contains(&(x, d)))
                                 {
                                     obl_settled[idx] = true;
@@ -10877,44 +10732,50 @@ fn classify_inner(
                             }
                         }
                         let before_len = batch_idxs.len();
-                        batch_idxs.retain(|&idx| !obl_settled[idx]);
+                        retain(&mut batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                         if batch_idxs.is_empty() {
                             m.free(&meter);
                             continue;
                         }
                         if batch_idxs.len() < before_len {
                             m.free(&meter);
-                            worklist.push(batch_idxs);
+                            s.push(&mut worklist, batch_idxs)?;
                             continue;
                         }
                     }
                 }
                 if batch_idxs.len() > 1 {
                     m.free(&meter);
-                    let mid = batch_idxs.len() / 2;
-                    let right = batch_idxs.split_off(mid);
-                    worklist.push(right);
-                    worklist.push(batch_idxs);
+                    settlement::split(batch_idxs, &mut worklist, &s)?;
                     continue;
                 }
                 // Singleton fallback: Tier D on the star module.
                 let idx = batch_idxs[0];
-                let td = match component(session, &m.axioms, beside(&meter), false, true, runs)? {
+                let with = beside(&meter);
+                let td = match component(session, &m.axioms, with, false, true, runs)? {
                     Some(ans) => Some(ans),
-                    None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
+                    None => component(session, &m.axioms, with, false, false, runs)?,
                 };
                 m.free(&meter);
-                let Some((td_sat, true, hierarchy, _)) = td else {
+                let Some((td_sat, true, hierarchy, stats)) = td else {
                     loc.free(&meter);
                     return Ok(None);
                 };
+                let mut component_charge = Held::new(&meter);
+                component_charge.grow(
+                    stats
+                        .memory
+                        .saturating_sub(session.held.saturating_add(with))
+                        .saturating_add(size_of::<Saturation>()),
+                    &s,
+                )?;
                 match obls[idx] {
                     Obl::Top(d) => {
                         let d_cls = &low_tax.node(d as usize).classes[0];
                         if hierarchy.is_subclass(&Class::thing(), d_cls) {
                             push_proved(
                                 &mut proved_all,
-                                vec![K::SubClassOf(thing(), C::Class(d_cls.clone()))],
+                                K::SubClassOf(thing(), C::Class(d_cls.clone())),
                             )?;
                         }
                     }
@@ -10922,23 +10783,30 @@ fn classify_inner(
                         let c_cls = &low_tax.node(x as usize).classes[0];
                         let d_cls = &low_tax.node(d as usize).classes[0];
                         if hierarchy.is_subclass(c_cls, d_cls) {
-                            mark_sub_subtree(x, d, &kids, &mut proved_sub);
+                            proofs.insert(x, d, &s)?;
                             push_proved(
                                 &mut proved_all,
-                                vec![K::SubClassOf(
-                                    C::Class(c_cls.clone()),
-                                    C::Class(d_cls.clone()),
-                                )],
+                                K::SubClassOf(C::Class(c_cls.clone()), C::Class(d_cls.clone())),
                             )?;
                         }
                     }
                     Obl::Ind(i, d) => {
                         let ind = individuals[i];
                         let d_cls = &low_tax.node(d as usize).classes[0];
+                        component_charge.grow(td_sat.description_memory(), &s)?;
                         let mut found = false;
+                        let mut stop = None;
                         let visited = td_sat.visit_realization(&mut |name, classes| {
+                            if let Err(e) = s.scan_step() {
+                                stop = Some(e);
+                                return false;
+                            }
                             if name == ind.as_str() {
                                 for c in classes {
+                                    if let Err(e) = s.scan_step() {
+                                        stop = Some(e);
+                                        return false;
+                                    }
                                     if c == d_cls.as_str() {
                                         found = true;
                                         return false;
@@ -10947,6 +10815,9 @@ fn classify_inner(
                             }
                             true
                         });
+                        if let Some(e) = stop {
+                            return Err(e);
+                        }
                         if visited != Some(Some(true)) && !found {
                             loc.free(&meter);
                             return Ok(None);
@@ -10954,10 +10825,10 @@ fn classify_inner(
                         if found {
                             push_proved(
                                 &mut proved_all,
-                                vec![K::ClassAssertion(
+                                K::ClassAssertion(
                                     C::Class(d_cls.clone()),
                                     Individual::Named(ind.clone()),
-                                )],
+                                ),
                             )?;
                         }
                     }
@@ -10967,8 +10838,7 @@ fn classify_inner(
             }
 
             // Checkable `complete = true` invariant: every obligation must have been settled.
-            debug_assert!(obl_settled.iter().all(|&done| done));
-            if !obl_settled.iter().all(|&done| done) {
+            if s.scan_any(&obl_settled, |&done| Ok(!done))? {
                 loc.free(&meter);
                 return Ok(None);
             }
@@ -10976,18 +10846,28 @@ fn classify_inner(
             *settled_count = total_settled;
             *tableau_tests = total_tests;
             sort(&mut proved_all, limits)?;
-            proved_all.dedup();
-            let after_heap = heap(&proved_all);
+            let mut n = 0;
+            let mut after_heap = 0usize;
+            for i in 0..proved_all.len() {
+                s.scan_step()?;
+                if n == 0 || proved_all[n - 1] != proved_all[i] {
+                    after_heap = after_heap
+                        .saturating_add(dl_reduce::axiom_retained_heap_bytes(&proved_all[i]));
+                    proved_all.swap(n, i);
+                    n += 1;
+                }
+            }
+            proved_all.truncate(n);
             Ok(Some(Rows::proved(proved_all, after_heap)))
         };
-        let res = with_work(&effort.batch_work, tableau::BATCH_WORK, run_batches);
-        let kept = res
-            .as_ref()
-            .ok()
-            .and_then(|r| r.as_ref())
-            .map_or(0, Rows::bytes);
-        meter.settle(mark, 0, kept);
-        res
+        settlement::with_rows(&meter, || {
+            ScanStop::finish(with_work(
+                &effort.batch_work,
+                tableau::BATCH_WORK,
+                run_batches,
+            ))
+            .map(Option::flatten)
+        })
     };
 
     // Prefer guarding all existentials, then just functional ones, then
@@ -11054,7 +10934,6 @@ fn classify_inner(
                 if !open.is_empty() && open.len() <= 1024 {
                     tried_wide_terminology = true;
                     if s.spend_and_poll(rows.len().saturating_mul(2))? {
-                        let mark = meter.mark();
                         let result = settle(
                             &open,
                             &cap,
@@ -11063,12 +10942,6 @@ fn classify_inner(
                             &mut effort.settled,
                             &mut effort.tableau,
                         );
-                        let kept = result
-                            .as_ref()
-                            .ok()
-                            .and_then(|r| r.as_ref())
-                            .map_or(0, Rows::bytes);
-                        meter.settle(mark, 0, kept);
                         match result {
                             Ok(Some(rows)) => {
                                 meter.free(vec_bytes(&open));
@@ -11357,7 +11230,6 @@ fn classify_inner(
         if large_ontology && open.len() > SMALL_OPEN && plain_roles && !tried_wide_terminology {
             tried_wide_terminology = true;
             if s.spend_and_poll(rows.len().saturating_mul(2))? {
-                let mark = meter.mark();
                 let result = settle(
                     &open,
                     &cap,
@@ -11366,12 +11238,6 @@ fn classify_inner(
                     &mut effort.settled,
                     &mut effort.tableau,
                 );
-                let kept = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|r| r.as_ref())
-                    .map_or(0, Rows::bytes);
-                meter.settle(mark, 0, kept);
                 match result {
                     Ok(Some(rows)) => {
                         meter.free(vec_bytes(&open));
@@ -11557,6 +11423,7 @@ pub(super) mod finite;
 mod guarded;
 mod inactive;
 mod publish;
+mod settlement;
 mod split;
 mod tableau;
 #[cfg(test)]

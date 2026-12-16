@@ -252,7 +252,6 @@ impl Taxonomy {
         Self::from_arc(std::sync::Arc::new(TaxonomyData::from_parts(nodes, at)))
     }
 
-    #[cfg(test)]
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }

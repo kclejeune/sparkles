@@ -16395,7 +16395,10 @@ fn batch_of<'m>(
         let mut ind_scratch = Held::new(s.meter);
         let mut ind_open: Vec<Vec<u32>> = Vec::new();
         ind_scratch.reserve_vec(&mut ind_open, kb.individuals.len(), s)?;
-        ind_open.resize_with(kb.individuals.len(), Vec::new);
+        for _ in 0..kb.individuals.len() {
+            s.scan_step()?;
+            ind_open.push(Vec::new());
+        }
         let mut active_inds: Vec<(usize, u32)> = Vec::new();
         let mut total_ind_cands = 0usize;
         for (ind_idx, cand_nodes) in queries.ind_pairs {
@@ -16413,8 +16416,7 @@ fn batch_of<'m>(
                         ind_scratch.push_vec(list, d_atom, s)?;
                     }
                 }
-                dl_rules::sort_polled(list, &mut |_| s.scan_step())?;
-                list.dedup();
+                settlement::sort_unique(list, s)?;
                 if list.len() > before {
                     total_ind_cands += list.len() - before;
                     if before == 0 {
@@ -16647,8 +16649,7 @@ fn batch_of<'m>(
             }
         }
         let has_missing_target = !missing_target_dns.is_empty();
-        dl_rules::sort_polled(&mut open, &mut |_| s.scan_step())?;
-        open.dedup();
+        settlement::sort_unique(&mut open, s)?;
         let mut seen_subj_sat = false;
         if let Some(a) = me {
             for &li in &cache_guard.cache.by_atom[a as usize] {

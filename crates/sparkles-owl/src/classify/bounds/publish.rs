@@ -13,7 +13,7 @@ use taxonomy::{BOTTOM_NODE, TOP_NODE};
 
 pub(super) struct Roles<'m> {
     value: RoleHierarchySnapshot,
-    _held: Held<'m>,
+    held: Held<'m>,
 }
 
 pub(super) fn capture<'m>(low: &Saturation, s: &Scratch<'m>) -> Result<Option<Roles<'m>>, Error> {
@@ -22,13 +22,16 @@ pub(super) fn capture<'m>(low: &Saturation, s: &Scratch<'m>) -> Result<Option<Ro
     match result {
         Ok(value) => Ok(Some(Roles {
             value,
-            _held: Held::from_bytes(s.meter, s.meter.mark() - mark),
+            held: Held::from_bytes(s.meter, s.meter.mark() - mark),
         })),
         Err(Error::Memory { .. }) => {
             s.meter.settle(mark, 0, 0);
             Ok(None)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            s.meter.settle(mark, 0, 0);
+            Err(e)
+        }
     }
 }
 
@@ -41,7 +44,17 @@ fn hierarchy(
     retained: usize,
     s: &Scratch<'_>,
 ) -> Result<Option<Taxonomy>, Error> {
-    if proved.iter().all(|k| matches!(k, K::ClassAssertion(..))) {
+    let mut changed = false;
+    for k in proved {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if !matches!(k, K::ClassAssertion(..)) {
+            changed = true;
+            break;
+        }
+    }
+    if !changed {
         return Ok(Some(low.clone()));
     }
     let mark = s.meter.mark();
@@ -86,6 +99,9 @@ fn hierarchy(
         }
     }
     for k in proved {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         let K::SubClassOf(C::Class(a), C::Class(b)) = k else {
             if matches!(k, K::ClassAssertion(..)) {
                 continue;
@@ -107,9 +123,8 @@ fn hierarchy(
         if !s.spend(1)? {
             return Ok(None);
         }
-        if row.len() > 1 {
-            sort(row, s.limits)?;
-            row.dedup();
+        if row.len() > 1 && ScanStop::finish(settlement::sort_unique(row, s))?.is_none() {
+            return Ok(None);
         }
     }
     let Some(Some((tax, bytes))) =
@@ -137,6 +152,7 @@ fn instances(
     proved: &[K],
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<Vec<u32>>>, Error> {
+    let mut scratch = Held::new(s.meter);
     let mut seeds = Vec::new();
     for &pair in types {
         if !s.spend(1)? {
@@ -153,9 +169,12 @@ fn instances(
         let Some(node) = tax.node_of(c) else {
             return Ok(None);
         };
-        s.push(&mut seeds, (i, node))?;
+        scratch.push_vec(&mut seeds, (i, node), s)?;
     }
     for k in proved {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         match k {
             K::SubClassOf(C::Class(_), C::Class(_)) => {}
             K::ClassAssertion(C::Class(c), Individual::Named(ind)) => {
@@ -165,7 +184,7 @@ fn instances(
                 let Some(node) = tax.node_of(c) else {
                     return Ok(None);
                 };
-                s.push(&mut seeds, (i as u32, node))?;
+                scratch.push_vec(&mut seeds, (i as u32, node), s)?;
             }
             _ => return Ok(None),
         }
@@ -182,7 +201,7 @@ fn instances(
         if i as usize >= names.len() {
             return Ok(None);
         }
-        s.push(&mut stack, n)?;
+        scratch.push_vec(&mut stack, n, s)?;
         while let Some(x) = stack.pop() {
             if !s.spend(1)? {
                 return Ok(None);
@@ -198,7 +217,7 @@ fn instances(
                 if !s.spend(1)? {
                     return Ok(None);
                 }
-                s.push(&mut stack, p)?;
+                scratch.push_vec(&mut stack, p, s)?;
             }
         }
     }
@@ -224,14 +243,18 @@ impl Settlement<'_> {
         start: Instant,
         s: &Scratch<'_>,
     ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
-        let Some(Roles { value, _held }) = roles else {
+        let Some(Roles { value, held }) = roles else {
             return Ok(None);
         };
-        let mark = s.meter.mark();
+        // The role snapshot arrived charged. On success it moves into the
+        // answer, together with the new hierarchy (if any) and the types.
+        let mark = s.meter.mark() - held.bytes;
+        let mut kept = 0;
         let attempt = || {
             let Some(tax) = hierarchy(self.low, self.proved, session, retained, s)? else {
                 return Ok(None);
             };
+            let shared_taxonomy = tax.shares_storage(self.low);
             let Some(node_insts) =
                 instances(self.low, &tax, self.names, self.types, self.proved, s)?
             else {
@@ -261,14 +284,20 @@ impl Settlement<'_> {
                 node_insts,
                 role_hierarchy: Some(value),
             });
+            let owned = answer.owned_bytes();
             let need = session
                 .held
-                .saturating_add(answer.owned_bytes())
+                .saturating_add(owned)
                 .saturating_add(sat.residual_outer_bytes())
                 .saturating_add(Interner::EMPTY_INIT_BYTES);
             if !session.accept(need) {
                 return Ok(None);
             }
+            kept = if shared_taxonomy {
+                owned.saturating_sub(taxonomy::taxonomy_owned_bytes(&tax))
+            } else {
+                owned
+            };
             sat.reset_empty();
             sat.dirty = false;
             sat.consistent = true;
@@ -288,11 +317,11 @@ impl Settlement<'_> {
             };
             Ok(Some((true, tax, stats)))
         };
-        match attempt() {
-            Ok(None) | Err(Error::Memory { .. }) => {
-                s.meter.settle(mark, 0, 0);
-                Ok(None)
-            }
+        let result = attempt();
+        drop(held);
+        s.meter.settle(mark, 0, kept);
+        match result {
+            Err(Error::Memory { .. }) => Ok(None),
             result => result,
         }
     }
@@ -349,6 +378,7 @@ mod tests {
             types: &types,
             proved: &proved,
         };
+        let before = meter.mark();
         let (_, tax, _) = settlement
             .publish(
                 &mut result,
@@ -361,6 +391,10 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+        assert_eq!(
+            meter.mark(),
+            before + result.split_answer.as_ref().unwrap().owned_bytes()
+        );
         assert!(tax.is_unsatisfiable(&class("Child")));
         for a in oracle.taxonomy.classes() {
             for b in oracle.taxonomy.classes() {
@@ -403,6 +437,30 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        assert_eq!(meter.mark(), mark);
+        assert!(declined.split_answer.is_none());
+        // Stop after the hierarchy has already admitted its temporary rows.
+        let cancel = Limits {
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let stopped = Scratch {
+            meter: &meter,
+            limits: &cancel,
+            work: Cell::new(RANGE_POLL_STEP - 2),
+        };
+        assert!(matches!(
+            settlement.publish(
+                &mut declined,
+                capture(&low, &s).unwrap(),
+                &full,
+                &session,
+                0,
+                Instant::now(),
+                &stopped,
+            ),
+            Err(Error::Cancelled)
+        ));
         assert_eq!(meter.mark(), mark);
         assert!(declined.split_answer.is_none());
         let refuse = |_: usize| false;
