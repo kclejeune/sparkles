@@ -915,7 +915,8 @@ impl Pending {
         preparation.check()?;
         let replay = crate::store::replay_wal(
             from,
-            bytes,
+            std::io::Cursor::new(bytes),
+            bytes.len() as u64,
             &mut |_, _| preparation.check(),
             &mut |observation| {
                 if observation.point.offset > proof.head.offset {

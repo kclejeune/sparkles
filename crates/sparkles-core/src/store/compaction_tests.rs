@@ -1973,3 +1973,37 @@ fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence() {
         assert_eq!(dump(&reopened), rows);
     }
 }
+
+#[test]
+fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    s.load(&[nt(100, 0)]).unwrap();
+    s.compact().unwrap();
+    let base = s.head_commit().seq;
+    let original = dump(&s);
+    let mut w = s.write();
+    let p = w.intern_key(&id::iri_key("urn:q")).unwrap();
+    for i in (0..100).rev() {
+        let subject = w.intern_key(&id::iri_key(&format!("urn:s{i}"))).unwrap();
+        let q = [subject, p, Id::from_i64(i).unwrap(), Id::DEFAULT_GRAPH];
+        assert!(w.delete(q).unwrap());
+        assert!(w.insert(q).unwrap());
+        if i % 2 == 0 {
+            assert!(w.delete(q).unwrap());
+        }
+    }
+    let head = w.commit().unwrap().commit;
+    assert_eq!((head.inserted, head.deleted), (0, 50));
+    let expected = dump(&s);
+    drop(s);
+    let path = dir.path().join(current(dir.path())).join("wal.log");
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(file.metadata().unwrap().len() + (2 << 20) + 7)
+        .unwrap();
+    drop(file);
+    let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    assert_eq!(reopened.head_commit(), head);
+    assert_eq!(dump(&reopened), expected);
+    assert_eq!(dump_at(&reopened, base), original);
+}

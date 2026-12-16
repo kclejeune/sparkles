@@ -1,6 +1,8 @@
 //! Exact-file, read-only history attachment for a cold retained origin.
 //! It has no writer, recovery, retention or sidecar-index capability.
 use super::*;
+#[path = "structure.rs"]
+mod structure;
 use crate::store::cold::{ColdBudget, Loaded};
 
 pub(super) struct CapturedSegment {
@@ -975,21 +977,13 @@ impl ReadOnlyLog {
             }
             let mut offset = SEG_HEADER as u64;
             let mut previous = None;
-            loop {
-                let Some(body) = self.read_admitted(segment, offset, &control, held)? else {
-                    break;
-                };
-                let Some(record) = decode_view_with(&body, &control, true)? else {
-                    break;
-                };
-                if previous.is_some_and(|last: u64| last.checked_add(1) != Some(record.first()))
-                    || record.first() > to
+            while let Some(record) = self.segments[segment].structure(offset, &control)? {
+                if previous.is_some_and(|last: u64| last.checked_add(1) != Some(record.first))
+                    || record.first > to
                 {
-                    drop(record);
-                    drop(body);
                     break;
                 }
-                if record.last() >= from && matches!(record, RecordView::Changes { .. }) {
+                if record.last >= from && record.changes {
                     if cur.rev.len() == cur.rev.capacity() {
                         // a reallocation holds the old offsets beside the new ones
                         let size = std::mem::size_of::<RecordOffset>() as u64;
@@ -1006,15 +1000,9 @@ impl ReadOnlyLog {
                     }
                     cur.rev.push(RecordOffset { segment, offset });
                 }
-                let covered_to = record.last() >= to;
-                previous = Some(record.last());
-                offset = offset
-                    .checked_add(8 + body.len() as u64)
-                    .ok_or_else(|| Error::Corrupt("history-log offset overflow".into()))?;
-                drop(record);
-                drop(body);
-                held.record(0)?;
-                if covered_to {
+                previous = Some(record.last);
+                offset = record.next;
+                if record.last >= to {
                     break;
                 }
             }

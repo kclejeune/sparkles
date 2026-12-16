@@ -3317,6 +3317,32 @@ impl PermIndex {
         Ok(block)
     }
 
+    /// Probe a bounded WAL batch in index order. Keep the decoded segment
+    /// until its last probe, then return answers in operation order.
+    pub(crate) fn replay_membership(&self, cache: &BlockCache, keys: &[Key]) -> Result<[bool; 64]> {
+        let mut answers = [false; 64];
+        let mut order: [usize; 64] = std::array::from_fn(|i| i);
+        let order = &mut order[..keys.len()];
+        order.sort_unstable_by_key(|&i| keys[i]);
+        let mut current = None;
+        let mut block = None;
+        for &i in order.iter() {
+            let key = &keys[i];
+            let b = self.blocks.partition_point(|m| m.last < *key);
+            if b == self.blocks.len() || self.blocks[b].first > *key {
+                continue;
+            }
+            let part = (b, self.segment_span(b, key, key));
+            if current != Some(part) {
+                block = Some(self.point_block(cache, b, key)?);
+                current = Some(part);
+            }
+            let (start, end) = block.as_ref().unwrap().prefix_range(key);
+            answers[i] = start < end;
+        }
+        Ok(answers)
+    }
+
     /// Point lookup of a full key.
     pub fn contains(&self, cache: &BlockCache, key: &Key) -> Result<bool> {
         self.contains_with(cache, key, &crate::budgeted::Unlimited, 0)

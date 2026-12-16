@@ -4860,8 +4860,7 @@ impl Store {
         let mut wal_repair = None;
         let mut imported_retained: Option<Arc<configuration_history::ImportedRetained>> = None;
         if let Some(mut wal_file) = open_nofollow_read(&wal_path, "wal.log")? {
-            let mut buf = Vec::new();
-            wal_file.read_to_end(&mut buf)?;
+            let extent = wal_file.metadata()?.len();
             let from = ReplayFrom {
                 generation: &gen_,
                 cache: &cache,
@@ -4875,6 +4874,9 @@ impl Store {
                 annotated: annotated.as_ref(),
             };
             let r = if let Some(pending) = imported_opening {
+                // Imported origins authenticate and replay the very same bytes.
+                let mut buf = Vec::new();
+                wal_file.read_to_end(&mut buf)?;
                 let completed = pending.replay(&from, &buf, &configuration_preparation)?;
                 imported_retained = Some(Arc::new(completed.imports));
                 completed.replay
@@ -4882,12 +4884,16 @@ impl Store {
                 let refs = configuration_references
                     .as_mut()
                     .expect("primary references");
-                replay_wal(&from, &buf, &mut |_, _| Ok(()), &mut |observation| {
-                    refs.observation(observation)
-                })?
+                replay_wal(
+                    &from,
+                    wal_file,
+                    extent,
+                    &mut |_, _| Ok(()),
+                    &mut |observation| refs.observation(observation),
+                )?
             };
             wal_len = r.good as u64;
-            if r.good == 0 || r.good != buf.len() {
+            if r.good == 0 || r.good as u64 != extent {
                 wal_repair = Some(r.good as u64);
             }
             wal_index = r.index;
@@ -15067,7 +15073,7 @@ pub(crate) fn wal_torn_from(buf: &[u8], at: usize, seq: u64) -> bool {
     true
 }
 
-/// Replay the records of a generation's WAL (`buf`) onto its base index, when the store
+/// Replay the records of a generation's WAL onto its base index, when the store
 /// opens. Damage to a commit that may not have been durable ends the replay as a torn
 /// tail, and damage to one that a later record proves durable is [`Error::Corrupt`]
 /// (see [`wal_torn_from`]). `check` runs every 64 Ki records with the delta so far. The
@@ -15075,13 +15081,22 @@ pub(crate) fn wal_torn_from(buf: &[u8], at: usize, seq: u64) -> bool {
 /// commits of past-state reads and diffs the same way.
 pub(crate) fn replay_wal(
     from: &ReplayFrom<'_>,
-    buf: &[u8],
+    source: impl std::io::Read + std::io::Seek,
+    extent: u64,
     check: &mut dyn FnMut(u64, &Delta) -> Result<()>,
     configuration: &mut dyn FnMut(wal::probe::WalCommitObservation) -> Result<()>,
 ) -> Result<Replay> {
     let cache = from.cache;
-    let wal_version = wal::committed_version_of(buf, from.path)?;
-    let recs = buf.as_chunks::<WAL_REC>().0;
+    let mut reader = std::io::BufReader::with_capacity(64 << 10, source);
+    let mut wal_version = 0;
+    let mut crc = flate2::Crc::new();
+    let mut binding = wal::ConfigurationRecords::default();
+    let options = crate::history::HistoryOptions::default();
+    let budget = cold::ColdBudget::new(crate::history::ReadLimit {
+        options: &options,
+        held: 0,
+        memory: None,
+    })?;
     let dvocab_len = from.generation.dvocab.len();
     let mut out = Replay {
         delta: from.start.clone(),
@@ -15126,7 +15141,38 @@ pub(crate) fn replay_wal(
         .saturating_sub(from.start.deletes() as u64);
     // the commit the transaction being read would be
     let next_seq = |out: &Replay| out.commits.last().map_or(from.base.seq, |c| c.seq) + 1;
-    for (i, rec) in recs.iter().enumerate() {
+    for i in 0..(extent / WAL_REC as u64) as usize {
+        let mut raw = [0; WAL_REC];
+        reader.read_exact(&mut raw)?;
+        let rec = &raw;
+        if i == 0 {
+            if wal::is_zero_record(rec) {
+                // A newly allocated file may contain only zeros. A zero
+                // header followed by real data must still be refused.
+                let mut rest = [0; 8192];
+                loop {
+                    let n = reader.read(&mut rest)?;
+                    if n == 0 {
+                        return Ok(out);
+                    }
+                    if rest[..n].iter().any(|&b| b != 0) {
+                        return Err(Error::Corrupt(format!(
+                            "{}: zero WAL header before data",
+                            from.path.display()
+                        )));
+                    }
+                }
+            }
+            wal_version = wal::version_at_start(rec, extent, from.path)?;
+        }
+        if wal::probe::is_data_record(rec[0]) {
+            binding.data(rec);
+            crc.update(rec);
+        }
+        let mut torn = |seq| {
+            wal::probe::durable_after(&mut reader, extent, i, seq, &budget).map(|durable| !durable)
+        };
+
         if i % 65_536 == 65_535 {
             check(i as u64 + 1, &out.delta)?;
         }
@@ -15139,46 +15185,43 @@ pub(crate) fn replay_wal(
             WAL_INSERT | WAL_DELETE => pending.push((rec[0], q)),
             WAL_CONFIGURATION => {}
             WAL_CONTROL => control.extend_from_slice(&rec[1..]),
-            // the header record that starts the log, checked by `committed_version_of`
+            // the header record that starts the log, checked by `header_version`
             // above: the replay accepts it as the log's first complete part
             WAL_HEADER if i == 0 => {
                 txn_start = 1;
                 out.good = WAL_REC;
             }
             WAL_COMMIT => {
-                let (seq, ts, kind, flags) =
-                    match commit::open_wal_commit(rec, &buf[txn_start * WAL_REC..i * WAL_REC]) {
-                        Some(Ok(meta)) => meta,
-                        // a commit record without metadata is one whose bytes after a
-                        // sector boundary did not reach the disk (see `wal_torn_from`)
-                        None => {
-                            if wal_torn_from(buf, i, next_seq(&out)) {
-                                break;
-                            }
-                            return Err(Error::Corrupt(format!(
-                                "{}: missing commit metadata in the transaction ending at byte {}",
-                                from.path.display(),
-                                (i + 1) * WAL_REC
-                            )));
+                let (seq, ts, kind, flags) = match commit::open_wal_commit_with_crc(rec, crc) {
+                    Some(Ok(meta)) => meta,
+                    // a commit record without metadata is one whose bytes after a
+                    // sector boundary did not reach the disk (see `wal_torn_from`)
+                    None => {
+                        if torn(next_seq(&out))? {
+                            break;
                         }
-                        Some(Err(())) => {
-                            if wal_torn_from(buf, i, next_seq(&out)) {
-                                break;
-                            }
-                            return Err(Error::Corrupt(format!(
-                                "{}: checksum mismatch in the transaction ending at byte {}",
-                                from.path.display(),
-                                (i + 1) * WAL_REC
-                            )));
+                        return Err(Error::Corrupt(format!(
+                            "{}: missing commit metadata in the transaction ending at byte {}",
+                            from.path.display(),
+                            (i + 1) * WAL_REC
+                        )));
+                    }
+                    Some(Err(())) => {
+                        if torn(next_seq(&out))? {
+                            break;
                         }
-                    };
+                        return Err(Error::Corrupt(format!(
+                            "{}: checksum mismatch in the transaction ending at byte {}",
+                            from.path.display(),
+                            (i + 1) * WAL_REC
+                        )));
+                    }
+                };
                 // A complete sealed malformed binding is corruption, even in the
                 // last transaction. It must not become a convenient torn tail.
-                let configuration_digest = wal::configuration_records(
-                    &buf[txn_start * WAL_REC..i * WAL_REC],
-                    wal_version,
-                    flags,
-                )?;
+                let configuration_digest =
+                    std::mem::take(&mut binding).finish(wal_version, flags)?;
+                crc = flate2::Crc::new();
                 // A sealed frame that does not decode is corruption as well.
                 let frame = if flags & commit::WAL_FLAG_CONTROL != 0 {
                     Some(crate::control::Frame::from_chunks(&control).map_err(|e| {
@@ -15197,7 +15240,7 @@ pub(crate) fn replay_wal(
                 // may name terms that did not reach `delta.vocab`.
                 let needs = delta_ids_end(pending.iter().map(|(_, q)| q));
                 if needs > dvocab_len {
-                    if wal_torn_from(buf, i, next_seq(&out)) {
+                    if torn(next_seq(&out))? {
                         break;
                     }
                     return Err(Error::Corrupt(format!(
@@ -15217,7 +15260,7 @@ pub(crate) fn replay_wal(
                     && flags & commit::WAL_FLAG_ANNOTATED != 0
                     && !set.contains(&seq)
                 {
-                    if wal_torn_from(buf, i, next_seq(&out)) {
+                    if torn(next_seq(&out))? {
                         break;
                     }
                     tracing::warn!(
@@ -15233,28 +15276,33 @@ pub(crate) fn replay_wal(
                     Vec::new()
                 };
                 let default_graph = pending.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH);
-                for (op, q) in pending.drain(..) {
-                    let k = Perm::Spo.to_key(&q);
-                    let in_base = probe.perm(Perm::Spo).contains(cache, &k)?;
-                    let spo = Perm::Spo.index();
-                    let present = *start.entry(k).or_insert_with(|| {
-                        out.delta.ins[spo].contains(&k)
-                            || (in_base && !out.delta.del[spo].contains(&k))
-                    });
-                    match (op == WAL_INSERT, present) {
-                        (true, false) => ins += 1,
-                        (true, true) => del -= 1,
-                        (false, true) => del += 1,
-                        (false, false) => ins -= 1,
+                for batch in pending.chunks(64) {
+                    let membership =
+                        wal::base_membership(probe.perm(Perm::Spo), cache, batch, |(_, q)| *q)?;
+                    for (i, &(op, q)) in batch.iter().enumerate() {
+                        let k = Perm::Spo.to_key(&q);
+                        let in_base = membership[i];
+                        let spo = Perm::Spo.index();
+                        let present = *start.entry(k).or_insert_with(|| {
+                            out.delta.ins[spo].contains(&k)
+                                || (in_base && !out.delta.del[spo].contains(&k))
+                        });
+                        match (op == WAL_INSERT, present) {
+                            (true, false) => ins += 1,
+                            (true, true) => del -= 1,
+                            (false, true) => del += 1,
+                            (false, false) => ins -= 1,
+                        }
+                        apply(
+                            &probe.generation,
+                            &mut out.delta,
+                            &q,
+                            op == WAL_INSERT,
+                            in_base,
+                        );
                     }
-                    apply(
-                        &probe.generation,
-                        &mut out.delta,
-                        &q,
-                        op == WAL_INSERT,
-                        in_base,
-                    );
                 }
+                pending.clear();
                 start.clear();
                 let (ins, del) = (ins.max(0) as u64, del.max(0) as u64);
                 quads = (quads + ins).saturating_sub(del);
@@ -15312,10 +15360,7 @@ pub(crate) fn replay_wal(
             // Truncating damage that a later record proves durable would drop the
             // committed transactions after it.
             op => {
-                // A first record that is not the header is a record of zeros, the header
-                // a crash tore at the log's creation, since `committed_version_of`
-                // refused every other form: the log holds nothing.
-                if i == 0 || wal_torn_from(buf, i, next_seq(&out)) {
+                if torn(next_seq(&out))? {
                     break;
                 }
                 return Err(Error::Corrupt(format!(

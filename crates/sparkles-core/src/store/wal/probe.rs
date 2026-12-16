@@ -112,7 +112,7 @@ pub(crate) fn commit_at_proves_durable(recs: &[[u8; WAL_REC]], at: usize, seq: u
 /// The same durability evidence as `wal_torn_from`, without retaining the log or
 /// materializing any data transaction. The caller owns this exact file descriptor
 /// and its captured extent; a path replacement cannot select another log.
-fn durable_after<R: Read + Seek>(
+pub(in crate::store) fn durable_after<R: Read + Seek>(
     reader: &mut BufReader<R>,
     extent: u64,
     at: usize,

@@ -1430,3 +1430,59 @@ fn readonly_upper_bound_edge_cases() {
         }
     }
 }
+
+#[test]
+fn newest_page_skips_an_oversized_older_body_and_accounts_for_offset_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            change_log_segment_bytes: 16 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let normal = store.change_log().unwrap();
+    normal.set_background(false);
+    upd(
+        &store,
+        &format!(
+            "INSERT DATA {{ <urn:huge> <urn:p> \"{}\" }}",
+            "z".repeat(2 << 20)
+        ),
+    );
+    for i in 2..=35 {
+        upd(&store, &format!("INSERT DATA {{ <urn:s{i}> <urn:p> {i} }}"));
+    }
+    store.flush_change_log().unwrap();
+    assert_eq!(normal.status().segments, 1);
+    let ro = read_only(dir.path(), normal, 35, 35);
+    let mut retained = 0;
+    for to in [16, 17, 33] {
+        let q = HistoryQuery {
+            descending: true,
+            to: Some(HistoryBound::Commit(to)),
+            ..Default::default()
+        };
+        let mut pages = ro.pages(q, 35).unwrap();
+        let mut admit = cap_admit(64 << 10);
+        let page = pages.next(1, usize::MAX, &mut admit).unwrap();
+        assert_eq!(page.changes[0].commit.seq, to);
+        drop(page);
+        pages
+            .page_dropped(&mut |bytes| {
+                assert!(bytes > retained);
+                retained = bytes;
+                Ok(())
+            })
+            .unwrap();
+        for seq in (2..to).rev() {
+            let page = pages.next(1, usize::MAX, &mut admit).unwrap();
+            assert_eq!(page.changes[0].commit.seq, seq);
+        }
+        assert!(matches!(
+            pages.next(1, usize::MAX, &mut admit),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+}

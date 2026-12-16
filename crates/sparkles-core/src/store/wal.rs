@@ -407,7 +407,7 @@ pub(crate) const HEADERLESS_VERSION: u32 = 0;
 /// creates again with its header. `wal::create` syncs the header before any record
 /// follows it, so a record of zeros followed by more bytes is not that case: it is
 /// damage, and refusing it keeps the records after it from being read as a torn tail.
-fn version_at_start(first: &[u8], total: u64, path: &Path) -> Result<u32> {
+pub(super) fn version_at_start(first: &[u8], total: u64, path: &Path) -> Result<u32> {
     match first.first() {
         None => Ok(PLAIN_VERSION),
         Some(_) if first.len() < WAL_REC => Ok(PLAIN_VERSION),
@@ -1373,6 +1373,26 @@ pub(crate) fn record_quad(rec: &[u8]) -> [Id; 4] {
     })
 }
 
+/// Only the immutable base can be probed out of order. Delta mutations
+/// always follow the original forward or reverse order of the records.
+pub(super) fn base_membership<T>(
+    spo: &crate::index::PermIndex,
+    cache: &BlockCache,
+    batch: &[T],
+    quad: impl Fn(&T) -> [Id; 4],
+) -> Result<[bool; 64]> {
+    let mut keys = [[0; 4]; 64];
+    for (key, record) in keys.iter_mut().zip(batch) {
+        *key = Perm::Spo.to_key(&quad(record));
+    }
+    if batch.len() == 1 {
+        let mut answers = [false; 64];
+        answers[0] = spo.contains(cache, &keys[0])?;
+        return Ok(answers);
+    }
+    spo.replay_membership(cache, &keys[..batch.len()])
+}
+
 /// Apply the transactions of a log range to `delta`, forward, from `from` through the
 /// end of commit `to.seq` (`to` is where that commit ends). A stride control is checked
 /// every 64 Ki records with the delta so far. An accounting control is checked before
@@ -1410,39 +1430,48 @@ pub(crate) fn apply_forward<C: Control>(
                 to.seq
             )));
         };
-        for rec in txn.as_chunks::<WAL_REC>().0 {
-            if !wal_is_quad(rec[0]) {
-                continue;
-            }
-            let q = record_quad(rec);
-            let held = if C::ACCOUNTS {
-                // Each changed quad can add one key to every permutation plus up to two
-                // keys to `reifiers_ins`. Check before mutation, while the validated
-                // transaction remains in memory.
-                let held = super::history_limited::preparation_mutation_bytes(delta)
-                    .saturating_add(buffers);
-                limit.check(held)?;
-                held
+        for batch in txn.as_chunks::<WAL_REC>().0.chunks(64) {
+            let membership = if C::ACCOUNTS || batch.iter().any(|rec| !wal_is_quad(rec[0])) {
+                None
             } else {
-                0
+                Some(base_membership(spo, cache, batch, |r| record_quad(r))?)
             };
-            let in_base = if C::ACCOUNTS {
-                spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
-            } else {
-                spo.contains(cache, &Perm::Spo.to_key(&q))?
-            };
-            apply_with(
-                generation,
-                delta,
-                &q,
-                rec[0] == WAL_INSERT,
-                in_base,
-                limit,
-                held,
-            )?;
-            records += 1;
-            if Stride::<0x1_0000>::due::<C>(records) {
-                limit.check_delta(delta)?;
+            for (i, rec) in batch.iter().enumerate() {
+                if !wal_is_quad(rec[0]) {
+                    continue;
+                }
+                let q = record_quad(rec);
+                let held = if C::ACCOUNTS {
+                    // Each changed quad can add one key to every permutation plus up to two
+                    // keys to `reifiers_ins`. Check before mutation, while the validated
+                    // transaction remains in memory.
+                    let held = super::history_limited::preparation_mutation_bytes(delta)
+                        .saturating_add(buffers);
+                    limit.check(held)?;
+                    held
+                } else {
+                    0
+                };
+                let in_base = if let Some(answers) = &membership {
+                    answers[i]
+                } else if C::ACCOUNTS {
+                    spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
+                } else {
+                    spo.contains(cache, &Perm::Spo.to_key(&q))?
+                };
+                apply_with(
+                    generation,
+                    delta,
+                    &q,
+                    rec[0] == WAL_INSERT,
+                    in_base,
+                    limit,
+                    held,
+                )?;
+                records += 1;
+                if Stride::<0x1_0000>::due::<C>(records) {
+                    limit.check_delta(delta)?;
+                }
             }
         }
     }
@@ -1573,37 +1602,46 @@ pub(crate) fn apply_backward<C: Control>(
                 )));
             }
         }
-        for r in data {
-            if !wal_is_quad(r[0]) {
-                continue;
-            }
-            let q = record_quad(r);
-            let held = if C::ACCOUNTS {
-                let held = super::history_limited::preparation_mutation_bytes(delta)
-                    .saturating_add(held_buffers)
-                    .saturating_add(fwd.capacity() as u64);
-                limit.check(held)?;
-                held
+        for batch in data.chunks(64) {
+            let membership = if C::ACCOUNTS || batch.iter().any(|rec| !wal_is_quad(rec[0])) {
+                None
             } else {
-                0
+                Some(base_membership(spo, cache, batch, |r| record_quad(r))?)
             };
-            let in_base = if C::ACCOUNTS {
-                spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
-            } else {
-                spo.contains(cache, &Perm::Spo.to_key(&q))?
-            };
-            apply_with(
-                generation,
-                delta,
-                &q,
-                r[0] != WAL_INSERT,
-                in_base,
-                limit,
-                held,
-            )?;
-            records += 1;
-            if Stride::<0x1_0000>::due::<C>(records) {
-                limit.check_delta(delta)?;
+            for (i, r) in batch.iter().enumerate() {
+                if !wal_is_quad(r[0]) {
+                    continue;
+                }
+                let q = record_quad(r);
+                let held = if C::ACCOUNTS {
+                    let held = super::history_limited::preparation_mutation_bytes(delta)
+                        .saturating_add(held_buffers)
+                        .saturating_add(fwd.capacity() as u64);
+                    limit.check(held)?;
+                    held
+                } else {
+                    0
+                };
+                let in_base = if let Some(answers) = &membership {
+                    answers[i]
+                } else if C::ACCOUNTS {
+                    spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
+                } else {
+                    spo.contains(cache, &Perm::Spo.to_key(&q))?
+                };
+                apply_with(
+                    generation,
+                    delta,
+                    &q,
+                    r[0] != WAL_INSERT,
+                    in_base,
+                    limit,
+                    held,
+                )?;
+                records += 1;
+                if Stride::<0x1_0000>::due::<C>(records) {
+                    limit.check_delta(delta)?;
+                }
             }
         }
         *seq -= 1;
