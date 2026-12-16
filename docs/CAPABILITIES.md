@@ -35,10 +35,10 @@ guarantee. Check the [compatibility boundaries](#compatibility-boundaries) and
 | [Git export and import](storage/versioning.md#git-serialization-and-export) | Partial | Export a branch or import a Git ref into a separate branch. Sparkles cannot synchronize directly between servers. |
 
 For a large [query](querying/README.md#sparql-queries-and-updates), inspect
-the [executed plan](querying/README.md#explaining-queries). The planner can
-consider more than 16 inputs by grouping patterns with a common subject and
-using DPccp to compare connected subplans. It falls back to greedy ordering
-when enumeration exceeds its limits.
+the [executed plan](querying/README.md#explaining-queries). Connected groups of
+up to 16 inputs run dense bitmask dynamic programming. Larger groups collapse
+patterns sharing a subject and run DPccp up to 48 inputs and 128 join
+variables, falling back to greedy ordering when enumeration exceeds its limits.
 A consumer that needs the whole answer defaults to eager execution. Inside
 a write transaction, explicit automatic and streaming requests fail.
 
@@ -50,7 +50,7 @@ a write transaction, explicit automatic and streaming requests fail.
 | [Entity search](search/README.md#entity-search) | Core complete | Typeahead tolerates spelling errors and searches the current branch head. It cannot select a past commit or inferred terms. |
 | [Vector search](search/README.md#vector-search-and-embeddings) | Core complete | Choose exact search or approximate HNSW with exact rescoring. Rescoring cannot recover a candidate the graph search missed. |
 | [Hybrid ranking](API.md#hybrid-text-and-vector-search) | Core complete | Reciprocal rank fusion combines text and vector ranks. Typeahead, spatial matches and graph paths do not feed this ranking. |
-| [Paths and graph algorithms](search/README.md#search) | Core complete | Find [weighted or shortest paths](API.md#path-search) and run community detection. Background jobs report progress by stage, and Graphalytics checks cover small BFS, WCC and PageRank examples. |
+| [Paths and graph algorithms](search/README.md#path-search) | Core complete | Find [weighted or shortest paths](API.md#path-search) and run [graph algorithms](search/README.md#graph-algorithms). Background jobs report stage progress, and Graphalytics checks cover small BFS, WCC and PageRank examples. |
 | [GeoSPARQL](search/README.md#geosparql) | Core complete | Spatial indexes support joins and nearest neighbours. The server CLI lacks a flag to load operator-supplied datum grids. |
 
 The [vector index API](API.md#vector-indexes) accepts a `quantization` field
@@ -70,8 +70,8 @@ own vectors and distance metric before choosing a mode.
 |---|---|---|
 | [Reasoning](reasoning/README.md#reasoning) | Partial | Sparkles derives facts with RDFS, OWL 2 RL, Jena and Datalog rules and rewrites QL queries. Some edits require full recomputation. |
 | [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | SHACL-AF and SPIN rules derive triples. Updates can run incrementally when rules read only the focus node’s edges. |
-| [Explanations](reasoning/README.md#reasoning-validation-and-schema) | Partial | Inspect derivations or ask why a specific fact is missing. The latter requires a bound target and explores a bounded set of hypotheses. |
-| [Validation and forms](reasoning/README.md#reasoning-validation-and-schema) | Core complete | SHACL and ShEx guards can check the same proposed write. Forms cannot edit every nested path or alternative. |
+| [Explanations](reasoning/README.md#explanations-entailment-diffs-and-justifications) | Partial | Inspect derivations or ask why a specific fact is missing. The latter requires a bound target and explores a bounded set of hypotheses. |
+| [Validation and forms](reasoning/validation.md#write-time-validation) | Core complete | SHACL and ShEx guards can check the same proposed write. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) cannot edit every nested path or alternative. |
 | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) | Complete | Compare profiles and draft SHACL or ShEx shapes from observed data. Review the [drafting limits](#compatibility-boundaries) before enforcing a shape. |
 | [OWL 2 ontology API](reasoning/owl-classification.md#owl-2-ontologies) | Core complete | Inspect, edit and compare axioms. Only summary and check reads offer to fetch missing imports. |
 | [OWL 2 classification](reasoning/owl-classification.md#owl-2-classification) | Partial | EL, Horn-SHIQ and bounded DL runs may omit axioms. Check whole-input completeness even when the result covers all accepted axioms. |
@@ -86,16 +86,16 @@ The [OWL 2 RL test roster](DEVELOPMENT.md#conformance-suites) expects 97 of
 102 verdicts to pass in each rule mode. Four conclusions have no checkable
 axiom and one reflexive property inference differs. The [classification report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
 describes the separate coverage and fallback rules for a class hierarchy.
-Eligible edits can [reuse prior results](benchmarks/el-classification/RESULTS.md#atlas-confirmation).
+Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native-dl-and-horn-profiles).
 
 ### Server and security
 
 | Capability | Scope | What to expect |
 |---|---|---|
 | [Server and Fuseki integration](server/README.md#server-and-protocols) | Core complete | Reuse standard SPARQL requests and translate supported configuration. GraphQL is read-only and the native server cannot load Java plugins. |
-| [Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) | Core complete | Conditional Apply and tagged uploads check the serving branch and head. [Roadmap item 49](ROADMAP-DETAILS.md#tier-5-backlog) covers general conditional Update support. |
+| [Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) | Core complete | Conditional Apply and tagged uploads check the serving branch and head. General conditional SPARQL Update requests remain planned in the [roadmap](ROADMAP.md). |
 | [Access control and authentication](server/README.md#access-control-and-security) | Core complete | Restrict reads and writes by dataset, graph, branch, endpoint or triple. Change feeds refuse callers with data-dependent triple protections. |
-| [Settings and declared prefixes](server/README.md#server-and-protocols) | Complete | Operators can lock settings. Declared prefixes supply completion in the CLI, language server and web UI. |
+| [Settings and declared prefixes](operations/README.md#settings-and-notifications) | Complete | Operators can lock settings. Declared prefixes supply completion in the CLI, language server and web UI. |
 | [Resource catalog](server/README.md#resource-catalog) | Partial | Register sources and reload their data. The catalog does not automatically mirror remote sources. |
 | [Linked-data publishing](server/README.md#linked-data-publishing) | Complete | Serve HTML and bounded RDF descriptions under the caller’s permissions. The [publishing contract](specs/C32-linked-data-publishing/SPEC.md#outcome) covers server-local resources. |
 | [Backups and operations](operations/README.md#operations) | Partial | Backup encryption is optional. An asynchronous replica follows one dataset’s `main` branch and requires manual promotion. |

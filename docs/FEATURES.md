@@ -152,6 +152,6 @@ encryption, while live data files require host storage encryption.
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
 and Helm. Local embeddings, OCR and backup encryption require runtime configuration.
 Check [resource limits](operations/README.md#memory-and-resource-limits) and
-[metrics](specs/C01-observability-and-budgets.md#metrics-parity) before sizing a
+[observability](operations/README.md#observability) before sizing a
 deployment. The [engine comparison](COMPARISON.md) and [benchmark reports](BENCHMARKS.md)
 describe migration choices and measured tradeoffs.

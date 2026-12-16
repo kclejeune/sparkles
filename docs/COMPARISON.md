@@ -53,6 +53,11 @@ The reference server comparisons use Fuseki 5.1.0 and TDB2 6.2.0.
 The [embedded comparison](benchmarks/bindings/RESULTS.md#jvm) uses Jena 5.6.0.
 For [durable writes](benchmarks/writes/RESULTS.md#writes-and-updates), TDB2
 and Sparkles both synchronize before acknowledging a commit.
+In embedded JVM benchmarks, Jena TIM runs faster on small point lookups
+(`knows-reach`, `star-lookup`, `values-star`, `employee-docs`) and single-thread
+JNI calls (`Graph.contains` at 0.53 vs 1.68 µs, `ASK` at 26.18 vs 42.69 µs),
+where native-boundary overhead dominates. TDB2 also leads single-thread `ASK`
+and `SELECT ?o` point queries.
 
 | Jena feature | Migration check |
 |---|---|
@@ -130,7 +135,19 @@ planner and executor. The shared crates do not imply matching write guarantees.
 
 The [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
 used different synchronization settings and excluded write-through fences.
-See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates) for concurrent commits.
+With its unsynced RocksDB log, Oxigraph achieved lower serial commit latency
+(0.549 to 0.929 ms vs 1.075 to 1.284 ms), slightly higher 5,000-commit churn
+at 10.5M triples (715 vs 684 commits/s), and higher write throughput under
+16 unpaced readers at 1.05M while dropping to 12 to 16 reads/s against Sparkles’
+2,101 to 2,198 reads/s. See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates)
+for concurrent group commits.
+
+In [embedded bindings](benchmarks/bindings/RESULTS.md#python), `pyoxigraph`
+uses less read-process peak memory (97 vs 135 MiB) and runs faster on small
+Python lookups (`knows-reach` at 0.042 vs 0.063 ms and `values-star` at 0.120
+vs 0.131 ms). In [Node.js](benchmarks/bindings/RESULTS.md#nodejs), `oxigraph`
+leads small lookups while `N3.js` with Comunica leads `export-500k` (406.8 vs
+586.8 ms).
 
 ## What the measurements cover
 
@@ -140,6 +157,7 @@ Use each report’s answer checks, host, build and workload when interpreting a 
 | Evidence | What it establishes |
 |---|---|
 | Peer measurements | [SPARQL](benchmarks/synthetic/RESULTS.md#synthetic-suite-at-105m-triples), [full-text](benchmarks/full-text/RESULTS.md#full-text-search) and [bindings](benchmarks/bindings/RESULTS.md#bindings) compare named engines. The text study compares counts alone for two queries. |
+| Reasoning and classification | [OWL 2 EL](benchmarks/owl-el.md), [OWL 2 DL](benchmarks/owl-dl.md) and [OWL 2 RL and QL](benchmarks/owl-rl-ql.md) compare named reasoners. Nemo uses less memory on smaller inputs, and ELK stays faster on large removals. |
 | Measurements within Sparkles | [Vector recall](benchmarks/vector/RESULTS.md#vector-search) uses exact search as its reference. [Typeahead](benchmarks/entity-search/RESULTS.md#typeahead-latency) separates warm queries from [index construction](benchmarks/entity-search/RESULTS.md#index-build-and-memory). |
 | Comparisons between configurations | [Paths](benchmarks/graph/RESULTS.md#path-search) compare query forms. [Spatial queries](benchmarks/spatial/RESULTS.md#spatial-queries) compare index settings. |
 | Correctness checks | The [GeoSPARQL 1.0 benchmark](benchmarks/spatial/RESULTS.md#geosparql-compliance-benchmark) checks requirements by configuration. It gives no comparative latency for GeoSPARQL 1.1. |
