@@ -49,7 +49,7 @@ Sparkles separates stored materialization from query-time derivation and rewriti
 
 #### Materialization and incremental maintenance
 
-`sparkles-reasoner`, `POST /$/reason/{ds}`, and `sparkles infer run` materialize RDFS, OWL 2 RL, Jena forward rules, and Datalog closures over compressed indexes ([HTTP API](../reference/http-api.md), [reasoning benchmarks](../benchmarks/reasoning/RESULTS.md)). Setting `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs`, or `owl-rl` per snapshot, while `promotionCeiling` caps upward promotion on subsequent refreshes ([API.md](../API.md#reasoning-status-and-diagnostics)).
+`sparkles-reasoner`, `POST /$/reason/{ds}`, and `sparkles infer run` materialize RDFS, OWL 2 RL, Jena forward rules, and Datalog closures over compressed indexes ([HTTP API](../reference/http-api.md), [OWL 2 RL and QL benchmarks](../benchmarks/owl-rl-ql.md)). Setting `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs`, or `owl-rl` per snapshot, while `promotionCeiling` caps upward promotion on subsequent refreshes ([API.md](../API.md#reasoning-status-and-diagnostics)).
 
 ```sh
 curl -X POST http://localhost:3030/$/reason/ds \

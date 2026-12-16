@@ -55,12 +55,12 @@
   <text x="382" y="85" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="500">RDF Patch / Merges</text>
 
   <rect x="474" y="62" width="168" height="36" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="558" y="85" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">SHACL / ShEx guard</text>
+  <text x="558" y="85" text-anchor="middle" fill="var(--sp-fg)" font-size="12.5" font-weight="500">Bulk Load / Upload</text>
 
   <!-- Arrow 1 -> 2 -->
   <line x1="382" y1="114" x2="382" y2="136" stroke="var(--sp-brand)" stroke-width="2.2" />
   <polygon points="376,134 382,144 388,134" fill="var(--sp-brand)" />
-  <text x="394" y="131" fill="var(--sp-muted-fg)" font-size="12" class="mono">write</text>
+  <text x="394" y="131" fill="var(--sp-muted-fg)" font-size="12" class="mono">SHACL/ShEx guard · write</text>
 
   <!-- Stage 2: WAL & Delta Overlay -->
   <rect x="108" y="146" width="548" height="104" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
@@ -118,7 +118,7 @@
   <rect x="390" y="472" width="266" height="102" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
   <text x="406" y="498" fill="var(--sp-fg)" font-size="15" font-weight="600">Parallel Bulk Build</text>
   <text x="406" y="520" fill="var(--sp-muted-fg)" font-size="12.5">Rayon external sort chunks</text>
-  <text x="406" y="539" fill="var(--sp-muted-fg)" font-size="12.5">Bypasses per-quad WAL</text>
+  <text x="406" y="539" fill="var(--sp-muted-fg)" font-size="12.5">Checked by write guards</text>
   <text x="406" y="560" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">replaces generation directly</text>
 
   <!-- Connectors -> Immutable Base -->

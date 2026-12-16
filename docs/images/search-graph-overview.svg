@@ -41,9 +41,11 @@
   <text x="640" y="54" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">shared commit view</text>
   <text x="40" y="86" fill="var(--sp-muted-fg)" font-size="13.5">Consistent base generation + active delta overlay</text>
 
-  <path d="M178 104 V124 M502 104 V124 M340 104 V212 H178 V218 M340 212 H502 V218" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <path d="M178 104 V124 M502 104 V124 M340 104 V212 H178 V212 M340 212 H502 V212" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
   <polygon points="172,122 178,132 184,122" fill="var(--sp-brand)" />
   <polygon points="496,122 502,132 508,122" fill="var(--sp-brand)" />
+  <polygon points="172,208 178,218 184,208" fill="var(--sp-brand)" />
+  <polygon points="496,208 502,218 508,208" fill="var(--sp-brand)" />
 
   <!-- Stage 2: 2x2 Grid of Specialized Indexes / Projections -->
   <rect x="24" y="134" width="308" height="72" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
@@ -62,8 +64,8 @@
   <text x="364" y="246" fill="var(--sp-fg)" font-size="15" font-weight="600">CSR Graph Projection</text>
   <text x="364" y="271" fill="var(--sp-muted-fg)" font-size="12" class="mono">path:search · PageRank · Leiden</text>
 
-  <!-- Spatial and graph operators return bindings directly. -->
-  <path d="M178 290 V334 M502 290 V303 H178" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
+  <!-- All four index families answer direct SPARQL and HTTP queries. -->
+  <path d="M178 290 V334 M502 290 V303 H178 M332 170 H340 V303 H178 M348 170 H340" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
   <polygon points="172,332 178,342 184,332" fill="var(--sp-brand)" />
 
   <!-- Only text and vector ranks enter reciprocal rank fusion. -->
@@ -77,7 +79,7 @@
   <rect x="38" y="358" width="114" height="22" rx="11" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
   <text x="95" y="373" text-anchor="middle" fill="var(--sp-brand)" font-size="11.5" font-weight="600" class="mono">DIRECT QUERY</text>
   <text x="38" y="403" fill="var(--sp-fg)" font-size="14.5" font-weight="600">SPARQL &amp; HTTP Direct</text>
-  <text x="38" y="427" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">text:query · geof:* · path:search</text>
+  <text x="38" y="427" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">text:query · vectorSearch · geof:* · path</text>
 
   <!-- Stage 3B (Right): Optional RRF Hybrid Fusion -->
   <rect x="348" y="344" width="308" height="100" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" stroke-dasharray="5 3" />

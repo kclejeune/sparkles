@@ -42,7 +42,7 @@ sparkles ontology classify dl.ofn --timeout 10 --partial --format json
 
 Classification includes assertions by default; pass `--no-assertions` or `assertions: false` to classify terminology alone. Every response distinguishes whole-input completeness (`complete`) from completeness over accepted axioms (`completeForTaken`), and lists any excluded axioms and unmapped triples. Passing `--strict` or `strict: true` refuses incomplete runs before writing a target graph, while `--partial` or `partial: true` returns proven subsumptions, a bounded list of `incomplete` classes, and consistency (`consistent`, `inconsistent`, `unknown`) without caching or writing once saturation has begun (CLI exit status `2` applies only to otherwise clean partial answers).
 
-Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory. Measured EL, Horn-SHIQ, DL, and ROBOT timings against ELK, Konclude, and ROBOT 1.9.11 are tracked in [OWL 2 classification benchmarks](../benchmarks/el-classification/RESULTS.md).
+Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory. Measured EL, Horn-SHIQ, DL, and ROBOT timings against ELK, Konclude, and ROBOT 1.9.11 are tracked in the [OWL 2 EL](../benchmarks/owl-el.md) and [OWL 2 DL](../benchmarks/owl-dl.md) benchmark reports.
 
 ### Kept reads, restart reload, and background jobs
 

@@ -3,6 +3,8 @@
 This guide explains how to measure Sparkles: which host to use, how comparison engines are
 pinned, how release builds are configured, and what each benchmark harness runs and
 writes. [BENCHMARKS.md](BENCHMARKS.md) summarizes the published results, the
+[reference setup and methodology](benchmarks/reference/README.md) defines shared
+hardware, timing boundaries, answer checks and exclusions, the
 [benchmark index](benchmarks/README.md) organizes every workload's methodology and result
 pages, [PERFORMANCE-EXPERIMENTS.md](PERFORMANCE-EXPERIMENTS.md) records optimizations that
 were measured and not kept, and [DEVELOPMENT.md](DEVELOPMENT.md) covers building and
@@ -27,7 +29,8 @@ modified raw record.
 To publish a new run, store its original JSON and manifest under the workload's
 `runs/<run-id>/` directory (using the SHA-256 of the raw bytes as the run ID), register
 its content hash and context in `RUNS.json`, and select it in `report.json`. Review the
-host, source revisions, timing, durability and answer contract before selecting another
+host, source revisions, timing, durability and answer contract against the
+[reference methodology](benchmarks/reference/README.md) before selecting another
 run. The renderer supports only single-client warm query records and does not convert
 other assessment formats.
 
