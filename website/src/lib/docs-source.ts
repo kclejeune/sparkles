@@ -81,6 +81,7 @@ const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 // Outbound references only. This list never adds pages or assets to the site.
 const REPOSITORY_REFERENCES = new Set([
+  "README.md",
   "docs/AUDIT.md",
   "docs/DEVELOPMENT.md",
   "docs/PERFORMANCE-EXPERIMENTS.md",

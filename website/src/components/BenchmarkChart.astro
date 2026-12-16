@@ -21,7 +21,7 @@ interface Props {
 const { chart, wide = false } = Astro.props;
 const href = (p: string) => withBase(p, import.meta.env.BASE_URL);
 
-const values = chart.bars.map((b) => b.value);
+const values = chart.bars.filter((b) => !b.missing).map((b) => b.value);
 const scale = chart.scale ?? "linear";
 const svgRowHeight = 14;
 const barHeight = 9;
@@ -74,11 +74,16 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
 
   <ul class="sp-chart-bars" aria-label={listAriaLabel}>
     {chart.bars.map((bar, idx) => {
-      const pct = barWidthPercent(bar.value, values, scale);
-      const featured = !tied && Boolean(bar.highlight);
+      const state = bar.missing ? "missing" : bar.value === 0 ? "zero" : "value";
+      const pct = state === "value" ? barWidthPercent(bar.value, values, scale) : 0;
+      const featured = !tied && !bar.missing && Boolean(bar.highlight);
       const gradId = `${gradPrefix}-${idx}`;
       return (
-        <li class="sp-bar-row" data-bar-featured={featured ? "true" : undefined}>
+        <li
+          class="sp-bar-row"
+          data-bar-featured={featured ? "true" : undefined}
+          data-bar-state={state}
+        >
           <div
             class="sp-bar-label"
             title={bar.note ? `${bar.label} (${bar.note})` : bar.label}
@@ -130,7 +135,12 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
                 ry={barHeight / 2}
                 class="sp-bar-track"
               />
-              {bar.value === 0 ? (
+              {state === "missing" ? (
+                <g class="sp-bar-missing" aria-hidden="true">
+                  <line x1="2" y1={barY + 1.5} x2="9" y2={barY + barHeight - 1.5} />
+                  <line x1="9" y1={barY + 1.5} x2="2" y2={barY + barHeight - 1.5} />
+                </g>
+              ) : state === "zero" ? (
                 <circle cx="4" cy={barY + barHeight / 2} r="3" class="sp-bar-zero" />
               ) : (
                 <rect
@@ -271,6 +281,12 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
   }
   .sp-bar-zero {
     fill: var(--nb-muted-foreground);
+  }
+  .sp-bar-missing {
+    stroke: var(--nb-muted-foreground);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    opacity: 0.75;
   }
   .sp-grad-start {
     stop-color: var(--nb-brand);

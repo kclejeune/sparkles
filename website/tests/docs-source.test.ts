@@ -384,6 +384,18 @@ describe("link rewriting", () => {
     );
     assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), "https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md");
     assert.equal(
+      docsSite.resolveLink("../../README.md#getting-started", path.join(DOCS_DIR, "ai/README.md")),
+      "https://github.com/kclejeune/sparkles/blob/main/README.md#getting-started",
+    );
+    assert.equal(
+      docsSite.resolveLink("../../README.md#http-query", path.join(DOCS_DIR, "server/README.md")),
+      "https://github.com/kclejeune/sparkles/blob/main/README.md#http-query",
+    );
+    assert.equal(
+      docsSite.resolveLink("../plans/notes.md", path.join(DOCS_DIR, "ai/README.md")),
+      null,
+    );
+    assert.equal(
       docsSite.resolveLink("benchmarks/engine/RESULTS.md#results", path.join(DOCS_DIR, "BENCHMARKING.md")),
       "https://github.com/kclejeune/sparkles/blob/main/docs/benchmarks/engine/RESULTS.md#results",
     );

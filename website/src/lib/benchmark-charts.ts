@@ -22,12 +22,14 @@ export type BadgeTone = "brand" | "neutral" | "caution";
 export interface BenchmarkBar {
   /** Engine, configuration, or workload label. */
   readonly label: string;
-  /** Numeric value in the chart's common unit (always >= 0). */
+  /** Numeric value in the chart's common unit (always >= 0; 0 when `missing` is true). */
   readonly value: number;
-  /** Formatted display value with unit (e.g. "3.67 s", "4.63 ms", "239 q/s"). */
+  /** Formatted display value with unit (e.g. "3.67 s", "4.63 ms", "239 q/s", "OOM"). */
   readonly display: string;
   /** True for Sparkles or the featured/improved arm. */
   readonly highlight?: boolean;
+  /** True when the measurement is unavailable/missing/failed rather than a measured zero. */
+  readonly missing?: boolean;
   /** Optional short annotation beside the bar label (e.g. "unsynced", "1T"). */
   readonly note?: string;
 }
@@ -248,8 +250,8 @@ export function peerBadge(
   direction: MetricDirection,
   options: PeerBadgeOptions = {},
 ): string | undefined {
-  const highlighted = bars.filter((b) => b.highlight && b.value > 0);
-  const peers = bars.filter((b) => !b.highlight && b.value > 0);
+  const highlighted = bars.filter((b) => b.highlight && !b.missing && b.value > 0);
+  const peers = bars.filter((b) => !b.highlight && !b.missing && b.value > 0);
   if (highlighted.length === 0 || peers.length === 0) return undefined;
 
   const isBetter = (a: number, b: number) => (direction === "lower" ? a < b : a > b);
@@ -292,16 +294,19 @@ export function peerBadge(
 
 /** Choose logarithmic scale automatically when bars span >18× so winners remain legible. */
 function autoScale(bars: readonly BenchmarkBar[]): ChartScale {
-  const positives = bars.map((b) => b.value).filter((v) => v > 0);
+  const positives = bars.filter((b) => !b.missing).map((b) => b.value).filter((v) => v > 0);
   if (positives.length < 2) return "linear";
   const min = Math.min(...positives);
   const max = Math.max(...positives);
   return max / min >= 18 ? "log" : "linear";
 }
 
-/** Order bars cleanly: best first (lowest for latency/memory, highest for throughput/accuracy). */
+/** Order bars cleanly: best first (lowest for latency/memory, highest for throughput/accuracy), missing last. */
 function sortBars(bars: readonly BenchmarkBar[], direction: MetricDirection): BenchmarkBar[] {
-  return [...bars].sort((a, b) => (direction === "lower" ? a.value - b.value : b.value - a.value));
+  return [...bars].sort((a, b) => {
+    if (Boolean(a.missing) !== Boolean(b.missing)) return a.missing ? 1 : -1;
+    return direction === "lower" ? a.value - b.value : b.value - a.value;
+  });
 }
 
 function readDocTables(docsDir: string, relPath: string): ParsedTable[] {
@@ -2359,8 +2364,8 @@ function buildVectorCharts(docsDir: string): BenchmarkChartSection {
     const label = cell(row, 0);
     const p50 = parseLeadingNumber(cell(row, p50Col));
     const recall = parseLeadingNumber(cell(row, recallCol)) * 100;
-    const isHnsw64 = /ef=64/.test(label);
-    const isExact = /^Exact$/i.test(label);
+    const isHnsw64 = /ef=64\b/.test(label);
+    const isEfAtLeast32 = /ef=(?:32|64|128|256)\b/.test(label);
     latencyBars.push({
       label,
       value: p50,
@@ -2371,12 +2376,13 @@ function buildVectorCharts(docsDir: string): BenchmarkChartSection {
       label,
       value: recall,
       display: `${recall.toFixed(2)}%`,
-      highlight: isHnsw64 || isExact,
+      highlight: isEfAtLeast32,
     });
   }
 
   const exactLat = latencyBars.find((b) => /^Exact$/i.test(b.label))!.value;
-  const bestLat = latencyBars.find((b) => /ef=64/.test(b.label))!.value;
+  const bestLat = latencyBars.find((b) => /ef=64\b/.test(b.label))!.value;
+  const ef32Recall = recallBars.find((b) => /ef=32\b/.test(b.label))!.display;
 
   return {
     eyebrow: "Vector Search · 100k × 384-d",
@@ -2397,7 +2403,7 @@ function buildVectorCharts(docsDir: string): BenchmarkChartSection {
         title: "Recall@10 against exact search",
         subtitle: "Higher is better · percentage of exact top-10 found",
         direction: "higher",
-        headline: "99.94%",
+        headline: ef32Recall,
         badge: "ef ≥ 32",
         badgeTone: "brand",
         bars: recallBars,
@@ -2411,11 +2417,13 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
   const st = requireTable(tables, (t) => t.headers[0] === "query", "spatial queries");
   const withCol = colIndex(st, /with the index/i);
   const withoutCol = colIndex(st, /^without/i);
+  const speedupCol = colIndex(st, /^speedup$/i);
 
   const makeGeo = (id: string, q: string, title: string): BenchmarkChart => {
     const row = requireRow(st, (r) => r[0] === q, `spatial ${q}`);
     const w = parseLeadingNumber(cell(row, withCol));
     const wo = parseLeadingNumber(cell(row, withoutCol));
+    const publishedSpeedup = cell(row, speedupCol).trim();
     const bars: BenchmarkBar[] = [
       { label: "With spatial index", value: w, display: fmtMs(w), highlight: true },
       { label: "Without index", value: wo, display: fmtMs(wo) },
@@ -2427,7 +2435,7 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale: autoScale(bars),
       headline: fmtMs(w),
-      badge: `${fmtRatio(speedupRatio(w, wo, "lower"))} speedup`,
+      badge: `${publishedSpeedup} speedup`,
       bars,
     };
   };
@@ -2459,7 +2467,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const psBoth = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
 
   const bothEndsCol = colIndex(weightedTable, /both ends/i);
-  const weightedBars: BenchmarkBar[] = sortBars(
+  const rawWeightedBars: BenchmarkBar[] = sortBars(
     weightedTable.rows.map((r) => {
       const q = cell(r, 0);
       const weights = cell(r, 1);
@@ -2474,21 +2482,30 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
         label: `${shortQ} · ${weightLabel}`,
         value: ms,
         display: fmtMs(ms),
-        highlight: weights === "all 1" && !/k5/.test(q),
       };
     }),
     "lower",
   );
+  const weightedBars: BenchmarkBar[] = rawWeightedBars.map((b, i) => ({
+    ...b,
+    highlight: i === 0,
+  }));
 
   const timeCol = colIndex(algoTable, /^Time \(ms\)$/i);
   const threadsCol = colIndex(algoTable, /^Threads$/i);
-  const algo4Bars: BenchmarkBar[] = algoTable.rows
-    .filter((r) => cell(r, threadsCol) === "4")
-    .map((r) => {
-      const val = parseLeadingNumber(cell(r, timeCol));
-      const label = cell(r, 0).replace(/, 20 iterations/i, " (20)");
-      return { label, value: val, display: fmtMs(val), highlight: val < 200 };
-    });
+  const sortedAlgo4Bars: BenchmarkBar[] = sortBars(
+    algoTable.rows
+      .filter((r) => cell(r, threadsCol) === "4")
+      .map((r) => {
+        const val = parseLeadingNumber(cell(r, timeCol));
+        const label = cell(r, 0).replace(/, 20 iterations/i, " (20)");
+        return { label, value: val, display: fmtMs(val) };
+      }),
+    "lower",
+  ).map((b, i) => ({
+    ...b,
+    highlight: i === 0,
+  }));
 
   const pr1 = parseLeadingNumber(
     cell(requireRow(algoTable, (r) => /PageRank/i.test(r[0] ?? "") && r[1] === "1", "PR 1T"), timeCol),
@@ -2518,10 +2535,10 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(psPair),
-            badge: "HTTP latency",
+            badge: `ps-pair · ${fmtRatio(speedupRatio(psPair, askPair, "lower"))} vs ASK`,
             bars: [
-              { label: "ps-pair-both", value: psBoth, display: fmtMs(psBoth), highlight: true },
-              { label: "ps-pair-all", value: psAll, display: fmtMs(psAll), highlight: true },
+              { label: "ps-pair-both", value: psBoth, display: fmtMs(psBoth) },
+              { label: "ps-pair-all", value: psAll, display: fmtMs(psAll) },
               { label: "ps-pair", value: psPair, display: fmtMs(psPair), highlight: true },
               { label: "ask-pair (knows+)", value: askPair, display: fmtMs(askPair) },
             ],
@@ -2533,7 +2550,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: weightedBars[0]!.display,
-            badge: "Bidirectional",
+            badge: weightedBars[0]!.label,
             badgeTone: "neutral",
             bars: weightedBars,
           },
@@ -2548,10 +2565,10 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · log scale · median of 8 runs",
             direction: "lower",
             scale: "log",
-            headline: fmtMs(sortBars(algo4Bars, "lower")[0]!.value),
-            badge: "4 threads",
+            headline: sortedAlgo4Bars[0]!.display,
+            badge: `${sortedAlgo4Bars[0]!.label} · 4 threads`,
             badgeTone: "neutral",
-            bars: sortBars(algo4Bars, "lower"),
+            bars: sortedAlgo4Bars,
           },
           {
             id: "graph-algo-scale",
@@ -2559,9 +2576,9 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · PageRank & Label Propagation",
             direction: "lower",
             headline: `${fmtRatio(speedupRatio(lp4, lp1, "lower"))}`,
-            badge: "4-core speedup",
+            badge: "Label Prop · 4T vs 1T",
             bars: [
-              { label: "PageRank (4T)", value: pr4, display: fmtMs(pr4), highlight: true },
+              { label: "PageRank (4T)", value: pr4, display: fmtMs(pr4) },
               { label: "Label Prop (4T)", value: lp4, display: fmtMs(lp4), highlight: true },
               { label: "PageRank (1T)", value: pr1, display: fmtMs(pr1) },
               { label: "Label Prop (1T)", value: lp1, display: fmtMs(lp1) },
@@ -2612,7 +2629,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   const compBars: BenchmarkBar[] = comp.rows.map((r) => {
     const val = parseLeadingNumber(cell(r, secCol));
     const label = cell(r, 0);
-    return { label, value: val, display: fmtSec(val), highlight: label === "raw" || label === "zstd-3" };
+    return { label, value: val, display: fmtSec(val), highlight: label === "zstd-3" };
   });
 
   return {
@@ -2653,7 +2670,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · streaming decompression",
             direction: "lower",
             headline: fmtSec(compBars.find((b) => b.label === "zstd-3")!.value),
-            badge: "0.1–0.5 s overhead",
+            badge: "zstd-3 · 0.1–0.5 s overhead",
             badgeTone: "neutral",
             bars: sortBars(compBars, "lower"),
           },
@@ -2912,7 +2929,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
       label: model,
       value: pct,
       display: `${parseLeadingNumber(strictCell)}/150 (${Math.round(pct)}%)`,
-      highlight: /Sol|Opus|Luna/i.test(model),
     };
   });
 
@@ -2923,7 +2939,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
       label: model,
       value: cost,
       display: `$${cost.toFixed(4)}`,
-      highlight: /Luna|Haiku/i.test(model),
     };
   });
 
@@ -2939,7 +2954,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
       label: model,
       value: pct,
       display: `${Math.round(pct)}%`,
-      highlight: /Opus|Sonnet/i.test(model),
     };
   });
 
@@ -2948,9 +2962,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   const gBm25 = parseLeadingNumber(cell(requireRow(globalTable, (r) => /BM25/i.test(r[0] ?? ""), "vs BM25"), 1)) * 100;
   const gCoarse = parseLeadingNumber(cell(requireRow(globalTable, (r) => /coarsest/i.test(r[0] ?? ""), "vs Coarse"), 1)) * 100;
 
-  const sortedUnseen = sortBars(unseenAccBars, "higher");
-  const sortedCost = sortBars(unseenCostBars, "lower");
-  const sortedQald = sortBars(qaldAccBars, "higher");
+  const sortedUnseen = sortBars(unseenAccBars, "higher").map((b, i) => ({ ...b, highlight: i === 0 }));
+  const sortedCost = sortBars(unseenCostBars, "lower").map((b, i) => ({ ...b, highlight: i === 0 }));
+  const sortedQald = sortBars(qaldAccBars, "higher").map((b, i) => ({ ...b, highlight: i === 0 }));
 
   return {
     eyebrow: "Natural-Language Questions",
@@ -2966,7 +2980,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · Final grounding build",
             direction: "higher",
             headline: sortedUnseen[0]!.display,
-            badge: "GPT-6.1 Sol",
+            badge: sortedUnseen[0]!.label,
             bars: sortedUnseen,
           },
           {
@@ -2976,7 +2990,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: sortedCost[0]!.display,
-            badge: "GPT-6 Luna default",
+            badge: `${sortedCost[0]!.label} default`,
             bars: sortedCost,
           },
         ],
@@ -2990,7 +3004,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Higher is better · Final grounding build",
             direction: "higher",
             headline: sortedQald[0]!.display,
-            badge: "Opus 5.5",
+            badge: sortedQald[0]!.label,
             bars: sortedQald,
           },
           {
@@ -3002,7 +3016,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             badge: "vs BM25",
             bars: [
               { label: "vs BM25 (20 docs)", value: gBm25, display: `${Math.round(gBm25)}%`, highlight: true },
-              { label: "vs Local Ask", value: gLocal, display: `${Math.round(gLocal)}%`, highlight: true },
+              { label: "vs Local Ask", value: gLocal, display: `${Math.round(gLocal)}%` },
               { label: "vs Coarse Global", value: gCoarse, display: `${Math.round(gCoarse)}%` },
             ],
           },
@@ -3034,12 +3048,12 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   const cacheLatBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
     const label = cell(r, 0);
     const ms = parseLeadingNumber(cell(r, colIndex(cacheTable, /Sum of 28/i)));
-    return { label, value: ms, display: fmtMs(ms), highlight: /256|default/i.test(label) };
+    return { label, value: ms, display: fmtMs(ms), highlight: /256 MiB/i.test(label) };
   });
   const cacheRssBars: BenchmarkBar[] = cacheTable.rows.map((r) => {
     const label = cell(r, 0);
     const mib = parseLeadingNumber(cell(r, colIndex(cacheTable, /Suite RSS/i)));
-    return { label, value: mib, display: fmtMiB(mib), highlight: /0 MiB|256 MiB/i.test(label) };
+    return { label, value: mib, display: fmtMiB(mib), highlight: /^0 MiB/i.test(label) };
   });
 
   const scan10Rss = requireRow(streamTable, (r) => /first 10 rows, server peak RSS/i.test(r[0] ?? ""), "scan 10 peak RSS");
@@ -3050,7 +3064,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
     const label = cell(r, 0);
     const sec = parseLeadingNumber(cell(r, 1));
     const size = cell(r, 2);
-    return { label: `${label} (${size})`, value: sec, display: fmtSec(sec), highlight: /zstd|lz4/i.test(label) };
+    return { label: `${label} (${size})`, value: sec, display: fmtSec(sec), highlight: /zstd/i.test(label) };
   });
 
   const spPeak = peakBars.find((b) => b.highlight)!;
@@ -3078,7 +3092,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · compressed quad store",
             direction: "lower",
             headline: idx10mBars.find((b) => b.highlight)!.display,
-            badge: "Within 4% of QLever",
+            badge: peerBadge(idx10mBars, "lower"),
             badgeTone: "neutral",
             bars: idx10mBars,
           },
@@ -3112,7 +3126,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 10.5M triples",
             direction: "lower",
             headline: fmtMs(cacheLatBars.find((b) => /256/.test(b.label))!.value),
-            badge: `${fmtRatio(speedupRatio(cacheLatBars.find((b) => /256/.test(b.label))!.value, cacheLatBars[0]!.value, "lower"))} vs uncached`,
+            badge: `256 MiB · ${fmtRatio(speedupRatio(cacheLatBars.find((b) => /256/.test(b.label))!.value, cacheLatBars[0]!.value, "lower"))} vs uncached`,
             bars: cacheLatBars,
           },
           {

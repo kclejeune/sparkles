@@ -439,10 +439,63 @@ describe("benchmark-charts extraction", () => {
     assert.doesNotMatch(source, /@container[^{]*\{[^}]*display:\s*none/s, "narrow container query must not hide bars");
     assert.doesNotMatch(source, /hidden sm:inline-block/, "bar.note caveats must stay visible on mobile");
     assert.match(source, /sp-bar-fill/);
+    assert.match(source, /sp-bar-zero/);
+    assert.match(source, /sp-bar-missing/);
+    assert.match(source, /data-bar-state/);
     assert.match(source, /barWidthPercent\(bar\.value,\s*values,\s*scale\)/);
     assert.match(source, /scale === "linear"/, "linear quarter gridlines must be omitted on log charts");
     assert.match(source, /var\(--nb-brand\)/);
     assert.match(source, /\[data-mode="dark"\]/);
+  });
+
+  test("spatial, graph, memory and natural-language headlines and highlights match named plotted cases", () => {
+    const spatial = getBenchmarkCharts("benchmarks/spatial")!.charts!;
+    assert.equal(spatial.find((c) => c.id === "geo-knn")!.badge, "68.0× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-within")!.badge, "36.3× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-star")!.badge, "34.6× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-dist")!.badge, "26.2× speedup");
+
+    const graphCharts = getBenchmarkCharts("benchmarks/graph")!.tabs!.flatMap((t) => t.charts);
+    const unweighted = graphCharts.find((c) => c.id === "graph-unweighted")!;
+    assert.deepEqual(
+      unweighted.bars.filter((b) => b.highlight).map((b) => b.label),
+      ["ps-pair"],
+    );
+    assert.match(unweighted.badge!, /^ps-pair\b/);
+
+    const weighted = graphCharts.find((c) => c.id === "graph-weighted-pairs")!;
+    assert.deepEqual(
+      weighted.bars.filter((b) => b.highlight).map((b) => b.label),
+      [weighted.bars[0]!.label],
+    );
+    assert.equal(weighted.badge, weighted.bars[0]!.label);
+
+    const algo4 = graphCharts.find((c) => c.id === "graph-algo-4t")!;
+    assert.deepEqual(
+      algo4.bars.filter((b) => b.highlight).map((b) => b.label),
+      ["Breadth-first search"],
+    );
+    assert.match(algo4.badge!, /^Breadth-first search\b/);
+
+    const algoScale = graphCharts.find((c) => c.id === "graph-algo-scale")!;
+    assert.deepEqual(
+      algoScale.bars.filter((b) => b.highlight).map((b) => b.label),
+      ["Label Prop (4T)"],
+    );
+
+    const memCharts = getBenchmarkCharts("benchmarks/memory")!.tabs!.flatMap((t) => t.charts);
+    assert.equal(memCharts.find((c) => c.id === "mem-idx-10m")!.badge, "Tie with QLever");
+    assert.deepEqual(
+      memCharts.find((c) => c.id === "mem-backup")!.bars.filter((b) => b.highlight).map((b) => b.label),
+      ["zstd-3 (81.5 MB)"],
+    );
+
+    const nlCharts = getBenchmarkCharts("benchmarks/natural-language")!.tabs!.flatMap((t) => t.charts);
+    for (const id of ["nl-unseen-acc", "nl-unseen-cost", "nl-qald-acc", "nl-global-win"]) {
+      const chart = nlCharts.find((c) => c.id === id)!;
+      const highlighted = chart.bars.filter((b) => b.highlight);
+      assert.equal(highlighted.length, 1, `${id} should highlight only its named headline series`);
+    }
   });
 
   test("returns undefined for non-benchmark pages", () => {
@@ -534,5 +587,13 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(peerBadge(smallMargin, "lower", { featuredValue: 900 }), "1.1× above QLever");
     assert.equal(peerBadge(smallMargin, "lower"), "Tie with QLever");
     assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "Tie with QLever");
+
+    // Missing bars are excluded from peer ranking even when value is 0.
+    const withMissing = [
+      { label: "Sparkles", value: 10, display: "10 ms", highlight: true },
+      { label: "Fluree", value: 0, display: "OOM", missing: true },
+      { label: "QLever", value: 25, display: "25 ms" },
+    ];
+    assert.equal(peerBadge(withMissing, "lower"), "2.5× vs QLever");
   });
 });
