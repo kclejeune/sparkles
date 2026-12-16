@@ -33,6 +33,7 @@ const HEADER: usize = 20;
 
 const MAGIC: &[u8; 8] = b"SPKRUN\0\x01";
 const PREAMBLE: u64 = 16;
+const UNFINISHED: u64 = u64::MAX;
 
 fn charged_size(current: u64, bytes: usize, budget: Option<(u64, u64)>) -> Result<u64> {
     let overflow = || Error::invalid("run byte count overflow");
@@ -50,7 +51,16 @@ fn charged_size(current: u64, bytes: usize, budget: Option<(u64, u64)>) -> Resul
     Ok(next)
 }
 
-fn start_run(w: &mut BufWriter<File>, rows: u64, budget: Option<(u64, u64)>) -> Result<u64> {
+fn start_run(
+    w: &mut BufWriter<File>,
+    rows: Option<usize>,
+    budget: Option<(u64, u64)>,
+) -> Result<u64> {
+    let rows = match rows {
+        None => UNFINISHED,
+        Some(n) if n as u64 == UNFINISHED => return Err(Error::invalid("run row count overflow")),
+        Some(n) => n as u64,
+    };
     charged_size(0, PREAMBLE as usize, budget)?;
     w.write_all(MAGIC)?;
     w.write_all(&rows.to_le_bytes())?;
@@ -73,7 +83,7 @@ pub(super) fn write_run_bounded(
 ) -> Result<u64> {
     let mut w = BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?);
     let block_rows = block_rows.clamp(1, RUN_BLOCK);
-    let mut n = start_run(&mut w, keys.len() as u64, disk_budget)?;
+    let mut n = start_run(&mut w, Some(keys.len()), disk_budget)?;
     if !keys.is_empty() {
         let mut codec = codec::BlockCodec::new()?;
         let mut raw = Vec::new();
@@ -133,15 +143,15 @@ fn write_blocks(
     encode: impl Fn(Range<usize>) -> Result<Vec<u8>> + Sync,
 ) -> Result<u64> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    let mut n = start_run(&mut w, len as u64, disk_budget)?;
-    let step = RUN_BLOCK * group.max(1);
+    let mut n = start_run(&mut w, Some(len), disk_budget)?;
+    let step = RUN_BLOCK.saturating_mul(group.max(1));
     for start in (0..len).step_by(step) {
-        let end = (start + step).min(len);
+        let end = start.saturating_add(step).min(len);
         let blocks: Vec<Vec<u8>> = (start..end)
             .step_by(RUN_BLOCK)
             .collect::<Vec<_>>()
             .into_par_iter()
-            .map(|b| encode(b..(b + RUN_BLOCK).min(end)))
+            .map(|b| encode(b..b.saturating_add(RUN_BLOCK).min(end)))
             .collect::<Result<_>>()?;
         for b in blocks {
             let next = charged_size(n, b.len(), disk_budget)?;
@@ -164,7 +174,8 @@ pub(super) struct RunWriter {
     raw: Vec<u8>,
     cols: [Vec<u8>; 4],
     bytes: u64,
-    keys: u64,
+    // None latches a failed push. A later finish must not patch the header.
+    keys: Option<u64>,
     disk_budget: Option<(u64, u64)>,
 }
 
@@ -186,7 +197,7 @@ impl RunWriter {
     ) -> Result<Self> {
         let mut w = BufWriter::with_capacity(io_buf_bytes.max(4096), file);
         // Until finish patches the count, even a block-aligned partial file is invalid.
-        let bytes = start_run(&mut w, u64::MAX, disk_budget)?;
+        let bytes = start_run(&mut w, None, disk_budget)?;
         Ok(Self {
             w,
             codec: codec::BlockCodec::new()?,
@@ -195,7 +206,7 @@ impl RunWriter {
             raw: Vec::new(),
             cols: Default::default(),
             bytes,
-            keys: 0,
+            keys: Some(0),
             disk_budget,
         })
     }
@@ -211,15 +222,18 @@ impl RunWriter {
                 .clamp(min_cap, self.block_rows);
             self.block.reserve_exact(next - self.block.len());
         }
-        self.keys = self
+        let next = self
             .keys
+            .take()
+            .ok_or_else(|| Error::invalid("failed run writer"))?
             .checked_add(1)
-            .filter(|&n| n != u64::MAX)
+            .filter(|&n| n != UNFINISHED)
             .ok_or_else(|| Error::invalid("run row count overflow"))?;
         self.block.push(key);
         if self.block.len() >= self.block_rows {
             self.flush_block()?;
         }
+        self.keys = Some(next);
         Ok(())
     }
 
@@ -242,12 +256,15 @@ impl RunWriter {
 
     /// Flush any trailing keys and return `(bytes_written, keys_written)`.
     pub(super) fn finish(mut self) -> Result<(u64, u64)> {
+        let keys = self
+            .keys
+            .ok_or_else(|| Error::invalid("failed run writer"))?;
         self.flush_block()?;
         self.w.flush()?;
         let file = self.w.get_mut();
         file.seek(std::io::SeekFrom::Start(MAGIC.len() as u64))?;
-        file.write_all(&self.keys.to_le_bytes())?;
-        Ok((self.bytes, self.keys))
+        file.write_all(&keys.to_le_bytes())?;
+        Ok((self.bytes, keys))
     }
 }
 
@@ -424,7 +441,7 @@ impl RunReader {
         }
         r.read_exact(&mut word)?;
         let declared = u64::from_le_bytes(word);
-        if declared == u64::MAX {
+        if declared == UNFINISHED {
             return Err(Error::Corrupt("unfinished run file".into()));
         }
         Ok(RunReader {
@@ -726,7 +743,7 @@ pub(super) fn compact(
     fan_in: usize,
     interrupt: Option<&super::InterruptFn>,
 ) -> Result<u64> {
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     while files.len() > fan_in {
         // All paths are owned, including completed groups in this level.
         // Any early return drops both levels and the unfinished output.
@@ -756,7 +773,9 @@ pub(super) fn compact(
                 writer.push(k)
             })?;
             drop(cursors);
-            bytes += writer.finish()?.0;
+            bytes = bytes
+                .checked_add(writer.finish()?.0)
+                .ok_or_else(|| Error::invalid("merged run byte count overflow"))?;
             for p in group {
                 p.close()?;
             }
@@ -828,9 +847,15 @@ impl Regroup {
         let p = self
             .tmp
             .join(format!("{}-spill-{}", self.name, self.spilled));
-        self.spilled += 1;
+        self.spilled = self
+            .spilled
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("spill count overflow"))?;
         let p = TempPath::try_from_path(p)?;
-        self.spilled_bytes += write_run(&p, &self.buf, self.fan_in.min(4))?;
+        self.spilled_bytes = self
+            .spilled_bytes
+            .checked_add(write_run(&p, &self.buf, self.fan_in.min(4))?)
+            .ok_or_else(|| Error::invalid("spill byte count overflow"))?;
         self.spills.push(p);
         self.buf.clear();
         Ok(())
@@ -852,7 +877,11 @@ impl Regroup {
                 self.spill()?;
             }
             self.buf = Vec::new();
-            self.spilled_bytes += compact(&mut self.spills, self.fan_in, self.interrupt.as_ref())?;
+            let bytes = compact(&mut self.spills, self.fan_in, self.interrupt.as_ref())?;
+            self.spilled_bytes = self
+                .spilled_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| Error::invalid("spill byte count overflow"))?;
             let mut cursors = self
                 .spills
                 .iter()
@@ -958,30 +987,46 @@ mod tests {
     }
 
     #[test]
-    fn run_writers_agree_and_reject_unknown_or_incomplete_frames() {
+    fn run_writers_match_at_block_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run");
-        let input = keys(RUN_BLOCK as u64 + 11, 42);
-        let bytes = write_run(&path, &input, 2).unwrap();
-        let wire = std::fs::read(&path).unwrap();
-        assert_eq!(bytes, wire.len() as u64);
-        assert!(write_run_from(&path, 2, 1, |_, out| out.push(input[0])).is_err());
-        write_run_from(&path, input.len(), 1, |r, out| {
-            out.extend_from_slice(&input[r])
-        })
-        .unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), wire);
-        assert_eq!(
-            write_run_bounded(&path, &input, 4096, RUN_BLOCK, Some((0, bytes))).unwrap(),
-            bytes
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), wire);
-        let mut writer = RunWriter::create(&path, 4096, RUN_BLOCK, None).unwrap();
-        for &key in &input {
-            writer.push(key).unwrap();
+        let keys = keys(RUN_BLOCK as u64 + 11, 42);
+        for len in [0, 1, RUN_BLOCK, keys.len()] {
+            let input = &keys[..len];
+            let bytes = write_run(&path, input, 2).unwrap();
+            let wire = std::fs::read(&path).unwrap();
+            assert_eq!(bytes, wire.len() as u64);
+            assert_eq!(&wire[..8], MAGIC);
+            assert_eq!(&wire[8..16], &(len as u64).to_le_bytes());
+            assert_eq!(
+                write_run_from(&path, len, 1, |r, out| out.extend_from_slice(&input[r])).unwrap(),
+                bytes
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), wire);
+            assert_eq!(
+                write_run_bounded(&path, input, 4096, RUN_BLOCK, Some((0, bytes))).unwrap(),
+                bytes
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), wire);
+            let mut writer = RunWriter::create(&path, 4096, RUN_BLOCK, None).unwrap();
+            for &key in input {
+                writer.push(key).unwrap();
+            }
+            assert_eq!(writer.finish().unwrap(), (bytes, len as u64));
+            assert_eq!(std::fs::read(&path).unwrap(), wire);
         }
-        assert_eq!(writer.finish().unwrap(), (bytes, input.len() as u64));
-        assert_eq!(std::fs::read(&path).unwrap(), wire);
+    }
+
+    #[test]
+    fn run_writers_reject_unknown_or_incomplete_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        let input = keys(2, 42);
+        #[cfg(target_pointer_width = "64")]
+        assert!(write_run_from(&path, usize::MAX, 1, |_, _| unreachable!()).is_err());
+        assert!(write_run_from(&path, 2, 1, |_, out| out.push(input[0])).is_err());
+        write_run(&path, &input, 1).unwrap();
+        let wire = std::fs::read(&path).unwrap();
         std::fs::write(&path, &wire[..PREAMBLE as usize]).unwrap();
         assert!(RunReader::open(&path).unwrap().next_block().is_err());
         let mut bad = wire;
@@ -994,6 +1039,26 @@ mod tests {
         assert!(matches!(RunReader::open(&path), Err(Error::Corrupt(_))));
         assert!(charged_size(u64::MAX, 1, None).is_err());
         assert!(charged_size(0, 1, Some((u64::MAX, u64::MAX))).is_err());
+    }
+
+    #[test]
+    fn failed_run_push_cannot_finalize_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        for overflow in [true, false] {
+            let mut writer = RunWriter::create(&path, 4096, 1, None).unwrap();
+            writer.push([1; 4]).unwrap();
+            if overflow {
+                writer.keys = Some(UNFINISHED - 1);
+            } else {
+                writer.disk_budget = Some((0, writer.bytes));
+            }
+            assert!(writer.push([2; 4]).is_err());
+            // Restoring capacity must not retry a possibly partial write.
+            writer.disk_budget = None;
+            assert!(writer.finish().is_err());
+            assert!(matches!(RunReader::open(&path), Err(Error::Corrupt(_))));
+        }
     }
 
     #[test]

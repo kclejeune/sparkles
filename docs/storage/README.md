@@ -54,6 +54,11 @@ sparkles load --loc ./data/org dataset.nq.zst
 sparkles map apply org-import --loc ./data/org --dry-run
 ```
 
+A bulk rebuild checks its temporary runs and row counts before publishing the new
+generation. If encoding or writing the final run fails, the previous generation
+stays current. When the change log cannot retain a complete set of changes within its
+limits, it records a summary with the commit metadata.
+
 ## Transactions and durability
 
 The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes between transactional delta staging and bulk generation rebuilds. Multi-operation updates, open write transactions, source loads restricted to particular graphs, and patches containing any delete row stay transactional.

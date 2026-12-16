@@ -532,15 +532,19 @@ impl Builder {
 
     /// Return complete source evidence and the remaining credit for publication.
     /// On overflow no keys survive and the distinct states can use the full allowance.
-    pub(crate) fn take_tapped(&self) -> Option<(Vec<QuadKey>, usize)> {
+    pub(crate) fn take_tapped(&self, parsed: u64) -> Option<(Vec<QuadKey>, usize)> {
         let t = self.tap.as_ref()?;
-        if t.overflow.load(Ordering::Relaxed) {
+        // Compare before deduplication. A missing batch must never turn a
+        // prefix into purportedly complete history, even with duplicate rows.
+        let keys = std::mem::take(&mut *t.keys.lock());
+        if t.overflow.load(Ordering::Relaxed)
+            || self.flush_error.lock().is_some()
+            || keys.len() as u64 != parsed
+            || t.count.load(Ordering::Relaxed) != parsed
+        {
             return None;
         }
-        Some((
-            std::mem::take(&mut *t.keys.lock()),
-            t.remaining.load(Ordering::Relaxed),
-        ))
+        Some((keys, t.remaining.load(Ordering::Relaxed)))
     }
 
     pub fn with_progress(mut self, f: MessageFn) -> Self {
@@ -1935,6 +1939,12 @@ impl Encoder<'_> {
                 Slot::Id(id) if id.tag() == Tag::Local => {
                     return Err(Error::invalid("batch-local id supplied without a key"));
                 }
+                Slot::Id(id)
+                    if id.tag() == Tag::Undef
+                        || (id.tag() == Tag::BNode && id.payload() >= Id::LOCAL_BNODE_BIT) =>
+                {
+                    return Err(Error::invalid("invalid stored bulk id"));
+                }
                 Slot::Id(_) => {}
             }
         }
@@ -2286,21 +2296,55 @@ mod tests {
         QuadBuf::check_width(limit, limit - 1).unwrap();
         assert!(QuadBuf::check_width(limit + 1, 0).is_err());
         assert!(QuadBuf::check_width(0, limit).is_err());
+        for id in [
+            Id::local(u64::MAX),
+            Id::UNDEF,
+            Id::bnode(Id::LOCAL_BNODE_BIT),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+            let mut sink = b.encoder(b.new_scope());
+            assert!(
+                sink.push_slots([
+                    Slot::Key(b"<urn:s"),
+                    Slot::Key(b"<urn:p"),
+                    Slot::Id(id),
+                    Slot::Id(Id::DEFAULT_GRAPH),
+                ])
+                .is_err()
+            );
+            assert!(sink.quads.is_empty());
+            drop(sink);
+            assert!(b.finish().is_err());
+            assert!(!dir.path().join("meta.json").exists());
+        }
+    }
+
+    #[test]
+    fn bulk_history_never_accepts_a_partial_source_tap() {
         let dir = tempfile::tempdir().unwrap();
-        let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
-        let mut sink = b.encoder(b.new_scope());
-        assert!(
-            sink.push_slots([
-                Slot::Key(b"<urn:s"),
-                Slot::Key(b"<urn:p"),
-                Slot::Id(Id::local(u64::MAX)),
-                Slot::Id(Id::DEFAULT_GRAPH),
-            ])
-            .is_err()
+        let b = Builder::new(
+            dir.path(),
+            BuildOptions {
+                batch_quads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_change_tap(10, 1 << 20);
+        let source = Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:p> <urn:last> .\n"
+                .to_vec(),
+            RdfFormat::NTriples,
+            None,
         );
-        drop(sink);
-        assert!(b.finish().is_err());
-        assert!(!dir.path().join("meta.json").exists());
+        b.add_source(&source).unwrap();
+        assert_eq!(b.input_quads(), 3);
+        let tap = b.tap.as_ref().unwrap();
+        assert_eq!(tap.keys.lock().len(), 3);
+        tap.keys.lock().pop();
+        assert!(b.take_tapped(b.input_quads()).is_none());
+        assert_eq!(b.finish().unwrap().quads, 2);
     }
 
     #[test]
@@ -2393,7 +2437,7 @@ mod tests {
         for i in 1..8 {
             b.add_source(&source(i)).unwrap();
         }
-        assert!(b.take_tapped().is_none());
+        assert!(b.take_tapped(b.input_quads() - 1).is_none());
         assert_eq!(b.tap.as_ref().unwrap().keys.lock().capacity(), 0);
         assert_eq!(b.finish().unwrap().quads, 17);
     }

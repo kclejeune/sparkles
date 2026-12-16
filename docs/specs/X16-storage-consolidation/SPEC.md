@@ -791,6 +791,13 @@ the duplicate decoders and hole normalizers in `changelog/readonly.rs`. The quie
 measurements for Stage 2 and Stage 3 run at the batch gate before push and are appended
 here once recorded.
 
+The bulk builder deduplicates each chunk after its first sort. Its temporary runs
+share a versioned header and an exact row count. An interrupted batch or failed
+write cannot finalize a shorter replacement. Staged and reference loads reject
+blank node ids in the query-local range. The change log checks captured source keys
+against the parsed count before deduplication. With incomplete evidence it compares
+the two states within budget or retains a summary.
+
 Phase 4 is built. `LoadPlan::choose` in `store/load_plan.rs` takes a `LoadInputs` and a
 `Sizes` that reads a source's estimate or probes its streams only when the plan depends
 on it, and `load_with`, `replace_with`, `insert_bulk` and `patch_apply` ask it. The

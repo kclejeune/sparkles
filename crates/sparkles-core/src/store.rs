@@ -11065,7 +11065,7 @@ impl Store {
                 })?;
             }
             parsed = builder.input_quads() - before;
-            if let Some((keys, remaining)) = builder.take_tapped() {
+            if let Some((keys, remaining)) = builder.take_tapped(parsed) {
                 sourced = Some(keys);
                 change_bytes = remaining;
             }

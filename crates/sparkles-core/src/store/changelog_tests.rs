@@ -93,8 +93,24 @@ fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
     write(1, 1);
     write(2, 1 << 20);
     write(3, 1 << 20);
-    let check = |store: &Store, first| {
-        let metas = store.commit_change_metas(&[1, 2, 3]).unwrap();
+    let check = |store: &Store, first: u64| {
+        let metas = store.commit_change_metas(&[3, 1, 2, 3, 4]).unwrap();
+        assert_eq!(metas.len() as u64, 4 - first);
+        let history = store.history_changes(&HistoryQuery::default()).unwrap();
+        // Commit 1 is a summary. Every surviving detailed record must
+        // agree with the metadata-only reader and contain exactly one row.
+        let mut detailed = Vec::new();
+        for row in history.changes {
+            let c = row.commit;
+            assert!(c.bulk);
+            assert_eq!((c.inserted, c.deleted), (1, 0));
+            assert_eq!(row.op, DiffOp::Add);
+            assert_eq!(c.author.as_deref(), metas[&c.seq].0.as_deref());
+            assert_eq!(c.message.as_deref(), metas[&c.seq].1.as_deref());
+            detailed.push(c.seq);
+        }
+        detailed.sort_unstable();
+        assert_eq!(detailed, (first.max(2)..=3).collect::<Vec<_>>());
         for seq in 1..=3 {
             if seq < first {
                 assert!(!metas.contains_key(&seq));
@@ -107,6 +123,7 @@ fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
             }
         }
     };
+    check(&store, 1);
     store.flush_change_log().unwrap();
     check(&store, 1);
     assert_bulk_summary(&store, 1, 1, 0);
@@ -151,7 +168,13 @@ fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
                             .is_some_and(|x| x == "q")
                     })
                     .count();
-                std::fs::create_dir(tmp.join(format!("b{next}.q")))?;
+                let path = tmp.join(format!("b{next}.q"));
+                // The tiny final run fits in the writer's buffer. On Linux
+                // opening succeeds and ENOSPC first surfaces during flush.
+                #[cfg(target_os = "linux")]
+                std::os::unix::fs::symlink("/dev/full", path)?;
+                #[cfg(not(target_os = "linux"))]
+                std::fs::create_dir(path)?;
                 self.root.clear();
             }
             self.data.read(buf)
@@ -180,6 +203,11 @@ fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
             .replace(ReplaceTarget::All, &[first, last])
             .unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull),
+            "{err}"
+        );
         assert_eq!(store.head_commit(), before);
         assert_eq!(store.snapshot().len(), 1);
     }

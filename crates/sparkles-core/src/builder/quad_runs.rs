@@ -287,7 +287,7 @@ impl SortedQuadSpooler {
         self.dir.as_ref().map(tempfile::TempDir::path)
     }
 
-    /// Whether this spooler has been poisoned by a failed spill or compaction and will
+    /// Whether this spooler has been poisoned by a failed write or check and will
     /// reject all further pushes and finalization.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
@@ -365,7 +365,7 @@ impl SortedQuadSpooler {
     fn check_not_poisoned(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::invalid(
-                "sorted quad spooler is poisoned after a failed spill or compaction",
+                "sorted quad spooler is poisoned after a failed write or check",
             ));
         }
         Ok(())
@@ -447,17 +447,7 @@ impl SortedQuadSpooler {
         quads: &[[Id; 4]],
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        self.check_not_poisoned()?;
-        let mut since_check = 0usize;
-        for &q in quads {
-            since_check += 1;
-            if since_check >= super::INTERRUPT_EVERY as usize {
-                since_check = 0;
-                check()?;
-            }
-            self.push_inner(q, &check)?;
-        }
-        Ok(())
+        self.extend_quads_checked(quads.iter().copied(), check)
     }
 
     /// Push every quad produced by `iter` into the spooler.
@@ -482,7 +472,9 @@ impl SortedQuadSpooler {
             since_check += 1;
             if since_check >= super::INTERRUPT_EVERY as usize {
                 since_check = 0;
-                check()?;
+                // The caller cannot finish a replacement with only the prefix
+                // accepted before this check failed.
+                check().inspect_err(|_| self.poisoned = true)?;
             }
             self.push_inner(q, &check)?;
         }
@@ -1197,6 +1189,19 @@ mod tests {
         let mut spooler = SortedQuadSpooler::with_defaults();
         spooler.pushed = UNKNOWN_LEN - 1;
         assert!(spooler.push(make_quad(1, 2, 3, 4)).is_err());
+        assert!(spooler.is_poisoned());
+        assert!(spooler.finish().is_err());
+    }
+
+    #[test]
+    fn interrupted_batch_cannot_finish_as_a_partial_replacement() {
+        let mut spooler = SortedQuadSpooler::with_defaults();
+        let rows = [make_quad(1, 2, 3, 4); crate::builder::INTERRUPT_EVERY as usize];
+        let err = spooler
+            .push_slice_checked(&rows, || Err(Error::Cancelled))
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert!(spooler.pushed_quads() > 0);
         assert!(spooler.is_poisoned());
         assert!(spooler.finish().is_err());
     }

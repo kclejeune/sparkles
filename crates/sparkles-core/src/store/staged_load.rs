@@ -389,30 +389,6 @@ impl StageEncoder {
         self.generation.intern_delta_key(key)
     }
 
-    fn new_bnode(&mut self) -> Id {
-        let id = self.next_bnode;
-        self.next_bnode += 1;
-        Id::bnode(id)
-    }
-
-    fn relabel_cdt(
-        &mut self,
-        t: &Term,
-        labels: &mut std::collections::HashMap<String, Id>,
-    ) -> Option<Term> {
-        crate::sparql::cdt::relabel_term(t, &mut |b| {
-            let id = match labels.get(b) {
-                Some(&id) => id,
-                None => {
-                    let id = self.new_bnode();
-                    labels.insert(b.to_string(), id);
-                    id
-                }
-            };
-            id::bnode_label(id.payload())
-        })
-    }
-
     fn intern(&mut self, t: &Term) -> Result<Id> {
         crate::nesting::check_triple_term(t)?;
         if let Some(id) = id::inline_id(t) {
@@ -443,34 +419,42 @@ impl StageEncoder {
         t: &Term,
         labels: &mut std::collections::HashMap<String, Id>,
     ) -> Result<Id> {
-        let relabeled = self.relabel_cdt(t, labels);
-        let t = relabeled.as_ref().unwrap_or(t);
-        match t {
-            Term::BlankNode(b) => {
-                if let Some(&id) = labels.get(b.as_str()) {
-                    return Ok(id);
-                }
-                let id = self.new_bnode();
-                labels.insert(b.as_str().to_string(), id);
-                Ok(id)
+        // Match the reference builder's stored-id range, including labels
+        // nested in triple terms and CDT literals. Both serializers use
+        // infallible callbacks. Reject their output before interning on error.
+        let mut overflow = false;
+        let mut lookup = |label: &str| {
+            if let Some(id) = labels.get(label) {
+                return id.payload();
             }
+            let n = self.next_bnode;
+            if n >= Id::LOCAL_BNODE_BIT {
+                overflow = true;
+                return 0;
+            }
+            self.next_bnode += 1;
+            labels.insert(label.to_owned(), Id::bnode(n));
+            n
+        };
+        let relabeled = crate::sparql::cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
+        let t = relabeled.as_ref().unwrap_or(t);
+        let mut key = Vec::new();
+        let blank = match t {
+            Term::BlankNode(b) => Some(Id::bnode(lookup(b.as_str()))),
             Term::Triple(_) => {
                 crate::nesting::check_triple_term(t)?;
-                let mut next = self.next_bnode;
-                let mut key = Vec::new();
-                id::write_term_key_with(t, &mut key, &mut |b| {
-                    if let Some(id) = labels.get(b.as_str()) {
-                        return id.payload();
-                    }
-                    let id = Id::bnode(next);
-                    next += 1;
-                    labels.insert(b.as_str().to_string(), id);
-                    id.payload()
-                });
-                self.next_bnode = next;
-                self.intern_key(&key)
+                id::write_term_key_with(t, &mut key, &mut |b| lookup(b.as_str()));
+                None
             }
-            t => self.intern(t),
+            _ => None,
+        };
+        if overflow {
+            return Err(Error::invalid("bulk blank node id overflow"));
+        }
+        match blank {
+            Some(id) => Ok(id),
+            None if matches!(t, Term::Triple(_)) => self.intern_key(&key),
+            None => self.intern(t),
         }
     }
 
@@ -824,7 +808,6 @@ impl Store {
         }
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
-        let mut quads = 0u64;
         let mut over = false;
         for s in sources {
             o.check().map_err(SparqlLoadError::Store)?;
@@ -832,8 +815,7 @@ impl Store {
             let mut sink_err: Option<Error> = None;
             let res = crate::io::parse_source_into(s, |q| {
                 let step = (|| -> Result<()> {
-                    quads += 1;
-                    if quads % INTERRUPT_EVERY == 1 {
+                    if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
                     }
                     if stage.rows.len() >= max {
@@ -874,9 +856,9 @@ impl Store {
         }
         stage.end_bnode = enc.next_bnode;
         Ok(Some(Parsed {
+            quads: stage.rows.len() as u64,
             stage,
             prefixes,
-            quads,
         }))
     }
 

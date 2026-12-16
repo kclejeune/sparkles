@@ -170,6 +170,47 @@ fn generations(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn bulk_blank_node_overflow_preserves_generation_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let before = store.head_commit();
+    let expected = dump(&store);
+    let current = current_generation(dir.path());
+    let last = Id::LOCAL_BNODE_BIT - 1;
+    store.writer.lock().next_bnode = last;
+    for tail in [
+        "_:second <urn:p> <urn:o> .",
+        "<urn:s> <urn:p> <urn:o> _:second .",
+        "<urn:s> <urn:p> <<( _:second <urn:p> <urn:o> )>> .",
+        r#"<urn:s> <urn:p> "[_:second]"^^<http://w3id.org/awslabs/neptune/SPARQL-CDTs/List> ."#,
+    ] {
+        // Stay above the bulk threshold and reuse the last legal id.
+        let prefix = "_:first <urn:p> _:first .\n".repeat(10);
+        let text = format!("{prefix}{tail}\n");
+        for staged in [true, false] {
+            let load = || store.load(&[source(&text)]);
+            let err = if staged { load() } else { unstaged(load) }.unwrap_err();
+            assert!(err.to_string().contains("blank node id overflow"), "{err}");
+            assert_eq!(store.writer.lock().next_bnode, last);
+            assert_eq!(store.head_commit(), before);
+            assert_eq!(current_generation(dir.path()), current);
+        }
+    }
+    store.flush_change_log().unwrap();
+    drop(store);
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    assert_eq!(reopened.head_commit(), before);
+    assert_eq!(dump(&reopened), expected);
+    assert!(
+        reopened
+            .changes(before.seq, &Default::default())
+            .unwrap()
+            .commits
+            .is_empty()
+    );
+}
+
+#[test]
 fn a_staged_load_matches_the_unstaged_rebuild_and_survives_reopening() {
     let staged_dir = tempfile::tempdir().unwrap();
     let plain_dir = tempfile::tempdir().unwrap();
@@ -200,7 +241,7 @@ fn a_staged_load_matches_the_unstaged_rebuild_and_survives_reopening() {
     assert!(staged.snapshot().len() > 700);
     // the blank node counter moved past the staged nodes
     let next = staged.writer.lock().next_bnode;
-    assert!(next >= plain.writer.lock().next_bnode.min(next));
+    assert_eq!(next, plain.writer.lock().next_bnode);
     let mut txn = staged.write();
     let fresh = txn.new_bnode();
     drop(txn);
