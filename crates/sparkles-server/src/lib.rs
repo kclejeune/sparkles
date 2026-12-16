@@ -178,6 +178,12 @@ fn run() -> Result<ExitCode> {
                 ..
             })
         );
+    #[cfg(feature = "memory")]
+    let branch_capable = branch_capable
+        || matches!(
+            &cli.cmd, Cmd::Memory(args) if matches!(args.cmd, memory_cmd::MemoryCmd::Assert { .. }
+                | memory_cmd::MemoryCmd::Sync { .. } | memory_cmd::MemoryCmd::Import { .. })
+        );
     if commands::branch::branch().is_some() && !branch_capable {
         bail!("this command does not take --branch");
     }

@@ -34,7 +34,7 @@ pub struct Common {
     #[arg(long, global = true, env = "SPARKLES_SERVER")]
     pub server: Option<String>,
     /// The dataset (else SPARKLES_MEMORY_DATASET or the configuration's `dataset`)
-    #[arg(long, global = true, env = "SPARKLES_MEMORY_DATASET")]
+    #[arg(long, global = true)]
     pub dataset: Option<String>,
     /// A database directory to open in this process instead of a server; refused with
     /// `locked` while a server holds it
@@ -194,7 +194,7 @@ pub enum MemoryCmd {
         #[command(flatten)]
         flags: ImportFlags,
         /// Keep watching the files and sync 2 seconds after the last change
-        #[arg(long)]
+        #[arg(long, conflicts_with = "detach")]
         watch: bool,
         /// Read a hook's JSON from standard input: claude-code or codex
         #[arg(long, value_name = "HARNESS", value_parser = ["claude-code", "codex"])]
@@ -233,13 +233,13 @@ pub enum MemoryCmd {
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
         /// A project key such as github.com/acme/shop
-        #[arg(long, value_name = "KEY")]
+        #[arg(long, value_name = "KEY", conflicts_with = "project")]
         project_key: Option<String>,
         /// An entity IRI, or a label that must link exactly
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["project", "project_key", "session"])]
         entity: Option<String>,
         /// The session scope: recall with --query
-        #[arg(long, requires = "query")]
+        #[arg(long, requires = "query", conflicts_with_all = ["project", "project_key"])]
         session: bool,
         #[arg(long)]
         query: Option<String>,
@@ -257,7 +257,7 @@ pub enum MemoryCmd {
         #[arg(long, value_name = "HARNESS", value_parser = ["claude-code", "codex"])]
         hook: Option<String>,
         /// Write the brief into FILE with the generated marker
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with = "hook")]
         write: Option<PathBuf>,
     },
     /// Run recall and print its text
@@ -289,10 +289,11 @@ pub enum MemoryCmd {
         #[arg(long, value_name = "ID")]
         try_harder: Option<String>,
         /// Run the SPARQL query of FILE (`-` for standard input) instead
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, visible_alias = "file", value_name = "FILE",
+              conflicts_with_all = ["question", "try_harder", "preview", "reviewed_only"])]
         sparql: Option<String>,
         /// The results format of --sparql: json, csv, tsv or xml
-        #[arg(long, value_name = "FORMAT", default_value = "tsv")]
+        #[arg(long, value_name = "FORMAT", default_value = "tsv", requires = "sparql", value_parser = ["tsv", "csv", "xml", "json"])]
         results: String,
     },
     /// Write facts with assert_facts, from flags or from a JSON file
@@ -304,8 +305,8 @@ pub enum MemoryCmd {
         /// One fact as `S P O` (repeatable)
         #[arg(long = "fact", value_name = "S P O")]
         facts: Vec<String>,
-        /// The tool's arguments as JSON
-        #[arg(long, value_name = "FILE")]
+        /// The tool's arguments as JSON, or - for standard input
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["facts", "retract", "graph", "source"])]
         file: Option<PathBuf>,
         #[arg(long = "retract", value_name = "REIFIER")]
         retract: Vec<String>,
@@ -441,7 +442,7 @@ pub enum MemoryCmd {
 #[derive(Args, Debug, Clone)]
 pub struct TaskFlags {
     /// Print the task once it starts instead of waiting for its result
-    #[arg(long)]
+    #[arg(long, conflicts_with = "loc")]
     pub no_wait: bool,
     /// The most seconds the task may run on the server
     #[arg(long, value_name = "SECONDS")]

@@ -224,6 +224,19 @@ pub(crate) fn exit_on_usage<T>(result: Result<T>) -> Result<T> {
     })
 }
 
+const OUTBOUND_FLAGS: [&str; 10] = [
+    "outbound_allow_private",
+    "outbound_block_private",
+    "outbound_allow",
+    "outbound_timeout",
+    "outbound_max_mb",
+    "outbound_request_max_mb",
+    "outbound_request_timeout",
+    "service_bulk_size",
+    "service_bulk_max",
+    "service_parallel_max",
+];
+
 /// The first explicitly supplied option that a remote query path cannot apply.
 #[cfg(feature = "auth")]
 #[derive(Default)]
@@ -245,18 +258,9 @@ impl RemoteQueryFlags {
             "rdfs_graph",
             "memory_mb",
             "no_validate",
-            "outbound_allow_private",
-            "outbound_block_private",
-            "outbound_allow",
-            "outbound_timeout",
-            "outbound_max_mb",
-            "outbound_request_max_mb",
-            "outbound_request_timeout",
-            "service_bulk_size",
-            "service_bulk_max",
-            "service_parallel_max",
         ]
         .into_iter()
+        .chain(OUTBOUND_FLAGS)
         .find(|flag| matches.value_source(flag) == Some(CommandLine));
         // Live sends only the query and the SSE Accept header, and renders the events.
         let live = normal.or_else(|| {
@@ -328,6 +332,7 @@ impl clap::FromArgMatches for CheckTargets {
         if !matches!(
             name,
             "load"
+                | "update"
                 | "patch"
                 | "dump"
                 | "dataset"
@@ -348,11 +353,16 @@ impl clap::FromArgMatches for CheckTargets {
         ) {
             return Ok(Self);
         }
+        let parent = args;
+        let vector =
+            name == "vector" || (name == "index" && args.subcommand_name() == Some("vector"));
         while let Some((_, child)) = args.subcommand() {
             args = child;
         }
         let explicit = |id| {
-            args.try_contains_id(id).unwrap_or(false) && args.value_source(id) == Some(CommandLine)
+            [args, parent].into_iter().any(|m| {
+                m.try_contains_id(id).unwrap_or(false) && m.value_source(id) == Some(CommandLine)
+            })
         };
         let local = match name {
             "dataset" => "data_dir",
@@ -360,6 +370,65 @@ impl clap::FromArgMatches for CheckTargets {
             "reason" if explicit("file_option") => "file_option",
             _ => "loc",
         };
+        // These local options would otherwise be silently discarded. Inspect
+        // value sources so an explicit default is checked just like any other value.
+        if !explicit(local) {
+            let local_only: &[&str] = match name {
+                "update" | "patch" => &["no_validate"],
+                "load" => &[
+                    "no_validate",
+                    "lookup",
+                    "parse_mode",
+                    "auto_buffer_bytes",
+                    "jsonld_streaming",
+                    "lenient",
+                    "commit_digests",
+                ],
+                "graphrag" => &["model_config", "model_secret"],
+                "views" => &["wait"],
+                _ if vector => &[
+                    "embedding_secret",
+                    "embed_timeout",
+                    "embed_api_key_env",
+                    "embed_api_key_file",
+                ],
+                _ => &[],
+            };
+            let outbound = vector || matches!(name, "update" | "graphrag");
+            if let Some(flag) = local_only
+                .iter()
+                .copied()
+                .chain(OUTBOUND_FLAGS.into_iter().filter(|_| outbound))
+                .find(|id| explicit(id))
+            {
+                return Err(clap::Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    format!("--{} requires --loc", flag.replace('_', "-")),
+                ));
+            }
+        }
+        // Update resolves its explicit and ambient selectors separately.
+        if name == "update" {
+            return Ok(Self);
+        }
+        if name == "graphrag" && explicit("model_secret") && !explicit("model_config") {
+            return Err(clap::Error::raw(
+                ErrorKind::MissingRequiredArgument,
+                "--model-secret requires --model-config",
+            ));
+        }
+        if name == "memory"
+            && explicit("results")
+            && explicit("json")
+            && args
+                .get_one::<String>("results")
+                .is_some_and(|v| v != "json")
+        {
+            return Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "--json conflicts with a non-JSON --results format",
+            ));
+        }
         let local_label = matches!(name, "memory" | "graphrag");
         if !local_label
             && !args.try_contains_id("server").unwrap_or(false)

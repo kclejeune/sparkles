@@ -92,6 +92,7 @@ pub fn run(
         dataset,
         insecure_http,
     } = args;
+    crate::cli::common::single_stdin(files.iter().chain(&csv.mapping).chain(&csv.template))?;
     if files.is_empty() && csv.mapping.is_none() {
         bail!("no files given");
     }

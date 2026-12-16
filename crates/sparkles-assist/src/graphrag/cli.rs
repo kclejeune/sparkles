@@ -186,6 +186,13 @@ fn start(
         .as_str()
         .ok_or_else(|| CmdError::error("bad-response", "the server answered no task id"))?
         .to_string();
+    let receipt = |mut task: Value, text: String| {
+        let target = conn.label();
+        task["target"] = json!(target);
+        task["dataset"] = json!(conn.dataset);
+        task["branch"] = json!(sparkles::branch::MAIN);
+        (task, format!("{target} /{} @ main · {text}", conn.dataset))
+    };
     if f.no_wait {
         let t = format!(
             "task {id} {}{}",
@@ -198,7 +205,7 @@ fn start(
                 )
             }
         );
-        return Ok((task, t));
+        return Ok(receipt(task, t));
     }
     let mut asked = f.confirm;
     loop {
@@ -228,13 +235,13 @@ fn start(
     }
     let d = &task["detail"];
     let mut t = format!(
-        "GraphRAG {route} of /{}: {} communities, {} reports written, {} kept, {} failed, {} tokens",
-        conn.dataset, d["communities"], d["written"], d["kept"], d["failed"], d["tokens"]
+        "GraphRAG {route}: {} communities, {} reports written, {} kept, {} failed, {} tokens",
+        d["communities"], d["written"], d["kept"], d["failed"], d["tokens"]
     );
     if let Some(why) = d["stopped"].as_str() {
         t.push_str(&format!("\n  stopped with {} pending: {why}", d["pending"]));
     }
-    Ok((task, t))
+    Ok(receipt(task, t))
 }
 
 /// Ask on a terminal whether to send. Without a terminal, or with `--json`, the answer

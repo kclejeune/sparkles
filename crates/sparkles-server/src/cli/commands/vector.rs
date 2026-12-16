@@ -91,7 +91,7 @@ impl EmbedRun {
 
     /// Embed what is waiting in the indexes `vector`, reporting the status of `names`
     /// after.
-    fn run(&self, vector: &VectorIndexes, names: &[String]) -> Result<()> {
+    fn run(&self, loc: &std::path::Path, vector: &VectorIndexes, names: &[String]) -> Result<()> {
         if !(self.embed_timeout.is_finite() && self.embed_timeout > 0.0) {
             bail!("--embed-timeout must be a positive number of seconds");
         }
@@ -101,7 +101,8 @@ impl EmbedRun {
         for n in names {
             if let Some(s) = vector.embedding_status(n) {
                 eprintln!(
-                    "vector index {n}: {} vectors written, {} failed, {} waiting, {} requests in {:.1} s{}",
+                    "{} @ main · vector index {n}: {} vectors written, {} failed, {} waiting, {} requests in {:.1} s{}",
+                    loc.display(),
                     s.embedded,
                     s.failed,
                     s.backlog,
@@ -141,7 +142,8 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
             let created = vector.put(&name, config)?;
             let s = vector.wait(&name).context("the index was dropped")?;
             eprintln!(
-                "vector index {name} {}: {} rows, {} in {:.0} ms",
+                "{} @ main · vector index {name} {}: {} rows, {} in {:.0} ms",
+                loc.display(),
                 if created { "created" } else { "replaced" },
                 s.rows,
                 s.state,
@@ -153,14 +155,15 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
         }
         Action::Drop { name } => {
             vector.drop(&name)?;
-            eprintln!("vector index {name} dropped");
+            eprintln!("{} @ main · vector index {name} dropped", loc.display());
         }
         Action::Rebuild { name } => {
             let t = std::time::Instant::now();
             vector.rebuild(&name)?;
             let s = vector.wait(&name).context("the index was dropped")?;
             eprintln!(
-                "vector index {name} rebuilt: {} rows, {} in {:.0} ms",
+                "{} @ main · vector index {name} rebuilt: {} rows, {} in {:.0} ms",
+                loc.display(),
                 s.rows,
                 s.state,
                 t.elapsed().as_secs_f64() * 1000.0
@@ -182,7 +185,7 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
         Action::List => print_list(&serde_json::to_value(vector.list())?),
         Action::Reembed { name, run } => {
             vector.reembed(&name)?;
-            run.run(&vector, std::slice::from_ref(&name))?;
+            run.run(loc, &vector, std::slice::from_ref(&name))?;
         }
         Action::Embed { name, run } => {
             let names: Vec<String> = match name {
@@ -197,7 +200,7 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
             if names.is_empty() {
                 bail!("no vector index computes embeddings");
             }
-            run.run(&vector, &names)?;
+            run.run(loc, &vector, &names)?;
         }
     }
     Ok(())
@@ -265,7 +268,7 @@ pub struct Target {
     #[arg(long, env = "SPARKLES_SERVER")]
     server: Option<String>,
     /// The dataset on --server
-    #[arg(long)]
+    #[arg(long, required_unless_present = "loc")]
     dataset: Option<String>,
     /// Allow plain http to a --server other than localhost
     #[arg(long)]
@@ -305,7 +308,7 @@ struct CreateArgs {
     #[arg(long)]
     exact_threshold: Option<usize>,
     /// Pack the vectors without an HNSW graph (exact search only)
-    #[arg(long, conflicts_with_all = ["m", "ef_search", "ef_construction"])]
+    #[arg(long, conflicts_with_all = ["m", "ef_search", "ef_construction", "exact_threshold"])]
     no_hnsw: bool,
     /// Compute the vectors with this OpenAI-compatible embeddings endpoint (e.g.
     /// http://127.0.0.1:11434/v1/embeddings for Ollama)
@@ -324,7 +327,7 @@ struct CreateArgs {
     #[arg(long, value_name = "IRI")]
     embed_class: Vec<String>,
     /// A SELECT query binding ?s and ?text (and optionally ?g), instead of --embed-from
-    #[arg(long, value_name = "SPARQL", conflicts_with = "embed_from")]
+    #[arg(long, value_name = "SPARQL", conflicts_with_all = ["embed_from", "embed_lang", "embed_class"])]
     embed_query: Option<String>,
     /// The API key: the environment variable holding it (local use)
     #[arg(long, value_name = "VAR", group = "embed_key")]
@@ -553,6 +556,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     use reqwest::Method;
     let (r, ds) = open_remote_dataset(t.server.as_deref(), t.dataset.as_deref(), t.insecure_http)?;
     let base = format!("/$/vector/{}", enc(ds));
+    let target = format!("{} /{ds} @ main", r.base);
     // follow a build until it is over
     let wait = |name: &str| -> Result<J> {
         loop {
@@ -565,7 +569,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
     };
     let report = |name: &str, what: &str, s: &J| -> Result<()> {
         eprintln!(
-            "vector index {name} {what}: {} rows, {}",
+            "{target} · vector index {name} {what}: {} rows, {}",
             s["rows"],
             s["state"].as_str().unwrap_or("")
         );
@@ -599,7 +603,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
                 Some(ds),
                 None,
             )?;
-            eprintln!("vector index {name} dropped");
+            eprintln!("{target} · vector index {name} dropped");
         }
         Action::Rebuild { name } => {
             send_remote_request(
@@ -627,7 +631,7 @@ fn run_remote(t: &Target, action: Action) -> Result<()> {
             )?;
             let s: J = serde_json::from_slice(&resp.bytes()?)?;
             eprintln!(
-                "vector index {name}: re-embedding on the server ({} waiting, state {})",
+                "{target} · vector index {name}: re-embedding on the server ({} waiting, state {})",
                 s["embedding"]["backlog"],
                 s["embedding"]["state"].as_str().unwrap_or("")
             );

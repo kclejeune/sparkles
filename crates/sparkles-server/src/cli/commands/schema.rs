@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(clap::Args)]
 pub struct SchemaArgs {
     /// Database directory
-    #[arg(long)]
+    #[arg(long, conflicts_with = "data")]
     pub loc: Option<PathBuf>,
     /// Data files (loaded into memory)
     #[arg(long)]
@@ -49,12 +49,12 @@ pub struct SchemaArgs {
     /// SHACL shapes for the constraints layer: `guard` (the database's write-time
     /// validation), `default`, a graph IRI, or `none` (repeatable; default: the
     /// write-time validation's shapes, if it has SHACL validation)
-    #[arg(long, value_name = "SOURCE", conflicts_with = "draft_shapes")]
+    #[arg(long, value_name = "SOURCE", conflicts_with_all = ["draft_shapes", "profiles", "diff"])]
     pub shapes: Vec<String>,
     /// Draft SHACL shapes (or, with --format shexc, a ShEx schema) from the data
     /// instead of printing the schema; --format is then turtle, shaclc (the SHACL
     /// Compact Syntax), shexc or json
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["declared", "declared_graph"])]
     pub draft_shapes: bool,
     /// Draft a constraint when at least this share of the instances it applies to
     /// satisfy it, in (0, 1]
@@ -90,7 +90,7 @@ pub struct SchemaArgs {
     /// Print what changed in the schema since this state instead of the schema: a
     /// commit (`N` or `commit:N`), `time:<RFC 3339>` or `snapshot:<name>`; --format is
     /// text or json
-    #[arg(long, value_name = "AT", conflicts_with_all = ["draft_shapes", "subject_classes"])]
+    #[arg(long, value_name = "AT", requires = "loc", conflicts_with_all = ["data", "draft_shapes", "subject_classes"])]
     pub diff: Option<String>,
     /// The later state of --diff (default: the head)
     #[arg(long, value_name = "AT", requires = "diff")]
@@ -157,6 +157,9 @@ pub fn run(args: SchemaArgs, opts: StoreOptions) -> Result<()> {
         "turtle" => (false, Some(true)),
         f => bail!("unknown format '{f}' (text, json, void or turtle)"),
     };
+    if void.is_some() && (!shapes.is_empty() || subject_classes) {
+        bail!("--shapes and --subject-classes require text or JSON output");
+    }
     let declared_from_inferred = match declared.as_str() {
         "asserted" => false,
         "all" => true,

@@ -1,7 +1,7 @@
 use super::cli_update_support::{HttpProbe, expect, run};
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const INSERT: &str = "INSERT DATA { <urn:a> <urn:p> 1 }";
 
@@ -614,5 +614,303 @@ mod remote {
             serde_json::from_slice::<serde_json::Value>(&req[1].body).unwrap()["previewUpdate"],
             INSERT
         );
+    }
+}
+
+#[test]
+fn orphan_options_and_competing_sources_fail_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    for args in [
+        &[
+            "update",
+            "--dataset",
+            "d",
+            "--outbound-timeout",
+            "60",
+            "--file",
+            "missing",
+        ][..],
+        &["patch", "--dataset", "d", "--no-validate", "missing"],
+        &[
+            "load",
+            "--dataset",
+            "d",
+            "--parse-mode",
+            "auto",
+            "missing.ttl",
+        ],
+        &["load", "--loc", "db", "--lookup", "missing.csv"],
+        &[
+            "load",
+            "--loc",
+            "db",
+            "--mapping-kind",
+            "template",
+            "missing.csv",
+        ],
+        &["schema", "--loc", "db", "--data", "missing.ttl"],
+        &["schema", "--profiles", "--shapes", "guard", "--loc", "db"],
+        &["schema", "--data", "missing.ttl", "--diff", "1"],
+        &[
+            "views",
+            "put",
+            "v",
+            "--dataset",
+            "d",
+            "--wait",
+            "600",
+            "--file",
+            "-",
+        ],
+        &[
+            "vector",
+            "reembed",
+            "--dataset",
+            "d",
+            "--name",
+            "v",
+            "--embed-timeout",
+            "3600",
+        ],
+        &[
+            "index",
+            "vector",
+            "reembed",
+            "--dataset",
+            "d",
+            "--name",
+            "v",
+            "--embedding-secret",
+            "key=env:NAME",
+        ],
+        &[
+            "vector",
+            "create",
+            "--dataset",
+            "d",
+            "--name",
+            "v",
+            "--predicate",
+            "urn:p",
+            "--embed-api-key-file",
+            "missing",
+        ],
+        &[
+            "vector",
+            "create",
+            "--loc",
+            "db",
+            "--name",
+            "v",
+            "--predicate",
+            "urn:p",
+            "--no-hnsw",
+            "--exact-threshold",
+            "1",
+        ],
+        &["qparse", "--file", "-", "ASK {}"],
+        &["uparse", "--file", "-", INSERT],
+        &[
+            "queries", "put", "--loc", "db", "q", "--file", "-", "--json", "missing",
+        ],
+        #[cfg(feature = "memory")]
+        &["memory", "--dataset", "d", "query", "--file", "-", "why"],
+        #[cfg(feature = "memory")]
+        &[
+            "memory",
+            "--dataset",
+            "d",
+            "query",
+            "--json",
+            "--results",
+            "csv",
+            "--file",
+            "-",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "memory",
+            "--dataset",
+            "d",
+            "assert",
+            "--graph",
+            "urn:g",
+            "--file",
+            "-",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "memory",
+            "--dataset",
+            "d",
+            "brief",
+            "--entity",
+            "urn:e",
+            "--project-key",
+            "p",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "graphrag",
+            "--dataset",
+            "d",
+            "--model-secret",
+            "key=env:NAME",
+            "reports",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "graphrag",
+            "--dataset",
+            "d",
+            "--outbound-timeout",
+            "60",
+            "status",
+        ],
+    ] {
+        let out = run(dir.path(), Some(&server.url), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+    }
+    for args in [
+        &["query", "--data", "-", "--file", "-"][..],
+        &["load", "--create", "--loc", "db", "-", "-"],
+    ] {
+        assert!(
+            expect(&run(dir.path(), Some(&server.url), args), 1)
+                .contains("stdin can only be read once")
+        );
+    }
+    assert!(!dir.path().join("db").exists());
+    assert!(server.finish().is_empty());
+}
+
+fn with_stdin(dir: &std::path::Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
+        .current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("SPARKLES_SERVER", "invalid://ambient")
+        .env("SPARKLES_DATASET", "ignored@elsewhere")
+        .env("SPARKLES_MEMORY_DATASET", "invalid/ambient")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
+    let d = tempfile::tempdir().unwrap();
+    let local = |args: &[&str], input| with_stdin(d.path(), args, input);
+    let missing = local(&["update", "--loc", "db", "--file", "-"], INSERT);
+    expect(&missing, 1);
+    assert!(!d.path().join("db").exists());
+    fs::create_dir(d.path().join("db")).unwrap();
+    #[cfg(feature = "mcp")]
+    expect(&local(&["mcp", "--loc", "db"], ""), 1);
+    #[cfg(feature = "memory")]
+    for command in [
+        &["memory", "--loc", "db", "query", "--file", "-"][..],
+        &["graphrag", "--loc", "db", "reports"],
+    ] {
+        expect(&local(command, ""), 2);
+    }
+    assert_eq!(fs::read_dir(d.path().join("db")).unwrap().count(), 0);
+    fs::write(d.path().join("data.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
+    let load = local(&["load", "--loc", "db", "--create", "data.ttl"], "");
+    assert!(expect(&load, 0).contains("db @ main"));
+    expect(
+        &local(&["branch", "create", "--loc", "db", "review"], ""),
+        0,
+    );
+    let update = local(
+        &["update", "--loc", "db", "--branch", "review", "--file", "-"],
+        "INSERT DATA { <urn:branch> <urn:p> 1 }",
+    );
+    assert!(expect(&update, 0).contains("db @ review"));
+    for (branch, expected) in [("review", true), ("main", false)] {
+        let query = local(
+            &[
+                "query",
+                "--loc",
+                "db",
+                "--branch",
+                branch,
+                "--file",
+                "-",
+                "--results",
+                "json",
+            ],
+            "ASK { <urn:branch> <urn:p> 1 }",
+        );
+        expect(&query, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&query.stdout).unwrap()["boolean"],
+            expected
+        );
+    }
+    let vector = local(
+        &[
+            "index",
+            "vector",
+            "create",
+            "--loc",
+            "db",
+            "--name",
+            "v",
+            "--dim",
+            "3",
+            "--predicate",
+            "urn:vector",
+        ],
+        "",
+    );
+    assert!(expect(&vector, 0).contains("db @ main"));
+    #[cfg(feature = "memory")]
+    {
+        let assertion = local(
+            &["memory", "--loc", "db", "--json", "assert", "--file", "-"],
+            r#"{"graph":"urn:g","allowUnknownIris":true,"facts":[{"s":"<urn:a>","p":"<urn:p>","o":"<urn:b>"}]}"#,
+        );
+        assert!(assertion.status.success(), "{assertion:?}");
+        let receipt: serde_json::Value = serde_json::from_slice(&assertion.stdout).unwrap();
+        assert_eq!(receipt["dataset"], "db");
+        assert_eq!(receipt["branch"], "main");
+        assert!(receipt["target"].as_str().unwrap().ends_with("/db"));
+        let query = local(
+            &[
+                "memory",
+                "query",
+                "--loc",
+                "db",
+                "--file",
+                "-",
+                "--results",
+                "json",
+            ],
+            "ASK { GRAPH <urn:g> { <urn:a> <urn:p> <urn:b> } }",
+        );
+        expect(&query, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&query.stdout).unwrap()["boolean"],
+            true
+        );
+        let conflict = local(
+            &[
+                "memory", "assert", "--loc", "db", "--branch", "main", "--file", "-",
+            ],
+            r#"{"branch":"review","graph":"urn:g"}"#,
+        );
+        assert!(expect(&conflict, 2).contains("--branch conflicts"));
+        expect(&local(&["graphrag", "--loc", "db", "reports"], ""), 0);
     }
 }

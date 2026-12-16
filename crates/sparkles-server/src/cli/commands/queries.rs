@@ -46,7 +46,12 @@ pub enum QueriesCmd {
         loc: PathBuf,
         name: String,
         /// File with the SPARQL query
-        #[arg(long, conflicts_with = "json", required_unless_present = "json")]
+        #[arg(
+            long,
+            visible_alias = "file",
+            conflicts_with = "json",
+            required_unless_present = "json"
+        )]
         query: Option<PathBuf>,
         /// File with the whole definition as JSON (as `PUT /$/queries/{ds}/{name}`)
         #[arg(long)]

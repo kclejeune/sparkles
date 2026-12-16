@@ -160,6 +160,7 @@ pub fn run(
             std::env::var_os("SPARKLES_SERVER")
         }),
     )?;
+    crate::cli::common::single_stdin(data.iter().chain(&query).chain(&rdfs).chain(&rules))?;
     let read_query = || match (query, text) {
         (Some(f), _) => crate::cli::common::read_text(&f),
         (None, Some(t)) => Ok(t),
@@ -215,6 +216,9 @@ pub fn run(
             return remote::client::query(target, &read_query()?, accept, timeout, &params);
         }
     };
+    if at.is_some() && matches!(local, QueryLocal::Memory(_)) {
+        bail!("--at requires --loc");
+    }
     let outbound = outbound.local_policy()?;
     let q = read_query()?;
     // The dataset's query defaults (RDFS on read, the inferred overlay and

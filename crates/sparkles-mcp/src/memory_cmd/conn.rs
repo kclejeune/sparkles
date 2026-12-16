@@ -249,7 +249,7 @@ impl Conn {
         dataset: String,
         st: crate::state::AppState,
     ) -> Result<Conn, CmdError> {
-        if !loc.is_dir() {
+        if !loc.join("CURRENT").is_file() {
             return Err(CmdError::usage(format!(
                 "--loc {}: not a database directory",
                 loc.display()

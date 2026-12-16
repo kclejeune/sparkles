@@ -13,7 +13,7 @@ pub struct QparseArgs {
     /// The query (default: --query, else standard input)
     text: Option<String>,
     /// File holding the query (`-` for standard input)
-    #[arg(long)]
+    #[arg(long, visible_alias = "file", conflicts_with = "text")]
     query: Option<PathBuf>,
     /// What to print: query (SPARQL), algebra (SSE; alias op) or plan (the physical plan
     /// with estimates; alias opt). Repeatable or comma-separated
@@ -39,7 +39,7 @@ pub struct UparseArgs {
     /// The update (default: --update, else standard input)
     text: Option<String>,
     /// File holding the update (`-` for standard input)
-    #[arg(long)]
+    #[arg(long, visible_alias = "file", conflicts_with = "text")]
     update: Option<PathBuf>,
     /// What to print: update (SPARQL) or algebra (SSE; alias op). Repeatable or
     /// comma-separated

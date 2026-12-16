@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 /// How CSV and TSV files map to triples (`sparkles load`, `sparkles csv`).
 #[derive(Args, Debug, Clone, Default)]
+#[command(group(clap::ArgGroup::new("template_input").multiple(true).args(["template", "mapping"])))]
 pub struct CsvArgs {
     /// CSV and TSV files: a CSVW metadata file (JSON) that maps them; with no file
     /// given, its tables are loaded from their `url`
@@ -32,15 +33,15 @@ pub struct CsvArgs {
     pub key: Option<String>,
     /// The kind of the --mapping file when its content does not tell: rml (R2RML and
     /// RML), yarrrml, csvw or template
-    #[arg(long, value_name = "KIND")]
+    #[arg(long, value_name = "KIND", requires = "mapping")]
     pub mapping_kind: Option<String>,
     /// R2RML, RML and YARRRML: a file that a logical source names, NAME=PATH
     /// (repeatable); files on the command line count by their file names
-    #[arg(long, value_name = "NAME=PATH")]
+    #[arg(long, value_name = "NAME=PATH", requires = "mapping")]
     pub source: Vec<String>,
     /// R2RML, RML and YARRRML: a database connection, NAME=URL with sqlite:PATH
     /// (repeatable); an R2RML mapping reads the only one, or the one named default
-    #[arg(long, value_name = "NAME=URL")]
+    #[arg(long, value_name = "NAME=URL", requires = "mapping")]
     pub connection: Vec<String>,
     /// CSVW metadata: minimal (the default) or standard, which adds the table group,
     /// table and row descriptions
@@ -51,10 +52,10 @@ pub struct CsvArgs {
     #[arg(long, value_name = "CHECK", value_parser = ["keys", "none"])]
     pub csvw_check: Option<String>,
     /// CONSTRUCT templates: read the target database (--loc) while mapping
-    #[arg(long)]
+    #[arg(long, requires = "template_input")]
     pub lookup: bool,
     /// JSON sources of a mapping: the largest document, in MiB (default 512)
-    #[arg(long, value_name = "MB")]
+    #[arg(long, value_name = "MB", requires = "mapping")]
     pub max_json_mb: Option<u64>,
     /// The graph of a load (`sparkles load --graph`), which an R2RML, RML or YARRRML
     /// mapping writes every quad into
@@ -488,6 +489,12 @@ pub fn prepare(
         converted: Vec::new(),
         _temps: Vec::new(),
     };
+    if args.lookup && args.template.is_none() && !args.mapping_is_template()? {
+        bail!("--lookup requires a CONSTRUCT template");
+    }
+    if args.template.is_some() && args.mapping_is_template()? {
+        bail!("supply the CONSTRUCT template with either --template or --mapping");
+    }
     if let Some(kind) = args.engine_kind()? {
         let mfile = args.mapping.as_ref().expect("an engine mapping");
         if args.template.is_some() || args.key.is_some() {
@@ -510,6 +517,9 @@ pub fn prepare(
             out._temps.extend(p._temps);
         }
         return Ok(out);
+    }
+    if !args.source.is_empty() || !args.connection.is_empty() || args.max_json_mb.is_some() {
+        bail!("--source, --connection and --max-json-mb require an R2RML, RML or YARRRML mapping");
     }
     if args.lookup && lookup.is_none() {
         bail!("--lookup reads the target database, so it needs --loc");

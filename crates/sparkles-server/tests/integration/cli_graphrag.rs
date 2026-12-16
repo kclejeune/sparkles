@@ -186,6 +186,9 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     let task = json_of(&o);
     assert_eq!(task["state"], "done", "{task:#}");
     assert_eq!(task["detail"]["written"], 2, "{task:#}");
+    assert_eq!(task["dataset"], "org");
+    assert_eq!(task["branch"], "main");
+    assert_eq!(task["target"], format!("file://{}", db.display()));
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     let st = json_of(&graphrag(&db, &cfg, &["status"]));

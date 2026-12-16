@@ -17,9 +17,17 @@ For complete flag descriptions, worked workflows, and subcommand examples, see t
 
 ## Target selection and ownership
 
-Most data and administration commands accept either a local database path or a remote
-server target. Most commands reject mixing local and remote flags on one invocation, while
-subcommands such as `load` and `index vector` prioritize `--loc` when both are supplied.
+An explicit local path selects the database even when the environment names a
+remote server or dataset. Commands such as `load` and `index vector` reject a
+second destination supplied on the command line. With `memory` and `graphrag`,
+`--dataset` can give a local database a label. Local writes with `update`,
+`load` or `patch` require an existing database unless `--create` is explicit.
+
+A query or update accepts one source. Pass inline text or use `--file PATH`.
+The value `--file -` reads standard input, including for `memory query` and
+`memory assert`. Only one input per invocation can read stdin. Local write
+receipts identify the database and branch. Memory assertion and import receipts
+include `target` and `branch` in JSON output.
 
 | Target mode | Flags and environment | Ownership and locking |
 |---|---|---|

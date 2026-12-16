@@ -102,18 +102,19 @@ struct Env {
 
 impl Env {
     fn dataset(&self) -> Result<String, CmdError> {
-        if let Some(d) = self
-            .common
-            .dataset
-            .clone()
-            .or_else(|| self.cfg.dataset.clone())
-        {
-            return Ok(d);
+        if let Some(d) = &self.common.dataset {
+            return Ok(d.clone());
         }
         if let Some(loc) = &self.common.loc {
             return Ok(sparkles_memory_import::project::absolute(loc)
                 .file_name()
                 .map_or_else(|| "memory".into(), |n| n.to_string_lossy().into_owned()));
+        }
+        if let Some(d) = std::env::var("SPARKLES_MEMORY_DATASET")
+            .ok()
+            .or_else(|| self.cfg.dataset.clone())
+        {
+            return Ok(d);
         }
         Err(CmdError::usage(
             "no dataset: pass --dataset, set SPARKLES_MEMORY_DATASET, or set dataset in memory.toml",
@@ -1129,7 +1130,15 @@ fn import(
         .iter()
         .filter(|r| !matches!(r.status.as_str(), "unchanged" | "skipped"))
         .count();
+    let target = conn.label();
+    let branch = env
+        .common
+        .branch
+        .as_deref()
+        .unwrap_or(sparkles::branch::MAIN);
     let out = json!({
+        "target": target,
+        "branch": branch,
         "dataset": conn.dataset,
         "project": project.key,
         "principal": ctx.principal,
@@ -1160,6 +1169,7 @@ fn import(
                         .unwrap_or_default()
                 ));
             }
+            lines.insert(0, format!("{target} /{} @ {branch}", conn.dataset));
             lines.extend(notes.iter().map(|n| format!("note: {n}")));
             lines.join("\n")
         });
@@ -1308,20 +1318,22 @@ fn hook_target(env: &Env, harness: &str, flags: &mut ImportFlags) -> Result<Opti
 }
 
 /// The arguments of a sync child: the resolved flags and the common ones.
-fn child_args(env: &Env, flags: &ImportFlags) -> Vec<String> {
+fn child_args(c: &Common, flags: &ImportFlags) -> Vec<String> {
     let mut a: Vec<String> = vec!["memory".into(), "sync".into()];
     a.extend(flags.harnesses.iter().cloned());
-    let c = &env.common;
     let mut opt = |k: &str, v: Option<String>| {
         if let Some(v) = v {
             a.push(k.into());
             a.push(v);
         }
     };
-    opt("--server", c.server.clone());
+    if c.loc.is_none() {
+        opt("--server", c.server.clone());
+    }
     opt("--dataset", c.dataset.clone());
     opt("--loc", c.loc.as_ref().map(|p| p.display().to_string()));
     opt("--branch", c.branch.clone());
+    opt("--extract", flags.extract.clone());
     opt(
         "--project",
         flags.project.as_ref().map(|p| p.display().to_string()),
@@ -1360,6 +1372,7 @@ fn child_args(env: &Env, flags: &ImportFlags) -> Vec<String> {
     }
     for (on, k) in [
         (c.insecure_http, "--insecure-http"),
+        (flags.dry_run, "--dry-run"),
         (flags.user_scope, "--user-scope"),
         (flags.instructions_only, "--instructions-only"),
         (flags.transcripts, "--transcripts"),
@@ -1369,7 +1382,9 @@ fn child_args(env: &Env, flags: &ImportFlags) -> Vec<String> {
             a.push(k.into());
         }
     }
-    a.push("--if-reachable".into());
+    if c.loc.is_none() {
+        a.push("--if-reachable".into());
+    }
     a.push("--quiet".into());
     a
 }
@@ -1377,7 +1392,7 @@ fn child_args(env: &Env, flags: &ImportFlags) -> Vec<String> {
 fn detach_sync(env: &Env, flags: &ImportFlags, quiet: bool) -> Result<i32, CmdError> {
     let exe = std::env::current_exe()?;
     let child = std::process::Command::new(exe)
-        .args(child_args(env, flags))
+        .args(child_args(&env.common, flags))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2254,6 +2269,15 @@ fn render_recall(j: &Value) -> String {
     }
 }
 
+fn read_input(path: &Path) -> Result<String, CmdError> {
+    if path.as_os_str() == "-" {
+        Ok(std::io::read_to_string(std::io::stdin().lock())?)
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| CmdError::usage(format!("{}: {e}", path.display())))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn query(
     env: &Env,
@@ -2265,13 +2289,7 @@ fn query(
     results: &str,
 ) -> Result<i32, CmdError> {
     if let Some(f) = sparql {
-        let q = if f == "-" {
-            let mut s = String::new();
-            std::io::stdin().read_to_string(&mut s)?;
-            s
-        } else {
-            std::fs::read_to_string(&f).map_err(|e| CmdError::usage(format!("{f}: {e}")))?
-        };
+        let q = read_input(Path::new(&f))?;
         let accept = match results {
             "json" => "application/sparql-results+json",
             "csv" => "text/csv",
@@ -2360,8 +2378,7 @@ fn assert_cmd(
 ) -> Result<i32, CmdError> {
     let mut a = match &file {
         Some(f) => {
-            let t = std::fs::read_to_string(f)
-                .map_err(|e| CmdError::usage(format!("{}: {e}", f.display())))?;
+            let t = read_input(f)?;
             let v: Value = serde_json::from_str(&t)
                 .map_err(|e| CmdError::error("parse", format!("{}: {e}", f.display())))?;
             if !v.is_object() {
@@ -2406,17 +2423,34 @@ fn assert_cmd(
     if dry_run {
         a["dryRun"] = true.into();
     }
+    if a.get("dataset").is_some() {
+        return Err(CmdError::usage(
+            "select the dataset outside the assertion file",
+        ));
+    }
     if let Some(b) = &env.common.branch {
+        if a.get("branch").is_some_and(|branch| branch != b) {
+            return Err(CmdError::usage(
+                "--branch conflicts with the assertion file",
+            ));
+        }
         a["branch"] = b.clone().into();
     }
     if a["graph"].is_null() && a["source"].is_null() {
         return Err(CmdError::usage("give --graph or --source"));
     }
     let conn = env.connect()?;
-    let j = conn.tool("facts", &a)?;
+    let mut j = conn.tool("facts", &a)?;
+    let branch = a["branch"].as_str().unwrap_or(sparkles::branch::MAIN);
+    let target = conn.label();
+    if let Some(receipt) = j.as_object_mut() {
+        receipt.insert("target".into(), target.clone().into());
+        receipt.entry("branch").or_insert_with(|| branch.into());
+    }
     env.out(&j, || {
         format!(
-            "{}: {} inserted, {} deleted{}",
+            "{target} /{} @ {branch} · {}: {} inserted, {} deleted{}",
+            conn.dataset,
             j["graph"].as_str().unwrap_or(""),
             j["inserted"].as_u64().unwrap_or(0),
             j["deleted"].as_u64().unwrap_or(0),
@@ -3621,6 +3655,38 @@ fn export(env: &Env, a: ExportArgs) -> Result<i32, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_local_sync_preserves_write_intent_without_replaying_remote_defaults() {
+        let common = Common {
+            loc: Some("db".into()),
+            server: Some("https://ambient.invalid".into()),
+            branch: Some("review".into()),
+            dataset: None,
+            insecure_http: false,
+            if_reachable: false,
+            json: false,
+        };
+        let flags = ImportFlags {
+            dry_run: true,
+            extract: Some("server".into()),
+            ..Default::default()
+        };
+        let args = child_args(&common, &flags);
+        for pair in [
+            ["--loc", "db"],
+            ["--branch", "review"],
+            ["--extract", "server"],
+        ] {
+            assert!(args.windows(2).any(|a| a == pair));
+        }
+        assert!(args.iter().any(|arg| arg == "--dry-run"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--server" | "--if-reachable"))
+        );
+    }
 
     #[test]
     fn hooks_merge_once() {
