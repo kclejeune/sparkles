@@ -138,8 +138,11 @@ paths atomically. File extensions select syntax and compression. Supply
 `format` for streams. Supported formats include Jena's `trix`, `thrift`,
 `protobuf` and `rdf/json` alongside standard RDF syntaxes.
 
-`dump` returns a Web byte stream. Use `dumpToFile` for a path or
-`dumpToString` to collect the output. `queryToStream` serializes results on
+`dump` returns a Web byte stream. If a dump fails after emitting bytes,
+the error reports partial output and `details.bytesWritten` gives the byte
+count. `dumpToFile` writes to a path. `dumpToString` collects up to 64 MiB
+of encoded output by default. The `maxBytes` option changes that limit.
+Exceeding it cancels the stream and raises `BudgetExceededError`. `queryToStream` serializes results on
 a Rust thread. Pass `accept` for TSV, SPARQL JSON or an RDF result format.
 
 `parse(input, {format: 'ttl', baseIri, compression, signal, timeout, factory})`

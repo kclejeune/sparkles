@@ -17,6 +17,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import {
+  BudgetExceededError,
+  CancelledError,
   Dataset,
   factory,
   InvalidInputError,
@@ -229,4 +231,36 @@ test('dumpToFile propagates an abort reason without inspecting its prototype', a
   }
   assert.equal(caught, reason);
   assert.equal(await readFile(path, 'utf8'), 'old');
+});
+
+test('dumpToString bounds encoded bytes and cancels on overflow', async (t) => {
+  const { ds } = await fixture(t);
+  await ds.load('<urn:s> <urn:p> "héllo" .', { format: 'nt' });
+  const text = await ds.dumpToString();
+  const size = Buffer.byteLength(text);
+  assert.ok(size > text.length);
+  assert.equal(await ds.dumpToString({ maxBytes: size }), text);
+  await assert.rejects(ds.dumpToString({ maxBytes: size - 1 }), BudgetExceededError);
+  await assert.rejects(ds.dumpToString({ maxBytes: -1 }), InvalidInputError);
+  assert.equal(
+    await ds.dumpToString({ fromGraph: factory.namedNode('urn:empty'), maxBytes: 0 }),
+    '',
+  );
+});
+
+test('a dump interrupted between pulls reports the emitted prefix', async (t) => {
+  const { ds } = await fixture(t);
+  const controller = new AbortController();
+  const reader = ds.dump({ signal: controller.signal }).getReader();
+  const first = await reader.read();
+  assert.ok(first.value.byteLength > 0);
+  const reason = new Error('stop');
+  controller.abort(reason);
+  await assert.rejects(reader.read(), (error) => {
+    assert.ok(error instanceof CancelledError);
+    assert.match(error.message, /partial output/);
+    assert.equal(error.details.bytesWritten, first.value.byteLength);
+    assert.equal(error.cause, reason);
+    return true;
+  });
 });

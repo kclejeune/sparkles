@@ -991,25 +991,25 @@ fn convert_to_file(
 }
 
 /// A serializer of the output.
-enum Ser {
-    Rdf(oxrdfio::WriterQuadSerializer<Box<dyn FinishWrite>>),
-    Jena(RdfWriter<Box<dyn FinishWrite>>),
+enum Ser<'a> {
+    Rdf(oxrdfio::WriterQuadSerializer<Box<dyn FinishWrite + 'a>>),
+    Jena(RdfWriter<Box<dyn FinishWrite + 'a>>),
 }
 
 /// The output stream: one serializer for every input, created at the first statement so
 /// that it can declare the prefixes the input declared before it.
-pub struct Output {
+pub struct Output<'a> {
     format: Syntax,
     merge: bool,
-    writer: Option<Box<dyn FinishWrite>>,
-    ser: Option<Ser>,
+    writer: Option<Box<dyn FinishWrite + 'a>>,
+    ser: Option<Ser<'a>>,
     dropped: u64,
     /// The name its warnings start with.
     pub label: Option<String>,
 }
 
-impl Output {
-    pub fn new(format: Syntax, w: Box<dyn FinishWrite>, merge: bool) -> Output {
+impl<'a> Output<'a> {
+    pub fn new(format: Syntax, w: Box<dyn FinishWrite + 'a>, merge: bool) -> Self {
         Output {
             format,
             merge,
@@ -1079,7 +1079,12 @@ impl Output {
 }
 
 /// Convert one input to the output, streaming. A syntax error ends the input.
-fn convert_one(input: &Input, r: &Run, tables: &mut Tables, out: &mut Output) -> Result<Outcome> {
+fn convert_one(
+    input: &Input,
+    r: &Run,
+    tables: &mut Tables,
+    out: &mut Output<'_>,
+) -> Result<Outcome> {
     if input.table.is_some() {
         return table_one(input, r, tables, Some(out));
     }
@@ -1123,7 +1128,7 @@ fn table_one(
     input: &Input,
     r: &Run,
     tables: &mut Tables,
-    mut out: Option<&mut Output>,
+    mut out: Option<&mut Output<'_>>,
 ) -> Result<Outcome> {
     let tsv = input.table == Some(TabularKind::Tsv);
     let (opts, note) = tables.options(input.path.as_deref(), &input.name, tsv)?;

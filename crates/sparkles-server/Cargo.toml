@@ -91,6 +91,7 @@ sparkles-embed = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+nix = { version = "0.31.3", default-features = false }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

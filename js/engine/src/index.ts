@@ -151,6 +151,16 @@ export interface DumpOptions extends OperationOptions {
   fromGraph?: RDF.NamedNode;
   compression?: string;
 }
+function dumpOptions(options: DumpOptions) {
+  const graph = options.fromGraph;
+  if (graph != null && (graph.termType !== 'NamedNode' || typeof graph.value !== 'string'))
+    throw new InvalidInputError('fromGraph must be a named node');
+  return JSON.stringify({
+    format: options.format,
+    compression: options.compression,
+    fromGraph: graph?.value,
+  });
+}
 import type { RdfInput } from './rdf.js';
 export type { RdfInput } from './rdf.js';
 function makeProgress(onProgress?: (event: ProgressEvent) => void): {
@@ -1465,11 +1475,13 @@ export class Dataset extends Queryable {
   private byteStream(
     options: OperationOptions,
     create: (cancel: NativeCancellation) => Promise<NativeByteStream> | NativeByteStream,
+    reportPartial = false,
   ) {
     this.check();
     const token = new native.Cancellation();
     let handle: NativeByteStream | undefined;
     let stopped = false;
+    let emitted = 0;
     const active = this;
     let reject!: (reason: unknown) => void;
     const interruption = new Promise<never>((_, r) => {
@@ -1505,10 +1517,8 @@ export class Dataset extends Queryable {
         async pull(controller) {
           try {
             options.signal?.throwIfAborted();
-            if (stopped) {
-              controller.close();
-              return;
-            }
+            // A timeout or dataset close between pulls must not look like EOF.
+            if (stopped) return await interruption;
             if (!handle) {
               const creating = Promise.resolve(create(token));
               void creating
@@ -1522,10 +1532,25 @@ export class Dataset extends Queryable {
             if (chunk === null) {
               await close();
               controller.close();
-            } else controller.enqueue(new Uint8Array(chunk));
+            } else {
+              controller.enqueue(new Uint8Array(chunk));
+              emitted += chunk.byteLength;
+            }
           } catch (e) {
             await close();
-            controller.error(nativeError(e));
+            const error = nativeError(e);
+            if (reportPartial && emitted > 0) {
+              const message = `Dump failed after partial output (${emitted} bytes). ${error.message}`;
+              const Failure =
+                options.signal?.aborted || error instanceof CancelledError
+                  ? CancelledError
+                  : error instanceof QueryTimeoutError
+                    ? QueryTimeoutError
+                    : StorageError;
+              const partial = new Failure(message, { bytesWritten: emitted });
+              partial.cause = e;
+              controller.error(partial);
+            } else controller.error(error);
           }
         },
         async cancel() {
@@ -1536,34 +1561,18 @@ export class Dataset extends Queryable {
     );
   }
   dump(options: DumpOptions = {}) {
-    return this.byteStream(options, (cancel) =>
-      this.handle.dumpStream(
-        JSON.stringify({ ...options, signal: undefined, fromGraph: options.fromGraph?.value }),
-        cancel,
-      ),
-    );
+    const wire = dumpOptions(options);
+    return this.byteStream(options, (cancel) => this.handle.dumpStream(wire, cancel), true);
   }
   async dumpToFile(path: string, options: DumpOptions = {}) {
-    const graph = options.fromGraph;
-    if (graph != null && (graph.termType !== 'NamedNode' || typeof graph.value !== 'string'))
-      throw new InvalidInputError('fromGraph must be a named node');
+    const wire = dumpOptions(options);
     // Read operation controls directly, including getters on the prototype.
     // Once native publication succeeds, a late abort cannot undo it.
     const { signal, timeout } = options;
     const controls = { signal, timeout, publishedWins: true };
     try {
       return BigInt(
-        await this.run<string>(controls, (cancel) =>
-          this.handle.dumpFile(
-            path,
-            JSON.stringify({
-              format: options.format,
-              compression: options.compression,
-              fromGraph: graph?.value,
-            }),
-            cancel,
-          ),
-        ),
+        await this.run<string>(controls, (cancel) => this.handle.dumpFile(path, wire, cancel)),
       );
     } catch (error) {
       if (error !== signal?.reason && error instanceof StorageError && 'errno' in error.details) {
@@ -1573,8 +1582,29 @@ export class Dataset extends Queryable {
       throw error;
     }
   }
-  async dumpToString(options: DumpOptions = {}) {
-    return new Response(this.dump(options)).text();
+  /** Collect at most maxBytes of encoded output (64 MiB by default). */
+  async dumpToString(options: DumpOptions & { maxBytes?: number } = {}) {
+    const limit = options.maxBytes ?? 64 * 1024 * 1024;
+    if (!Number.isSafeInteger(limit) || limit < 0)
+      throw new InvalidInputError('maxBytes must be a non-negative safe integer');
+    const reader = this.dump(options).getReader();
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        bytes += value.byteLength;
+        if (bytes > limit) {
+          await reader.cancel();
+          throw new BudgetExceededError('Dump exceeds maxBytes', { maxBytes: limit, bytes });
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
   async queryToStream(
     text: string,

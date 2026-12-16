@@ -183,8 +183,9 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         )?),
         None => None,
     };
-    let sink: Box<dyn std::io::Write> = match &staged {
-        Some(o) => Box::new(o.file()?),
+    // Borrow the stage's only handle so commit can check the actual writer's close.
+    let sink: Box<dyn std::io::Write + '_> = match &staged {
+        Some(o) => Box::new(o.writer()),
         None => Box::new(std::io::stdout().lock()),
     };
     let bytes = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -227,7 +228,7 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         result?;
     }
     match staged {
-        Some(o) => o.commit(),
+        Some(o) => o.commit_checked(|| check_cancelled(&plan.cancelled)),
         None => Ok(()),
     }
 }
@@ -284,12 +285,12 @@ impl<W: Write> Write for Destination<W> {
 // Bound the input retained by that writer independently of compression.
 struct GraphWriter<'a> {
     plan: &'a Plan,
-    inner: Output,
+    inner: Output<'a>,
     remaining: u64,
 }
 
 impl<'a> GraphWriter<'a> {
-    fn new(plan: &'a Plan, w: Box<dyn FinishWrite>) -> Self {
+    fn new(plan: &'a Plan, w: Box<dyn FinishWrite + 'a>) -> Self {
         Self {
             plan,
             inner: Output::new(plan.syntax, w, plan.merge),
@@ -373,7 +374,7 @@ fn write_local(
     store: &sparkles::store::Store,
     snap: &sparkles::store::Snapshot,
     plan: &Plan,
-    mut w: Box<dyn FinishWrite>,
+    mut w: Box<dyn FinishWrite + '_>,
 ) -> Result<()> {
     // a dump reads every block once: keep the blocks queries use cached
     let snap = snap.without_cache_fill();
@@ -430,7 +431,7 @@ mod download;
 fn remote(
     a: &DumpArgs,
     plan: &Plan,
-    mut w: Box<dyn FinishWrite>,
+    mut w: Box<dyn FinishWrite + '_>,
     rt: &tokio::runtime::Runtime,
 ) -> Result<()> {
     use crate::remote::Remote;
@@ -629,7 +630,7 @@ fn with_query(path: &str, query: &[(&str, String)]) -> String {
 fn remote(
     _: &DumpArgs,
     _: &Plan,
-    _: Box<dyn FinishWrite>,
+    _: Box<dyn FinishWrite + '_>,
     _: &tokio::runtime::Runtime,
 ) -> Result<()> {
     crate::cli::common::remote_unavailable()
@@ -777,6 +778,41 @@ mod tests {
         assert!(output.flush().is_err());
         assert!(output.failed.get());
         assert_eq!(output.bytes.get(), 0);
+    }
+
+    #[test]
+    fn compressed_dump_limit_includes_the_footer_and_preserves_old_output() {
+        let (dir, loc) = db();
+        let file = dir.path().join("out.nq.gz");
+        dump(&loc, &[], "out.nq.gz");
+        let encoded = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"old").unwrap();
+        let write = |limit: usize| {
+            run(
+                args(&[
+                    "--loc",
+                    loc.to_str().unwrap(),
+                    "--out",
+                    file.to_str().unwrap(),
+                    "--max-bytes",
+                    &limit.to_string(),
+                ]),
+                StoreOptions::default(),
+            )
+        };
+        assert!(write(encoded.len() - 1).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert!(
+            !std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".sparkles-out-"))
+        );
+        write(encoded.len()).unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), encoded);
     }
 
     #[test]

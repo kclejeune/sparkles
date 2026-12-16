@@ -1119,18 +1119,20 @@ commands and servers record digests too. See [API: Commits](API.md#commits).
 another syntax: TriG, N-Triples, Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF
 Protobuf (`rpb`) or RDF/JSON (`rj`). A compression extension after it, as in
 `dump.ttl.gz`, compresses the output. The dump streams from one snapshot, and Turtle, TriG
-and RDF/XML declare the dataset's prefixes. A triple syntax holds the default graph only,
-so the other graphs are left out with a warning unless `--merge` writes them into the
-default graph. `--graph IRI`, which can be repeated, limits the dump to some graphs, and
-`--graph default` names the default graph. In a triple syntax the graphs it names are
-written as one graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
+and RDF/XML declare the dataset's prefixes. A triple syntax requires one graph or
+`--merge`. Use `--graph default` for the default graph or `--graph IRI` for a named
+graph. Repeating `--graph` selects several graphs. With `--merge` their triples go
+into the default graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
 dump comes from the server's Graph Store endpoint in the syntax asked for. When the
 endpoint cannot give that subset in that syntax, the command reads selected graphs
 from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
 For separate graph requests, the pinned commit must remain readable until the dump
 finishes. Concurrent writes can expire it when history retention is short, and the
 server then returns `410 Gone`. The `--out` file is written to a temporary file in its
-directory and replaces an existing file only when the dump completes.
+directory and replaces an existing file only after compression finishes and the file
+is synchronized and closed. The command checks cancellation again before replacement.
+`--max-bytes` bounds the encoded output, including any compression footer. Standard
+output can contain a partial dump on failure. The diagnostic reports confirmed bytes.
 
 Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
 `--license-policy warn|enforce`. Warn is the default and writes a warning to standard

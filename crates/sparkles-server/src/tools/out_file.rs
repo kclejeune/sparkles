@@ -78,6 +78,11 @@ impl OutFile {
             .with_context(|| format!("opening {}", self.tmp.path().display()))
     }
 
+    /// Borrow the original handle for writers that can finish before publication.
+    pub fn writer(&self) -> &File {
+        self.tmp.as_file()
+    }
+
     /// The destination as it was named.
     pub fn path(&self) -> &Path {
         &self.shown
@@ -85,12 +90,25 @@ impl OutFile {
 
     /// Replace the destination with what was written, durably.
     pub fn commit(self) -> Result<()> {
+        self.commit_checked(|| Ok(()))
+    }
+
+    pub fn commit_checked(self, check: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
+        self.publish(close_file, check)
+    }
+
+    fn publish(
+        self,
+        close: impl FnOnce(File) -> std::io::Result<()>,
+        check: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
         let OutFile { tmp, target, shown } = self;
         let (file, path) = tmp.into_parts();
         file.sync_all()
             .with_context(|| format!("writing {}", shown.display()))?;
         // Keep the cleanup guard, closing the last handle before replacement.
-        drop(file);
+        close(file).with_context(|| format!("closing {}", shown.display()))?;
+        check()?;
         path.persist(&target)
             .map_err(|e| e.error)
             .with_context(|| format!("writing {}", shown.display()))?;
@@ -101,6 +119,17 @@ impl OutFile {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn close_file(file: File) -> std::io::Result<()> {
+    nix::unistd::close(file).map_err(std::io::Error::from)
+}
+
+#[cfg(not(unix))]
+fn close_file(file: File) -> std::io::Result<()> {
+    drop(file);
+    Ok(())
 }
 
 /// The file a write to `path` should replace: an existing path with its links resolved,
@@ -139,6 +168,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "old\n");
         // no temporary file is left behind
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn close_failure_and_cancellation_after_close_discard_the_stage() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("out.nt");
+        std::fs::write(&p, "old").unwrap();
+        for cancel in [false, true] {
+            let out = OutFile::create(&p, []).unwrap();
+            out.writer().write_all(b"new").unwrap();
+            let closed = std::cell::Cell::new(false);
+            let err = out
+                .publish(
+                    |file| {
+                        close_file(file)?;
+                        closed.set(true);
+                        if cancel {
+                            Ok(())
+                        } else {
+                            Err(std::io::ErrorKind::StorageFull.into())
+                        }
+                    },
+                    || {
+                        assert!(closed.get() && cancel);
+                        Err(std::io::Error::other("cancelled"))
+                    },
+                )
+                .unwrap_err();
+            assert!(closed.get());
+            if cancel {
+                assert!(err.to_string().contains("cancelled"));
+            } else {
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::StorageFull
+                );
+            }
+            assert_eq!(std::fs::read(&p).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
