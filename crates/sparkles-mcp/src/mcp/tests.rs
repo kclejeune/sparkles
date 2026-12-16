@@ -173,6 +173,9 @@ mod format;
 #[path = "lint_tests.rs"]
 mod lint;
 
+#[path = "paging_tests.rs"]
+mod paging;
+
 #[path = "phase3_tests.rs"]
 mod phase3;
 
@@ -371,7 +374,8 @@ fn expected_input_schemas() -> Vec<(&'static str, Value)> {
                 "maxBytes": {"type":"integer","minimum":1024,"maximum":1048576,"default":65536},
                 "maxTermChars": {"type":"integer","minimum":16,"maximum":100000,"default":500},
                 "offset": {"type":"integer","minimum":0,"default":0},
-                "exactTotal": {"type":"boolean","default":true,"description":"false: stop after offset+maxRows+1 solutions (faster; total becomes null)"},
+                "cursor": {"type":"string","description":"Continuation of the same ordered query with the same options."},
+                "exactTotal": {"type":"boolean","default":false,"description":"Count the entire SELECT result. Otherwise stop after offset+maxRows+1 solutions and report null if capped."},
                 "timeoutSeconds": to,
                 "aggregateErrors": {"enum":["jena","sparkles","spec"],"description":"How MIN, MAX, AVG and GROUP_CONCAT treat errors such as unbound values: jena makes MIN and MAX over an error unbound, sparkles passes over errors, spec follows the SPARQL text. Default: the dataset's setting."},
                 "atCommit": at, "at": sel}}),
@@ -897,7 +901,7 @@ async fn a04_list_datasets() {
                "compute":{"maxIntermediateRows":crate::state::Limits::default().max_rows,
                           "queryMemoryBytes":2u64 << 30,"maxRowsProduced":null},
                "session":{"maxConcurrent":4,"maxHttpSessions":null,"maxPins":32,
-                          "maxPinsPerDataset":4,"pinIdleSeconds":600}})
+                          "maxPinsPerDataset":4,"maxCursorsPerPin":32,"pinIdleSeconds":600}})
     );
     // modern results carry the server identity
     assert_eq!(r["resultType"], "complete");
@@ -1012,7 +1016,7 @@ async fn stored_queries_are_tools() {
     put(
         "older",
         json!({
-            "query": "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age WHERE { ?p ex:age ?age FILTER(?age >= ?minAge) OPTIONAL { ?p ex:knows ?unused } } ORDER BY ?p",
+            "query": "PREFIX ex: <http://ex.org/>\nSELECT ?p ?age WHERE { ?p ex:age ?age FILTER(?age >= ?minAge) OPTIONAL { ?p ex:knows ?unused } } ORDER BY ?p ?age",
             "description": "People at least minAge years old",
             "parameters": {
                 "minAge": {"type": "integer", "default": 18, "description": "Youngest age"},
@@ -1043,6 +1047,22 @@ async fn stored_queries_are_tools() {
     assert_eq!(props["unused"]["format"], "iri");
     assert!(props["maxRows"].is_object() && props["atCommit"].is_object());
     assert!(t["inputSchema"].get("required").is_none(), "{t}");
+    assert_eq!(props["exactTotal"]["default"], false);
+    assert!(props["cursor"].is_object());
+    let first: Value = serde_json::from_str(
+        &c.text("t__older", json!({"format":"json","maxRows":1}))
+            .await,
+    )
+    .unwrap();
+    let cursor = &first["truncated"]["next"]["cursor"];
+    assert!(cursor.is_string(), "{first}");
+    let (_, err) = c
+        .error(
+            "t__older",
+            json!({"format":"json","maxRows":1,"minAge":20,"cursor":cursor}),
+        )
+        .await;
+    assert_eq!(err["code"], "cursor-mismatch");
     // a call binds the arguments
     let text = c
         .text("t__older", json!({"minAge": 26, "format": "json"}))
@@ -1282,17 +1302,19 @@ async fn a07_truncation_rows() {
     let mut j: Value = serde_json::from_str(&text).unwrap();
     assert!(j["elapsedMs"].is_number());
     j["elapsedMs"] = Value::Null;
+    let cursor = j["truncated"]["next"]["cursor"].take();
+    assert!(cursor.is_string());
     assert_eq!(
         j,
         json!({"dataset":"t","commit":1,"queryType":"SELECT","vars":["p"],"rows":[["ex:alice"]],
-         "total":2,"offset":0,"returned":1,
-         "truncated":{"reason":"maxRows","next":{"offset":1,"atCommit":1}},
+         "total":null,"offset":0,"returned":1,
+         "truncated":{"reason":"maxRows","next":{"cursor":null,"offset":1,"atCommit":1}},
          "termsShortened":0,"prefixes":{"ex":"http://ex.org/"},"elapsedMs":null})
     );
     let j: Value = serde_json::from_str(
         &c.text(
             "sparql_query",
-            json!({"query": q, "maxRows": 1, "format": "json", "offset": 1, "atCommit": 1}),
+            json!({"query": q, "maxRows": 1, "format": "json", "offset": 1, "atCommit": 1, "cursor":cursor}),
         )
         .await,
     )
@@ -1306,12 +1328,10 @@ async fn a07_truncation_rows() {
     let lines: Vec<&str> = t.lines().collect();
     assert_eq!(
         lines[0],
-        "# SELECT · rows 1–1 of 2 (TRUNCATED: maxRows=1) · commit 1"
+        "# SELECT · rows 1–1 of ≥2 (TRUNCATED: maxRows=1) · commit 1"
     );
-    assert_eq!(
-        *lines.last().unwrap(),
-        "# more: call sparql_query with the same query, offset=1, atCommit=1"
-    );
+    assert!(lines.last().unwrap().contains("cursor="));
+    assert!(lines.last().unwrap().ends_with("offset=1, atCommit=1"));
     // an offset past the end
     let j: Value = serde_json::from_str(
         &c.text(
@@ -1336,7 +1356,7 @@ async fn a08_truncation_bytes() {
         &[("t", &[FIXTURE, &extra])],
         McpConfig::default(),
     ));
-    let q = "SELECT ?s ?v WHERE { ?s ex:v ?v }";
+    let q = "SELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY ?s ?v";
     let t = c
         .text(
             "sparql_query",
@@ -1359,10 +1379,13 @@ async fn a08_truncation_bytes() {
     let row_len = rows[0].len() + 1;
     // the next row would not have fitted
     assert!(t.len() + row_len > 2048);
-    assert!(lines.last().unwrap().starts_with(&format!(
-        "# more: call sparql_query with the same query, offset={}, atCommit=2",
-        rows.len()
-    )));
+    assert!(lines.last().unwrap().contains("cursor="));
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .ends_with(&format!("offset={}, atCommit=2", rows.len()))
+    );
     // JSON mode is bounded the same way
     let t = c
         .text(
@@ -1856,7 +1879,7 @@ async fn a11_timeout() {
     let (t, e) = c
         .error(
             "sparql_query",
-            json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "timeoutSeconds": 0.001}),
+            json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "exactTotal": true, "timeoutSeconds": 0.001}),
         )
         .await;
     assert!(t.contains("exceeded the 0.001 s timeout"), "{t}");
@@ -1883,7 +1906,7 @@ async fn a12_memory_budget() {
     let (t, e) = c
         .error(
             "sparql_query",
-            json!({"query": "SELECT * WHERE { ?a ex:v ?x . ?b ex:v ?y }"}),
+            json!({"query": "SELECT * WHERE { ?a ex:v ?x . ?b ex:v ?y }", "exactTotal":true}),
         )
         .await;
     assert_eq!(
@@ -2140,7 +2163,7 @@ async fn a20_cancellation() {
     let mut c = Client::start(server);
     c.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
         "_meta": m(), "name": "sparql_query",
-        "arguments": {"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "timeoutSeconds": 60}}}))
+        "arguments": {"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "exactTotal": true, "timeoutSeconds": 60}}}))
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(slots.available_permits(), 3, "the query is running");

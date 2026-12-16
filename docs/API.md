@@ -13345,7 +13345,7 @@ configured model providers. The common arguments are:
 | `describe_schema` | `section` (`summary`\|`classes`\|`predicates`\|`constraints`\|`profiles`), `graph` (`default`\|`union`\|IRI), `includeBuiltin`, `limit` (1–500; 25 for the summary, 100 for lists), `cursor`, `subjectClasses`, `shapes`, `classes` (IRIs, with `profiles`), `query` (1–2000 characters, with `summary`) | `{dataset, commit, graph, reasoning, section, totals: {triples, classes, predicates}, builtinClassesHidden, ontology?, roots?, classes?: [{iri, label?, instances, declared, superClasses?, superClassExpressions?}], predicates?: [{iri, label?, triples, distinctSubjects, distinctObjects, maxPerSubject, objects: ["iri 120", "xsd:string 98", "rdf:langString@en,de 12", …], domains?, ranges?, vector?, subjectClasses?: ["ex:Person 120", …, "untyped 3"]}], constraints?: [{source, graphs, mode?, threshold?, classes: [{class, closed?, properties: [{path, constraints: "min 1 · max 1 · datatype xsd:string", enforcement}]}]}], next, prefixes}`. The summary lists the largest classes and predicates. With `query`, it ranks every visible entry by words shared with its label or local name before applying the limit, using counts to break ties. `classes` and `predicates` page through all entries in IRI order. `subjectClasses: true` adds the ten classes of each predicate's subjects with the most triples. `constraints` lists the [constraints layer](#constraints-layer), from the write-time SHACL validation or from the sources in `shapes`. `profiles` lists the [class profiles](#class-profiles) of the classes with the most instances, or of those in `classes`: `profiles: [{class, instances, properties: [{predicate, instances, triples, valuesPerInstance: "1..2", objects: {iri?, "xsd:string"?: n, …}, objectClasses?}], incoming}]`, with at most 25 properties and 10 incoming predicates per class. |
 | `diff_schema` | `from` (a commit, or `time:…` / `snapshot:…`), `to` (the head), `graph`, `reasoning`, `limit` (50, at most 500 entries per list), `timeoutSeconds` | `{dataset, from, to, graph, reasoning, counts, report: [Change], classes: {added: [iri], removed: [iri], changed: [{iri, changes: [Change]}]}, predicates: {…}, truncated, prefixes}`: the [schema diff](#schema-diffs) between two readable states. `404` for a commit beyond the head and `410` for one whose history is gone. |
 | `draft_shapes` | `graph`, `language` (`shacl`\|`shex`), `shapesFormat` (`turtle`\|`shaclc`, for SHACL), `support` (1), `classes` (IRIs), `minInstances` (1), `maxIn` (10), `maxCount` (1), `maxInverse` (10), `closed` (false), `timeoutSeconds` (30). `reasoning` defaults to false here. | `{dataset, commit, graph, support, language, totals, shapes: [{class, shape, instances, properties, constraints, excluding: [{path, component, excluded}]}], shapesFormat?, shacl? \| shex?, shapeMap?}`: the [drafted shapes](#drafted-shapes) of the caller's visible graphs, as SHACL in Turtle or SHACLC, or as ShExC with its shape map. `excluding` lists the constraints that reject existing instances. Nothing is installed. |
-| `sparql_query` | `query` (required), `format` (`table`\|`json`), `maxRows` (100), `maxBytes` (65536), `maxTermChars` (500), `offset`, `exactTotal` (true), `timeoutSeconds` (30), `reasoningProfile`, `maxDerived` | One text block: a table or a JSON document (below). No `structuredContent`. `reasoning` also takes the [query-time reasoning](#query-time-reasoning) modes, as the next paragraph explains. |
+| `sparql_query` | `query` (required), `format` (`table`\|`json`), `maxRows` (100), `maxBytes` (65536), `maxTermChars` (500), `offset`, `cursor`, `exactTotal` (false), `timeoutSeconds` (30), `reasoningProfile`, `maxDerived` | One text block: a table or a JSON document (below). No `structuredContent`. `reasoning` also takes the [query-time reasoning](#query-time-reasoning) modes, as the next paragraph explains. |
 | `explain_query` | `query` (required), `includeAlgebra`, `profile`, `notes`, `timeoutSeconds`, `useServerModel`, `reasoningProfile`, `maxDerived` | `{dataset, commit, queryType, estimatedRows, plan, planTruncated?, algebra?, warnings: [{code, message}]}`. `plan` has one line per operator, `<operator> <description> est=<rows> [<columns>]`, indented by depth. With `profile: "run"`, the query runs read-only under `timeoutSeconds` (30 by default), its rows are counted in `rows` without being returned, and a run that a budget stopped is explained from its partial plan with the budget in `error`. With `notes: true`, each line starts with the node id and adds `act=` and `ms=` after a run, and the result adds `nodes`, `notes` and `asks` as `POST /{ds}/sparql/explain` defines them, with `source: "template"`. The tool never calls the server's model providers unless `useServerModel` is `true`, which needs the `serverModels` permission and fails with `server-model-not-allowed` otherwise. Its prose then replaces `asks` and the notes' text with `source: "model"`, and its tokens are charged to the caller. The warnings are `unknown-term` (a constant IRI or literal of a triple pattern that the dataset does not contain), `no-limit` (no top-level LIMIT, and over 10,000 rows estimated), `large-estimate` (an intermediate result over 50M rows) and `service-disabled`. For a caller whose graph grants or triple protections hide data, `unknown-term` looks terms up in the caller's view, so a term that occurs only in hidden data is reported as an absent one is. Such a caller sees no estimates, so `estimatedRows` is `null`, the plan shows `est=?`, there is no `large-estimate`, and `no-limit` applies to every query without a LIMIT. |
 | `describe_resource` | `iri` (required), `direction` (`both`\|`outgoing`\|`incoming`), `maxTriples` (50 per direction, ≤ 500), `lang` (`en`), `mode` (`cbd`\|`scbd`\|`outgoing`) | `{dataset, commit, iri, exists, label?, types, outgoing?, incoming?, description?, prefixes}`. Each side is `{total, predicates: [{p, count}], predicatesTotal, triples: [{p, o, oLabel?}` or `{s, sLabel?, p}], truncated}`. Triples are sampled round-robin by predicate, so a hub's largest predicate does not hide the others. With `mode`, `description` is `{mode, triples: ["s p o"], truncated}`: the resource's [DESCRIBE](#describe) in that mode, at most `maxTriples` triples. |
 | `find_paths` | `source` and `target` (IRIs; at least one), `predicates` (≤ 20 IRIs; default all), `algorithm` (`shortest`\|`allShortest`\|`kShortest`\|`all`), `direction` (`forward`\|`backward`\|`both`), `minLength`, `maxLength`, `k`, `limit` (10, ≤ 100), `maxVisited`, `excludePredicates` (≤ 20 IRIs, not with `predicates`), `maxDegree`, `weight` (an IRI), `defaultWeight`, `graph` (`default` or a named graph IRI), `timeoutSeconds` (30) | `{dataset, commit, algorithm, paths: [{source, target, length, cost, edges: ["s p o"]}], limited, edgesTruncated, prefixes}`: a [path search](#path-search) as `SERVICE path:search` runs it. With one end, the paths to or from every node it connects to, at most `limit`. At most 2000 edges are returned in all. A malformed search is `syntax`, with the `path:search` message. |
@@ -13497,7 +13497,7 @@ queries that would get the same name are both left out. The description is the q
 description, followed by its kind, dataset and version. The input schema has one
 property per parameter, with JSON type `integer`, `number`, `boolean` or `string`, its
 description, default and `enum`, and lists the required ones. It also has `format`,
-`maxRows`, `offset`, `atCommit`, `at` and `timeoutSeconds` from `sparql_query`, unless a
+`maxRows`, `offset`, `cursor`, `exactTotal`, `atCommit`, `at` and `timeoutSeconds` from `sparql_query`, unless a
 parameter has the same name. A call binds its arguments as a run over HTTP does and
 answers like `sparql_query`. A value that does not fit is `bad-argument`, and the
 message names the parameter.
@@ -13525,24 +13525,41 @@ used. Labels come from `rdfs:label`, `skos:prefLabel`, `schema:name`, `foaf:name
 **`sparql_query` tables.**
 
 ```
-# SELECT · rows 1–100 of 12345 (TRUNCATED: maxRows=100) · commit 42
+# SELECT · rows 1–100 of ≥101 (TRUNCATED: maxRows=100) · commit 42
 PREFIX ex: <http://ex.org/>
 ?s	?name
 ex:alice	"Alice"@en
 …
-# more: call sparql_query with the same query, offset=100, atCommit=42
+# more: repeat the same query and options with cursor=…, offset=100, atCommit=42
 ```
 
 The first line has the query type, the rows shown, the total, the truncation reason, the
-commit and `· N terms shortened`. With `exactTotal: false` the total reads `of ≥N`,
-because counting stops after `offset+maxRows+1` solutions. Cells are separated by TAB,
+commit and `· N terms shortened`. A SELECT preview stops at `offset+maxRows+1`
+solutions after the query's own LIMIT and OFFSET. At that boundary the table shows
+`of ≥N` and JSON reports a null total. An exhausted preview gives the exact total.
+Setting `exactTotal` to true counts every solution under the same compute limits.
+Sorting, grouping and graph construction can still require the entire input. Cells are separated by TAB,
 and an unbound variable is an empty cell. CONSTRUCT and DESCRIBE rows are `s p o .`, and
 ASK is `true` or `false`. Rows stop at `maxRows`, or before the row that would take the
 whole text past `maxBytes` bytes. Status lines start with `#`, which no rendered term
 can. `format: "json"` gives `{dataset, commit, queryType, vars, rows: [[term | null]],
 boolean?, total | null, offset, returned, truncated: null | {reason: "maxRows"|"maxBytes",
-next: {offset, atCommit}}, termsShortened, prefixes, elapsedMs}`, also bounded by
-`maxBytes`.
+next: {cursor, offset, atCommit} | null, unavailable?}, termsShortened, prefixes,
+elapsedMs}`, also bounded by `maxBytes`. Metadata alone over that budget gives
+`budget-result-bytes`.
+
+**Continuations.** A deterministic local SELECT with an outer ORDER BY on every
+projected variable can return a cursor. Repeat the same tool, query, bindings and
+options with the cursor, omitting `at`. The cursor supplies the offset and commit.
+Explicit `offset` and `atCommit` must match. Without a cursor, an offset starts an
+independent slice of an ordered result. A cursor reuses the pinned snapshot across
+head changes and verifies the preceding rows on replay, which costs more work on
+later pages. Each pin holds at most `maxCursorsPerPin` cursors, currently 32, for up
+to ten minutes each. Eviction or expiry requires restarting the query.
+
+An unstable result has no next page and reports `unstable-order`. A row that cannot
+fit reports `row-too-large`. Named snapshots, resource reads and stored queries with
+a parameter named `cursor` report `cursor-unavailable` when truncated.
 
 **Query-time reasoning in the query tools.** The `reasoning` argument of `sparql_query`
 and `explain_query` takes `true` or `"materialized"`, `false`, `"demand"` and `"auto"`,
@@ -14107,6 +14124,10 @@ is the equivalent HTTP status:
 | `timeout` | 408 | The call's timeout passed. |
 | `budget-memory`, `budget-rows`, `budget-rows-produced`, `budget-validation-work` | 507 | A query or validation budget was exceeded. |
 | `service-disabled` | 403 | A query uses SERVICE and it is not allowed. |
+| `cursor-mismatch` | 400 | The query, caller, effective options, offset or commit changed since the preceding page. |
+| `cursor-expired` | 410 | The server no longer holds the cursor for this dataset and branch. |
+| `unstable-order` | 400 | A requested page lacks a deterministic outer order or the preceding rows changed on replay. |
+| `cancelled` | 499 | The engine stopped a cancelled call. A cancelled transport request can end without a reply. |
 | `unknown-commit` | 404 / 410 | `atCommit` or `at` names a commit beyond the head, an unknown snapshot or a time before history (404), or a state the server no longer holds and the dataset no longer keeps (410). |
 | `precondition-failed` | 412 | The dataset's head is not the commit of `ifHead`. Nothing was written. |
 | `invalid-facts`, `unknown-predicate`, `unknown-class`, `unknown-entity`, `possible-duplicate`, … | 422 | The checks of `assert_facts` failed (see [Memory writes](#memory-writes)). Nothing was written. |

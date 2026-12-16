@@ -25,7 +25,29 @@ pub const PER_DATASET: usize = 4;
 pub const TOTAL: usize = 32;
 pub const IDLE: Duration = Duration::from_secs(600);
 
+/// Retain only fixed-size continuation metadata under the snapshot's own
+/// lifetime. No rows, queries, bindings or additional snapshot owners survive.
+pub const CURSORS_PER_PIN: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) struct Cursor {
+    pub id: uuid::Uuid,
+    pub offset: usize,
+    pub options: u64,
+    pub prefix: u64,
+}
+
+fn expired() -> ToolError {
+    ToolError::new(
+        "cursor-expired",
+        410,
+        "the continuation expired or was evicted",
+    )
+    .hint("restart the query without cursor, offset or atCommit")
+}
+
 struct Pin {
+    cursors: VecDeque<(Instant, Cursor)>,
     commit: u64,
     snap: Arc<Snapshot>,
     /// Whether `snap` carries pinned historical configuration (when configuration history
@@ -40,6 +62,7 @@ struct Pin {
 #[derive(Default)]
 pub struct Pins {
     inner: Mutex<HashMap<String, VecDeque<Pin>>>,
+    pub(super) hashes: std::hash::RandomState,
     /// test hook: added to the clock
     offset: Mutex<Duration>,
 }
@@ -136,6 +159,57 @@ impl Pins {
         Ok(snap)
     }
 
+    pub(super) fn resume(
+        &self,
+        ds: &Arc<Dataset>,
+        token: &str,
+    ) -> Result<(Arc<Snapshot>, Cursor), ToolError> {
+        let id =
+            uuid::Uuid::parse_str(token).map_err(|_| ToolError::bad_argument("invalid cursor"))?;
+        let now = self.now();
+        let mut inner = self.inner.lock();
+        expire(&mut inner, now);
+        for pin in inner.get_mut(&ds.key()).into_iter().flatten() {
+            if pin.owner.ptr_eq(&Arc::downgrade(ds))
+                && let Some((_, cursor)) = pin.cursors.iter().find(|(issued, cursor)| {
+                    cursor.id == id && now.saturating_duration_since(*issued) < IDLE
+                })
+            {
+                pin.last_used = now;
+                return Ok((pin.snap.clone(), *cursor));
+            }
+        }
+        Err(expired())
+    }
+
+    pub(super) fn remember(
+        &self,
+        ds: &Arc<Dataset>,
+        snap: &Arc<Snapshot>,
+        cursor: Cursor,
+    ) -> Result<(), ToolError> {
+        let now = self.now();
+        let mut inner = self.inner.lock();
+        expire(&mut inner, now);
+        let pin = inner
+            .get_mut(&ds.key())
+            .and_then(|pins| {
+                pins.iter_mut().find(|p| {
+                    p.owner.ptr_eq(&Arc::downgrade(ds))
+                        && p.commit == snap.commit
+                        && p.snap.branch_id == snap.branch_id
+                        && p.snap.historical == snap.historical
+                })
+            })
+            .ok_or_else(expired)?;
+        if pin.cursors.len() >= CURSORS_PER_PIN {
+            pin.cursors.pop_front();
+        }
+        pin.cursors.push_back((now, cursor));
+        pin.last_used = now;
+        Ok(())
+    }
+
     /// Whether commit `c` of `ds` is held (for tests).
     #[cfg(any(test, feature = "failpoints"))]
     pub fn holds(&self, ds: &Arc<Dataset>, c: u64) -> bool {
@@ -166,15 +240,18 @@ fn touch(
     let pins = inner.entry(ds.key()).or_default();
     // pins of an older dataset instance under this name are dead
     pins.retain(|p| p.owner.ptr_eq(&owner));
-    if let Some(p) = pins.iter_mut().find(|p| p.commit == snap.commit) {
+    // Live and historical views of one RDF commit can carry different
+    // configurations. Do not move a cursor between those views.
+    if let Some(p) = pins.iter_mut().find(|p| {
+        p.commit == snap.commit
+            && p.pinned_config == pinned_config
+            && p.snap.historical == snap.historical
+    }) {
         p.last_used = now;
-        // Never downgrade a pinned historical snapshot to an unpinned live snapshot.
-        if pinned_config || !p.pinned_config {
-            p.snap = snap;
-            p.pinned_config = pinned_config;
-        }
+        p.snap = snap;
     } else {
         pins.push_back(Pin {
+            cursors: VecDeque::new(),
             commit: snap.commit,
             snap,
             pinned_config,

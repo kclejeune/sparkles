@@ -1971,7 +1971,7 @@ fn warm_cache_memory_budget_timeout_and_cancellation() {
     )
     .err()
     .unwrap();
-    assert_eq!(cancel_err.code.as_ref(), "internal", "{cancel_err:?}");
+    assert_eq!(cancel_err.code.as_ref(), "cancelled", "{cancel_err:?}");
 
     // 2) Expired deadline on a warm cached ontology returns timeout
     let expired_call = Call {

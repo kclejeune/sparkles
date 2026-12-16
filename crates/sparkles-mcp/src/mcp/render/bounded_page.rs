@@ -400,12 +400,27 @@ fn document<'a>(
         total: page.total.filter(|_| !page.total_is_lower_bound),
         offset: page.offset,
         returned: count,
-        truncated: truncated.map(|reason| Truncated {
-            reason,
-            next: Next {
-                offset: page.offset + count,
-                at_commit: page.commit,
-            },
+        truncated: truncated.map(|reason| {
+            let unavailable = match page.paging {
+                #[cfg(test)]
+                Paging::Legacy => None,
+                _ if count == 0 => Some("row-too-large"),
+                Paging::Unavailable(why) => Some(why),
+                Paging::Cursor(_) => None,
+            };
+            Truncated {
+                reason,
+                unavailable,
+                next: unavailable.is_none().then_some(Next {
+                    cursor: if let Paging::Cursor(id) = page.paging {
+                        Some(id)
+                    } else {
+                        None
+                    },
+                    offset: page.offset + count,
+                    at_commit: page.commit,
+                }),
+            }
         }),
         terms_shortened: shortened,
         prefixes: PrefixMap {
@@ -504,17 +519,16 @@ impl Table<'_> {
                 "\n# more: the next row alone exceeds maxBytes={}; lower maxTermChars or select fewer variables",
                 page.max_bytes
             )?,
-            Some(_) => match page.commit {
-                Some(c) => write!(
+            Some(_) => match page.paging {
+                Paging::Cursor(id) => write!(
                     out,
-                    "\n# more: call sparql_query with the same query, offset={}, atCommit={c}",
+                    "\n# more: repeat the same query and options with cursor={id}, offset={}, atCommit={}",
                     page.offset + self.count,
+                    page.commit.unwrap_or_default()
                 )?,
-                None => write!(
-                    out,
-                    "\n# more: call sparql_query with the same query, offset={}",
-                    page.offset + self.count,
-                )?,
+                Paging::Unavailable(why) => write!(out, "\n# more: unavailable ({why})")?,
+                #[cfg(test)]
+                Paging::Legacy => out.write_str(&trailer(page, self.count, self.truncated))?,
             },
         }
         Ok(())
@@ -549,7 +563,7 @@ pub(in crate::mcp) fn owned_page(
     prefixes: &Prefixes,
     json: bool,
     budget: &NativeBudget,
-) -> Result<CompactPage> {
+) -> Result<(CompactPage, usize)> {
     budget.check()?;
     let first = RefCell::new(None);
     let mut flags = Workspace::new(prefixes.by_ns.len(), budget)?;
@@ -659,7 +673,7 @@ pub(in crate::mcp) fn owned_page(
         count = k;
         truncated = reason;
     }
-    if json {
+    let response = if json {
         let result = budget.json(&document(
             page,
             prefixes,
@@ -685,7 +699,8 @@ pub(in crate::mcp) fn owned_page(
             first: &first,
         });
         finish(budget, &first, result).map(CompactPage::Table)
-    }
+    }?;
+    Ok((response, count))
 }
 
 struct AskTable<'a> {

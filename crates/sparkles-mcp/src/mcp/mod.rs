@@ -665,6 +665,7 @@ impl McpServer {
                 "maxConcurrent": cfg.max_concurrent,
                 "maxHttpSessions": http::conf(&self.state).map(|c| c.max_sessions),
                 "maxPins": pins::TOTAL,
+                "maxCursorsPerPin": pins::CURSORS_PER_PIN,
                 "maxPinsPerDataset": pins::PER_DATASET,
                 "pinIdleSeconds": pins::IDLE.as_secs(),
             }

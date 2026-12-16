@@ -1,4 +1,13 @@
 use super::*;
+
+fn owned_page(
+    page: &QueryPage<'_>,
+    prefixes: &Prefixes,
+    json: bool,
+    budget: &NativeBudget,
+) -> Result<CompactPage> {
+    super::owned_page(page, prefixes, json, budget).map(|(response, _)| response)
+}
 use sparkles::{
     access::Preparation,
     sparql::{self, QueryKind, QueryOptions, pool::QueryPool},
@@ -33,6 +42,7 @@ fn owned_compact_pages_match_legacy_wire_caps_and_zero_width_shape() {
                         for lower in [false, true] {
                             let end = result.len().min(limit);
                             let page = QueryPage {
+                                paging: Paging::Legacy,
                                 dataset: "actual",
                                 commit: Some(9),
                                 query_type: if result.kind == QueryKind::Select {
@@ -113,6 +123,7 @@ fn compact_page_real_refusal_and_final_clone_preserve_original_receiver() {
     );
     let result = sparql::query(store.snapshot(), &query, &QueryOptions::default()).unwrap();
     let page = QueryPage {
+        paging: Paging::Legacy,
         dataset: "physical",
         commit: Some(3),
         query_type: "SELECT",
@@ -194,6 +205,7 @@ fn compact_triple_page_walks_deep_borrowed_terms_on_small_stack() {
             .stack_size(128 << 10)
             .spawn_scoped(scope, || {
                 let page = QueryPage {
+                    paging: Paging::Legacy,
                     dataset: "deep",
                     commit: Some(1),
                     query_type: "CONSTRUCT",
@@ -233,6 +245,7 @@ fn owned_table_fits_exact_max_bytes_and_truncates_one_byte_below() {
     .unwrap();
     let budget = result.output_budget().native_budget().unwrap();
     let make_page = |cap: usize| QueryPage {
+        paging: Paging::Legacy,
         dataset: "actual",
         commit: Some(1),
         query_type: "SELECT",
@@ -281,6 +294,7 @@ fn table_and_json_omit_commit_and_elapsed_ms_when_none() {
     .unwrap();
     let budget = result.output_budget().native_budget().unwrap();
     let page = QueryPage {
+        paging: Paging::Legacy,
         dataset: "ds",
         commit: None,
         query_type: "SELECT",

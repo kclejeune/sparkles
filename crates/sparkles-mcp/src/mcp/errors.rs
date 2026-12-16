@@ -209,7 +209,7 @@ impl ErrorContext<'_> {
             // the managed-graph boundary's codes (`profile-managed-graph`, …)
             Error::Managed(m) => ToolError::new(m.code, m.status(), m.message.clone())
                 .hint("nothing was written: managed graphs change only through their profile's operations"),
-            Error::Cancelled => ToolError::new("internal", 500, "call cancelled: server shutting down"),
+            Error::Cancelled => ToolError::new("cancelled", 499, "call cancelled"),
             e => {
                 tracing::error!(target: "sparkles::mcp::errors", request_id = self.request_id, "MCP tool call failed: {e}");
                 ToolError::internal(self.request_id)

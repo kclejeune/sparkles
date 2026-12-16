@@ -22,6 +22,7 @@ use sparkles::schema::{ClassEntry, GraphSelection, PredicateEntry, SchemaOptions
 use sparkles::sparql::{self, PlanInfo, QueryKind, QueryOptions};
 use sparkles::store::Snapshot;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -566,6 +567,11 @@ pub(super) struct SparqlQueryArgs {
     max_bytes: Option<u64>,
     max_term_chars: Option<u64>,
     offset: Option<u64>,
+    cursor: Option<String>,
+    #[serde(skip)]
+    pub(super) cursor_reserved: bool,
+    #[serde(skip)]
+    pub(super) stored_version: Option<(String, u64)>,
     exact_total: Option<bool>,
     timeout_seconds: Option<f64>,
     reasoning: Option<ReasoningArg>,
@@ -642,6 +648,47 @@ struct ListCommitsArgs {
     dataset: Option<String>,
     limit: Option<u64>,
     before: Option<u64>,
+}
+
+fn cursor_mismatch() -> ToolError {
+    ToolError::new(
+        "cursor-mismatch",
+        400,
+        "the continuation requires the same query, caller, commit, offset and effective options",
+    )
+}
+
+fn unstable_order() -> ToolError {
+    ToolError::new(
+        "unstable-order",
+        400,
+        "paging requires a deterministic SELECT with an outer ORDER BY covering all projected variables",
+    )
+}
+
+/// Verify ties using actual RDF terms, including lexical form, before accepting
+/// a replay. Query-local IDs and shortened cells may alias different terms.
+/// Decode only one previous row at a time under the original query's controls.
+fn hash_rows(
+    result: &sparql::QueryResult,
+    range: std::ops::Range<usize>,
+    hash: &mut impl Hasher,
+) -> Result<(), Error> {
+    for i in range {
+        let row = result.row(i)?;
+        for cell in row.values() {
+            let mut term = cell.as_ref();
+            while let Some(Term::Triple(triple)) = term {
+                1u8.hash(hash);
+                triple.subject.hash(hash);
+                triple.predicate.hash(hash);
+                term = Some(&triple.object);
+            }
+            0u8.hash(hash);
+            term.hash(hash);
+        }
+    }
+    Ok(())
 }
 
 impl Tools<'_> {
@@ -1412,24 +1459,52 @@ impl Tools<'_> {
             cfg.max_bytes as u64,
         )? as usize;
         let max_chars = bounded("maxTermChars", a.max_term_chars, 500, 16, 100_000)? as usize;
-        let offset = bounded("offset", a.offset, 0, 0, u64::MAX >> 1)? as usize;
-        let exact_total = a.exact_total.unwrap_or(true);
+        let exact_total = a.exact_total.unwrap_or(full);
         let format = render.force_format.or(a.format).unwrap_or(Format::Table);
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
+        let revision = ds.dataset.query_config_revision();
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let deadline = self.deadline(timeout);
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
+        let pins = &self.server.shared.pins;
+        let (snap, previous) = if let Some(token) = &a.cursor {
+            let (snap, cursor) = pins.resume(&ds, token)?;
+            if a.at.is_some()
+                || a.at_commit.is_some_and(|c| c != snap.commit)
+                || a.offset.is_some_and(|o| o != cursor.offset as u64)
+            {
+                return Err(cursor_mismatch());
+            }
+            (snap, Some(cursor))
+        } else {
+            (
+                self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?,
+                None,
+            )
+        };
+        let offset = previous.map_or_else(
+            || {
+                usize::try_from(bounded("offset", a.offset, 0, 0, u64::MAX >> 1)?)
+                    .map_err(|_| ToolError::bad_argument("offset is too large"))
+            },
+            |cursor| Ok(cursor.offset),
+        )?;
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
         let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         let t0 = Instant::now();
         // a stored query's lists are part of the parse, so the options carry none
         let mut parsed = self.parse_query_listed(&a.query, &prefix_map, &bindings.lists, &ctx)?;
         let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        // exactTotal=false: stop after offset+maxRows+1 solutions
+        let ordered = super::stored::pageable(&parsed);
+        if !ordered && offset > 0 {
+            return Err(unstable_order());
+        }
+        // A SELECT preview wraps the original query (including its own
+        // LIMIT/OFFSET) and observes at most one extra solution.
+        let preview_end = offset.saturating_add(max_rows).saturating_add(1);
         let capped = !exact_total && matches!(parsed, Query::Select { .. });
         if capped {
             let p = pattern_mut(&mut parsed);
@@ -1442,7 +1517,7 @@ impl Tools<'_> {
             *p = GraphPattern::Slice {
                 inner: Box::new(inner),
                 start: 0,
-                length: Some(offset.saturating_add(max_rows).saturating_add(1)),
+                length: Some(preview_end),
             };
         }
         let mut opts = self
@@ -1456,13 +1531,50 @@ impl Tools<'_> {
             .map_err(|e| ctx.engine(e))?;
         self.apply_demand(
             &ds,
-            mode,
+            mode.clone(),
             a.reasoning_profile.as_deref(),
             a.max_derived,
             &mut opts,
         )?;
         if let Some(m) = a.aggregate_errors {
             opts.aggregate_errors = Some(m);
+        }
+        // The scope includes the principal, branch, endpoint and graph view.
+        // Hash normalized values so spelling out a default is harmless.
+        let options = ordered.then(|| {
+            pins.hashes.hash_one((
+                (
+                    &a.query,
+                    &a.stored_version,
+                    revision,
+                    &opts.service_scope,
+                    &opts.prefixes,
+                    &bindings.initial,
+                    &bindings.lists,
+                ),
+                (
+                    max_rows,
+                    max_bytes,
+                    max_chars,
+                    exact_total,
+                    format == Format::Json,
+                    timeout,
+                ),
+                (
+                    format!("{mode:?}"),
+                    opts.reasoning.as_ref().map(|provider| provider.label()),
+                    a.max_derived,
+                    &opts.default_graph_extra,
+                    opts.union_default_graph.unwrap_or(snap.union_default_graph),
+                    opts.aggregate_errors
+                        .unwrap_or(snap.aggregate_errors)
+                        .as_str(),
+                ),
+                (opts.max_rows, opts.max_rows_produced, opts.max_memory_bytes),
+            ))
+        });
+        if previous.is_some_and(|cursor| Some(cursor.options) != options) {
+            return Err(cursor_mismatch());
         }
         opts.initial_bindings = bindings.initial;
         let request = self
@@ -1519,6 +1631,28 @@ impl Tools<'_> {
                 let len = r.len();
                 let start = offset.min(len);
                 let end = start.saturating_add(max_rows).min(len);
+                let mut prefix = pins.hashes.build_hasher();
+                if let Some(cursor) = previous {
+                    if len <= offset {
+                        return Err(unstable_order());
+                    }
+                    hash_rows(&r, 0..offset, &mut prefix).map_err(|e| ctx.engine(e))?;
+                    if prefix.finish() != cursor.prefix {
+                        return Err(unstable_order());
+                    }
+                }
+                let paging = if !ordered {
+                    render::Paging::Unavailable("unstable-order")
+                } else if a.cursor_reserved
+                    || render.omit_commit
+                    || render.omit_elapsed_ms
+                    || full
+                    || matches!(selector(a.at_commit, a.at.as_ref())?, Some(At::Snapshot(_)))
+                {
+                    render::Paging::Unavailable("cursor-unavailable")
+                } else {
+                    render::Paging::Cursor(uuid::Uuid::new_v4())
+                };
                 let (vars, rows) = if kind == QueryKind::Select {
                     let rows = r.rows_range(start..end).map_err(|e| ctx.engine(e))?;
                     (Some(r.variables()), RowSource::Solutions(rows))
@@ -1526,6 +1660,7 @@ impl Tools<'_> {
                     (None, RowSource::Triples(&r.triples()[start..end]))
                 };
                 let page = QueryPage {
+                    paging,
                     dataset: &ds.name,
                     commit,
                     query_type: query_type(&parsed),
@@ -1533,7 +1668,7 @@ impl Tools<'_> {
                     rows,
                     more_beyond: len > end,
                     total: Some(len),
-                    total_is_lower_bound: capped,
+                    total_is_lower_bound: capped && len == preview_end,
                     offset,
                     max_rows,
                     max_bytes,
@@ -1541,11 +1676,52 @@ impl Tools<'_> {
                     elapsed_ms: elapsed_field,
                     reasoning: derived.as_deref(),
                 };
-                render::owned_page(&page, &prefixes, format == Format::Json, &budget)
-                    .map_err(|e| ctx.engine(e))?
+                let (response, count) =
+                    render::owned_page(&page, &prefixes, format == Format::Json, &budget)
+                        .map_err(|e| ctx.engine(e))?;
+                drop(page);
+                if let render::Paging::Cursor(id) = paging
+                    && count > 0
+                    && start + count < len
+                {
+                    let next = start + count;
+                    hash_rows(
+                        &r,
+                        if previous.is_some() { start } else { 0 }..next,
+                        &mut prefix,
+                    )
+                    .map_err(|e| ctx.engine(e))?;
+                    budget.check().map_err(|e| ctx.engine(e))?;
+                    if ds.dataset.query_config_revision() != revision {
+                        return Err(cursor_mismatch());
+                    }
+                    pins.remember(
+                        &ds,
+                        &snap,
+                        super::pins::Cursor {
+                            id,
+                            offset: next,
+                            prefix: prefix.finish(),
+                            options: options.expect("ordered SELECT"),
+                        },
+                    )?;
+                } else if previous.is_some() && ds.dataset.query_config_revision() != revision {
+                    // A configuration change during execution also invalidates
+                    // a resumed final page, which issues no further cursor.
+                    return Err(cursor_mismatch());
+                }
+                response
             }
         };
         drop(r);
+        budget.check().map_err(|e| ctx.engine(e))?;
+        if rendered.as_str().len() > max_bytes {
+            return Err(ctx.engine(Error::BudgetExceeded(sparkles::error::Budget {
+                kind: sparkles::error::BudgetKind::ResultBytes,
+                limit: max_bytes as u64,
+                requested: rendered.as_str().len() as u64,
+            })));
+        }
         Ok((Outcome::Retained(rendered), whole))
     }
 

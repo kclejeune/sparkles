@@ -789,7 +789,14 @@ async fn tasks() {
         r["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object(),
         "{r}"
     );
-    // a slow call becomes a task
+    // Keep the query waiting until the task is returned, even if the planner
+    // can answer this aggregate before the zero-duration timer is polled.
+    let slots = server
+        .shared
+        .slots
+        .acquire_many(server.cfg().max_concurrent as u32)
+        .await
+        .unwrap();
     let slow = "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:v ?x . ?b ex:v ?y }";
     let r = c
         .request(
@@ -802,6 +809,7 @@ async fn tasks() {
     assert_eq!(res["resultType"], "task", "{r}");
     let id = res["taskId"].as_str().unwrap().to_string();
     assert_eq!(res["status"], "working");
+    drop(slots);
     let task = finished(&mut c, &id).await;
     assert_eq!(task["status"], "completed", "{task}");
     let text = task["result"]["content"][0]["text"].as_str().unwrap();
@@ -813,7 +821,7 @@ async fn tasks() {
             3,
             "tools/call",
             json!({"_meta": m_tasks(), "name": "sparql_query",
-                   "arguments": {"query": slower, "timeoutSeconds": 60}}),
+                   "arguments": {"query": slower, "exactTotal": true, "timeoutSeconds": 60}}),
         )
         .await;
     let id = r["result"]["taskId"].as_str().unwrap().to_string();

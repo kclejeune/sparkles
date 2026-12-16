@@ -996,7 +996,7 @@ async fn server_budgets_cap_mcp_calls() {
     let r = tool(
         &app,
         "sparql_query",
-        json!({"query": "SELECT * WHERE { ?a ex:v ?x . ?b ex:v ?y }"}),
+        json!({"query": "SELECT * WHERE { ?a ex:v ?x . ?b ex:v ?y }", "exactTotal":true}),
         &[],
     )
     .await;

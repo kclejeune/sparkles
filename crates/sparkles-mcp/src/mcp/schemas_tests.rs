@@ -30,7 +30,7 @@ const WHY_EMPTY_OUTPUT_SHA256: &str =
 const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     (
         "list_datasets",
-        "b80a961f857d5dbfdaf83ef9f0f02b9463d9e7243e6c8da4a08234f9f32b551d",
+        "fd64112cfd3e0568b7d4534d4fc2316f74f832a797503a6066faa72352e66f9d",
     ),
     (
         "describe_schema",
@@ -46,7 +46,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "sparql_query",
-        "58a99c5c6b739d72499957764d38cc1304677007ca3a24eabf3d5110e87b5be4",
+        "6ef1bc35e1b8fbb569ec9b96744677603c3997880a23f5469d99f75a65623c91",
     ),
     (
         "explain_query",
@@ -294,7 +294,7 @@ const EXPECTED_WRITE_TOOLS: &[&str] = &[
 
 /// `sparql_query` canonical digest when `allow_service` is false (`open_world: false`).
 const SPARQL_QUERY_NO_SERVICE_SHA256: &str =
-    "2a8d871f4dec390dc93d9d2ea8fdb3ae76402c60b78e410e2d789141916cdc72";
+    "6a2c9dd2bfe08b9a0fbf7714b5da77324eb152f9946bf6dfa708ccc75a17027e";
 
 /// Tools whose schema switches to a read-only variant when `allow_update` is false.
 const NO_UPDATE_OVERRIDES: &[(&str, &str)] = &[

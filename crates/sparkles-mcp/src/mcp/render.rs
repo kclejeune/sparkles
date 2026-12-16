@@ -345,8 +345,17 @@ impl Reason {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Paging {
+    Cursor(uuid::Uuid),
+    Unavailable(&'static str),
+    #[cfg(test)]
+    Legacy,
+}
+
 /// What a `sparql_query` call renders.
 pub struct QueryPage<'a> {
+    pub paging: Paging,
     pub dataset: &'a str,
     /// Commit sequence (`None` when omitted for restricted stored-query resource reads).
     pub commit: Option<u64>,
@@ -631,6 +640,8 @@ pub fn ask_table(commit: Option<u64>, boolean: bool, reasoning: Option<&str>) ->
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Next {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<uuid::Uuid>,
     offset: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     at_commit: Option<u64>,
@@ -639,7 +650,9 @@ struct Next {
 #[derive(Serialize)]
 struct Truncated {
     reason: Reason,
-    next: Next,
+    next: Option<Next>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -711,10 +724,12 @@ pub fn json(page: &QueryPage, prefixes: &Prefixes) -> String {
             returned: k,
             truncated: truncated.map(|reason| Truncated {
                 reason,
-                next: Next {
+                unavailable: None,
+                next: Some(Next {
+                    cursor: None,
                     offset: page.offset + k,
                     at_commit: page.commit,
-                },
+                }),
             }),
             terms_shortened: shortened,
             prefixes: prefix_map(prefixes, &used),
