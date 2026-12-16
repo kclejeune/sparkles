@@ -33,10 +33,6 @@ pub(super) struct Request {
     pub uri: Uri,
     pub guard: CancelOnDrop,
     pub limit: Option<u64>,
-    pub format: SolutionsFormat,
-    pub thrift: bool,
-    pub rdf_format: OutFormat,
-    pub native_graph: bool,
     /// the declared and runtime prefixes, for graph results (spec C20 §5)
     pub prefixes: std::collections::BTreeMap<String, String>,
     /// the I/O profile of the request (`profile=io`)
@@ -88,10 +84,7 @@ pub(super) struct Serve {
     pub uri: Uri,
     pub guard: CancelOnDrop,
     pub limit: Option<u64>,
-    pub format: SolutionsFormat,
-    pub thrift: bool,
-    pub rdf_format: OutFormat,
-    pub native_graph: bool,
+    fmt: ResolvedFormat,
     pub prefixes: std::collections::BTreeMap<String, String>,
     pub io: Option<Arc<sparkles::ioacct::Profile>>,
     pub timeout: Option<std::time::Duration>,
@@ -103,51 +96,21 @@ pub(super) struct Serve {
     pub quick: Option<(u64, Instant)>,
 }
 
+#[derive(Clone, Copy)]
 struct ResolvedFormat {
     kind: QueryKind,
-    graph: bool,
-    solutions_format: results::Format,
+    writer: results::Format,
     content_type: &'static str,
     sparkles_error_plan: bool,
 }
 
 impl ResolvedFormat {
-    fn resolve(
-        kind: QueryKind,
-        format: SolutionsFormat,
-        thrift: bool,
-        rdf_format: OutFormat,
-        native_graph: bool,
-    ) -> Self {
-        let graph = matches!(kind, QueryKind::Construct | QueryKind::Describe);
-        // SPARQL Results Thrift holds SELECT results; ASK and the Sparkles document keep
-        // the negotiated format.
-        let thrift = thrift && kind == QueryKind::Select;
-        let solutions_format = if thrift {
-            results::Format::ResultsThrift
-        } else {
-            results::Format::Solutions(format)
-        };
-        let content_type = if thrift {
-            jena_formats::RESULTS_THRIFT
-        } else if graph && native_graph {
-            SolutionsFormat::Sparkles.media_type()
-        } else if graph {
-            rdf_format.media_type()
-        } else {
-            format.media_type()
-        };
-        let sparkles_error_plan = if graph {
-            native_graph
-        } else {
-            !thrift && format == SolutionsFormat::Sparkles
-        };
+    fn new(kind: QueryKind, writer: results::Format) -> Self {
         Self {
             kind,
-            graph,
-            solutions_format,
-            content_type,
-            sparkles_error_plan,
+            writer,
+            content_type: writer.media_type(),
+            sparkles_error_plan: writer == results::Format::Solutions(SolutionsFormat::Sparkles),
         }
     }
 }
@@ -218,9 +181,6 @@ fn write_cursor_execution(
     seq: u64,
     dataset_id: &str,
     io: Option<&sparkles::ioacct::Profile>,
-    format: SolutionsFormat,
-    rdf_format: OutFormat,
-    native_graph: bool,
     send: Option<usize>,
     prefix_map: &std::collections::BTreeMap<String, String>,
     prefixes: &[(String, String)],
@@ -241,10 +201,7 @@ fn write_cursor_execution(
             let written = serialize_result(
                 result.result(),
                 writer,
-                fmt.sparkles_error_plan,
-                fmt.graph,
-                fmt.solutions_format,
-                rdf_format,
+                fmt.writer,
                 send,
                 prefix_map,
                 seq,
@@ -260,7 +217,7 @@ fn write_cursor_execution(
             let options = results::WriteOptions {
                 send,
                 metadata,
-                ..results::WriteOptions::new(fmt.solutions_format, &sent)
+                ..results::WriteOptions::new(fmt.writer, &sent)
             };
             let written = results::write(results::Source::Select(cursor), options, &mut *writer);
             *sent_slot.lock() = Some(sent.get());
@@ -268,27 +225,25 @@ fn write_cursor_execution(
         }
         QueryExecution::Graph(cursor) => {
             let sent = results::RowCount::with_ledger(writer.get_ref().ledger());
-            let graph_format = if native_graph {
-                results::Format::Solutions(SolutionsFormat::Sparkles)
-            } else {
-                rdf_format.format()
-            };
             // Only native graph documents can mark a truncated result.
             let options = results::WriteOptions {
-                send: send.filter(|_| native_graph),
+                send: send.filter(|_| fmt.sparkles_error_plan),
                 prefixes,
                 metadata,
-                ..results::WriteOptions::new(graph_format, &sent)
+                ..results::WriteOptions::new(fmt.writer, &sent)
             };
             let written = results::write(results::Source::Graph(cursor), options, &mut *writer);
             *sent_slot.lock() = Some(sent.get());
             written.map(|_| ())
         }
-        QueryExecution::Ask(result) if format == SolutionsFormat::Sparkles => {
-            results::write_native_json(result.result(), &mut *writer, send, metadata)
-        }
         QueryExecution::Ask(result) => {
-            results::write_solutions(result.result(), format, &mut *writer, send)
+            let rows = results::RowCount::new();
+            let options = results::WriteOptions {
+                send,
+                metadata,
+                ..results::WriteOptions::new(fmt.writer, &rows)
+            };
+            results::write(results::Source::Result(result.result()), options, writer).map(drop)
         }
     }
     .map_err(|e| writer.classify(e));
@@ -519,10 +474,6 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
         uri,
         guard,
         limit,
-        format,
-        thrift,
-        rdf_format,
-        native_graph,
         prefixes: prefix_map,
         io,
     } = request;
@@ -578,8 +529,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
             crate::router_tests::reasoning::change_on_read(&open_ds, true);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
-            formats.check(kind)?;
-            let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
+            let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
             let control = stream::StreamControl::new(
                 cursor.cancellation_token(),
                 cursor.deadline(),
@@ -600,7 +550,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                     derived,
                     warning,
                     algorithmic,
-                    fmt: ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph),
+                    fmt,
                     t0,
                     quick_began,
                 },
@@ -620,9 +570,6 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) ->
                 state.seq,
                 &dataset_id,
                 io.as_deref(),
-                format,
-                rdf_format,
-                native_graph,
                 send,
                 &prefix_map,
                 &prefixes,
@@ -687,9 +634,9 @@ pub(super) async fn run_auto_pool(
         guard,
         limit,
         format,
-        thrift,
-        rdf_format,
-        native_graph,
+        thrift: _,
+        rdf_format: _,
+        native_graph: _,
         prefixes: prefix_map,
         io,
         quick_key,
@@ -752,9 +699,7 @@ pub(super) async fn run_auto_pool(
                     let warning = cursor.read_warning();
                     let algorithmic = cursor.uses_algorithms();
                     let kind = cursor.kind();
-                    formats.check(kind)?;
-                    let fmt =
-                        ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
+                    let fmt = ResolvedFormat::new(kind, formats.check(kind)?);
                     let control = stream::StreamControl::new(
                         cursor.cancellation_token(),
                         cursor.deadline(),
@@ -775,13 +720,7 @@ pub(super) async fn run_auto_pool(
                             derived,
                             warning,
                             algorithmic,
-                            fmt: ResolvedFormat::resolve(
-                                kind,
-                                format,
-                                thrift,
-                                rdf_format,
-                                native_graph,
-                            ),
+                            fmt,
                             t0,
                             quick_began: t,
                         },
@@ -804,9 +743,6 @@ pub(super) async fn run_auto_pool(
                 state.seq,
                 &dataset_id,
                 io.as_deref(),
-                format,
-                rdf_format,
-                native_graph,
                 send,
                 &prefix_map,
                 &prefixes,
@@ -1012,12 +948,20 @@ async fn run_in_place_mode(
         let warning = execution.read_warning();
         let algorithmic = execution.uses_algorithms();
         let kind = execution.kind();
-        if let Some(formats) = formats
-            && let Err(e) = formats.check(kind)
-        {
-            return InPlaceWork::OpenErr(e);
-        }
-        let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
+        let selected = match formats {
+            Some(formats) => match formats.check(kind) {
+                Ok(writer) => writer,
+                Err(e) => return InPlaceWork::OpenErr(e),
+            },
+            // The direct execution test harness supplies writers without HTTP headers.
+            None => match kind {
+                QueryKind::Select if thrift => results::Format::ResultsThrift,
+                QueryKind::Select | QueryKind::Ask => results::Format::Solutions(format),
+                _ if native_graph => results::Format::Solutions(SolutionsFormat::Sparkles),
+                _ => rdf_format.format(),
+            },
+        };
+        let fmt = ResolvedFormat::new(kind, selected);
         let control = stream::StreamControl::new(
             execution.cancellation_token(),
             execution.deadline(),
@@ -1047,12 +991,16 @@ async fn run_in_place_mode(
                     dataset_id: &dataset_id,
                     io: run_io.as_deref(),
                 });
-                let written = if format == SolutionsFormat::Sparkles {
-                    results::write_native_json(result.result(), &mut w, send, metadata)
-                } else {
-                    results::write_solutions(result.result(), format, &mut w, send)
-                }
-                .map_err(|e| control.classify(w.classify(e)));
+                let rows = results::RowCount::new();
+                let options = results::WriteOptions {
+                    send,
+                    metadata,
+                    ..results::WriteOptions::new(meta.fmt.writer, &rows)
+                };
+                let written =
+                    results::write(results::Source::Result(result.result()), options, &mut w)
+                        .map(drop)
+                        .map_err(|e| control.classify(w.classify(e)));
                 let exec_stats = QueryExecution::Ask(result);
                 if w.get_ref().deferred() {
                     return InPlaceWork::CursorFallback {
@@ -1103,14 +1051,16 @@ async fn run_in_place_mode(
                 let sw = stream::SwitchWriter::new_in_place_cursor(threshold, control.clone());
                 let ledger = sw.ledger();
                 let mut w_slot = Some(LimitedWriter::new(sw, limit, None));
-                let metadata =
-                    (format == SolutionsFormat::Sparkles).then(|| OwnedNativeJsonMetadata {
+                let metadata = meta
+                    .fmt
+                    .sparkles_error_plan
+                    .then(|| OwnedNativeJsonMetadata {
                         commit: seq,
                         dataset_id,
                         io: run_io,
                     });
                 let opts = CursorWriteOptions {
-                    format: meta.fmt.solutions_format,
+                    format: meta.fmt.writer,
                     send,
                     prefixes: Vec::new(),
                     metadata,
@@ -1183,11 +1133,7 @@ async fn run_in_place_mode(
                 let sw = stream::SwitchWriter::new_in_place_cursor(threshold, control.clone());
                 let ledger = sw.ledger();
                 let mut w_slot = Some(LimitedWriter::new(sw, limit, None));
-                let graph_format = if native_graph {
-                    results::Format::Solutions(SolutionsFormat::Sparkles)
-                } else {
-                    rdf_format.format()
-                };
+                let native_graph = meta.fmt.sparkles_error_plan;
                 let metadata = native_graph.then(|| OwnedNativeJsonMetadata {
                     commit: seq,
                     dataset_id,
@@ -1195,7 +1141,7 @@ async fn run_in_place_mode(
                 });
                 let prefixes = run_prefixes.into_iter().collect::<Vec<(String, String)>>();
                 let opts = CursorWriteOptions {
-                    format: graph_format,
+                    format: meta.fmt.writer,
                     send: send.filter(|_| native_graph),
                     prefixes,
                     metadata,
@@ -1494,10 +1440,7 @@ async fn run_in_place_mode(
                     uri: uri.clone(),
                     guard,
                     limit,
-                    format,
-                    thrift,
-                    rdf_format,
-                    native_graph,
+                    fmt: meta.fmt,
                     prefixes: prefix_map,
                     io,
                     timeout,
@@ -1538,10 +1481,7 @@ pub(super) async fn serve(
         uri,
         guard,
         limit,
-        format,
-        thrift,
-        rdf_format,
-        native_graph,
+        fmt,
         prefixes: prefix_map,
         io,
         timeout,
@@ -1554,8 +1494,7 @@ pub(super) async fn serve(
     let warning = cursor.read_warning();
     let algorithmic = cursor.uses_algorithms();
     let kind = cursor.kind();
-    let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
-    let write_fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
+    let write_fmt = fmt;
     let prefixes = prefix_map
         .iter()
         .map(|(a, b)| (a.clone(), b.clone()))
@@ -1599,9 +1538,6 @@ pub(super) async fn serve(
                 seq,
                 &dataset_id,
                 io.as_deref(),
-                format,
-                rdf_format,
-                native_graph,
                 send,
                 &prefix_map,
                 &prefixes,

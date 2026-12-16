@@ -299,6 +299,14 @@ test('repository backup handles round trip independent restored identity', async
     const repo = t.resource(
       await Repository.open({ name: 'test', type: 'fs', path: join(path, 'repo') }),
     );
+    const archive = await ds.backup(join(path, 'archives'));
+    assert.match(archive, /\.nq\.(zst|gz)$/);
+    const imported = t.resource(Dataset.memory());
+    await imported.load({ path: archive });
+    assert.equal(await imported.count(), 1n);
+    assert.deepEqual(await ds.backups(repo).list(), []);
+    assert.throws(() => ds.backups(archive), InvalidInputError);
+    assert.throws(() => ds.backup(repo), InvalidInputError);
     const b = await ds.backups(repo).create('copy');
     assert.equal(b.dataset.id, ds.id);
     assert.equal((await ds.backups(repo).list()).length, 1);

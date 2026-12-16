@@ -111,7 +111,7 @@ test(
     const link = join(dir, 'alias.nt');
     await symlink(path, link);
     await chmod(path, 0o640);
-    assert.equal(await ds.dumpToFile(link), 1n);
+    assert.equal(await ds.dumpToFile(link, { fromGraph: factory.defaultGraph() }), 1n);
     assert.ok((await lstat(link)).isSymbolicLink());
     assert.equal((await stat(path)).mode & 0o777, 0o640);
     assert.equal((await readFile(path, 'utf8')).trim(), '<urn:a> <urn:p> <urn:o> .');
@@ -263,4 +263,32 @@ test('a dump interrupted between pulls reports the emitted prefix', async (t) =>
     assert.equal(error.cause, reason);
     return true;
   });
+});
+
+test('triple dumps require scope before any bytes are published and binary dumps require a byte sink', async (t) => {
+  const { dir, ds, path } = await fixture(t);
+  for (const format of ['nt', 'ttl', 'rdf/json']) {
+    await assert.rejects(ds.dumpToString({ format }), InvalidInputError);
+    await assert.rejects(ds.dumpToFile(path, { format }), InvalidInputError);
+    assert.equal(await readFile(path, 'utf8'), 'old');
+  }
+  await assert.rejects(ds.dumpToFile(join(dir, 'new.ttl.gz')), InvalidInputError);
+  assert.deepEqual(await readdir(dir), ['out.nq.gz']);
+  for (const options of [
+    { format: 'thrift' },
+    { format: 'rpb' },
+    { format: 'application/rdf+protobuf' },
+    { compression: 'gzip' },
+  ]) {
+    await assert.rejects(ds.dumpToString(options), InvalidInputError);
+    assert.ok((await new Response(ds.dump(options)).arrayBuffer()).byteLength > 0);
+  }
+  assert.equal(
+    (await ds.dumpToString({ format: 'nt', fromGraph: factory.defaultGraph() })).trim(),
+    '<urn:a> <urn:p> <urn:o> .',
+  );
+  assert.equal(
+    (await ds.dumpToString({ format: 'nt', fromGraph: factory.namedNode('urn:g') })).trim(),
+    '<urn:b> <urn:p> <urn:o> .',
+  );
 });

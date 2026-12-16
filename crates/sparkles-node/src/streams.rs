@@ -4,6 +4,7 @@ use napi::{
     bindgen_prelude::{Buffer, FromNapiValue, PromiseRaw, TypeName, ValidateNapiValue},
 };
 use oxrdfio::RdfParser;
+use sparkles::sparql::{QueryExecution, results};
 use std::io::{Read, Write};
 use tokio::sync::{mpsc, oneshot};
 
@@ -12,8 +13,65 @@ mod dump_file;
 const CHUNK: usize = 64 << 10;
 enum StreamResult {
     Eager(Box<QueryResult>),
-    Streaming(sparkles::sparql::QueryExecution),
+    Streaming(QueryExecution),
 }
+impl StreamResult {
+    fn kind(&self) -> QueryKind {
+        match self {
+            Self::Eager(result) => result.kind,
+            Self::Streaming(execution) => execution.kind(),
+        }
+    }
+
+    fn source(&mut self) -> results::Source<'_> {
+        match self {
+            Self::Eager(result) => results::Source::Result(result),
+            Self::Streaming(execution) => match execution {
+                QueryExecution::Eager(r) => results::Source::Result(r.result()),
+                QueryExecution::Ask(r) => results::Source::Result(r.result()),
+                QueryExecution::Select(c) => results::Source::Select(c),
+                QueryExecution::Graph(c) => results::Source::Graph(c),
+            },
+        }
+    }
+}
+
+fn query_format(options: &Value, kind: QueryKind) -> napi::Result<results::Format> {
+    let string = |key: &str| match &options[key] {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.trim())),
+        _ => Err(invalid(format!("{key} must be a string"))),
+    };
+    let accept = string("accept")?;
+    // The Node API also accepts the historical single short name in accept.
+    // A media range (including a single q=0) must always go through ranking.
+    let name = string("format")?.or_else(|| {
+        accept.filter(|s| {
+            !s.contains([',', ';']) && (!s.contains('/') || s.eq_ignore_ascii_case("rdf/json"))
+        })
+    });
+    results::ResultFormats::new(name, accept)
+        .for_kind(kind)
+        .ok_or_else(|| invalid("no acceptable result format for this query form"))
+}
+
+fn dump_graph(
+    options: &Value,
+    format: sparkles::io::RdfSyntax,
+) -> sparkles::Result<Option<oxrdf::GraphName>> {
+    match options.get("fromGraph") {
+        Some(Value::Null) => Ok(Some(oxrdf::GraphName::DefaultGraph)),
+        Some(Value::String(iri)) => oxrdf::NamedNode::new(iri.as_str())
+            .map(|node| Some(node.into()))
+            .map_err(|e| EngineError::invalid(e.to_string())),
+        Some(_) => Err(EngineError::invalid("expected a named or default graph")),
+        None if format.supports_datasets() => Ok(None),
+        None => Err(EngineError::invalid(
+            "a triple syntax requires an explicit fromGraph",
+        )),
+    }
+}
+
 /// The W3C syntax named by `format`, for the places that read no other (SHACL shapes).
 #[cfg(feature = "shacl")]
 pub(crate) fn format(v: &Value) -> sparkles::Result<sparkles::io::RdfFormat> {
@@ -382,8 +440,11 @@ impl ReaderSlot {
         }
     }
 }
+// Only the producer's successful final flush means EOF. Dropping the channel
+// without a terminal message must never turn a partial document into success.
+type Chunk = sparkles::Result<Option<Vec<u8>>>;
 struct Sink {
-    sender: mpsc::Sender<sparkles::Result<Vec<u8>>>,
+    sender: mpsc::Sender<Chunk>,
     buffer: Vec<u8>,
     reader: Option<ReaderSlot>,
     /// the deadline pause of the query written to this sink, which a wait for JavaScript
@@ -391,7 +452,7 @@ struct Sink {
     pause: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl Sink {
-    fn new(sender: mpsc::Sender<sparkles::Result<Vec<u8>>>, reader: Option<ReaderSlot>) -> Self {
+    fn new(sender: mpsc::Sender<Chunk>, reader: Option<ReaderSlot>) -> Self {
         Sink {
             sender,
             buffer: Vec::with_capacity(CHUNK),
@@ -405,7 +466,7 @@ impl Sink {
         }
         let closed = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed");
         let bytes = std::mem::replace(&mut self.buffer, Vec::with_capacity(CHUNK));
-        let bytes = match self.sender.try_send(Ok(bytes)) {
+        let bytes = match self.sender.try_send(Ok(Some(bytes))) {
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
             Err(mpsc::error::TrySendError::Full(bytes)) => bytes,
@@ -422,14 +483,17 @@ impl Sink {
             (Ok(()), Some(reader)) => reader.reacquire(),
             _ => Ok(()),
         };
+        self.pause_since(waited);
+        sent?;
+        reacquired
+    }
+    fn pause_since(&self, waited: Instant) {
         if let Some(pause) = &self.pause {
             let ns = waited.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             let _ = pause.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(ns))
             });
         }
-        sent?;
-        reacquired
     }
 }
 impl Write for Sink {
@@ -449,18 +513,36 @@ impl Write for Sink {
         self.flush_chunk()
     }
 }
+// Opening a query determines its form and content type. An unread stream
+// holds its snapshot, but takes no reader permit until its first pull.
+struct PendingQuery {
+    options: Value,
+    write: Box<dyn FnOnce(ReaderPermit) + Send>,
+}
 #[napi]
 pub struct NativeByteStream {
-    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<sparkles::Result<Vec<u8>>>>>,
+    pending: Mutex<Option<PendingQuery>>,
+    receiver: Arc<tokio::sync::Mutex<mpsc::Receiver<Chunk>>>,
+    content_type: &'static str,
     flag: Arc<AtomicBool>,
 }
 #[napi]
 impl NativeByteStream {
+    #[napi(getter)]
+    pub fn content_type(&self) -> String {
+        self.content_type.to_owned()
+    }
+
     #[napi]
     pub fn next<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Option<Buffer>>> {
         let receiver = self.receiver.clone();
         let flag = self.flag.clone();
+        let pending = self.pending.lock().take();
         env.spawn_future(async move {
+            if let Some(query) = pending {
+                let permit = query_permit(&query.options, &flag).await?;
+                napi::bindgen_prelude::spawn_blocking(move || (query.write)(permit));
+            }
             let mut receiver = receiver.lock().await;
             loop {
                 if flag.load(Ordering::Relaxed) {
@@ -470,7 +552,10 @@ impl NativeByteStream {
                 if let Ok(value) =
                     tokio::time::timeout(Duration::from_millis(10), receiver.recv()).await
                 {
-                    return value.transpose().map(|v| v.map(Buffer::from)).map_err(err);
+                    return value
+                        .ok_or_else(|| internal("stream producer stopped before completion"))?
+                        .map(|v| v.map(Buffer::from))
+                        .map_err(err);
                 }
             }
         })
@@ -478,6 +563,7 @@ impl NativeByteStream {
     #[napi]
     pub fn close(&self) {
         self.flag.store(true, Ordering::Relaxed);
+        self.pending.lock().take();
         if let Ok(mut receiver) = self.receiver.try_lock() {
             receiver.close();
         }
@@ -710,25 +796,27 @@ impl NativeDataset {
     ) -> napi::Result<NativeByteStream> {
         let shared = self.get(false)?;
         let v = parse(&options)?;
+        let fmt = syntax(&v).map_err(err)?;
+        let compression = codec(&v).map_err(err)?;
+        use sparkles::jena_formats::JenaFormat;
+        if v["textOnly"] == true
+            && (compression != sparkles::codec::Codec::None
+                || matches!(fmt.jena(), Some(JenaFormat::Thrift | JenaFormat::Protobuf)))
+        {
+            return Err(invalid("dumpToString requires uncompressed text output"));
+        }
+        let graph = dump_graph(&v, fmt).map_err(err)?;
         let flag = cancel.flag.clone();
         let workerflag = flag.clone();
         let (sender, receiver) = mpsc::channel(2);
         // The dump runs on the runtime's blocking pool, which bounds and reuses threads.
         napi::bindgen_prelude::spawn_blocking(move || {
-            let errors = sender.clone();
+            let completion = sender.clone();
             let result = (|| {
                 let sink = Sink::new(sender, None);
-                let mut writer = codec(&v)?.writer(sink, None, 1)?;
-                let fmt = syntax(&v)?;
-                if let Some(graph) = v["fromGraph"].as_str() {
-                    shared.ds.dump_graph(
-                        oxrdf::NamedNode::new(graph)
-                            .map_err(|e| EngineError::invalid(e.to_string()))?
-                            .as_ref()
-                            .into(),
-                        &mut writer,
-                        fmt,
-                    )?;
+                let mut writer = compression.writer(sink, None, 1)?;
+                if let Some(graph) = graph {
+                    shared.ds.dump_graph(graph.as_ref(), &mut writer, fmt)?;
                 } else {
                     shared.ds.dump(&mut writer, fmt)?;
                 }
@@ -738,11 +826,11 @@ impl NativeDataset {
                 writer.finish()?;
                 Ok(())
             })();
-            if let Err(e) = result {
-                let _ = errors.blocking_send(Err(e));
-            }
+            let _ = completion.blocking_send(result.map(|()| None));
         });
         Ok(NativeByteStream {
+            pending: Mutex::new(None),
+            content_type: fmt.media_type(),
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             flag,
         })
@@ -774,7 +862,7 @@ impl NativeDataset {
         let mode = execution(&v, false)?;
         let flag = cancel.flag.clone();
         let stream_permit = query_permit(&v, &flag).await?;
-        let result = blocking({
+        let mut result = blocking({
             let shared = shared.clone();
             let flag = flag.clone();
             let v = v.clone();
@@ -786,104 +874,43 @@ impl NativeDataset {
             }
         })
         .await?;
+        drop(stream_permit);
+        let fmt = query_format(&v, result.kind())?;
         let (sender, receiver) = mpsc::channel(2);
         let workerflag = flag.clone();
-        let slot = ReaderSlot {
-            permit: Some(stream_permit),
-            flag: flag.clone(),
-        };
-        napi::bindgen_prelude::spawn_blocking(move || {
-            let errors = sender.clone();
+        let opened = Instant::now();
+        let write = Box::new(move |permit| {
+            let slot = ReaderSlot {
+                permit: Some(permit),
+                flag: workerflag.clone(),
+            };
+            let completion = sender.clone();
             let result = (|| {
                 let mut sink = Sink::new(sender, Some(slot));
-                let accept = v["accept"]
-                    .as_str()
-                    .unwrap_or("application/sparql-results+json");
-                match result {
-                    StreamResult::Streaming(mut execution) => {
-                        use sparkles::sparql::{QueryExecution, results};
-                        sink.pause = Some(execution.deadline_pause());
-                        match &mut execution {
-                            QueryExecution::Eager(result) => {
-                                let result = result.result();
-                                if matches!(result.kind, QueryKind::Select | QueryKind::Ask) {
-                                    let fmt = results::SolutionsFormat::from_name(accept)
-                                        .ok_or_else(|| {
-                                            EngineError::invalid("invalid result format")
-                                        })?;
-                                    results::write_solutions(result, fmt, &mut sink, None)?;
-                                } else {
-                                    let fmt =
-                                        results::rdf_format_from_name(accept).ok_or_else(|| {
-                                            EngineError::invalid("invalid RDF result format")
-                                        })?;
-                                    results::write_graph(
-                                        result,
-                                        fmt,
-                                        &shared.ds.prefixes(),
-                                        &mut sink,
-                                    )?;
-                                }
-                            }
-                            QueryExecution::Select(cursor) => {
-                                let fmt = results::SolutionsFormat::from_name(accept)
-                                    .ok_or_else(|| EngineError::invalid("invalid result format"))?;
-                                results::write_cursor_solutions(cursor, fmt, &mut sink, None)?;
-                            }
-                            QueryExecution::Ask(result) => {
-                                let fmt = results::SolutionsFormat::from_name(accept)
-                                    .ok_or_else(|| EngineError::invalid("invalid result format"))?;
-                                results::write_solutions(result.result(), fmt, &mut sink, None)?;
-                            }
-                            QueryExecution::Graph(cursor)
-                                if accept == results::SolutionsFormat::Sparkles.media_type() =>
-                            {
-                                results::write_cursor_graph_native_json(
-                                    cursor, &mut sink, None, None,
-                                )?;
-                            }
-                            QueryExecution::Graph(cursor) => {
-                                let fmt =
-                                    results::rdf_format_from_name(accept).ok_or_else(|| {
-                                        EngineError::invalid("invalid RDF result format")
-                                    })?;
-                                let prefixes = shared.ds.prefixes().into_iter().collect::<Vec<_>>();
-                                sparkles::sparql::cursor::graph::write_cursor_graph(
-                                    cursor, fmt, &mut sink, None, &prefixes,
-                                )?;
-                            }
-                        }
-                    }
-                    StreamResult::Eager(result) => {
-                        if result.kind == QueryKind::Select || result.kind == QueryKind::Ask {
-                            let fmt = sparkles::sparql::results::SolutionsFormat::from_name(accept)
-                                .ok_or_else(|| EngineError::invalid("invalid result format"))?;
-                            sparkles::sparql::results::write_solutions(
-                                &result, fmt, &mut sink, None,
-                            )?;
-                        } else {
-                            let fmt = sparkles::sparql::results::rdf_format_from_name(accept)
-                                .ok_or_else(|| EngineError::invalid("invalid RDF result format"))?;
-                            sparkles::sparql::results::write_graph(
-                                &result,
-                                fmt,
-                                &shared.ds.prefixes(),
-                                &mut sink,
-                            )?;
-                        }
-                    }
+                if let StreamResult::Streaming(execution) = &result {
+                    sink.pause = Some(execution.deadline_pause());
+                    sink.pause_since(opened);
                 }
+                let prefixes = if matches!(fmt, results::Format::Rdf(_)) {
+                    shared.ds.prefixes().into_iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let rows = results::RowCount::new();
+                let mut options = results::WriteOptions::new(fmt, &rows);
+                options.prefixes = &prefixes;
+                results::write(result.source(), options, &mut sink)?;
                 if workerflag.load(Ordering::Relaxed) {
                     return Err(EngineError::Cancelled);
                 }
                 sink.flush()?;
                 Ok(())
             })();
-            if let Err(e) = result {
-                let _ = errors.blocking_send(Err(e));
-            }
+            let _ = completion.blocking_send(result.map(|()| None));
         });
         Ok(NativeByteStream {
+            pending: Mutex::new(Some(PendingQuery { options: v, write })),
+            content_type: fmt.media_type(),
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             flag,
         })

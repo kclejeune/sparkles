@@ -170,3 +170,80 @@ async fn atomic_documents_have_separate_blank_nodes_and_one_commit() {
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(nodes.len(), 2);
 }
+
+#[tokio::test]
+async fn repeated_ranges_and_overrides_choose_the_actual_writer() {
+    let s = server();
+    for mode in ["eager", "auto", "streaming"] {
+        let request = |text: &'static str, extra: &str, ranges: &[&str]| {
+            let mut req = Request::post(format!("/ds/sparql?execution={mode}{extra}"))
+                .header(header::CONTENT_TYPE, "application/sparql-query");
+            for range in ranges {
+                req = req.header(header::ACCEPT, *range);
+            }
+            req.body(Body::from(text)).unwrap()
+        };
+        const SELECT: &str = "SELECT ?x { VALUES ?x { <urn:é> } }";
+        let r = send(&s.app, request(SELECT, "", &["text/*", "TEXT/CSV;Q=0"])).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.content_type, SolutionsFormat::Tsv.media_type());
+        assert_eq!(r.text().lines().collect::<Vec<_>>(), ["?x", "<urn:é>"]);
+        let r = send(&s.app, request(SELECT, "&results=json", &["*/*;q=0"])).await;
+        assert_eq!(r.content_type, SolutionsFormat::Json.media_type());
+        assert_eq!(r.json()["results"]["bindings"][0]["x"]["value"], "urn:é");
+
+        const GRAPH: &str = "CONSTRUCT { <urn:s> <urn:p> <urn:o> } WHERE {}";
+        let r = send(&s.app, request(GRAPH, "", &["application/x-protobuf"])).await;
+        assert_eq!(r.content_type, "application/rdf+protobuf");
+        let canonical = send(&s.app, request(GRAPH, "&output=protobuf", &["*/*;q=0"])).await;
+        assert_eq!(canonical.body, r.body);
+        let excluded = send(
+            &s.app,
+            request(
+                GRAPH,
+                "",
+                &["application/x-protobuf", "application/rdf+protobuf;q=0"],
+            ),
+        )
+        .await;
+        assert_eq!(excluded.status, StatusCode::NOT_ACCEPTABLE);
+    }
+}
+
+#[tokio::test]
+async fn a_dataset_wildcard_retains_named_graphs_and_a_scoped_dump_projects_only_that_graph() {
+    let s = server();
+    let r = get_accept(&s.app, "/ds/data", Some("application/trig;q=0, */*")).await;
+    assert_eq!(r.content_type, "application/n-quads");
+    let all = oxrdfio::RdfParser::from_format(RdfFormat::NQuads)
+        .for_reader(r.body.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let named: Vec<_> = all
+        .iter()
+        .filter(|q| !q.graph_name.is_default_graph())
+        .collect();
+    assert_eq!(named.len(), 2);
+    assert!(all.len() > named.len());
+
+    let r = get_accept(
+        &s.app,
+        "/ds/data?graph=http%3A%2F%2Fexample.org%2Fg1&format=nt",
+        Some("*/*;q=0"),
+    )
+    .await;
+    assert_eq!(r.content_type, "application/n-triples");
+    let graph = oxrdfio::RdfParser::from_format(RdfFormat::NTriples)
+        .for_reader(r.body.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(graph.len(), named.len());
+    for q in graph {
+        assert!(q.graph_name.is_default_graph());
+        assert!(
+            named.iter().any(|n| n.subject == q.subject
+                && n.predicate == q.predicate
+                && n.object == q.object)
+        );
+    }
+}

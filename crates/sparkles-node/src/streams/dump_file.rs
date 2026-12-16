@@ -32,16 +32,10 @@ pub(super) fn run(ds: &Dataset, path: &Path, options: &Value, flag: &AtomicBool)
             codec.name()
         )));
     }
-    let graph = match &options["fromGraph"] {
-        Value::Null => None,
-        Value::String(iri) => {
-            Some(oxrdf::NamedNode::new(iri.as_str()).map_err(|e| Error::invalid(e.to_string()))?)
-        }
-        _ => return Err(Error::invalid("fromGraph must be a named node")),
-    };
+    let graph = super::dump_graph(options, format)?;
     stage(path, flag, close, |file| {
         encode(file, codec, flag, |writer| match graph {
-            Some(graph) => ds.dump_graph(graph.as_ref().into(), writer, format),
+            Some(graph) => ds.dump_graph(graph.as_ref(), writer, format),
             None => ds.dump(writer, format),
         })
     })

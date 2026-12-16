@@ -259,6 +259,8 @@ impl<W: Write> Write for LimitedWriter<W> {
 }
 
 mod cache;
+mod negotiation;
+pub use negotiation::{Accept, ResultFormats};
 pub(in crate::sparql) mod encode;
 pub(in crate::sparql) mod rendered;
 mod rowout;

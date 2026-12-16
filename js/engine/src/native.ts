@@ -52,6 +52,7 @@ export interface NativeTransaction {
   end(commit: boolean): Promise<string>;
 }
 export interface NativeByteStream {
+  readonly contentType: string;
   next(): Promise<Buffer | null>;
   close(): void;
 }

@@ -148,17 +148,22 @@ export interface LoadOptions extends UpdateOptions {
 }
 export interface DumpOptions extends OperationOptions {
   format?: string;
-  fromGraph?: RDF.NamedNode;
+  fromGraph?: RDF.NamedNode | RDF.DefaultGraph;
   compression?: string;
 }
-function dumpOptions(options: DumpOptions) {
+function dumpOptions(options: DumpOptions, textOnly = false) {
   const graph = options.fromGraph;
-  if (graph != null && (graph.termType !== 'NamedNode' || typeof graph.value !== 'string'))
-    throw new InvalidInputError('fromGraph must be a named node');
+  if (
+    graph !== undefined &&
+    !(graph?.termType === 'DefaultGraph' && graph.value === '') &&
+    !(graph?.termType === 'NamedNode' && typeof graph.value === 'string')
+  )
+    throw new InvalidInputError('fromGraph must be a named node or the default graph');
   return JSON.stringify({
     format: options.format,
     compression: options.compression,
-    fromGraph: graph?.value,
+    fromGraph: graph?.termType === 'DefaultGraph' ? null : graph?.value,
+    textOnly,
   });
 }
 import type { RdfInput } from './rdf.js';
@@ -774,10 +779,16 @@ export class Dataset extends Queryable {
   cloneTo(path: string, options: UpdateOptions = {}) {
     return this.admin<void>('cloneTo', { path }, options, true);
   }
+  /** Write a compressed N-Quads archive into a directory and return the file path. */
   backup(path: string, options: UpdateOptions = {}) {
+    if (typeof path !== 'string' || !path)
+      throw new InvalidInputError('An archive needs an output directory');
     return this.admin<string>('backup', { path }, options, true);
   }
+  /** Manage named backups in a repository opened with Repository.open(). */
   backups(repository: Repository) {
+    if (!(repository instanceof Repository))
+      throw new InvalidInputError('Expected an open backup repository');
     const ds = this;
     const call = async <T>(
       op: string,
@@ -1512,23 +1523,30 @@ export class Dataset extends Queryable {
           }, options.timeout);
     const owner = { close };
     this.results.add(owner);
-    return new ReadableStream<Uint8Array>(
+    const open = async () => {
+      try {
+        options.signal?.throwIfAborted();
+        if (stopped) return await interruption;
+        if (handle) return handle;
+        const creating = Promise.resolve(create(token));
+        void creating
+          .then(async (late) => {
+            if (stopped) await late.close();
+          })
+          .catch(() => {});
+        handle = await Promise.race([creating, interruption]);
+        return handle;
+      } catch (e) {
+        await close();
+        throw nativeError(e);
+      }
+    };
+    const stream = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
           try {
-            options.signal?.throwIfAborted();
-            // A timeout or dataset close between pulls must not look like EOF.
-            if (stopped) return await interruption;
-            if (!handle) {
-              const creating = Promise.resolve(create(token));
-              void creating
-                .then(async (late) => {
-                  if (stopped) await late.close();
-                })
-                .catch(() => {});
-              handle = await Promise.race([creating, interruption]);
-            }
-            const chunk = await Promise.race([handle.next(), interruption]);
+            const current = await open();
+            const chunk = await Promise.race([current.next(), interruption]);
             if (chunk === null) {
               await close();
               controller.close();
@@ -1559,10 +1577,14 @@ export class Dataset extends Queryable {
       },
       { highWaterMark: 0 },
     );
+    return { stream, open };
+  }
+  private dumpStream(options: DumpOptions, textOnly: boolean) {
+    const wire = dumpOptions(options, textOnly);
+    return this.byteStream(options, (cancel) => this.handle.dumpStream(wire, cancel), true).stream;
   }
   dump(options: DumpOptions = {}) {
-    const wire = dumpOptions(options);
-    return this.byteStream(options, (cancel) => this.handle.dumpStream(wire, cancel), true);
+    return this.dumpStream(options, false);
   }
   async dumpToFile(path: string, options: DumpOptions = {}) {
     const wire = dumpOptions(options);
@@ -1587,7 +1609,7 @@ export class Dataset extends Queryable {
     const limit = options.maxBytes ?? 64 * 1024 * 1024;
     if (!Number.isSafeInteger(limit) || limit < 0)
       throw new InvalidInputError('maxBytes must be a non-negative safe integer');
-    const reader = this.dump(options).getReader();
+    const reader = this.dumpStream(options, true).getReader();
     const decoder = new TextDecoder();
     let bytes = 0;
     let text = '';
@@ -1608,14 +1630,14 @@ export class Dataset extends Queryable {
   }
   async queryToStream(
     text: string,
-    options: QueryOptions & { accept?: string } = {},
+    options: QueryOptions & { accept?: string; format?: string } = {},
   ): Promise<ReadableStream<Uint8Array> & { contentType: string }> {
-    const stream = this.byteStream(options, (cancel) =>
-      this.handle.queryStream(text, wireOptions(options), cancel),
+    const wire = wireOptions(options);
+    const { stream, open } = this.byteStream(options, (cancel) =>
+      this.handle.queryStream(text, wire, cancel),
     );
-    return Object.assign(stream, {
-      contentType: options.accept ?? 'application/sparql-results+json',
-    });
+    const { contentType } = await open();
+    return Object.assign(stream, { contentType });
   }
   close(): Promise<void> {
     return (this.closePromise ??= (async () => {

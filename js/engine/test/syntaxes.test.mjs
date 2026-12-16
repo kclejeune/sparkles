@@ -86,7 +86,9 @@ test('dataset load takes each Jena syntax as text, bytes and streams, and dump w
     );
     // dump, then load it back
     const copy = t.resource(Dataset.memory());
-    await copy.load(ds.dump({ format }), { format });
+    await copy.load(ds.dump({ format, fromGraph: quads ? undefined : factory.defaultGraph() }), {
+      format,
+    });
     assert.deepEqual(await content(copy), keys(rows(quads)), `${format} dump`);
     await ds.close();
   }
@@ -109,7 +111,7 @@ test('dataset load reads Jena files by extension, compressed or not, and dumpToF
       const ds = t.resource(Dataset.memory());
       await ds.load({ path: plain });
       const out = join(dir, `out.${extension}`);
-      await ds.dumpToFile(out);
+      await ds.dumpToFile(out, { fromGraph: quads ? undefined : factory.defaultGraph() });
       assert.ok((await readFile(out)).length > 0, out);
       const back = t.resource(Dataset.memory());
       await back.load({ path: out });

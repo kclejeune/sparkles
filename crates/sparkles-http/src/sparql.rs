@@ -353,11 +353,9 @@ pub async fn run_query(
     opts.cancel = Some(cancel);
     let limit = asked.result_limit(st.limits.max_result_bytes);
     let formats = negotiation::Formats::new(&params, &headers);
-    let sfmt = formats.solutions.unwrap_or(SolutionsFormat::Json);
-    let thrift = formats.thrift;
-    let (rfmt, native_graph) = formats
-        .graph
-        .unwrap_or((OutFormat::Rdf(RdfFormat::Turtle), false));
+    let sfmt = formats.solutions();
+    let thrift = formats.thrift();
+    let (rfmt, native_graph) = formats.graph();
     // Only the Sparkles formats carry the plan, in the answer or in the body of an error.
     // Any other answer leaves out the plan's patterns, which a plain query would
     // otherwise name for nobody (item 180).
@@ -387,10 +385,6 @@ pub async fn run_query(
                 uri,
                 guard: _cancel_on_drop,
                 limit,
-                format: sfmt,
-                thrift,
-                rdf_format: rfmt,
-                native_graph,
                 prefixes,
                 io,
             },
@@ -550,16 +544,11 @@ pub async fn run_query(
     crate::router_tests::reasoning::change_on_read(&ds, true);
     let query_ms = r.timing.total_ms;
     let cells = r.len().saturating_mul(r.variables().len().max(3));
-    let is_graph = !matches!(r.kind, QueryKind::Select | QueryKind::Ask);
     let truncated = r.describe_truncated;
-    formats.check(r.kind)?;
-    let sparkles_doc = if is_graph {
-        native_graph
-    } else {
-        sfmt == SolutionsFormat::Sparkles && !(thrift && r.kind == QueryKind::Select)
-    };
+    let selected = formats.check(r.kind)?;
     if let Some(l) = limit
         && r.kind == QueryKind::Select
+        && !thrift
     {
         // refuse before serializing when even the smallest encoding is too large
         let rows = send.map_or(r.len(), |s| s.min(r.len()));
@@ -573,22 +562,7 @@ pub async fn run_query(
             .into());
         }
     }
-    // SPARQL Results Thrift is written for SELECT; ASK falls back to the negotiated format
-    let thrift = thrift && r.kind == QueryKind::Select && !sparkles_doc;
-    let solutions_format = if thrift {
-        results::Format::ResultsThrift
-    } else {
-        results::Format::Solutions(sfmt)
-    };
-    let ct: String = if sparkles_doc {
-        SolutionsFormat::Sparkles.media_type().into()
-    } else if is_graph {
-        rfmt.media_type().into()
-    } else if thrift {
-        jena_formats::RESULTS_THRIFT.into()
-    } else {
-        sfmt.media_type().into()
-    };
+    let ct = selected.media_type().to_owned();
     // Fuseki's `force-accept`: the same body, labelled plain text (for browsers)
     let ct = if params.has("force-accept") {
         "text/plain; charset=utf-8".to_string()
@@ -620,10 +594,7 @@ pub async fn run_query(
         let written = serialize_result(
             &r,
             w,
-            sparkles_doc,
-            is_graph,
-            solutions_format,
-            rfmt,
+            selected,
             send,
             &prefixes,
             seq,
@@ -757,16 +728,12 @@ pub fn io_profile(
 pub static QUICK: std::sync::LazyLock<inline::QuickQueries> =
     std::sync::LazyLock::new(Default::default);
 
-/// Serialize a query result: the Sparkles JSON document, an RDF graph or solutions in
-/// `solutions`, a SPARQL result format or SPARQL Results Thrift.
+/// Serialize a query result with the writer selected for its response media type.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serialize_result(
     r: &sparkles::sparql::QueryResult,
     w: &mut LimitedWriter<stream::SwitchWriter>,
-    sparkles_doc: bool,
-    is_graph: bool,
-    solutions: results::Format,
-    rfmt: OutFormat,
+    format: results::Format,
     send: Option<usize>,
     prefixes: &std::collections::BTreeMap<String, String>,
     seq: u64,
@@ -775,34 +742,23 @@ pub(super) fn serialize_result(
     sent: &results::RowCount,
 ) -> sparkles::Result<()> {
     let prefix_list: Vec<(String, String)>;
-    let options = if sparkles_doc {
-        results::WriteOptions {
-            send,
-            metadata: Some(results::NativeJsonMetadata {
-                commit: seq,
-                dataset_id,
-                io,
-            }),
-            ..results::WriteOptions::new(
-                results::Format::Solutions(SolutionsFormat::Sparkles),
-                sent,
-            )
-        }
-    } else if is_graph {
+    let mut options = results::WriteOptions::new(format, sent);
+    if matches!(format, results::Format::Rdf(_) | results::Format::Jena(_)) {
         prefix_list = prefixes
             .iter()
             .map(|(p, ns)| (p.clone(), ns.clone()))
             .collect();
-        results::WriteOptions {
-            prefixes: &prefix_list,
-            ..results::WriteOptions::new(rfmt.format(), sent)
-        }
+        options.prefixes = &prefix_list;
     } else {
-        results::WriteOptions {
-            send,
-            ..results::WriteOptions::new(solutions, sent)
+        options.send = send;
+        if format == results::Format::Solutions(SolutionsFormat::Sparkles) {
+            options.metadata = Some(results::NativeJsonMetadata {
+                commit: seq,
+                dataset_id,
+                io,
+            });
         }
-    };
+    }
     results::write(results::Source::Result(r), options, w).map(drop)
 }
 

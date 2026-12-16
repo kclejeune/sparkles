@@ -104,8 +104,10 @@ Some administrative operations also reject `ifHead`.
 `Catalog.memory()` manage named datasets. Open a branch with `ds.branch(name)`
 or `ds.branches.open(name)`. Use property handles for prefixes, snapshots,
 history, stored queries, settings, indexes, reasoning, validation, schema
-and GraphQL. Open a backup repository with `Repository.open(config)` and use
-`ds.backups(repository)` to capture, list, verify or delete backups.
+and GraphQL. `ds.backup(directory)` writes a compressed N-Quads archive and
+returns its file path. Loading that file imports the quads. For named backups,
+`Repository.open(config)` opens a repository and `ds.backups(repository)`
+can capture, list, verify or delete its backups.
 
 `Dataset.open` and `Catalog.open` enable group commit by default. Concurrent
 persistent commits share a synchronization and each is acknowledged once
@@ -138,12 +140,22 @@ paths atomically. File extensions select syntax and compression. Supply
 `format` for streams. Supported formats include Jena's `trix`, `thrift`,
 `protobuf` and `rdf/json` alongside standard RDF syntaxes.
 
-`dump` returns a Web byte stream. If a dump fails after emitting bytes,
-the error reports partial output and `details.bytesWritten` gives the byte
-count. `dumpToFile` writes to a path. `dumpToString` collects up to 64 MiB
-of encoded output by default. The `maxBytes` option changes that limit.
-Exceeding it cancels the stream and raises `BudgetExceededError`. `queryToStream` serializes results on
-a Rust thread. Pass `accept` for TSV, SPARQL JSON or an RDF result format.
+`dump` returns a Web byte stream and `dumpToFile` writes to a path. If a
+dump fails after emitting bytes, the error reports partial output and
+`details.bytesWritten` gives the byte count. A dump of the whole dataset
+requires a dataset syntax such as N-Quads. Triple syntaxes such as Turtle
+require `fromGraph: factory.defaultGraph()` or a named node. `dumpToString`
+collects up to 64 MiB of uncompressed UTF-8 output by default (`maxBytes`
+changes that limit; exceeding it cancels the stream and raises
+`BudgetExceededError`). Compressed data, RDF Thrift and RDF Protobuf require
+a byte stream or file.
+
+`queryToStream` opens the query and returns a byte stream whose `contentType`
+names the selected writer. The default is SPARQL JSON for SELECT and ASK,
+and Turtle for CONSTRUCT and DESCRIBE. The `accept` option takes a media range
+list or a single format name. An explicit `format` overrides that list.
+An incompatible format rejects the call. A failure after output starts rejects
+the stream, so the consumer must read to completion before using the result.
 
 `parse(input, {format: 'ttl', baseIri, compression, signal, timeout, factory})`
 returns an async RDF/JS quad iterator. `serialize(quads, {format, compression,

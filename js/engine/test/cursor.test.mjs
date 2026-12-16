@@ -19,7 +19,12 @@ async function waitUntilPermitsHeld(ds, ms = 10000) {
   const deadline = Date.now() + ms;
   for (;;) {
     try {
-      const probe = await ds.select('SELECT * { ?s ?p ?o } LIMIT 1', { noWait: true });
+      // An automatic cursor could open before the last permit is taken and
+      // then block on its first pull. Probe in a single no-wait acquisition.
+      const probe = await ds.select('SELECT * { ?s ?p ?o } LIMIT 1', {
+        execution: 'eager',
+        noWait: true,
+      });
       await probe.toArray();
     } catch (e) {
       if (e instanceof ConflictError) return;
@@ -381,17 +386,14 @@ test('a lowered query limit is not exceeded by running queries', { timeout: 3000
     await ds.load(data, { format: 'ttl' });
     slow = controllers.map((controller) =>
       ds
-        // A product of three scans, which runs until it is aborted or times out. It runs
-        // eagerly, so that it holds its permit while it runs whichever plan `auto` picks.
-        .select(
-          'SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?x . ?b <urn:p> ?y . ?c <urn:p> ?z FILTER(?x + ?y + ?z < 0) }',
-          {
-            execution: 'eager',
-            // Longer than the 10 s poll below, so a slow query cannot time out before the assertions
-            timeout: 20000,
-            signal: controller.signal,
-          },
-        )
+        // Two scans hold each permit without exceeding the intermediate row limit.
+        // A third scan can trigger a budget refusal before the probe runs.
+        .select('SELECT (COUNT(*) AS ?n) { ?a <urn:p> ?x . ?b <urn:p> ?y FILTER(?x + ?y < 0) }', {
+          execution: 'eager',
+          // Longer than the 10 s poll below, so a slow query cannot time out before the assertions
+          timeout: 20000,
+          signal: controller.signal,
+        })
         .catch((e) => e),
     );
     // Probing at the original limit of 2 shows when both slow queries hold a permit.
