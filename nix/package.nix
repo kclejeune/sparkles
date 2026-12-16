@@ -4,8 +4,8 @@
 #
 # The build is layered in four Crane derivations using incremental zstd artifacts
 # (`target.tar.zst` + `.prev` chains on Linux):
-#   0. `deps3p` (`sparkles-3p-deps`): third-party crates from Cargo.lock and manifests
-#      alone, with every workspace crate and the vendored crates stubbed.
+#   0. `deps3p` (`sparkles-3p-deps`) builds registry dependencies with the real
+#      oxrdfxml patch. Workspace crates and spargebra stay stubbed.
 #   1. `depsFoundation` (`sparkles-deps-foundation`): builds on `deps3p` and compiles
 #      the vendored crates plus all upstream and independent workspace crates that do not
 #      depend on `sparkles-core` (`sparkles-ontology`, `sparkles-owl`, `sparkles-geometry`,
@@ -57,8 +57,8 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
   };
 
-  # Layer 0: third-party crates for `-p sparkles-server` (rebuilt only on Cargo.lock or
-  # manifest changes). Test-only dev-dependencies live in `testsDeps` below.
+  # Layer 0 depends on Cargo.lock, the manifests and the oxrdfxml source.
+  # Test-only dev-dependencies live in `testsDeps` below.
   deps3p = craneLib.buildDepsOnly (
     commonArgs
     // {

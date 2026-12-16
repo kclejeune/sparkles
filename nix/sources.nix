@@ -99,6 +99,29 @@ let
     ]) vendoredCrates
   );
 
+  # Registry crates compile against these patches even in dependency-only
+  # builds. In particular, oxrdfio imports the parser and writer from oxrdfxml.
+  thirdPartyVendoredCrates = [ "oxrdfxml" ];
+
+  realVendorScript = lib.concatMapStrings (
+    name:
+    let
+      root = ../vendor + "/${name}";
+      real = lib.fileset.toSource {
+        inherit root;
+        fileset = lib.fileset.unions [
+          (root + "/Cargo.toml")
+          (root + "/src")
+        ];
+      };
+    in
+    ''
+      chmod -R u+w "$out/vendor"
+      rm -rf "$out/vendor/${name}"
+      cp -r --no-preserve=mode "${real}" "$out/vendor/${name}"
+    ''
+  ) thirdPartyVendoredCrates;
+
   vendorSourceFileset = lib.fileset.unions (
     lib.concatMap (name: [
       (../vendor + "/${name}/Cargo.toml")
@@ -119,10 +142,12 @@ let
     );
   };
 
-  # Shared dummy workspace source with every workspace crate and vendored crate stubbed.
+  # Workspace crates and spargebra stay stubbed. Registry dependencies
+  # need the real oxrdfxml implementation in this layer.
   workspaceDummySrc = craneLib.mkDummySrc {
     src = workspaceDepsSrc;
     cargoLock = ../Cargo.lock;
+    extraDummyScript = realVendorScript;
   };
 
   # Layer 1 (foundation): all upstream and independent crates used by `sparkles-server`
@@ -1206,7 +1231,8 @@ let
       extraDummyScript = ''
         chmod -R u+w "$out"
         cp --no-preserve=mode "${cargoLock}" "$out/crates/${bindingCrate}/Cargo.lock"
-      '';
+      ''
+      + realVendorScript;
     };
 
   # Strict runtime source for an excluded binding workspace (`crates/sparkles-ffi`,
