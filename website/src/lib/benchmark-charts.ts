@@ -348,6 +348,17 @@ function cell(row: readonly string[], idx: number): string {
   return val;
 }
 
+const MISSING_CELL_RE = /^(—|-|error|timeout|wrong answer|OOM|unavailable|killed)/i;
+
+function isMissingCell(raw: string): boolean {
+  return !raw || MISSING_CELL_RE.test(raw);
+}
+
+function formatMissingCell(raw: string): string {
+  const cleaned = raw.replace(/\s*[†‡§¶*]+$/, "").trim();
+  return cleaned || "—";
+}
+
 function engineBarsFromRow(
   table: ParsedTable,
   row: readonly string[],
@@ -359,7 +370,17 @@ function engineBarsFromRow(
   const bars: BenchmarkBar[] = [];
   for (const e of engines) {
     const raw = cell(row, colIndex(table, e.col));
-    if (!raw || /^(—|-|error|timeout|wrong answer|OOM|unavailable|killed)/i.test(raw)) continue;
+    if (isMissingCell(raw)) {
+      bars.push({
+        label: e.label,
+        value: 0,
+        display: formatMissingCell(raw),
+        missing: true,
+        ...(e.highlight ? { highlight: true } : {}),
+        ...(e.note ? { note: e.note } : {}),
+      });
+      continue;
+    }
     const value = parse(raw);
     bars.push({
       label: e.label,
@@ -1415,7 +1436,16 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
     const bars: BenchmarkBar[] = [];
     for (const e of FIVE_ENGINES) {
       const raw = cell(row, colIndex(table, e.col));
-      if (!raw || /^(—|error|timeout)/i.test(raw)) continue;
+      if (isMissingCell(raw)) {
+        bars.push({
+          label: e.label,
+          value: 0,
+          display: formatMissingCell(raw),
+          missing: true,
+          ...(e.highlight ? { highlight: true } : {}),
+        });
+        continue;
+      }
       if (excludeUnranked && raw.includes("†")) continue;
       const value = parseLeadingNumber(raw);
       bars.push({ label: e.label, value, display: fmtMs(value), ...(e.highlight ? { highlight: true } : {}) });
@@ -2667,10 +2697,10 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "load-compressed",
             title: "Compressed N-Triples load · 10.5M triples",
-            subtitle: "Lower is better · streaming decompression",
+            subtitle: "Lower is better · streaming decompression (0.1–0.5 s across codecs)",
             direction: "lower",
             headline: fmtSec(compBars.find((b) => b.label === "zstd-3")!.value),
-            badge: "zstd-3 · 0.1–0.5 s overhead",
+            badge: `zstd-3 · +${fmtSec(compBars.find((b) => b.label === "zstd-3")!.value - compBars.find((b) => b.label === "raw")!.value)} vs raw`,
             badgeTone: "neutral",
             bars: sortBars(compBars, "lower"),
           },

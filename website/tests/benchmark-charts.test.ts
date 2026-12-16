@@ -496,6 +496,29 @@ describe("benchmark-charts extraction", () => {
       const highlighted = chart.bars.filter((b) => b.highlight);
       assert.equal(highlighted.length, 1, `${id} should highlight only its named headline series`);
     }
+
+    // Real unavailable measurements reach charts as missing: true bars sorted last,
+    // distinct from measured zero values.
+    const loadCharts = getBenchmarkCharts("benchmarks/loading")!.tabs!.flatMap((t) => t.charts);
+    const dbpLoad = loadCharts.find((c) => c.id === "load-dbpedia")!;
+    assert.deepEqual(
+      dbpLoad.bars.filter((b) => b.missing).map((b) => [b.label, b.display]),
+      [
+        ["Oxigraph", "—"],
+        ["TDB2", "—"],
+      ],
+    );
+    assert.equal(dbpLoad.bars.at(-1)!.missing, true);
+    assert.equal(dbpLoad.badge, "3.5× vs QLever");
+
+    const loadCompressed = loadCharts.find((c) => c.id === "load-compressed")!;
+    assert.equal(loadCompressed.badge, "zstd-3 · +0.23 s vs raw");
+
+    const writesCharts = getBenchmarkCharts("benchmarks/writes")!.tabs!.flatMap((t) => t.charts);
+    const mixedReads10m = writesCharts.find((c) => c.id === "writes-mixed-reads-10m")!;
+    const oxZero = mixedReads10m.bars.find((b) => b.label === "Oxigraph")!;
+    assert.equal(oxZero.value, 0);
+    assert.notEqual(oxZero.missing, true, "measured zero reads/s must remain a zero mark, not missing");
   });
 
   test("returns undefined for non-benchmark pages", () => {

@@ -36,9 +36,11 @@ guarantee. Check the [compatibility boundaries](#compatibility-boundaries) and
 
 For a large [query](querying/README.md#sparql-queries-and-updates), inspect
 the [executed plan](querying/README.md#explaining-queries). Connected groups of
-up to 16 inputs run dense bitmask dynamic programming. Larger groups collapse
-patterns sharing a subject and run DPccp up to 48 inputs and 128 join
-variables, falling back to greedy ordering when enumeration exceeds its limits.
+up to 16 inputs and 128 join variables run dense bitmask dynamic programming.
+Larger groups collapse eligible subject stars of at least three degree-1
+constant-predicate spokes (excluding a single pure star), run dense DP when
+collapsed to at most 16 inputs or DPccp up to 48 inputs and 128 join variables,
+and fall back to greedy ordering beyond those limits.
 A consumer that needs the whole answer defaults to eager execution. Inside
 a write transaction, explicit automatic and streaming requests fail.
 

@@ -53,11 +53,11 @@ The reference server comparisons use Fuseki 5.1.0 and TDB2 6.2.0.
 The [embedded comparison](benchmarks/bindings/RESULTS.md#jvm) uses Jena 5.6.0.
 For [durable writes](benchmarks/writes/RESULTS.md#writes-and-updates), TDB2
 and Sparkles both synchronize before acknowledging a commit.
-In embedded JVM benchmarks, Jena TIM runs faster on small point lookups
-(`knows-reach`, `star-lookup`, `values-star`, `employee-docs`) and single-thread
-JNI calls (`Graph.contains` at 0.53 vs 1.68 µs, `ASK` at 26.18 vs 42.69 µs),
-where native-boundary overhead dominates. TDB2 also leads single-thread `ASK`
-and `SELECT ?o` point queries.
+In embedded JVM benchmarks, Jena TIM runs faster on small point lookups such
+as `knows-reach`, `star-lookup`, `values-star` and `employee-docs` and on
+single-thread JNI calls, where native-boundary overhead dominates. On
+single-thread `Graph.contains`, TIM took 0.53 µs against 1.68 µs for Sparkles,
+and both TIM and TDB2 led single-thread `ASK` and `SELECT ?o` point queries.
 
 | Jena feature | Migration check |
 |---|---|
@@ -136,18 +136,19 @@ planner and executor. The shared crates do not imply matching write guarantees.
 The [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
 used different synchronization settings and excluded write-through fences.
 With its unsynced RocksDB log, Oxigraph achieved lower serial commit latency
-(0.549 to 0.929 ms vs 1.075 to 1.284 ms), slightly higher 5,000-commit churn
-at 10.5M triples (715 vs 684 commits/s), and higher write throughput under
-16 unpaced readers at 1.05M while dropping to 12 to 16 reads/s against Sparkles’
-2,101 to 2,198 reads/s. See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates)
+at 0.549 to 0.929 ms against 1.075 to 1.284 ms for Sparkles, and higher write
+throughput under 16 unpaced readers at 1.05M triples while dropping to 12 to
+16 reads/s against Sparkles’ 2,101 to 2,198 reads/s. On 5,000-commit churn at
+10.5M triples, Oxigraph’s 715 commits/s and Sparkles’ 684 commits/s tie within
+the 10% reference band. See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates)
 for concurrent group commits.
 
 In [embedded bindings](benchmarks/bindings/RESULTS.md#python), `pyoxigraph`
-uses less read-process peak memory (97 vs 135 MiB) and runs faster on small
-Python lookups (`knows-reach` at 0.042 vs 0.063 ms and `values-star` at 0.120
-vs 0.131 ms). In [Node.js](benchmarks/bindings/RESULTS.md#nodejs), `oxigraph`
-leads small lookups while `N3.js` with Comunica leads `export-500k` (406.8 vs
-586.8 ms).
+uses less read-process peak memory at 97 vs 135 MiB and runs faster on
+`knows-reach` at 0.042 vs 0.063 ms, while `values-star` ties within the 10%
+reference band at 0.120 vs 0.131 ms. In [Node.js](benchmarks/bindings/RESULTS.md#nodejs),
+`oxigraph` leads small lookups, and `N3.js` with Comunica leads `export-500k`
+at 406.8 vs 586.8 ms.
 
 ## What the measurements cover
 

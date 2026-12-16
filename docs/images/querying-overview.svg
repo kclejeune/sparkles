@@ -97,7 +97,7 @@
   <rect x="124" y="298" width="152" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
   <text x="200" y="314" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">STREAMING / EAGER</text>
   <text x="124" y="345" fill="var(--sp-fg)" font-size="15" font-weight="600">Cursor or Eager Tables</text>
-  <text x="124" y="366" fill="var(--sp-muted-fg)" font-size="13">Default streaming · eager in txns</text>
+  <text x="124" y="366" fill="var(--sp-muted-fg)" font-size="13">Streaming default · eager for txns/bindings</text>
   <text x="124" y="384" fill="var(--sp-brand)" font-size="12" class="mono">backpressure · 64-bit IDs</text>
 
   <!-- Bidirectional spill connector -->
