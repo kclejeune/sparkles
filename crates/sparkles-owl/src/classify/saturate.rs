@@ -740,6 +740,10 @@ impl Props {
 
     /// Whether the context reads a shared list.
     #[inline]
+    pub(super) fn reads(&self, list: &std::sync::Arc<super::index::SharedExist>) -> bool {
+        matches!(&self.0, PropList::Shared(old) if std::sync::Arc::ptr_eq(old,list))
+    }
+
     pub fn is_shared(&self) -> bool {
         matches!(self.0, PropList::Shared(_))
     }
@@ -3439,6 +3443,12 @@ pub fn saturate_counted_tracked(
         #[cfg(test)]
         helper_worked: AtomicBool::new(false),
     };
+    let frozen = bounds.dynamic.and_then(|d| d.frozen.as_ref());
+    let inherited = frozen.and_then(|slot| slot.lock().take());
+    let preset = inherited.is_some();
+    if let Some(proofs) = inherited {
+        assert!(run.proofs.set(proofs).is_ok());
+    }
     let flush_lists = run
         .r3s
         .then(|| FlushRetirement(&run, std::thread::panicking()));
@@ -3500,7 +3510,24 @@ pub fn saturate_counted_tracked(
     drop(flush_lists);
     drop(pending_tags);
     if run.r3s {
-        let mut bytes = run.proofs.take().map_or(0, |p| p.bytes());
+        let mut bytes = 0;
+        if let Some(p) = run.proofs.take() {
+            if let Some(slot) = frozen {
+                // A fresh freeze already debited Run::memory. Transfer
+                // its ownership without charging a second time. Rebased
+                // tables include the payload in their initial bytes.
+                if !preset {
+                    bounds
+                        .dynamic
+                        .unwrap()
+                        .bytes
+                        .fetch_add(p.bytes(), Ordering::Relaxed);
+                }
+                *slot.lock() = Some(p);
+            } else {
+                bytes = p.bytes();
+            }
+        }
         for segment in &mut run.r3_links {
             if let Some(links) = segment.take() {
                 bytes += std::mem::size_of_val(&*links);
@@ -5080,6 +5107,9 @@ pub fn flatten(ix: &Index, e: Ex, out: &mut Vec<Ex>) {
 /// to its id, and an append-only table of the conjunctions and their contexts whose
 /// entries never move, so that a worker reads a context without a lock on the table.
 pub struct Dynamic {
+    // Only a disposable lower program can continue monotonically. Keep
+    // its first-stratum proof rows with the same conjunction dictionary.
+    frozen: Option<Mutex<Option<SuccessorProofs>>>,
     base: Ex,
     shards: Box<[Shard]>,
     /// Global writer lock acquired strictly after `shards[s]` to bind segment growth to the
@@ -5338,12 +5368,23 @@ impl<B: DynamicBudget> Drop for DynamicCredit<'_, B> {
 }
 
 impl Dynamic {
+    pub(super) fn retain_proofs(&mut self) {
+        self.frozen = Some(Mutex::new(None));
+    }
+
+    pub(super) fn discard_proofs(&mut self) {
+        if let Some(Some(p)) = self.frozen.take().map(Mutex::into_inner) {
+            *self.bytes.get_mut() -= p.bytes();
+        }
+    }
+
     pub(super) fn empty_bytes() -> usize {
         SHARDS * size_of::<Shard>() + 32 * size_of::<OnceLock<Box<[Slot]>>>()
     }
 
     pub fn new(base: Ex) -> Dynamic {
         Dynamic {
+            frozen: None,
             base,
             shards: (0..SHARDS)
                 .map(|_| Mutex::new(hashbrown::HashTable::new()))

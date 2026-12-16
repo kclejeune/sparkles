@@ -2010,20 +2010,25 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
         }
     }
+    prepare_sharing(ix);
     let hi = ix.horn.as_mut().expect("a run with the Horn rules");
-    hi.share_successors = hi.recursive_existentials
-        && ix.universal.is_empty()
-        && !ix.roles.any_functional
-        && super::saturate::r3s_enabled();
     for (e, c) in cand.into_iter().enumerate() {
         if c {
             hi.flags[e] |= HornIx::ABSORBED;
         }
     }
+    hi.blocks.apply_absorbed(&hi.flags);
+}
+
+pub(super) fn prepare_sharing(ix: &mut super::index::Index) {
+    let hi = ix.horn.as_mut().expect("a run with the Horn rules");
+    hi.share_successors = hi.recursive_existentials
+        && ix.universal.is_empty()
+        && !ix.roles.any_functional
+        && super::saturate::r3s_enabled();
     // The flush computes its own antichain from the original links.
     // Keeping another live list and dominance table would duplicate it.
     hi.dominate &= !hi.share_successors;
-    hi.blocks.apply_absorbed(&hi.flags);
 }
 
 /// A nondeterministic automaton over roles, with ε-transitions as `None`.

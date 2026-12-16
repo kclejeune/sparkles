@@ -1704,7 +1704,9 @@ fn component_sat_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn component_outcome(
+    lower: bool,
     session: &Session<'_>,
     rows: &[&K],
     beside: usize,
@@ -1715,6 +1717,7 @@ fn component_outcome(
 ) -> Result<ComponentOutcome, Error> {
     *runs += 1;
     let mut sat = Saturation::new();
+    sat.horn_lower = lower;
     sat.horn_base = seed.map(|prefix| (rows.as_ptr() as usize, prefix));
     // the run of Tier D on a module is the certificate's last step, with no fallback
     sat.settling = !horn;
@@ -1760,7 +1763,7 @@ fn component(
     counting: bool,
     runs: &mut usize,
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
-    match component_outcome(session, rows, beside, horn, counting, None, runs)? {
+    match component_outcome(false, session, rows, beside, horn, counting, None, runs)? {
         ComponentOutcome::Done(sat, ok, tax, stats) => Ok(Some((sat, ok, tax, stats))),
         ComponentOutcome::Declined(_) | ComponentOutcome::Memory => Ok(None),
     }
@@ -5772,6 +5775,7 @@ fn classify_inner(
     // whether a run of Tier D counts, which only the run on a fallback's axioms does not
     let counting = Cell::new(true);
     let released_lower = Cell::new(0);
+    let initial_lower = Cell::new(false);
     let run_on_outcome = |first: &[&K],
                           owned: &[K],
                           extra: &[K],
@@ -5788,6 +5792,7 @@ fn classify_inner(
         let with = beside(&meter);
         let answer = with_released_lower(session, released_lower.get(), horn, |session| {
             component_outcome(
+                initial_lower.replace(false),
                 session,
                 &refs,
                 with,
@@ -5923,6 +5928,7 @@ fn classify_inner(
         answer.query_cache_parent = sat.query_cache_parent.clone();
         answer.distinct_axioms = sat.distinct_axioms;
         answer.incremental_intent = sat.incremental_intent;
+        answer.horn_lower = false;
         // the switch of the run that made the answer is not the caller's
         answer.no_counting = sat.no_counting;
         answer.projected = true;
@@ -5974,6 +5980,15 @@ fn classify_inner(
     // Reclassify the accepted subset exactly and require a full tableau
     // verdict on the original rows before publishing its consequences.
     let mut subset = None;
+    initial_lower.set(
+        rows.len() >= 10_000
+            && individuals.len() < 64
+            && allow_tableau
+            && limits.deadline.is_none()
+            && limits.cancelled.is_none()
+            && limits.charge.is_none()
+            && limits.horn_memory.is_none(),
+    );
     let (low, consistent, mut low_tax, low_stats, low_with) =
         match run_on_outcome(&base, &lower, &[], true, &mut effort.runs)? {
             RunOutcome::Done(answer) => answer,
@@ -6133,7 +6148,9 @@ fn classify_inner(
     };
     let mut roles = capture(&low)?;
     let lower_bytes = Cell::new(low.held.bytes);
-    let mut saved_low = if can_keep_low(low.held.bytes, &meter) {
+    let warm = low.sat.horn_lower && horn_delta::eligible(&low, &s, live_bytes(&meter));
+
+    let mut saved_low = if warm || can_keep_low(low.held.bytes, &meter) {
         Some((low, low_stats, low_with))
     } else {
         let released = low.held.bytes;
@@ -6534,10 +6551,21 @@ fn classify_inner(
         }
         // a refinement whose run gives no answer is left out, and the bounds go on from
         // the lower bound in hand
-        drop(saved_low.take());
-        let Some((next, consistent, tax, stats, with)) =
-            run(&lower, &more, true, &mut effort.runs)?
-        else {
+        let continued = match saved_low.take() {
+            Some((low, _, _)) if warm && horn_delta::eligible(&low, &s, live_bytes(&meter)) => {
+                effort.runs += 1;
+                match horn_delta::extend(low, &base, &lower, &more, session, retained, &s) {
+                    Err(Error::Memory { .. }) => None,
+                    r => r?,
+                }
+            }
+            _ => None,
+        };
+        let next = match continued {
+            Some(ran) => Some(ran),
+            None => run(&lower, &more, true, &mut effort.runs)?,
+        };
+        let Some((next, consistent, tax, stats, with)) = next else {
             meter.free(heap(&more) + vec_bytes(&more));
             break;
         };
@@ -6575,7 +6603,12 @@ fn classify_inner(
         drop(roles.take());
         roles = capture(&next)?;
         lower_bytes.set(lower_bytes.get().max(next.held.bytes));
-        saved_low = if retain_refined || can_keep_low(next.held.bytes, &meter) {
+        saved_low = if (warm
+            && round + 1 < refinements
+            && horn_delta::eligible(&next, &s, live_bytes(&meter)))
+            || retain_refined
+            || can_keep_low(next.held.bytes, &meter)
+        {
             Some((next, stats, with))
         } else {
             drop(next);
@@ -6622,6 +6655,16 @@ fn classify_inner(
         }
     }
     drop(read);
+    if warm
+        && saved_low
+            .as_ref()
+            .is_some_and(|(low, _, _)| low.held.bytes > 768 << 20)
+    {
+        let (low, _, _) = saved_low.take().unwrap();
+        let bytes = low.held.bytes;
+        drop(low);
+        released_lower.set(bytes);
+    }
     meter.free(vec_bytes(&open));
     drop(open);
 
@@ -11436,6 +11479,7 @@ fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
 pub(super) mod aliases;
 pub(super) mod complement;
 mod covered;
+mod horn_delta;
 
 /// A named conjunctive alternative can close this union in two Horn runs.
 /// Keep its name available until the occurrence check has run.

@@ -82,6 +82,7 @@ mod coverage_memory_tests;
 mod data;
 mod definition_projection;
 mod diff_el;
+mod diff_horn;
 mod dl;
 mod dl_absorb;
 #[cfg(test)]
@@ -2512,6 +2513,8 @@ pub struct Saturation {
     #[cfg(test)]
     top_chain_probe: Option<std::sync::Arc<top_chain_diagnostic::Probe>>,
     interner: Interner,
+    /// The bounds planner owns this disposable lower program.
+    horn_lower: bool,
     /// Immutable normalized prefix for this one cold Horn component.
     horn_base: Option<(usize, std::sync::Arc<index::horn_base::Base>)>,
     index: Option<Index>,
@@ -6308,6 +6311,7 @@ impl Saturation {
             #[cfg(test)]
             top_chain_probe: None,
             interner: Interner::new(),
+            horn_lower: false,
             horn_base: None,
             index: None,
             ctx: Vec::new(),
@@ -15886,7 +15890,7 @@ impl Saturation {
         let mut prev_taxonomy = self
             .retained_taxonomy
             .take()
-            .filter(|_| !full && with_taxonomy && kept.is_some());
+            .filter(|_| !self.horn_lower && !full && with_taxonomy && kept.is_some());
         if !keep_el_state {
             if !self.worlds.is_empty() {
                 prev_taxonomy = None;
@@ -16158,6 +16162,23 @@ impl Saturation {
         let additive_disjoint_prefix_ok = ax.disjoint.len() >= old_disjoint_len
             && self.disjoint[..] == ax.disjoint[..old_disjoint_len];
         let renumbered = self.disjoint != ax.disjoint;
+        // Negative existentials can be compiled to body markers. Compare
+        // the numbered memberships on those compiled heads too, before
+        // discarding the old dictionary of groups.
+        let disjoint_survive = !self.horn_lower
+            || old_ix.as_ref().is_none_or(|old| {
+                (0..old.head_len() as Ex).all(|e| {
+                    old.disjoint(e).iter().all(|&id| {
+                        if additive_disjoint_prefix_ok {
+                            ix.disjoint(e).contains(&id)
+                        } else {
+                            ix.disjoint(e)
+                                .iter()
+                                .any(|&new| ax.disjoint[new as usize] == self.disjoint[id as usize])
+                        }
+                    })
+                })
+            });
         self.disjoint = std::mem::take(&mut ax.disjoint);
         stats.outside_el = outside_el;
         stats.tier = stats.outside_el.tier();
@@ -16236,6 +16257,12 @@ impl Saturation {
             return Ok(ControlFlow::Break(LateRestart::Incompatible {
                 normalized_peak: normalized_peak.max(outside_peak),
             }));
+        }
+        // Compare like with like. Absorption disables dominance when
+        // the R3 proof table supplies the successor antichain. The
+        // retained index has already made that decision.
+        if self.horn_lower && old_ix.is_some() && ix.horn.is_some() && !ix.has_individuals() {
+            horn::prepare_sharing(&mut ix);
         }
         let el_indiv_reuse = (el_index_diff || horn_indiv_diff) && !disj;
         let reuse = match &old_ix {
@@ -16576,6 +16603,9 @@ impl Saturation {
                         #[cfg(test)]
                         admission_test::hit(admission_test::Point::RebaseDynamicEnd);
                     }
+                    if !self.horn_lower {
+                        d.discard_proofs();
+                    }
                     d.sync_unadmitted_on_begin_run();
                     Some(d)
                 }
@@ -16604,7 +16634,11 @@ impl Saturation {
                 }
                 Some(saturate::Dynamic::with_profiles(n as Ex))
             } else {
-                Some(saturate::Dynamic::new(n as Ex))
+                let mut d = saturate::Dynamic::new(n as Ex);
+                if self.horn_lower && diff_horn::supported(&ix) {
+                    d.retain_proofs();
+                }
+                Some(d)
             }
         } else if disj || horn {
             // the test contexts of Tier D get ids above the index's, and a run whose
@@ -16721,7 +16755,51 @@ impl Saturation {
                 normalized_peak: normalized_peak.max(outside_peak),
             }));
         }
-        let compared = if use_additive_diff {
+        let horn_add = self.horn_lower
+            && self.skip_dl
+            && reuse
+            && changes.is_some_and(|c| c.removed.is_empty())
+            && self.worlds.is_empty()
+            && disjoint_survive
+            && prev_taxonomy.is_none()
+            && diff_horn::supported(&ix)
+            && old_ix.as_ref().is_some_and(diff_horn::supported);
+        if self.horn_lower && reuse && !horn_add {
+            return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                normalized_peak,
+            }));
+        }
+        let compared = if horn_add {
+            let old = old_ix.unwrap();
+            let d = dynamic.as_ref().expect("kept Horn contexts");
+            let live = rebuilt_ix_bytes
+                + held_bytes
+                + rebuilt_ax_bytes
+                + roots.capacity() * 4
+                + self.last_roots.capacity() * 4
+                + self.context_bytes()
+                + d.retained_bytes()
+                + old_ix_bytes
+                + self.el_deps.bytes()
+                + self.chain_ranged_bytes()
+                + excluded_copy_bytes(&self.excluded)
+                + self.retained_coverage.as_ref().map_or(0, |c| c.bytes());
+            let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
+            budget.check_peak(0)?;
+            let seeded = diff_horn::seed(&old, &ix, &self.ctx, d, renumbered, limits, &mut budget);
+            normalized_peak = normalized_peak.max(budget.peak());
+            self.accepted_peak = self.accepted_peak.max(normalized_peak);
+            let Some(outcome) = seeded? else {
+                return Ok(ControlFlow::Break(LateRestart::Incompatible {
+                    normalized_peak,
+                }));
+            };
+            stats.incremental = true;
+            self.last_roots = Vec::new();
+            diff_seeds = outcome.seeds;
+            diff_seed_count = outcome.seed_count;
+            None
+        } else if use_additive_diff {
             #[cfg(test)]
             retained_norm::DIFF_ADDITIVE_ENTERED.with(|c| c.set(c.get() + 1));
             stats.incremental = true;
@@ -23348,29 +23426,34 @@ impl Saturation {
         if changed().any(|ax| needs_full_run(ax) && !(additive_el && additive_el_role_axiom(ax))) {
             return true;
         }
-        let outside: Vec<&AxiomKind> = changed()
-            .filter(|a| logical(a) && el_break(a).is_some())
-            .collect();
-        let disj_in_play = k.disjunctive
-            || outside.iter().any(|a| {
-                (!dl::shape(a).horn || dl_norm::has_compact_min_card(a)) && dl_norm::may_accept(a)
-            });
+        // A lower bound deliberately excludes Tier D on both runs. A
+        // stale D verdict cannot select a different tier in that case.
+        let pinned =
+            self.skip_dl && k.key.skip_dl && k.tier == KeptTier::Horn && c.removed.is_empty();
+        let mut outside = false;
+        let mut disj_in_play = !pinned && k.disjunctive;
+        for a in changed().filter(|a| logical(a) && el_break(a).is_some()) {
+            outside = true;
+            disj_in_play |= !pinned
+                && (!dl::shape(a).horn || dl_norm::has_compact_min_card(a))
+                && dl_norm::may_accept(a);
+        }
         if disj_in_play && (self.stale_tier || changed().any(|a| logical(a) && !tier_neutral(a))) {
             return true;
         }
-        let in_play = k.outside || !outside.is_empty();
+        let in_play = k.outside || outside;
         if in_play && k.tier != KeptTier::Horn && changed().any(|a| logical(a) && !horn_neutral(a))
         {
             return true;
         }
         match k.tier {
             KeptTier::El => {
-                !outside.is_empty()
+                outside
                     || (self.uses_el_index_diff(Some(c))
                         && self.interner.len() > 2 * k.nodes + KEPT_SLACK)
             }
             KeptTier::Horn => {
-                (!outside.is_empty() && disj_in_play)
+                (outside && disj_in_play)
                     || self.interner.len() > 2 * k.nodes + KEPT_SLACK
                     || self.dynamic.as_ref().map_or(0, |d| d.len()) > 2 * k.dynamic + KEPT_SLACK
             }

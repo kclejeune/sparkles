@@ -361,7 +361,7 @@ impl<'a> DiffBudget<'a> {
 /// Checks sorted slice `old` is a subset of sorted slice `new`, pushing every element of
 /// `new \ old` into `out` via `on_new`. Returns `Ok(false)` if any element of `old` is
 /// missing from `new` (non-monotone change -> caller falls back cleanly).
-fn diff_sorted_subset<T: Copy + Ord>(
+pub(super) fn diff_sorted_subset<T: Copy + Ord>(
     old: &[T],
     new: &[T],
     mut on_new: impl FnMut(T) -> Result<(), Error>,
