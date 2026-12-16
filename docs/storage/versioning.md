@@ -36,7 +36,7 @@ sparkles snapshot retain --loc ./books-history --keep-age 7d --max-bytes 20GiB
 sparkles snapshot gc --loc ./books-history
 ```
 
-A running server runs the equivalent of `snapshot gc` every minute. States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and commits that expire outside both the retention window and any named snapshot return `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
+A running writable server runs automatic threshold-based history upkeep (`history_tick`) every minute, while read-only servers skip upkeep; `sparkles snapshot gc` runs immediate collection and also forces eligible catalog pruning. States reconstruct from sparse WAL anchors (or in-memory windows), branch timestamp reads inherit parent history strictly before fork time, and commits that expire outside both the retention window and any named snapshot return `HistoryGone`. `Dataset::history()` enforces memory, cancellation, and deadline limits.
 
 The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/ui-tour.md#history-diffs-and-branches)).
 

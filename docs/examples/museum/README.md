@@ -184,7 +184,7 @@ Serve the same store over HTTP after finishing the local `--loc` commands so no 
 sparkles serve --data "$scratch/data" --loc museum="$db" --port 3030
 ```
 
-In a second terminal, wait for dataset readiness and run `vale.rq` against the HTTP endpoint to confirm the same corrected two-row result:
+In a second terminal from the same `docs/examples/museum` directory, wait for dataset readiness and run `vale.rq` against the HTTP endpoint to confirm the same corrected two-row result:
 
 ```sh
 curl --retry 5 -fsS 'http://127.0.0.1:3030/$/ready/museum'

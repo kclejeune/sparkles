@@ -251,7 +251,7 @@ Set `SPARKLES_NODE_NATIVE` to override the compiled `.node` addon loaded by
 
 ### Cross-binding features
 
-Both packages re-export `@sparkles-rdf/common`, sharing the `SparqlDataset` interface, `factory`, `Bindings`, and `CommitReceipt` types, and using `bigint` for commit numbers and quad counts in typed receipts. Code written against `SparqlDataset` runs unchanged against either an embedded `Dataset` or a remote `SparklesClient`:
+Both packages re-export `@sparkles-rdf/common`, sharing the `SparqlDataset` interface, `factory`, `Bindings`, and `CommitReceipt` types, and using `bigint` for commit numbers and quad counts in typed receipts. Code written against `SparqlDataset` runs unchanged against either an embedded `Dataset` or a `RemoteDataset` returned by `SparklesClient.dataset()`:
 
 ```ts
 import { factory, type SparqlDataset } from '@sparkles-rdf/common';
