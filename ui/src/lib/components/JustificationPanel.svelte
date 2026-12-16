@@ -57,7 +57,7 @@
 
 <div class="supports">
   <div class="row">
-    <strong>Minimal asserted supports</strong><button
+    <strong>Minimal asserted supports · commit {commit}</strong><button
       class="btn ghost sm"
       onclick={() => void state.justify()}
       disabled={state.busy}

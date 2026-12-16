@@ -279,6 +279,25 @@ describe('class justification scope and error formatting (P1-2)', () => {
 });
 
 describe('mergeHierarchyDiff', () => {
+  it('renders counts for a large equivalence node without enumerating its peers per badge', () => {
+    const classes = Array.from({ length: 5000 }, (_, i) => 'urn:c' + i);
+    const d = mergeHierarchyDiff({
+      mode: 'diff',
+      assertedParents: new Map(),
+      classification: {
+        nodes: [{ node: 1, classes, parents: [], parentClasses: [], children: 0 }],
+        unsatisfiable: [],
+      },
+    });
+    const meta = d.meta.get(classes[0])!;
+    expect(meta.equivalents).toEqual(classes.slice(1));
+    Object.defineProperty(meta, 'equivalents', {
+      get() {
+        throw new Error('peer list read while rendering a badge');
+      },
+    });
+    expect(diffNodeBadge(meta, 'diff').text).toBe('≡ 5000');
+  });
   const assertedParents = parentsFromChildrenMap(
     [`${EX}Animal`],
     new Map([

@@ -31,10 +31,10 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
       },
     });
     expect(body).toContain('Unsatisfiability debugger');
-    expect(body).toContain('1 root cause');
+    expect(body).toContain('1 hierarchy root');
     expect(body).toContain('2 propagated');
     expect(body).toContain('ex:RootBad');
-    expect(body).toContain('blocks 2 subclasses');
+    expect(body).toContain('above 2 subclasses');
     expect(body).toContain('Why?');
   });
 
@@ -58,7 +58,7 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
     expect(body).toContain('data-testid="unsat-unclustered-count"');
     expect(body).toContain('2 unsatisfiable');
     expect(body).not.toContain('data-testid="unsat-root-count"');
-    expect(body).toContain('Expand the');
+    expect(body).toContain('asserted hierarchy is incomplete');
     expect(body).toContain('ex:BadA');
 
     // Custom unclusteredReason (e.g. materialized diagnostics shortcuts) is rendered verbatim.

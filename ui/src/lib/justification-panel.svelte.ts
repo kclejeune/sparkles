@@ -23,13 +23,7 @@ export function justificationTargetKey(p: {
   profile?: string;
   inputs?: api.JustificationInputs;
 }): string {
-  const inputsKey = p.inputs
-    ? `${p.inputs.dataGraphs.join(',')}|${(p.inputs.ontologyGraphs ?? []).join(',')}|${p.inputs.imports ?? ''}`
-    : '';
-  const findingKey = p.finding
-    ? `${p.finding.check}|${p.finding.rule}|${p.finding.focus.type}:${p.finding.focus.value}`
-    : '';
-  return `${p.ds}\0${p.commit}\0${p.classIri ?? ''}\0${findingKey}\0${p.profile ?? ''}\0${inputsKey}`;
+  return JSON.stringify([p.ds, p.commit, p.classIri, p.finding, p.profile, p.inputs]);
 }
 
 /**
@@ -100,8 +94,12 @@ export class JustificationPanelState {
         signal: ctl.signal,
       });
       if (this.#generation === current) {
-        this.results = report.results[0]?.justifications ?? [];
-        this.complete = report.complete;
+        const result = report.results[0];
+        if (report.commit !== p.commit || (result && p.classIri && result.class !== p.classIri)) {
+          throw new Error('The justification does not match the requested revision or class.');
+        }
+        this.results = result?.holds ? result.justifications : [];
+        this.complete = report.complete && (result?.complete ?? true);
       }
     } catch (failure) {
       if (

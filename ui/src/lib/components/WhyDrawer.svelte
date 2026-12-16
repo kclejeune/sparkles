@@ -41,6 +41,10 @@
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { OWL_SAME_AS } from '$lib/reasoning-ux';
   import type { WhyTriple as Triple } from '$lib/why';
+  import { auth } from '$lib/auth.svelte';
+  import { cachedServerInfo, type SupportFact } from '$lib/api';
+  import { splitTarget } from '$lib/branches';
+  import SupportRemovalPreview from './SupportRemovalPreview.svelte';
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
   import WhyPanel from './WhyPanel.svelte';
@@ -49,6 +53,7 @@
     ds,
     target,
     prefixes = {},
+    allowRepair = false,
     onshow,
     onopen,
     onclose,
@@ -59,12 +64,34 @@
     target: WhyDrawerTarget | null;
     prefixes?: PrefixMap;
     /** Optional callback to highlight premise triples on an active graph canvas. */
+    allowRepair?: boolean;
     onshow?: (triples: Triple[]) => void;
     /** Navigate to a clicked IRI inside the proof or justification. */
     onopen?: (iri: string) => void;
     onclose: () => void;
   } = $props();
 
+  const source = $derived(splitTarget(ds));
+  let writable = $state(false);
+  let removal = $state<SupportFact | null>(null);
+  const permitted = $derived(
+    allowRepair && auth.can(source.name, 'admin') && auth.can(source.name, 'write'),
+  );
+  $effect(() => {
+    void ds;
+    writable = false;
+    removal = null;
+    if (!permitted || target?.kind !== 'class') return;
+    let current = true;
+    void cachedServerInfo()
+      .then((info) => {
+        if (current) writable = !info.readOnly;
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  });
   const uid = $props.id();
   const titleId = `why-drawer-title-${uid}`;
   let backdropPress = false;
@@ -235,6 +262,11 @@
           inputs={target.inputs}
           scopeNotice={target.scopeNotice}
           {prefixes}
+          onremove={permitted && writable
+            ? (fact) => {
+                removal = fact;
+              }
+            : undefined}
           autoStart
           onopen={onopen
             ? (iri) => {
@@ -244,6 +276,17 @@
             : undefined}
         />
       </div>
+      {#if removal && permitted && writable}
+        <SupportRemovalPreview
+          name={source.name}
+          source={source.branch}
+          commit={target.commit}
+          fact={removal}
+          initialProfile={target.profile}
+          {prefixes}
+          onclose={() => (removal = null)}
+        />
+      {/if}
     {:else}
       {#if target.cluster && target.cluster.length > 2}
         <div class="cluster-bar" aria-label="Equivalence cluster members">

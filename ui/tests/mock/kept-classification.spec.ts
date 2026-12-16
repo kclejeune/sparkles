@@ -102,9 +102,12 @@ test('an inferred URL and tree toggle never classify implicitly', async ({ page 
   const asserted = page.getByRole('tree', { name: 'Classes (asserted)' });
   await expect(asserted.getByRole('button', { name: 'Agent', exact: true })).toBeVisible();
   expect(posts).toEqual([]);
-  const toggle = page.getByRole('checkbox', { name: /inferred/i });
-  await toggle.uncheck();
-  await toggle.check();
+  await page.getByRole('button', { name: 'Asserted', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Asserted', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await page.getByRole('button', { name: 'Inferred', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Inferred', exact: true })).toBeVisible();
   expect(posts).toEqual([]);
   await page.getByRole('button', { name: 'Classify tree', exact: true }).click();

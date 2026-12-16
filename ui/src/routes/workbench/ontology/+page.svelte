@@ -54,6 +54,7 @@
     annotationAssertion,
     buildTree,
     dlQuery,
+    resolveManchesterName,
     DL_ANSWERS,
     declaration,
     entityName,
@@ -189,6 +190,14 @@
   );
   const inferredOn = $derived(hierarchyMode !== 'asserted');
   let whyTarget = $state<WhyDrawerTarget | null>(null);
+  $effect(() => {
+    void target;
+    void graph;
+    void withImports;
+    void importsRev;
+    void summary?.commit;
+    whyTarget = null;
+  });
   const inferredKind = $derived<InferredKind | null>(
     kindTab && ['Class', 'ObjectProperty', 'DataProperty', 'NamedIndividual'].includes(kindTab)
       ? (kindTab as InferredKind)
@@ -820,12 +829,19 @@
     void levelEpoch;
     let active = true;
     untrack(() => {
-      void lt.reveal(iri).then((anc) => {
-        if (!active) return;
-        const cur = openSet(k);
-        if (!anc.every((a) => cur.has(a))) opened = { ...opened, [k]: new Set([...cur, ...anc]) };
-        scrollToRow(iri);
-      });
+      void lt
+        .reveal(iri)
+        .then((anc) => {
+          if (!active) return;
+          const cur = openSet(k);
+          if (!anc.every((a) => cur.has(a))) opened = { ...opened, [k]: new Set([...cur, ...anc]) };
+          scrollToRow(iri);
+        })
+        .catch((error) => {
+          // Removing a class can retire the selection before the new head arrives.
+          if (active && !(error instanceof api.ApiError && error.status === 404))
+            lt.error = api.errorMessage(error);
+        });
     });
     return () => {
       active = false;
@@ -960,20 +976,25 @@
         })
       : null,
   );
-  const diffKeep = $derived.by(() => {
+  // Search the cached labels and the server's search hits. Sorting or filtering
+  // a large level must not schedule a label request for every member.
+  const diffName = (id: string) =>
+    iriForm.mode === 'label'
+      ? (preferredLabel(explicit.labels.get(id), langs) ?? treeName(id))
+      : id;
+  const diffTree = $derived.by(() => {
     const d = mergedDiff;
-    if (!d || hierarchyMode !== 'diff' || !filter.trim()) return null;
-    return filterTree(
-      {
-        roots: d.roots,
-        children: d.children,
-        nodes: new Set(d.meta.keys()),
-        parents: parentsFromChildrenMap(d.roots, d.children),
-      },
-      (id) => preferredLabel(explicit.labels.get(id), langs) ?? nameOf(id),
-      filter,
-    );
+    if (!d || hierarchyMode !== 'diff') return null;
+    return {
+      roots: d.roots,
+      children: d.children,
+      nodes: new Set(d.meta.keys()),
+      parents: parentsFromChildrenMap(d.roots, d.children),
+    };
   });
+  const diffKeep = $derived(
+    filter.trim() && diffTree ? filterTree(diffTree, diffName, filter) : null,
+  );
   function diffBadge(id: string, parent: string | null) {
     return diffNodeBadge(
       mergedDiff?.meta.get(id),
@@ -2118,8 +2139,8 @@
                             mergedDiff?.unsatReport.clustered === false
                               ? 'Minimal asserted support axioms'
                               : role === 'root'
-                                ? 'Root cause — fix these axioms first'
-                                : 'Propagated from a root unsatisfiable superclass',
+                                ? 'Hierarchy root. Review the asserted supports to establish a cause.'
+                                : 'Downstream in the asserted hierarchy',
                         };
                       }}
                     />
@@ -2162,7 +2183,10 @@
                       label="Classes (asserted vs inferred diff)"
                       roots={mergedDiff.roots}
                       children={(id) => mergedDiff?.children.get(id) ?? []}
-                      name={(id) => inferredIriName(id)}
+                      name={diffName}
+                      onview={(ids) => {
+                        if (iriForm.mode === 'label') for (const id of ids) explicit.wantLabel(id);
+                      }}
                       sub={subOf}
                       keep={diffKeep}
                       badge={(id, parent) => diffBadge(id, parent).text}
@@ -2352,8 +2376,8 @@
                                     mergedDiff?.unsatReport.clustered === false
                                       ? 'Minimal asserted support axioms'
                                       : role === 'root'
-                                        ? 'Root cause — fix these axioms first'
-                                        : 'Propagated from a root unsatisfiable superclass',
+                                        ? 'Hierarchy root. Review the asserted supports to establish a cause.'
+                                        : 'Downstream in the asserted hierarchy',
                                 };
                               }}
                             />
@@ -2857,6 +2881,7 @@
 </Modal>
 
 <WhyDrawer
+  allowRepair={canWrite}
   ds={target}
   target={whyTarget}
   {prefixes}
@@ -2971,11 +2996,21 @@
         {dlProblem.error}
         {#if dlProblem.candidates?.length}
           <span>It could be</span>
-          {#each dlProblem.candidates as c, i (c.iri)}
-            <code title={c.iri}>{c.label ?? iriName(c.iri, prefixes)}</code>{i <
-            dlProblem.candidates.length - 1
-              ? ', '
-              : '.'}
+          {#each dlProblem.candidates as c (c.iri)}
+            {@const resolved =
+              dlRan?.text === dlText ? resolveManchesterName(dlText, dlProblem, c.iri) : null}
+            <button
+              type="button"
+              class="btn sm"
+              disabled={!resolved || dlBusy}
+              onclick={() => {
+                const expression = resolved;
+                if (!expression) return;
+                dlText = expression;
+                dlProblem = null;
+                void runDl(expression);
+              }}>{c.label ?? c.kind} · {c.iri}</button
+            >
           {/each}
         {/if}
       </div>
@@ -3054,6 +3089,28 @@
       {:else if dlResult.satisfiable === false}
         <p class="problem" role="alert">
           The expression is unsatisfiable. It is equivalent to owl:Nothing and has no instances.
+          {#if typeof dlResult.expression.json === 'string'}
+            <button
+              class="btn sm"
+              onclick={(e) => {
+                const result = dlResult;
+                if (!result || typeof result.expression.json !== 'string') return;
+                whyTarget = {
+                  kind: 'class',
+                  classIri: result.expression.json,
+                  commit: result.commit,
+                  profile: 'owl-rl',
+                  inputs: buildClassJustificationInputs(sel.graph, sel.imports),
+                  scopeNotice: classJustificationScopeNotice(
+                    result.reasoning.engine === 'el' ? 'el' : undefined,
+                    sel.graph,
+                    sel.imports,
+                  ),
+                  opener: e.currentTarget,
+                };
+              }}>Why?</button
+            >
+          {/if}
         </p>
       {/if}
       {#each DL_ANSWERS as [k, label] (k)}
@@ -3369,6 +3426,8 @@
     flex: none;
   }
   .diff-pane {
+    flex: 1;
+    overflow: auto;
     display: flex;
     flex-direction: column;
     min-height: 0;

@@ -73,3 +73,20 @@ test('a previous query keeps its own rewrite profile after switching branches', 
   await expect(page.getByRole('button', { name: /^Options scratch-s2/ })).toBeVisible();
   await expect(inspector).toContainText('3 outside QL');
 });
+
+test('a filtered class keeps distinct edge evidence under both parents', async ({ page }) => {
+  await page.goto('/ui/workbench/ontology?ds=uni');
+  for (const label of ['Agent', 'Person', 'Employee']) {
+    await page
+      .getByRole('button', { name: 'Expand ' + label, exact: true })
+      .first()
+      .click();
+  }
+  await expect(page.getByRole('button', { name: 'Professor', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Diff', exact: true }).click();
+  await page.getByRole('button', { name: 'Classify tree', exact: true }).click();
+  const tree = page.getByRole('tree', { name: /asserted vs inferred diff/ });
+  await page.getByLabel('Filter', { exact: true }).fill('Professor');
+  await expect(tree.getByRole('treeitem', { name: /Professor, asserted/ }).first()).toBeVisible();
+  await expect(tree.getByRole('treeitem', { name: /Professor, inferred/ }).first()).toBeVisible();
+});

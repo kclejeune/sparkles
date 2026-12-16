@@ -1,4 +1,4 @@
-import type { SupportFact, Term } from './api';
+import type { Branch, SupportFact, Term } from './api';
 
 /** RDF Patch keeps stored blank labels through <_:label> and an exact prev header. */
 export function patchTerm(term: Term): string {
@@ -42,4 +42,26 @@ export function removalPatch(fact: SupportFact, branchId: string, head: number):
     throw new Error('The branch returned an invalid commit identity.');
   const graph = fact.graph === 'default' ? '' : ` ${patchTerm(fact.graph)}`;
   return `H prev <urn:uuid:${branchId}#commit:${head}> .\nTX .\nD ${fact.triple.map(patchTerm).join(' ')}${graph} .\nTC .\n`;
+}
+
+export function unchangedDraft(
+  draft: Branch,
+  current: Branch | undefined,
+  source: string,
+  commit: number,
+) {
+  return (
+    !!current &&
+    draft.name.startsWith('support-') &&
+    draft.name !== source &&
+    current.name === draft.name &&
+    current.id === draft.id &&
+    current.head === draft.head &&
+    current.ahead === 0 &&
+    !current.protected &&
+    !current.broken &&
+    current.from?.branch === source &&
+    current.from.seq === commit &&
+    current.from.branchId === draft.from?.branchId
+  );
 }

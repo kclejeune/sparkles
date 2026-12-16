@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  resolveManchesterName,
   ontologyMetrics,
   ancestorsOf,
   buildFrame,
@@ -734,4 +735,18 @@ describe('ontology metrics reads', () => {
     expect(options.signal).toBe(controller.signal);
     expect(options.cache).toBe('no-store');
   });
+});
+
+it('resolves only the ambiguous Manchester span, including after a surrogate pair', () => {
+  const text = '😀 and Cat or Cat';
+  const issue = {
+    reason: 'ambiguous' as const,
+    error: 'ambiguous',
+    start: 7,
+    end: 10,
+    candidates: [{ kind: 'Class', iri: 'urn:cat', label: 'Cat' }],
+  };
+  expect(resolveManchesterName(text, issue, 'urn:cat')).toBe('😀 and <urn:cat> or Cat');
+  expect(resolveManchesterName(text, issue, 'urn:dog')).toBeNull();
+  expect(resolveManchesterName(text, { ...issue, end: 100 }, 'urn:cat')).toBeNull();
 });

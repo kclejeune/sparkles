@@ -4,7 +4,7 @@
   import * as api from '$lib/api';
   import { onBranch } from '$lib/branches';
   import type { PrefixMap } from '$lib/rdf';
-  import { removalPatch } from '$lib/support-patch';
+  import { removalPatch, unchangedDraft } from '$lib/support-patch';
   import Modal from './Modal.svelte';
   import TermView from './TermView.svelte';
   import EntailmentDiffView from './EntailmentDiffView.svelte';
@@ -49,6 +49,25 @@
       ? `${resolve('/datasets/[name]', { name })}?branch=${encodeURIComponent(draft.name)}`
       : '',
   );
+  async function discard() {
+    if (!draft || receipt || busy) return;
+    const branch = draft;
+    busy = true;
+    error = '';
+    preview = null;
+    try {
+      const current = (await api.branches(name)).branches.find((b) => b.name === branch.name);
+      if (!unchangedDraft(branch, current, source, commit))
+        throw new Error('The draft changed or was replaced. It was not discarded.');
+      await api.deleteBranch(name, branch.name);
+      open = false;
+      onclose();
+    } catch (e) {
+      error = api.errorMessage(e);
+    } finally {
+      busy = false;
+    }
+  }
   async function prepare() {
     controller?.abort();
     controller = new AbortController();
@@ -65,11 +84,17 @@
           from: source,
           at: `commit:${commit}`,
         });
-        if (branch.name !== branchName || branch.name === 'main')
+        if (
+          branch.name !== branchName ||
+          branch.name === 'main' ||
+          branch.name === source ||
+          branch.from?.branch !== source ||
+          branch.from.seq !== commit
+        )
           throw new Error('The server did not create the requested draft branch.');
         draft = branch;
-        patch = removalPatch(fact, branch.id, branch.head);
       }
+      patch = removalPatch(fact, branch.id, branch.head);
       const query = new URLSearchParams({ dryRun: 'true', entailments: 'true', changes: '1' });
       if (profile) query.set('profile', profile === 'asserted' ? 'rules' : profile);
       if (profile === 'asserted') query.set('rules', '');
@@ -137,7 +162,13 @@
   }
 </script>
 
-<Modal bind:open title="Remove a support fact on a branch" width={760} {onclose}>
+<Modal
+  closeDisabled={busy}
+  bind:open
+  title="Remove a support fact on a branch"
+  width={760}
+  {onclose}
+>
   <p>
     This creates a draft branch from <strong>{source}</strong> at commit {commit}. Preview the
     removal, then apply it to that branch.
@@ -174,12 +205,16 @@
   {/if}
   {#snippet actions()}
     <button
+      disabled={busy}
       class="btn ghost"
       onclick={() => {
         open = false;
         onclose();
       }}>Close</button
     >
+    {#if draft && !receipt}<button class="btn" disabled={busy} onclick={discard}
+        >Discard unchanged draft</button
+      >{/if}
     {#if !receipt}<button class="btn" onclick={prepare} disabled={busy}
         >{busy ? 'Working…' : draft ? 'Preview removal again' : 'Create branch and preview'}</button
       >

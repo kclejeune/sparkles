@@ -191,8 +191,8 @@ export type UnsatClusterReport = {
  * superclass/dependency subgraph restricted to the unsatisfiable set.
  *
  * A class (or cycle of classes) in `unsatisfiable` that has no asserted superclass or
- * dependency in another unsatisfiable component is a root cause. Any unsatisfiable class
- * that reaches a root cause via asserted subsumption edges is downstream/propagated.
+ * dependency in another unsatisfiable component is a hierarchy root. Only the proof
+ * establishes whether a particular assertion contributes to unsatisfiability.
  */
 export function clusterUnsatisfiableClasses(
   unsatisfiable: readonly string[],
@@ -736,9 +736,10 @@ export function mergeHierarchyDiff(input: {
     for (const n of classification.nodes) nodeById.set(n.node, n);
     for (const n of classification.nodes) {
       const named = n.classes.filter((c) => c !== OWL_THING && c !== OWL_NOTHING);
-      if (named.length > 1 && !n.classes.includes(OWL_NOTHING)) equivalentGroups++;
+      const equivalent = named.length > 1 && !n.classes.includes(OWL_NOTHING);
+      if (equivalent) equivalentGroups++;
       for (const c of named) {
-        if (named.length > 1 && !n.classes.includes(OWL_NOTHING)) {
+        if (equivalent) {
           equivalentsMap.set(c, named);
         }
         const ps = inferredParentsMap.get(c) ?? new Set<string>();

@@ -79,36 +79,44 @@
   $effect(() => {
     // a different dataset: forget the old report
     void target;
+    removal = null;
+    whyTarget = null;
+    ctl?.abort();
     report = null;
     error = null;
   });
 
   async function run(limit = 100) {
     ctl?.abort();
-    ctl = new AbortController();
+    const request = new AbortController();
+    ctl = request;
     running = true;
     error = null;
     lastLimit = limit;
     const t0 = performance.now();
     try {
       const checks = CHECKS.filter((c) => selected[c.id]).map((c) => c.id);
-      report = await api.diagnostics(target, {
+      const result = await api.diagnostics(target, {
         checks: checks.length === CHECKS.length ? undefined : checks,
         closure,
         justify: includeSupports,
         limit,
         reasoning: hasInferences ? useInferences : undefined,
-        signal: ctl.signal,
+        signal: request.signal,
       });
+      if (request.signal.aborted) return;
+      report = result;
       ms = performance.now() - t0;
     } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError')) {
+      if (!request.signal.aborted && !(e instanceof DOMException && e.name === 'AbortError')) {
         error = api.errorMessage(e);
         report = null;
       }
     } finally {
-      running = false;
-      ctl = null;
+      if (ctl === request) {
+        running = false;
+        ctl = null;
+      }
     }
   }
 
@@ -253,8 +261,8 @@
               unsatReport?.clustered === false
                 ? 'Minimal support axioms explaining why this class is unsatisfiable'
                 : role === 'root'
-                  ? 'Root cause — resolving these axioms may fix downstream classes'
-                  : 'Downstream class inheriting unsatisfiability',
+                  ? 'Hierarchy root. Review the asserted supports to establish a cause.'
+                  : 'Downstream in the asserted hierarchy',
             finding,
           };
         }}
@@ -322,7 +330,7 @@
                       initialComplete={f.justificationComplete}
                       profile={report.scope.inferences.included ? undefined : 'asserted'}
                       onopen={openIri}
-                      onremove={canWrite && auth.can(name, 'write')
+                      onremove={canWrite && auth.can(name, 'admin') && auth.can(name, 'write')
                         ? (fact) => {
                             removal = {
                               fact,
@@ -345,7 +353,7 @@
     ds={target}
     {prefixes}
     onopen={openIri}
-    onremove={canWrite && auth.can(name, 'write')
+    onremove={canWrite && auth.can(name, 'admin') && auth.can(name, 'write')
       ? (fact, commit, profile) => {
           removal = { fact, commit, profile };
         }
@@ -353,7 +361,7 @@
   />
 </div>
 
-{#if removal}<SupportRemovalPreview
+{#if removal && canWrite && auth.can(name, 'admin')}<SupportRemovalPreview
     {name}
     source={branch ?? 'main'}
     commit={removal.commit}
@@ -366,6 +374,7 @@
   />{/if}
 
 <WhyDrawer
+  allowRepair={canWrite}
   ds={target}
   target={whyTarget}
   {prefixes}

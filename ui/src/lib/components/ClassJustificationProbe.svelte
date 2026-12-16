@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import * as api from '$lib/api';
   import type { PrefixMap } from '$lib/rdf';
+  import ReviewPage from './ReviewPage.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
   let {
     ds,
@@ -84,32 +85,35 @@
   </div>
   {#if error}<p class="error-box">{error}</p>{/if}
   {#if report}
-    {#each report.results as result, index (index)}
-      <section>
-        <h4>{result.class}</h4>
-        {#if result.holds && result.finding}
-          <p>A fresh instance causes an inconsistency.</p>
-          <JustificationPanel
-            {ds}
-            finding={result.finding}
-            commit={report.commit}
-            {prefixes}
-            classIri={result.class ?? undefined}
-            profile={profile || undefined}
-            initials={result.justifications}
-            {onopen}
-            onremove={onremove
-              ? (fact) => onremove?.(fact, report!.commit, profile || undefined)
-              : undefined}
-            initialComplete={result.complete}
-          />
-        {:else}<p class="faint">
-            {result.complete
-              ? 'No inconsistency was found for a fresh instance.'
-              : 'The search did not establish a result within its budget.'}
-          </p>{/if}
-      </section>
-    {/each}
+    <p>Commit {report.commit}</p>
+    <ReviewPage items={report.results} label="Class checks"
+      >{#snippet children(rows)}{#each rows as result, index (result.class ?? index)}
+          <section>
+            <h4>{result.class}</h4>
+            {#if result.holds && (result.class || result.finding)}
+              <p>A fresh instance causes an inconsistency.</p>
+              <JustificationPanel
+                {ds}
+                finding={result.finding ?? undefined}
+                commit={report!.commit}
+                {prefixes}
+                classIri={result.class ?? undefined}
+                profile={profile || undefined}
+                initials={result.justifications}
+                {onopen}
+                onremove={onremove
+                  ? (fact) => onremove?.(fact, report!.commit, profile || undefined)
+                  : undefined}
+                initialComplete={result.complete}
+              />
+            {:else}<p class="faint">
+                {result.complete
+                  ? 'No inconsistency was found for a fresh instance.'
+                  : 'The search did not establish a result within its budget.'}
+              </p>{/if}
+          </section>
+        {/each}{/snippet}</ReviewPage
+    >
     {#if !report.complete}<p class="faint">
         The search is incomplete. More classes or supports may exist.
       </p>{/if}

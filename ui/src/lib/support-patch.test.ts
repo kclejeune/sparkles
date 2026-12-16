@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { SupportFact } from './api';
-import { patchTerm, removalPatch } from './support-patch';
+import type { Branch, SupportFact } from './api';
+import { unchangedDraft, patchTerm, removalPatch } from './support-patch';
 
 const id = '9d0c41e2-0000-4000-8000-000000000000';
 const fact: SupportFact = {
@@ -52,4 +52,27 @@ describe('support removals as RDF Patch', () => {
     expect(() => removalPatch(fact, 'bad\nTX .', 42)).toThrow('commit identity');
     expect(() => removalPatch(fact, id, Number.MAX_SAFE_INTEGER + 1)).toThrow('commit identity');
   });
+});
+
+it('only discards the same unchanged support draft with its original source', () => {
+  const draft = {
+    id,
+    name: 'support-123',
+    from: { branch: 'main', branchId: 'original', seq: 7 },
+    head: 7,
+    ahead: 0,
+    protected: false,
+  } as Branch;
+  expect(unchangedDraft(draft, draft, 'main', 7)).toBe(true);
+  for (const change of [
+    { id: 'replacement' },
+    { head: 8 },
+    { protected: true },
+    { ahead: 1 },
+    { from: null },
+    { name: 'main' },
+  ]) {
+    expect(unchangedDraft(draft, { ...draft, ...change }, 'main', 7)).toBe(false);
+  }
+  expect(unchangedDraft(draft, draft, draft.name, 7)).toBe(false);
 });

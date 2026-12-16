@@ -811,6 +811,26 @@ export type ManchesterProblem = {
   candidates: { iri: string; kind: string; label: string | null }[];
 };
 
+export function resolveManchesterName(
+  text: string,
+  problem: ManchesterProblem,
+  iri: string,
+): string | null {
+  const { start, end } = problem;
+  if (
+    problem.reason !== 'ambiguous' ||
+    !problem.candidates.some((c) => c.iri === iri) ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 0 ||
+    end <= start ||
+    end > text.length ||
+    /[<>\s]/.test(iri)
+  )
+    return null;
+  return text.slice(0, start) + '<' + iri + '>' + text.slice(end);
+}
+
 export type Parsed = { value: unknown; ofn: string; manchester: string | null };
 
 const isProblem = (b: unknown): b is ManchesterProblem =>

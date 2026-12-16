@@ -130,3 +130,17 @@ describe('JustificationPanelState (P1-1 autoStart loop & P1-2 scope/errors)', ()
     panel.destroy();
   });
 });
+
+it('rejects support from a different revision or class', async () => {
+  const panel = new JustificationPanelState(async () => makeReport('urn:other'));
+  for (const [commit, classIri] of [
+    [6, 'urn:other'],
+    [7, 'urn:expected'],
+  ] as const) {
+    panel.sync({ ds: 'uni', commit, classIri });
+    await panel.justify();
+    expect(panel.results).toEqual([]);
+    expect(panel.error).toMatch(/revision or class/);
+  }
+  panel.destroy();
+});
