@@ -1121,11 +1121,14 @@ impl Catalog {
     }
     /// Registered and recovery roots cannot acquire create semantics.
     fn open_existing_dataset(&self, name: &str, expected: Option<Uuid>) -> Result<Dataset> {
+        self.open_existing_at(name, &self.database_dir(name)?, expected)
+    }
+    fn open_existing_at(&self, name: &str, root: &Path, expected: Option<Uuid>) -> Result<Dataset> {
         let mut opts = self.dataset_options(name);
         if let Some(caches) = &self.inner.caches {
             opts.store.shared = Some(caches.scope());
         }
-        let store = Store::open_existing(&self.database_dir(name)?, opts.store.clone(), expected)?;
+        let store = Store::open_existing(root, opts.store.clone(), expected)?;
         self.apply_index_settings_source(name, &store);
         Dataset::try_from_store_with(store, opts)
     }
@@ -1203,12 +1206,23 @@ impl Catalog {
         self.available(name, false)?;
         self.attach_locked(name, source)
     }
+    /// Attach a persistent dataset without creating its root or an empty generation
+    /// if the directory disappears before the store takes its lock.
+    pub fn attach_existing(&self, name: &str, root: &Path) -> Result<Dataset> {
+        let _g = self.manage()?;
+        self.available(name, false)?;
+        let ds = self.open_existing_at(name, root, None)?;
+        Ok(self.insert_attachment(name, DatasetKind::Persistent, ds))
+    }
     fn attach_locked(&self, name: &str, source: Attach) -> Result<Dataset> {
         let (kind, loc) = match &source {
             Attach::Memory => (DatasetKind::Memory, None),
             Attach::Directory(p) => (DatasetKind::Persistent, Some(p.as_path())),
         };
         let ds = self.open_dataset(name, kind, loc)?;
+        Ok(self.insert_attachment(name, kind, ds))
+    }
+    fn insert_attachment(&self, name: &str, kind: DatasetKind, ds: Dataset) -> Dataset {
         self.inner.entries.write().insert(
             name.into(),
             Entry {
@@ -1218,7 +1232,7 @@ impl Catalog {
                 revision: None,
             },
         );
-        Ok(ds)
+        ds
     }
     /// Unregister a dataset and remove the directory of a managed persistent one.
     /// Like [`rename`](Self::rename), it refuses while a managed persistent dataset has

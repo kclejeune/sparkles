@@ -1700,3 +1700,27 @@ fn a_delete_from_a_branch_round_does_not_wait_forever_for_the_branch_cache() {
     drop(ds);
     assert!(cat.delete("source").unwrap());
 }
+
+#[test]
+fn attach_existing_does_not_recreate_a_removed_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let saved = dir.path().join("saved");
+    let cat = Catalog::memory(Default::default());
+    drop(Store::open(&root, Default::default()).unwrap());
+    // Model removal between the CLI's diagnostic check and the actual open.
+    assert!(root.join("CURRENT").is_file());
+    std::fs::rename(&root, &saved).unwrap();
+    assert!(cat.attach_existing("local", &root).is_err());
+    assert!(!root.exists());
+    assert!(cat.get("local").is_none());
+
+    std::fs::create_dir(&root).unwrap();
+    assert!(cat.attach_existing("local", &root).is_err());
+    assert!(!root.join("CURRENT").exists());
+    assert!(cat.get("local").is_none());
+
+    let ds = cat.attach_existing("local", &saved).unwrap();
+    assert_eq!(ds.store().root(), Some(saved.as_path()));
+    assert!(cat.get("local").is_some());
+}

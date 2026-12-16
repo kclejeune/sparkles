@@ -1903,12 +1903,25 @@ impl AppState {
                     .unwrap_or_else(|| self.data_dir.join("databases").join(name)),
             ),
         };
+        self.attach_with(name, || self.catalog.attach(name, source))
+    }
+
+    /// Attach a local database without permitting implicit creation at open time.
+    pub fn attach_existing(&self, name: &str, root: &Path) -> Result<Arc<Dataset>> {
+        self.attach_with(name, || self.catalog.attach_existing(name, root))
+    }
+
+    fn attach_with(
+        &self,
+        name: &str,
+        open: impl FnOnce() -> sparkles::Result<sparkles::Dataset>,
+    ) -> Result<Arc<Dataset>> {
         self.catalog.set_defaults(sparkles::DatasetOptions {
             store: self.store_opts.clone(),
             closure_cache_triples: self.reason_cache_triples,
             ..Default::default()
         });
-        self.catalog.attach(name, source)?;
+        open()?;
         let dataset = self.get(name).expect("attached");
         if self.data_dir.as_os_str().is_empty()
             && let Some(root) = dataset.store.root()

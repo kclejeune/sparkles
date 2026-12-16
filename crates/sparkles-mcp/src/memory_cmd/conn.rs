@@ -256,7 +256,7 @@ impl Conn {
             )));
         }
         let st = Arc::new(st);
-        st.attach(&dataset, crate::state::DbType::Persistent, Some(loc))?;
+        st.attach_existing(&dataset, loc)?;
         let router = crate::http::router(st);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

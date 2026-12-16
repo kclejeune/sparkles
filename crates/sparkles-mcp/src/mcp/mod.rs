@@ -857,7 +857,7 @@ pub fn run_with_hooks(
             if !path.join("CURRENT").is_file() {
                 bail!("--loc {l}: {} is not a database directory", path.display());
             }
-            st.attach(&name, DbType::Persistent, Some(&path))?;
+            st.attach_existing(&name, &path)?;
         }
     } else {
         let ds = st.attach(&args.name, DbType::Mem, None)?;
