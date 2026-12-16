@@ -118,6 +118,50 @@ fn i15_conservative_discovery_covers_deleted_forward_and_inverse_arcs() {
 }
 
 #[test]
+fn hub_insertions_and_deletions_charge_each_state_but_admit_each_reader_once() {
+    const DEGREE: usize = 512;
+    let (store, before, plan) = fixture("ex:stable ex:p ex:hub .");
+    let mut arcs = String::new();
+    for i in 0..DEGREE {
+        writeln!(arcs, "ex:n{i} ex:p ex:hub . ex:hub ex:r ex:n{i} .").unwrap();
+    }
+    let mut previous = before;
+    for change in ["INSERT", "DELETE"] {
+        update(
+            &store,
+            &format!("PREFIX ex: <http://ex.org/> {change} DATA {{ {arcs} }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let current = store.snapshot();
+        let pre = DataGraph::new(previous, None, &[], &[]).unwrap();
+        let post = DataGraph::new(current.clone(), None, &[], &[]).unwrap();
+        let resolved = plan.resolve(&current, &|| Ok(())).unwrap();
+        let hub = id(&current, "hub");
+        // Each reader occurs in both directions in one state. The stable edge
+        // occurs once in each state. The root also occupies a node slot.
+        let nodes = DEGREE + 2;
+        let edges = DEGREE * 2 + 2;
+        for (n, e, complete) in [
+            (nodes, edges, true),
+            (nodes - 1, edges, false),
+            (nodes, edges - 1, false),
+        ] {
+            let mut walk = Walk::new(n, e, &|| Ok(()));
+            let region = walk
+                .affected(&resolved, [Some(&post), Some(&pre)], vec![hub])
+                .unwrap();
+            assert_eq!(region.is_some(), complete, "{change} {n} {e}");
+            if let Some(region) = region {
+                assert_eq!(region.len(), nodes);
+                assert_eq!(walk.edges_left, 0);
+            }
+        }
+        previous = current;
+    }
+}
+
+#[test]
 fn i15_stop_during_reader_scan_returns_cancellation() {
     let (_, snap, plan) = fixture("ex:a ex:p ex:hub . ex:b ex:p ex:hub .");
     let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();

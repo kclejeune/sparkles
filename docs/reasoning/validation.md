@@ -96,6 +96,12 @@ With `--grandfather`, unrelated edits commit cleanly when an existing person lac
 
 Guards fail closed when a schema cannot load, localize affected focus nodes and typings on ordinary writes, and fall back to full validation on shape edits, unlocalizable predicates, or wide impact. Copied ShEx schemas verify digests before install or reuse, and local `--no-validate` writes flag the individual commit as `unvalidated`. Validation emits `sparkles_validation_*` metrics, access logs, and `sparkles stats` entries. Shape forms edit nested blank nodes, SHACL 1.2 lists, and `sh:or`/`sh:xone` atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)), while Explore badges violations and previews dry-run fixes ([USAGE.md](../USAGE.md#the-validation-overlay)).
 
+The ShEx guard scans readers in the states before and after a write. Each distinct
+node occupies one slot, while every scanned edge counts against the walk limit.
+Exhausting either allowance triggers full validation. Cancellation, a deadline or a
+refused allocation stops the write. Typing counts repeated dependencies on the same
+pair once per reader and checks the forward and reverse offsets before allocation.
+
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
 ## Gate suite validation

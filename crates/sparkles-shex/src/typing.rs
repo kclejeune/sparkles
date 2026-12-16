@@ -2399,6 +2399,11 @@ fn refine(
     // Hold the forward CSR's admission while building its reverse.
     let starts = &graph.starts.values;
     let edges = &graph.edges.values;
+    // The reverse CSR has exactly one entry per deduplicated forward edge.
+    // Check its final offset before reserving either reverse array, even if
+    // the first row alone would fit. A stop takes precedence over refusal.
+    env.limits.check()?;
+    edge_offset(0, edges.len(), graph.edge_limit)?;
     let rows = starts.len();
     let row_bytes = allocation_bytes::<u32>(rows)?;
     let _reverse = env.reserve_dependencies(row_bytes + allocation_bytes::<u32>(edges.len())?)?;
@@ -3203,6 +3208,68 @@ mod tests {
         );
         assert!(budget.reserve(credit).is_ok());
         drop(hold);
+    }
+
+    #[test]
+    fn reverse_offset_refusal_precedes_allocation_and_preserves_stop_kind() {
+        let snap = make_store("ex:a ex:p ex:a ; ex:q ex:a .");
+        let schema = make_schema("ex:S { ex:p @ex:S ; ex:q @ex:S }");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(128 * 1024),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let seeds = [(iri_id(&snap, "a"), schema.label(&format!("{EX}S")).unwrap())];
+        // Both predicates depend on the same pair. One edge fits exactly.
+        let mut typing = run_fixed_with_edge_limit(&env, &seeds, None, 1).unwrap();
+        assert_eq!(typing.values().next().unwrap().1, Verdict::True);
+        let graph = |edge_limit| Dependencies {
+            starts: AdmittedVec {
+                values: vec![0, 1],
+                ..Default::default()
+            },
+            edges: AdmittedVec {
+                values: vec![0],
+                ..Default::default()
+            },
+            edge_limit,
+        };
+        // Exercise reverse admission independently, with no credit for even
+        // the offsets. A valid offset must still report the memory refusal.
+        env.neigh_cache.clear();
+        let mut held = Vec::new();
+        for step in [1024, 1] {
+            while let Ok(r) = root.budget().reserve(step) {
+                held.push(r);
+            }
+        }
+        for (limit, kind) in [(0, BudgetKind::ValidationWork), (1, BudgetKind::Memory)] {
+            let error = refine(&env, &mut typing, graph(limit), None).unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b)) if b.kind == kind),
+                "{error}"
+            );
+        }
+        env.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
+        let error = refine(&env, &mut typing, graph(0), None).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::Cancelled)
+        ));
     }
 
     #[test]
