@@ -40,7 +40,7 @@ ex:shipment ex:title "Cold chain freight" ;
 ex:alice ex:knows ex:bob .
 ex:bob ex:knows ex:dave .
 EOF
-sparkles load --loc ./freight freight.ttl
+sparkles load --create --loc ./freight freight.ttl
 sparkles index text build --loc ./freight --predicate http://example.org/title
 sparkles index vector create --loc ./freight --name emb --predicate http://example.org/emb --dim 3
 ```

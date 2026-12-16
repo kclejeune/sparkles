@@ -22,7 +22,7 @@ Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery
 Pin commit 1 before inserting a second triple (`--at snapshot:first` returns `1`, head returns `2`):
 
 ```sh
-sparkles update --loc ./books-history 'INSERT DATA { <urn:a> <urn:title> "A book" }'
+sparkles update --create --loc ./books-history 'INSERT DATA { <urn:a> <urn:title> "A book" }'
 sparkles snapshot create --loc ./books-history first
 sparkles update --loc ./books-history 'INSERT DATA { <urn:b> <urn:title> "Another" }'
 sparkles query --loc ./books-history --at snapshot:first 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'

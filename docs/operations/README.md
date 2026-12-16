@@ -75,7 +75,7 @@ Run offline with `backup` feature and `jq` in an empty directory (never run `bac
 1. Load and verify `yes`:
    ```sh
    printf '%s\n' '<https://example.org/book> <https://example.org/title> "First edition" .' > books.nt
-   sparkles load --loc books books.nt
+   sparkles load --create --loc books books.nt
    query='ASK { <https://example.org/book> <https://example.org/title> "First edition" }'
    sparkles query --loc books "$query"
    ```
@@ -91,7 +91,7 @@ Run offline with `backup` feature and `jq` in an empty directory (never run `bac
    sparkles update --loc books 'DELETE DATA { <https://example.org/book> <https://example.org/title> "First edition" }'
    sparkles query --loc books "$query"
    ```
-4. Restore to a fresh directory and verify integrity, head, and `yes` at `$ref`:
+4. Restore to a fresh directory (leaving the original dataset untouched) and verify integrity, head, and `yes` at `$ref`:
    ```sh
    sparkles backup restore --repo "$repo" first --to restored --identity new --check full
    sparkles check --loc restored
