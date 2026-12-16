@@ -808,60 +808,47 @@ impl Vocab {
         // data and read in windows.
         let data = Bytes::open(&dir.join("vocab.dat"), true)?;
         let off_path = dir.join("vocab.off");
-        let (offsets, blocks, len, sparse) = if C::ACCOUNTS {
-            let offsets = Bytes::open(&off_path, true)?;
-            let off = offsets.as_slice();
-            if !off.len().is_multiple_of(8) {
-                return Err(Error::Corrupt("vocabulary offset length".into()));
+        let offsets = Bytes::open(&off_path, true)?;
+        let off = offsets.as_slice();
+        if off.is_empty() || !off.len().is_multiple_of(8) {
+            return Err(Error::Corrupt("vocabulary offset length".into()));
+        }
+        let blocks = off.len() / 8 - 1;
+        let len = u64::from_le_bytes(off[off.len() - 8..].try_into().unwrap());
+        if usize::try_from(len).ok().map(|n| n.div_ceil(FC_BLOCK)) != Some(blocks) {
+            return Err(Error::Corrupt(
+                "vocabulary offsets disagree with its term count".into(),
+            ));
+        }
+        let mut previous = None;
+        for (i, raw) in off.as_chunks::<8>().0[..blocks].iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                control.check(0)?;
             }
-            let blocks = (off.len() / 8).saturating_sub(1);
-            let len = if off.len() >= 8 {
-                u64::from_le_bytes(off[off.len() - 8..].try_into().unwrap())
-            } else {
-                0
-            };
-            if usize::try_from(len).ok().map(|n| n.div_ceil(FC_BLOCK)) != Some(blocks) {
-                return Err(Error::Corrupt(
-                    "vocabulary offsets disagree with its term count".into(),
-                ));
+            let offset = u64::from_le_bytes(*raw);
+            if previous.map_or(offset != 0, |last| offset <= last)
+                || offset >= data.as_slice().len() as u64
+            {
+                return Err(Error::Corrupt("invalid vocabulary block offset".into()));
             }
-            let before = control.used();
-            let sparse = match Sparse::read_with(
-                &dir.join("vocab.idx"),
-                blocks,
-                data.as_slice().len() as u64,
-                control,
-            ) {
-                Ok(loaded) => Some(loaded.value),
-                Err(Error::BudgetExceeded(_)) => {
-                    // The index is required on disk but not in memory: a budgeted
-                    // reader that cannot hold it looks terms up through the offsets,
-                    // which remains exact. Its failed decoder owns no surviving storage.
-                    control.release(control.used() - before);
-                    None
-                }
-                Err(error) => return Err(error),
-            };
-            (offsets, blocks, len, sparse)
-        } else {
-            let blocks = (std::fs::metadata(&off_path)?.len() as usize / 8).saturating_sub(1);
-            let sparse = Some(
-                Sparse::read_with(
-                    &dir.join("vocab.idx"),
-                    blocks,
-                    data.as_slice().len() as u64,
-                    control,
-                )?
-                .value,
-            );
-            let offsets = Bytes::open(&off_path, true)?;
-            let off = offsets.as_slice();
-            let len = if off.len() >= 8 {
-                u64::from_le_bytes(off[off.len() - 8..].try_into().unwrap())
-            } else {
-                0
-            };
-            (offsets, blocks, len, sparse)
+            previous = Some(offset);
+        }
+        let before = control.used();
+        let sparse = match Sparse::read_with(
+            &dir.join("vocab.idx"),
+            blocks,
+            data.as_slice().len() as u64,
+            control,
+        ) {
+            Ok(loaded) => Some(loaded.value),
+            Err(Error::BudgetExceeded(_)) if C::ACCOUNTS => {
+                // The index is required on disk but not in memory: a budgeted
+                // reader that cannot hold it looks terms up through the offsets,
+                // which remains exact. Its failed decoder owns no surviving storage.
+                control.release(control.used() - before);
+                None
+            }
+            Err(error) => return Err(error),
         };
         let prefetched = control.filled(blocks.div_ceil(64))?;
         let mut vocab = Vocab {
@@ -2613,13 +2600,27 @@ impl Vocab {
         }
         // last block whose first key <= key
         let (mut lo, mut hi) = (0usize, nb);
-        if !S::POLLS
-            && let Some(s) = &self.sparse
-        {
+        if let Some(s) = &self.sparse {
             // the group of blocks that holds the key, from memory; then only its offsets
             // and data are read, each asked for in one request
-            let g = partition_point_by(s.len(), |g| s.key(g) <= key);
+            let g = if S::POLLS {
+                let (mut left, mut right) = (0, s.len());
+                while left < right {
+                    let mid = (left + right) / 2;
+                    if compare_bytes_with(s.key(mid), key, scratch)?.is_le() {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                left
+            } else {
+                partition_point_by(s.len(), |g| s.key(g) <= key)
+            };
             if g == 0 {
+                if S::POLLS {
+                    scratch.checkpoint("completed vocabulary search")?;
+                }
                 return Ok(None);
             }
             let g = g - 1;
@@ -6331,6 +6332,89 @@ mod tests {
         assert_eq!(KEY_SEARCHES.with(|n| n.get()) - start, 3);
         assert_eq!(v.find(&keys[a]), Ok(a as u64));
         assert_eq!(v.find(&keys[b]), Ok(b as u64));
+    }
+
+    #[test]
+    fn both_openers_reject_malformed_block_offsets() {
+        use crate::{
+            history::{HistoryOptions, ReadLimit},
+            store::cold::ColdBudget,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        write_keys(dir.path(), FC_BLOCK * 4);
+        let path = dir.path().join("vocab.off");
+        let original = std::fs::read(&path).unwrap();
+        let mut count = original.clone();
+        let end = count.len();
+        count[end - 8..].fill(0);
+        let mut middle = original.clone();
+        middle[8..16].fill(0);
+        for bad in [vec![], original[..end - 1].to_vec(), count, middle] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(matches!(
+                Vocab::open(dir.path()),
+                Err(crate::Error::Corrupt(_))
+            ));
+            let options = HistoryOptions::default();
+            let mut budget = ColdBudget::new(ReadLimit {
+                options: &options,
+                memory: Some(65536),
+                held: 0,
+            })
+            .unwrap();
+            assert!(matches!(
+                Vocab::open_controlled(dir.path(), false, &mut budget),
+                Err(crate::Error::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_lookup_polls_inside_a_shared_prefix_even_before_the_first_block() {
+        use crate::{
+            history::{HistoryOptions, ReadLimit},
+            store::cold::ColdBudget,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "a".repeat(128 << 10);
+        let keys = [
+            format!("<{prefix}b").into_bytes(),
+            format!("<{prefix}d").into_bytes(),
+        ];
+        write_codec(dir.path(), &keys, false);
+        let v = Vocab::open(dir.path()).unwrap();
+        let options = HistoryOptions::default();
+        let mut budget = ColdBudget::new(ReadLimit {
+            options: &options,
+            memory: Some(65536),
+            held: 0,
+        })
+        .unwrap();
+        let fallback = Vocab::open_controlled(dir.path(), false, &mut budget)
+            .unwrap()
+            .value;
+        assert!(v.has_sparse() && !fallback.has_sparse());
+        for suffix in ['a', 'b', 'c', 'd', 'e'] {
+            let probe = format!("<{prefix}{suffix}");
+            for vocab in [&v, &fallback] {
+                assert_eq!(
+                    vocab
+                        .find_exact_controlled(probe.as_bytes(), |_| Ok::<_, crate::Error>(()))
+                        .unwrap(),
+                    v.find(probe.as_bytes())
+                );
+                let mut polls = 0;
+                let result = vocab.find_exact_controlled(probe.as_bytes(), |_| {
+                    polls += 1;
+                    if polls == 4 {
+                        Err(crate::Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(matches!(result, Err(crate::Error::Cancelled)));
+            }
+        }
     }
 
     #[test]
