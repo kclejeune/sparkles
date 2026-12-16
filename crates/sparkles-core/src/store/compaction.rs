@@ -25,9 +25,10 @@ pub const COMPACTION_FILE: &str = "compaction.json";
 /// The file that marks a generation directory as a compaction's unfinished build.
 const BUILDING_FILE: &str = "compacting";
 
-/// A catch-up round that finds fewer commits than this is the last one, and runs under
-/// the writer lock.
-const LAST_ROUND: usize = 64;
+/// Limit speculative replay under the writer lock. Larger queues drain unlocked.
+/// The time allowance applies only to replay, not the durable publication itself.
+const LAST_BYTES: usize = 4 << 10;
+const WRITER_REPLAY: Duration = Duration::from_millis(2);
 /// Catch-up rounds without the writer lock, at most.
 const MAX_ROUNDS: usize = 16;
 /// Builder temporary files per quad, for the free-space estimate.
@@ -415,6 +416,28 @@ pub(crate) struct TapCommit {
 pub(crate) struct Tap {
     pub active: Arc<AtomicBool>,
     pub commits: Vec<TapCommit>,
+    pub queued_bytes: usize,
+}
+
+impl Tap {
+    pub fn push(&mut self, commit: TapCommit) {
+        // Charge even empty commits for their seal. Include a possible binding
+        // record so the estimate is conservative for every log version.
+        let bytes = commit
+            .changes
+            .len()
+            .saturating_add(2)
+            .saturating_mul(WAL_REC);
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.commits.push(commit);
+    }
+
+    fn drain(&mut self) -> (Vec<TapCommit>, usize) {
+        (
+            std::mem::take(&mut self.commits),
+            std::mem::take(&mut self.queued_bytes),
+        )
+    }
 }
 
 /// What the store tracks for the compaction policy, readable without the writer lock.
@@ -1283,6 +1306,7 @@ impl Store {
             };
             w.tap = Some(Tap {
                 active: run.active.clone(),
+                queued_bytes: 0,
                 commits: Vec::new(),
             });
             run.started = true;
@@ -1447,7 +1471,7 @@ impl Store {
                 return Err(Error::Cancelled);
             }
             self.failpoint("compact-catching-up");
-            let (batch, view) = {
+            let (batch, bytes, view) = {
                 let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
                     cancel: o.cancel.clone(),
                     ..Default::default()
@@ -1464,11 +1488,11 @@ impl Store {
                 if let Some(why) = superseded(&w) {
                     return Ok(abandoned(why));
                 }
-                let batch = std::mem::take(&mut w.tap.as_mut().expect("checked above").commits);
-                (batch, self.snapshot())
+                let (batch, bytes) = w.tap.as_mut().expect("checked above").drain();
+                (batch, bytes, self.snapshot())
             };
             cu.apply(&batch, &view, o)?;
-            if batch.len() < LAST_ROUND {
+            if bytes <= LAST_BYTES {
                 break;
             }
         }
@@ -1482,30 +1506,56 @@ impl Store {
         // `head_commit()` cannot self-deadlock on `writer`, existing bindings are never
         // re-filtered, and no newly unbound name can slip past the filter at switch time.
         let prefix_eval = self.evaluate_prefix_filter(&meta.prefixes);
-        // the switch, under the writer lock
-        let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
-            cancel: o.cancel.clone(),
-            ..Default::default()
-        }) {
-            Ok(w) => w,
-            Err(_)
-                if self.branching.deleted.load(Ordering::Acquire)
-                    || self.branching.retired.load(Ordering::Acquire) =>
-            {
-                return Ok(abandoned("the store stopped taking writes".into()));
+        // Recheck the queue after the fence drains. A large commit may have
+        // arrived even after an empty round. Never force an unbounded final
+        // replay just because writers have outpaced every unlocked round.
+        let mut rounds = 0;
+        let (mut w, view, tl) = loop {
+            // the switch, under the writer lock
+            let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
+                cancel: o.cancel.clone(),
+                ..Default::default()
+            }) {
+                Ok(w) => w,
+                Err(_)
+                    if self.branching.deleted.load(Ordering::Acquire)
+                        || self.branching.retired.load(Ordering::Acquire) =>
+                {
+                    return Ok(abandoned("the store stopped taking writes".into()));
+                }
+                Err(e) => return Err(e),
+            };
+            let tl = Instant::now();
+            if let Some(why) = superseded(&w) {
+                return Ok(abandoned(why));
             }
-            Err(e) => return Err(e),
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let tap = w.tap.as_mut().expect("checked above");
+            if tap.commits.is_empty() {
+                break (w, self.snapshot(), tl);
+            }
+            if rounds == MAX_ROUNDS {
+                return Ok(abandoned("writers outpaced compaction catch-up".into()));
+            }
+            rounds += 1;
+            let (rest, bytes) = tap.drain();
+            let view = self.snapshot();
+            let mut done = 0;
+            if bytes <= LAST_BYTES {
+                while done < rest.len() && tl.elapsed() < WRITER_REPLAY {
+                    cu.apply(&rest[done..=done], &view, o)?;
+                    done += 1;
+                }
+                if done == rest.len() {
+                    break (w, view, tl);
+                }
+            }
+            drop(w);
+            self.failpoint("compact-draining-tail");
+            cu.apply(&rest[done..], &view, o)?;
         };
-        let tl = Instant::now();
-        if let Some(why) = superseded(&w) {
-            return Ok(abandoned(why));
-        }
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let rest = std::mem::take(&mut w.tap.as_mut().expect("checked above").commits);
-        let view = self.snapshot();
-        cu.apply(&rest, &view, o)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2060,7 +2110,10 @@ impl Store {
     ) -> crate::builder::InterruptFn {
         let cancel = o.cancel.clone();
         let reserve = self.root.as_ref().and(self.opts.min_free_disk_bytes);
-        let rate = o.io_bytes_per_sec.filter(|r| *r > 0);
+        let rate = o
+            .io_bytes_per_sec
+            .filter(|r| *r > 0)
+            .map(|r| (r, crate::disk::WriteMeter::start(dir)));
         let dir = dir.to_path_buf();
         let start = Instant::now();
         Arc::new(move || {
@@ -2071,9 +2124,12 @@ impl Store {
             if let Some(r) = reserve {
                 crate::disk::check_reserve(&dir, r, 0, false)?;
             }
-            if let Some(rate) = rate {
-                // ahead of the rate: wait until the bytes written so far are due
-                let due = Duration::from_secs_f64(dir_size(&dir) as f64 / rate as f64);
+            if let Some((rate, meter)) = &rate {
+                // The counter survives removal of temporary output and a
+                // fallback rebuild. Include unmetered sidecars without charging
+                // the same data files twice.
+                let written = meter.written().max(dir_size(&dir));
+                let due = Duration::from_secs_f64(written as f64 / *rate as f64);
                 let deadline = start + due;
                 let mut notified = false;
                 while start.elapsed() < due {
@@ -5786,6 +5842,30 @@ mod tests {
             matches!(err, Error::BudgetExceeded(_)),
             "empty-base binding budget must return BudgetExceeded, got {err}"
         );
+    }
+
+    #[test]
+    fn pacing_counts_discarded_writes_and_cancels_inside_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_memory(StoreOptions::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let interrupt = store.compaction_interrupt_with_hooks(
+            &CompactOptions {
+                io_bytes_per_sec: Some(1),
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+            dir.path(),
+            None,
+            Some(Arc::new(move |_| flag.store(true, Ordering::Release))),
+        );
+        let path = dir.path().join("discarded");
+        let mut out = crate::disk::WritebackFile::output(dir.path(), File::create(&path).unwrap());
+        out.write_all(&[0; 128]).unwrap();
+        drop(out);
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(interrupt(), Err(Error::Cancelled)));
     }
 
     #[test]

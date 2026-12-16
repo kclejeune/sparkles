@@ -747,6 +747,7 @@ fn a_staged_load_that_cannot_publish_leaves_a_running_compaction_alone() {
     // a compaction's tap, as a running compaction leaves it
     let active = Arc::new(AtomicBool::new(true));
     store.writer.lock().tap = Some(compaction::Tap {
+        queued_bytes: 0,
         active: active.clone(),
         commits: Vec::new(),
     });

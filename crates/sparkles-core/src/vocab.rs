@@ -2944,9 +2944,12 @@ impl VocabWriter {
         Ok(VocabWriter {
             data: BufWriter::with_capacity(
                 1 << 20,
-                WritebackFile::new(File::create(dir.join("vocab.dat"))?),
+                WritebackFile::output(dir, File::create(dir.join("vocab.dat"))?),
             ),
-            offsets: BufWriter::new(WritebackFile::new(File::create(dir.join("vocab.off"))?)),
+            offsets: BufWriter::new(WritebackFile::output(
+                dir,
+                File::create(dir.join("vocab.off"))?,
+            )),
             pos: 0,
             count: 0,
             prev: Vec::new(),

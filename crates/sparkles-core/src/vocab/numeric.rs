@@ -699,7 +699,7 @@ impl NumWriter {
     pub(super) fn create(dir: &Path) -> Result<NumWriter> {
         let mut kinds = BufWriter::with_capacity(
             1 << 20,
-            crate::disk::WritebackFile::new(File::create(dir.join(format!("{FILE}.tmp")))?),
+            crate::disk::WritebackFile::output(dir, File::create(dir.join(format!("{FILE}.tmp")))?),
         );
         kinds.write_all(&[0; HEADER])?;
         let values = BufWriter::with_capacity(

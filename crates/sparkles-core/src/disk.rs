@@ -3,6 +3,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 /// Free space for an unprivileged user on the file system of `dir`.
@@ -238,6 +242,44 @@ const WRITEBACK_EVERY: u64 = 8 << 20;
 #[cfg(target_os = "linux")]
 const WRITEBACK_BEHIND: u64 = 64 << 20;
 
+/// A rate-limited build owns one output directory. Its workers open their
+/// files independently, including on other threads. Resolve the counter once
+/// per file so writes need only a relaxed addition.
+static METERS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Arc<AtomicU64>>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) struct WriteMeter {
+    dir: PathBuf,
+    bytes: Arc<AtomicU64>,
+}
+
+impl WriteMeter {
+    pub(crate) fn start(dir: &Path) -> Self {
+        let bytes = Arc::new(AtomicU64::new(0));
+        METERS.lock().insert(dir.to_owned(), bytes.clone());
+        Self {
+            dir: dir.to_owned(),
+            bytes,
+        }
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for WriteMeter {
+    fn drop(&mut self) {
+        let mut meters = METERS.lock();
+        if meters
+            .get(&self.dir)
+            .is_some_and(|v| Arc::ptr_eq(v, &self.bytes))
+        {
+            meters.remove(&self.dir);
+        }
+    }
+}
+
 /// A file written front to back that sends its data to the device as it grows.
 ///
 /// Linux keeps written data in dirty pages until a share of memory is dirty and then
@@ -250,6 +292,7 @@ const WRITEBACK_BEHIND: u64 = 64 << 20;
 pub struct WritebackFile {
     f: std::fs::File,
     written: u64,
+    meter: Option<Arc<AtomicU64>>,
     /// the end of the data whose writeback was started
     #[cfg(target_os = "linux")]
     started: u64,
@@ -260,9 +303,16 @@ impl WritebackFile {
         WritebackFile {
             f,
             written: 0,
+            meter: None,
             #[cfg(target_os = "linux")]
             started: 0,
         }
+    }
+
+    pub(crate) fn output(dir: &Path, file: std::fs::File) -> Self {
+        let mut output = Self::new(file);
+        output.meter = METERS.lock().get(dir).cloned();
+        output
     }
 
     pub fn get_ref(&self) -> &std::fs::File {
@@ -308,6 +358,9 @@ impl std::io::Write for WritebackFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.f.write(buf)?;
         self.written += n as u64;
+        if let Some(bytes) = &self.meter {
+            bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
         self.writeback();
         Ok(n)
     }

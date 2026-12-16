@@ -13830,7 +13830,7 @@ impl WriteTxn<'_> {
         }
         if let Some(tap) = self.guard.tap.as_mut() {
             if tap.active.load(Ordering::Acquire) {
-                tap.commits.push(compaction::TapCommit {
+                tap.push(compaction::TapCommit {
                     info: c,
                     next_bnode,
                     changes: self.log.clone(),

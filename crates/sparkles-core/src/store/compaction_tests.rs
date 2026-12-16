@@ -1925,3 +1925,51 @@ fn open_keeps_newer_generations_with_a_damaged_or_foreign_commit_json() {
         );
     }
 }
+
+#[test]
+fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence() {
+    for sustained in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        s.load(&[nt(10, 0)]).unwrap();
+        let large = |store: &Store| {
+            let mut w = store.write();
+            let p = w.intern_key(&id::iri_key("urn:tail")).unwrap();
+            for _ in 0..256 {
+                let b = w.new_bnode();
+                w.insert([b, p, p, Id::DEFAULT_GRAPH]).unwrap();
+            }
+            w.commit().unwrap();
+        };
+        s.set_failpoint("compact-caught-up", Some(Arc::new(large)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        s.set_failpoint(
+            "compact-draining-tail",
+            Some(Arc::new(move |store| {
+                assert!(store.writer.try_lock().is_some());
+                observed.fetch_add(1, Ordering::Relaxed);
+                if sustained {
+                    large(store);
+                } else {
+                    upd(store, "INSERT DATA { <urn:late> <urn:p> 1 }");
+                }
+            })),
+        );
+        let report = s.compact_with(&CompactOptions::default()).unwrap();
+        assert_eq!(report.abandoned.is_some(), sustained);
+        if sustained {
+            assert!(calls.load(Ordering::Relaxed) > 1);
+        } else {
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(report.caught_up_commits, 2);
+        }
+        assert!(s.writer.lock().tap.is_none());
+        let head = s.head_commit();
+        let rows = dump(&s);
+        drop(s);
+        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        assert_eq!(reopened.head_commit(), head);
+        assert_eq!(dump(&reopened), rows);
+    }
+}

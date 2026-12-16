@@ -1223,7 +1223,7 @@ impl WriteTxn<'_> {
         // fails first, and the compaction ends without switching.
         if let Some(tap) = w.tap.as_mut() {
             if tap.active.load(Ordering::Acquire) {
-                tap.commits.push(compaction::TapCommit {
+                tap.push(compaction::TapCommit {
                     info: c,
                     next_bnode: w.next_bnode,
                     changes: self.log.clone(),

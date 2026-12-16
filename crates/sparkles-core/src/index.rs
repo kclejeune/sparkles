@@ -1021,9 +1021,10 @@ impl PermWriter {
         Ok(PermWriter {
             data: BufWriter::with_capacity(
                 1 << 20,
-                crate::disk::WritebackFile::new(File::create(
-                    dir.join(format!("{}.dat", perm.name())),
-                )?),
+                crate::disk::WritebackFile::output(
+                    dir,
+                    File::create(dir.join(format!("{}.dat", perm.name())))?,
+                ),
             ),
             seg,
             meta: Vec::new(),
