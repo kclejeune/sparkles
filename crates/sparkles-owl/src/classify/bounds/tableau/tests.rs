@@ -3504,8 +3504,10 @@ fn workers_share_only_compiled_tables_and_admit_private_extensions() {
         assert_eq!(b.cons.len(), base);
         assert_eq!(b.all_nfa(101, ca, s).unwrap(), ext);
         assert!(a.cons[base] != b.cons[base]);
-        a.mem.free(s);
-        b.mem.free(s);
+        let compiled = Arc::downgrade(&a.core);
+        a.free(s);
+        b.free(s);
+        assert_eq!(compiled.strong_count(), 1);
         assert_eq!(s.meter.mark(), mark);
         let refuse = |_: usize| false;
         let meter = Meter::new(Some(&refuse));
@@ -3516,6 +3518,10 @@ fn workers_share_only_compiled_tables_and_admit_private_extensions() {
         };
         assert!(matches!(seed.worker(&tight), Err(Error::Memory { .. })));
         assert_eq!(meter.mark(), 0);
+        drop(seed);
+        drop(compiled);
+        kb.free(s);
+        assert_eq!(s.meter.mark(), 0);
     })
 }
 

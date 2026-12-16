@@ -209,6 +209,7 @@ impl Reserve {
         }
     }
 
+    #[cfg(test)]
     fn free(&mut self, s: &Scratch<'_>) {
         s.meter.free(self.reserved);
         self.reserved = 0;
@@ -526,6 +527,14 @@ struct WorkerSeed<'a> {
 }
 
 impl Kb {
+    // Release the reservation only after the local search state and
+    // our references to the compiled tables have been destroyed.
+    fn free(self, s: &Scratch<'_>) {
+        let reserved = self.mem.reserved;
+        drop(self);
+        s.meter.free(reserved);
+    }
+
     fn workers(&mut self, s: &Scratch<'_>) -> Result<WorkerSeed<'_>, Error> {
         if self.cons.base.is_none() {
             self.mem
@@ -1989,11 +1998,11 @@ impl Kb {
         match read {
             Ok(Some(())) => Ok(Some(kb)),
             Ok(None) => {
-                kb.mem.free(s);
+                kb.free(s);
                 Ok(None)
             }
             Err(e) => {
-                kb.mem.free(s);
+                kb.free(s);
                 Err(e)
             }
         }
@@ -13176,30 +13185,30 @@ pub(super) fn settle_par(
                 Ok(Some(true)) => true,
                 Ok(Some(false)) | Ok(None) => false,
                 Err(e) => {
-                    probe_kb.mem.free(s);
+                    probe_kb.free(s);
                     return Err(e);
                 }
             };
             if !ok {
-                probe_kb.mem.free(s);
+                probe_kb.free(s);
                 debug_assert_eq!(s.meter.mark(), mark);
                 return Ok(None);
             }
         }
         if probe_kb.has_nominals && !probe_kb.counted.active && s.limits.dl_work.is_none() {
             if let Err(e) = probe_kb.ensure_complete_abox(work, s) {
-                probe_kb.mem.free(s);
+                probe_kb.free(s);
                 return Err(e);
             }
             if probe_kb.inconsistent {
-                probe_kb.mem.free(s);
+                probe_kb.free(s);
                 return Ok(None);
             }
         }
         let workers = match probe_kb.workers(s) {
             Ok(seed) => seed,
             Err(e) => {
-                probe_kb.mem.free(s);
+                probe_kb.free(s);
                 return Err(e);
             }
         };
@@ -13261,7 +13270,7 @@ pub(super) fn settle_par(
                     false,
                     ws,
                 );
-                kb.mem.free(ws);
+                kb.free(ws);
                 result
             })?;
             for result in results {
@@ -13320,6 +13329,8 @@ pub(super) fn settle_par(
             seen_label_hashes,
             held,
         ));
+        // The snapshot owns a vector of views charged to the parent.
+        drop(workers);
         drop(probe_kb);
         drop(kb_charge);
         let vec = out.into_vec();
@@ -13338,7 +13349,7 @@ pub(super) fn settle_par(
     let ordered_seed = match order_seeds(seed, low, rows, &mut held, s) {
         Ok(v) => v,
         Err(e) => {
-            kb.mem.free(s);
+            kb.free(s);
             return Err(e);
         }
     };
@@ -13361,7 +13372,7 @@ pub(super) fn settle_par(
         s,
     );
     drop((ordered_seed, held));
-    kb.mem.free(s);
+    kb.free(s);
     match &found {
         Ok(Some((out, _, _))) => {
             debug_assert_eq!(
@@ -13470,7 +13481,7 @@ pub(super) fn settle_full_par(
         par,
         s,
     );
-    kb.mem.free(s);
+    kb.free(s);
     match &found {
         Ok(Some(FullAnswer::Consistent(out, _))) => {
             debug_assert_eq!(
@@ -14328,7 +14339,7 @@ fn full_of(
                     )?
                     else {
                         drop(w_cg);
-                        wkb.mem.free(ws);
+                        wkb.free(ws);
                         return Ok(None);
                     };
                     if sat {
@@ -14348,7 +14359,7 @@ fn full_of(
             }
             let labels = w_cg.cache.take_labels();
             drop(w_cg);
-            wkb.mem.free(ws);
+            wkb.free(ws);
             Ok(Some((w_out.into_vec(), labels, w_tests)))
         })?;
         for res in step2_res {
@@ -14468,7 +14479,7 @@ fn full_of(
                 budget,
                 ws,
             );
-            wkb.mem.free(ws);
+            wkb.free(ws);
             result
         })?;
         for res in results {
@@ -15907,12 +15918,12 @@ pub(super) fn settle_batch<'m>(
             return Ok(None);
         };
         if kb.inconsistent {
-            kb.mem.free(s);
+            kb.free(s);
             debug_assert_eq!(s.meter.mark(), mark);
             return Ok(None);
         }
         let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
-        kb.mem.free(s);
+        kb.free(s);
         found
     })();
     let found = ScanStop::finish(found).map(Option::flatten);
@@ -16901,7 +16912,7 @@ fn settle_with_mode(
         return Ok(None);
     };
     let found = rows_of(&mut kb, seed, top, low, rows, candidates, s);
-    kb.mem.free(s);
+    kb.free(s);
     match &found {
         Ok(Some((out, _))) => {
             debug_assert_eq!(
@@ -16948,7 +16959,7 @@ fn settle_full_with_mode(
         None,
         s,
     );
-    kb.mem.free(s);
+    kb.free(s);
     match &found {
         Ok(Some(FullAnswer::Consistent(out, _))) => {
             debug_assert_eq!(
