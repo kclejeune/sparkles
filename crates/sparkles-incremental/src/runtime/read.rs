@@ -288,12 +288,12 @@ impl Runtime {
                 );
                 c.inference = rebuild.inference.clone();
                 c.aggregate_errors = Some(rebuild.aggregate_errors);
-                c.max_memory_bytes = rebuild.max_memory_bytes;
                 c.set_runtime_pool(pool, parent);
-                if let Some(limit) = r.max_memory_bytes {
-                    let effective = c.max_memory_bytes.map_or(limit, |m| m.min(limit));
-                    c.set_local_limit(Some(effective));
-                }
+                let limit = match (rebuild.max_memory_bytes, r.max_memory_bytes) {
+                    (Some(view), Some(request)) => Some(view.min(request)),
+                    (view, request) => view.or(request),
+                };
+                c.set_local_limit(limit);
                 let control = Control {
                     deadline: rebuild.deadline,
                     ..Control::none()
@@ -306,7 +306,7 @@ impl Runtime {
                     },
                 );
                 #[cfg(test)]
-                fire_fallback_hook(FallbackEvent::Evaluating);
+                fire_fallback_hook(FallbackEvent::Evaluating(c.local_limit()));
                 c.build_for_read(
                     snap,
                     &control,
@@ -748,7 +748,9 @@ impl Runtime {
             snap: snap.clone(),
             access: st.circuit.access.clone(),
             deadline: open.read.deadline.or_else(|| self.control().deadline),
-            max_memory_bytes: st.circuit.max_memory_bytes,
+            // A subscriber can close between rounds. Resolve live consumers
+            // under the slot lock before handing a rebuild to either executor.
+            max_memory_bytes: st.active_limit(),
             union_default_graph,
             patterns: st.circuit.rebuild_patterns.clone(),
             template_columns: st.circuit.template_columns.clone(),
@@ -1046,7 +1048,7 @@ fn fire_open_view_state_hook() {
 #[cfg(test)]
 pub(crate) enum FallbackEvent<'a> {
     /// Evaluation is about to start, after the rebuild's staging was admitted.
-    Evaluating,
+    Evaluating(Option<u64>),
     /// The evaluation pass returned.
     Built,
     /// The rows were decoded under their scratch credit.

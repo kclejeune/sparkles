@@ -1652,7 +1652,7 @@ fn eager_view_fallback_observes_cancellation_during_evaluation() {
     let _hook = {
         let (flag, evaluating, built) = (cancelled.clone(), evaluating.clone(), built.clone());
         crate::runtime::set_fallback_hook(move |event| match event {
-            FallbackEvent::Evaluating => {
+            FallbackEvent::Evaluating(_) => {
                 assert!(
                     !flag.load(Ordering::Acquire),
                     "staging must not cancel the fallback"
@@ -2196,7 +2196,42 @@ fn named_view_limit_follows_shared_circuit_consumers_and_rebuilds() {
     assert_eq!(rt.reg.lock().cells.len(), 1);
     check(4 << 20);
     live.close();
-    assert_eq!(cell.state.lock().active_limit(), Some(1 << 20));
+    // No maintenance pass has had a chance to prune the departed subscriber.
+    // Both the streaming plan and the eager fallback must use the view's limit.
+    use sparkles_core::sparql::AggregateErrors;
+    let snap = s.snapshot();
+    let mut open = ViewOpen {
+        read: ViewRead {
+            name: "named",
+            at: snap.commit,
+            snap: Some(&snap),
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: Some(AggregateErrors::Sparkles),
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        },
+    };
+    let OpenedView::Rebuild(rebuild) = rt.open_view(&open, &|| Ok(()), &mut |_| Ok(())).unwrap()
+    else {
+        panic!("changing aggregate mode must rebuild");
+    };
+    assert_eq!(rebuild.max_memory_bytes, Some(1 << 20));
+    for request in [None, Some(2 << 20), Some(512 << 10)] {
+        open.read.max_memory_bytes = request;
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed = seen.clone();
+        let _hook = crate::runtime::set_fallback_hook(move |event| {
+            if let crate::runtime::FallbackEvent::Evaluating(limit) = event {
+                observed.set(limit);
+            }
+        });
+        let rows = rt.read(&open.read).unwrap();
+        assert_eq!(rows.evaluated_under, Some(AggregateErrors::Sparkles));
+        assert_eq!(seen.get(), Some(request.unwrap_or(u64::MAX).min(1 << 20)));
+    }
     rt.round(&s);
     check(1 << 20);
 }
