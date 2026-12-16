@@ -64,6 +64,11 @@ export function completeResult(r: Pick<SparklesResult, 'rows' | 'triples' | 'qua
   );
 }
 
+/** A zero-row prefix says nothing about whether the query matched. ASK has its own truth value. */
+export function emptyPreview(r: SparklesResult) {
+  return r.queryType !== 'ASK' && resultLength(r) === 0 && !completeResult(r);
+}
+
 export function downloadFormats(r: SparklesResult) {
   if (r.queryType !== 'CONSTRUCT' && r.queryType !== 'DESCRIBE') return TABLE_FORMATS;
   return !completeResult(r) || r.quads?.some((q) => q[3] != null) ? DATASET_FORMATS : GRAPH_FORMATS;

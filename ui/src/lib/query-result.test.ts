@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeResult, resultLength, type SparklesResult } from './api';
 import { triplesToGraph, type Triple } from './graph';
-import { downloadFormats, graphRows, resultPreview, type Quad } from './query-result';
+import { emptyPreview, downloadFormats, graphRows, resultPreview, type Quad } from './query-result';
 import { iri } from './rdf';
 import { compareResults } from './rowdiff';
 
@@ -68,4 +68,19 @@ describe('graph answers', () => {
     }
     expect(downloadFormats(result([d])).map((f) => f.ext)).toContain('ttl');
   });
+});
+
+it('distinguishes empty answers from zero-row prefixes', () => {
+  const graph = result([]);
+  expect(emptyPreview(graph)).toBe(false);
+  graph.meta.describeTruncated = true;
+  expect(emptyPreview(graph)).toBe(true);
+  const select: SparklesResult = { queryType: 'SELECT', rows: [], meta: result([]).meta };
+  expect(emptyPreview(select)).toBe(false);
+  select.meta.totalRows = 5;
+  expect(emptyPreview(select)).toBe(true);
+  select.meta.totalRows = null;
+  select.meta.status = 'stopped';
+  expect(emptyPreview(select)).toBe(true);
+  expect(emptyPreview({ ...select, queryType: 'ASK', boolean: false })).toBe(false);
 });

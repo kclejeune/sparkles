@@ -313,3 +313,36 @@ test('mixed numeric sorting keeps ties stable and a clicked cell starts keyboard
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toBe(`"-02"^^<${datatype}>`);
 });
+
+test('a stopped zero-row preview does not diagnose a missing match or lose the draft', async ({
+  page,
+}) => {
+  let stopped = true;
+  await page.route(/\/org\/sparql\?/, (route) =>
+    route.fulfill({
+      headers,
+      json: {
+        queryType: 'SELECT',
+        vars: ['x'],
+        rows: [],
+        meta: {
+          commit: 7,
+          sentRows: 0,
+          totalRows: stopped ? null : 0,
+          status: stopped ? 'stopped' : 'complete',
+        },
+      },
+    }),
+  );
+  await open(page);
+  await runQueryButton(page).click();
+  await expect(page.getByText('No complete row fit in the preview.')).toBeVisible();
+  await expect(page.getByText('No matches.')).toHaveCount(0);
+  await expect(page.getByText('No results.')).toHaveCount(0);
+  await expect(editor(page)).toHaveText(text);
+  stopped = false;
+  await runQueryButton(page).click();
+  await expect(page.getByText('No matches.')).toBeVisible();
+  await page.getByRole('button', { name: 'Edit query', exact: true }).click();
+  await expect(editor(page)).toBeFocused();
+});

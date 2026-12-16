@@ -33,6 +33,7 @@
     coverage,
     coverageLabel,
     downloadFormats,
+    emptyPreview,
     graphName,
     graphRows as statementRows,
     RAW_LIMIT,
@@ -1386,7 +1387,7 @@
             };
             if (cols) gCols = cols;
             else autoPickColumns(res);
-            if (isEmptyResult(res)) {
+            if (!emptyPreview(res) && isEmptyResult(res)) {
               if (diagnosis) outcomes[id].diagnosis = { state: 'done', d: diagnosis };
               else if (r.query)
                 void diagnose(
@@ -2230,7 +2231,7 @@
           );
         autoPickColumns(result);
         // an empty result gets a diagnosis, after the result is on screen
-        if (!stored && !result.meta.truncated && isEmptyResult(result))
+        if (!stored && !emptyPreview(result) && isEmptyResult(result))
           void diagnose(tabId, started, dsTarget, text, resultState(result) ?? at, reasoning);
       }
     } catch (e) {
@@ -4750,7 +4751,7 @@
           {/if}
         {:else if outcome.result}
           {@const r = outcome.result}
-          {#if !comparing && !r.meta.truncated && !r.meta.describeTruncated && (isEmptyResult(r) || (statements && !statements.length))}
+          {#if !comparing && !emptyPreview(r) && (isEmptyResult(r) || (statements && !statements.length))}
             <div class="notice" role="status">
               <span>{r.queryType === 'ASK' ? 'ASK returned false.' : 'No matches.'}</span>
               {#if outcome.storedName}
@@ -4770,7 +4771,7 @@
             </div>
           {/if}
           {#if outcome.view === 'table'}
-            {#if r.meta.truncated && !api.resultLength(r)}
+            {#if emptyPreview(r)}
               <div class="empty">No complete row fit in the preview.</div>
             {:else if r.queryType === 'ASK'}
               <div class="ask">
