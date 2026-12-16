@@ -1,6 +1,7 @@
 <script lang="ts">
   // A combobox over Explore's label search that also takes a pasted IRI or prefixed name,
   // and with `literals` a quoted literal (the WAI-ARIA combobox pattern with a listbox).
+  import Icon from './Icon.svelte';
   import * as api from '$lib/api';
   import type { Term } from '$lib/api';
   import * as ex from '$lib/explore';
@@ -145,7 +146,7 @@
 
 <div class="picker">
   <label class="lbl" class:sr={hideLabel} for={id}>{label}</label>
-  <div class="box">
+  <div class="box field-shell">
     {#if value}
       <span class="chip" title={value.term.type === 'uri' ? value.term.value : value.label}>
         <span class="chip-label">{value.label}</span>
@@ -157,7 +158,7 @@
           onclick={() => {
             value = null;
             input?.focus();
-          }}>×</button
+          }}><Icon name="x" size={14} /></button
         >
       </span>
     {/if}
@@ -244,16 +245,15 @@
   .box {
     display: flex;
     align-items: center;
-    gap: 4px;
-    border: 1px solid var(--border-strong);
+    gap: var(--sp-1);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--surface);
     padding: 2px 6px;
-    min-height: 32px;
+    min-height: max(32px, var(--target-size));
   }
-  .box:focus-within {
-    outline: 2px solid var(--spark);
-    outline-offset: -1px;
+  .box:has(input[aria-invalid='true']) {
+    border-color: var(--danger);
   }
   .input {
     flex: 1;
@@ -270,7 +270,7 @@
     gap: 4px;
     max-width: 70%;
     padding: 1px 4px 1px 8px;
-    border-radius: 999px;
+    border-radius: var(--r-pill);
     background: color-mix(in srgb, var(--spark) 14%, var(--surface));
     font-size: var(--fs-sm);
   }
@@ -284,9 +284,12 @@
     background: transparent;
     color: var(--text-2);
     cursor: pointer;
-    font-size: 15px;
-    line-height: 1;
-    padding: 0 3px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: var(--target-size);
+    height: var(--target-size);
+    padding: 0;
   }
   .results {
     position: absolute;
@@ -303,6 +306,8 @@
     box-shadow: var(--shadow-pop);
   }
   .hit {
+    min-height: var(--target-size);
+    justify-content: center;
     display: flex;
     flex-direction: column;
     padding: 6px 10px;

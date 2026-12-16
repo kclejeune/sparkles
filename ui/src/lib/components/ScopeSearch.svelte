@@ -452,6 +452,7 @@
     bind:this={opener}
     class="btn ghost icon opener"
     aria-label="Open search"
+    aria-expanded={launcher.open}
     title="Search ({mac ? '⌘' : 'Ctrl+'}K)"
     onclick={() => {
       returnTo = opener ?? null;
@@ -570,14 +571,15 @@
     min-width: 0;
     display: flex;
     align-items: stretch;
-    height: 34px;
-    border: 1px solid var(--border);
+    height: max(34px, var(--target-size));
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--surface-2);
   }
   .field:focus-within {
     border-color: var(--iri);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--iri) 18%, transparent);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
     background: var(--surface);
   }
   .scope {
@@ -689,7 +691,7 @@
     grid-template-columns: 18px minmax(0, 1fr) auto;
     align-items: center;
     column-gap: var(--sp-3);
-    min-height: 34px;
+    min-height: max(34px, var(--target-size));
     padding: 6px var(--sp-3);
     border-radius: var(--r);
     cursor: pointer;
@@ -809,7 +811,7 @@
       left: 0;
       right: 0;
       height: var(--topbar-h);
-      padding: 6px var(--sp-2);
+      padding: 1px var(--sp-2);
       gap: var(--sp-1);
       border: 0;
       border-bottom: 1px solid var(--border);
@@ -821,8 +823,15 @@
       display: inline-flex;
       align-self: center;
     }
+    .expanded .field:focus-within {
+      outline: none;
+    }
+    .expanded .query:focus-within {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -2px;
+    }
     .expanded .query {
-      border: 1px solid var(--iri);
+      border: 1px solid var(--control-edge);
       border-radius: var(--r);
       background: var(--surface);
     }

@@ -359,10 +359,6 @@
   .iri {
     overflow-wrap: anywhere;
   }
-  .badge.warn {
-    color: var(--warn);
-    background: var(--warn-soft);
-  }
   .unresolved {
     margin: 0;
     padding-left: 1.25rem;

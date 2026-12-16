@@ -35,7 +35,7 @@
       <button
         class="row"
         tabindex="-1"
-        style:padding-left="{treeIndent(r.depth) + 22}px"
+        style:padding-left="calc({treeIndent(r.depth) + 4}px + var(--target-size))"
         title={name(r.id)}
         onclick={() => ongo(r.index)}>{name(r.id)}</button
       >

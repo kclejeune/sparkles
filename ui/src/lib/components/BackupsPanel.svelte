@@ -261,10 +261,6 @@
     color: var(--iri);
     text-decoration: underline;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .actions {
     text-align: right;
     white-space: nowrap;

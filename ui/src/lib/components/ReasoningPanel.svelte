@@ -296,10 +296,6 @@
   .reason > .row {
     flex-wrap: wrap;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   /* three choices side by side where each has room, one under another in a side column */
   .profiles {
     display: grid;

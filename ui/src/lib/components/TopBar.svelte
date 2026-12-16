@@ -115,6 +115,7 @@
       class="btn ghost icon menu-button"
       aria-label="Menu"
       aria-haspopup="dialog"
+      aria-expanded={drawerOpen}
       onclick={() => {
         drawerOpen = true;
         drawer?.showModal();
@@ -198,10 +199,11 @@
     flex: none;
     width: calc(var(--rail-w) - var(--sp-4));
     margin-left: calc(var(--sp-4) - var(--sp-3));
+    min-height: var(--target-size);
     padding: var(--sp-1) 0;
     color: var(--text);
     font-weight: 650;
-    font-size: 15px;
+    font-size: var(--fs-md);
     letter-spacing: -0.02em;
     text-decoration: none;
   }
@@ -308,7 +310,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    height: 40px;
+    min-height: max(40px, var(--target-size));
   }
   .drawer-head .brand {
     width: auto;

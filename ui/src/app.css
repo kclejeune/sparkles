@@ -51,6 +51,7 @@
   /* control heights: buttons, inputs, selects and tabs share them */
   --ctl-h: 30px;
   --ctl-h-sm: 24px;
+  --target-size: 24px;
 
   --r-sm: 4px;
   --r: 6px;
@@ -256,11 +257,12 @@
     --fs-display: 26px;
   }
 }
-/* a finger needs a larger target than a mouse */
-@media (pointer: coarse) {
+/* Data grids keep their measured rows. Standalone controls get a full touch target. */
+@media (pointer: coarse), (max-width: 760px) {
   :root {
     --ctl-h: 36px;
     --ctl-h-sm: 30px;
+    --target-size: 44px;
   }
 }
 
@@ -344,6 +346,7 @@ pre,
    A transparent native control puts the same ring on its visible label. */
 :focus-visible,
 :is(.input, .select, .textarea):focus,
+.field-shell:has(input:focus-visible),
 .file-btn:focus-within,
 .segmented > label:has(input:focus-visible),
 .dropdown-item:focus-visible {
@@ -356,9 +359,8 @@ pre,
 .cm-editor {
   --text-3: var(--text-2);
 }
-/* These scrollports clip an outer ring. Keep the outline inside their edges. */
-.tab:focus-visible,
-.cm-editor:has(.cm-content:focus-visible) {
+/* Keep the tab ring inside the scrolling strip. */
+.tab:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
@@ -450,6 +452,7 @@ pre,
   font-size: var(--fs-sm);
 }
 .btn.icon {
+  flex: none;
   width: var(--ctl-h);
   padding: 0;
 }
@@ -1013,7 +1016,8 @@ a.stat-chip:hover {
 }
 @media (pointer: coarse), (max-width: 760px) {
   .segmented > :is(button, .btn, label) {
-    min-height: 44px;
+    min-height: var(--target-size);
+    min-width: var(--target-size);
   }
 }
 .segmented.md > :is(button, .btn, label) {
@@ -1098,16 +1102,17 @@ a.stat-chip:hover {
 .dropdown-item:focus-visible {
   background: var(--hover);
 }
-/* Enlarge standalone actions without changing fixed-height data rows. */
-@media (pointer: coarse) {
-  .page-actions,
-  dialog .actions {
-    --ctl-h: 44px;
-    --ctl-h-sm: 44px;
+@media (pointer: coarse), (max-width: 760px) {
+  :is(.topbar, dialog, .toolbar, .workbench, .page-actions, .cell-actions) {
+    --ctl-h: var(--target-size);
+    --ctl-h-sm: var(--target-size);
+  }
+  :is(.topbar, dialog, .toolbar, .workbench, .page-actions, .cell-actions) .btn {
+    min-width: var(--target-size);
   }
   .dropdown-item,
   details.disclosure > summary {
-    min-height: 44px;
+    min-height: var(--target-size);
     align-content: center;
   }
 }
@@ -1198,6 +1203,7 @@ a.btn {
   background: var(--danger-soft);
   color: var(--danger);
 }
+.badge.info,
 .badge.iri {
   background: color-mix(in srgb, var(--iri) 14%, transparent);
   color: var(--iri);
@@ -1419,7 +1425,7 @@ table.data[data-stack] tbody tr:hover td {
   display: inline-flex;
   align-items: center;
   gap: var(--sp-1-5);
-  height: calc(var(--ctl-h) + 2px);
+  height: max(var(--target-size), calc(var(--ctl-h) + 2px));
   padding: 0 var(--sp-3);
   border: 0;
   background: none;

@@ -248,21 +248,4 @@
   .fallback {
     margin: 0;
   }
-  .badge.ok {
-    color: var(--ok);
-    background: var(--ok-soft);
-  }
-  .badge.warn {
-    color: var(--warn);
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-  }
-  .badge.danger {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
-  .badge.info,
-  .badge.iri {
-    color: var(--iri);
-    background: color-mix(in srgb, var(--iri) 12%, transparent);
-  }
 </style>

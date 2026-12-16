@@ -394,7 +394,7 @@
 
 <style>
   .grid:focus .current {
-    outline: 2px solid var(--spark);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
   .grid {

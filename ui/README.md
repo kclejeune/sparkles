@@ -39,13 +39,22 @@ bar. `lib/launcher.svelte.ts` keeps the launcher's providers. A page registers o
 registers the entity search of `lib/entity-search.ts`. The command palette
 adds its commands, pages and saved queries the same way.
 
-`src/app.css` defines the tokens for the light theme and for two dark blocks, one chosen
-by `prefers-color-scheme` and one by `data-theme`. The two dark blocks must stay equal, and
-`lib/tokens.test.ts` checks that together with WCAG AA contrast for every text colour. The breakpoints are 1200 px,
-where the rail narrows to icons and `--gutter` drops from 24 to 20 px, and 760 px, where
-the rail becomes the drawer and the gutter drops to 16 px. Pages use the `--sp-*` spacing,
-`--ctl-h` and `--ctl-h-sm` control heights, radius and shadow tokens instead of literal
-values. A workspace's tools are a `.toolbar` with its primary action in
+`src/app.css` defines the theme tokens. System follows `prefers-color-scheme`. An explicit
+light or dark choice sets `data-theme` before first paint. After editing the explicit dark
+palette, `node scripts/sync-dark-theme.mjs` regenerates the system dark block.
+`src/lib/editor-theme.ts` shares the palette across the SPARQL, Turtle and Manchester editors.
+`src/lib/tokens.test.ts` checks token references, palette parity and contrast, including
+editor selections, badges, button states, field edges and focus rings.
+
+At 1200 px the rail switches between labels and icons and `--gutter` changes between 24 and
+20 px. At 760 px and below the drawer replaces the rail and the gutter drops to 16 px.
+Pages share the `--sp-*` spacing, `--ctl-h` and `--ctl-h-sm` control heights, radius and
+shadow tokens. `--target-size` sets a 24 px minimum for dense controls such as tree toggles
+and grows to 44 px on narrow screens and for coarse pointers. Fixed-height data grids keep
+their measured rows. `tests/mock/workbench-themes.spec.ts` exercises theme changes, keyboard
+focus and target sizes in the rendered UI.
+
+A workspace's tools are a `.toolbar` with its primary action in
 `.toolbar-end`, panels side by side are a `.panel-grid`, headline numbers a `.figures`
 list, two to four choices a `.segmented` group, a button's menu a `.dropdown-menu`, and a
 button label in `.lbl` goes on a phone while its icon stays. `Modal.svelte` docks as a

@@ -644,7 +644,7 @@
 
 <svelte:head><title>SHACL shapes{target ? ` · ${target}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page page-container shape-page">
+<div class="page page-container workbench shape-page">
   <header class="page-head">
     <div class="title">
       <h1>SHACL shapes</h1>

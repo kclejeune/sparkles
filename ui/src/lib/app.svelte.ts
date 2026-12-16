@@ -7,6 +7,12 @@ import { loadRaw, saveRaw } from './storage';
 
 type Theme = 'system' | 'light' | 'dark';
 
+function savedTheme(): Theme {
+  // Match the pre-paint script, including an old 'auto' value or corrupt storage.
+  const value = loadRaw('sparkles.theme');
+  return value === 'light' || value === 'dark' ? value : 'system';
+}
+
 class AppState {
   datasets = $state<api.DatasetInfo[]>([]);
   datasetsError = $state<string | null>(null);
@@ -16,7 +22,7 @@ class AppState {
   online = $state<boolean | null>(null);
   checkedAt = $state<number | null>(null);
   lastPingMs = $state<number | null>(null);
-  theme = $state<Theme>((loadRaw('sparkles.theme') as Theme) ?? 'system');
+  theme = $state<Theme>(savedTheme());
   /** Prefix maps per dataset (well-known ∪ server-provided). */
   prefixMaps = $state<Record<string, PrefixMap>>({});
   /** Local names of predicates and classes per dataset, for autocomplete. */

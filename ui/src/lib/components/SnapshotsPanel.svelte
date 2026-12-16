@@ -359,10 +359,6 @@
   .name .badge {
     margin-left: 6px;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   tr.gone .name {
     color: var(--text-2);
   }

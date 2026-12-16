@@ -222,7 +222,7 @@
       {#if validating}<span class="spinner"></span>{:else}<Icon name="check" size={14} />{/if} Validate
     </button>
   </div>
-  {#if error}<div class="error-box">
+  {#if error}<div class="error-box" role="alert">
       <strong>Validation failed.</strong>
       {error}
     </div>{/if}
@@ -244,19 +244,7 @@
   .textarea {
     width: 100%;
     min-height: 44px;
-    resize: vertical;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    background: var(--surface);
-    color: var(--text);
-    font-size: 12px;
     line-height: 1.5;
-  }
-  .textarea:focus {
-    outline: none;
-    border-color: var(--iri);
-    box-shadow: 0 0 0 3px rgba(36, 89, 199, 0.18);
   }
   .examples {
     display: flex;
@@ -269,7 +257,7 @@
   .linkish {
     all: unset;
     cursor: pointer;
-    font-size: 12px;
+    font-size: var(--fs-sm);
     color: var(--iri);
   }
   .linkish:hover {

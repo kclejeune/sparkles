@@ -335,10 +335,6 @@
   .dot.on {
     background: var(--ok);
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .loc {
     font-size: var(--fs-sm);
     overflow: hidden;

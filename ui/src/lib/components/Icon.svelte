@@ -92,7 +92,6 @@
   viewBox="0 0 24 24"
   fill={name === 'play' || name === 'skipBack' || name === 'skipForward' ? 'currentColor' : 'none'}
   stroke="currentColor"
-  stroke-width="var(--icon-stroke)"
   stroke-linecap="round"
   stroke-linejoin="round"
   aria-hidden="true"
@@ -104,5 +103,6 @@
   .icon {
     flex: none;
     display: block;
+    stroke-width: var(--icon-stroke);
   }
 </style>

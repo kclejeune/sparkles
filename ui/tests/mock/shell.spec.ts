@@ -295,11 +295,14 @@ test.describe('at 1440 pixels', () => {
       const f = await page.evaluate(() => {
         const e = document.activeElement as HTMLElement | null;
         if (!e || e === document.body) return null;
-        const cs = getComputedStyle(e);
-        const shown =
-          (cs.boxShadow && cs.boxShadow !== 'none') ||
-          (cs.outlineStyle !== 'none' && cs.outlineWidth !== '0px') ||
-          getComputedStyle(e.closest('.field') ?? e).boxShadow !== 'none';
+        // A composite search field draws its ring around the whole field.
+        const shown = [e, e.closest('.field')].some((el) => {
+          if (!el) return false;
+          const cs = getComputedStyle(el);
+          return (
+            cs.boxShadow !== 'none' || (cs.outlineStyle !== 'none' && cs.outlineWidth !== '0px')
+          );
+        });
         return {
           name: e.getAttribute('aria-label') ?? e.textContent?.trim() ?? e.tagName,
           shown,

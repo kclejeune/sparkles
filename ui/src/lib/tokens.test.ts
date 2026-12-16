@@ -73,6 +73,8 @@ for (const [name, tokens] of Object.entries({ light, dark })) {
           check(value(t), base, `${t} on ${bg}`, 3);
         for (const t of ['--ok', '--warn', '--danger'])
           check(value(t), over(base, value(t + '-soft')), `${t} badge on ${bg}`);
+        check(value('--danger'), over(base, value('--hover')), `destructive hover on ${bg}`);
+        check(value('--focus-ring'), over(base, value('--spark-soft')), `tree cursor on ${bg}`, 3);
         check(value('--spark-ink'), over(base, value('--spark-soft')), `selection on ${bg}`);
         check(value('--iri'), over(base, value('--iri'), 0.14), `IRI badge on ${bg}`);
         check(value('--inferred'), over(base, value('--inferred'), 0.16), `inference on ${bg}`);
@@ -81,7 +83,11 @@ for (const [name, tokens] of Object.entries({ light, dark })) {
 
     it('keeps all syntax legible on active, diagnostic and selected lines', () => {
       const base = rgb(value('--surface'));
-      const selected = (bg: number[]) => over(bg, value('--iri'), 0.22);
+      const mix = value('--selection').match(
+        /^color-mix\(in srgb, var\((--[\w-]+)\) ([\d.]+)%, transparent\)$/,
+      );
+      if (!mix) throw new Error('Expected a translucent selection colour');
+      const selected = (bg: number[]) => over(bg, value(mix[1]), Number(mix[2]) / 100);
       expect(css).toMatch(/\.cm-editor\s*\{\s*--text-3: var\(--text-2\)/);
       for (const token of syntax) {
         const ink = value(token === '--text-3' ? '--text-2' : token);
@@ -201,6 +207,10 @@ describe('the shared stylesheet', () => {
       '--gap',
       '--ctl-h',
       '--ctl-h-sm',
+      '--target-size',
+      '--icon-stroke',
+      '--scrim',
+      '--shadow-pop',
       '--topbar-h',
       '--rail-w',
       '--r-pill',

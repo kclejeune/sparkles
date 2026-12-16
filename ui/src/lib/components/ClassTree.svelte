@@ -50,6 +50,7 @@
             <button
               class="twisty"
               class:open={isOpen}
+              aria-expanded={isOpen}
               aria-label={isOpen ? 'Collapse' : 'Expand'}
               onclick={() => ontoggle(iri)}
             >
@@ -122,7 +123,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    height: 28px;
+    min-height: max(28px, var(--target-size));
     padding-right: 10px;
     border-radius: 4px;
   }
@@ -136,8 +137,8 @@
     all: unset;
     display: grid;
     place-items: center;
-    width: 18px;
-    height: 18px;
+    width: var(--target-size);
+    height: var(--target-size);
     border-radius: 3px;
     color: var(--text-3);
     cursor: pointer;
@@ -154,13 +155,14 @@
     transform: rotate(90deg);
   }
   .twisty-space {
-    width: 18px;
+    width: var(--target-size);
     flex: none;
   }
   .label {
     all: unset;
     display: flex;
-    align-items: baseline;
+    align-items: center;
+    min-height: var(--target-size);
     gap: 8px;
     min-width: 0;
     flex: 1;
@@ -168,8 +170,10 @@
     overflow: hidden;
     white-space: nowrap;
   }
+  .twisty:focus-visible,
   .label:focus-visible {
-    box-shadow: var(--focus);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .name {
     font-weight: 500;
@@ -178,7 +182,7 @@
   }
   .iri {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     color: var(--text-3);
     overflow: hidden;
     text-overflow: ellipsis;

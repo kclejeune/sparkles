@@ -151,7 +151,7 @@
   .drawer .ds-button {
     width: 100%;
     height: var(--ctl-h);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--surface);
   }
@@ -204,6 +204,8 @@
     width: 100%;
   }
   .ds-item {
+    min-height: var(--target-size);
+    align-content: center;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     column-gap: var(--sp-2);

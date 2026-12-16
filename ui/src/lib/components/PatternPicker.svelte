@@ -84,6 +84,7 @@
     }, 150)}
 >
   <input
+    class="input sm"
     bind:this={input}
     {name}
     aria-label={label}
@@ -145,7 +146,7 @@
   input {
     width: 100%;
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--fs-sm);
   }
   .list {
     position: absolute;
@@ -161,7 +162,7 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--r);
     box-shadow: var(--shadow-pop);
-    font-size: 12px;
+    font-size: var(--fs-sm);
   }
   [role='option'] {
     display: flex;
@@ -169,7 +170,7 @@
     align-items: baseline;
     padding: 4px 8px;
     cursor: pointer;
-    min-height: 28px;
+    min-height: max(28px, var(--target-size));
   }
   [role='option'].active,
   [role='option']:hover {
@@ -188,16 +189,11 @@
   .hint {
     flex: none;
     color: var(--text-3);
-    font-size: 11px;
+    font-size: var(--fs-xs);
   }
   .note {
     margin: 0;
     padding: 6px 8px;
     color: var(--text-2);
-  }
-  @media (max-width: 600px) {
-    [role='option'] {
-      min-height: 44px;
-    }
   }
 </style>

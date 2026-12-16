@@ -792,10 +792,6 @@
   .chip.model {
     background: color-mix(in srgb, var(--literal) 12%, transparent);
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .form > .segmented {
     justify-self: start;
   }

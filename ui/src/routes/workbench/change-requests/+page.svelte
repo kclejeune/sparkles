@@ -54,7 +54,7 @@
 
 <svelte:head><title>Change requests{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page-container">
+<div class="page-container workbench">
   <header class="page-head">
     <div>
       <h1>Change requests</h1>

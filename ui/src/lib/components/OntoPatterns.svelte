@@ -460,6 +460,7 @@
         type="button"
         class="btn sm"
         class:primary={activePreset === p.id}
+        aria-pressed={activePreset === p.id}
         title={p.description}
         onclick={() => loadPreset(p)}>{p.label}</button
       >
@@ -486,12 +487,11 @@
               <option value="tsv">TSV</option>
             </select>
           </label>
-          <label class="btn sm">
+          <label class="btn sm file-btn">
             Upload CSV/TSV
             <input
               type="file"
               accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values"
-              hidden
               onchange={onFileUpload}
             />
           </label>
@@ -501,14 +501,14 @@
         <p class="small faint">Loaded file: <span class="mono">{fileName}</span></p>
       {/if}
       <textarea
-        class="input mono table-input"
+        class="textarea mono table-input"
         rows="9"
         spellcheck="false"
         aria-label="Spreadsheet CSV or TSV rows"
         placeholder="ID,Label,Parent&#10;ID,LABEL@en,SC %&#10;ex:Heart,Heart,ex:Organ"
         bind:value={tableData}></textarea>
       {#if headers.length > 0}
-        <div class="chips" aria-label="Detected columns">
+        <div class="chips" role="group" aria-label="Detected columns">
           <span class="small faint">Columns:</span>
           {#each headers as h, i (`${i}:${h}`)}
             <button
@@ -681,7 +681,7 @@
             >Extra prefixes (one <span class="mono">prefix=iri</span> per line)</span
           >
           <textarea
-            class="input sm mono"
+            class="textarea mono"
             rows="2"
             spellcheck="false"
             placeholder="ex=http://example.org/onto#"
@@ -909,6 +909,8 @@
     gap: var(--sp-4);
   }
   .card {
+    min-width: 0;
+    overflow-wrap: anywhere;
     border: 1px solid var(--border);
     border-radius: var(--r);
     padding: var(--sp-4);
@@ -946,6 +948,10 @@
     gap: var(--sp-1-5);
   }
   .chip {
+    min-width: var(--target-size);
+    min-height: var(--target-size);
+    max-width: 100%;
+    overflow-wrap: anywhere;
     border: 1px solid var(--border);
     background: var(--surface-2);
     color: var(--text);
@@ -957,7 +963,21 @@
   .chip:hover {
     border-color: var(--iri);
   }
+  .segmented {
+    max-width: 100%;
+  }
+  .segmented .seg,
+  .presets .btn {
+    white-space: normal;
+    height: auto;
+    min-height: var(--target-size);
+    padding-block: var(--sp-1);
+  }
+  .table-wrap {
+    overflow: auto;
+  }
   .subhead {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -997,6 +1017,7 @@
     gap: var(--sp-1);
   }
   .check-row {
+    min-height: var(--target-size);
     display: inline-flex;
     align-items: center;
     gap: var(--sp-1-5);

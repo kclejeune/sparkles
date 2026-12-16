@@ -23,6 +23,8 @@
   class="btn ghost icon"
   aria-label="Rendering preferences"
   title="Rendering preferences"
+  aria-haspopup="dialog"
+  aria-expanded={open}
   onclick={show}><Icon name="sliders" size={16} /></button
 >
 <Modal bind:open title="Rendering preferences" width={440}>

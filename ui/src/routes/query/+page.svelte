@@ -3448,6 +3448,7 @@
         {#if renaming === t.id}
           <input
             class="rename"
+            aria-label="Query tab name"
             value={t.title}
             onblur={(e) => {
               t.title = e.currentTarget.value.trim() || t.title;
@@ -3468,8 +3469,16 @@
             ondblclick={() => (renaming = t.id)}
             title="Double-click to rename"
           >
-            {#if outcomes[t.id]?.status === 'running'}<span class="spinner"></span>{/if}
-            {#if outcomes[t.id]?.status === 'error'}<span class="err-dot"></span>{/if}
+            {#if outcomes[t.id]?.status === 'running'}<span
+                class="spinner"
+                role="img"
+                aria-label="Running"
+              ></span>{/if}
+            {#if outcomes[t.id]?.status === 'error'}<span
+                class="err-dot"
+                role="img"
+                aria-label="Query failed"
+              ></span>{/if}
             {t.title}
           </button>
         {/if}
@@ -5409,7 +5418,7 @@
   .qtab {
     display: flex;
     align-items: center;
-    height: 30px;
+    height: var(--ctl-h);
     border: 1px solid transparent;
     border-bottom: 0;
     border-radius: var(--r) var(--r) 0 0;
@@ -5424,7 +5433,7 @@
     border-color: var(--border);
     color: var(--text);
     margin-bottom: -1px;
-    height: 31px;
+    height: calc(var(--ctl-h) + 1px);
   }
   .qtab-btn {
     all: unset;
@@ -5439,17 +5448,15 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .qtab-btn:focus-visible {
-    box-shadow: var(--focus);
-  }
   .qtab-x {
     all: unset;
     display: grid;
     place-items: center;
-    width: 18px;
-    height: 18px;
-    margin-right: 6px;
-    border-radius: 4px;
+    flex: none;
+    width: var(--target-size);
+    height: var(--target-size);
+    margin-right: var(--sp-1);
+    border-radius: var(--r-sm);
     color: var(--text-3);
     cursor: pointer;
     opacity: 0;
@@ -5459,8 +5466,26 @@
   .qtab-x:focus-visible {
     opacity: 1;
   }
-  .qtab-x:focus-visible {
-    box-shadow: var(--focus);
+  .qtab-btn:focus-visible,
+  .qtab-x:focus-visible,
+  .qtabs .add:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+  @media (pointer: coarse), (max-width: 760px) {
+    .qtabs {
+      --ctl-h: calc(var(--target-size) + 1px);
+      --ctl-h-sm: var(--target-size);
+    }
+    .qtab-x {
+      opacity: 1;
+    }
+    .qtab {
+      flex: none;
+    }
+    .qtabs .add {
+      margin-bottom: 0;
+    }
   }
   .qtab-x:hover {
     background: var(--active);
@@ -5469,7 +5494,7 @@
   .rename {
     width: 140px;
     margin: 0 6px 0 8px;
-    height: 22px;
+    height: var(--target-size);
     font: inherit;
     border: 1px solid var(--iri);
     border-radius: 4px;
@@ -5709,7 +5734,8 @@
     border-top-left-radius: 0;
     border-bottom-left-radius: 0;
     border-left: none;
-    padding: 0 4px;
+    min-width: var(--target-size);
+    padding: 0 var(--sp-1);
   }
   .format-menu {
     width: auto;
@@ -5815,6 +5841,11 @@
     flex-direction: column;
     min-height: 0;
     background: var(--surface);
+  }
+  .empty > .row {
+    flex-wrap: wrap;
+    justify-content: center;
+    --ctl-h-sm: var(--target-size);
   }
   .rbar {
     display: flex;

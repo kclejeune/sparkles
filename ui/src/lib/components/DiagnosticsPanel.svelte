@@ -472,8 +472,4 @@
     color: var(--text-2);
     min-width: 200px;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
 </style>

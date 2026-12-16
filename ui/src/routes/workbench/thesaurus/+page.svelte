@@ -894,7 +894,7 @@
 
 <svelte:head><title>Thesaurus{name ? ` · ${name}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page page-container fill thes">
+<div class="page page-container workbench fill thes">
   <header class="page-head">
     <div class="title">
       <h1>Thesaurus</h1>

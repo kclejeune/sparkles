@@ -244,6 +244,18 @@
     height: 30px;
     font-size: var(--fs);
   }
+  a {
+    min-height: var(--target-size);
+  }
+  @media (pointer: coarse), (max-width: 760px) {
+    .row a {
+      padding-right: calc(var(--target-size) + var(--sp-2));
+    }
+    .chev {
+      width: var(--target-size);
+      height: var(--target-size);
+    }
+  }
   .flyout {
     display: none;
   }

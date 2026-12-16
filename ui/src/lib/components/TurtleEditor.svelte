@@ -17,6 +17,7 @@
   import { onDestroy, onMount } from 'svelte';
   import type { LintDiagnostic } from '$lib/api';
   import { viewTarget } from '$lib/fmt-view';
+  import { editorTheme } from '$lib/editor-theme';
   import { lintView, setLintDiagnostics } from '$lib/lint-view';
   import { errorField, highlightError, sparqlHighlight, sparqlLanguage } from '$lib/sparql-lang';
 
@@ -36,44 +37,6 @@
 
   let host: HTMLDivElement;
   let view: EditorView | undefined;
-
-  const theme = EditorView.theme({
-    '&': {
-      height: '100%',
-      fontSize: '12px',
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text)',
-    },
-    '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.5' },
-    '.cm-content': { caretColor: 'var(--spark)', padding: '6px 0' },
-    '.cm-cursor': { borderLeftColor: 'var(--spark)', borderLeftWidth: '2px' },
-    '.cm-gutters': {
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text-3)',
-      border: 'none',
-    },
-    '&.cm-focused': { outline: 'none' },
-    '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection': {
-      backgroundColor: 'color-mix(in srgb, var(--iri) 22%, transparent) !important',
-    },
-    '.cm-matchingBracket': {
-      backgroundColor: 'var(--spark-soft)',
-      outline: '1px solid var(--spark)',
-    },
-    '.cm-error-line': {
-      backgroundColor: 'var(--danger-soft)',
-      boxShadow: 'inset 3px 0 0 var(--danger)',
-    },
-    '.cm-error-mark': {
-      textDecoration: 'underline wavy var(--danger)',
-      textUnderlineOffset: '3px',
-    },
-    '.cm-panels': {
-      backgroundColor: 'var(--surface-2)',
-      color: 'var(--text)',
-      borderColor: 'var(--border)',
-    },
-  });
 
   function extensions(): Extension {
     return [
@@ -105,7 +68,7 @@
       lintView(),
       EditorState.tabSize.of(2),
       EditorView.contentAttributes.of({ 'aria-label': label, spellcheck: 'false' }),
-      theme,
+      editorTheme,
       EditorView.updateListener.of((u) => {
         if (u.docChanged) onchange(u.state.doc.toString());
       }),
@@ -159,13 +122,9 @@
     min-height: 80px;
     resize: vertical;
     overflow: hidden;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--surface);
-  }
-  .editor:focus-within {
-    border-color: var(--iri);
-    box-shadow: 0 0 0 3px rgba(36, 89, 199, 0.18);
   }
   .editor :global(.cm-editor) {
     height: 100%;

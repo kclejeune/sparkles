@@ -1241,7 +1241,8 @@
     touch-action: none;
   }
   .lg-host:focus-visible {
-    box-shadow: inset var(--focus);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .lg-overlay {
     position: absolute;

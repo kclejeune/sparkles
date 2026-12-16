@@ -32,7 +32,7 @@
     onsubmit?.();
   }}
 >
-  <label class="field">
+  <label class="field field-shell">
     {#if busy}<span class="spinner"></span>{:else}<Icon name="search" size={18} />{/if}
     <input
       type="search"
@@ -56,14 +56,11 @@
     gap: var(--sp-2);
     height: 44px;
     padding: 0 var(--sp-4);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r-lg);
     background: var(--surface);
     color: var(--text-3);
     min-width: 0;
-  }
-  .field:focus-within {
-    box-shadow: var(--focus);
   }
   input {
     flex: 1;

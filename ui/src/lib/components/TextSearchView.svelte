@@ -146,7 +146,7 @@
       void run();
     }}
   >
-    <div class="box">
+    <div class="box field-shell">
       <Icon name="search" size={15} />
       <input
         class="q text-search-field"
@@ -298,16 +298,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 32px;
-    padding: 0 10px;
-    border: 1px solid var(--border);
+    height: max(32px, var(--target-size));
+    padding: 0 var(--sp-2-5);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--bg);
     color: var(--text-3);
-  }
-  .box:focus-within {
-    border-color: var(--iri);
-    box-shadow: 0 0 0 3px rgba(36, 89, 199, 0.15);
   }
   .q {
     flex: 1;
@@ -320,7 +316,7 @@
   }
   .select.sm,
   .input.sm {
-    height: 30px;
+    height: max(30px, var(--target-size));
     font-size: var(--fs-sm);
   }
   .select.sm {

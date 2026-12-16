@@ -17,6 +17,7 @@
   import { EditorState, Prec, type Extension } from '@codemirror/state';
   import { EditorView, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
   import { onDestroy, onMount } from 'svelte';
+  import { editorTheme } from '$lib/editor-theme';
   import { lintView, setLintDiagnostics } from '$lib/lint-view';
   import { completionWord, manchesterCompletions, type NameOption } from '$lib/manchester-complete';
 
@@ -49,31 +50,6 @@
 
   let host: HTMLDivElement;
   let view: EditorView | undefined;
-
-  const theme = EditorView.theme({
-    '&': {
-      fontSize: 'var(--fs-sm)',
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text)',
-    },
-    '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.5' },
-    '.cm-content': { caretColor: 'var(--spark)', padding: '4px 0' },
-    '.cm-line': { padding: '0 8px' },
-    '.cm-cursor': { borderLeftColor: 'var(--spark)', borderLeftWidth: '2px' },
-    '&.cm-focused': { outline: 'none' },
-    '.cm-placeholder': { color: 'var(--text-3)', fontFamily: 'var(--font-ui)' },
-    '.cm-tooltip': {
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text)',
-      border: '1px solid var(--border)',
-      borderRadius: 'var(--r)',
-    },
-    '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-      backgroundColor: 'var(--spark-soft)',
-      color: 'var(--text)',
-    },
-    '.cm-completionDetail': { color: 'var(--text-3)', marginLeft: '8px', fontStyle: 'normal' },
-  });
 
   async function complete(ctx: CompletionContext): Promise<CompletionResult | null> {
     const line = ctx.state.doc.lineAt(ctx.pos);
@@ -142,7 +118,12 @@
         role: 'textbox',
         'aria-multiline': multiline ? 'true' : 'false',
       }),
-      theme,
+      EditorView.theme({
+        '.cm-content': { padding: 'var(--sp-1) 0' },
+        '.cm-line': { padding: '0 var(--sp-2)' },
+        '.cm-placeholder': { fontFamily: 'var(--font-ui)' },
+      }),
+      editorTheme,
       EditorView.updateListener.of((u) => {
         if (u.docChanged) value = u.state.doc.toString();
       }),
@@ -210,18 +191,18 @@
   .mfield {
     flex: 1 1 12em;
     min-width: 0;
-    border: 1px solid var(--border);
+    min-height: var(--target-size);
+    border: 1px solid var(--control-edge);
     border-radius: var(--r);
     background: var(--surface);
+  }
+  .mfield :global(.cm-content) {
+    min-height: calc(var(--target-size) - 2px);
   }
   .mfield.multi {
     min-height: 64px;
   }
   .mfield.bad {
     border-color: var(--danger);
-  }
-  .mfield:focus-within {
-    border-color: var(--iri);
-    box-shadow: 0 0 0 3px rgba(36, 89, 199, 0.18);
   }
 </style>

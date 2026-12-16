@@ -29,10 +29,3 @@
   {#if resolvedIcon}<Icon name={resolvedIcon} size={12} />{/if}
   {label}
 </span>
-
-<style>
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
-</style>

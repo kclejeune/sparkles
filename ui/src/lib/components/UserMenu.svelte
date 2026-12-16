@@ -176,6 +176,7 @@
     flex: none;
   }
   .link {
+    min-height: var(--target-size);
     display: flex;
     align-items: center;
     gap: var(--sp-2);

@@ -446,7 +446,7 @@
       autocomplete="off"
     />
   </label>
-  {#if deleteError}<div class="error-box">{deleteError}</div>{/if}
+  {#if deleteError}<div class="error-box" role="alert">{deleteError}</div>{/if}
   {#snippet actions()}
     <button class="btn" onclick={() => (deleteTarget = null)}>Cancel</button>
     <button

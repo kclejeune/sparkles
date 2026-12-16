@@ -246,7 +246,7 @@
     background: var(--hover);
   }
   .finding:focus-visible {
-    outline: 2px solid var(--spark);
+    outline: 2px solid var(--focus-ring);
   }
   .chosen .finding {
     background: var(--surface-3);

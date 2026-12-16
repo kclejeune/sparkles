@@ -214,10 +214,6 @@
     display: grid;
     gap: 8px;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .failed {
     margin: 0;
     padding-left: 18px;

@@ -360,10 +360,6 @@
     font-size: var(--fs-xs, 11px);
     padding: 0 6px;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .warnings,
   .full ul {
     margin: 0;

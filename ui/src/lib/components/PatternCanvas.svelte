@@ -880,7 +880,8 @@
     outline: none;
   }
   .pcanvas:focus-visible {
-    box-shadow: inset 0 0 0 2px var(--spark);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .pcanvas.dim .cy {
     opacity: 0.4;

@@ -1795,7 +1795,7 @@
 
 <svelte:head><title>Ontology{name ? ` · ${name}` : ''} | Sparkles</title></svelte:head>
 
-<div class="page page-container fill onto">
+<div class="page page-container workbench fill onto">
   <header class="page-head">
     <div class="title">
       <h1>Ontology</h1>
@@ -3210,10 +3210,6 @@
     align-items: center;
     gap: 6px;
     margin: 4px 0 6px;
-  }
-  .badge.warn {
-    color: var(--warn);
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
   }
   .warn-box {
     border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);

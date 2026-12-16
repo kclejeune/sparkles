@@ -1075,10 +1075,6 @@
   a.btn {
     text-decoration: none;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .packed {
     display: grid;
     gap: 4px;

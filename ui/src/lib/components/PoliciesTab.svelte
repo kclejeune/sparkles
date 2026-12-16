@@ -409,10 +409,6 @@
     color: var(--iri);
     text-decoration: underline;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   td.bad {
     color: var(--danger);
     font-weight: 600;

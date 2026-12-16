@@ -2141,10 +2141,6 @@ ex:PersonShape a sh:NodeShape ;
   .shacl-results .msg {
     color: var(--text-2);
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   table.bars td {
     height: 30px;
   }

@@ -25,6 +25,7 @@
   import { onDestroy, onMount } from 'svelte';
   import type { LintDiagnostic } from '$lib/api';
   import { minimalChange } from '$lib/fmt-edit';
+  import { editorTheme } from '$lib/editor-theme';
   import { lintView, setLintDiagnostics } from '$lib/lint-view';
   import { highlightError, sparql, type CompletionData } from '$lib/sparql-lang';
 
@@ -55,87 +56,6 @@
   let view: EditorView | undefined;
   const states = new Map<string, EditorState>();
   let currentId = '';
-
-  const theme = EditorView.theme({
-    '&': {
-      height: '100%',
-      fontSize: '13px',
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text)',
-    },
-    '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
-    '.cm-content': { caretColor: 'var(--spark)', padding: '8px 0' },
-    '.cm-cursor': { borderLeftColor: 'var(--spark)', borderLeftWidth: '2px' },
-    '.cm-gutters': {
-      backgroundColor: 'var(--surface)',
-      color: 'var(--text-3)',
-      border: 'none',
-      paddingLeft: '4px',
-    },
-    '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text)' },
-    '.cm-activeLine': { backgroundColor: 'var(--hover)' },
-    '&.cm-focused': { outline: 'none' },
-    '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection': {
-      backgroundColor: 'color-mix(in srgb, var(--iri) 22%, transparent) !important',
-    },
-    '.cm-matchingBracket': {
-      backgroundColor: 'var(--spark-soft)',
-      outline: '1px solid var(--spark)',
-    },
-    '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--iri) 12%, transparent)' },
-    '.cm-error-line': {
-      backgroundColor: 'var(--danger-soft)',
-      boxShadow: 'inset 3px 0 0 var(--danger)',
-    },
-    '.cm-error-mark': {
-      textDecoration: 'underline wavy var(--danger)',
-      textUnderlineOffset: '3px',
-    },
-    '.cm-placeholder': { color: 'var(--text-3)' },
-    '.cm-tooltip': {
-      backgroundColor: 'var(--surface)',
-      border: '1px solid var(--border)',
-      borderRadius: '6px',
-      boxShadow: 'var(--shadow-pop)',
-      overflow: 'hidden',
-    },
-    '.cm-tooltip-autocomplete > ul': {
-      fontFamily: 'var(--font-mono)',
-      fontSize: '12px',
-      maxHeight: '260px',
-    },
-    '.cm-tooltip-autocomplete > ul > li': { padding: '2px 8px !important', lineHeight: '1.6' },
-    '.cm-tooltip-autocomplete > ul > li[aria-selected]': {
-      backgroundColor: 'color-mix(in srgb, var(--iri) 18%, transparent)',
-      color: 'var(--text)',
-    },
-    '.cm-completionDetail': {
-      color: 'var(--text-3)',
-      fontStyle: 'normal',
-      marginLeft: '12px',
-      fontSize: '11px',
-    },
-    '.cm-completionIcon': { opacity: '0.55', width: '1em' },
-    '.cm-panels': {
-      backgroundColor: 'var(--surface-2)',
-      color: 'var(--text)',
-      borderColor: 'var(--border)',
-    },
-    '.cm-panel input, .cm-panel button': { fontFamily: 'var(--font-ui)' },
-    '.cm-textfield': {
-      backgroundColor: 'var(--surface)',
-      border: '1px solid var(--border)',
-      borderRadius: '4px',
-      color: 'var(--text)',
-    },
-    '.cm-button': {
-      backgroundImage: 'none',
-      backgroundColor: 'var(--surface)',
-      border: '1px solid var(--border)',
-      borderRadius: '4px',
-      color: 'var(--text)',
-    },
-  });
 
   function extensions(): Extension {
     return [
@@ -187,7 +107,14 @@
       ]),
       sparql(completion),
       lintView(),
-      theme,
+      EditorView.contentAttributes.of({ 'aria-label': 'SPARQL query', spellcheck: 'false' }),
+      EditorView.theme({
+        '&': { fontSize: 'var(--fs)' },
+        '.cm-scroller': { lineHeight: '1.6' },
+        '.cm-content': { padding: 'var(--sp-2) 0' },
+        '.cm-gutters': { paddingLeft: 'var(--sp-1)' },
+      }),
+      editorTheme,
       EditorView.updateListener.of((u) => {
         if (u.docChanged) onchange(u.state.doc.toString());
       }),
@@ -295,6 +222,7 @@
   .editor {
     height: 100%;
     min-height: 0;
+    border: 1px solid var(--control-edge);
     overflow: hidden;
   }
   .editor :global(.cm-editor) {

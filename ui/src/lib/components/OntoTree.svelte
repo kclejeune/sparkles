@@ -18,7 +18,10 @@
     const n = Math.min(depth, 4);
     if (n < 1) return undefined;
     const line = 'linear-gradient(var(--border), var(--border))';
-    const xs = Array.from({ length: n }, (_, k) => `${treeIndent(k) + 11}px 0`);
+    const xs = Array.from(
+      { length: n },
+      (_, k) => `calc(${treeIndent(k) + 2}px + var(--target-size) / 2) 0`,
+    );
     return (
       `background-image:${Array(n).fill(line).join(',')};` +
       `background-size:${Array(n).fill('1px 100%').join(',')};` +
@@ -404,7 +407,7 @@
             'en-US',
           )} shown"
           id={rowDomId(i)}
-          style:padding-left="{treeIndent(row.depth) + 22}px"
+          style:padding-left="calc({treeIndent(row.depth) + 4}px + var(--target-size))"
         >
           <span class="faint"
             >Showing {row.shown.toLocaleString('en-US')} of {row.total.toLocaleString(
@@ -483,6 +486,7 @@
               <button
                 class="twisty"
                 class:open={row.open}
+                aria-expanded={row.open}
                 aria-label={row.open ? `Collapse ${name(id)}` : `Expand ${name(id)}`}
                 tabindex="-1"
                 onclick={() => {
@@ -507,8 +511,11 @@
               <span class="name">{name(id)}</span>
               {#if s}<span class="iri" aria-hidden="true">{s}</span>{/if}
             </button>
-            {#if b}<span class="badge" class:warn={bt === 'warn'} class:danger={bt === 'danger'}
-                >{b}</span
+            {#if b}<span
+                class="badge"
+                class:spark={!bt}
+                class:warn={bt === 'warn'}
+                class:danger={bt === 'danger'}>{b}</span
               >{/if}
             {#if childCount}<span class="kids faint">{childCount.toLocaleString('en-US')}</span
               >{/if}
@@ -530,28 +537,29 @@
     outline: none;
   }
   .tree:focus-visible {
-    box-shadow: inset var(--focus);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   /* the keyboard cursor, shown while the tree has the focus */
   .node.cur {
-    outline: 2px solid var(--spark);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
   .more-row .cur {
-    outline: 2px solid var(--spark);
+    outline: 2px solid var(--focus-ring);
   }
   .more-row {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    min-height: var(--row-h);
+    min-height: max(var(--row-h), var(--target-size));
     font-size: var(--fs-sm);
   }
   .node {
     display: flex;
     align-items: center;
     gap: 2px;
-    min-height: var(--row-h);
+    min-height: max(var(--row-h), var(--target-size));
     border-radius: var(--r-sm);
     padding-right: 6px;
     min-width: 0;
@@ -562,14 +570,18 @@
   .node.sel {
     background-color: var(--spark-soft);
   }
+  .node.sel .iri,
+  .node.sel .twisty {
+    color: var(--text-2);
+  }
   .node.over {
     outline: 2px dashed var(--spark);
     outline-offset: -2px;
   }
   .twisty,
   .twisty-space {
-    width: 18px;
-    height: 18px;
+    width: var(--target-size);
+    height: var(--target-size);
     flex: none;
   }
   .twisty {
@@ -591,14 +603,15 @@
   }
   .label {
     display: flex;
-    align-items: baseline;
-    gap: 6px;
+    align-items: center;
+    min-height: var(--target-size);
+    gap: var(--sp-1-5);
     min-width: 0;
     flex: 1;
     container-type: inline-size;
     border: 0;
     background: none;
-    padding: 2px 4px;
+    padding: var(--sp-half) var(--sp-1);
     font: inherit;
     color: var(--text);
     text-align: left;
@@ -643,19 +656,7 @@
   }
   .badge {
     font-size: var(--fs-xs);
-    color: var(--spark-ink);
-    background: var(--spark-soft);
-    border-radius: 999px;
-    padding: 0 6px;
     flex: none;
-  }
-  .badge.warn {
-    color: var(--warn);
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-  }
-  .badge.danger {
-    color: var(--danger);
-    background: var(--danger-soft);
   }
   .kids {
     font-size: var(--fs-xs);

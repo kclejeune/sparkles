@@ -221,10 +221,6 @@
   .scroll-x {
     overflow-x: auto;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   .toggle {
     width: 1%;
   }

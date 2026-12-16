@@ -427,10 +427,6 @@
     margin: 0;
     overflow-wrap: anywhere;
   }
-  .badge.warn {
-    background: color-mix(in srgb, var(--warn) 14%, transparent);
-    color: var(--warn);
-  }
   /* groups the form only to disable it; adds no box of its own */
   fieldset.lock {
     display: contents;
