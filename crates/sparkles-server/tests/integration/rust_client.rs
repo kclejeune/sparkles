@@ -237,6 +237,24 @@ async fn async_client_against_a_server() {
     let r = ds.load(&nq).await.unwrap();
     assert_eq!(r.commit.unwrap().inserted, Some(1));
 
+    // A dry-run upload reports the old head and the candidate separately.
+    let head = r.commit_seq.unwrap();
+    let preview = ds
+        .upload(
+            vec![UploadPart::bytes(
+                "preview.nt",
+                "<urn:new> <urn:p> <urn:o> .",
+            )],
+            &UploadOptions::new().dry_run(),
+        )
+        .await
+        .unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.committed, Some(false));
+    assert_eq!(preview.commit_seq, Some(head));
+    assert_eq!(preview.commit.unwrap().seq, head + 1);
+    assert_eq!(ds.info().await.unwrap().head, Some(head));
+
     // an upload with a CSV table
     let r = ds
         .upload(

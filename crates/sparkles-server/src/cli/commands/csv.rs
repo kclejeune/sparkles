@@ -494,6 +494,17 @@ pub struct Prepared {
     _temps: Vec<tempfile::TempPath>,
 }
 
+/// Opening a FIFO for reading can block before the parser sees any data.
+pub(super) fn check_input(path: &Path) -> Result<()> {
+    if !std::fs::metadata(path)
+        .with_context(|| path.display().to_string())?
+        .is_file()
+    {
+        bail!("{}: expected a regular file", path.display());
+    }
+    Ok(())
+}
+
 /// Convert the tables among `files` for a load. RDF files pass through. A template with `--lookup` reads `lookup`.
 pub fn prepare(
     files: &[PathBuf],
@@ -510,6 +521,9 @@ pub fn prepare(
         let mfile = args.mapping.as_ref().expect("an engine mapping");
         let m = read_mapping(mfile, kind)?;
         let (inputs, rest) = engine_inputs(&m, mfile, files, args)?;
+        for name in m.sources.iter().filter_map(|source| source.kind.file()) {
+            check_input(&inputs.file(name)?)?;
+        }
         let (path, stats) = mapping::to_nquads_file(&m, &inputs, &args.run_options(), None)?;
         let name = mfile.display().to_string();
         report_mapping(&name, &stats);
@@ -530,6 +544,10 @@ pub fn prepare(
         bail!("--lookup reads the target database, so it needs --loc");
     }
     let (jobs, keys) = order_for_keys(jobs(files, args)?, args)?;
+    // CSVW table URLs can introduce paths absent from the command line.
+    for job in &jobs {
+        check_input(&job.path)?;
+    }
     let mut converted = std::collections::HashMap::new();
     // in standard mode the tables share one file, so that the table group's blank node
     // is one node when the file is loaded

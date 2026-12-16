@@ -231,6 +231,7 @@ impl<'a> Input<'a> {
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     dataset_id: uuid::Uuid,
+    branch_id: Option<uuid::Uuid>,
     committed: bool,
     commit: Commit,
     count: Option<u64>,
@@ -240,6 +241,27 @@ struct Receipt {
 #[derive(Deserialize)]
 struct Commit {
     seq: u64,
+}
+
+impl Receipt {
+    /// Concurrent commits can move the head between uploads. Only a no-op
+    /// can report the same head as the preceding confirmed write.
+    fn check_after(&self, previous: &Self) -> Result<()> {
+        ensure!(
+            self.dataset_id == previous.dataset_id,
+            "dataset identity changed during load"
+        );
+        ensure!(
+            self.branch_id == previous.branch_id,
+            "branch identity changed during load"
+        );
+        ensure!(
+            self.commit.seq > previous.commit.seq
+                || (!self.committed && self.commit.seq == previous.commit.seq),
+            "inconsistent commit sequence during load"
+        );
+        Ok(())
+    }
 }
 
 fn check_target(doc: &J, dataset: &str, branch: &str) -> Result<()> {
@@ -277,7 +299,14 @@ fn receipt(response: Response, dataset: &str, branch: &str) -> Result<Receipt> {
             "inconsistent commit reference"
         );
     }
-    let r: Receipt = serde_json::from_value(doc)?;
+    let mut r: Receipt = serde_json::from_value(doc)?;
+    for value in headers.get_all("sparkles-branch-id") {
+        let id = uuid::Uuid::parse_str(value.to_str()?)?;
+        ensure!(
+            *r.branch_id.get_or_insert(id) == id,
+            "inconsistent sparkles-branch-id"
+        );
+    }
     for (key, expected) in [
         ("sparkles-commit", r.commit.seq.to_string()),
         ("sparkles-branch", branch.to_string()),
@@ -339,7 +368,7 @@ pub fn load_sources(
     let (ds, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
     let graph = first.graph.as_ref().map_or("dataset", |g| g.as_str());
     let target = format!("{} /{ds} @ {branch} · {graph}", remote.base);
-    let mut owner = None;
+    let mut previous = None;
     for (i, req) in requests.into_iter().enumerate() {
         let end = if atomic { names.len() } else { i + 1 };
         let current = &names[i..end];
@@ -367,9 +396,8 @@ pub fn load_sources(
             }
         })?;
         let receipt = receipt(response, ds, branch).with_context(unknown)?;
-        if *owner.get_or_insert(receipt.dataset_id) != receipt.dataset_id {
-            return Err(anyhow::anyhow!("dataset identity changed during load"))
-                .with_context(unknown);
+        if let Some(last) = &previous {
+            receipt.check_after(last).with_context(unknown)?;
         }
         let added = receipt
             .count
@@ -388,6 +416,42 @@ pub fn load_sources(
             "{target} · loaded{added}{input} · {current:?} · {kind} {}:{}",
             receipt.dataset_id, receipt.commit.seq
         );
+        previous = Some(receipt);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_load_receipts_follow_one_branch_and_allow_intervening_commits() {
+        let receipt = |seq, committed, branch_id| Receipt {
+            dataset_id: uuid::Uuid::nil(),
+            branch_id,
+            committed,
+            commit: Commit { seq },
+            count: None,
+            input_count: None,
+        };
+        let branch = Some(uuid::Uuid::from_u128(1));
+        let last = receipt(7, true, branch);
+        for committed in [true, false] {
+            assert!(receipt(6, committed, branch).check_after(&last).is_err());
+            assert_eq!(
+                receipt(7, committed, branch).check_after(&last).is_ok(),
+                !committed
+            );
+            assert!(receipt(11, committed, branch).check_after(&last).is_ok());
+            assert!(
+                receipt(8, committed, Some(uuid::Uuid::from_u128(2)))
+                    .check_after(&last)
+                    .is_err()
+            );
+        }
+        let max = receipt(u64::MAX, true, None);
+        assert!(max.check_after(&max).is_err());
+        assert!(receipt(u64::MAX, false, None).check_after(&max).is_ok());
+    }
 }

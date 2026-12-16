@@ -760,14 +760,19 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
         )
     };
     let mut result = receipt(resp).await.map_err(|error| match error {
-        Error::Transport { .. } => unknown("incomplete reply"),
+        Error::Transport { .. } | Error::Cancelled | Error::Deadline(_) => {
+            unknown("incomplete reply")
+        }
         other => other,
     })?;
-    if result.dry_run != preview {
+    let dry_run = if preview { "true" } else { "false" };
+    if result.dry_run != preview
+        || headers
+            .get_all("sparkles-dry-run")
+            .iter()
+            .any(|v| !v.as_bytes().eq_ignore_ascii_case(dry_run.as_bytes()))
+    {
         return Err(unknown("unexpected dry run status"));
-    }
-    if preview {
-        return Ok(result);
     }
     let (dataset, branch) = target.split_once('@').unwrap_or((target, "main"));
     let body = &result.body;
@@ -781,7 +786,12 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
         .ok_or_else(|| unknown("invalid dataset id"))?;
     if !(body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
         || body.get("branch").is_some_and(|v| v != branch)
-        || body.get("dryRun").is_some_and(|v| v != false)
+        || (preview
+            && branch != "main"
+            && body["dataset"] == dataset
+            && body.get("branch").is_none()
+            && !headers.contains_key("sparkles-branch"))
+        || body.get("dryRun").is_some_and(|v| v != preview)
         || commit.reference != format!("commit:{}", commit.seq)
         || ["count", "inputCount"]
             .iter()
@@ -789,8 +799,14 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
     {
         return Err(unknown("inconsistent load receipt"));
     }
+    let head = if preview {
+        preview_head(&result, commit, &headers)
+            .ok_or_else(|| unknown("inconsistent load preview"))?
+    } else {
+        commit.seq
+    };
     for (key, expected) in [
-        ("sparkles-commit", commit.seq.to_string()),
+        ("sparkles-commit", head.to_string()),
         ("sparkles-branch", branch.to_string()),
         ("sparkles-dataset-id", owner.to_string()),
     ] {
@@ -798,9 +814,57 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
             return Err(unknown(key));
         }
     }
-    result.commit_seq = Some(commit.seq);
+    result.commit_seq = Some(head);
     result.dataset_id = Some(owner.to_string());
     Ok(result)
+}
+
+/// C15 names the unchanged head in the headers and the candidate commit
+/// (or the same head for a no-op) in the preview body.
+fn preview_head(
+    receipt: &Receipt,
+    commit: &crate::types::Commit,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<u64> {
+    let body = &receipt.body;
+    let head = body["head"].as_u64()?;
+    let would = body["wouldCommit"].as_bool()?;
+    let outcome = if would { "commit" } else { "no-change" };
+    if receipt.status != 200
+        || body["dryRun"] != true
+        || body["committed"] != false
+        || body["outcome"] != outcome
+        || head.checked_add(u64::from(would))? != commit.seq
+        || (would && commit.parent != Some(head))
+        || !headers.contains_key("sparkles-commit")
+        || !headers.contains_key("sparkles-dataset-id")
+        || !headers.contains_key("sparkles-dry-run-outcome")
+        || headers
+            .get_all("sparkles-dry-run-outcome")
+            .iter()
+            .any(|v| v != outcome)
+    {
+        return None;
+    }
+    for graph in body["graphs"].as_array()? {
+        let name = graph.get("graph")?;
+        if !(name.is_null() || name.is_string()) {
+            return None;
+        }
+        graph["inserted"].as_u64()?;
+        graph["deleted"].as_u64()?;
+    }
+    let mut branch_id = match body.get("branchId") {
+        Some(id) => Some(uuid::Uuid::parse_str(id.as_str()?).ok()?),
+        None => None,
+    };
+    for value in headers.get_all("sparkles-branch-id") {
+        let id = uuid::Uuid::parse_str(value.to_str().ok()?).ok()?;
+        if *branch_id.get_or_insert(id) != id {
+            return None;
+        }
+    }
+    Some(head)
 }
 
 /// The receipt of a write response.
@@ -845,6 +909,131 @@ pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upload_preview(body: String, outcome: &str) -> Resp {
+        let response = axum::http::Response::builder()
+            .header("content-type", "application/json")
+            .header("sparkles-dry-run", "true")
+            .header("sparkles-dry-run-outcome", outcome)
+            .header(
+                "sparkles-dataset-id",
+                "12345678-1234-1234-1234-123456789012",
+            )
+            .header("sparkles-commit", "7")
+            .body(body)
+            .unwrap()
+            .into();
+        Resp {
+            response,
+            cancel: None,
+            deadline: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_preview_checks_the_head_candidate_and_all_headers() {
+        use serde_json::json;
+        let mut doc = json!({
+            "dataset": "ds", "branch": "review", "datasetId": "12345678-1234-1234-1234-123456789012",
+            "dryRun": true, "committed": false, "wouldCommit": true, "outcome": "commit", "head": 7,
+            "commit": {"seq": 8, "parent": 7, "ref": "commit:8", "kind": "upload", "generation": "gen-1", "bulk": true},
+            "graphs": [{"graph": null, "inserted": 1, "deleted": 0}]
+        });
+        let check = |resp| load_receipt(resp, "ds@review", true);
+        let valid = check(upload_preview(doc.to_string(), "commit"))
+            .await
+            .unwrap();
+        assert_eq!(valid.commit_seq, Some(7));
+        assert_eq!(valid.commit.unwrap().seq, 8);
+        assert_eq!(valid.committed, Some(false));
+        let mut unqualified = doc.clone();
+        unqualified.as_object_mut().unwrap().remove("branch");
+        assert!(
+            check(upload_preview(unqualified.to_string(), "commit"))
+                .await
+                .is_err()
+        );
+        assert!(
+            check(upload_preview("broken".into(), "commit"))
+                .await
+                .is_err()
+        );
+        for (field, bad) in [
+            ("dataset", json!("other")),
+            ("branch", json!("other")),
+            ("committed", json!(true)),
+            ("dryRun", json!(false)),
+            ("wouldCommit", json!(false)),
+            ("outcome", json!("no-change")),
+            ("head", json!(6)),
+            ("commit", json!(null)),
+            ("graphs", json!([{}])),
+        ] {
+            let mut invalid = doc.clone();
+            invalid[field] = bad;
+            let e = check(upload_preview(invalid.to_string(), "commit"))
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("receipt unknown"), "{field}: {e}");
+        }
+        for (key, bad) in [
+            ("sparkles-dry-run", "false"),
+            ("sparkles-dry-run-outcome", "no-change"),
+            ("sparkles-commit", "8"),
+            ("sparkles-branch", "other"),
+            ("sparkles-branch-id", "invalid"),
+            ("sparkles-dataset-id", "other"),
+        ] {
+            let mut resp = upload_preview(doc.to_string(), "commit");
+            resp.response
+                .headers_mut()
+                .append(key, bad.parse().unwrap());
+            assert!(check(resp).await.is_err(), "{key}");
+        }
+        doc["wouldCommit"] = json!(false);
+        doc["outcome"] = json!("no-change");
+        doc["commit"]["seq"] = json!(7);
+        doc["commit"]["ref"] = json!("commit:7");
+        doc["commit"]["parent"] = json!(6);
+        doc["graphs"] = json!([]);
+        let unchanged = check(upload_preview(doc.to_string(), "no-change"))
+            .await
+            .unwrap();
+        assert_eq!(unchanged.commit_seq, Some(7));
+        assert_eq!(unchanged.commit.unwrap().seq, 7);
+    }
+
+    #[tokio::test]
+    async fn cancelled_load_reply_has_an_unknown_receipt() {
+        let mut resp = upload_preview(String::new(), "commit");
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        resp.cancel = Some(token);
+        let err = load_receipt(resp, "ds", false).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("receipt unknown for ds (incomplete reply)")
+        );
+    }
+
+    #[tokio::test]
+    async fn load_reply_timeout_has_an_unknown_receipt() {
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let body =
+            reqwest::Body::wrap_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+                timeout,
+            )]));
+        let resp = Resp {
+            response: axum::http::Response::new(body).into(),
+            cancel: None,
+            deadline: Some(Duration::from_secs(1)),
+        };
+        let err = load_receipt(resp, "ds", false).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("receipt unknown for ds (incomplete reply)")
+        );
+    }
 
     #[test]
     fn non_ascii_messages_travel_as_extended_values() {

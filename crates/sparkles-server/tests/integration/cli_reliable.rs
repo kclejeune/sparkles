@@ -202,6 +202,47 @@ fn load_preflights_every_path_even_with_an_explicit_codec() {
     assert!(!dir.path().join("db").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn load_refuses_table_pipes_before_conversion_including_csvw_urls() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("first.csv"), "id\n1\n").unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .current_dir(path)
+            .args(["second.csv", "second.tsv"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(path.join("mapping.json"), r#"{"@context":"http://www.w3.org/ns/csvw","url":"second.csv","tableSchema":{"aboutUrl":"urn:{id}"}}"#).unwrap();
+    for args in [
+        ["first.csv", "second.csv"],
+        ["first.csv", "second.tsv"],
+        ["--mapping", "mapping.json"],
+    ] {
+        let log = path.join("load.log");
+        let child = crate::common::ServerProcess::spawn(
+            Command::new(env!("CARGO_BIN_EXE_sparkles"))
+                .current_dir(path)
+                .args(["load", "--loc", "db", "--create"])
+                .args(args),
+            fs::File::create(&log).unwrap(),
+        );
+        let status = child.wait_for_exit(Duration::from_secs(5), &log);
+        let error = fs::read_to_string(&log).unwrap();
+        assert_eq!(status.code(), Some(1), "{error}");
+        assert!(
+            error.contains("second.") && error.contains("expected a regular file"),
+            "{error}"
+        );
+        assert!(!path.join("db").exists());
+    }
+}
+
 #[test]
 fn stdin_and_atomic_batch_use_the_local_target() {
     let d = tempfile::tempdir().unwrap();
@@ -515,6 +556,12 @@ mod remote {
             ("422 Unprocessable Entity", "{}", "failed"),
             ("200 OK", "{}", "receipt unknown"),
             ("200 OK", "oops", "receipt unknown"),
+            ("200 OK", RECEIPT, "receipt unknown"),
+            (
+                "200 OK",
+                r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":6}}"#,
+                "receipt unknown",
+            ),
             (
                 "200 OK",
                 r#"{"datasetId":"aaaaaaaa-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8}}"#,
@@ -556,6 +603,50 @@ mod remote {
                 r.line
                     .contains("/ds%40review/data?receipt=true&graph=urn%3Ag")
             }));
+        }
+    }
+
+    #[test]
+    fn legacy_load_checks_branch_ids_before_sending_the_next_file() {
+        const REVIEW: &str = "200 OK\r\nSparkles-Branch-Id: aaaaaaaa-1234-1234-1234-123456789012";
+        const REPLACED: &str = "200 OK\r\nSparkles-Branch-Id: bbbbbbbb-1234-1234-1234-123456789012";
+        const UNCHANGED: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":7}}"#;
+        const LATER: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":10}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.nt", "b.nt", "c.nt"] {
+            fs::write(dir.path().join(name), "<urn:s> <urn:p> <urn:o> .").unwrap();
+        }
+        for replaced in [true, false] {
+            let probe = HttpProbe::responses(
+                move |i| {
+                    Some(match i {
+                        0 => ("404 Not Found", "{}"),
+                        1 => (REVIEW, RECEIPT),
+                        2 if replaced => (REPLACED, LATER),
+                        2 => (REVIEW, UNCHANGED),
+                        _ => (REVIEW, LATER),
+                    })
+                },
+                "application/json",
+            );
+            let out = run(
+                dir.path(),
+                Some(&probe.url),
+                &["load", "--dataset", "ds@review", "a.nt", "b.nt", "c.nt"],
+            );
+            let msg = expect(&out, i32::from(replaced));
+            assert!(out.stdout.is_empty());
+            if replaced {
+                assert!(msg.contains(r#"receipt unknown for ["b.nt"]"#), "{msg}");
+                assert!(msg.contains(r#"pending ["c.nt"]"#), "{msg}");
+                assert_eq!(probe.finish().len(), 3);
+            } else {
+                assert!(
+                    msg.contains("unchanged head") && msg.contains(":10"),
+                    "{msg}"
+                );
+                assert_eq!(probe.finish().len(), 4);
+            }
         }
     }
 
