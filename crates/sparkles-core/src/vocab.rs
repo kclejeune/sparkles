@@ -6112,13 +6112,24 @@ mod tests {
             } else {
                 VocabWriter::create(dir.path()).unwrap()
             };
-            writer.sparse_key_bytes = u32::MAX - 1;
-            assert!(writer.push(b"<urn:a").is_err());
+            writer.sparse_key_bytes = u32::MAX - 6;
+            assert!(writer.push(b"<urn:long").is_err());
             assert!(writer.is_empty());
             assert!(writer.sparse.is_empty());
             assert!(writer.prev.is_empty());
             assert!(writer.offsets.buffer().is_empty());
             assert!(!dir.path().join("vocab.idx").exists());
+
+            // A rejected key must leave room for a shorter retry. Only
+            // group heads consume sparse offsets, even at the last byte.
+            assert_eq!(writer.push(b"<urn:a").unwrap(), 0);
+            assert_eq!(writer.sparse_key_bytes, u32::MAX);
+            assert_eq!(writer.push(b"<urn:b").unwrap(), 1);
+            assert_eq!(writer.sparse_key_bytes, u32::MAX);
+            writer.finish().unwrap();
+            let vocab = Vocab::open_codec(dir.path(), fsst).unwrap();
+            assert_eq!(vocab.find(b"<urn:a"), Ok(0));
+            assert_eq!(vocab.find(b"<urn:b"), Ok(1));
         }
     }
 

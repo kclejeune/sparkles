@@ -912,6 +912,27 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn overflowing_rank_during_gap_fill_stops_before_the_next_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = NumWriter::create(dir.path()).unwrap();
+        writer.count = u64::from(u32::MAX);
+        writer.pos = RANK_IDS - 1;
+        writer.push_kind(INTEGER, 1).unwrap();
+        writer.push_kind(NOT_NUMERIC, 0).unwrap();
+        // The intervening literal gets a position only when the next
+        // number extends the segment across it.
+        assert!(!writer.rank_overflow);
+        writer.push_kind(INTEGER, 2).unwrap();
+        assert!(writer.rank_overflow);
+        assert_eq!(writer.pos, RANK_IDS);
+        assert_eq!(writer.count, u64::from(u32::MAX) + 1);
+        assert_eq!(writer.values.buffer().len(), 8);
+        assert!(writer.rank.is_empty());
+        assert_eq!(writer.finish(dir.path(), 3).unwrap(), 0);
+        assert!(!dir.path().join(FILE).exists());
+    }
+
     #[cfg(unix)]
     const PROFILE_NUMBERS: u64 = 32781;
 
