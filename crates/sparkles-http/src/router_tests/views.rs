@@ -195,67 +195,197 @@ async fn live_queries_stream_snapshots_and_diffs() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }
 
-/// Repeated losses after either non-final page leave the client at its original
-/// cursor. A cold read restarts from scratch, and an unbridgeable cursor still
-/// gets a reset, even when a commit arrives between attempts.
+#[tokio::test]
+async fn live_cancelled_coalesced_diff_keeps_the_snapshot_checkpoint() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let q = "SELECT ?p WHERE { ?p <urn:coalesce> ?o }";
+    let witness = ds.dataset.live(q, &Default::default()).unwrap();
+    witness.try_next().unwrap();
+    let res = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!("/ds/live?query={}&coalesceMs=10", enc(q)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    let mut buf = String::new();
+    let (kind, data, id) = next(&mut body, &mut buf).await;
+    let empty: J = serde_json::from_str(&data).unwrap();
+    assert_eq!(kind, "snapshot");
+    assert_eq!(empty["more"], false);
+    assert_eq!(empty["rows"], serde_json::json!([]));
+    assert_eq!(id, Some(empty["commit"].to_string()));
+
+    // Queue two distinct passes before polling the HTTP body. Together they
+    // cancel out, so the client still holds the initial empty snapshot.
+    for op in ["INSERT", "DELETE"] {
+        ds.dataset
+            .update(&format!("{op} DATA {{ <urn:a> <urn:coalesce> 1 }}"))
+            .unwrap();
+        let pass = tokio::time::timeout(Duration::from_secs(10), witness.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pass.commit(), Some(ds.store.head_commit().seq));
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), body.next())
+            .await
+            .is_err()
+    );
+    ds.dataset
+        .update("INSERT DATA { <urn:b> <urn:coalesce> 2, 3 }")
+        .unwrap();
+    let (kind, data, id) = next(&mut body, &mut buf).await;
+    let diff: J = serde_json::from_str(&data).unwrap();
+    assert_eq!(kind, "diff");
+    assert_eq!(diff["from"], empty["commit"]);
+    assert_eq!(diff["added"][0]["count"], 2);
+    assert_eq!(id, Some(ds.store.head_commit().seq.to_string()));
+}
+
+/// A client's complete answer is a bag. The pending bag belongs to one
+/// connection only, even if the next connection starts at the same commit.
+type Bag = std::collections::BTreeMap<String, u64>;
+
+fn apply_rows(bag: &mut Bag, rows: &J, remove: bool) {
+    for row in rows.as_array().unwrap() {
+        let key = row["values"][0]["value"].as_str().unwrap();
+        let count = row.get("count").map_or(1, |n| n.as_u64().unwrap());
+        assert!(count > 0);
+        if remove {
+            let n = bag.get_mut(key).unwrap();
+            *n = n.checked_sub(count).unwrap();
+            if *n == 0 {
+                bag.remove(key);
+            }
+        } else {
+            *bag.entry(key.to_owned()).or_default() += count;
+        }
+    }
+}
+
+async fn exact_bag(s: &Server, q: &str) -> Bag {
+    let mut result = Bag::new();
+    for key in people(s, q).await {
+        *result.entry(key).or_default() += 1;
+    }
+    result
+}
+
 #[tokio::test]
 async fn live_reconnect_only_checkpoints_complete_replacements() {
     let s = server();
     let ds = s.state.get("ds").unwrap();
-    let rows: String = (0..20_001)
+    let select = "SELECT ?p WHERE { ?p <urn:page> ?o }";
+    // An ordered window always resets on resume, even with replay history.
+    let ordered = format!("{select} ORDER BY ?p LIMIT 30000");
+    ds.dataset
+        .update("INSERT DATA { <urn:old> <urn:page> 1, 2 }")
+        .unwrap();
+    let start = ds.store.head_commit().seq;
+    let original = exact_bag(&s, &ordered).await;
+    assert_eq!(original["urn:old"], 2);
+    let rows: String = (0..20_025)
         .map(|i| format!("<urn:r{i}> <urn:page> \"v\" .\n"))
         .collect();
     load_rdf(&ds.store, &rows, oxrdfio::RdfFormat::NTriples);
-    let q = "SELECT ?p WHERE { ?p <urn:page> ?o }";
-    for (kind, cursor) in [("snapshot", ""), ("reset", "&after=commit:999999")] {
+    ds.dataset
+        .update(
+            "DELETE DATA { <urn:old> <urn:page> 1, 2 } ; INSERT DATA { <urn:r0> <urn:page> 1, 2 }",
+        )
+        .unwrap();
+
+    for (kind, q, cursor, mut complete) in [
+        ("snapshot", select, String::new(), Bag::new()),
+        (
+            "reset",
+            ordered.as_str(),
+            format!("&after=commit:{start}"),
+            original,
+        ),
+    ] {
         let uri = format!("/ds/live?query={}{cursor}", enc(q));
-        for pages in 1..=3 {
+        let mut last_id: Option<u64> = None;
+        // Keep a second subscriber to observe when the circuit catches up,
+        // without assuming that a write and its incremental pass are synchronous.
+        let witness = ds.dataset.live(q, &Default::default()).unwrap();
+        witness.try_next().unwrap();
+        let cuts = [1, 2, 1, 2, 3, 1, 2, 3];
+        for (attempt, pages) in cuts.into_iter().enumerate() {
+            let previous = complete.clone();
+            let mut request = Request::get(&uri);
+            if let Some(id) = last_id {
+                request = request.header("last-event-id", id.to_string());
+            }
             let res = s
                 .app
                 .clone()
-                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .oneshot(request.body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK);
             let mut body = res.into_body().into_data_stream();
             let mut buf = String::new();
-            let mut pending = Vec::new();
+            let mut pending = Bag::new();
+            let head = ds.store.head_commit().seq;
+            if kind == "snapshot"
+                && let Some(id) = last_id
+            {
+                // Disconnecting immediately after the terminal page must
+                // resume with a diff against that exact bag.
+                let (event, data, checkpoint) = next(&mut body, &mut buf).await;
+                let j: J = serde_json::from_str(&data).unwrap();
+                assert_eq!(event, "diff");
+                assert_eq!(j["from"], id);
+                assert_eq!(j["commit"], head);
+                assert_eq!(checkpoint, Some(head.to_string()));
+                apply_rows(&mut complete, &j["removed"], true);
+                apply_rows(&mut complete, &j["added"], false);
+                assert_eq!(complete, exact_bag(&s, q).await);
+                break;
+            }
             for page in 1..=pages {
                 let (event, data, id) = next(&mut body, &mut buf).await;
                 assert_eq!(event, kind);
                 let j: J = serde_json::from_str(&data).unwrap();
+                assert_eq!(j["commit"], head);
                 assert_eq!(j["more"], page < 3);
-                assert_eq!(id, (page == 3).then(|| j["commit"].to_string()));
-                pending.extend(
-                    j["rows"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|row| row["values"][0]["value"].as_str().unwrap().to_owned()),
-                );
-            }
-            if pages == 2 {
-                drop(body);
-                ds.dataset
-                    .update(&format!("INSERT DATA {{ <urn:{kind}> <urn:page> 1 }}"))
-                    .unwrap();
-            } else if pages == 3 {
-                let expected = people(&s, q).await;
-                // The shared circuit may still be catching up with the write.
-                if pending.len() < expected.len() {
-                    let (event, data, _) = next(&mut body, &mut buf).await;
-                    assert_eq!(event, "diff");
-                    let j: J = serde_json::from_str(&data).unwrap();
-                    pending.push(
-                        j["added"][0]["values"][0]["value"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned(),
-                    );
+                apply_rows(&mut pending, &j["rows"], false);
+                if let Some(id) = id {
+                    assert_eq!(page, 3);
+                    assert_eq!(id, head.to_string());
+                    complete = std::mem::take(&mut pending);
+                    last_id = Some(head);
+                } else {
+                    assert!(page < 3);
+                    assert_eq!(complete, previous);
                 }
-                pending.sort();
-                assert_eq!(pending, expected);
             }
+            drop(body);
+            if pages == 3 {
+                assert_eq!(complete, exact_bag(&s, q).await);
+                assert!(complete["urn:r0"] >= 3);
+            }
+            if attempt + 1 == cuts.len() {
+                break;
+            }
+            // Change multiplicities without changing the size of the bag.
+            ds.dataset.update(&format!(
+                "DELETE DATA {{ <urn:r{}> <urn:page> \"v\" }} ; INSERT DATA {{ <urn:r0> <urn:page> <urn:{kind}{attempt}> }}",
+                1 + attempt + if kind == "reset" { 10 } else { 0 }
+            )).unwrap();
+            let head = ds.store.head_commit().seq;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while witness.recv().await.unwrap().commit().unwrap() < head {}
+            })
+            .await
+            .unwrap();
         }
     }
 }

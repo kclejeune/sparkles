@@ -26,6 +26,12 @@ Sparkles compiles `SELECT` and `CONSTRUCT` views into Z-set circuits over BGPs, 
 - Live queries and views are available over `GET /{ds}/live` (`Last-Event-ID` resume), `SERVICE view:read`, Rust `Dataset::views` and `live`, CLI `sparkles views` and `query --live`, and Python `Dataset.views` and `live`.
 - Enabling RDFS on read or default-graph materialization switches views to `recompute` on relevant commits and returns them to incremental mode once inference turns off.
 
+Each [SSE snapshot or reset](../API.md#live-queries) replaces the previous answer only
+when its final page arrives. Until then the client keeps the complete answer and its
+event id together. On disconnect the client discards the partial pages and resumes
+from that id, or repeats the original request if no id has arrived. A row's `count`
+gives its multiplicity and defaults to one.
+
 ## Maintained property paths and ordered windows
 
 Sparkles maintains recursive paths and top-k slices incrementally via stateful operators.

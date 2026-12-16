@@ -137,6 +137,13 @@ impl Runtime {
                             self.resume(store, st, after, &mut deferred_state.circuits)?
                         }
                     };
+                    // An unchanged ASK sends nothing on resume. Its next change
+                    // must still refer to the caller's last complete answer.
+                    let last = first
+                        .as_ref()
+                        .and_then(|(event, _)| event.commit())
+                        .or(o.after)
+                        .unwrap_or(st.circuit.applied);
                     // queued before a pass can see the subscriber, so that no later diff
                     // overtakes it
                     if let Some((e, mut lease)) = first {
@@ -147,7 +154,6 @@ impl Runtime {
                             Some(st.circuit.evidence_stamp()),
                         ));
                     }
-                    let last = st.circuit.applied;
                     st.subs.push(Sub {
                         shared: Arc::downgrade(&shared),
                         budget,

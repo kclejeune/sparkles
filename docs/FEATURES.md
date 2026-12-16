@@ -30,7 +30,9 @@ the branch and its latest commit to match the version that was reviewed.
 
 A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
 another endpoint through `SERVICE`. Use an [incremental view](querying/incremental-views.md)
-to follow changes to a supported table query. Check [standards coverage](querying/README.md#standards-conformance)
+to follow changes to a supported table query. A live query resumes from its last
+complete answer even when a replacement spans several pages.
+Check [standards coverage](querying/README.md#standards-conformance)
 and [aggregate errors](querying/README.md#aggregate-errors) when porting a query.
 The [command-line tools](querying/formats-and-tooling.md#command-line) and
 [editor support](querying/formats-and-tooling.md#formatter-and-editor-support)

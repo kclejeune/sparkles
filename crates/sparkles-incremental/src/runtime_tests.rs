@@ -766,9 +766,28 @@ fn ask_streams_value_changes() {
         l.try_next().unwrap(),
         LiveEvent::Value { value: true, .. }
     ));
+    let checkpoint = s.snapshot().commit;
     upd(&s, "INSERT DATA { :b :left true }");
     rt.round(&s);
     assert!(l.try_next().is_none());
+    let resumed = rt
+        .live(
+            &s,
+            &q("ASK { ?p :left true }"),
+            None,
+            &LiveOptions {
+                after: Some(checkpoint),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(resumed.try_next().is_none());
+    upd(&s, "DELETE DATA { :a :left true . :b :left true }");
+    rt.round(&s);
+    assert!(matches!(
+        resumed.try_next(),
+        Some(LiveEvent::Value { from, value: false, .. }) if from == checkpoint
+    ));
 }
 
 /// The limits of live queries.

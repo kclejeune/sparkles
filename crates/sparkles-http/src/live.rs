@@ -47,9 +47,11 @@ fn row_json(r: &LiveRow) -> J {
     row
 }
 
-/// The SSE events of a live event.
-fn events(e: &LiveEvent) -> Vec<Event> {
-    match e {
+/// Encode one page. The caller advances the SSE id only when no rows remain.
+/// A coalesced change can cancel out without sending an event, so a visible
+/// diff starts at the last complete answer even if the circuit has moved on.
+fn page(e: &LiveEvent, start: usize, checkpoint: Option<u64>) -> (Event, bool) {
+    let event = match e {
         LiveEvent::Snapshot {
             commit,
             vars,
@@ -58,75 +60,49 @@ fn events(e: &LiveEvent) -> Vec<Event> {
             reset,
         } => {
             let name = if *reset { "reset" } else { "snapshot" };
-            let id = commit.to_string();
+            let event = Event::default().event(name);
             if let Some(v) = value {
-                return vec![
-                    Event::default()
-                        .event(name)
-                        .id(id)
-                        .data(json!({ "commit": commit, "value": v }).to_string()),
-                ];
-            }
-            let pages: Vec<&[LiveRow]> = if rows.is_empty() {
-                vec![&[]]
+                event.data(json!({ "commit": commit, "value": v }).to_string())
             } else {
-                rows.chunks(PAGE_ROWS).collect()
-            };
-            let n = pages.len();
-            pages
-                .into_iter()
-                .enumerate()
-                .map(|(i, page)| {
-                    let rows: Vec<J> = page.iter().map(row_json).collect();
-                    // EventSource retains the previous id when an event omits it.
-                    // A partial replacement must never become the resume point.
-                    let more = i + 1 < n;
-                    let event = Event::default().event(name);
-                    let event = if more { event } else { event.id(&id) };
-                    event.data(
-                        json!({
-                            "commit": commit,
-                            "vars": &**vars,
-                            "rows": rows,
-                            "more": more,
-                        })
-                        .to_string(),
-                    )
-                })
-                .collect()
+                let end = (start + PAGE_ROWS).min(rows.len());
+                let more = end < rows.len();
+                let rows: Vec<J> = rows[start..end].iter().map(row_json).collect();
+                let data = json!({
+                    "commit": commit,
+                    "vars": &**vars,
+                    "rows": rows,
+                    "more": more,
+                });
+                return (event.data(data.to_string()), more);
+            }
         }
         LiveEvent::Diff {
             commit,
             from,
             removed,
             added,
-        } => vec![
-            Event::default().event("diff").id(commit.to_string()).data(
-                json!({
-                    "commit": commit,
-                    "from": from,
-                    "removed": removed.iter().map(row_json).collect::<Vec<_>>(),
-                    "added": added.iter().map(row_json).collect::<Vec<_>>(),
-                })
-                .to_string(),
-            ),
-        ],
+        } => Event::default().event("diff").data(
+            json!({
+                "commit": commit,
+                "from": checkpoint.unwrap_or(*from),
+                "removed": removed.iter().map(row_json).collect::<Vec<_>>(),
+                "added": added.iter().map(row_json).collect::<Vec<_>>(),
+            })
+            .to_string(),
+        ),
         LiveEvent::Value {
             commit,
             from,
             value,
-        } => vec![
-            Event::default()
-                .event("diff")
-                .id(commit.to_string())
-                .data(json!({ "commit": commit, "from": from, "value": value }).to_string()),
-        ],
-        LiveEvent::Error { code, message } => vec![
-            Event::default()
-                .event("error")
-                .data(json!({ "code": code, "error": message }).to_string()),
-        ],
-    }
+        } => Event::default().event("diff").data(
+            json!({ "commit": commit, "from": checkpoint.unwrap_or(*from), "value": value })
+                .to_string(),
+        ),
+        LiveEvent::Error { code, message } => Event::default()
+            .event("error")
+            .data(json!({ "code": code, "error": message }).to_string()),
+    };
+    (event, false)
 }
 
 /// A commit number from `commit:N` or `N`.
@@ -147,7 +123,10 @@ struct Stream {
     ds: Arc<Dataset>,
     live: Arc<LiveQuery>,
     coalesce: Duration,
-    queue: std::collections::VecDeque<Event>,
+    /// Last complete answer, initially the cursor supplied on this connection.
+    checkpoint: Option<u64>,
+    /// One immutable answer and the next row to send. Never interleave a diff.
+    sending: Option<(LiveEvent, usize)>,
     /// the caller, whose views were decided under its authority: a policy change or
     /// the revocation of its own credential ends the stream
     principal: Principal,
@@ -203,13 +182,23 @@ impl Stream {
             // Checked before every event, so the rest of a paged snapshot and events
             // read or merged under an access that has since ended are dropped.
             if !self.done && !self.access_current() {
-                self.queue.clear();
+                self.sending = Some((access_changed(), 0));
                 self.pending = None;
                 self.done = true;
-                self.queue.extend(events(&access_changed()));
             }
-            if let Some(e) = self.queue.pop_front() {
-                return Some((Ok(e), self));
+            if let Some((answer, start)) = self.sending.take() {
+                let (mut event, more) = page(&answer, start, self.checkpoint);
+                // Access may also have ended while serializing a wide page.
+                if !self.done && !self.access_current() {
+                    continue;
+                }
+                if more {
+                    self.sending = Some((answer, start + PAGE_ROWS));
+                } else if let Some(commit) = answer.commit() {
+                    event = event.id(commit.to_string());
+                    self.checkpoint = Some(commit);
+                }
+                return Some((Ok(event), self));
             }
             if self.done {
                 return None;
@@ -262,7 +251,7 @@ impl Stream {
             if matches!(e, LiveEvent::Error { .. }) {
                 self.done = true;
             }
-            self.queue.extend(events(&e));
+            self.sending = Some((e, 0));
         }
     }
 }
@@ -314,7 +303,8 @@ pub(super) async fn live(
         ds: ds.clone(),
         live: Arc::new(live),
         coalesce,
-        queue: Default::default(),
+        checkpoint: after,
+        sending: None,
         principal: p,
         restricted,
         managed_gen,

@@ -991,8 +991,9 @@ of Phases 2 and 3 is not built, and [ROADMAP](../ROADMAP.md) item 17 tracks it a
   moved the view past that commit, the rows are rewound with the view's recent diffs,
   which a circuit with views keeps for 16 commits, or else the view's query is evaluated
   at the query's snapshot. A read that has neither fails with `503 view-ahead`.
-- A diff's `from` is the commit of the subscriber's previous event, so commits that
-  leave the result alone do not break the chain.
+- A diff's `from` is the commit of the subscriber's previous complete event. An
+  unchanged ASK on resume and coalesced changes that cancel preserve that id. SSE
+  encodes one snapshot or reset page at a time and sends the id on the final page.
 - A live query resumed after commit N gets the merged diffs the circuit kept since N
   (256 commits and 1M rows at most). Otherwise the query is evaluated at the snapshot
   before the changes since N and compared with the current result, and when those
