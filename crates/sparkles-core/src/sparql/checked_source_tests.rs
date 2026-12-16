@@ -1844,7 +1844,7 @@ fn controlled_default_plan_keeps_graph_filter_memory_admitted() {
     let snap = store.snapshot();
     let data = DataGraph::new(snap, Some(UNION_GRAPH_IRI), &[], &[]).unwrap();
     let ctx = validation_query_context(&data, opts()).unwrap();
-    preintern_projection(&ctx, &["s"]);
+    preintern_projection(&ctx, &["s", "o", "x", "y"]);
     let preparation = ctx.source_preparation.as_ref().unwrap().clone();
     let before = preparation.inner_used();
     let Query::Select { pattern, .. } = parse_query(
@@ -1916,7 +1916,7 @@ fn checked_non_simple_graph_charges_branches_after_graph_names_fit() {
     drop(twin);
     let dropped = twin_preparation.inner_used();
     let ctx = validation_query_context(&data, opts()).unwrap();
-    preintern_projection(&ctx, &["g"]);
+    preintern_projection(&ctx, &["g", "o"]);
     let preparation = ctx.source_preparation.clone().unwrap();
     let filler = preparation.reserve(preparation.room() - 8192).unwrap();
     let plan_query = |query: &str, refused: bool| {
@@ -5375,12 +5375,17 @@ fn checked_root_refuses_standalone_storage_before_allocation() {
         .map(|i| format!("?x{i} <urn:p> ?x{} . ", i + 1))
         .collect::<String>();
     let projection = (0..4096).map(|i| format!("?x{i} ")).collect::<String>();
+    let huge_unprojected = "v".repeat(65_536);
     for (name, query) in [
         (
             "VALUES",
             format!("SELECT * WHERE {{ VALUES ?x {{ {values} }} }}"),
         ),
         ("BGP", format!("SELECT ?x0 WHERE {{ {triples} }}")),
+        (
+            "BGP unprojected variable",
+            format!("SELECT ?x0 WHERE {{ ?x0 <urn:p> ?{huge_unprojected} }}"),
+        ),
         ("projection", format!("SELECT {projection} WHERE {{}}")),
     ] {
         let Query::Select { pattern, .. } = parse_query(&query, None, &[]).unwrap() else {

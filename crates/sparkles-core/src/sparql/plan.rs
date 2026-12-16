@@ -1670,6 +1670,65 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn checked_var(&self, name: &str) -> Result<PT> {
+        let v = self.branch_var(name)?;
+        Ok(match self.subst.get(&v) {
+            Some(id) => PT::C(*id),
+            None => PT::V(v),
+        })
+    }
+
+    fn checked_term_pattern(&self, t: &TermPattern) -> Result<PT> {
+        match t {
+            TermPattern::Variable(v) => self.checked_var(v.as_str()),
+            TermPattern::BlankNode(b) => {
+                let b_str = b.as_str();
+                if self.branch_payload.borrow().is_some() {
+                    let preparation = self.ctx.source_preparation.as_ref().expect("checked GRAPH");
+                    let _scratch = preparation.reserve(b_str.len().saturating_add(32) as u64)?;
+                    let name = format!(" bn{}_{}", self.bnode_scope, b_str);
+                    Ok(PT::V(self.ctx.var_prepared(&name, preparation)?))
+                } else {
+                    Ok(PT::V(
+                        self.ctx.var(&format!(" bn{}_{}", self.bnode_scope, b_str)),
+                    ))
+                }
+            }
+            TermPattern::NamedNode(n) => {
+                Ok(PT::C(self.ctx.intern_term(&Term::NamedNode(n.clone()))))
+            }
+            TermPattern::Literal(l) => Ok(PT::C(self.ctx.intern_query_literal(l))),
+            TermPattern::Triple(tp) => match ground_triple(tp) {
+                Some(t) => Ok(PT::C(self.ctx.intern_term(&Term::Triple(Box::new(t))))),
+                None => {
+                    let t = if self.branch_payload.borrow().is_some() {
+                        let preparation =
+                            self.ctx.source_preparation.as_ref().expect("checked GRAPH");
+                        self.ctx.fresh_var_prepared(preparation)?
+                    } else {
+                        self.ctx.fresh_var()
+                    };
+                    let parts = [
+                        self.checked_term_pattern(&tp.subject)?,
+                        self.checked_named_pattern(&tp.predicate)?,
+                        self.checked_term_pattern(&tp.object)?,
+                    ];
+                    self.unpacks.borrow_mut().push(UnpackItem { t, parts });
+                    Ok(PT::V(t))
+                }
+            },
+        }
+    }
+
+    fn checked_named_pattern(&self, n: &NamedNodePattern) -> Result<PT> {
+        match n {
+            NamedNodePattern::NamedNode(n) => {
+                Ok(PT::C(self.ctx.intern_term(&Term::NamedNode(n.clone()))))
+            }
+            NamedNodePattern::Variable(v) => self.checked_var(v.as_str()),
+        }
+    }
+
     fn named_pattern(&self, n: &NamedNodePattern) -> PT {
         match n {
             NamedNodePattern::NamedNode(n) => {
@@ -3022,7 +3081,7 @@ impl<'a> Planner<'a> {
                 if self.plain_checked_bgp(patterns)? {
                     for tp in patterns {
                         self.ctx.check()?;
-                        items.push(Item::Triple(self.triple(tp, g)))?;
+                        items.push(Item::Triple(self.checked_triple(tp, g)?))?;
                     }
                     for unpack in self.unpacks.borrow_mut().drain(..) {
                         items.push(Item::Unpack(unpack))?;
@@ -4228,6 +4287,24 @@ impl<'a> Planner<'a> {
         let mut d = Node::unary(Kind::Distinct, n, "spk:hasPredicate".into());
         d.est = d.children[0].est;
         Ok(d)
+    }
+
+    fn checked_triple(&self, tp: &TriplePattern, g: &ActiveGraph) -> Result<Triple> {
+        Ok(Triple {
+            t: [
+                self.checked_term_pattern(&tp.subject)?,
+                self.checked_named_pattern(&tp.predicate)?,
+                self.checked_term_pattern(&tp.object)?,
+            ],
+            graph: g.clone(),
+            src: self.source_pattern(g, || {
+                (
+                    source_term(&tp.subject),
+                    source_named(&tp.predicate),
+                    source_term(&tp.object),
+                )
+            }),
+        })
     }
 
     fn triple(&self, tp: &TriplePattern, g: &ActiveGraph) -> Triple {
