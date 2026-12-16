@@ -12,7 +12,7 @@ import {
   type Term,
 } from './api';
 import { termKey } from './rdf';
-import { graphRows } from './query-result';
+import { completeResult, graphRows } from './query-result';
 
 export type Row = (Term | null)[];
 export type Triple = [Term, Term, Term];
@@ -148,14 +148,7 @@ export function compareResults(
   const rows = result.rows && base.rows;
   const graphs = (result.triples || result.quads) && (base.triples || base.quads);
   if (!rows && !graphs) return null;
-  // a streamed read that stopped at the row limit has no total and may have more rows
-  const cut = (r: Pick<SparklesResult, 'meta'>) =>
-    r.meta.truncated ||
-    r.meta.describeTruncated ||
-    r.meta.totalRows == null ||
-    r.meta.status === 'stopped' ||
-    r.meta.sentRows < r.meta.totalRows;
-  if (cut(base) || cut(result))
+  if (!completeResult(base) || !completeResult(result))
     return {
       tooLarge: true,
       cut: true,

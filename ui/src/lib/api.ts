@@ -6,7 +6,8 @@ import type { PollRetry } from './poll';
 import { parsePoints, type Projection } from './embedding';
 import { CSRF_HEADER, needsCsrf, type Level } from './auth';
 import { fmtBytes, fmtInt } from './format';
-import { branchPath } from './branches';
+import { branchPath, MAIN, splitTarget } from './branches';
+import { downloadFormats, resultLength } from './query-result';
 import type { CommitGraphPage } from './commit-graph';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
 import { confirmedUpload, mappingPart, tableParams, type UploadDestination } from './upload';
@@ -1348,7 +1349,15 @@ export async function queryWithReplay(
     at: opts.at || (stored ? 'head' : undefined),
   });
   const expected = stored ? input.digest : undefined;
-  const post = (suffix: string, accept: string, signal?: AbortSignal, maxBytes?: number) =>
+  const requestedVersion = stored ? input.version : undefined;
+  const requestedCommit = /^(?:commit:)?(\d+)$/.exec(opts.at ?? '')?.[1];
+  const post = (
+    suffix: string,
+    accept: string,
+    signal?: AbortSignal,
+    maxBytes?: number,
+    definition = expected,
+  ) =>
     request(
       path + suffix,
       {
@@ -1356,7 +1365,7 @@ export async function queryWithReplay(
         headers: {
           'Content-Type': contentType,
           Accept: accept,
-          ...(expected ? { 'Sparkles-Query-Digest': expected } : {}),
+          ...(definition ? { 'Sparkles-Query-Digest': definition } : {}),
         },
         body: payload,
         signal,
@@ -1364,8 +1373,8 @@ export async function queryWithReplay(
       maxBytes,
     );
   const suffix =
-    stored && input.version != null
-      ? params + (params ? '&' : '?') + 'version=' + input.version
+    requestedVersion != null
+      ? params + (params ? '&' : '?') + 'version=' + requestedVersion
       : params;
   const res = await post(
     suffix,
@@ -1391,22 +1400,31 @@ export async function queryWithReplay(
   if (at) body.at = at;
   const result = normalizeResult(body);
   const scope = res.headers.get('Sparkles-Graph-Scope');
+  const nativeScope = result.meta.graphScope;
   if (scope) result.meta.graphScope = scope;
   const commit = res.headers.get('Sparkles-Commit');
   const dataset = res.headers.get('Sparkles-Dataset-Id');
   const branch = res.headers.get('Sparkles-Branch-Id');
+  const selected = splitTarget(ds).branch;
+  const branchName = res.headers.get('Sparkles-Branch');
   const version = res.headers.get('Sparkles-Query-Version');
   const digest = res.headers.get('Sparkles-Query-Digest');
   if (expected && digest !== expected)
     throw new Error('The saved query changed. Reopen it before running again.');
-  if (stored && input.version != null && version != null && String(input.version) !== version)
+  if (requestedVersion != null && version != null && String(requestedVersion) !== version)
     throw new Error('The saved query version changed. Reopen it before running again.');
   if (
+    res.status !== 200 ||
     !commit ||
-    !/^\d+$/.test(commit) ||
+    !/^(0|[1-9]\d*)$/.test(commit) ||
+    !Number.isSafeInteger(Number(commit)) ||
+    (requestedCommit != null && Number(requestedCommit) !== Number(commit)) ||
     !dataset ||
     !scope ||
-    (ds.includes('@') && !branch) ||
+    (nativeScope != null && nativeScope !== scope) ||
+    (selected === MAIN
+      ? branch !== null || branchName !== null
+      : !branch || branch === dataset || branchName !== selected) ||
     (result.meta.commit != null && result.meta.commit !== Number(commit)) ||
     (result.meta.datasetId != null && result.meta.datasetId !== (branch ?? dataset)) ||
     (stored && (!version || !/^\d+$/.test(version) || !digest))
@@ -1418,9 +1436,17 @@ export async function queryWithReplay(
   pinned.set('at', `commit:${commit}`);
   if (stored && version) pinned.set('version', version);
   const replay = async (params: URLSearchParams, accept: string, signal?: AbortSignal) => {
-    const response = await post(`?${params}`, accept, signal, RESULT_BYTES);
+    const response = await post(
+      `?${params}`,
+      accept,
+      signal,
+      RESULT_BYTES,
+      stored ? (digest ?? undefined) : undefined,
+    );
     const headers = response.headers;
     if (
+      response.status !== 200 ||
+      headers.get('Sparkles-Branch') !== branchName ||
       headers.get('Sparkles-Commit') !== commit ||
       headers.get('Sparkles-Dataset-Id') !== dataset ||
       headers.get('Sparkles-Branch-Id') !== branch ||
@@ -1436,8 +1462,18 @@ export async function queryWithReplay(
     }
     return response;
   };
-  const download: QueryReplay['download'] = async (accept, signal, progress) =>
-    boundedDownload(await replay(pinned, accept, signal), undefined, progress);
+  const graph = result.queryType === 'CONSTRUCT' || result.queryType === 'DESCRIBE';
+  const download: QueryReplay['download'] = async (accept, signal, progress) => {
+    if (graph && !downloadFormats(result).some((format) => format.accept === accept))
+      throw new Error('Choose a dataset format to keep named graphs.');
+    const response = await replay(pinned, accept, signal);
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+    if (graph && type !== accept) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('The server did not return the requested graph format.');
+    }
+    return boundedDownload(response, undefined, progress);
+  };
   const compareOff: QueryReplay['compareOff'] = async (preview, signal) => {
     const off = new URLSearchParams(pinned);
     off.set('send', String(preview.rows));
@@ -1450,6 +1486,8 @@ export async function queryWithReplay(
       throw new Error('The comparison returned a different commit.');
     if (other.meta.datasetId != null && other.meta.datasetId !== (branch ?? dataset))
       throw new Error('The comparison returned a different dataset.');
+    if (other.meta.graphScope != null && other.meta.graphScope !== scope)
+      throw new Error('The comparison returned a different graph scope.');
     other.meta.commit = Number(commit);
     return other;
   };
@@ -1611,10 +1649,7 @@ export function planOf(p: PlanNode | CursorPlan, id = '0'): PlanNode {
 export const totalUnknown = (meta: Pick<SparklesResult['meta'], 'totalRows' | 'status'>) =>
   meta.totalRows == null || meta.status === 'stopped';
 
-/** Count both parts of a native graph answer against one limit. */
-export function resultLength(r: Pick<SparklesResult, 'rows' | 'triples' | 'quads'>): number {
-  return r.rows?.length ?? (r.triples?.length ?? 0) + (r.quads?.length ?? 0);
-}
+export { resultLength };
 
 export function normalizeResult(r: SparklesResult): SparklesResult {
   // Be lenient about variable names with a leading '?' and missing meta.

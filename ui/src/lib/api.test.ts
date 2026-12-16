@@ -513,6 +513,7 @@ describe('shex', () => {
 describe('workbench downloads', () => {
   const source = {
     'Sparkles-Dataset-Id': 'dataset',
+    'Sparkles-Branch': 'review',
     'Sparkles-Branch-Id': 'review-id',
     'Sparkles-Graph-Scope': 'union=false',
     'Sparkles-Commit': '41',
@@ -612,6 +613,8 @@ describe('workbench downloads', () => {
     });
     const pending = api.queryWithReplay('ds@review', stored, { send: 1, execution: 'server' });
     stored.values.person = 'edited';
+    stored.version = 8;
+    stored.digest = 'edited';
     const run = await pending;
     expect(calls[0].url).toBe('/ds@review/queries/people?at=head&send=1&version=7');
     expect(new Headers(calls[0].init.headers).get('Sparkles-Query-Digest')).toBe('original');
@@ -620,6 +623,7 @@ describe('workbench downloads', () => {
     expect(calls[1].url).toBe('/ds@review/queries/people?at=commit%3A41&version=7');
     expect(calls[1].init.method).toBe('POST');
     expect(calls[1].init.body).toBe('person=private+%26+value');
+    expect(new Headers(calls[1].init.headers).get('Sparkles-Query-Digest')).toBe('original');
     expect(calls[1].init.body).toBe(calls[0].init.body);
     expect(new Headers(calls[1].init.headers).get('Accept')).toBe('text/csv');
     const ctl = new AbortController();
@@ -665,7 +669,7 @@ describe('workbench downloads', () => {
       const calls = stubFetch((url, init) => {
         if (new Headers(init.headers).get('Accept') === 'application/n-quads')
           return new Response('<urn:s> <urn:p> <urn:o> <urn:g> .\n<urn:s> <urn:p> <urn:o> .\n', {
-            headers,
+            headers: { ...headers, 'Content-Type': 'application/n-quads; charset=utf-8' },
           });
         return new Response(
           JSON.stringify({
@@ -682,6 +686,8 @@ describe('workbench downloads', () => {
         { execution, send: 2 },
       );
       expect(api.resultLength(run.result)).toBe(2);
+      await expect(run.replay!.download('text/turtle')).rejects.toThrow('named graphs');
+      expect(calls).toHaveLength(1);
       const blob = await run.replay!.download('application/n-quads');
       expect((await blob.text()).trim().split('\n')).toEqual([
         '<urn:s> <urn:p> <urn:o> <urn:g> .',
@@ -690,6 +696,58 @@ describe('workbench downloads', () => {
       expect(calls[1].url).toBe(`/ds/sparql?execution=${execution}&at=commit%3A42`);
     },
   );
+
+  it('pins the definition the server resolved even without an initial digest', async () => {
+    const calls = stubFetch(() =>
+      native({
+        ...source,
+        'Sparkles-Query-Version': '5',
+        'Sparkles-Query-Digest': 'resolved',
+      }),
+    );
+    const run = await api.queryWithReplay('ds@review', { name: 'people', values: {} });
+    await run.replay!.download('text/csv');
+    expect(new Headers(calls[1].init.headers).get('Sparkles-Query-Digest')).toBe('resolved');
+  });
+
+  it('rejects a lossy format substituted for a dataset download', async () => {
+    const wrong = new Response('default only', {
+      headers: { ...source, 'Content-Type': 'text/turtle' },
+    });
+    stubFetch((url) =>
+      url.includes('at=')
+        ? wrong
+        : new Response(
+            JSON.stringify({
+              queryType: 'CONSTRUCT',
+              triples: [],
+              meta: { sentRows: 0, totalRows: 2 },
+            }),
+            { headers: source },
+          ),
+    );
+    const run = await api.queryWithReplay('ds@review', 'CONSTRUCT {} WHERE {}');
+    await expect(run.replay!.download('application/n-quads')).rejects.toThrow(
+      'requested graph format',
+    );
+    expect(wrong.bodyUsed).toBe(true);
+  });
+
+  it('withholds replay when the branch, revision or native graph scope disagrees', async () => {
+    stubFetch(() => native(source));
+    for (const ds of ['ds', 'ds@other'])
+      expect((await api.queryWithReplay(ds, 'SELECT * {}')).replay).toBeUndefined();
+    expect(
+      (await api.queryWithReplay('ds@review', 'SELECT * {}', { at: 'commit:42' })).replay,
+    ).toBeUndefined();
+    stubFetch(
+      () =>
+        new Response(JSON.stringify({ ...answer, meta: { graphScope: 'union=true' } }), {
+          headers: source,
+        }),
+    );
+    expect((await api.queryWithReplay('ds@review', 'SELECT * {}')).replay).toBeUndefined();
+  });
 
   it('refuses to replay a response with conflicting native and HTTP revision evidence', async () => {
     stubFetch(

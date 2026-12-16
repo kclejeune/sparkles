@@ -47,6 +47,13 @@ describe('graph answers', () => {
     expect(resultPreview(result([a], Array<Triple>(501).fill(triple))).quads).toHaveLength(0);
   });
 
+  it('does not compare a short graph as complete or offer default-only formats', () => {
+    const prefix = result([d]);
+    prefix.meta.sentRows = prefix.meta.totalRows = 2;
+    expect(compareResults(result([d, a]), prefix)).toMatchObject({ tooLarge: true, cut: true });
+    expect(downloadFormats(prefix).map((f) => f.ext)).toEqual(['nq', 'trig', 'jsonld']);
+  });
+
   it('offers only dataset formats for named graphs and potentially incomplete graphs', () => {
     const cut = result([], [triple]);
     cut.meta.totalRows = 2;

@@ -45,18 +45,28 @@ const GRAPH_FORMATS = [
   { label: 'RDF/XML (default graph)', accept: 'application/rdf+xml', ext: 'rdf' },
 ];
 
+/** Count both parts of a native graph answer against one limit. */
+export function resultLength(r: Pick<SparklesResult, 'rows' | 'triples' | 'quads'>): number {
+  return r.rows?.length ?? (r.triples?.length ?? 0) + (r.quads?.length ?? 0);
+}
+
+// Both comparison and export must account for the actual statements received.
+// A default-only prefix cannot establish that the rest of the answer has no named graphs.
+export function completeResult(r: Pick<SparklesResult, 'rows' | 'triples' | 'quads' | 'meta'>) {
+  const { meta } = r;
+  const count = resultLength(r);
+  return (
+    meta.status !== 'stopped' &&
+    !meta.truncated &&
+    !meta.describeTruncated &&
+    meta.totalRows === count &&
+    meta.sentRows === count
+  );
+}
+
 export function downloadFormats(r: SparklesResult) {
   if (r.queryType !== 'CONSTRUCT' && r.queryType !== 'DESCRIBE') return TABLE_FORMATS;
-  // An unseen suffix might contain named graphs even when the preview has none.
-  const m = r.meta;
-  return m.status === 'stopped' ||
-    m.truncated ||
-    m.describeTruncated ||
-    m.totalRows == null ||
-    m.sentRows < m.totalRows ||
-    r.quads?.some((q) => q[3] != null)
-    ? DATASET_FORMATS
-    : GRAPH_FORMATS;
+  return !completeResult(r) || r.quads?.some((q) => q[3] != null) ? DATASET_FORMATS : GRAPH_FORMATS;
 }
 
 export function coverage(result: SparklesResult): {
@@ -64,13 +74,11 @@ export function coverage(result: SparklesResult): {
   truth?: boolean;
   prefixTotal?: number | null;
 } {
-  const { meta, rows, triples, quads } = result;
-  const count = rows?.length ?? (triples?.length ?? 0) + (quads?.length ?? 0);
+  const { meta } = result;
+  const count = resultLength(result);
   if (result.queryType === 'ASK') return { rows: 0, truth: result.boolean };
   const total = meta.status === 'stopped' || meta.describeTruncated ? null : meta.totalRows;
-  return total === count && !meta.truncated
-    ? { rows: count }
-    : { rows: count, prefixTotal: total ?? null };
+  return completeResult(result) ? { rows: count } : { rows: count, prefixTotal: total ?? null };
 }
 
 export function coverageLabel(c: ReturnType<typeof coverage>) {

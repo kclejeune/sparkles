@@ -5198,8 +5198,8 @@
                 </div>
               {:else}
                 <div class="notice">
-                  The original request or revision is unavailable. Only the received answer can be
-                  saved.
+                  Exact replay is unavailable. Save received JSON to keep these rows. Running again
+                  starts a fresh query with the current settings.
                 </div>
               {/if}
               {#if api.resultLength(r) > RAW_LIMIT}
