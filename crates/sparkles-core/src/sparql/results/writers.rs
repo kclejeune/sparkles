@@ -46,8 +46,8 @@ pub enum Format {
 /// How a result is written.
 pub struct WriteOptions<'a> {
     pub format: Format,
-    /// the rows, or the statements of a cursor's graph, to write at most. A complete
-    /// graph result is written whole in the RDF and Jena formats.
+    /// The maximum number of rows to write. For graph answers only native
+    /// JSON honors this limit. RDF and Jena formats have no truncation marker.
     pub send: Option<usize>,
     /// The namespace prefixes of a graph result, in order. A cursor declares those that
     /// are valid in every format that has prefixes. A complete result declares them in

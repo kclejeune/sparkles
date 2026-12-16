@@ -2034,10 +2034,26 @@ fn graph_send_cancel_budget_and_describe_barrier_are_explicit_and_fused() {
     let q = "CONSTRUCT { ?s <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
     let mut c = graph_cursor(s.snapshot(), q, &Default::default(), &options(4096)).unwrap();
     let mut out = Vec::new();
-    let stats = write_cursor_graph(&mut c, RdfFormat::NQuads, &mut out, Some(1), &[]).unwrap();
+    let stats = sparkles_core::sparql::results::write_cursor_graph_native_json(
+        &mut c,
+        &mut out,
+        Some(1),
+        None,
+    )
+    .unwrap();
     assert_eq!(stats.status, CursorStatus::Stopped);
     assert_eq!(stats.emitted_rows, 1);
-    assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["triples"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["meta"]["status"], "stopped");
+    assert!(c.next_batch().unwrap().is_none());
+
+    let mut c = graph_cursor(s.snapshot(), q, &Default::default(), &options(4096)).unwrap();
+    out.clear();
+    let stats = write_cursor_graph(&mut c, RdfFormat::NQuads, &mut out, Some(1), &[]).unwrap();
+    assert_eq!(stats.status, CursorStatus::Complete);
+    assert_eq!(stats.emitted_rows, 1000);
+    assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1000);
     assert!(c.next_batch().unwrap().is_none());
     let opts = QueryOptions {
         max_memory_bytes: Some(32 << 10),
