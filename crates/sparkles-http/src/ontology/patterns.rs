@@ -966,6 +966,7 @@ fn build_bounded_receipt_map(
                 results: Vec::new(),
                 shapes_error: v.shapes_error.clone(),
                 introduced: v.introduced,
+                focused: None,
                 focus_nodes: v.focus_nodes,
                 fallback: v.fallback.clone(),
                 report_turtle: None,

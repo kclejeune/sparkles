@@ -102,6 +102,10 @@ pub(super) async fn model(
     let ds = dataset(&st, &name)?;
     let main = ds.main().unwrap_or_else(|| ds.clone());
     let params = Params::from_query(&uri);
+    if params.all("graph").len() > 1 {
+        return Err(err(StatusCode::BAD_REQUEST, "choose one form data graph"));
+    }
+    let graph = params.get("graph").map(str::to_owned);
     let class = params
         .get("class")
         .map(str::trim)
@@ -127,7 +131,9 @@ pub(super) async fn model(
     let (cancel, _cancel_on_drop) = cancel_on_drop();
     opts.cancel = Some(cancel);
     let (target, exists) = save_target(&main, &s, &p, &branch)?;
-    let writable = at.is_none() && may_save(&st, &p, &name, &target, exists);
+    let writable = (graph.is_none() || target == branch)
+        && at.is_none()
+        && may_save(&st, &p, &name, &target, exists);
     // what is writable follows the grants of the update endpoint on the branch saves go to
     let mut wq = QueryOptions::default();
     sparkles_runtime::auth::restrict(&mut wq, &p, &on_branch(&name, &target), Endpoint::Update);
@@ -157,7 +163,10 @@ pub(super) async fn model(
         req.lang = lang;
         req.writable = writable;
         req.write_graphs = Some(wq.graphs);
-        let forms = ds.dataset.forms();
+        let mut forms = ds.dataset.forms();
+        if let Some(g) = &graph {
+            forms = forms.in_graph(g)?;
+        }
         // the nested model refuses as a whole past its allowances: the flat form remains
         let (mut j, commit) = match nested.then(|| forms.nested_model(&req, &opts)) {
             Some(Ok(m)) => (serde_json::to_value(&m).unwrap_or(J::Null), m.root.commit),
@@ -184,7 +193,15 @@ pub(super) async fn model(
             "mainProtected": main.store.branch_protected(),
         });
         j["guard"] = guard_json(&main);
-        Ok(with_commit(Json(j).into_response(), &ds, commit))
+        if let Some(g) = graph {
+            j["dataGraph"] = json!(g);
+        }
+        let tag = conditional::etag(ds.store.branch_id(), commit, "ttl");
+        Ok(with_commit(
+            conditional::with_etag(Json(j).into_response(), &tag, false),
+            &ds,
+            commit,
+        ))
     })
     .await
 }
@@ -206,6 +223,7 @@ struct Body {
     class: Option<String>,
     branch: Option<String>,
     shapes: Option<String>,
+    graph: Option<String>,
     changes: Vec<FieldChange>,
     expect: std::collections::BTreeMap<String, Vec<oxrdf::Term>>,
     message: Option<String>,
@@ -221,11 +239,19 @@ fn body(bytes: &[u8]) -> ApiResult<Body> {
     if let Some(k) = o.keys().find(|k| {
         !matches!(
             k.as_str(),
-            "focus" | "class" | "branch" | "shapes" | "changes" | "expect" | "message" | "nested"
+            "focus"
+                | "class"
+                | "branch"
+                | "graph"
+                | "shapes"
+                | "changes"
+                | "expect"
+                | "message"
+                | "nested"
         )
     }) {
         return Err(bad(format!(
-            "unknown member '{k}': focus, class, branch, shapes, changes, expect, message and nested"
+            "unknown member '{k}': focus, class, branch, graph, shapes, changes, expect, message and nested"
         )));
     }
     let string = |k: &str| -> ApiResult<Option<String>> {
@@ -254,6 +280,10 @@ fn body(bytes: &[u8]) -> ApiResult<Body> {
         class,
         branch: string("branch")?,
         shapes: string("shapes")?,
+        graph: match o.get("graph") {
+            Some(J::Null) => return Err(bad("graph must be default or an IRI".into())),
+            _ => string("graph")?,
+        },
         changes,
         expect,
         message: string("message")?,
@@ -266,6 +296,7 @@ struct Prepared {
     ds: Arc<Dataset>,
     branch: String,
     created: bool,
+    forms: sparkles::forms::Forms,
     change: FormChange,
     opts: QueryOptions,
     restricted: bool,
@@ -293,6 +324,27 @@ async fn prepare(
         .get(name)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("no such dataset: /{name}")))?;
     let b = body(bytes)?;
+    let params = Params::from_query(uri);
+    history::reject_at(&params)?;
+    if params.has("graph") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "name the form graph in the change body",
+        ));
+    }
+    let reviewed = if b.graph.is_some()
+        || headers.contains_key(header::IF_MATCH)
+        || headers.contains_key(header::IF_NONE_MATCH)
+    {
+        Some(super::sparql::reviewed_tag(headers).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "a reviewed form requires one If-Match branch tag",
+            )
+        })?)
+    } else {
+        None
+    };
     let requested = branches::current();
     if let (Some(q), Some(bb)) = (&requested, &b.branch)
         && q != bb
@@ -309,8 +361,16 @@ async fn prepare(
         save_target(&main, &s, p, MAIN)?
     } else {
         let exists = main.store.branch_id_of(&opened).is_ok();
-        (opened, exists)
+        (opened.clone(), exists)
     };
+    // Never create a branch or redirect a conditional form to a session branch.
+    if reviewed.is_some() && (!exists || opened != branch) {
+        return Err(err_code(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+            "the reviewed form needs its original branch",
+        ));
+    }
     let mut created = false;
     if !exists {
         // only the caller's own session branch is created here
@@ -358,7 +418,10 @@ async fn prepare(
     } else {
         st.branch_dataset(&main, &branch)?
     };
-    let params = Params::from_query(uri);
+    let mut forms = ds.dataset.forms();
+    if let Some(g) = &b.graph {
+        forms = forms.in_graph(g)?;
+    }
     let q = on_branch(name, &branch);
     let mut opts = CallerContext::for_caller(st, &ds, p).options_on(&params, &q, Endpoint::Update);
     let timeout = update_timeout(st, &params);
@@ -366,6 +429,15 @@ async fn prepare(
     let mut w = validation::write_options(st, &params, headers, timeout)?;
     // a check is a dry run whatever the request says, a save never is
     w.dry_run = None;
+    if let Some((id, seq)) = reviewed {
+        super::sparql::ReviewedHead {
+            owner: main.store.owner_dataset_id(),
+            branch: id,
+            seq,
+        }
+        .require(&mut w);
+        branches::reviewed_branch(&ds, &mut w, branch.clone());
+    }
     // a check of a session branch not created yet previews its first commit on main's
     // head, which main's protection must not refuse
     w.preview_as_new_branch = !exists && !create;
@@ -380,6 +452,7 @@ async fn prepare(
         ds,
         branch,
         created,
+        forms,
         change: FormChange {
             // a new instance takes an IRI minted from the forms setting
             focus: b.focus.unwrap_or_else(|| s.mint_iri()),
@@ -429,9 +502,7 @@ pub(super) async fn check(
     let timeout = pr.timeout;
     blocking(move || {
         let c = pr
-            .ds
-            .dataset
-            .forms()
+            .forms
             .check(&pr.change, &pr.opts)
             .map_err(|e| with_timeout(write_error(e, pr.restricted), timeout))?;
         let preview = req.json(&pr.ds, &c.preview);
@@ -471,9 +542,7 @@ pub(super) async fn save(
     let timeout = pr.timeout;
     blocking(move || {
         let saved = pr
-            .ds
-            .dataset
-            .forms()
+            .forms
             .save(&pr.change, &pr.opts)
             .map_err(|e| with_timeout(write_error(e, pr.restricted), timeout))?;
         match saved {

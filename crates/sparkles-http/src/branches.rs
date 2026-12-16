@@ -331,10 +331,21 @@ pub(super) fn reviewed_write(
     ds: &Arc<Dataset>,
     opts: &mut sparkles::guard::WriteOptions,
 ) -> Option<ServingSource> {
-    use sparkles::guard::PublishHook;
-
     opts.stage_transactional_load_prefixes();
-    let selected = current().filter(|name| name != MAIN)?;
+    let selected = current()?;
+    reviewed_branch(ds, opts, selected)
+}
+
+/// A form may select its branch in the request body.
+pub(super) fn reviewed_branch(
+    ds: &Arc<Dataset>,
+    opts: &mut sparkles::guard::WriteOptions,
+    selected: String,
+) -> Option<ServingSource> {
+    use sparkles::guard::PublishHook;
+    if selected == MAIN {
+        return None;
+    }
     let source = ServingSource {
         owner: ds.store.owner_dataset_id(),
         branch: ds.store.branch_id(),

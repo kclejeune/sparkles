@@ -859,6 +859,11 @@ impl GuardEngine for ShaclEngine {
         base_baseline: Option<&Baseline>,
         base_exact: Option<Exact>,
     ) -> sparkles_core::Result<CheckAction<Loaded, Exact, ()>> {
+        let focus_deadline = c
+            .opts
+            .preview_focus
+            .as_ref()
+            .map(|_| ctx.deadline(Instant::now(), c.opts));
         // A fixed target becomes active as soon as its data graph is available,
         // even when no changed predicate is read by the shape.
         let mut selection_changed = false;
@@ -961,8 +966,30 @@ impl GuardEngine for ShaclEngine {
             }
             (self.check_data(c, loaded, base_exact, ctx)?, None)
         };
+        let mut summary = checked.summary;
+        // The normal guard decision and incremental counts stay intact. Use
+        // the candidate's dictionary and shapes before rollback releases them.
+        if c.opts.dry_run.is_some()
+            && let (Some(nodes), Some(deadline)) = (&c.opts.preview_focus, focus_deadline)
+            && let Some(mut options) = self.cfg.validate_options(&c.view)
+        {
+            options.deadline = Some(deadline);
+            options.cancel = c.opts.cancel.clone();
+            options.cancellation = c.opts.cancellation.clone();
+            options.max_results = Some(ctx.limit(c.opts));
+            options.parallel = false;
+            let shapes = &new_loaded.as_ref().unwrap_or(loaded).shapes;
+            let report =
+                crate::validate_nodes(&c.view, shapes, nodes, &options).map_err(engine_error)?;
+            let mut focused = crate::report::to_json(&report);
+            focused["nodes"] = nodes
+                .iter()
+                .map(sparkles_core::sparql::results::term_json)
+                .collect();
+            summary.focused = Some(Box::new(focused));
+        }
         Ok(CheckAction::Checked(GuardCheck {
-            summary: checked.summary,
+            summary,
             exact: Some(checked.exact),
             model: new_loaded,
             extra: (),
@@ -1194,6 +1221,7 @@ fn summarize(
         results: kept.iter().map(crate::report::result_json).collect(),
         shapes_error: None,
         introduced: introduced_n,
+        focused: None,
         focus_nodes: Some(focus_nodes),
         fallback: fallback.map(|f| f.name().to_string()),
         report_turtle,

@@ -7192,6 +7192,13 @@ export interface components {
         };
         /** @description The preview of a write run with `dryRun=true`: the commit it would make, its changes, validation, preconditions and storage. */
         DryRunReport: {
+            /** @description The branch serving the preview. */
+            branch?: string;
+            /**
+             * Format: uuid
+             * @description The serving branch UUID, even when the head was inherited.
+             */
+            branchId?: string;
             budget?: string;
             changes?: {
                 limit: number;
@@ -14691,6 +14698,16 @@ export interface components {
             fallback?: string;
             /** @description The focus nodes an incremental validation validated. */
             focusNodes?: number;
+            /** @description The complete SHACL report on the requested nodes of the dry-run candidate. */
+            focused?: {
+                conforms: boolean;
+                nodes: {
+                    [key: string]: unknown;
+                }[];
+                results: {
+                    [key: string]: unknown;
+                }[];
+            };
             guards?: components["schemas"]["ValidationSummary"][];
             /** @description Rejections: the commit the write ran against. */
             head?: number;
@@ -18620,6 +18637,8 @@ export interface operations {
                 focus?: string;
                 /** @description The class of a new instance. */
                 class?: string;
+                /** @description Read and edit one stored graph IRI or `default`, including nested nodes and lists. */
+                graph?: string;
                 /** @description Where the shapes come from, when not the dataset's `forms` setting. `skos` names the built-in SKOS shapes of `GET /$/skos/shapes`, which only a request can choose. */
                 shapes?: "guard" | "graphs" | "drafted" | "skos";
                 /** @description The language labels are picked in, then English, then untagged. */
@@ -18652,6 +18671,8 @@ export interface operations {
                         branch: string;
                         closed: boolean;
                         commit: number;
+                        /** @description The explicit graph selection, when requested. */
+                        dataGraph?: string;
                         /** @description The caller may save changes through this form. */
                         editable: boolean;
                         fields: Record<string, never>[];
@@ -18690,7 +18711,10 @@ export interface operations {
     checkForm: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The form model's branch UUID and head tag. Required with graph. A stale tag returns 412. */
+                "If-Match"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -18721,6 +18745,8 @@ export interface operations {
                     };
                     /** @description The IRI of the resource. Give either `focus` or `class`. */
                     focus?: string;
+                    /** @description Restrict checks and edits to this stored graph IRI or `default`. Requires the model's If-Match tag. */
+                    graph?: string;
                     /** @description The commit message. */
                     message?: string;
                     /** @description Changes to nested blank-node children, committed atomically with `changes`. Each entry names its `node`, the `parent` it hangs from (absent for the root, else another entry's node) and the parent's `field`. A stored child must be a visible value of that field now, and every node between it and the root needs an entry. */
@@ -18778,13 +18804,17 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
             default: components["responses"]["Error"];
         };
     };
     saveForm: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description The form model's branch UUID and head tag. Required with graph. A stale tag returns 412. */
+                "If-Match"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -18815,6 +18845,8 @@ export interface operations {
                     };
                     /** @description The IRI of the resource. Give either `focus` or `class`. */
                     focus?: string;
+                    /** @description Restrict checks and edits to this stored graph IRI or `default`. Requires the model's If-Match tag. */
+                    graph?: string;
                     /** @description The commit message. */
                     message?: string;
                     /** @description Changes to nested blank-node children, committed atomically with `changes`. Each entry names its `node`, the `parent` it hangs from (absent for the root, else another entry's node) and the parent's `field`. A stored child must be a visible value of that field now, and every node between it and the root needs an entry. */
@@ -18874,6 +18906,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
@@ -33078,6 +33111,8 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
             };
             header?: {
+                /** @description Run only the saved read with this digest. A mismatch or an update returns 412. */
+                "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
             };
@@ -33195,6 +33230,8 @@ export interface operations {
                 message?: string;
             };
             header?: {
+                /** @description Run only the saved read with this digest. A mismatch or an update returns 412. */
+                "Sparkles-Query-Digest"?: string;
                 /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
@@ -34152,8 +34189,14 @@ export interface operations {
                      * @description The owner UUID from Sparkles-Dataset-Id.
                      */
                     datasetId: string;
+                    /** @description Allow writes only to this stored graph IRI or `default`. */
+                    graph?: string;
                 };
                 "application/vnd.sparkles.update-preview+json": {
+                    /** @description Check up to 1,000 SHACL focus nodes on the candidate. A complete report appears under validation.focused when checked. */
+                    focus?: string[];
+                    /** @description Allow writes only to this stored graph IRI or `default`. */
+                    graph?: string;
                     /** @description The complete SPARQL Update, including its prologue. The string must contain non-whitespace text. */
                     previewUpdate: string;
                 };

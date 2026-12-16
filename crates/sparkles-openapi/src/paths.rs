@@ -643,9 +643,12 @@ fn protocol(p: &mut Paths) {
         obj_schema! { *"code": str_const("storage-full") },
     ]);
     let preview_schema = closed_schema! {
+        "graph": string() => "Allow writes only to this stored graph IRI or `default`.",
+        "focus": strings() => "Check up to 1,000 SHACL focus nodes on the candidate. A complete report appears under validation.focused when checked.",
         *"previewUpdate": string().min_len(1) => "The complete SPARQL Update, including its prologue. The string must contain non-whitespace text.",
     };
     let apply_schema = closed_schema! {
+        "graph": string() => "Allow writes only to this stored graph IRI or `default`.",
         *"applyUpdate": string().min_len(1).pattern(r"\S") => "The complete nonblank SPARQL Update as reviewed.",
         *"datasetId": uuid().pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") => "The owner UUID from Sparkles-Dataset-Id.",
     };

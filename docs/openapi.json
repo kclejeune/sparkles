@@ -8876,6 +8876,15 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#write-previews"
         },
         "properties": {
+          "branch": {
+            "description": "The branch serving the preview.",
+            "type": "string"
+          },
+          "branchId": {
+            "description": "The serving branch UUID, even when the head was inherited.",
+            "format": "uuid",
+            "type": "string"
+          },
           "budget": {
             "type": "string"
           },
@@ -33424,6 +33433,36 @@
             "description": "The focus nodes an incremental validation validated.",
             "type": "integer"
           },
+          "focused": {
+            "description": "The complete SHACL report on the requested nodes of the dry-run candidate.",
+            "properties": {
+              "conforms": {
+                "type": "boolean"
+              },
+              "nodes": {
+                "items": {
+                  "additionalProperties": true,
+                  "description": "A requested focus term.",
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "results": {
+                "items": {
+                  "additionalProperties": true,
+                  "description": "A SHACL result for the requested focus nodes.",
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "nodes",
+              "conforms",
+              "results"
+            ],
+            "type": "object"
+          },
           "guards": {
             "items": {
               "$ref": "#/components/schemas/ValidationSummary"
@@ -42020,6 +42059,14 @@
             }
           },
           {
+            "description": "Read and edit one stored graph IRI or `default`, including nested nodes and lists.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Where the shapes come from, when not the dataset's `forms` setting. `skos` names the built-in SKOS shapes of `GET /$/skos/shapes`, which only a request can choose.",
             "in": "query",
             "name": "shapes",
@@ -42073,6 +42120,10 @@
                     },
                     "commit": {
                       "type": "integer"
+                    },
+                    "dataGraph": {
+                      "description": "The explicit graph selection, when requested.",
+                      "type": "string"
                     },
                     "editable": {
                       "description": "The caller may save changes through this form.",
@@ -42218,6 +42269,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -42286,6 +42345,10 @@
                   },
                   "focus": {
                     "description": "The IRI of the resource. Give either `focus` or `class`.",
+                    "type": "string"
+                  },
+                  "graph": {
+                    "description": "Restrict checks and edits to this stored graph IRI or `default`. Requires the model's If-Match tag.",
                     "type": "string"
                   },
                   "message": {
@@ -42445,6 +42508,9 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -42484,6 +42550,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -42552,6 +42626,10 @@
                   },
                   "focus": {
                     "description": "The IRI of the resource. Give either `focus` or `class`.",
+                    "type": "string"
+                  },
+                  "graph": {
+                    "description": "Restrict checks and edits to this stored graph IRI or `default`. Requires the model's If-Match tag.",
                     "type": "string"
                   },
                   "message": {
@@ -42716,6 +42794,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
@@ -76454,6 +76535,14 @@
             }
           },
           {
+            "description": "Run only the saved read with this digest. A mismatch or an update returns 412.",
+            "in": "header",
+            "name": "Sparkles-Query-Digest",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.",
             "in": "header",
             "name": "Sparkles-Query-Owner",
@@ -76631,6 +76720,14 @@
             "name": "version",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Run only the saved read with this digest. A mismatch or an update returns 412.",
+            "in": "header",
+            "name": "Sparkles-Query-Digest",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -79041,6 +79138,10 @@
                     "format": "uuid",
                     "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
                     "type": "string"
+                  },
+                  "graph": {
+                    "description": "Allow writes only to this stored graph IRI or `default`.",
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -79054,6 +79155,17 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "focus": {
+                    "description": "Check up to 1,000 SHACL focus nodes on the candidate. A complete report appears under validation.focused when checked.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "graph": {
+                    "description": "Allow writes only to this stored graph IRI or `default`.",
+                    "type": "string"
+                  },
                   "previewUpdate": {
                     "description": "The complete SPARQL Update, including its prologue. The string must contain non-whitespace text.",
                     "minLength": 1,

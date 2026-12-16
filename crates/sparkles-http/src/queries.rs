@@ -471,6 +471,20 @@ pub(super) async fn run(
     let stored = queries
         .get_visible(&name, version, p.viewer(&ds.name, owner.as_deref()))
         .ok_or_else(|| not_found(&ds.name, &name))?;
+    // Check the very definition we bind below. A name and version alone can
+    // identify an update after a delete followed by a new definition.
+    let mut digests = headers.get_all(SPARKLES_QUERY_DIGEST).iter();
+    if let Some(expected) = digests.next()
+        && (digests.next().is_some()
+            || stored.definition.kind == DefKind::Update
+            || expected.as_bytes() != stored.version.digest.as_bytes())
+    {
+        return Err(super::err_code(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+            "the selected saved query changed or is an update",
+        ));
+    }
     let v = stored.version.version;
     let writes = stored.definition.kind == DefKind::Update;
     // the run was admitted and charged as the kind the auth layer resolved from the URI;

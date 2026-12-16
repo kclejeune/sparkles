@@ -665,6 +665,7 @@ fn guard_failures(
         precondition: None,
         no_wait: false,
         preview_as_new_branch: false,
+        preview_focus: None,
         before_publish: None,
         graphs: opts.graphs.clone(),
         dry_run: Some(sparkles::preview::DryRun {
@@ -1442,6 +1443,7 @@ impl Tools<'_> {
             precondition: None,
             no_wait: false,
             preview_as_new_branch: false,
+            preview_focus: None,
             before_publish: None,
             graphs: opts.graphs.clone(),
             dry_run: None,

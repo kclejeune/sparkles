@@ -466,6 +466,7 @@ impl Built {
         })
         .map_err(crate::handles::from_anyhow)?;
         Ok(Built {
+            scope: self.scope.clone(),
             focus: focus.clone(),
             new_class: None,
             types: Vec::new(),
@@ -623,6 +624,7 @@ impl Built {
         let read = self.read()?;
         let (target, types) = child_target(&read, focus, &self.target_policy, anchor)?;
         Ok(Built {
+            scope: self.scope.clone(),
             focus: focus.clone(),
             new_class: None,
             types: types.into_iter().collect(),

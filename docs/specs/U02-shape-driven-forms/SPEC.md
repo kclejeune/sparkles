@@ -485,6 +485,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+A form can now select one stored data graph for its model, check and save.
+The scoped routes require the model's branch and head tag on check and save.
+The writer verifies that condition alongside field conflicts, including for nested
+nodes and lists. The [editing forms API](../../API.md#editing-forms) describes the request.
+
 Forms support literal and IRI editing, previews, branch saves, conflict handling, DASH
 hints, new instances and entity search. Checks use shape dependencies beyond a fixed
 graph radius and refuse incomplete discovery. The [delivery record](OUTCOME.md)

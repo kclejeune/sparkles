@@ -823,6 +823,7 @@ pub(super) fn forms(p: &mut Paths) {
         "focus": string() => "The IRI of the resource. Give either `focus` or `class`.",
         "class": string() => "The class of a new instance, whose IRI the server mints from the `forms` setting's `newIri`. The change also adds the instance's `rdf:type`.",
         "branch": string() => "The branch the form was opened on. A form opened on `main` saves where the dataset's `forms` setting says, which may be the caller's session branch.",
+        "graph": string() => "Restrict checks and edits to this stored graph IRI or `default`. Requires the model's If-Match tag.",
         "shapes": string_enum(&["guard", "graphs", "drafted", "skos"]) => "The shapes the form was built from, when not the setting's. `skos` names the built-in SKOS shapes.",
         "expect": map_of(array(term.clone())) => "The values the form loaded, by field id, for every changed field, and for a list field the members of its list in order.",
         "nested": array(closed_schema! {
@@ -840,11 +841,13 @@ pub(super) fn forms(p: &mut Paths) {
             .doc("The fields that the property shapes of the node shapes targeting `focus` describe, laid out by `sh:group` and `sh:order` and labelled by `sh:name`, with the resource's values read under the caller's view, the widget of each field, the constraints the browser checks and the triples no property shape covers. Fields the caller's protections hide from reads are absent, and fields it cannot write are read-only with a `reason`. Reads follow the caller's query endpoint grants and writeability its update endpoint grants on the branch saves go to. A focus no shape targets answers `200` with no fields. With `class` instead of `focus`, the form is that of a new instance of the class, with the fields of the node shapes whose class targets select it and no values, and `focus` is `null`. `save` says where a save goes, and `guard` gives the write guard's mode.")
             .q_str("focus", "The IRI of the resource. Give either `focus` or `class`.")
             .q_str("class", "The class of a new instance.")
+            .q_str("graph", "Read and edit one stored graph IRI or `default`, including nested nodes and lists.")
             .q_enum("shapes", &["guard", "graphs", "drafted", "skos"], "Where the shapes come from, when not the dataset's `forms` setting. `skos` names the built-in SKOS shapes of `GET /$/skos/shapes`, which only a request can choose.")
             .q_str("lang", "The language labels are picked in, then English, then untagged.")
             .q_bool("nested", "Also answer the blank-node children that fields declaring `sh:node` reach (`nestedNodes`) and the empty forms of new children (`templates`). A nested model past its allowances answers the flat form with `nested.refused`.")
             .params(&["branch", "at", "timeout"])
             .ok_inline("The form model.", obj_schema! {
+                "dataGraph": string() => "The explicit graph selection, when requested.",
                 *"formFormat": int().extra("enum", J::Array(vec![1.into()])),
                 *"focus": nullable("string"),
                 *"types": strings(),
@@ -872,6 +875,7 @@ pub(super) fn forms(p: &mut Paths) {
 
         POST "/$/forms/{ds}/check" => "checkForm", "Check a form's changes"
             .doc("Turns the changes, with those of nested children, into the quads one update deletes and inserts, runs it as a dry run and validates the nodes it touches at the state it would make against the form's shapes, whether or not the dataset has a guard. The answer is `200` with the write preview, the update, the fields another commit changed since the form loaded them (`conflicts`, which a save would refuse), and the validation results, each with the `field` it belongs to or `null`. A check of a session branch that does not exist yet previews its first commit on `main`'s head, which `main`'s protection does not refuse. A caller whose view hides part of the data gets no validation (`withheld`), as the validation routes refuse such callers. It needs write on the branch, through the update endpoint.")
+            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.")
             .json_inline_body(true, "The changes.", change.clone())
             .ok_inline("The preview and the validation.", obj_schema! {
                 *"branch": string(),
@@ -880,10 +884,11 @@ pub(super) fn forms(p: &mut Paths) {
                 *"conflicts": array(any_obj()) => "`{id, node?, now}` of each changed field whose stored values differ from `expect`, with the nested `node` it belongs to, and of each parent field a stored child no longer hangs from.",
                 *"validation": any_obj() => "`{checked, withheld, timedOut, conforms, results}`.",
             })
-            .errors(&[400, 403, 404, 408]);
+            .errors(&[400, 403, 404, 408, 412]);
 
         POST "/$/forms/{ds}/save" => "saveForm", "Save a form's changes"
             .doc("Commits the changes, with those of nested children, as one update with the message, when the stored values of every changed field are still those `expect` names and every stored child still hangs from its parent, compared under the writer lock. Otherwise it answers `409` with code `form-conflict` and the fields with their stored values `now` and nested `node`. The write guard runs as for any write. A save of a form opened on `main` while the `forms` setting sends saves to a branch creates the caller's session branch from `main`'s head when it does not exist.")
+            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.")
             .json_inline_body(true, "The changes.", change)
             .ok_inline("The commit receipt.", obj_schema! {
                 *"committed": boolean(),
@@ -895,6 +900,6 @@ pub(super) fn forms(p: &mut Paths) {
                 "datasetId": string(),
                 "validation": any_obj(),
             })
-            .errors(&[400, 403, 404, 408, 409, 422, 507]);
+            .errors(&[400, 403, 404, 408, 409, 412, 422, 507]);
     }}
 }

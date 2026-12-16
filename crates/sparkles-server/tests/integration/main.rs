@@ -96,4 +96,5 @@ mod mcp_bridge_pipes;
 mod mcp_scratch_expiry_serve;
 #[cfg(feature = "mcp")]
 mod mcp_stdio;
+mod reviewed_requests;
 mod rust_client;

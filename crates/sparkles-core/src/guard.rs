@@ -143,6 +143,8 @@ pub struct WriteOptions {
     pub cancellation: Option<crate::task::Cancellation>,
     /// results carried in a summary (the guard's default if `None`)
     pub report_limit: Option<usize>,
+    /// Optional SHACL nodes to check in full on a dry run's candidate.
+    pub preview_focus: Option<Arc<[oxrdf::Term]>>,
     /// the message recorded with the commit (see
     /// [`annotations::validate_message`](crate::annotations::validate_message))
     pub message: Option<Arc<str>>,
@@ -493,6 +495,9 @@ pub struct ValidationSummary {
     /// alone; the counts are those of the whole state)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_nodes: Option<u64>,
+    /// An independent complete report for the requested dry-run nodes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused: Option<Box<serde_json::Value>>,
     /// why the write, or some shape, was validated in full instead of incrementally
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
@@ -524,6 +529,7 @@ impl ValidationSummary {
             shapes_error: None,
             introduced: None,
             focus_nodes: None,
+            focused: None,
             fallback: None,
             report_turtle: None,
             guards: Vec::new(),

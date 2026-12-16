@@ -762,6 +762,7 @@ pub(super) fn queries(p: &mut Paths) {
             .see("stored-queries")
             .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
             .q_int("version", "Run an older version.")
+            .hdr_str("Sparkles-Query-Digest", "Run only the saved read with this digest. A mismatch or an update returns 412.")
             .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         let ver_hdr = hdr("The version run.", int());
         if m == POST {

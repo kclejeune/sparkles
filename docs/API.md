@@ -4031,11 +4031,22 @@ form body, or with the header `Sparkles-Dry-Run: true`. `dryRun` with no value m
 never turns a preview into a write.
 
 `POST /{ds}/update` also accepts `application/vnd.sparkles.update-preview+json`.
-The body contains exactly one member, `previewUpdate`, a nonblank JSON string with
-the full SPARQL Update and its prologue. This representation requires a dry run
-before the update is parsed or executed. It requires no dry-run flag and rejects
+The body requires `previewUpdate`, a nonblank JSON string with the full SPARQL
+Update and its prologue. The optional `graph` and `focus` members narrow the review.
+This representation requires a dry run before the update is parsed or executed. It requires no dry-run flag and rejects
 false or invalid explicit flags. The URI can select a `branch` and a `changes` limit.
 It must omit the operation selectors `update`, `query` and `previewUpdate`.
+
+Both preview and Apply accept `graph` as `default` or one named graph IRI. Send
+the same graph with both requests. The writer refuses changes outside that graph.
+Scoped updates require unrestricted graph access.
+
+A preview can also include `"focus":["<urn:person:17>"]`. Each of up to 1,000
+entries uses the SHACL `target` syntax. When the SHACL guard checks the candidate,
+`validation.focused` reports the requested `nodes`, `conforms` and `results` for
+those nodes. This additional check uses the guard's shapes and data selection.
+The ordinary validation counts and commit decision still cover the whole write.
+An absent focused report supplies no evidence about a particular node.
 
 An older Sparkles handler on the named update route would find no update text
 in this request and answer `400` with `missing 'update' parameter` on an admitted
@@ -4406,7 +4417,11 @@ history headers, and the caller's graph view. When the request names no format a
 `Accept` is missing or `*/*`, the definition's `results` decides. The response carries
 `Sparkles-Query-Version` and `Sparkles-Query-Digest` from the definition that ran.
 The digest distinguishes definitions when deleting and recreating a query reuses a
-version number. A value that does not fit its type, a missing required value
+version number. Sending that digest as a single `Sparkles-Query-Digest` request
+header restricts the run to that read. A different digest, a repeated header or a
+stored update returns `412` before execution. The workbench also sends `at=head`
+for live saved reads because writes reject every explicit `at` selector.
+A value that does not fit its type, a missing required value
 and an unknown parameter are `400`. An unknown query is `404`.
 
 **Running a stored update.** A stored update runs only with `POST`, and a `GET` of one
@@ -11155,19 +11170,28 @@ cover its target selection and work, not all SHACL heap use or cold index decodi
   `rdfs:label` and similar labels in the data, and then to its prefixed name.
 * **`nested=true`** also answers the blank-node children of the resource, as
   [Nested children](#nested-children) describes.
+* **`graph`** selects the stored `default` graph or one named graph IRI. The selection
+  covers types, field values, nested nodes and list cells. The shape source stays
+  separate. The model echoes the selection in `dataGraph`.
 
 The answer is the model. Its `ETag` and `Sparkles-Commit` headers name the commit read.
+For a scoped form, include the same `graph` in each check and save body and send
+the model's single `ETag` as `If-Match`. The server refuses a missing or malformed
+condition with `400`. It returns `412` if the branch was replaced or its head moved,
+even when the edited fields still match. A conditional request cannot create or
+switch to a session branch. Unscoped forms may also send the precondition.
 
 ```ts
 type FormModel = {
   formFormat: 1;
+  dataGraph?: string;               // explicit graph selection
   focus: string | null;
   types: string[];                  // the focus node's rdf:type values
   commit: number;                   // the commit read
   branch: string;
   editable: boolean;                // whether the caller may save this form
   shapes: {
-    source: "guard" | "graphs" | "drafted";
+    source: "guard" | "graphs" | "drafted" | "skos";
     nodeShapes: string[];           // the node shapes that target the focus
     missing?: string;               // why there are no shapes
     unknownHints: string[];         // DASH editors and viewers the server does not know
@@ -11284,7 +11308,8 @@ type FormChangeBody = {
   focus?: string;                   // the IRI of the resource
   class?: string;                   // or the class of a new instance, instead of focus
   branch?: string;                  // the branch the form was opened on, main by default
-  shapes?: "guard" | "graphs" | "drafted";
+  graph?: string;                   // the model's dataGraph, with If-Match
+  shapes?: "guard" | "graphs" | "drafted" | "skos";
   changes: FieldChange[];
   expect: { [field: string]: Term[] };  // the values the form loaded, for every changed field
   nested?: NodeChange[];            // changes to nested children, committed with changes
@@ -11328,8 +11353,9 @@ and edit a child.
 A list change replaces the field's stored lists with a new list of `list`'s members, which
 are IRIs or literals, at most 200. An empty `list` writes `rdf:nil`. For a list field,
 `expect` holds the loaded members in order, so an edit of one cell in place conflicts. A change to a
-read-only field is a `403`. A change of more than 1,000 terms is a `400`. A removed value is
-deleted from every graph that holds it, and an added value goes to the model's `graph`.
+read-only field is a `403`. A change of more than 1,000 terms is a `400`. A scoped change reads
+and edits only the selected graph. Without a scope, a removed value is deleted from
+every graph that holds it and an added value goes to the model's `graph`.
 `expect` must name every changed field. It may be empty for a field that had no values.
 A change of nested children counts their terms and the quads it removes with them toward
 the same limits.
@@ -11382,8 +11408,8 @@ code `form-conflict` and the fields in `fields`. The Node.js and JVM bindings do
 `save` compares `expect` with the stored values of the changed fields while it holds the
 writer lock, and checks that every stored child still hangs from its parent. When one
 differs, it answers `409` with code `form-conflict` and the current values, with the
-nested `node` of a child's field, and writes nothing. When the quads under a removed child
-changed meanwhile, the save plans again on the new head. When the values are the same but another commit moved one of
+nested `node` of a child's field, and writes nothing. With `If-Match`, a different branch or head returns `412` before field
+comparison. Without it, when the quads under a removed child changed meanwhile, the save plans again on the new head. When the values are the same but another commit moved one of
 them to another graph while the save waited, the save plans its update again on the new
 head, up to three times.
 

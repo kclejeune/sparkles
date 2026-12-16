@@ -88,8 +88,10 @@ write, so it is refused instead of read as false. The header takes the same valu
 
 On `POST /{ds}/update`, the request media type
 `application/vnd.sparkles.update-preview+json` requires a dry run. Its body is a JSON
-object whose only member is `previewUpdate`, a nonblank string containing the whole
-SPARQL Update, including its prologue. The URI carries controls such as `branch` and
+object with a required `previewUpdate` string containing the whole nonblank SPARQL
+Update, including its prologue. The optional `graph` limits writes to one stored graph
+in both preview and Apply. The preview's optional `focus` array requests a separate
+SHACL report on the candidate for those nodes. The URI carries controls such as `branch` and
 `changes`. It must omit the operation selectors `update`, `query` and `previewUpdate`.
 The server rejects duplicate or unknown members and any false or invalid explicit
 dry-run flag. It requires dry-run write options before parsing and executing the
@@ -827,7 +829,10 @@ renumbering, so schema edits are checked in both previews and actual bulk commit
 
 The [conditional Apply request](../API.md#reviewed-updates-and-uploads) on
 `POST /{ds}/update` carries the reviewed update and owner UUID in a closed JSON
-object. The preview-only representation advertises it in `Accept-Post`. Apply
+object. The optional graph restriction applies to the preview and the write.
+A preview can validate a selected focus against the SHACL guard before rollback,
+without changing the overall guard decision.
+The preview-only representation advertises Apply in `Accept-Post`. Apply
 requires one canonical branch tag for the preview's head and refuses dry-run
 controls. Raw, form and stored updates keep their existing behavior.
 

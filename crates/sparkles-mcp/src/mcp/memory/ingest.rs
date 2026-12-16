@@ -1573,6 +1573,7 @@ impl Tools<'_> {
             precondition,
             no_wait: false,
             preview_as_new_branch: false,
+            preview_focus: None,
             before_publish: None,
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {

@@ -285,6 +285,7 @@ fn subtree_at(
     let mut done = BTreeSet::new();
     let mut work: VecDeque<Term> = roots.iter().cloned().collect();
     let everything = Reader {
+        scope: None,
         snap: raw.clone(),
         access: None,
         bound: None,
@@ -1093,6 +1094,7 @@ pub(super) struct Guard {
     edges: Vec<Quad>,
     subtree: BTreeSet<String>,
     write: Option<Arc<GraphAccess>>,
+    scope: Option<String>,
     policy: String,
     /// the root's target graph as planned
     target: Option<String>,
@@ -1145,6 +1147,7 @@ impl Guard {
             edges: plan.edges.clone(),
             subtree: plan.subtree.clone(),
             write: built.write_access.clone(),
+            scope: built.scope.clone(),
             policy: built.target_policy.clone(),
             target: built.target.clone(),
         })
@@ -1161,6 +1164,7 @@ impl Guard {
         limits: &Limits,
     ) -> Result<(Vec<FieldConflict>, bool)> {
         let mut read = Reader::new(snap, access)?;
+        read.select(self.scope.as_deref());
         read.limits = limits.clone();
         // a new instance's IRI must still describe nothing when the write starts
         if self.new_instance && describes(&read, &self.focus)? {

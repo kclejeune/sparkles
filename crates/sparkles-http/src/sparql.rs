@@ -830,10 +830,48 @@ pub(super) async fn update_endpoint(
     let mut params = Params::from_query(&uri);
     let ct = content_type(&headers);
     let mut reviewed = None;
+    #[cfg(feature = "shacl")]
+    let mut focus = None;
+    let mut graph = None;
     let update = match ct.as_str() {
-        UPDATE_PREVIEW => preview_update(&params, &body)?,
+        UPDATE_PREVIEW => {
+            let preview = preview_update(&params, &body)?;
+            graph = preview.graph;
+            let nodes = preview.focus;
+            if !nodes.is_empty() {
+                #[cfg(not(feature = "shacl"))]
+                return Err(err(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "focused previews require SHACL",
+                ));
+                #[cfg(feature = "shacl")]
+                {
+                    use sparkles_runtime::auth::{Endpoint, on_branch};
+                    let target = on_branch(&ds.name, &ds.branch_name());
+                    if !p.can_at(&target, Endpoint::Shacl, Level::Read)
+                        || p.view(&target, Endpoint::Shacl).is_some()
+                        || p.view(&target, Endpoint::Update).is_some()
+                    {
+                        return Err(err(
+                            StatusCode::FORBIDDEN,
+                            "focused previews need full SHACL and update access",
+                        ));
+                    }
+                    let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
+                    focus = Some(
+                        nodes
+                            .iter()
+                            .map(|n| super::shacl::shacl_target(n, &prefixes))
+                            .collect::<ApiResult<Vec<_>>>()?
+                            .into(),
+                    );
+                }
+            }
+            preview.update
+        }
         UPDATE_APPLY => {
-            let (update, head) = apply_update(&params, &headers, &body)?;
+            let (update, head, selected) = apply_update(&params, &headers, &body)?;
+            graph = selected;
             reviewed = Some((ds.clone(), head));
             update
         }
@@ -856,6 +894,42 @@ pub(super) async fn update_endpoint(
     let mut reviewed_source = None;
     let mut response =
         execute_update_with_mode(st, ds, p, params, headers, update, dry_run, |opts| {
+            #[cfg(feature = "shacl")]
+            {
+                opts.write.preview_focus = focus;
+            }
+            if let Some(graph) = graph {
+                use sparkles::access::{GraphAccess, GraphRule, Graphs};
+                // The overlay needs whole-graph access. Never replace a grant
+                // with a broader rule. A literal '*' in an IRI is not a glob.
+                if opts.write.graphs.is_some() {
+                    return Err(err(
+                        StatusCode::FORBIDDEN,
+                        "a scoped fix requires unrestricted access",
+                    ));
+                }
+                let mut rule = GraphRule::default();
+                if graph == "default" {
+                    rule.default_graph = true;
+                } else {
+                    if oxrdf::NamedNode::new(graph.as_str()).is_err()
+                        || matches!(
+                            graph.as_str(),
+                            "urn:x-arq:DefaultGraph" | "urn:x-arq:UnionGraph" | INFERRED_GRAPH
+                        )
+                    {
+                        return Err(err(
+                            StatusCode::BAD_REQUEST,
+                            "a fix needs one stored data graph",
+                        ));
+                    }
+                    rule.iris.push(graph);
+                }
+                opts.write.graphs = Some(Arc::new(GraphAccess::graphs(
+                    Graphs::All,
+                    Graphs::Only(rule),
+                )));
+            }
             if let Some((ds, head)) = reviewed {
                 head.require(&mut opts.write);
                 reviewed_source = branches::reviewed_write(&ds, &mut opts.write);
@@ -876,14 +950,14 @@ pub(super) async fn update_endpoint(
     Ok(response)
 }
 
-struct ReviewedHead {
-    owner: uuid::Uuid,
-    branch: uuid::Uuid,
-    seq: u64,
+pub(super) struct ReviewedHead {
+    pub(super) owner: uuid::Uuid,
+    pub(super) branch: uuid::Uuid,
+    pub(super) seq: u64,
 }
 
 impl ReviewedHead {
-    fn require(self, opts: &mut sparkles::guard::WriteOptions) {
+    pub(super) fn require(self, opts: &mut sparkles::guard::WriteOptions) {
         let prior = opts.precondition.take();
         opts.precondition = Some(sparkles::guard::Precondition::new(move |base| {
             if let Some(check) = &prior {
@@ -902,7 +976,7 @@ impl ReviewedHead {
 
 /// Apply admits one concrete branch tag. The general HTTP list parser also
 /// accepts wildcards and ignores malformed entries.
-fn reviewed_tag(headers: &HeaderMap) -> Option<(uuid::Uuid, u64)> {
+pub(super) fn reviewed_tag(headers: &HeaderMap) -> Option<(uuid::Uuid, u64)> {
     let mut values = headers.get_all(header::IF_MATCH).into_iter();
     let tag = values.next()?.to_str().ok()?;
     if values.next().is_some() || headers.contains_key(header::IF_NONE_MATCH) {
@@ -921,7 +995,7 @@ fn apply_update(
     params: &Params,
     headers: &HeaderMap,
     body: &[u8],
-) -> ApiResult<(String, ReviewedHead)> {
+) -> ApiResult<(String, ReviewedHead, Option<String>)> {
     if [
         "update",
         "query",
@@ -952,6 +1026,8 @@ fn apply_update(
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Apply {
         apply_update: String,
+        #[serde(default, deserialize_with = "explicit_graph")]
+        graph: Option<String>,
         dataset_id: String,
     }
     if !body.trim_ascii_start().starts_with(b"{") {
@@ -977,10 +1053,30 @@ fn apply_update(
                 "expected a canonical datasetId UUID",
             )
         })?;
-    Ok((apply.apply_update, ReviewedHead { owner, branch, seq }))
+    Ok((
+        apply.apply_update,
+        ReviewedHead { owner, branch, seq },
+        apply.graph,
+    ))
 }
 
-fn preview_update(params: &Params, body: &[u8]) -> ApiResult<String> {
+// An explicit null must not silently remove the graph restriction.
+fn explicit_graph<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(d).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatePreview {
+    #[serde(rename = "previewUpdate")]
+    update: String,
+    #[serde(default, deserialize_with = "explicit_graph")]
+    graph: Option<String>,
+    #[serde(default)]
+    focus: Vec<String>,
+}
+
+fn preview_update(params: &Params, body: &[u8]) -> ApiResult<UpdatePreview> {
     if ["update", "query", "previewUpdate"]
         .iter()
         .any(|key| params.has(key))
@@ -990,12 +1086,6 @@ fn preview_update(params: &Params, body: &[u8]) -> ApiResult<String> {
             "update previews cannot have a query-string operation selector",
         ));
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Preview {
-        #[serde(rename = "previewUpdate")]
-        update: String,
-    }
     // Serde also accepts positional fields for a struct. This representation is an object.
     if !body.trim_ascii_start().starts_with(b"{") {
         return Err(err(
@@ -1003,7 +1093,7 @@ fn preview_update(params: &Params, body: &[u8]) -> ApiResult<String> {
             "expected an update preview object",
         ));
     }
-    let preview: Preview = serde_json::from_slice(body).map_err(|e| {
+    let preview: UpdatePreview = serde_json::from_slice(body).map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
             format!("invalid update preview: {e}"),
@@ -1015,7 +1105,10 @@ fn preview_update(params: &Params, body: &[u8]) -> ApiResult<String> {
             "'previewUpdate' must not be empty",
         ));
     }
-    Ok(preview.update)
+    if preview.focus.len() > super::shacl::MAX_FOCUS_NODES {
+        return Err(err(StatusCode::BAD_REQUEST, "too many preview focus nodes"));
+    }
+    Ok(preview)
 }
 
 /// Run SPARQL Update `update` on `ds` for `p` as `/{ds}/update` does: the server's

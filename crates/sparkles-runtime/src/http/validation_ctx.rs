@@ -66,6 +66,7 @@ pub fn write_options_with_dry_run(
         precondition: None,
         no_wait: false,
         preview_as_new_branch: false,
+        preview_focus: None,
         before_publish: None,
         graphs: None,
         dry_run: dry_run_ctx::parse_with_mode(st, params, headers, dry_run)?,

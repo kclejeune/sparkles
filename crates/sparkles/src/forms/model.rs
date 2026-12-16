@@ -346,16 +346,37 @@ pub enum FormSaved {
 #[derive(Clone)]
 pub struct Forms {
     pub(crate) ds: Dataset,
+    graph: Option<String>,
 }
 
 impl Dataset {
     /// Editing forms generated from SHACL shapes.
     pub fn forms(&self) -> Forms {
-        Forms { ds: self.clone() }
+        Forms {
+            ds: self.clone(),
+            graph: None,
+        }
     }
 }
 
 impl Forms {
+    /// Limit data reads and edits, including nested values and list cells, to
+    /// the stored default graph (`default`) or one named graph. Shape sources
+    /// and the dataset's write guard keep their own graph selections.
+    pub fn in_graph(mut self, graph: &str) -> Result<Self> {
+        if graph != "default" {
+            NamedNode::new(graph).map_err(|_| Error::invalid("graph must be default or an IRI"))?;
+            if matches!(
+                graph,
+                INFERRED | "urn:x-arq:DefaultGraph" | "urn:x-arq:UnionGraph"
+            ) {
+                return Err(Error::invalid("a form needs one stored data graph"));
+            }
+        }
+        self.graph = Some(graph.to_owned());
+        Ok(self)
+    }
+
     /// The form model of a resource at `req.at` (the head when `None`), read under the
     /// view, deadline and cancellation of `opts`.
     pub fn model(&self, req: &FormRequest, opts: &QueryOptions) -> Result<FormModel> {
@@ -416,6 +437,9 @@ impl Forms {
         let opts = &controlled;
         let store = self.ds.store();
         let head = store.snapshot();
+        if let Some(check) = &opts.write.precondition {
+            check.check(&head)?;
+        }
         let mut built = self.build_for(&head, change, opts)?;
         let dry = DryRun {
             changes: 1000,
@@ -426,11 +450,15 @@ impl Forms {
         };
         let mut wopts = opts.write.clone();
         wopts.message = change.message.clone().map(Arc::from);
-        wopts.precondition = None;
+        // Ordinary dry runs report a failed precondition in the preview.
+        // A form check must refuse before returning a different model's fields.
         wopts.deadline = wopts.deadline.into_iter().chain(opts.deadline).min();
         // a dry run from the start: however the check ends, the terms it added go again
         wopts.dry_run = Some(dry.clone());
         let mut txn = store.try_write_with(CommitKind::Update, wopts)?;
+        if let Some(check) = &opts.write.precondition {
+            check.check(txn.base())?;
+        }
         // the change is planned on the state the transaction starts from
         if txn.base().commit != built.commit {
             let base = txn.base().clone();
@@ -514,6 +542,9 @@ impl Forms {
         let limits = Limits::of(opts);
         let mut head = store.snapshot();
         for _ in 0..SAVE_ROUNDS {
+            if let Some(check) = &opts.write.precondition {
+                check.check(&head)?;
+            }
             let built = self.build_for(&head, change, opts)?;
             let plan = built.plan(change, false)?;
             // a nested node the form edits no longer hangs from its parent
@@ -537,7 +568,11 @@ impl Forms {
             let mut wopts = opts.write.clone();
             wopts.message = change.message.clone().map(Arc::from);
             wopts.dry_run = None;
+            let prior = wopts.precondition.take();
             wopts.precondition = Some(Precondition::new(move |head: &Snapshot| {
+                if let Some(prior) = &prior {
+                    prior.check(head)?;
+                }
                 let (c, stale) = check(&Arc::new(head.clone()))?;
                 if !c.is_empty() {
                     *sink.lock() = c;
@@ -637,6 +672,13 @@ impl Forms {
         let write_access = write.map(|a| a.bound(snap));
         let mut read = Reader::new(snap, access.as_deref())?;
         read.limits = limits.clone();
+        read.select(self.graph.as_deref());
+        if let Some(g) = self.graph.as_deref() {
+            let name = (g != "default").then(|| Term::NamedNode(NamedNode::new_unchecked(g)));
+            if !read.readable(name.as_ref()) {
+                return Err(Error::NotFound("no such form graph".into()));
+            }
+        }
         let types: Vec<String> = if let Some(c) = &new_class {
             vec![c.as_str().to_string()]
         } else {
@@ -656,6 +698,22 @@ impl Forms {
         // shapes graphs are read under the view, without the triples it hides
         let (shapes, mut vopts, missing) =
             self.shapes(read.snap(), settings, &types, &access, opts)?;
+        if let Some(g) = self.graph.as_deref() {
+            if vopts.exclude_graphs.iter().any(|excluded| excluded == g) {
+                return Err(Error::invalid(
+                    "a shapes graph cannot be the form data graph",
+                ));
+            }
+            vopts.data_graph = Some(
+                if g == "default" {
+                    "urn:x-arq:DefaultGraph"
+                } else {
+                    g
+                }
+                .into(),
+            );
+            vopts.extra_graphs.clear();
+        }
         vopts.cancel = opts.cancel.clone();
         vopts.cancellation = opts.cancellation.clone();
         vopts.deadline = deadline(opts);
@@ -702,14 +760,16 @@ impl Forms {
         } else {
             form_layout(&shapes, &node_shapes)
         };
-        let target = target_graph(&read, &focus, &settings.target_graph)?;
-        limits.lexical(&settings.target_graph)?;
-        let target_policy = settings.target_graph.clone();
+        let policy = self.graph.as_ref().unwrap_or(&settings.target_graph);
+        let target = target_graph(&read, &focus, policy)?;
+        limits.lexical(policy)?;
+        let target_policy = policy.clone();
         let mut prefixes = crate::io::standard_prefixes();
         prefixes.extend(self.ds.store().prefixes());
         let (read_snap, masked) = (read.snap().clone(), read.masked);
         drop(read);
         Ok(Built {
+            scope: self.graph.clone(),
             raw: snap.clone(),
             focus,
             new_class,
@@ -795,9 +855,19 @@ impl Forms {
                     dataset: self.ds.name().unwrap_or("dataset").to_string(),
                     ..Default::default()
                 };
+                if let Some(g) = &self.graph {
+                    d.schema.graph =
+                        crate::schema::GraphSelection::parse(g).map_err(Error::invalid)?;
+                }
                 d.schema.deadline = deadline(opts);
                 d.schema.graphs = access.clone();
-                let draft = crate::schema::draft::draft_shapes(snap, &d).map_err(schema_error)?;
+                // A scoped form always uses the stored default graph. The
+                // snapshot clone shares its indexes with the original view.
+                let mut data = snap.clone();
+                if self.graph.as_deref() == Some("default") && snap.union_default_graph {
+                    Arc::make_mut(&mut data).union_default_graph = false;
+                }
+                let draft = crate::schema::draft::draft_shapes(&data, &d).map_err(schema_error)?;
                 let shapes = Shapes::parse(&draft.shacl, crate::io::RdfFormat::Turtle, None)
                     .map_err(crate::handles::from_anyhow)?;
                 vopts.exclude_graphs.push(INFERRED.into());
@@ -848,6 +918,7 @@ fn target_graph(read: &Reader<'_>, focus: &Term, policy: &str) -> Result<Option<
 
 /// The fields of a resource and what they were built from.
 struct Built {
+    scope: Option<String>,
     focus: Term,
     /// a new instance of this class: `focus` is the IRI minted for it
     new_class: Option<NamedNode>,
@@ -901,13 +972,16 @@ fn known_hint(n: &NamedNode) -> bool {
 
 impl Built {
     fn read(&self) -> Result<Reader<'_>> {
-        Ok(Reader {
+        let mut read = Reader {
+            scope: None,
             snap: self.snap.clone(),
             access: self.access.as_deref(),
             bound: None,
             masked: self.masked,
             limits: self.limits.clone(),
-        })
+        };
+        read.select(self.scope.as_deref());
+        Ok(read)
     }
 
     fn shape_name(&self, t: &Term) -> String {
@@ -1536,6 +1610,9 @@ fn value_constraints_json(
 /// Reads of one state under a view: the quads of the graphs the view reads, without the
 /// triples its protections hide and without materialized inferences.
 struct Reader<'a> {
+    // Re-resolved on each snapshot, including under the writer lock. UNDEF
+    // denotes a named graph whose IRI is absent from this dictionary.
+    scope: Option<Id>,
     snap: Arc<Snapshot>,
     access: Option<&'a GraphAccess>,
     bound: Option<Arc<GraphAccess>>,
@@ -1557,6 +1634,7 @@ impl<'a> Reader<'a> {
                 };
                 let masked = masked_snap.has_mask();
                 Ok(Reader {
+                    scope: None,
                     snap: masked_snap,
                     access,
                     bound,
@@ -1565,6 +1643,7 @@ impl<'a> Reader<'a> {
                 })
             }
             None => Ok(Reader {
+                scope: None,
                 snap: snap.clone(),
                 access,
                 bound: None,
@@ -1572,6 +1651,13 @@ impl<'a> Reader<'a> {
                 limits: Limits::default(),
             }),
         }
+    }
+
+    fn select(&mut self, graph: Option<&str>) {
+        self.scope = graph.map(|g| match g {
+            "default" => Id::DEFAULT_GRAPH,
+            iri => self.snap.lookup_iri(iri).unwrap_or(Id::UNDEF),
+        });
     }
 
     fn snap(&self) -> &Arc<Snapshot> {
@@ -1620,17 +1706,20 @@ impl<'a> Reader<'a> {
         let mut out = Vec::new();
         self.snap.scan(perm, prefix, |c| {
             self.limits.check()?;
+            let mut collect = |q: [Id; 4]| -> Result<()> {
+                self.limits.unit()?;
+                if self.scope.is_none_or(|g| g == q[3]) {
+                    out.push(q);
+                }
+                Ok(())
+            };
             match c {
                 Chunk::Block(b, s, e) => {
                     for i in s..e {
-                        self.limits.unit()?;
-                        out.push(perm.to_quad(&b.key(i)));
+                        collect(perm.to_quad(&b.key(i)))?;
                     }
                 }
-                Chunk::Row(k) => {
-                    self.limits.unit()?;
-                    out.push(perm.to_quad(&k));
-                }
+                Chunk::Row(k) => collect(perm.to_quad(&k))?,
             }
             Ok(out.len() < limit)
         })?;

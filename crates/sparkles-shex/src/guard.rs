@@ -1233,6 +1233,7 @@ impl ShexEngine {
             results,
             shapes_error: None,
             introduced: introduced_n,
+            focused: None,
             focus_nodes: None,
             fallback: None,
             report_turtle: None,
