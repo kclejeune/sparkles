@@ -3312,6 +3312,7 @@ async fn the_outbound_policy_refuses_a_fetch_and_nothing_changes() {
 /// miss, and is refused when strict (roadmap item 1271).
 #[tokio::test]
 async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() {
+    // A transitive property is not simple and cannot be counted in OWL 2 DL.
     let s = server_of(
         r#"@prefix : <http://ex.org/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -3319,7 +3320,8 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
 :o a owl:Ontology .
 :A a owl:Class . :B a owl:Class . :X a owl:Class . :Y a owl:Class .
 :r a owl:ObjectProperty , owl:TransitiveProperty .
-:A rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B [ a owl:Restriction ; owl:onProperty :r ; owl:hasSelf true ] ) ] .
+:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:onClass :B ;
+    owl:maxQualifiedCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> ] .
 :X rdfs:subClassOf :Y .
 :k a owl:NamedIndividual , :A .
 "#,
@@ -3335,6 +3337,7 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     assert_eq!(j["complete"], false, "{j}");
     assert_eq!(j["completeForTaken"], true, "{j}");
     assert_eq!(j["partial"], false, "{j}");
+    assert_eq!(j["excludedCount"], 1, "{j}");
     assert_eq!(j["incomplete"], json!(["http://ex.org/A"]), "{j}");
     assert_eq!(j["consistency"], "consistent", "{j}");
     let r = post(
@@ -3347,7 +3350,10 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
     let j = r.json();
     assert_eq!(j["code"], "classification-incomplete", "{j}");
     assert!(
-        j["error"].as_str().unwrap().contains("ObjectUnionOf"),
+        j["error"]
+            .as_str()
+            .unwrap()
+            .contains("ObjectMaxCardinality"),
         "{j}"
     );
     // strict as a query parameter refuses a terminology-only run that leaves assertions unread

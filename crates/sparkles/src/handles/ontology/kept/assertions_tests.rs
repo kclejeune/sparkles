@@ -2629,11 +2629,36 @@ fn kept_assertions_horn_individuals_keys_universal_data_and_eager_parity() {
     };
     let d0 = check_parity(&ds_dl, &eager_req, "counting eager cold");
     assert!(d0.retained());
+    // The bounds certificate projects the input onto a complete named answer.
+    // Its contexts belong to that snapshot and cannot take edits to the original axioms.
+    assert!(
+        d0.classification.stats.bounds_certified,
+        "{:?}",
+        d0.classification.stats
+    );
+    let leaf = Class::new("http://ex.org/Leaf");
+    assert!(d0.classification.taxonomy.node_of(&leaf).is_none());
     ds_dl
         .update("PREFIX : <http://ex.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { :Leaf a owl:Class ; rdfs:subClassOf :K . }")
         .unwrap();
     let d1 = check_parity(&ds_dl, &eager_req, "counting eager leaf");
-    assert!(d1.classification.stats.incremental);
+    assert!(d1.retained() && !d1.reused);
+    assert!(!d1.classification.stats.incremental);
+    assert!(
+        d1.classification.stats.bounds_certified,
+        "{:?}",
+        d1.classification.stats
+    );
+    assert!(
+        d1.classification
+            .taxonomy
+            .is_subclass(&leaf, &Class::new("http://ex.org/L"))
+    );
+    assert!(
+        d1.classification
+            .taxonomy
+            .is_unsatisfiable(&Class::new("http://ex.org/A"))
+    );
 }
 
 #[test]

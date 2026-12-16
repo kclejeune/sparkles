@@ -1046,16 +1046,16 @@ ClassAssertion(:K :a)
 )
 ";
 
-/// An ontology with a self restriction on a transitive property inside a union, which
-/// OWL 2 DL does not allow and the classifier leaves out, leaving `:K` and `:S` incomplete.
+/// OWL 2 DL requires a simple property in a maximum cardinality restriction.
+/// The excluded restriction on `:S` also affects `:K` through the existential.
 const INCOMPLETE_TRANSITIVE: &str = "Prefix(:=<http://example.org/irl#>)
 Ontology(<http://example.org/irl#inc>
-Declaration(Class(:K)) Declaration(Class(:S)) Declaration(Class(:D1)) Declaration(Class(:D2)) Declaration(Class(:Ans))
+Declaration(Class(:K)) Declaration(Class(:S)) Declaration(Class(:D1))
 Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s)) Declaration(ObjectProperty(:t)) Declaration(NamedIndividual(:a))
 SubObjectPropertyOf(:r :s)
 TransitiveObjectProperty(:t)
 SubClassOf(:K ObjectSomeValuesFrom(:r :S))
-SubClassOf(:S ObjectUnionOf(:D1 ObjectHasSelf(:t)))
+SubClassOf(:S ObjectMaxCardinality(1 :t :D1))
 ClassAssertion(:K :a)
 )
 ";
@@ -1081,6 +1081,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     assert_eq!(j["complete"], false, "{j}");
     assert_eq!(j["completeForTaken"], true, "{j}");
     assert_eq!(j["partial"], false, "{j}");
+    assert_eq!(j["excludedCount"], 1, "{j}");
     assert_eq!(j["consistency"], "consistent", "{j}");
     assert_eq!(
         j["incomplete"],
@@ -1127,7 +1128,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     assert!(out(&o).is_empty(), "{}", out(&o));
     let e = err(&o);
     assert!(e.contains("would not be complete"), "{e}");
-    assert!(e.contains("ObjectUnionOf"), "{e}");
+    assert!(e.contains("ObjectMaxCardinality"), "{e}");
     assert!(e.contains("OWL 2 Profiles"), "{e}");
     // ROBOT's reason with --strict true fails as ROBOT does, and writes nothing
     let o = sparkles(
@@ -1153,25 +1154,11 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     assert!(err(&o).contains("--strict true refuses"), "{}", err(&o));
     std::fs::remove_file(dir.join("out.ofn")).unwrap();
     // HermiT and JFact are strict by default, and --strict false answers as before.
-    // `reduce` classifies ROBOT's subset of the subclass axioms and the property
-    // characteristics, which in irl1 the classifier takes whole, so its input holds a
-    // maximum on a transitive property, which OWL 2 DL does not allow and the classifier
-    // leaves out.
-    std::fs::write(
-        dir.join("count.ofn"),
-        "Prefix(:=<http://example.org/c#>)
-Ontology(<http://example.org/c>
-Declaration(Class(:A)) Declaration(Class(:B)) Declaration(ObjectProperty(:r))
-TransitiveObjectProperty(:r)
-SubClassOf(:A ObjectMaxCardinality(2 :r :B))
-)
-",
-    )
-    .unwrap();
-    for (cmd, r, input) in [
-        ("reason", "hermit", "irl1.ofn"),
-        ("reduce", "JFact", "count.ofn"),
-        ("materialize", "hermit", "irl1.ofn"),
+    // The same restriction must survive the subclass and property selection in reduce.
+    for (cmd, r) in [
+        ("reason", "hermit"),
+        ("reduce", "JFact"),
+        ("materialize", "hermit"),
     ] {
         let o = sparkles(
             dir,
@@ -1179,7 +1166,7 @@ SubClassOf(:A ObjectMaxCardinality(2 :r :B))
                 "ontology",
                 cmd,
                 "--input",
-                input,
+                "irl1.ofn",
                 "--reasoner",
                 r,
                 "--output",
@@ -1199,7 +1186,7 @@ SubClassOf(:A ObjectMaxCardinality(2 :r :B))
                 "ontology",
                 cmd,
                 "--input",
-                input,
+                "irl1.ofn",
                 "--reasoner",
                 r,
                 "--strict",
