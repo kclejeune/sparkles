@@ -363,7 +363,9 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                         .update_version(&name, Some(s.version.version), &given, &qopts)?;
                 writeln!(
                     out,
-                    "inserted {}, deleted {}{}",
+                    "{} @ {} · inserted {}, deleted {}{}",
+                    loc.display(),
+                    sparkles::branch::MAIN,
                     stats.inserted,
                     stats.deleted,
                     stats

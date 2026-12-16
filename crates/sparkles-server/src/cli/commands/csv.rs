@@ -106,15 +106,32 @@ impl CsvArgs {
         self.mapping.is_some() || self.template.is_some() || self.key.is_some()
     }
 
-    /// The mapping engine's kind of `--mapping`, when it holds R2RML, RML or YARRRML.
-    pub fn engine_kind(&self) -> Result<Option<MappingKind>> {
-        let Some(m) = &self.mapping else {
-            return Ok(None);
-        };
-        Ok(match file_kind(m, self.mapping_kind.as_deref())? {
-            k @ (MappingKind::Rml | MappingKind::Yarrrml) => Some(k),
-            _ => None,
-        })
+    /// Validate the same mapping options before either loading or converting a table.
+    /// Return the engine kind for mappings handled outside the CSVW path.
+    fn validate_mapping(&self) -> Result<Option<MappingKind>> {
+        let kind = self
+            .mapping
+            .as_deref()
+            .map(|path| file_kind(path, self.mapping_kind.as_deref()))
+            .transpose()?;
+        if self.lookup && self.template.is_none() && kind != Some(MappingKind::Template) {
+            bail!("--lookup requires a CONSTRUCT template");
+        }
+        if self.template.is_some() && kind == Some(MappingKind::Template) {
+            bail!("supply the CONSTRUCT template with either --template or --mapping");
+        }
+        if matches!(kind, Some(MappingKind::Rml | MappingKind::Yarrrml)) {
+            if self.template.is_some() || self.key.is_some() {
+                bail!("--template and --key do not apply to an R2RML, RML or YARRRML mapping");
+            }
+            return Ok(kind);
+        }
+        if !self.source.is_empty() || !self.connection.is_empty() || self.max_json_mb.is_some() {
+            bail!(
+                "--source, --connection and --max-json-mb require an R2RML, RML or YARRRML mapping"
+            );
+        }
+        Ok(None)
     }
 
     /// Whether `--mapping` holds a CONSTRUCT template.
@@ -489,17 +506,8 @@ pub fn prepare(
         converted: Vec::new(),
         _temps: Vec::new(),
     };
-    if args.lookup && args.template.is_none() && !args.mapping_is_template()? {
-        bail!("--lookup requires a CONSTRUCT template");
-    }
-    if args.template.is_some() && args.mapping_is_template()? {
-        bail!("supply the CONSTRUCT template with either --template or --mapping");
-    }
-    if let Some(kind) = args.engine_kind()? {
+    if let Some(kind) = args.validate_mapping()? {
         let mfile = args.mapping.as_ref().expect("an engine mapping");
-        if args.template.is_some() || args.key.is_some() {
-            bail!("--template and --key do not apply to an R2RML, RML or YARRRML mapping");
-        }
         let m = read_mapping(mfile, kind)?;
         let (inputs, rest) = engine_inputs(&m, mfile, files, args)?;
         let (path, stats) = mapping::to_nquads_file(&m, &inputs, &args.run_options(), None)?;
@@ -517,9 +525,6 @@ pub fn prepare(
             out._temps.extend(p._temps);
         }
         return Ok(out);
-    }
-    if !args.source.is_empty() || !args.connection.is_empty() || args.max_json_mb.is_some() {
-        bail!("--source, --connection and --max-json-mb require an R2RML, RML or YARRRML mapping");
     }
     if args.lookup && lookup.is_none() {
         bail!("--lookup reads the target database, so it needs --loc");
@@ -652,7 +657,7 @@ pub fn run(args: CsvCmdArgs) -> Result<()> {
             if graph.is_some() && format != oxrdfio::RdfFormat::NQuads {
                 bail!("--graph needs --format nq");
             }
-            if csv.engine_kind()?.is_some() {
+            if csv.validate_mapping()?.is_some() {
                 bail!("an R2RML, RML or YARRRML mapping runs with `sparkles map run`");
             }
             if csv.lookup {

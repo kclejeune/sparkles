@@ -278,3 +278,32 @@ fn a_catalog_that_cannot_be_read_is_an_error() {
         "{ not json"
     );
 }
+
+#[test]
+fn stored_update_receipt_names_the_database_and_branch() {
+    let dir = setup();
+    let d = dir.path();
+    std::fs::write(
+        d.join("write.json"),
+        r#"{"kind":"update","query":"INSERT DATA { <urn:s> <urn:p> 1 }"}"#,
+    )
+    .unwrap();
+    expect(
+        d,
+        &[
+            "queries",
+            "put",
+            "--loc",
+            "db",
+            "write",
+            "--json",
+            "write.json",
+        ],
+        0,
+    );
+    let run = expect(d, &["queries", "run", "--loc", "db", "write"], 0);
+    assert!(
+        out(&run).starts_with("db @ main · inserted 1, deleted 0"),
+        "{run:?}"
+    );
+}

@@ -914,3 +914,43 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
         expect(&local(&["graphrag", "--loc", "db", "reports"], ""), 0);
     }
 }
+
+#[test]
+fn convert_and_load_reject_the_same_incompatible_mapping_options() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in [
+        &["csv", "convert"][..],
+        &["load", "--loc", "db", "--create"],
+    ] {
+        for (kind, option, value, message) in [
+            (
+                "template",
+                "--template",
+                "second.rq",
+                "either --template or --mapping",
+            ),
+            ("csvw", "--source", "in=source.csv", "require an R2RML"),
+            (
+                "csvw",
+                "--connection",
+                "db=sqlite:local",
+                "require an R2RML",
+            ),
+            ("csvw", "--max-json-mb", "4", "require an R2RML"),
+        ] {
+            let mut args = command.to_vec();
+            args.extend([
+                "--mapping",
+                "first",
+                "--mapping-kind",
+                kind,
+                option,
+                value,
+                "missing.csv",
+            ]);
+            let output = run(dir.path(), None, &args);
+            assert!(expect(&output, 1).contains(message), "{args:?} {output:?}");
+        }
+    }
+    assert!(!dir.path().join("db").exists());
+}
