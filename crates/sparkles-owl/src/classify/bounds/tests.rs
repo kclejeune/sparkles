@@ -7137,3 +7137,93 @@ fn counted_union_mask_coalesces_targets_across_rows_and_words() {
     s.work.set(ROW_WORK);
     assert_eq!(cap.mark_open_targets(&mut mask, &s).unwrap(), None);
 }
+
+#[test]
+fn split_module_starts_only_open_sources_and_retains_every_target() {
+    let a = class("A");
+    let b = class("B");
+    let p = guarded::probe(a.as_str());
+    let top = guarded::probe(crate::vocab::OWL_THING);
+    let axioms = ontology(&format!(
+        "SubClassOf(<{p}> :A)
+         SubClassOf(<{p}> :ProbeOnly)
+         SubClassOf(<{top}> :ThingProbeOnly)
+         SubClassOf(:A ObjectSomeValuesFrom(:r :F))
+         SubClassOf(:F :G)
+         SubClassOf(ObjectSomeValuesFrom(:r :G) :ViaFiller)
+         SubClassOf(:B ObjectSomeValuesFrom(:s :H))
+         ObjectPropertyRange(:s :I)
+         DisjointClasses(:H :I)
+         InverseObjectProperties(:r :inv)
+         SubClassOf(:Inactive :Unused)"
+    ));
+    let declarations = [
+        K::Declaration(Entity::Class(a)),
+        K::Declaration(Entity::Class(b)),
+    ];
+    let rows: Vec<_> = axioms
+        .iter()
+        .map(|a| &a.kind)
+        .chain(&declarations)
+        .collect();
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let session = Session {
+            limits: &limits,
+            admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+            held: 0,
+            peak: Cell::new(0),
+            defer: Cell::new(false),
+        };
+        let run = |n| {
+            let ComponentSatOutcome::Done(sat, true, _) =
+                component_sat_outcome(&session, &rows, 0, n, true, None, &mut 0).unwrap()
+            else {
+                panic!("declined Horn component")
+            };
+            sat
+        };
+        let full = run(0);
+        let subset = run(declarations.len());
+        let dormant = subset.met_class_ex(class("Inactive").as_str()).unwrap();
+        assert!(subset.ctx[dormant as usize].get().is_none());
+        for (source, target) in [
+            (p.as_str(), "ProbeOnly"),
+            (p.as_str(), "ViaFiller"),
+            (top.as_str(), "ThingProbeOnly"),
+            ("urn:bounds:A", "ViaFiller"),
+        ] {
+            for sat in [&full, &subset] {
+                let ex = |name: &str| sat.met_class_ex(name).unwrap();
+                assert!(sat.raw_has_subsumer(ex(source), ex(class(target).as_str())));
+                assert!(sat.is_bottom(ex("urn:bounds:B")));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_needs_the_rows_of_new_top_classes_before_folding() {
+    let axioms = ontology("SubClassOf(owl:Thing :T) SubClassOf(:T :U) SubClassOf(:A :B)");
+    let names = ["A", "T", "U"].map(|name| K::Declaration(Entity::Class(class(name))));
+    let limits = Limits::default();
+    let session = Session {
+        limits: &limits,
+        admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    for n in [0, 1, 3] {
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).chain(&names[..n]).collect();
+        let ComponentSatOutcome::Done(sat, true, _) =
+            component_sat_outcome(&session, &rows, 0, n, true, None, &mut 0).unwrap()
+        else {
+            panic!("declined Horn component")
+        };
+        assert_eq!(split_top_ready(&sat, &limits).unwrap(), n != 1);
+    }
+}

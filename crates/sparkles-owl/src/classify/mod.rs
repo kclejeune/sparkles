@@ -2637,6 +2637,8 @@ pub struct Saturation {
     /// Only disposable, individual-free Horn components testing the
     /// satisfiability of fresh complement batch names set this flag.
     clash_tests_only: bool,
+    /// Number of sorted source declarations at the end of a disposable split module.
+    split_sources: usize,
     /// set while a run classifies again with the states of the automata deferred, past
     /// the memory budget of the Horn rules (F24, "Deferred states of the Horn rules")
     horn_defer: bool,
@@ -6353,6 +6355,7 @@ impl Saturation {
             index_builds: 0,
             skip_dl: false,
             clash_tests_only: false,
+            split_sources: 0,
             horn_defer: false,
             defer_found_none: false,
             no_counting: false,
@@ -16641,16 +16644,19 @@ impl Saturation {
             poll(limits)?;
         }
         let mut roots: Vec<Ex> = ax.classes.clone();
-        if self.clash_tests_only
+        let split = self.split_sources != 0 && !with_taxonomy && reduction.is_none();
+        if (self.clash_tests_only || split)
             && !reuse
             && ix.dl.is_none()
             && !ix.has_individuals()
             && ix.universal.is_empty()
         {
-            // A fresh test T occurs only on the left. Its satisfiability
-            // needs the contexts reachable from T and Thing. Other named
-            // classes are still indexed and started on demand. Export only
-            // the tested rows, never an unstarted class as a taxonomy node.
+            // In these disposable Horn runs only the selected roots
+            // and Thing need independent models. Every rule remains
+            // indexed and successor contexts start on demand. A clash
+            // test exports only its own names. A split still needs all
+            // names as possible targets of the selected source rows.
+            let sources = &axioms[axioms.len() - self.split_sources..];
             let mut end = 0;
             for i in 0..roots.len() {
                 if i.is_multiple_of(32) {
@@ -16660,13 +16666,16 @@ impl Saturation {
                 let Node::Class(id) = ix.head(e).node else {
                     continue;
                 };
-                if self.interner.classes[id as usize]
-                    .as_str()
-                    .starts_with(bounds::complement::TEST_PREFIX)
-                {
+                let name = self.interner.classes[id as usize].as_str();
+                let selected = if self.clash_tests_only {
+                    name.starts_with(bounds::complement::TEST_PREFIX)
+                } else {
+                    bounds::split_source(sources, name)
+                };
+                if selected {
                     roots[end] = e;
                     end += 1;
-                } else {
+                } else if self.clash_tests_only {
                     self.interner.met[id as usize] = false;
                 }
             }
@@ -21231,7 +21240,8 @@ impl Saturation {
         // which would have to read profiles that its edit made stale
         self.entangled |= (horn || disj) && (tier.is_none() || horn_defer);
         let kept_now = tier
-            .filter(|_| open.is_none() && !horn_defer)
+            // A partial set of roots cannot seed an incremental run.
+            .filter(|_| open.is_none() && !horn_defer && !split)
             .map(|tier| Kept {
                 tier,
                 key,

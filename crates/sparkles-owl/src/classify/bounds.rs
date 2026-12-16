@@ -1611,11 +1611,75 @@ fn with_released_lower<T>(
     }
 }
 
+/// The Thing probe is always read to check the bound's consistency.
+pub(super) fn split_source(sources: &[&K], name: &str) -> bool {
+    let source = match name.strip_prefix(guarded::OURS) {
+        Some("p0") => return true,
+        Some(probe) => match probe.strip_prefix("c:") {
+            Some(c) => c,
+            None => return false,
+        },
+        None => name,
+    };
+    sources
+        .binary_search_by(|k| {
+            let K::Declaration(Entity::Class(c)) = k else {
+                unreachable!()
+            };
+            c.as_str().cmp(source)
+        })
+        .is_ok()
+}
+
+fn started(sat: &Saturation, e: u32) -> bool {
+    sat.ctx
+        .get(e as usize)
+        .and_then(OnceLock::get)
+        .is_some_and(|c| c.started.load(Ordering::Relaxed))
+}
+
+/// The fold follows named subsumers of Thing through their own rows.
+/// If a pick introduces a new one, retry with all roots before folding.
+/// Bound the check itself and use the same fallback for a wide top.
+fn split_top_ready(sat: &Saturation, limits: &Limits) -> Result<bool, Error> {
+    let mut scan = TerminologyScan { limits, steps: 0 };
+    let mut top = [index::TOP; 64];
+    let mut len = 1;
+    let mut next = 0;
+    while next < len {
+        let u = top[next];
+        next += 1;
+        if !started(sat, u) {
+            return Ok(false);
+        }
+        let mut wide = false;
+        sat.visit_satisfiable_named_subsumers(
+            u,
+            || scan.step(),
+            |e| {
+                if !top[..len].contains(&e) {
+                    if len < top.len() {
+                        top[len] = e;
+                        len += 1;
+                    } else {
+                        wide = true;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if wide {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn component_sat_outcome(
     session: &Session<'_>,
     rows: &[&K],
     beside: usize,
-    horn: bool,
+    split_sources: usize,
     counting: bool,
     seed: Option<std::sync::Arc<index::horn_base::Base>>,
     runs: &mut usize,
@@ -1623,11 +1687,11 @@ fn component_sat_outcome(
     *runs += 1;
     let mut sat = Saturation::new();
     sat.horn_base = seed.map(|prefix| (rows.as_ptr() as usize, prefix));
-    sat.settling = !horn;
+    sat.split_sources = split_sources;
     sat.no_counting = !counting;
-    let answer = session.exact_without_taxonomy(&mut sat, rows, beside, horn);
+    let answer = session.exact_without_taxonomy(&mut sat, rows, beside, true);
     sat.horn_base = None;
-    sat.settling = false;
+    sat.split_sources = 0;
     sat.no_counting = false;
     match answer {
         Ok(Some((ok, stats))) => Ok(ComponentSatOutcome::Done(sat, ok, stats)),
@@ -3466,6 +3530,13 @@ impl Cap {
             }
             let ans_ex = answer_ex_of[x];
             let extra = &mut self.extras[x];
+            if classes_only
+                && extra.as_ref().is_none_or(|row| !row.is_empty())
+                && !started(up, ans_ex)
+            {
+                // An unstarted source can never refute an open pair.
+                return Ok(None);
+            }
             match extra {
                 _ if ans_ex == u32::MAX || unsatisfiable(ans_ex) => {}
                 None => {
@@ -4048,6 +4119,23 @@ impl<T> std::ops::Deref for HeldVec<'_, T> {
 
 type SplitModule<'a, 'm> = (HeldVec<'m, &'a K>, MeteredAxioms<'m>);
 
+/// Declare known top classes beside the open sources so that a narrowed
+/// run starts their rows too. The locality signature itself is unchanged.
+fn declare_split_top(
+    names: &mut MeteredAxioms<'_>,
+    low: &Taxonomy,
+    scan: &mut TerminologyScan<'_>,
+    s: &Scratch<'_>,
+) -> Result<(), Error> {
+    for c in &low.top().classes {
+        scan.step()?;
+        let mut tmp = Held::new(s.meter);
+        tmp.grow(c.as_str().len(), s)?;
+        names.push(K::Declaration(Entity::Class(c.clone())), s)?;
+    }
+    Ok(())
+}
+
 /// A split upper can only remove candidates from an earlier fold. Its bottom
 /// module needs the open sources, their probes and the consistency probe.
 /// Each model extends to the marked terminology by making omitted names
@@ -4121,6 +4209,7 @@ fn open_split_module<'a, 'm>(
             names.push(K::Declaration(Entity::Class(c.clone())), s)?;
         }
     }
+    declare_split_top(&mut names, low, &mut scan, s)?;
     for probe in &probes {
         scan.step()?;
         seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
@@ -4195,6 +4284,7 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
             names.push(K::Declaration(Entity::Class(c.clone())), s)?;
         }
     }
+    declare_split_top(&mut names, low, &mut scan, s)?;
     for probe in &probes {
         scan.step()?;
         seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
@@ -5682,7 +5772,7 @@ fn classify_inner(
                               other: &[&K],
                               owned: &[K],
                               extra: &[K],
-                              horn: bool,
+                              sources: usize,
                               runs: &mut usize|
      -> Result<RunSatOutcome<'_>, Error> {
         let len = first.len() + other.len() + owned.len() + extra.len();
@@ -5694,18 +5784,33 @@ fn classify_inner(
             scan.step()?;
             refs.push(ax);
         }
+        // Both locality paths append source and top declarations after
+        // the enumeration axioms. Sort only those references.
+        if sources != 0 {
+            sort(&mut refs[len - sources..], limits)?;
+        }
         let with = beside(&meter);
-        let answer = with_released_lower(session, released_lower.get(), horn, |session| {
-            component_sat_outcome(
-                session,
-                &refs,
-                with,
-                horn,
-                counting.get(),
-                seed_for(first, horn),
-                runs,
-            )
-        });
+        let run = |sources, runs: &mut usize| {
+            with_released_lower(session, released_lower.get(), true, |session| {
+                component_sat_outcome(
+                    session,
+                    &refs,
+                    with,
+                    sources,
+                    counting.get(),
+                    seed_for(first, true),
+                    runs,
+                )
+            })
+        };
+        let mut answer = run(sources, runs);
+        if sources != 0
+            && let Ok(ComponentSatOutcome::Done(sat, true, _)) = &answer
+            && !split_top_ready(sat, limits)?
+        {
+            drop(answer);
+            answer = run(0, runs);
+        }
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
         let (sat, ok, stats) = match answer? {
@@ -6759,7 +6864,7 @@ fn classify_inner(
                                 &[],
                                 names.as_slice(),
                                 &[],
-                                true,
+                                names.len() - enumerations.len(),
                                 runs,
                             )?;
                             drop((module, names));
@@ -6776,7 +6881,7 @@ fn classify_inner(
                                 &picked.kept,
                                 &bm.owned,
                                 &picked.owned,
-                                true,
+                                0,
                                 runs,
                             )?;
                             meter.free(
@@ -6825,7 +6930,7 @@ fn classify_inner(
                                 &picked.kept,
                                 &bm.owned,
                                 &picked.owned,
-                                true,
+                                0,
                                 runs,
                             )?;
                             meter.free(
@@ -6873,12 +6978,15 @@ fn classify_inner(
                     };
                     let classes_only = module.is_some();
                     let outcome = match &module {
-                        Some((module, names)) => {
-                            run_on_sat_outcome(module, &[], names.as_slice(), &[], true, runs)?
-                        }
-                        None => {
-                            run_on_sat_outcome(&marked.kept, &[], &marked.owned, &[], true, runs)?
-                        }
+                        Some((module, names)) => run_on_sat_outcome(
+                            module,
+                            &[],
+                            names.as_slice(),
+                            &[],
+                            names.len() - enumerations.len(),
+                            runs,
+                        )?,
+                        None => run_on_sat_outcome(&marked.kept, &[], &marked.owned, &[], 0, runs)?,
                     };
                     drop(module);
                     meter.free(
@@ -8075,7 +8183,7 @@ fn classify_inner(
                         return Ok(BoundRun::Duplicate);
                     }
                     let outcome =
-                        run_on_sat_outcome(&fixed.kept, &[], &fixed.owned, &owned, true, runs)?;
+                        run_on_sat_outcome(&fixed.kept, &[], &fixed.owned, &owned, 0, runs)?;
                     meter.free(owned_after_heap + owned_before_vec);
                     drop(owned);
                     let up = match outcome {
