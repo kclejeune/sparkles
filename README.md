@@ -1,12 +1,9 @@
 # Sparkles ✨
 
 Sparkles is a high-performance RDF database, OWL 2 reasoner, and ontology workbench
-written in Rust and shipped as a single binary. It exposes a Jena-inspired Rust core for embedded use,
-compatible bindings for [Apache Jena, rdflib, and RDF/JS](docs/integrations/README.md#libraries-and-bindings),
-a [Fuseki-compatible HTTP server](docs/COMPARISON.md#fuseki-migration-checklist),
-and an optional browser workbench for query authoring and profiling, result
-visualization, ontology editing, and MCP agent memory. Every dataset supports git-like
-versioned workflows with commits, branches, merges, and reverts.
+written in Rust and shipped as a single binary. It combines traditional ontology
+authoring and management with modern database performance and git-like graph versioning
+in one cohesive toolset.
 
 [Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/visualization/ui-tour/)
 
@@ -21,21 +18,25 @@ versioned workflows with commits, branches, merges, and reverts.
 
 ## Design principles
 
-Sparkles brings traditional ontology authoring and management together with modern
-database performance in one cohesive toolset. Its design follows four principles:
-
-* **Shared core across CLI, server, and bindings.** Storage, query execution, reasoning,
-  validation, search, and versioning all run in one synchronous Rust library, giving the
-  CLI, HTTP server, MCP server, and language bindings the same semantics and feature set.
-* **Performance as a foundation.** Seven compressed quad permutations, streaming
-  execution with disk spill, and native Rust classification keep indexed lookups, bulk
-  loads, and reasoning fast enough for interactive workflows.
-* **Data and schemas versioned together.** Multi-version concurrency control, named
-  branches, and pinned commits treat ontology and shape edits like code, so teams can
-  inspect inferred changes and test queries before merging.
-* **Complete developer and curator tooling.** Shipping the server, CLI, formatter,
-  linter, language server, and browser workbench in one binary keeps graph engineering
-  and ontology curation in the same loop.
+* **Shared core across CLI, server, and bindings.** Semantic web stacks often split
+  across separate stores, external reasoners, and divergent client libraries, causing
+  subtle drift between local scripts, embedded apps, and production services. Running
+  storage, querying, reasoning, validation, search, and versioning in one Jena-inspired
+  Rust core gives the CLI, [Fuseki-compatible HTTP server](docs/COMPARISON.md#fuseki-migration-checklist),
+  MCP server, and [Apache Jena, rdflib, and RDF/JS bindings](docs/integrations/README.md#libraries-and-bindings)
+  identical semantics.
+* **Performance as a foundation.** Slow queries, multi-minute ontology classifications,
+  and heavy memory footprints force interactive work into batch jobs. Compressed
+  columnar storage, streaming execution with disk spill, and native Rust classification
+  keep reasoning, diffs, and search fast enough to run live while authoring.
+* **Data and schemas versioned together.** In an RDF graph, editing a class axiom or
+  validation shape can change query answers even when the data stays the same. Naming
+  branches, pinning commits, and diffing graphs treat schema and data changes as one
+  unit so teams can inspect inferred effects and test application queries before merging.
+* **First-class developer and curator tooling.** Ontology authors and application
+  engineers rarely share one workflow, leaving schemas disconnected from the services
+  that query them. Shipping the formatter, linter, language server, and browser workbench
+  in the same binary as the database keeps both roles working against the same live graph.
 
 ## Highlights
 
