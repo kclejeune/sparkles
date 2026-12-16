@@ -1506,6 +1506,66 @@ fn any_disjunctive_polled(axioms: &[&K], limits: &Limits) -> Result<bool, Error>
     Ok(false)
 }
 
+/// Bound both activation tests before building the signature. A strictly
+/// increasing subsequence of declarations counts distinct classes even when
+/// input rows repeat. Only a disjunction outside every candidate definition
+/// is guaranteed to survive projection once detachment has been ruled out.
+fn below_projection_threshold(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
+    let mut previous = None;
+    let mut declared = 0;
+    let mut definitions = 0usize;
+    let mut blocked = false;
+    let mut core_disjunction = false;
+    let mut visits = 0;
+    for (i, &ax) in rows.iter().enumerate() {
+        if i.is_multiple_of(32) {
+            poll(limits)?;
+        }
+        match ax {
+            K::Declaration(Entity::Class(c)) if is_ordinary_class(c) => {
+                if previous.is_none_or(|last| c > last) {
+                    previous = Some(c);
+                    declared += 1;
+                }
+            }
+            K::EquivalentClasses(_) if candidate_definition(ax).is_some() => {
+                definitions += 1;
+            }
+            K::ClassAssertion(
+                C::ObjectSomeValuesFrom(OPE::Property(_), _),
+                Individual::Named(_),
+            ) => {}
+            _ => {
+                blocked |= matches!(
+                    ax,
+                    K::ClassAssertion(..)
+                        | K::ObjectPropertyAssertion(..)
+                        | K::NegativeObjectPropertyAssertion(..)
+                        | K::DataPropertyAssertion(..)
+                        | K::NegativeDataPropertyAssertion(..)
+                        | K::SameIndividual(..)
+                        | K::DifferentIndividuals(..)
+                        | K::HasKey(..)
+                        | K::DlSafeRule(..)
+                ) && logical(ax);
+                if !core_disjunction
+                    && logical(ax)
+                    && !index::top_inclusion(ax)
+                    && profiles::el_first_polled(ax, 32, &mut visits, &mut || poll(limits))?
+                        .is_some()
+                    && !dl::shape_polled_with_visits(ax, 32, &mut visits, &mut || poll(limits))?
+                        .horn
+                {
+                    core_disjunction = true;
+                }
+            }
+        }
+    }
+    Ok(blocked
+        && (definitions < MIN_PROJECTED_DEFS
+            || (core_disjunction && definitions.saturating_mul(8) < declared)))
+}
+
 fn build_plan<'a>(
     rows: &[&'a K],
     meter: &Meter<'_>,
@@ -1518,6 +1578,9 @@ fn build_plan<'a>(
     let mut data_prop_refs: Vec<&'a DataProperty> = Vec::new();
     let mut has_anonymous = false;
 
+    if !forced(limits) && rows.len() >= 16_384 && below_projection_threshold(rows, limits)? {
+        return Ok(None);
+    }
     let has_disjunctive = any_disjunctive_polled(rows, limits)?;
     let mut covered_candidates = 0;
     for (i, &ax) in rows.iter().enumerate() {
@@ -5649,6 +5712,35 @@ mod tests {
                 assert_eq!(det.subjects, plan.all_individuals);
             }
         }
+    }
+
+    #[test]
+    fn projection_screen_counts_distinct_declarations_and_only_retained_disjunctions() {
+        let doc = ofn_read::parse(
+            "Prefix(:=<urn:test:>) Ontology(
+            EquivalentClasses(:D ObjectUnionOf(:A :B))
+            ClassAssertion(:C :a)
+            SubClassOf(:C ObjectUnionOf(:A :B))
+            Declaration(Class(:X)))",
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let mut rows = vec![&doc.axioms[0].kind; MIN_PROJECTED_DEFS];
+        let names: Vec<_> = (0..=8 * MIN_PROJECTED_DEFS)
+            .map(|i| K::Declaration(Entity::Class(Class::new(format!("urn:test:{i:05}")))))
+            .collect();
+        rows.extend(&names);
+        rows.push(&doc.axioms[1].kind);
+        assert!(!below_projection_threshold(&rows, &limits).unwrap());
+        rows.push(&doc.axioms[2].kind);
+        assert!(below_projection_threshold(&rows, &limits).unwrap());
+        rows.truncate(MIN_PROJECTED_DEFS);
+        rows.extend([&doc.axioms[3].kind; 8 * MIN_PROJECTED_DEFS + 1]);
+        rows.extend([&doc.axioms[1].kind, &doc.axioms[2].kind]);
+        assert!(!below_projection_threshold(&rows, &limits).unwrap());
+        assert!(below_projection_threshold(&rows[1..], &limits).unwrap());
+        rows.truncate(rows.len() - 2);
+        assert!(!below_projection_threshold(&rows[1..], &limits).unwrap());
     }
 
     #[test]
