@@ -294,3 +294,56 @@ async fn retries_waits_and_cancellation() {
     assert!(e.to_string().contains("no server URL"), "{e}");
     let _ = Client::new(&base).unwrap();
 }
+
+#[tokio::test]
+async fn multipart_preflight_and_unknown_receipts_do_not_replay_writes() {
+    use sparkles_client::{UploadOptions, UploadPart};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/ds/upload", axum::routing::post(|State(hits): State<Arc<AtomicUsize>>| async move {
+            let response = r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":true}}"#;
+            match hits.fetch_add(1, Ordering::Relaxed) {
+                0 => reply(200, &[("content-type", "application/json")], "not json"),
+                1 => reply(200, &[("content-type", "application/json"), ("sparkles-commit", "8")], response),
+                _ => reply(200, &[("content-type", "application/json")], response),
+            }
+        }))
+        .with_state(hits.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ds = client.dataset("ds");
+    let opts = UploadOptions::new().graph("urn:g");
+    let first = UploadPart::bytes("a.nt", "_:x <urn:p> <urn:a> .");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.nt");
+    std::fs::create_dir(&path).unwrap();
+    let second = UploadPart::file(&path).unwrap();
+    let error = ds
+        .upload(vec![first.clone(), second.clone()], &opts)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("b.nt"));
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "_:x <urn:p> <urn:b> .").unwrap();
+    for attempt in 1..=2 {
+        let error = ds
+            .upload(vec![first.clone(), second.clone()], &opts)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("receipt unknown"), "{error}");
+        assert_eq!(hits.load(Ordering::Relaxed), attempt);
+    }
+    let receipt = ds.upload(vec![first, second], &opts).await.unwrap();
+    assert_eq!(receipt.commit_seq, Some(7));
+    assert_eq!(
+        receipt.dataset_id.as_deref(),
+        Some("12345678-1234-1234-1234-123456789012")
+    );
+    assert_eq!(receipt.commit.unwrap().inserted, None);
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+    server.abort();
+}

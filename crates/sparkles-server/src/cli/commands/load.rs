@@ -7,7 +7,7 @@ use crate::cli::common::{open_for_write, remote_dataset, report_index_overrides,
 #[cfg(feature = "auth")]
 use crate::remote;
 use crate::tools;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use sparkles::io::Source;
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
@@ -142,6 +142,14 @@ pub fn run(
         .zip(&prepared.names)
         .zip(&prepared.converted)
         .map(|((f, name), &converted)| -> Result<Source> {
+            // Codec detection can block opening a pipe. Check the file type
+            // before probing any bytes or creating a local destination.
+            if !std::fs::metadata(f)
+                .with_context(|| name.clone())?
+                .is_file()
+            {
+                bail!("{name}: expected a regular file");
+            }
             let mut s = Source::from_path(f, g.clone())?;
             s.name = name.clone();
             s.triples_only = g.is_some();

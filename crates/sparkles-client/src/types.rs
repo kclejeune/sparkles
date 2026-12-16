@@ -199,8 +199,9 @@ pub(crate) struct ReceiptBody {
 }
 
 /// What a write did. `commit_seq` and `dataset_id` come from the `Sparkles-Commit` and
-/// `Sparkles-Dataset-Id` headers; `committed` and `commit` from the receipt body, which a
-/// [`Dataset`](crate::Dataset) always asks for. A plain endpoint's write has the status
+/// `Sparkles-Dataset-Id` headers. Dataset loads also check the receipt body and use
+/// its identity when headers are absent. A [`Dataset`](crate::Dataset) requests the
+/// body for `committed` and `commit`. A plain endpoint's write has the status
 /// and the body only.
 #[derive(Clone, Debug)]
 pub struct Receipt {

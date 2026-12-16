@@ -754,6 +754,9 @@ pub(super) async fn upload(
                     let g = String::from_utf8(g)
                         .map_err(|_| err(StatusCode::BAD_REQUEST, "graph field is not UTF-8"))?;
                     if !g.trim().is_empty() {
+                        if graph.as_deref().is_some_and(|target| target != g.trim()) {
+                            return Err(err(StatusCode::BAD_REQUEST, "conflicting upload graphs"));
+                        }
                         graph = Some(g.trim().to_string());
                     }
                 }

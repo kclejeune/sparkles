@@ -616,7 +616,13 @@ impl Endpoint {
         }
         r.accept = Some("application/json, */*;q=0.5");
         r.call = opts.call.clone();
-        receipt(self.client.send(r).await?).await
+        let response = self.client.send(r).await?;
+        if let Some(ds) = self.sparkles()
+            && op.method == reqwest::Method::POST
+        {
+            return load_receipt(response, ds, opts.write.dry_run).await;
+        }
+        receipt(response).await
     }
 
     /// Replace a graph's content (Jena's `put`).
@@ -741,6 +747,60 @@ pub(crate) fn message_header(m: &str) -> String {
             percent_encoding::utf8_percent_encode(m, percent_encoding::NON_ALPHANUMERIC)
         )
     }
+}
+
+/// A successful load may already have committed. Reject ambiguous receipts
+/// after the send loop so a malformed reply never triggers a second write.
+pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
+    let headers = resp.response.headers().clone();
+    let unknown = |reason| {
+        Error::parse(
+            "load",
+            format!("receipt unknown for {target} ({reason}). Check the server before retrying"),
+        )
+    };
+    let mut result = receipt(resp).await.map_err(|error| match error {
+        Error::Transport { .. } => unknown("incomplete reply"),
+        other => other,
+    })?;
+    if result.dry_run != preview {
+        return Err(unknown("unexpected dry run status"));
+    }
+    if preview {
+        return Ok(result);
+    }
+    let (dataset, branch) = target.split_once('@').unwrap_or((target, "main"));
+    let body = &result.body;
+    let commit = result
+        .commit
+        .as_ref()
+        .ok_or_else(|| unknown("invalid commit"))?;
+    let owner = body["datasetId"]
+        .as_str()
+        .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        .ok_or_else(|| unknown("invalid dataset id"))?;
+    if !(body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
+        || body.get("branch").is_some_and(|v| v != branch)
+        || body.get("dryRun").is_some_and(|v| v != false)
+        || commit.reference != format!("commit:{}", commit.seq)
+        || ["count", "inputCount"]
+            .iter()
+            .any(|key| body.get(key).is_some_and(|v| !v.is_null() && !v.is_u64()))
+    {
+        return Err(unknown("inconsistent load receipt"));
+    }
+    for (key, expected) in [
+        ("sparkles-commit", commit.seq.to_string()),
+        ("sparkles-branch", branch.to_string()),
+        ("sparkles-dataset-id", owner.to_string()),
+    ] {
+        if headers.get_all(key).iter().any(|v| v != expected.as_str()) {
+            return Err(unknown(key));
+        }
+    }
+    result.commit_seq = Some(commit.seq);
+    result.dataset_id = Some(owner.to_string());
+    Ok(result)
 }
 
 /// The receipt of a write response.

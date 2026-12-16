@@ -180,6 +180,29 @@ fn reads_and_index_creation_never_create_a_missing_database() {
 }
 
 #[test]
+fn load_preflights_every_path_even_with_an_explicit_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("first.nt"), "<urn:s> <urn:p> <urn:o> .").unwrap();
+    fs::create_dir(dir.path().join("second.nt")).unwrap();
+    let out = run(
+        dir.path(),
+        None,
+        &[
+            "load",
+            "--loc",
+            "db",
+            "--create",
+            "--compression",
+            "none",
+            "first.nt",
+            "second.nt",
+        ],
+    );
+    assert!(expect(&out, 1).contains("second.nt"));
+    assert!(!dir.path().join("db").exists());
+}
+
+#[test]
 fn stdin_and_atomic_batch_use_the_local_target() {
     let d = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
@@ -353,6 +376,16 @@ mod remote {
         let loaded = upload();
         assert!(expect(&loaded, 0).contains("loaded 2 quads from 2 input quads"));
         assert!(loaded.stdout.is_empty());
+        let dump = call(&["dump", "--dataset", "ds"]);
+        expect(&dump, 0);
+        let data = String::from_utf8(dump.stdout).unwrap();
+        let rows: Vec<_> = data.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.ends_with("<urn:g> .")), "{data}");
+        assert_ne!(
+            rows[0].split_whitespace().next(),
+            rows[1].split_whitespace().next()
+        );
         assert_eq!(preview()["head"], first["head"].as_u64().unwrap() + 1);
 
         for name in ["a.ttl", "b.ttl"] {
@@ -425,7 +458,9 @@ mod remote {
             "application/json",
         );
         let out = load(&probe);
-        assert!(expect(&out, 0).contains("commit 12345678-1234-1234-1234-123456789012:7"));
+        let progress = expect(&out, 0);
+        assert!(progress.contains("commit 12345678-1234-1234-1234-123456789012:7"));
+        assert!(!progress.contains(" quads"), "{progress}");
         assert!(out.stdout.is_empty());
         let requests = probe.finish();
         assert_eq!(requests.len(), 2);
@@ -451,6 +486,26 @@ mod remote {
                 "{multipart}"
             );
         }
+        for malformed in [
+            "invalid",
+            r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:8"}}"#,
+            r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":false,"commit":{"seq":7},"dryRun":true}"#,
+        ] {
+            let probe = HttpProbe::responses(
+                move |i| Some(("200 OK", if i == 0 { DISCOVERY } else { malformed })),
+                "application/json",
+            );
+            let out = load(&probe);
+            let msg = expect(&out, 1);
+            assert!(
+                msg.contains(
+                    r#"receipt unknown for ["a.ttl", "b.nt", "c.ttl"] · completed [] · pending []"#
+                ),
+                "{msg}"
+            );
+            assert!(out.stdout.is_empty());
+            assert_eq!(probe.finish().len(), 2);
+        }
         fs::write(d.path().join("b.nt"), "invalid").unwrap();
         let probe = HttpProbe::new(Some(("404 Not Found", "{}")));
         assert!(expect(&load(&probe), 1).contains("b.nt"));
@@ -460,6 +515,11 @@ mod remote {
             ("422 Unprocessable Entity", "{}", "failed"),
             ("200 OK", "{}", "receipt unknown"),
             ("200 OK", "oops", "receipt unknown"),
+            (
+                "200 OK",
+                r#"{"datasetId":"aaaaaaaa-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8}}"#,
+                "receipt unknown",
+            ),
         ] {
             let probe = HttpProbe::responses(
                 move |i| {
@@ -484,7 +544,18 @@ mod remote {
                 assert!(msg.contains(part), "{msg}");
             }
             assert!(out.stdout.is_empty());
-            assert_eq!(probe.finish().len(), 3);
+            if marker == "failed" {
+                assert!(msg.contains(r#"pending ["b.nt", "c.ttl"]"#), "{msg}");
+            } else {
+                assert!(msg.contains(r#"receipt unknown for ["b.nt"]"#), "{msg}");
+                assert!(msg.contains(r#"pending ["c.ttl"]"#), "{msg}");
+            }
+            let requests = probe.finish();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1..].iter().all(|r| {
+                r.line
+                    .contains("/ds%40review/data?receipt=true&graph=urn%3Ag")
+            }));
         }
     }
 

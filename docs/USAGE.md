@@ -945,6 +945,15 @@ sparkles query   --loc db 'SELECT ?s { ?s ?p ?o } LIMIT 10'        # --results t
 sparkles query   --data file.ttl --query q.rq # query files in memory (arq --data)
 ```
 
+A remote `sparkles load` opens every source before writing. When the server advertises
+multipart upload, the command sends multiple files in one atomic request. Use distinct
+file names because each name supplies the document base. Blank node labels are local
+to each document. On older servers the command parses all inputs before sending one
+write per file. Standard error reports each confirmed commit and any counts the server
+supplies. A failure lists the completed and pending files. If a reply is missing or
+inconsistent, the command identifies the files with an unknown receipt and stops.
+Check the server history before retrying those files.
+
 Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
 `.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
 parses in parallel where it can and streams large compressed documents. A document is

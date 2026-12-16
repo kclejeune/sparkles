@@ -299,6 +299,20 @@ async fn sparql_load_uses_bulk_plan_over_http_update() {
 }
 
 #[tokio::test]
+async fn multipart_graph_field_cannot_redirect_the_target_after_a_file() {
+    let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
+    let parts = [
+        ("file", Some("a.nt"), "_:same <urn:p> <urn:o> ."),
+        ("graph", None, "urn:other"),
+        ("file", Some("b.nt"), "_:same <urn:p> <urn:o> ."),
+    ];
+    let result = send(&s.app, super::multipart("/ds/upload?graph=urn:g", &parts)).await;
+    assert_eq!(result.status, StatusCode::BAD_REQUEST, "{}", result.text());
+    assert!(result.text().contains("conflicting upload graphs"));
+    assert_eq!(s.state.get("ds").unwrap().store.snapshot().len(), 0);
+}
+
+#[tokio::test]
 async fn duplicate_multipart_bases_fail_before_loading() {
     let s = server_with(StoreOptions::default(), |_| {}, Some(("ds", DbType::Mem)));
     let parts = [

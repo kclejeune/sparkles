@@ -23,6 +23,7 @@ thiserror.workspace = true
 percent-encoding.workspace = true
 toml.workspace = true
 httpdate.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

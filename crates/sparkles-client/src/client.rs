@@ -495,7 +495,7 @@ impl Client {
             } => {
                 let mut b = b
                     .header(reqwest::header::CONTENT_TYPE, content_type.as_str())
-                    .body(source.clone().into_body().await?);
+                    .body(source.clone().into_body().await?.0);
                 if let Some(e) = encoding {
                     b = b.header(reqwest::header::CONTENT_ENCODING, *e);
                 }

@@ -260,13 +260,30 @@ fn receipt(response: Response, dataset: &str, branch: &str) -> Result<Receipt> {
     let headers = response.headers().clone();
     let doc = document(response)?;
     check_target(&doc, dataset, branch)?;
+    ensure!(
+        headers
+            .get_all("sparkles-dry-run")
+            .iter()
+            .all(|v| v == "false")
+            && doc.get("dryRun").is_none_or(|v| v == false),
+        "unexpected dry run"
+    );
+    if let Some(reference) = doc["commit"].get("ref") {
+        let seq = doc["commit"]["seq"]
+            .as_u64()
+            .context("missing commit sequence")?;
+        ensure!(
+            reference.as_str() == Some(format!("commit:{seq}").as_str()),
+            "inconsistent commit reference"
+        );
+    }
     let r: Receipt = serde_json::from_value(doc)?;
     for (key, expected) in [
         ("sparkles-commit", r.commit.seq.to_string()),
         ("sparkles-branch", branch.to_string()),
         ("sparkles-dataset-id", r.dataset_id.to_string()),
     ] {
-        if let Some(value) = headers.get(key) {
+        for value in headers.get_all(key) {
             ensure!(value == expected.as_str(), "inconsistent {key}");
         }
     }
@@ -322,6 +339,7 @@ pub fn load_sources(
     let (ds, branch) = dataset.split_once('@').unwrap_or((dataset, "main"));
     let graph = first.graph.as_ref().map_or("dataset", |g| g.as_str());
     let target = format!("{} /{ds} @ {branch} · {graph}", remote.base);
+    let mut owner = None;
     for (i, req) in requests.into_iter().enumerate() {
         let end = if atomic { names.len() } else { i + 1 };
         let current = &names[i..end];
@@ -349,6 +367,10 @@ pub fn load_sources(
             }
         })?;
         let receipt = receipt(response, ds, branch).with_context(unknown)?;
+        if *owner.get_or_insert(receipt.dataset_id) != receipt.dataset_id {
+            return Err(anyhow::anyhow!("dataset identity changed during load"))
+                .with_context(unknown);
+        }
         let added = receipt
             .count
             .map(|n| format!(" {n} quads"))

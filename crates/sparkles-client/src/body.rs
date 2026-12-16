@@ -15,16 +15,32 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    pub(crate) async fn into_body(self) -> Result<reqwest::Body> {
+    pub(crate) async fn into_body(self) -> Result<(reqwest::Body, u64)> {
         match self {
-            Source::Bytes(b) => Ok(reqwest::Body::from(b)),
+            Source::Bytes(b) => {
+                let len = b.len() as u64;
+                Ok((reqwest::Body::from(b), len))
+            }
             Source::File(p) => {
-                let f = tokio::fs::File::open(&p).await.map_err(|e| Error::Io {
+                let io = |source| Error::Io {
                     path: p.display().to_string(),
-                    source: e,
-                })?;
-                Ok(reqwest::Body::wrap_stream(
-                    tokio_util::io::ReaderStream::new(f),
+                    source,
+                };
+                // Opening a FIFO for reading can block indefinitely.
+                let regular = || Error::config(format!("{}: expected a regular file", p.display()));
+                if !tokio::fs::metadata(&p).await.map_err(io)?.is_file() {
+                    return Err(regular());
+                }
+                let f = tokio::fs::File::open(&p).await.map_err(io)?;
+                // Use the opened file for both the length and the stream. In
+                // particular, opening a directory can succeed on Unix.
+                let meta = f.metadata().await.map_err(io)?;
+                if !meta.is_file() {
+                    return Err(regular());
+                }
+                Ok((
+                    reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f)),
+                    meta.len(),
                 ))
             }
         }
@@ -176,15 +192,8 @@ impl UploadPart {
     }
 
     pub(crate) async fn into_part(self) -> Result<reqwest::multipart::Part> {
-        let len = match &self.source {
-            Source::Bytes(b) => Some(b.len() as u64),
-            Source::File(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
-        };
-        let body = self.source.into_body().await?;
-        let part = match len {
-            Some(n) => reqwest::multipart::Part::stream_with_length(body, n),
-            None => reqwest::multipart::Part::stream(body),
-        };
+        let (body, len) = self.source.into_body().await?;
+        let part = reqwest::multipart::Part::stream_with_length(body, len);
         Ok(part.file_name(self.file_name))
     }
 }

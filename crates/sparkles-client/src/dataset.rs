@@ -5,7 +5,7 @@
 use crate::admin_types::{BackupList, DatasetStats, SchemaSummary, StoredQuery, StoredQueryList};
 use crate::body::UploadPart;
 use crate::client::{CallOptions, Client, ReqBody, call_options, read_json, read_typed};
-use crate::endpoint::{Endpoint, QueryOptions, UpdateOptions, WriteCommon, receipt};
+use crate::endpoint::{Endpoint, QueryOptions, UpdateOptions, WriteCommon, load_receipt};
 use crate::error::{Error, Result};
 use crate::results::QueryResults;
 use crate::routes;
@@ -256,7 +256,7 @@ impl Dataset {
         r.body = ReqBody::Multipart(parts);
         r.accept = Some("application/json");
         r.call = opts.call.clone();
-        receipt(self.client.send(r).await?).await
+        load_receipt(self.client.send(r).await?, &self.name, opts.write.dry_run).await
     }
 
     // ---------------------------------------------------------- stored queries ----
