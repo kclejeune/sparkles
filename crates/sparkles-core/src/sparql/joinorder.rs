@@ -389,11 +389,20 @@ pub(super) fn join_admitted(a: Node, b: Node, pl: &Planner) -> Result<Node> {
     }))?;
     let keeps_input = held.is_some() && plan::join_keeps_input(&a, &b);
     let n = plan::join(a, b, ctx);
-    if let Some(held) = held {
+    if let Some(mut held) = held {
         if keeps_input {
             drop(held);
+        } else if keys > 0 {
+            // Unlike build_join, join selects a candidate made from copies of
+            // both inputs. Keep the entire winner covered until the enclosing
+            // group settles its original inputs against the retained plan.
+            let mut layout = super::checked_layout::Layout::retained(held.preparation());
+            layout.node(&n)?;
+            debug_assert!(layout.bytes() <= held.bytes());
+            held.release_to(layout.bytes());
+            pl.retain_planning(held);
         } else {
-            keep_built(pl, held, &n, [keys > 0; 2])?;
+            keep_built(pl, held, &n, [false; 2])?;
         }
     }
     Ok(n)

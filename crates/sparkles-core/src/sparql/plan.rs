@@ -1090,6 +1090,7 @@ pub struct Planner<'a> {
     default_filter: OnceCell<Arc<PreparedGraphSet>>,
     named_filter: OnceCell<Arc<PreparedGraphSet>>,
     checked_exists: std::cell::RefCell<Option<super::checked_syntax::Sources>>,
+    root_payload: Option<Reservation>,
     branch_payload: std::cell::RefCell<Option<Reservation>>,
     branch_shared_payload: std::cell::RefCell<Option<Reservation>>,
     pub subst: FxHashMap<VarId, Id>,
@@ -1177,6 +1178,7 @@ impl<'a> Planner<'a> {
             default_filter: OnceCell::new(),
             named_filter: OnceCell::new(),
             checked_exists: Default::default(),
+            root_payload: None,
             branch_payload: Default::default(),
             branch_shared_payload: Default::default(),
             subst: FxHashMap::default(),
@@ -1706,6 +1708,10 @@ impl<'a> Planner<'a> {
         self.plan_inner(gp, g, filters, false)
     }
 
+    pub(super) fn take_root_payload(&mut self) -> Option<Reservation> {
+        self.root_payload.take()
+    }
+
     /// Only deterministic filters can pass a distinct count down to its join.
     fn plan_inner(
         &mut self,
@@ -1716,6 +1722,39 @@ impl<'a> Planner<'a> {
     ) -> Result<Node> {
         self.ctx.check()?;
         use GraphPattern as GP;
+        // A simple GRAPH is flattened into the surrounding group. Start the same
+        // admission as for a per-graph branch before collecting any of its items.
+        // Speculative EXISTS planning already has a separate planning charge.
+        if let Some(preparation) = &self.ctx.source_preparation
+            && self.plan_charge.is_none()
+            && self.branch_payload.get_mut().is_none()
+            && matches!(
+                gp,
+                GP::Graph { .. } | GP::Join { .. } | GP::Path { .. } | GP::LeftJoin { .. }
+            )
+        {
+            let sources = super::checked_syntax::Sources::new(gp, preparation)?;
+            let payload = preparation.reserve(0)?;
+            let shared = preparation.reserve(0)?;
+            self.branch_payload.replace(Some(payload));
+            self.branch_shared_payload.replace(Some(shared));
+            self.checked_exists.replace(Some(sources));
+            let result = self.plan_inner(gp, g, filters, distinct_count);
+            self.checked_exists.take();
+            let mut held = self.branch_payload.take().expect("root plan");
+            let shared = self.branch_shared_payload.take().expect("shared root plan");
+            let node = result?;
+            let mut retained = super::checked_layout::Layout::retained(preparation);
+            retained.node(&node)?;
+            held.release_to(retained.bytes());
+            held.merge(shared);
+            if let Some(root) = &mut self.root_payload {
+                root.merge(held);
+            } else {
+                self.root_payload = Some(held);
+            }
+            return Ok(node);
+        }
         match gp {
             // QLever's `SERVICE spatialSearch:` joined after a left pattern
             GP::Join { left, right } if super::spatialsearch::is_spatial_search_gp(right) => {
@@ -6556,7 +6595,7 @@ impl<'a> Planner<'a> {
                 let mut opts = self.scan_options(&t)?;
                 opts.sort_by(|a, b| a.cost.total_cmp(&b.cost));
                 let scan = opts.remove(0);
-                let mut n = {
+                let n = {
                     #[cfg(test)]
                     let _stage = crate::test_alloc::Stage::within(6);
                     // the list of the set's terms, the test's two boxes and the FILTER's
@@ -6578,12 +6617,11 @@ impl<'a> Planner<'a> {
                     }
                     self.filter_admitted(scan, filters)?
                 };
-                n = project(
-                    n.clone(),
-                    n.vars.iter().copied().filter(|v| *v != pv).collect(),
-                    self.ctx,
-                );
-                return Ok(join(left, n, self.ctx));
+                self.admit_payload(|layout| layout.slots::<VarId>(n.vars.len()))?;
+                let mut vars = Vec::with_capacity(n.vars.len());
+                vars.extend(n.vars.iter().copied().filter(|v| *v != pv));
+                let n = self.project_for_branch(n, vars)?;
+                return super::joinorder::join_admitted(left, n, self);
             }
             _ => {
                 let mut items = self.planning_vec()?;
@@ -6747,7 +6785,39 @@ impl<'a> Planner<'a> {
                 self.ctx,
             ));
         }
-        Ok(left_join(l, r, expr, self.ctx))
+        if l.is_empty() {
+            return Ok(l);
+        }
+        // Both OPTIONAL implementations build the union schema and distinct
+        // counts. The ordinary join spells out its keys, the keyed variant also
+        // spells the two variables in its condition.
+        let scratch = self.planning_scratch(|layout| {
+            let keys = l.vars.iter().copied().filter(|v| r.vars.contains(v));
+            hash_join_bound(layout, &l, &r, keys, self.ctx)?;
+            layout.slots::<VarId>(l.vars.len().max(4).saturating_mul(3))?;
+            if let Some(e) = &expr {
+                let mut bytes = e.description_bytes(self.ctx)?;
+                if let Some((a, b)) = equality_key(e, &l, &r) {
+                    let names = self.ctx.var_names.read();
+                    bytes = bytes
+                        .saturating_add(names[a as usize].len())
+                        .saturating_add(names[b as usize].len());
+                }
+                layout.add(bytes.saturating_mul(6))?;
+            }
+            Ok(())
+        })?;
+        let n = left_join(l, r, expr, self.ctx);
+        if let Some(mut held) = scratch {
+            // The compiled condition moves into the join with its existing credit.
+            let mut kept = super::checked_layout::Layout::retained(held.preparation());
+            kept.metadata(&n)?;
+            kept.slots::<Node>(n.children.capacity())?;
+            debug_assert!(kept.bytes() <= held.bytes());
+            held.release_to(kept.bytes());
+            self.retain_planning(held);
+        }
+        Ok(n)
     }
 }
 
@@ -7601,9 +7671,6 @@ fn checked_graph_binding_join(
 }
 
 fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
-    if l.is_empty() {
-        return l;
-    }
     let keys: Vec<VarId> = l
         .vars
         .iter()

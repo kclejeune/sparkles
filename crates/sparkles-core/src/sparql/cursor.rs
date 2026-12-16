@@ -1737,6 +1737,7 @@ pub struct QueryCursor {
     /// The result a cache hit serves, charged until the cursor ends.
     _cached: Option<OwnedCharge>,
     _plan_charge: OwnedCharge,
+    _plan_payload: Option<crate::access::Reservation>,
 }
 
 /// Open an opt-in SELECT cursor. Parse/plan errors and strict fallback rejection
@@ -1968,7 +1969,15 @@ fn from_prepared(
     // an open cursor keeps of the text itself, such as a graph template or the names of
     // its variables, is at most the text, so a long literal is not charged many times
     // over and a LIMIT over it answers within the budget it does eagerly.
-    let bytes = plan_bytes(&prepared.node).saturating_add(query.len() as u64);
+    // Keep the checked source reservation with the plan and charge only the
+    // balance here. The query text is separate from both plan estimates.
+    let covered = prepared
+        .plan_payload
+        .as_ref()
+        .map_or(0, |held| held.bytes());
+    let bytes = plan_bytes(&prepared.node)
+        .saturating_sub(covered)
+        .saturating_add(query.len() as u64);
     let charge = OwnedCharge::new(&ctx, bytes)?;
     let variables = Variables::new(&ctx, &prepared.pattern, &prepared.node.vars, query)?;
     let spec = graph::Spec::from_parsed(parsed, options)?;
@@ -2031,6 +2040,7 @@ fn from_prepared(
             fill,
             _cached: cached,
             _plan_charge: charge,
+            _plan_payload: prepared.plan_payload,
         },
         spec,
         kind,

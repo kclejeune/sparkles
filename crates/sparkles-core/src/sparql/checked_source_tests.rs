@@ -2951,9 +2951,8 @@ fn checked_interned_plan_excess(
 }
 
 #[test]
-#[ignore = "roadmap item 1236"]
 fn checked_graph_r12_admits_simple_graph_groups() {
-    // The planning route that roadmap item 1236 covers.
+    // This graph variable binds in the scan, without a separate plan per graph.
     let set = (0..400)
         .map(|step| format!("<urn:n:p{step}>"))
         .collect::<Vec<_>>()
@@ -2968,9 +2967,8 @@ fn checked_graph_r12_admits_simple_graph_groups() {
 }
 
 #[test]
-#[ignore = "roadmap item 1238"]
 fn checked_graph_r12_admits_optional_joins() {
-    // The operators that roadmap item 1238 covers.
+    // The OPTIONAL keeps its own join metadata and both child slots in each branch.
     use crate::sparql::ctx::DEFAULT_GRAPH_IRI;
     use crate::sparql::plan::{ActiveGraph, Planner};
     use crate::validation::DataGraph;

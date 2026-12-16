@@ -73,6 +73,11 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Items 1236 and 1238 extend checked planning admission to the outer group that
+collects simple GRAPH patterns and to OPTIONAL joins. The source allowance
+covers the plan during construction, including the projection of a negated
+property set and the join's metadata and child storage.
+
 Item 1136 delivered gate suites and required checks. Item 627 delivered the
 separate [governed vocabulary workflow](../U12-ontology-workbench/SPEC.md#outcome).
 Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the

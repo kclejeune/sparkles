@@ -2106,6 +2106,7 @@ pub fn execute_query_with_plan(
 struct PreparedQuery {
     ctx: Arc<Ctx>,
     node: plan::Node,
+    plan_payload: Option<crate::access::Reservation>,
     pattern: GraphPattern,
     bound: Vec<(table::VarId, Id)>,
     kind: QueryKind,
@@ -2302,8 +2303,10 @@ fn prepare_query_input_policy(
     // Retained charges release through the shared context.
     ctx.attach_owner();
     ctx.check()?;
+    let plan_payload = planner.take_root_payload();
     let rewrite_guard = rewritten.and_then(|r| r.memory_guard);
     Ok(PreparedQuery {
+        plan_payload,
         ctx,
         node,
         pattern,
@@ -2378,6 +2381,7 @@ fn execute_prepared_parts(
     prepared: PreparedQuery,
 ) -> std::result::Result<ResultParts, Box<Failed>> {
     let PreparedQuery {
+        plan_payload: _plan_payload,
         _rewrite_guard,
         ctx,
         node,
