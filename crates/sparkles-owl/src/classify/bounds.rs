@@ -3118,7 +3118,16 @@ impl Cap {
                 Probes::Source if !kind.required(&node.classes) => {
                     slot.get_or_insert_with(Vec::new).clear();
                 }
-                Probes::Target => {
+                Probes::Joint
+                    if i != taxonomy::TOP_NODE
+                        && node
+                            .classes
+                            .iter()
+                            .all(|c| super::definition_projection::proxy_id(c, "R:").is_some()) =>
+                {
+                    slot.get_or_insert_with(Vec::new).clear();
+                }
+                Probes::Target | Probes::Joint => {
                     if let Some(row) = slot {
                         let mut kept = 0;
                         for j in 0..row.len() {
@@ -5110,23 +5119,15 @@ pub(super) fn probe_batch(
     rows: &[&K],
     session: &Session<'_>,
     probes: super::definition_projection::Probes,
-    core: &Taxonomy,
+    core: Option<&Taxonomy>,
 ) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
     let mut effort = Effort {
         probes: Some(probes),
         ..Effort::default()
     };
     let retained = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
-    let Some((ok, tax, mut stats)) = classify_inner(
-        sat,
-        rows,
-        session,
-        retained,
-        true,
-        &mut effort,
-        false,
-        Some(core),
-    )?
+    let Some((ok, tax, mut stats)) =
+        classify_inner(sat, rows, session, retained, true, &mut effort, false, core)?
     else {
         return Ok(None);
     };
@@ -6100,8 +6101,10 @@ fn classify_inner(
     };
     // Ground class and type generators cannot change the told role
     // hierarchy. Capture it while the corresponding lower index is live.
-    let direct = effort.probes.is_none()
-        && subset.is_none()
+    let direct = matches!(
+        effort.probes,
+        None | Some(super::definition_projection::Probes::Joint)
+    ) && subset.is_none()
         && nameless.is_empty()
         && individuals.len() < u32::MAX as usize
         && limits.charge.is_none()
@@ -11349,7 +11352,8 @@ fn classify_inner(
             .saturating_add(closure_bytes(&low_rows))
             .saturating_add(vec_bytes(&low_types)),
     );
-    if probes.is_some() && generators.axioms.is_empty() && individuals.is_empty() {
+    if probes.is_some() && core.is_some() && generators.axioms.is_empty() && individuals.is_empty()
+    {
         // The caller reads only the taxonomy. Rebuilding the last lower
         // saturation would reproduce this exact taxonomy.
         let stats = Stats {

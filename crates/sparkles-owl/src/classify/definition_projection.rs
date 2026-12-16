@@ -37,6 +37,7 @@ const PROJ_PREFIX: &str = "urn:sparkles:defproj:";
 pub(super) enum Probes {
     Target,
     Source,
+    Joint,
 }
 
 impl Probes {
@@ -44,6 +45,9 @@ impl Probes {
         let kind = match self {
             Self::Target => "R:",
             Self::Source => "L:",
+            Self::Joint => {
+                return classes.iter().any(|c| proxy_id(c, "L:").is_none());
+            }
         };
         classes.iter().any(|c| {
             c.as_str()
@@ -52,6 +56,15 @@ impl Probes {
         })
     }
 }
+/// The projection prefix is reserved by the plan's signature check.
+pub(super) fn proxy_id(c: &Class, direction: &str) -> Option<u32> {
+    c.as_str()
+        .strip_prefix(PROJ_PREFIX)?
+        .strip_prefix(direction)?
+        .parse()
+        .ok()
+}
+
 const MIN_PROJECTED_DEFS: usize = 256;
 const MIN_DETACHED_ASSERTIONS: usize = 256;
 const MAX_EXPR_NODES: usize = 256;
@@ -2715,7 +2728,7 @@ impl ComponentOutcome<'_, '_> {
 /// Negative answers are accepted ONLY when the component is complete (`excluded.is_empty()`,
 /// `partial.is_none()`, `!rooted_declined`).
 fn run_component<'a, 'm>(
-    probes: Option<(Probes, &Taxonomy)>,
+    probes: Option<(Probes, Option<&Taxonomy>)>,
     base: &[&K],
     extra: &[K],
     session: &Session<'_>,
@@ -2764,6 +2777,9 @@ fn run_component<'a, 'm>(
     } else {
         None
     };
+    if matches!(probes, Some((Probes::Joint, _))) && probe.is_none() {
+        return Ok(ComponentOutcome::Declined);
+    }
     let ran = match probe {
         Some((ok, tax, stats)) => Ok((ok, Some(tax), stats)),
         None => {
@@ -3726,7 +3742,7 @@ fn run_target_batches(
                         agg.core
                             .as_ref()
                             .filter(|_| !track_inds)
-                            .map(|core| (Probes::Target, core)),
+                            .map(|core| (Probes::Target, Some(core))),
                         core_rows,
                         &extra,
                         session,
@@ -4150,7 +4166,7 @@ fn run_source_block(
                         };
                         let out = if ok_src && ok_tgt {
                             run_component(
-                                agg.core.as_ref().map(|core| (Probes::Source, core)),
+                                agg.core.as_ref().map(|core| (Probes::Source, Some(core))),
                                 module_slice,
                                 &extra,
                                 session,
@@ -4603,6 +4619,117 @@ fn classify_with_meter(
 
     let mut agg = AggStats::default();
 
+    // Build deduplicated TargetDag and SourceDag bottom-up over `plan.projected`,
+    // pre-admitting every flattened operand list, cloned key, and intern-map rehash.
+    let mut target_dag = TargetDag::new(meter, limits)?;
+    let mut source_dag = SourceDag::new(meter, limits)?;
+    let mut dag_ops = 0usize;
+    for (i, def) in plan.projected.iter().enumerate() {
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        let tid = target_dag.lower_expr(
+            def.body,
+            &class_id,
+            &plan.proj_pos,
+            &mut dag_ops,
+            meter,
+            limits,
+        )?;
+        admit(meter.push(&mut target_dag.proj_target, tid), limits)?;
+        let sid = source_dag.lower_expr(
+            def.body,
+            &class_id,
+            &plan.proj_pos,
+            &mut dag_ops,
+            meter,
+            limits,
+        )?;
+        admit(meter.push(&mut source_dag.proj_source, sid), limits)?;
+    }
+    target_dag.finish_intern(meter);
+    source_dag.finish_intern(meter);
+
+    // Collect required target proxy IDs and required source proxy IDs.
+    let mut target_proxies: Vec<u32> = Vec::new();
+    for (i, &need) in target_dag.needs_proxy.iter().enumerate() {
+        if need {
+            admit(meter.push(&mut target_proxies, i as u32), limits)?;
+        }
+    }
+    let mut source_proxies: Vec<u32> = Vec::new();
+    for (i, &need) in source_dag.needs_proxy.iter().enumerate() {
+        if need {
+            admit(meter.push(&mut source_proxies, i as u32), limits)?;
+        }
+    }
+
+    // L entails its expression, which entails R. Every model of the
+    // retained core extends by giving each proxy exactly its expression.
+    // Thus the four requested relations in this one bound are exact.
+    // Keep the ordinary component planner on a declined or over-budget run.
+    let joint = if !target_proxies.is_empty()
+        && !source_proxies.is_empty()
+        && (plan.detached.is_some() || plan.all_individuals.is_empty())
+        && plan.core_rows.len() >= 100_000
+        && limits.charge.is_none()
+        && limits.cancelled.is_none()
+        && limits.deadline.is_none()
+        && limits.dl_work.is_none()
+        && limits.dl_attempt_work.is_none()
+        && limits.dl_attempt_width.is_none()
+        && bounds::enabled(limits)
+    {
+        let scope = MeterScope::new(meter);
+        let attempt = || -> Result<_, Error> {
+            let mut extra = Vec::new();
+            if !emit_target_axioms(
+                &target_dag,
+                &target_proxies,
+                &plan.all_classes,
+                &mut extra,
+                meter,
+                limits,
+            )? || !emit_source_axioms(
+                &source_dag,
+                &source_proxies,
+                &plan.all_classes,
+                &mut extra,
+                meter,
+                limits,
+            )? {
+                return Ok(ComponentOutcome::Memory);
+            }
+            let mut base = vec_with_cap_admitted(
+                meter,
+                plan.core_rows.len() + plan.extra_core_decls.len(),
+                limits,
+            )?;
+            base.extend_from_slice(&plan.core_rows);
+            base.extend(plan.extra_core_decls.iter());
+            run_component(
+                Some((Probes::Joint, None)),
+                &base,
+                &extra,
+                session,
+                meter,
+                retained,
+            )
+        };
+        match attempt() {
+            Ok(ComponentOutcome::Complete(comp))
+                if comp.sat.index.is_some() || comp.sat.split_answer.is_some() =>
+            {
+                scope.settle(0, comp.guard.bytes());
+                Some(comp)
+            }
+            Ok(_) | Err(Error::Memory { .. }) => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    let joined = joint.is_some();
     // Step 3a: Classify the core ontology (including synthetic declarations for any
     // non-projected class that occurred only in removed projected or detached axioms).
     let LiveComponent {
@@ -4611,16 +4738,20 @@ fn classify_with_meter(
         tax: core_tax,
         stats: core_stats,
         guard: mut core_guard,
-    } = match run_component(
-        None,
-        &plan.core_rows,
-        &plan.extra_core_decls,
-        session,
-        meter,
-        retained,
-    )? {
-        ComponentOutcome::Complete(comp) => comp,
-        ComponentOutcome::Memory | ComponentOutcome::Declined => return Ok(None),
+    } = if let Some(comp) = joint {
+        comp
+    } else {
+        match run_component(
+            None,
+            &plan.core_rows,
+            &plan.extra_core_decls,
+            session,
+            meter,
+            retained,
+        )? {
+            ComponentOutcome::Complete(comp) => comp,
+            ComponentOutcome::Memory | ComponentOutcome::Declined => return Ok(None),
+        }
     };
     agg.absorb(&core_stats);
     let role_hierarchy = RoleHierarchySnapshot::capture(
@@ -4832,57 +4963,12 @@ fn classify_with_meter(
     // The probe batches can use the proved common superclasses of
     // disjuncts immediately. Keep only that taxonomy, never its contexts.
     drop(core_sat);
-    if agg.bounds_certified {
+    if joined || agg.bounds_certified {
         core_guard.shrink(core_tax.estimated_bytes());
         agg.core = Some(core_tax);
     } else {
         drop(core_tax);
         core_guard.shrink(0);
-    }
-
-    // Step 3b: Build deduplicated TargetDag and SourceDag bottom-up over `plan.projected`,
-    // pre-admitting every flattened operand list, cloned key, and intern-map rehash.
-    let mut target_dag = TargetDag::new(meter, limits)?;
-    let mut source_dag = SourceDag::new(meter, limits)?;
-    let mut dag_ops = 0usize;
-    for (i, def) in plan.projected.iter().enumerate() {
-        if i.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        let tid = target_dag.lower_expr(
-            def.body,
-            &class_id,
-            &plan.proj_pos,
-            &mut dag_ops,
-            meter,
-            limits,
-        )?;
-        admit(meter.push(&mut target_dag.proj_target, tid), limits)?;
-        let sid = source_dag.lower_expr(
-            def.body,
-            &class_id,
-            &plan.proj_pos,
-            &mut dag_ops,
-            meter,
-            limits,
-        )?;
-        admit(meter.push(&mut source_dag.proj_source, sid), limits)?;
-    }
-    target_dag.finish_intern(meter);
-    source_dag.finish_intern(meter);
-
-    // Collect required target proxy IDs and required source proxy IDs.
-    let mut target_proxies: Vec<u32> = Vec::new();
-    for (i, &need) in target_dag.needs_proxy.iter().enumerate() {
-        if need {
-            admit(meter.push(&mut target_proxies, i as u32), limits)?;
-        }
-    }
-    let mut source_proxies: Vec<u32> = Vec::new();
-    for (i, &need) in source_dag.needs_proxy.iter().enumerate() {
-        if need {
-            admit(meter.push(&mut source_proxies, i as u32), limits)?;
-        }
     }
 
     // Step 4a: Core -> Target probes (batched, partitioning only on memory refusal).
@@ -4892,7 +4978,35 @@ fn classify_with_meter(
         vec_filled_admitted(meter, n_targets, Vec::new(), limits)?;
     let mut target_ind_cols: Vec<Vec<u32>> =
         vec_filled_admitted(meter, n_targets, Vec::new(), limits)?;
-    if !target_proxies.is_empty() {
+    if joined {
+        let tax = agg.core.as_ref().unwrap();
+        for &t in &target_proxies {
+            poll(limits)?;
+            let tmp = MeterGuard::admit(meter, TargetDag::proxy_class_len(t).saturating_mul(2))
+                .ok_or_else(|| mem_err(limits))?;
+            let Some(node) = tax.node_of(&TargetDag::proxy_class(t)) else {
+                return Ok(None);
+            };
+            drop(tmp);
+            if node == taxonomy::TOP_NODE {
+                target_is_top[t as usize] = true;
+            } else if node != taxonomy::BOTTOM_NODE {
+                let Some(descs) = walk_descendants_checked(tax, node, meter, limits)? else {
+                    return Ok(None);
+                };
+                let bytes = vec_bytes(&descs);
+                for &x in std::iter::once(&node).chain(&descs) {
+                    for c in &tax.node(x).classes {
+                        if let Some(&id) = class_id.get(c.as_str()) {
+                            admit(meter.push(&mut target_core_cols[t as usize], id), limits)?;
+                        }
+                    }
+                }
+                drop(descs);
+                meter.free(bytes);
+            }
+        }
+    } else if !target_proxies.is_empty() {
         let ok = run_target_batches(
             &plan.core_rows,
             &target_dag,
@@ -4921,7 +5035,41 @@ fn classify_with_meter(
         vec_filled_admitted(meter, n_sources, Vec::new(), limits)?;
     let mut source_target_hits: Vec<Vec<u32>> =
         vec_filled_admitted(meter, n_sources, Vec::new(), limits)?;
-    if !source_proxies.is_empty() {
+    if joined {
+        let tax = agg.core.as_ref().unwrap();
+        for &id in &source_proxies {
+            poll(limits)?;
+            let tmp = MeterGuard::admit(meter, SourceDag::proxy_class_len(id).saturating_mul(2))
+                .ok_or_else(|| mem_err(limits))?;
+            let Some(node) = tax.node_of(&SourceDag::proxy_class(id)) else {
+                return Ok(None);
+            };
+            drop(tmp);
+            let i = id as usize;
+            if node == taxonomy::BOTTOM_NODE {
+                source_unsat[i] = true;
+                continue;
+            }
+            let Some(ancs) = walk_ancestors_checked(tax, node, meter, limits)? else {
+                return Ok(None);
+            };
+            let bytes = vec_bytes(&ancs);
+            for &x in std::iter::once(&node)
+                .chain(&ancs)
+                .chain(std::iter::once(&taxonomy::TOP_NODE))
+            {
+                for c in &tax.node(x).classes {
+                    if let Some(&cid) = class_id.get(c.as_str()) {
+                        admit(meter.push(&mut source_core_subs[i], cid), limits)?;
+                    } else if let Some(t) = proxy_id(c, "R:") {
+                        admit(meter.push(&mut source_target_hits[i], t), limits)?;
+                    }
+                }
+            }
+            drop(ancs);
+            meter.free(bytes);
+        }
+    } else if !source_proxies.is_empty() {
         let ok = run_source_block(
             &plan.core_rows,
             &source_dag,

@@ -7027,13 +7027,19 @@ fn projection_filters_only_the_already_certified_direction() {
         limits: &limits,
         work: Cell::new(0),
     };
-    for kind in [Probes::Source, Probes::Target] {
+    for kind in [Probes::Source, Probes::Target, Probes::Joint] {
         let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
         cap.count = 1;
         cap.extras[l] = Some(vec![a as u32, b as u32]);
         cap.extras[a] = Some(vec![b as u32, r as u32]);
         assert!(cap.restrict_probes(Some(kind), tax, &s).unwrap());
         match kind {
+            Probes::Joint => {
+                assert_eq!(cap.extras[a], Some(vec![b as u32, r as u32]));
+                assert_eq!(cap.extras[l], Some(vec![a as u32, b as u32]));
+                assert_eq!(cap.extras[r], Some(vec![]));
+                assert!(cap.extras[b].is_none());
+            }
             Probes::Target => {
                 assert_eq!(cap.extras[a], Some(vec![r as u32]));
                 assert_eq!(cap.extras[l], Some(vec![]));
@@ -7068,7 +7074,7 @@ fn projection_filters_only_unrequested_answers_in_a_disjunctive_batch() {
     );
     let core: Vec<_> = original.iter().map(|a| &a.kind).collect();
     let core = classify(&core, &limits).0.taxonomy;
-    for kind in [Probes::Target, Probes::Source] {
+    for kind in [Probes::Target, Probes::Source, Probes::Joint] {
         let mut sat = Saturation::new();
         let admitted = std::sync::Arc::new(AtomicUsize::new(0));
         let session = Session {
@@ -7078,16 +7084,21 @@ fn projection_filters_only_unrequested_answers_in_a_disjunctive_batch() {
             peak: Cell::new(0),
             defer: Cell::new(false),
         };
-        let (true, actual, _) = probe_batch(&mut sat, &rows, &session, kind, &core)
-            .unwrap()
-            .unwrap()
-        else {
+        let (true, actual, _) = probe_batch(
+            &mut sat,
+            &rows,
+            &session,
+            kind,
+            (!matches!(kind, Probes::Joint)).then_some(&core),
+        )
+        .unwrap()
+        .unwrap() else {
             panic!("consistent probe declined")
         };
         for src in expected.nodes() {
             for dst in expected.nodes() {
                 if kind.required(match kind {
-                    Probes::Target => &dst.classes,
+                    Probes::Target | Probes::Joint => &dst.classes,
                     Probes::Source => &src.classes,
                 }) {
                     for a in &src.classes {
