@@ -1,15 +1,38 @@
 # Documentation
 
-Sparkles brings RDF storage, SPARQL queries and ontology editing into one
-engine. [Getting started](GETTING-STARTED.md) explains how they fit together
-and walks through a first query. The [published guides](https://sparkles.kclj.io/)
-cover the same material.
+Sparkles is a high-performance RDF database, OWL 2 reasoner, and ontology workbench
+written in Rust and shipped as a single binary. It combines traditional ontology
+authoring and management with modern database performance and git-like graph versioning
+in one cohesive toolset. [Getting started](GETTING-STARTED.md) walks through running
+the server or an embedded library and executing a first query. The
+[published guides](https://sparkles.kclj.io/) cover the same material.
 
 > **Sparkles is experimental.** Build the server and bindings from source.
 > There are no releases or published binding packages. Formats and APIs can change
 > without a migration path. Keep the original data, rebuild steps and a compatible build.
 
-[Learning](#learning) · [How-to guides](#how-to-guides) · [Explanation](#explanation) · [Reference](#reference)
+[Design principles](#design-principles) · [Learning](#learning) · [How-to guides](#how-to-guides) · [Explanation](#explanation) · [Reference](#reference)
+
+## Design principles
+
+Sparkles is built to feel cohesive end to end, pairing semantic web standards with
+modern database engineering. Four core design principles guide the engine and tooling:
+
+* **Shared core across CLI, server, and bindings.** Storage, querying, reasoning,
+  validation, search, and versioning run in one [Jena-inspired Rust core](ARCHITECTURE.md),
+  giving the CLI, [Fuseki-compatible HTTP server](COMPARISON.md#fuseki-migration-checklist),
+  MCP server, and [Apache Jena, rdflib, and RDF/JS bindings](integrations/README.md#libraries-and-bindings)
+  identical semantics.
+* **Performance as a foundation.** Compressed columnar storage, streaming execution
+  with disk spill, and native Rust classification keep queries, reasoning, diffs, and
+  search fast enough to run live while authoring ([benchmarks](BENCHMARKS.md)).
+* **Data and schemas versioned together.** [Naming branches, pinning commits, and diffing graphs](storage/versioning.md)
+  treat class axioms, validation shapes, and RDF data as one unit so teams can inspect
+  inferred effects and test application queries before merging.
+* **First-class developer and curator tooling.** Shipping the formatter, linter,
+  [language server](editors.md), and [browser workbench](visualization/ui-tour.md)
+  in the same binary as the database keeps ontology authors and application engineers
+  working against the same live graph.
 
 ## Learning
 

@@ -260,34 +260,34 @@ const results = [
   return chart;
 });
 
-const designPillars = [
+const designPrinciples = [
   {
     icon: "ph:stack",
-    title: "One engine for graph workflows",
-    body: "RDF, SPARQL 1.0–1.2, OWL 2 reasoning, SHACL and ShEx guards, text, vector and spatial search, versioned branches, and grounded MCP memory share one store.",
-    href: "/features/",
-    linkLabel: "Feature guide",
+    title: "Shared core across CLI, server, and bindings",
+    body: "Storage, querying, reasoning, validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI, Fuseki-compatible HTTP server, MCP server, and language bindings identical semantics.",
+    href: "/integrations/",
+    linkLabel: "Libraries and bindings",
   },
   {
     icon: "ph:lightning",
     title: "Performance as a foundation",
-    body: "Sub-millisecond indexed lookups, millisecond-scale WatDiv joins, native Rust OWL 2 EL and DL classification, parallel bulk loads, and low resident memory.",
+    body: "Compressed columnar storage, streaming execution with disk spill, and native Rust classification keep queries, reasoning, diffs, and search fast enough to run live while authoring.",
     href: "/benchmarks/",
     linkLabel: "Benchmarks",
   },
   {
-    icon: "ph:wrench",
-    title: "Developer and curator tooling",
-    body: "Run a single Fuseki-compatible binary or embed in Rust, Python, JVM, and Node.js, backed by a formatter, linter, LSP, and dry-run edit previews.",
-    href: "/getting-started/",
-    linkLabel: "Get started",
+    icon: "ph:git-branch",
+    title: "Data and schemas versioned together",
+    body: "Named branches, pinned commits, and graph diffs treat class axioms, validation shapes, and RDF data as one unit so teams can inspect inferred effects and test queries before merging.",
+    href: "/storage/versioning/",
+    linkLabel: "Versions and branches",
   },
   {
-    icon: "ph:browser",
-    title: "Live browser workbench",
-    body: "Explore graphs, scrub time-travel diffs, trace reasoning proofs, classify ontologies, and merge branches directly in the browser.",
+    icon: "ph:wrench",
+    title: "First-class developer and curator tooling",
+    body: "The formatter, linter, language server, and browser workbench ship in the same binary as the database, keeping ontology authors and application engineers working against the same live graph.",
     href: "/visualization/ui-tour/",
-    linkLabel: "UI tour",
+    linkLabel: "Workbench and UI tour",
   },
 ];
 
@@ -302,7 +302,7 @@ const conformance = [
 ---
 
 <BaseLayout
-  title="Sparkles RDF graph database and ontology workbench"
+  title="Sparkles RDF database, OWL 2 reasoner, and ontology workbench"
   description={config.description}
   markdownUrl="/index.md"
 >
@@ -326,13 +326,9 @@ const conformance = [
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Sparkles is an RDF database and ontology workbench written in Rust.
-              Query SPARQL, classify OWL 2 ontologies, enforce SHACL and ShEx write guards,
-              search text and vectors, and stage changes on branches in one engine.
-            </p>
-            <p class="mt-4 max-w-xl text-muted-foreground">
-              Pin a snapshot to reproduce an earlier answer or{" "}
-              <a class="sp-link" href={href("/ai/#agent-memory")}>trace a fact to its source</a>.
+              Sparkles is a high-performance Rust RDF database, OWL 2 reasoner, and ontology
+              workbench in a single binary that pairs semantic web standards with modern
+              database engineering.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
@@ -388,23 +384,36 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Core Philosophy (4 Pillars) ---- */}
+      {/* ---- Design principles ---- */}
       <section aria-labelledby="principles-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
-          <h2 id="principles-heading" class="sp-h2">
-            Design principles
-          </h2>
-          <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {designPillars.map((item) => (
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="principles-heading" class="sp-h2">
+                Design principles
+              </h2>
+              <p class="mt-2 text-[0.9375rem] leading-relaxed text-muted-foreground">
+                Sparkles is built to feel cohesive end to end, pairing semantic web standards
+                with modern database engineering around four core design principles.
+              </p>
+            </div>
+            <a href={href("/features/#design-principles")} class="sp-link shrink-0 text-sm">
+              Feature guide →
+            </a>
+          </div>
+          <div class="mt-6 grid gap-4 sm:grid-cols-2">
+            {designPrinciples.map((item) => (
               <a
                 href={href(item.href)}
                 class="group flex flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
               >
-                <span class="flex size-8 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                  <Icon name={item.icon} class="size-4" />
-                </span>
-                <h3 class="mt-3.5 text-sm font-semibold leading-snug text-foreground">{item.title}</h3>
-                <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{item.body}</p>
+                <div class="flex items-center gap-3">
+                  <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                    <Icon name={item.icon} class="size-4" />
+                  </span>
+                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
+                </div>
+                <p class="mt-3 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
                 <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
                   {item.linkLabel} →
                 </span>

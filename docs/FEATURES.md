@@ -6,13 +6,12 @@ description: Core design principles and capability index covering SPARQL queryin
 
 ## Design principles
 
-Graph projects routinely split storage, reasoning, validation, search, and versioning across separate services. Sparkles puts RDF storage, SPARQL 1.0–1.2, OWL 2 reasoning, SHACL and ShEx write guards, full-text, vector and spatial search, versioned branches, and grounded MCP agent memory in one Rust engine ([system design](ARCHITECTURE.md)).
+Sparkles is built to feel cohesive end to end, pairing semantic web standards with modern database engineering. Four core design principles guide the engine and tooling:
 
-Performance is a prerequisite for keeping those workflows together. Seven compressed quad permutations, a streaming cost-based executor, and native Rust OWL 2 EL and DL classification deliver sub-millisecond indexed lookups, millisecond-scale WatDiv joins, fast bulk loads, and low resident memory ([benchmarks](BENCHMARKS.md)).
-
-Developers and curators share the same binary. Deploy a Fuseki-compatible HTTP server, embed native bindings in Rust, Python, JVM, or Node.js, check files with the built-in formatter, linter, and LSP, and inspect dry-run commit previews before writing ([getting started](GETTING-STARTED.md)).
-
-Engine speed turns directly into live browser workflows. Curators explore graphs, scrub time-travel diffs, trace reasoning proofs, classify ontologies, and merge branches in the embedded web workbench ([UI tour](visualization/ui-tour.md)).
+- **Shared core across CLI, server, and bindings.** Semantic web stacks often split across separate stores, external reasoners, and divergent client libraries, causing subtle drift between local scripts, embedded apps, and production services. Running storage, querying, reasoning, validation, search, and versioning in one [Jena-inspired Rust core](ARCHITECTURE.md) gives the CLI, [Fuseki-compatible HTTP server](COMPARISON.md#fuseki-migration-checklist), MCP server, and [Apache Jena, rdflib, and RDF/JS bindings](integrations/README.md#libraries-and-bindings) identical semantics.
+- **Performance as a foundation.** Slow queries, multi-minute ontology classifications, and heavy memory footprints force interactive work into batch jobs. Compressed columnar storage, streaming execution with disk spill, and native Rust classification keep reasoning, diffs, and search fast enough to run live while authoring ([benchmarks](BENCHMARKS.md)).
+- **Data and schemas versioned together.** In an RDF graph, editing a class axiom or validation shape can change query answers even when the data stays the same. [Naming branches, pinning commits, and diffing graphs](storage/versioning.md) treat schema and data changes as one unit so teams can inspect inferred effects and test application queries before merging.
+- **First-class developer and curator tooling.** Ontology authors and application engineers rarely share one workflow, leaving schemas disconnected from the services that query them. Shipping the formatter, linter, [language server](editors.md), and [browser workbench](visualization/ui-tour.md) in the same binary as the database keeps both roles working against the same live graph ([getting started](GETTING-STARTED.md)).
 
 ## Status, compatibility and gaps
 

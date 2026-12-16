@@ -4,7 +4,7 @@ description: Run Sparkles with Docker, Kubernetes, Nix, or embedded libraries, c
 
 # Getting started
 
-Sparkles combines an RDF database, a SPARQL 1.2 query engine, an OWL 2 and SHACL workbench, and immutable commits with zero-copy branches in one binary. Run the HTTP server when multiple clients or the web UI share a dataset, or embed a language binding when one application owns the store directory directly. See the [museum tutorial](examples/museum/README.md) for a guided walkthrough, or jump to the [CLI reference](USAGE.md) and [HTTP API](API.md).
+Sparkles is a high-performance RDF database, OWL 2 reasoner, and ontology workbench written in Rust and shipped as a single binary. It combines traditional ontology authoring and management with modern database performance and git-like graph versioning in one cohesive toolset. Run the HTTP server when multiple clients or the web UI share a dataset, or embed a language binding when one application owns the store directory directly. Review the [design principles](FEATURES.md#design-principles) for how the components fit together, follow the [museum tutorial](examples/museum/README.md) for a guided walkthrough, or jump to the [CLI reference](USAGE.md) and [HTTP API](API.md).
 
 > **Experimental software:** Keep source data and rebuild steps. On-disk formats and APIs can change without a migration path, and restores require a compatible build.
 
