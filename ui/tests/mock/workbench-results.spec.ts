@@ -276,3 +276,40 @@ test('cancelling a comparison leaves the original ASK and its empty-result actio
   await expect(badge).toContainText('Off ASK true');
   await expect(badge).not.toContainText('rows');
 });
+
+test('mixed numeric sorting keeps ties stable and a clicked cell starts keyboard navigation', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const datatype = 'http://www.w3.org/2001/XMLSchema#integer';
+  await page.route(/\/org\/sparql\?/, (route) =>
+    route.fulfill({
+      headers,
+      json: {
+        queryType: 'SELECT',
+        vars: ['x'],
+        rows: ['-2', '-3', '-10', '-02'].map((value) => [
+          { type: 'literal', value, datatype: value === '-3' ? undefined : datatype },
+        ]),
+        meta: { commit: 7, sentRows: 4, totalRows: 4 },
+      },
+    }),
+  );
+  await open(page);
+  await runQueryButton(page).click();
+  const grid = resultsGrid(page);
+  const sort = grid.getByTitle('Sort by ?x');
+  await sort.press('Enter');
+  const cells = grid.getByRole('gridcell');
+  await expect(cells).toContainText(['-10', '-2', '-02', '-3']);
+  await sort.press('Enter');
+  await expect(cells).toContainText(['-3', '-2', '-02', '-10']);
+  await cells.nth(1).click();
+  await expect(grid).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Control+c');
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(`"-02"^^<${datatype}>`);
+});

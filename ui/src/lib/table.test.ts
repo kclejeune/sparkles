@@ -68,3 +68,9 @@ it('keeps lexical, datatype, language and direction in RDF clipboard syntax', ()
   );
   expect(toSparql(iri('urn:a'))).toBe('<urn:a>');
 });
+
+it('orders mixed keys consistently and preserves numeric ties in both directions', () => {
+  const mixed = [[int('-2')], [str('-3')], [int('-10')], [int('-02')], [null]];
+  expect(sortedOrder(mixed, { col: 0, dir: 1 }, {})).toEqual([2, 0, 3, 1, 4]);
+  expect(sortedOrder(mixed, { col: 0, dir: -1 }, {})).toEqual([1, 0, 3, 2, 4]);
+});

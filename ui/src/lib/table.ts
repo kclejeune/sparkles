@@ -44,7 +44,10 @@ export function sortedOrder(
     if (ka == null) return 1;
     if (kb == null) return -1;
     if (typeof ka === 'number' && typeof kb === 'number') return (ka - kb) * dir;
-    return coll.compare(String(ka), String(kb)) * dir;
+    // Mixing numeric comparison with text collation can create cycles for negative values.
+    if (typeof ka === 'number') return -dir;
+    if (typeof kb === 'number') return dir;
+    return coll.compare(ka, kb) * dir;
   });
   return idx;
 }

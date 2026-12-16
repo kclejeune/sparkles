@@ -356,10 +356,10 @@
             </div>
           {/if}
           {#each row as term, c (c)}
+            <!-- svelte-ignore a11y_interactive_supports_focus (The grid owns focus through aria-activedescendant.) -->
             <div
               class="cell td"
               role="gridcell"
-              tabindex="-1"
               id={cellId(start + k, c)}
               class:current={cursor.row === start + k && cursor.col === c}
               onpointerdown={() => (cursor = { row: start + k, col: c })}
