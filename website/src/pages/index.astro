@@ -55,10 +55,10 @@ for row in &ds.select("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10")? {
 }`,
   python: `from sparkles import Dataset
 
-ds = Dataset("mydb")
-ds.load(path="data.ttl.gz")
-for row in ds.query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10"):
-    print(row["s"], row["p"], row["o"])`,
+with Dataset("mydb") as ds:
+    ds.load(path="data.ttl.gz")
+    for row in ds.query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10"):
+        print(row["s"], row["p"], row["o"])`,
   node: `import { Dataset } from "@sparkles-rdf/engine";
 
 const ds = await Dataset.open("mydb");
@@ -87,7 +87,8 @@ try (var dsg = SparklesDatasets.open(Path.of("mydb"))) {
     }
   });
 }`,
-  mcp: `sparkles serve --data ./data \\
+  mcp: `# Read-only MCP (writes require --mcp-allow-update)
+sparkles serve --data ./data \\
   --mcp --mcp-dataset catalog --mcp-profile explore`,
 };
 

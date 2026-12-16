@@ -136,10 +136,10 @@ for row in &ds.select("SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10")? {
 ```python
 from sparkles import Dataset
 
-ds = Dataset("mydb")
-ds.load(path="data.ttl.gz")
-for row in ds.query("SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"):
-    print(row["s"], row["p"], row["o"])
+with Dataset("mydb") as ds:
+    ds.load(path="data.ttl.gz")
+    for row in ds.query("SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"):
+        print(row["s"], row["p"], row["o"])
 ```
 
 **JVM / Apache Jena** (`sparkles-jena` `DatasetGraph`, built with `mise run jvm:build`):
@@ -163,7 +163,7 @@ try (DatasetGraphSparkles dsg = SparklesDatasets.open(Path.of("mydb"))) {
 }
 ```
 
-**JavaScript / TypeScript** (`@sparkles-rdf/client` over HTTP, or `@sparkles-rdf/engine` in Node.js, built with `mise run node:build`):
+**JavaScript / TypeScript** (`@sparkles-rdf/client` over HTTP, or embedded async `@sparkles-rdf/engine` in Node.js with `await Dataset.open("mydb")` and `await ds.close()`, built with `mise run node:build`):
 
 ```ts
 import { SparklesClient } from "@sparkles-rdf/client";
@@ -206,7 +206,7 @@ With a server listening on `http://localhost:3030` (from Docker Compose, Nix, or
    curl --retry 5 -fsS http://localhost:3030/$/ready/catalog
    ```
 
-2. **Upload an RDF file.** Write a sample Turtle file (or use your own) and send it to the Graph Store Protocol endpoint (or use the dataset's **Upload** view in `/ui/`). Sparkles also reads N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, and Jena binary formats, and accepts multipart file uploads at `POST /catalog/upload`:
+2. **Upload an RDF file.** Write a sample Turtle file (or use your own) and send it to the Graph Store Protocol endpoint (or use the dataset's **Upload** view in `/ui/`). `PUT` replaces the target graph's existing contents; use `POST` to append into an existing graph. Sparkles also reads N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, and Jena binary formats, and accepts multipart file uploads at `POST /catalog/upload`:
 
    ```sh
    printf '%s\n' '<https://example.org/book> <https://example.org/title> "A book" .' > data.ttl
