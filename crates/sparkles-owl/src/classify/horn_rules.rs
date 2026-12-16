@@ -110,8 +110,8 @@ pub struct HornSt {
     /// lazily allocated dominance state (only populated when `HornIx::dominate` is true)
     pub dom: Option<Box<DomSt>>,
     /// the prefixes of `alls` and `holders` already flushed to the first `flushed_succ`
-    /// entries of `succ` while the context was real and satisfiable, so later `dirty`
-    /// flushes do not resend old universal fillers to nominal successors (roadmap item 1620)
+    /// entries of `succ`. Eager terminologies skip roles unaffected by new universals.
+    /// Real satisfiable contexts use the same prefixes for nominal successors.
     pub flushed_alls: u32,
     pub flushed_holders: u32,
     pub flushed_succ: u32,
@@ -2229,6 +2229,33 @@ fn flush_r3<S: Sink, const DEFER: bool>(
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
     let hi = ix.horn.as_deref();
     let mut scan_work = st.r3.reads();
+    // In an eager terminology the core and proof rows of a successor
+    // are fixed. On the next dirty flush only a new universal on a
+    // superrole can change the fillers. A signature collision merely
+    // repeats the old work. Pending links are outside the saved prefix.
+    let track = was_dirty && !DEFER && !dominates(ix) && !ix.has_individuals();
+    let mut touched = 0u64;
+    if track && prev_succ != 0 {
+        for &(r, _) in &h.alls[prev_alls..] {
+            if proof_step(&mut scan_work, scratch.out).is_err() {
+                return false;
+            }
+            touched |= 1 << (r % 64);
+        }
+        if let Some(hi) = hi {
+            for &hd in &h.holders[prev_holders..] {
+                if proof_step(&mut scan_work, scratch.out).is_err() {
+                    return false;
+                }
+                for &r in hi.blocks.r3_roles_by_id(hi.blocks.id_of(hd)) {
+                    if proof_step(&mut scan_work, scratch.out).is_err() {
+                        return false;
+                    }
+                    touched |= 1 << (r % 64);
+                }
+            }
+        }
+    }
     let collect_fillers =
         |r: Role, scan_work: &mut usize, scratch: &mut Scratch<'_, S>| -> Option<Vec<Ex>> {
             // Collect the common case on the stack. Charge one exact allocation
@@ -2402,6 +2429,21 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         if idx != 0 && idx.is_multiple_of(POLL) && !scratch.out.go_on() {
             return false;
         }
+        if track && idx < prev_succ && touched & (1 << (r % 64)) == 0 {
+            let mut matched = false;
+            for &sup in roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice) {
+                if proof_step(&mut scan_work, scratch.out).is_err() {
+                    return false;
+                }
+                if touched & (1 << (sup % 64)) != 0 {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                continue;
+            }
+        }
         if !was_dirty && dom.is_some_and(|d| d.dominated.contains(&(r, n))) {
             continue;
         }
@@ -2551,7 +2593,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         }
     }
     st.r3.carry(scan_work);
-    if use_nom_fast && was_dirty && !dominates(ix) && !scratch.out.stopped() {
+    if (track || (use_nom_fast && was_dirty && !dominates(ix))) && !scratch.out.stopped() {
         h.flushed_alls = h.alls.len() as u32;
         h.flushed_holders = h.holders.len() as u32;
         h.flushed_succ = h.succ.list.len() as u32;
@@ -5193,6 +5235,53 @@ mod tests {
             out.clear();
             super::super::saturate::flatten(ix, e, out);
         }
+    }
+
+    #[test]
+    fn repeat_flush_revisits_subroles_and_new_links_only() {
+        #[derive(Default)]
+        struct Seen(Vec<Role>);
+        impl Sink for Seen {
+            fn send(&mut self, _: Ex, _: Concl) {
+                unreachable!()
+            }
+            fn me(&mut self, c: Concl) {
+                if let Concl::Succ(r, _) = c {
+                    self.0.push(r);
+                }
+            }
+            fn core(&self, _: &Index, e: Ex, out: &mut Vec<Ex>) {
+                out.clear();
+                out.push(e);
+            }
+            fn conjunction(&mut self, core: &[Ex]) -> Option<Ex> {
+                Some(core[0])
+            }
+        }
+        let (mut ix, cs) = index(8);
+        ix.horn.as_mut().unwrap().dominate = false;
+        ix.roles.sup = vec![vec![0], vec![1, 2], vec![2]];
+        let mut st = State::default();
+        let h = hs(&mut st);
+        h.alls.extend([(0, cs[0]), (1, cs[1])]);
+        h.succ.insert((0, cs[2]));
+        h.succ.insert((1, cs[3]));
+        h.dirty = true;
+        let mut sink = Seen::default();
+        flush(&ix, cs[4], &mut st, &mut sink);
+        assert_eq!(sink.0, [0, 1]);
+        let h = hs(&mut st);
+        h.alls.push((2, cs[5]));
+        h.succ.insert((0, cs[6]));
+        h.dirty = true;
+        sink.0.clear();
+        flush(&ix, cs[4], &mut st, &mut sink);
+        assert_eq!(sink.0, [1, 0]);
+        hs(&mut st).forget_dominance();
+        hs(&mut st).dirty = true;
+        sink.0.clear();
+        flush(&ix, cs[4], &mut st, &mut sink);
+        assert_eq!(sink.0, [0, 1, 0]);
     }
 
     #[test]
