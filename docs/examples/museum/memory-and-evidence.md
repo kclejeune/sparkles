@@ -48,7 +48,7 @@ sparkles snapshot create --loc "$db" original
 Record the durable dataset ID and head commit, then recall the engraving claim for *Salt Marsh* (`m:p3`).
 
 ```sh
-sparkles log --loc "$db" --format json --limit 1 | jq '{datasetId, commit}'
+sparkles log --loc "$db" --format json --limit 1 | jq '{datasetId, head}'
 sparkles memory recall --loc "$db" \
   --at snapshot:original \
   --graph https://museum.example/plates \
@@ -93,14 +93,45 @@ Confirm these changes:
 
 ## Evidence policies, valid time, and withdrawal
 
-For multi-reviewer governance, independent support tracking, valid-time intervals, and explicit claim withdrawal, run Sparkles with the [evidence profile](../../ai/graphrag-and-ingestion.md#evidence-profile) (`sparkles::evidence::profile(1)`) and [valid-time profile](../../ai/graphrag-and-ingestion.md#valid-time-profile) (`sparkles::valid_time::profile(1)`). Start a local server against a dataset and configure the six managed evidence graphs (`sources`, `proposals`, `decisions`, `supports`, `identities`, and `projections`) via `PUT /$/evidence/museum/settings`. Once enabled, Sparkles locks those graphs in `managed.json` and rejects direct writes with `409 profile-managed-graph`.
+For multi-reviewer governance, independent support tracking, valid-time intervals, and explicit claim withdrawal, run Sparkles with the [evidence profile](../../ai/graphrag-and-ingestion.md#evidence-profile) (`sparkles::evidence::profile(1)`) and [valid-time profile](../../ai/graphrag-and-ingestion.md#valid-time-profile) (`sparkles::valid_time::profile(1)`). Start a local server against a dataset and configure the six managed graph roles (`sourceRecords`, `proposals`, `decisions`, `supports`, `identity`, and `projections`) plus a named review policy via `PUT /$/evidence/museum/settings`. Once enabled, Sparkles locks those graphs in `managed.json` and rejects direct writes with `409 profile-managed-graph`.
+
+```sh
+curl -fsS -X PUT http://127.0.0.1:3030/$/evidence/museum/settings \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "format": 1,
+    "profile": 1,
+    "enabled": true,
+    "sourceRecords": ["https://museum.example/ev/sources"],
+    "proposals": ["https://museum.example/ev/claims"],
+    "decisions": ["https://museum.example/ev/decisions"],
+    "supports": ["https://museum.example/ev/supports"],
+    "identity": ["https://museum.example/ev/identity"],
+    "projections": ["https://museum.example/ev/accepted"],
+    "policies": {
+      "catalog-credits": {
+        "version": 1,
+        "admittedKinds": ["reported"],
+        "requiredScope": [],
+        "conflicts": "refuse",
+        "boundary": [
+          "https://museum.example/ev/sources",
+          "https://museum.example/ev/claims"
+        ],
+        "decisions": "https://museum.example/ev/decisions",
+        "supports": "https://museum.example/ev/supports",
+        "output": "https://museum.example/ev/accepted"
+      }
+    }
+  }'
+```
 
 ### Propose and review with valid time and server availability
 
-Submit a museum claim occurrence with `POST /museum/claims`. Include the source revision, the N-Triples proposition string, idempotency key, and historical `validity` bounds. Sparkles stamps server-owned `ev:firstAvailableAt` automatically on the source revision and rejects caller-supplied availability timestamps with `400 invalid-proposal`, preventing backdating of when a claim entered the system ([valid-time profile](../../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)).
+Submit a museum claim occurrence with `POST /museum/claims` and capture the JSON receipt. Include the source revision, the N-Triples proposition string, idempotency key, and historical `validity` bounds. Sparkles stamps server-owned `ev:firstAvailableAt` automatically on the source revision and rejects caller-supplied availability timestamps with `400 invalid-proposal`, preventing backdating of when a claim entered the system ([valid-time profile](../../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)).
 
 ```sh
-curl -fsS -X POST http://127.0.0.1:3030/museum/claims \
+proposal_receipt=$(curl -fsS -X POST http://127.0.0.1:3030/museum/claims \
   -H 'Content-Type: application/json' \
   -d '{
     "idempotencyKey": "p3-register-1",
@@ -135,45 +166,56 @@ curl -fsS -X POST http://127.0.0.1:3030/museum/claims \
         }
       }
     }]
-  }'
+  }')
+
+head=$(printf '%s' "$proposal_receipt" | jq -r '.commit')
+claim_iri=$(printf '%s' "$proposal_receipt" | jq -r '.records[] | select(.key == "claim") | .iri')
+claim_digest=$(printf '%s' "$proposal_receipt" | jq -r '.records[] | select(.key == "claim") | .recordDigest')
 ```
 
-Accept the claim under a configured review policy (`POST /museum/claims/review`), pinning `policyVersion`, `ifHead`, and the `targetDigest` returned by the proposal.
+Accept the claim under the `catalog-credits` policy (`POST /museum/claims/review`), passing the exact head (`ifHead`) and the `iri` and `recordDigest` derived from `proposal_receipt`.
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:3030/museum/claims/review \
   -H 'Content-Type: application/json' \
-  -d '{
-    "policy": "catalog-credits",
-    "policyVersion": 1,
-    "ifHead": 2,
-    "idempotencyKey": "review-p3-1",
-    "decisions": [{
-      "key": "d1",
-      "target": "<claim-iri>",
-      "targetDigest": "<claim-record-digest>",
-      "disposition": "accepted"
-    }]
-  }'
+  -d "$(jq -n \
+    --argjson head "$head" \
+    --arg target "$claim_iri" \
+    --arg digest "$claim_digest" \
+    '{
+      policy: "catalog-credits",
+      policyVersion: 1,
+      ifHead: $head,
+      idempotencyKey: "review-p3-1",
+      decisions: [{
+        key: "d1",
+        target: $target,
+        targetDigest: $digest,
+        disposition: "accepted"
+      }]
+    }')"
 ```
 
-Acceptance records an `ev:AcceptanceSupport` in the supports graph and projects `m:p3 m:engraver m:mv` into the policy's output graph. Point-in-time queries with `?at=` inspect the recorded revision at any commit, while valid-time queries filter half-open `[validFrom, validUntil)` intervals without altering `?at=` snapshot semantics.
+`ifHead` must match the exact branch head, and acceptance is distinct from projection: an acceptance records an `ev:AcceptanceSupport` and projects the proposition into the policy's output graph only when the claim is positive, its kind is admitted by the policy (`reported`), and all required scope predicates are present; otherwise the acceptance is recorded with `notProjected` and an `ev:projectionNote` ([evidence reviews](../../API.md#evidence-reviews)). Point-in-time queries with `?at=` inspect the recorded revision at any commit, while valid-time queries filter half-open `[validFrom, validUntil)` intervals without altering `?at=` snapshot semantics.
 
 ### Withdraw a claim and verify last support
 
-When archival review disproves the `register-1` entry without asserting a contrary claim in the same step, withdraw the claim occurrence via `POST /museum/claims/withdraw` using the claim IRI and its `recordDigest` ([evidence reviews](../../API.md#evidence-reviews)).
+When archival review disproves the `register-1` entry without asserting a contrary claim in the same step, withdraw the claim occurrence via `POST /museum/claims/withdraw` using the derived `claim_iri` and `claim_digest` ([evidence reviews](../../API.md#evidence-reviews)).
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:3030/museum/claims/withdraw \
   -H 'Content-Type: application/json' \
-  -d '{
-    "idempotencyKey": "withdraw-p3-1",
-    "withdrawals": [{
-      "key": "w1",
-      "target": "<claim-iri>",
-      "targetDigest": "<claim-record-digest>"
-    }]
-  }'
+  -d "$(jq -n \
+    --arg target "$claim_iri" \
+    --arg digest "$claim_digest" \
+    '{
+      idempotencyKey: "withdraw-p3-1",
+      withdrawals: [{
+        key: "w1",
+        target: $target,
+        targetDigest: $digest
+      }]
+    }')"
 ```
 
 Sparkles records an `ev:Withdrawal` carrying `prov:invalidatedAtTime` (the commit timestamp) in the claim's graph and ends its live supports. Check how last-support accounting behaves in `changed`:
@@ -190,7 +232,7 @@ Operating memory and evidence workflows safely across teams and agents depends o
 
 | Operation | Required grants and safeguards |
 |---|---|
-| **Memory reads (`recall`, SPARQL)** | Evaluated through the caller's graph and triple grants; `reviewedOnly` isolates unreviewed inbox facts from readers. |
+| **Memory reads (`recall`, SPARQL)** | Evaluated through caller graph and triple grants. `recall` filters unreviewed entries via `statuses` (CLI `--reviewed-only` maps to `["reviewed"]`), while SPARQL relies on explicit graph scope and grants. |
 | **MCP writes (`assert_facts`, `sparql_update`)** | Require explicit opt-in (`--mcp-allow-update` and write grants on the target graph); setting `sparqlUpdates: "review"` in `memory.json` redirects `main` updates to `proposals.{agent}.updates`. |
 | **Evidence review (`claims/review`)** | Needs read and update grants on the policy's decisions, supports, and output graphs, plus read access to the target, every linked evidence reference, and every negative claim in the policy boundary. Unreadable evidence returns `422 evidence-unavailable` so hidden records are not disclosed. |
 | **Evidence withdrawal (`claims/withdraw`)** | Needs update grants on each claim's graph and on the output graph, plus read grants on the decisions, supports, and output graphs of every review policy so older supports end cleanly. |
@@ -199,8 +241,8 @@ Because acceptance projects a proposition into the policy's output graph, admini
 
 ### Privacy and redaction
 
-- Running memory and evidence workflows without a model keeps all passages, quotes, and provenance strictly local to the Sparkles store with zero outbound requests.
-- When ingestion or agent sync is enabled, `memory.redaction` applies regexes, optional PII and entropy detectors, allow lists, and exact secret filters under `redaction.serverIngest` (`redact` by default, or `refuse`) before text reaches storage or any model provider ([server-side extraction and redaction](../../ai/graphrag-and-ingestion.md#server-side-extraction-and-redaction)).
+- In the local fixture workflow without enabled remote model providers, `SERVICE` federation, or webhooks, passages, quotes, and provenance remain local to the Sparkles store with zero outbound requests.
+- For server-side document ingestion, `memory.redaction` applies regexes, optional PII and entropy detectors, allow lists, and exact secret filters under `redaction.serverIngest` (`redact` by default, or `refuse`) before text reaches storage or an extraction model ([server-side extraction and redaction](../../ai/graphrag-and-ingestion.md#server-side-extraction-and-redaction)). Agent synchronization and direct claim registration apply their own client-side or endpoint policies rather than `redaction.serverIngest`.
 - Stage profiling (`RUST_LOG=warn,sparkles::ask::profile=debug`) logs bounded stage timings without recording questions, IRIs, prompts, or error payloads.
 
 ### Costs and budgets

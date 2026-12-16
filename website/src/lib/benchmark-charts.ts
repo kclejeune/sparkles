@@ -2040,7 +2040,7 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "dl-ore591-hermit-1t",
             title: "ORE 2015 DL vs HermiT 1.4.5 (1T · 458 common ok)",
-            subtitle: "Lower is better · log scale · total wall time · 30 s cap",
+            subtitle: "Lower is better · log scale · total wall time · HermiT 30 s cap",
             direction: "lower",
             scale: "log",
             headline: fmtSec(her1.a_total_s),

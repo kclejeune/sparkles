@@ -102,7 +102,7 @@ When a SPARQL query joins local graphs with remote `SERVICE` endpoints, an appli
 
 ### Simplest existing way today
 
-Callers omit `SILENT` when remote failures must abort the query, inspect server access logs, and observe `G10` `SERVICE` cache and request metrics (item 1340). External SPARQL endpoints outside Sparkles rarely advertise snapshot or commit identifiers, limiting strict snapshot pinning to Sparkles-to-Sparkles federation or custom proxies.
+Callers omit `SILENT` when remote failures must abort the query and inspect server access logs. Planned `G10` `SERVICE` cache and per-host metrics (item 1340) are not yet shipped. External SPARQL endpoints outside Sparkles rarely advertise snapshot or commit identifiers, limiting strict snapshot pinning to Sparkles-to-Sparkles federation or custom proxies.
 
 ### Recommendation
 
@@ -146,7 +146,7 @@ Analytics and data-science workflows in Python (`polars`, `duckdb`, `pyarrow`) a
 
 ### Simplest existing way today
 
-Applications iterate row-by-row over the Python, Node.js, or JVM bindings and copy values into DataFrames, or export CSV/TSV/Parquet through the mapping and export paths ([F19](F19-mappings-and-virtual-graphs/README.md)). Row-wise FFI conversion adds per-cell overhead on large results (item 33), while plain CSV and TSV collapse RDF term kinds and datatypes.
+Applications iterate row-by-row over the Python, Node.js, or JVM bindings and copy values into DataFrames, or export CSV/TSV/Parquet through the mapping and export paths ([F19](F19-mappings-and-virtual-graphs/README.md)). Row-wise FFI conversion adds per-cell overhead on large results (item 33), while plain CSV collapses RDF term kinds and datatypes (TSV preserves RDF term syntax but still requires text parsing).
 
 ### Recommendation
 
