@@ -90,6 +90,16 @@ export const DOC_SECTIONS: readonly DocSection[] = [
       page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
         description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
       }),
+      page(
+        "examples/museum/ontology-and-validation",
+        "Museum ontology & validation",
+        "examples/museum/ontology-and-validation.md",
+      ),
+      page(
+        "examples/museum/memory-and-evidence",
+        "Museum memory & evidence",
+        "examples/museum/memory-and-evidence.md",
+      ),
     ],
   },
   {

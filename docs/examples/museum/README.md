@@ -221,3 +221,10 @@ while the answers need to be reproducible. A commit number alone cannot
 keep history readable across compaction. The snapshots live inside the
 store, so they disappear when the temporary directory is removed. For the
 provenance attached to each assertion, see [memory writes](../../API.md#memory-writes).
+
+## Companion museum tutorials
+
+Continue with the same museum collection to explore reasoning, validation baselines, and evidence governance in depth:
+
+- [Museum ontology and validation tutorial](ontology-and-validation.md) traces attributions to their owning graphs, previews an `owl:sameAs` link on a branch, catches an unintended inference, explains reasoning coverage and fallback, and compares `warn`, `--grandfather`, and `reject` validation baselines while verifying `main` stays untouched.
+- [Museum memory and evidence tutorial](memory-and-evidence.md) reviews, recalls, corrects, and withdraws a museum claim without a model while checking citations, recorded revisions, valid time, last-support removal, grants, privacy, costs, and evaluation.

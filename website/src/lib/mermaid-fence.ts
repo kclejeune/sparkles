@@ -55,6 +55,7 @@ const summaries = new Map([
   ["participant C as Compactor", "Readers keep their snapshots while compaction builds a replacement."],
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
+  ["Museum sources and passages", "Deterministic source assessment, claim review, valid-time and last-support checks stay separate from optional model-backed retrieval and generation."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

@@ -19,9 +19,9 @@ reasoning and validation to the changes they help check.
 
 | Audience | First exercise | Next step |
 |---|---|---|
-| Ontology curators | [Explore the ontology workbench](visualization/ontology-workbench.md). Check class hierarchies, DL Query, and branch-based edits. | [Test a SHACL guard](reasoning/validation.md#write-time-validation), then [review and merge a branch](USAGE.md#branches-and-merges) in the web UI. |
-| Application developers | [Create and query a dataset over HTTP](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui). Upload RDF via Graph Store Protocol and query it at `/sparql`. | [Pin a snapshot](storage/versioning.md#time-travel-and-snapshots) and compare the original answer with the current one. |
-| AI developers | [Recall a cited fact](ai/README.md#agent-memory) without a model or API key. Find the commit and the quote “Title: A book” from `urn:catalog`. | [Connect an MCP client](USAGE.md#mcp-server-llm-agents) and check [memory grants](USAGE.md#agent-memory-grants) before enabling writes. |
+| Ontology curators | Follow the [museum ontology and validation tutorial](examples/museum/ontology-and-validation.md) to trace attributions, preview `owl:sameAs` on a branch, and check SHACL baselines. | [Explore the ontology workbench](visualization/ontology-workbench.md), then [review and merge a branch](USAGE.md#branches-and-merges) in the web UI. |
+| Application developers | [Create and query a dataset over HTTP](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui). Upload RDF via Graph Store Protocol and query it at `/sparql`. | Follow the [museum tutorial](examples/museum/README.md) and [pin a snapshot](storage/versioning.md#time-travel-and-snapshots) to compare original and corrected answers. |
+| AI developers | Follow the [museum memory and evidence tutorial](examples/museum/memory-and-evidence.md) without a model to review, recall, correct, and withdraw cited claims. | [Connect an MCP client](USAGE.md#mcp-server-llm-agents) and check [memory grants](USAGE.md#agent-memory-grants) before enabling writes. |
 
 ## How-to guides
 

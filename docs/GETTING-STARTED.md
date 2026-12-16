@@ -227,7 +227,7 @@ Move from a running server to guided workflows, security hardening, operations, 
 
 | Topic | What it covers | Guide |
 |---|---|---|
-| Museum tutorial | End-to-end walkthrough of branches, write-time SHACL guards, cited memory assertions, and snapshot audits. | [Museum catalog tutorial](examples/museum/README.md) |
+| Museum tutorials | End-to-end walkthroughs covering branches, write-time SHACL baselines, OWL reasoning previews, cited memory, and evidence withdrawal. | [Catalog](examples/museum/README.md), [Ontology & validation](examples/museum/ontology-and-validation.md), [Memory & evidence](examples/museum/memory-and-evidence.md) |
 | UI tour and gallery | Visual overview of `/ui/`, including query exploration, OWL 2/SHACL editing, and history diffs. | [UI tour and gallery](visualization/ui-tour.md) |
 | Server and security | Authentication (OIDC, Bearer, mTLS, Basic), dataset and graph access control, TLS, and query budgets. | [Server and security](server/README.md) |
 | Deploy and operate | Incremental backups, replication, integrity checks, upgrades, and operational monitoring. | [Deploy and operate](operations/README.md) |

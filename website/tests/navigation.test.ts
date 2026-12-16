@@ -37,10 +37,12 @@ test("Get started links to the museum tutorial and Web workbench sits under Guid
   assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Guides");
 });
 
-test("only the museum guide is published and both versions link the tasks and six repository fixtures", () => {
+test("only the museum guides are published and both versions link the tasks and six repository fixtures", () => {
   const museum = DOC_PAGES.find(({ id }) => id === MUSEUM_ID)!;
   assert.deepEqual(DOC_PAGES.flatMap((page) => page.sources).filter((s) => s.startsWith("examples/")), [
     "examples/museum/README.md",
+    "examples/museum/ontology-and-validation.md",
+    "examples/museum/memory-and-evidence.md",
   ]);
   const prepared = docsSite.preparePage(museum);
   assert.deepEqual(prepared.images, []);
