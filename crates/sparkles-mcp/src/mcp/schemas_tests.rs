@@ -30,7 +30,7 @@ const WHY_EMPTY_OUTPUT_SHA256: &str =
 const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     (
         "list_datasets",
-        "e351851aa579e1d002e9c72cd40682c0a60653c8f3eb277eaf41444968f5a048",
+        "b80a961f857d5dbfdaf83ef9f0f02b9463d9e7243e6c8da4a08234f9f32b551d",
     ),
     (
         "describe_schema",

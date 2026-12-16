@@ -43,8 +43,10 @@ Use the Sparkles MCP tools of the dataset named in ~/.config/sparkles/memory.tom
 
 /// `~/.config/sparkles/memory.toml`.
 #[derive(Clone, Default, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Config {
+    #[serde(skip)]
+    loaded: bool,
     server: Option<String>,
     dataset: Option<String>,
     /// project keys never imported
@@ -61,6 +63,7 @@ struct Config {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigPattern {
     name: String,
     regex: String,
@@ -82,10 +85,49 @@ fn config_path() -> PathBuf {
 
 fn load_config() -> Result<Config, CmdError> {
     let p = config_path();
-    match std::fs::read_to_string(&p) {
-        Ok(t) => toml::from_str(&t).map_err(|e| CmdError::usage(format!("{}: {e}", p.display()))),
-        Err(_) => Ok(Config::default()),
+    let bytes = match std::fs::read(&p) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => {
+            return Ok(Config::default());
+        }
+        Err(e) => {
+            return Err(CmdError::error(
+                "settings-unreadable",
+                format!("{}: {e}", p.display()),
+            ));
+        }
+    };
+    // TOML errors include the source line, which can contain personal values.
+    let invalid = |why: &str| {
+        CmdError::new(
+            super::EXIT_USAGE,
+            "settings-invalid",
+            format!("{}: {why}", p.display()),
+        )
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid("expected UTF-8"))?;
+    let mut cfg: Config = toml::from_str(text).map_err(|e| {
+        let line = e.span().map_or(1, |span| {
+            bytes[..span.start].iter().filter(|&&b| b == b'\n').count() + 1
+        });
+        invalid(&format!("invalid memory settings near line {line}"))
+    })?;
+    if cfg.dataset.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        return Err(invalid("dataset must be nonempty when set"));
     }
+    if cfg
+        .server
+        .as_deref()
+        .is_some_and(|v| crate::remote::normalize(v, true).is_err())
+    {
+        return Err(invalid("invalid server URL"));
+    }
+    for (i, pattern) in cfg.redact.iter().enumerate() {
+        Pattern::new(&pattern.name, &pattern.regex)
+            .map_err(|_| invalid(&format!("invalid redaction pattern {}", i + 1)))?;
+    }
+    cfg.loaded = true;
+    Ok(cfg)
 }
 
 /// Everything a command needs before it talks to the server.
@@ -116,9 +158,16 @@ impl Env {
         {
             return Ok(d);
         }
-        Err(CmdError::usage(
+        let mut error = CmdError::usage(
             "no dataset: pass --dataset, set SPARKLES_MEMORY_DATASET, or set dataset in memory.toml",
-        ))
+        );
+        if !self.cfg.loaded {
+            error.code = "settings-absent".into();
+            error
+                .message
+                .push_str(&format!(" ({} is absent)", config_path().display()));
+        }
+        Err(error)
     }
 
     fn connect(&self) -> Result<Conn, CmdError> {
@@ -169,15 +218,52 @@ pub fn dispatch(
     mcp_hooks: crate::state::McpHooks,
     assist_hooks: crate::AssistHooks,
 ) -> Result<i32, CmdError> {
-    let env = Env {
-        common: args.common,
-        cfg: load_config()?,
-        opts,
-        lines: false,
-        mcp_hooks,
-        assist_hooks,
+    let env = move || -> Result<Env, CmdError> {
+        Ok(Env {
+            common: args.common,
+            cfg: load_config()?,
+            opts,
+            lines: false,
+            mcp_hooks,
+            assist_hooks,
+        })
     };
-    match args.cmd {
+    let cmd = match args.cmd {
+        MemoryCmd::Brief {
+            project,
+            project_key,
+            entity,
+            session,
+            query,
+            include_unreviewed,
+            max_chars,
+            max_facts,
+            half_life,
+            hook,
+            diagnose,
+            write,
+        } => {
+            let b = BriefArgs {
+                project,
+                project_key,
+                entity,
+                session,
+                query,
+                include_unreviewed,
+                max_chars,
+                max_facts,
+                half_life,
+                write,
+            };
+            if hook.is_some() {
+                return Ok(brief_hook(diagnose, move || hook_result(&env()?, b)));
+            }
+            return brief(&env()?, b);
+        }
+        other => other,
+    };
+    let env = env()?;
+    match cmd {
         MemoryCmd::Init {
             import_base,
             no_shapes,
@@ -251,36 +337,7 @@ pub fn dispatch(
             deleted,
         } => sources(&env, harness, project, needs_extraction, deleted),
         MemoryCmd::Status { project, harness } => status(&env, project, harness),
-        MemoryCmd::Brief {
-            project,
-            project_key,
-            entity,
-            session,
-            query,
-            include_unreviewed,
-            max_chars,
-            max_facts,
-            half_life,
-            hook,
-            write,
-        } => {
-            let b = BriefArgs {
-                project,
-                project_key,
-                entity,
-                session,
-                query,
-                include_unreviewed,
-                max_chars,
-                max_facts,
-                half_life,
-                write,
-            };
-            match hook {
-                Some(h) => Ok(brief_hook(&env, &h, b)),
-                None => brief(&env, b),
-            }
-        }
+        MemoryCmd::Brief { .. } => unreachable!("handled before reading settings"),
         MemoryCmd::Recall {
             text,
             seeds,
@@ -2191,9 +2248,44 @@ fn brief(env: &Env, b: BriefArgs) -> Result<i32, CmdError> {
     Ok(0)
 }
 
-/// `brief --hook HARNESS`: the project at the hook's `cwd`, as plain text, and nothing
-/// at all on any failure, so a session never fails because of the brief.
-fn brief_hook(env: &Env, _harness: &str, mut b: BriefArgs) -> i32 {
+/// Bound the entire read-only CLI hook, including stdin, settings, the probe,
+/// project lookup and response bodies. Only this thread may publish the brief.
+/// The CLI exits on return, even if a blocking read has not finished.
+fn brief_hook(
+    diagnose: bool,
+    run: impl FnOnce() -> Result<Value, CmdError> + Send + 'static,
+) -> i32 {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run());
+    });
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(r)) if r["shown"].as_u64().unwrap_or(0) > 0 => {
+            if let Some(t) = r["text"].as_str() {
+                let mut o = std::io::stdout().lock();
+                let _ = o.write_all(t.as_bytes());
+                if !t.ends_with('\n') {
+                    let _ = o.write_all(b"\n");
+                }
+            }
+        }
+        Ok(Ok(_)) if diagnose => eprintln!("memory brief skipped (no matching facts)"),
+        Ok(Err(e)) if diagnose => eprintln!("memory brief skipped ({}) {}", e.code, e.message),
+        Err(mpsc::RecvTimeoutError::Timeout) if diagnose => {
+            eprintln!("memory brief skipped (deadline exceeded after 2 seconds)")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) if diagnose => {
+            eprintln!("memory brief skipped (worker stopped)")
+        }
+        _ => {}
+    }
+    0
+}
+
+fn hook_result(env: &Env, mut b: BriefArgs) -> Result<Value, CmdError> {
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let j: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
@@ -2205,22 +2297,9 @@ fn brief_hook(env: &Env, _harness: &str, mut b: BriefArgs) -> i32 {
     }
     b.max_chars = b.max_chars.min(9500);
     b.write = None;
-    let run = || -> Result<Value, CmdError> {
-        let conn = env.connect()?;
-        let a = brief_request(env, &conn, &b)?;
-        conn.tool("memory/brief", &a)
-    };
-    if let Ok(r) = run()
-        && r["shown"].as_u64().unwrap_or(0) > 0
-        && let Some(t) = r["text"].as_str()
-    {
-        let mut o = std::io::stdout().lock();
-        let _ = o.write_all(t.as_bytes());
-        if !t.ends_with('\n') {
-            let _ = o.write_all(b"\n");
-        }
-    }
-    0
+    let conn = env.connect()?;
+    let a = brief_request(env, &conn, &b)?;
+    conn.tool("memory/brief", &a)
 }
 
 // ---------------------------------------------------------- recall & query ------
@@ -2569,42 +2648,40 @@ fn forget(
 
 // ------------------------------------------------------------------ setup ------
 
-fn claude_hooks(brief_only: bool, transcripts: bool) -> Value {
-    let mut end =
-        "sparkles memory sync --from-hook claude-code --if-reachable --quiet --detach".to_string();
+fn claude_hooks(brief_only: bool, transcripts: bool, flags: &str) -> Value {
+    let mut end = format!("sparkles memory sync --from-hook claude-code {flags} --quiet --detach");
     if transcripts {
         end.push_str(" --transcripts");
     }
     let start = json!([{ "matcher": "startup|resume|clear|compact",
         "hooks": [{ "type": "command", "timeout": 10,
-                    "command": "sparkles memory brief --hook claude-code --if-reachable" }] }]);
+                    "command": format!("sparkles memory brief --hook claude-code {flags}") }] }]);
     if brief_only {
         return json!({ "hooks": { "SessionStart": start } });
     }
     json!({ "hooks": {
         "PostToolUse": [{ "matcher": "Write|Edit|MultiEdit",
             "hooks": [{ "type": "command", "async": true,
-                        "command": "sparkles memory sync --from-hook claude-code --if-reachable --quiet" }] }],
+                        "command": format!("sparkles memory sync --from-hook claude-code {flags} --quiet") }] }],
         "SessionEnd": [{ "hooks": [{ "type": "command", "timeout": 10, "command": end }] }],
         "SessionStart": start,
     }})
 }
 
-fn codex_hooks(brief_only: bool, transcripts: bool) -> Value {
-    let mut end =
-        "sparkles memory sync --from-hook codex --if-reachable --quiet --detach".to_string();
+fn codex_hooks(brief_only: bool, transcripts: bool, flags: &str) -> Value {
+    let mut end = format!("sparkles memory sync --from-hook codex {flags} --quiet --detach");
     if transcripts {
         end.push_str(" --transcripts");
     }
     let start = json!([{ "matcher": "startup|resume|clear|compact",
         "hooks": [{ "type": "command", "timeout": 10,
-                    "command": "sparkles memory brief --hook codex --if-reachable" }] }]);
+                    "command": format!("sparkles memory brief --hook codex {flags}") }] }]);
     if brief_only {
         return json!({ "hooks": { "SessionStart": start } });
     }
     json!({ "hooks": {
         "Stop": [{ "hooks": [{ "type": "command", "timeout": 10,
-                    "command": "sparkles memory sync --from-hook codex --instructions-only --if-reachable --quiet --detach" }] }],
+                    "command": format!("sparkles memory sync --from-hook codex --instructions-only {flags} --quiet --detach") }] }],
         "SessionEnd": [{ "hooks": [{ "type": "command", "timeout": 10, "command": end }] }],
         "SessionStart": start,
     }})
@@ -2671,13 +2748,54 @@ fn setup(
 ) -> Result<i32, CmdError> {
     let roots = env.roots();
     let cwd = std::env::current_dir()?;
-    let server = env.common.server.clone().or_else(|| env.cfg.server.clone());
-    let mcp_url = server
-        .clone()
-        .unwrap_or_else(|| "https://sparkles.example.org".into());
+    let dataset = env.dataset().ok();
+    let mut mcp_args = vec!["mcp".to_string()];
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let (transport, target, mut hook_flags) = if let Some(loc) = &env.common.loc {
+        let path = std::path::absolute(loc)?.display().to_string();
+        let name = env.dataset()?;
+        mcp_args.extend(["--loc".into(), format!("{name}={path}")]);
+        (
+            "stdio",
+            Some(path.clone()),
+            format!("--loc {}", quote(&path)),
+        )
+    } else {
+        let server = match env.common.server.clone().or_else(|| env.cfg.server.clone()) {
+            Some(server) => Some(server),
+            None => crate::remote::credentials::load()?.default_server,
+        };
+        let base = server
+            .as_deref()
+            .map(|url| crate::remote::normalize(url, env.common.insecure_http))
+            .transpose()
+            .map_err(|_| {
+                CmdError::usage("invalid server URL or insecure HTTP without --insecure-http")
+            })?;
+        let mut flags = "--if-reachable".to_string();
+        if let Some(url) = &base {
+            mcp_args.extend(["--url".into(), url.clone()]);
+            flags.push_str(&format!(" --server {}", quote(url)));
+            if env.common.insecure_http {
+                mcp_args.push("--insecure-http".into());
+                flags.push_str(" --insecure-http");
+            }
+        } else if write && !brief_only && harness == "codex" {
+            return Err(CmdError::usage(
+                "no server for MCP setup: pass --server or --loc, or set a default with sparkles auth login",
+            ));
+        }
+        ("bridge", base, flags)
+    };
+    if let Some(name) = &dataset {
+        hook_flags.push_str(&format!(" --dataset {}", quote(name)));
+    }
+    let target_info = json!({"transport": transport, "target": target, "dataset": dataset,
+        "settings": if env.cfg.loaded { "loaded" } else { "absent" },
+        "path": config_path(), "args": target.as_ref().map(|_| &mcp_args)});
     let (hooks, settings_path, skill_path) = match harness {
         "claude-code" => (
-            claude_hooks(brief_only, transcripts),
+            claude_hooks(brief_only, transcripts, &hook_flags),
             if scope == "project" {
                 cwd.join(".claude").join("settings.json")
             } else {
@@ -2690,7 +2808,7 @@ fn setup(
                 .join("SKILL.md"),
         ),
         _ => (
-            codex_hooks(brief_only, transcripts),
+            codex_hooks(brief_only, transcripts, &hook_flags),
             if scope == "project" {
                 cwd.join(".codex").join("hooks.json")
             } else {
@@ -2699,13 +2817,20 @@ fn setup(
             roots.codex.join("skills").join(SKILL_NAME).join("SKILL.md"),
         ),
     };
-    let codex_mcp = format!(
-        "[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [\"mcp\", \"--url\", {}]\n",
-        sparkles_memory_import::quoted(&mcp_url)
-    );
+    let codex_mcp = if target.is_some() {
+        let args = mcp_args
+            .iter()
+            .map(|v| sparkles_memory_import::quoted(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [{args}]\n")
+    } else {
+        "# No server configured. Pass --server or --loc for the MCP entry.\n".to_string()
+    };
     if !write {
         let out = json!({
             "harness": harness,
+            "connection": target_info,
             "settings": settings_path.display().to_string(),
             "hooks": hooks,
             "skill": { "path": skill_path.display().to_string(), "text": SKILL },
@@ -2713,7 +2838,7 @@ fn setup(
         });
         env.out(&out, || {
             let mut t = format!(
-                "# {}\n{}\n\n# {}\n{SKILL}",
+                "# {target_info}\n# {}\n{}\n\n# {}\n{SKILL}",
                 settings_path.display(),
                 serde_json::to_string_pretty(&hooks).unwrap_or_default(),
                 skill_path.display()
@@ -2731,8 +2856,18 @@ fn setup(
     let mut doc: Value = match std::fs::read(&settings_path) {
         Ok(b) => serde_json::from_slice(&b)
             .map_err(|e| CmdError::error("parse", format!("{}: {e}", settings_path.display())))?,
-        Err(_) => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
     };
+    if !doc.is_object() || doc.get("hooks").is_some_and(|h| !h.is_object()) {
+        return Err(CmdError::error(
+            "parse",
+            format!(
+                "{}: expected a settings object with optional hooks object",
+                settings_path.display()
+            ),
+        ));
+    }
     let added = merge_hooks(&mut doc, &hooks);
     if added > 0 {
         write_json_file(&settings_path, &doc)?;
@@ -2749,7 +2884,11 @@ fn setup(
         }
         if harness == "codex" {
             let cfg = roots.codex.join("config.toml");
-            let cur = std::fs::read_to_string(&cfg).unwrap_or_default();
+            let cur = match std::fs::read_to_string(&cfg) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
+            };
             if !cur.contains("[mcp_servers.sparkles]") {
                 let mut t = cur.clone();
                 if !t.is_empty() && !t.ends_with('\n') {
@@ -2767,7 +2906,7 @@ fn setup(
             }
         }
     }
-    let out = json!({ "harness": harness, "changes": changes });
+    let out = json!({ "harness": harness, "connection": target_info, "changes": changes });
     env.out(&out, || {
         changes
             .iter()
@@ -3697,9 +3836,15 @@ mod tests {
     #[test]
     fn hooks_merge_once() {
         let mut doc = json!({ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "other" } ] } ] }, "model": "x" });
-        assert_eq!(merge_hooks(&mut doc, &claude_hooks(false, false)), 3);
-        assert_eq!(merge_hooks(&mut doc, &claude_hooks(false, false)), 0);
-        let h = claude_hooks(false, true);
+        assert_eq!(
+            merge_hooks(&mut doc, &claude_hooks(false, false, "--if-reachable")),
+            3
+        );
+        assert_eq!(
+            merge_hooks(&mut doc, &claude_hooks(false, false, "--if-reachable")),
+            0
+        );
+        let h = claude_hooks(false, true, "--if-reachable");
         assert!(
             h["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
                 .as_str()

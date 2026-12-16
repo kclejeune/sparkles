@@ -905,7 +905,6 @@ impl Tools<'_> {
 
     fn list_datasets(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let NoArgs {} = parse(args)?;
-        let cfg = self.cfg();
         let p = &self.call.principal;
         let updates = self.server.may_update(p);
         let datasets = self.server.visible(p);
@@ -949,16 +948,7 @@ impl Tools<'_> {
             .collect();
         Ok(Outcome::Structured(json!({
             "datasets": list,
-            "limits": {
-                "defaultMaxRows": 100.min(cfg.max_rows),
-                "maxRows": cfg.max_rows,
-                "defaultMaxBytes": 65536.min(cfg.max_bytes),
-                "maxBytes": cfg.max_bytes,
-                "defaultTimeoutSeconds": cfg.default_timeout_secs(),
-                "maxTimeoutSeconds": cfg.max_timeout_secs(),
-                "service": cfg.allow_service,
-                "updates": updates,
-            }
+            "limits": self.server.caller_limits(p),
         })))
     }
 

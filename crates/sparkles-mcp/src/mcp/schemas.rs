@@ -676,7 +676,9 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
                     obj()
                         .ints("defaultMaxRows maxRows defaultMaxBytes maxBytes")
                         .nums("defaultTimeoutSeconds maxTimeoutSeconds")
-                        .bools("service updates"),
+                        .bools("service updates")
+                        .p("compute", obj().ints("maxIntermediateRows").nullables("integer", "queryMemoryBytes maxRowsProduced"))
+                        .p("session", obj().ints("maxConcurrent maxPins maxPinsPerDataset pinIdleSeconds").nullables("integer", "maxHttpSessions")) ,
                 ),
         ),
         ToolDef::read(

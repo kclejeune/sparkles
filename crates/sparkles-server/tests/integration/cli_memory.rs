@@ -2615,6 +2615,11 @@ fn memory_loc() {
             stderr(&o),
         )
     };
+    let (code, setup, e) = local(&["setup", "codex"]);
+    assert_eq!(code, Some(0), "{e}");
+    assert_eq!(setup["connection"]["transport"], "stdio");
+    let tools = discover_setup(&f, &setup["connection"], "");
+    assert_eq!(tools["_meta"]["io.sparkles/target"]["defaultDataset"], DS);
     let (code, j, e) = local(&["init"]);
     assert_eq!(code, Some(0), "{j:#} {e}");
     assert_eq!(j["importBase"], "urn:x-sparkles:import/");
@@ -2788,4 +2793,203 @@ fn memory_loc_sync_isolates_branches_and_checks_extraction_before_writing() {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .count();
     assert_eq!(caches, 2);
+}
+
+#[test]
+fn memory_setup_distinguishes_absent_unreadable_and_invalid_settings() {
+    let f = Fixture::new();
+    let settings = f.dir.path().join("config/sparkles/memory.toml");
+    let setup = || {
+        let out = f
+            .cmd()
+            .args(["memory", "setup", "codex", "--json"])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), v)
+    };
+    let (status, v) = setup();
+    assert_eq!(status, Some(0));
+    assert_eq!(v["connection"]["settings"], "absent");
+    assert!(v["connection"]["args"].is_null());
+    let diagnostic = || {
+        f.cmd()
+            .args(["memory", "brief", "--hook", "claude-code", "--diagnose"])
+            .output()
+            .unwrap()
+    };
+    let out = diagnostic();
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(stderr(&out).contains("settings-absent"));
+    std::fs::create_dir_all(&settings).unwrap();
+    let (status, v) = setup();
+    assert_eq!(status, Some(1));
+    assert_eq!(v["code"], "settings-unreadable");
+    assert!(stderr(&diagnostic()).contains("settings-unreadable"));
+    std::fs::remove_dir(&settings).unwrap();
+    for bytes in [
+        b"server = 'private-value".as_slice(),
+        b"dataset = 3",
+        b"server = 'file:///private-value'",
+        b"[[redact]]\nname = 'id'\nregex = '['",
+        b"\xff",
+    ] {
+        std::fs::write(&settings, bytes).unwrap();
+        let (status, v) = setup();
+        assert_eq!(status, Some(2));
+        assert_eq!(v["code"], "settings-invalid");
+        assert!(!v.to_string().contains("private-value"));
+    }
+    assert!(stderr(&diagnostic()).contains("settings-invalid"));
+    std::fs::write(
+        &settings,
+        "server = 'https://example.org/'\ndataset = 'personal'",
+    )
+    .unwrap();
+    let out = f
+        .cmd()
+        .env("SPARKLES_MEMORY_DATASET", "override")
+        .args(["memory", "setup", "codex", "--json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["connection"]["settings"], "loaded");
+    assert_eq!(v["connection"]["dataset"], "override");
+    assert_eq!(
+        v["connection"]["args"],
+        json!(["mcp", "--url", "https://example.org"])
+    );
+}
+
+#[test]
+fn memory_hook_diagnoses_an_unavailable_server_within_one_deadline() {
+    use std::net::TcpListener;
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hook = |extra: &[&str]| {
+        f.cmd()
+            .env("SPARKLES_SERVER", &url)
+            .args([
+                "memory",
+                "brief",
+                "--dataset",
+                DS,
+                "--hook",
+                "codex",
+                "--if-reachable",
+                "--project-key",
+                "test",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    // Complete the probe but stall the body of the real request.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for ping in [true, false] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert!(
+                line.contains(if ping { "/$/ping" } else { "/org/memory/brief" }),
+                "{line}"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                if ping { 0 } else { 500 }
+            )
+            .unwrap();
+            if !ping {
+                let _ = rx.recv_timeout(Duration::from_secs(6));
+            }
+        }
+    });
+    let start = Instant::now();
+    let out = hook(&["--diagnose"]);
+    let elapsed = start.elapsed();
+    let _ = tx.send(());
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(stderr(&out).contains("deadline"), "{out:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    worker.join().unwrap();
+    let out = hook(&["--diagnose"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(stderr(&out).contains("unreachable"), "{out:?}");
+    let silent = hook(&[]);
+    assert!(
+        silent.status.success() && silent.stdout.is_empty() && silent.stderr.is_empty(),
+        "{silent:?}"
+    );
+}
+
+fn discover_setup(f: &Fixture, connection: &Value, token: &str) -> Value {
+    let args = connection["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap());
+    let mut child = f
+        .cmd()
+        .args(args)
+        .env("SPARKLES_TOKEN", token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}
+    }}});
+    writeln!(child.stdin.take().unwrap(), "{msg}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(reply["result"]["tools"].is_array(), "{reply}");
+    reply["result"].clone()
+}
+
+#[test]
+fn memory_setup_bridge_discovers_the_authenticated_callers_limits() {
+    let s = start_server(&[
+        "--mem",
+        DS,
+        "--mem",
+        "hidden",
+        "--mcp",
+        "--mcp-tools",
+        "recall,sparql_query",
+        "--mcp-max-rows",
+        "9",
+        "--mcp-query-memory-mb",
+        "32",
+        "--mcp-max-sessions",
+        "3",
+        "--mcp-allow-service",
+    ]);
+    let f = Fixture::new();
+    let setup = mem_json(&f, &s, "ana", &["setup", "codex"]);
+    assert_eq!(setup["connection"]["transport"], "bridge");
+    assert_eq!(setup["connection"]["target"], s.url);
+    assert!(!setup.to_string().contains(s.token("ana")));
+    let listing = discover_setup(&f, &setup["connection"], s.token("ana"));
+    let target = &listing["_meta"]["io.sparkles/target"];
+    assert_eq!(target["transport"], "http");
+    assert_eq!(target["datasets"], json!([DS]));
+    assert_eq!(target["defaultDataset"], DS);
+    assert_eq!(target["limits"]["maxRows"], 9);
+    assert_eq!(target["limits"]["compute"]["queryMemoryBytes"], 32 << 20);
+    assert_eq!(target["limits"]["session"]["maxHttpSessions"], 3);
+    assert_eq!(target["limits"]["service"], false);
+    assert_eq!(
+        listing["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["sparql_query", "recall"]
+    );
 }

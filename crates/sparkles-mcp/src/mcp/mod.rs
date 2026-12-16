@@ -643,6 +643,34 @@ impl McpServer {
         patterns.is_empty() || patterns.iter().any(|p| crate::auth::glob(p, name))
     }
 
+    /// Report the limits used for this caller by both discovery and list_datasets.
+    pub(super) fn caller_limits(&self, p: &Principal) -> Value {
+        let cfg = self.cfg();
+        let limits = &self.state.limits;
+        serde_json::json!({
+            "defaultMaxRows": 100.min(cfg.max_rows),
+            "maxRows": cfg.max_rows,
+            "defaultMaxBytes": 65536.min(cfg.max_bytes),
+            "maxBytes": cfg.max_bytes,
+            "defaultTimeoutSeconds": cfg.default_timeout_secs(),
+            "maxTimeoutSeconds": cfg.max_timeout_secs(),
+            "service": cfg.allow_service && p.has(crate::auth::ServerPerm::Federate),
+            "updates": self.may_update(p),
+            "compute": {
+                "queryMemoryBytes": cfg.query_memory_bytes,
+                "maxIntermediateRows": limits.max_rows,
+                "maxRowsProduced": limits.max_rows_produced,
+            },
+            "session": {
+                "maxConcurrent": cfg.max_concurrent,
+                "maxHttpSessions": http::conf(&self.state).map(|c| c.max_sessions),
+                "maxPins": pins::TOTAL,
+                "maxPinsPerDataset": pins::PER_DATASET,
+                "pinIdleSeconds": pins::IDLE.as_secs(),
+            }
+        })
+    }
+
     /// The datasets `p` may read through MCP, in name order.
     pub fn visible(&self, p: &Principal) -> Vec<Arc<Dataset>> {
         self.state

@@ -339,6 +339,19 @@ impl ServerHandler for Adapter {
             tools.push(tool);
         }
         let mut r = ListToolsResult::with_all_items(tools);
+        // Unlike the static handshake, this listing runs as the actual caller.
+        // Keep discovery available even when the profile omits list_datasets.
+        let visible = self.server.visible(&p);
+        let datasets: Vec<_> = visible.iter().map(|d| d.name.as_str()).collect();
+        r.meta.get_or_insert_with(MetaObject::default).insert(
+            "io.sparkles/target".into(),
+            serde_json::json!({
+                "transport": match self.transport { Transport::Stdio => "stdio", Transport::Http => "http" },
+                "datasets": datasets,
+                "defaultDataset": match datasets.as_slice() { [name] => Some(name), _ => None },
+                "limits": self.server.caller_limits(&p),
+            }),
+        );
         if modern(&ctx) {
             // stored queries make the listing differ by caller and over time
             r = r.with_ttl_ms(TOOLS_TTL_MS).with_cache_scope(self.scope());

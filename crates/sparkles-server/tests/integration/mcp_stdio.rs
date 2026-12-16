@@ -21,7 +21,16 @@ fn stdio_session() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
         .args(["mcp", "--data"])
         .arg(&data)
-        .args(["--name", "t"])
+        .args([
+            "--name",
+            "t",
+            "--max-rows",
+            "946",
+            "--max-rows-produced",
+            "1200",
+            "--mcp-max-rows",
+            "7",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -61,6 +70,13 @@ fn stdio_session() {
     assert!(exchange(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
 
     let r = exchange(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+    let target = &r["result"]["_meta"]["io.sparkles/target"];
+    assert_eq!(target["transport"], "stdio");
+    assert_eq!(target["defaultDataset"], "t");
+    assert_eq!(target["limits"]["maxRows"], 7);
+    assert_eq!(target["limits"]["compute"]["maxIntermediateRows"], 946);
+    assert_eq!(target["limits"]["compute"]["maxRowsProduced"], 1200);
+    assert_eq!(target["limits"]["session"]["maxConcurrent"], 4);
     let names: Vec<&str> = r["result"]["tools"]
         .as_array()
         .unwrap()
@@ -94,6 +110,7 @@ fn stdio_session() {
     )
     .unwrap();
     assert_eq!(r["result"]["structuredContent"]["datasets"][0]["quads"], 5);
+    assert_eq!(r["result"]["structuredContent"]["limits"], target["limits"]);
 
     // closing stdin ends the process with status 0
     drop(stdin);

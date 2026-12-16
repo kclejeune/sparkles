@@ -893,7 +893,11 @@ async fn a04_list_datasets() {
     assert_eq!(
         s["limits"],
         json!({"defaultMaxRows":100,"maxRows":1000,"defaultMaxBytes":65536,"maxBytes":1048576,
-               "defaultTimeoutSeconds":30,"maxTimeoutSeconds":60,"service":false,"updates":false})
+               "defaultTimeoutSeconds":30,"maxTimeoutSeconds":60,"service":false,"updates":false,
+               "compute":{"maxIntermediateRows":crate::state::Limits::default().max_rows,
+                          "queryMemoryBytes":2u64 << 30,"maxRowsProduced":null},
+               "session":{"maxConcurrent":4,"maxHttpSessions":null,"maxPins":32,
+                          "maxPinsPerDataset":4,"pinIdleSeconds":600}})
     );
     // modern results carry the server identity
     assert_eq!(r["resultType"], "complete");

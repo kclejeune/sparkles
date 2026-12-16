@@ -4895,6 +4895,13 @@ name = "internal-token"
 regex = "itk_[A-Za-z0-9]{32}"
 ```
 
+An absent file leaves the command-line, environment and saved login defaults in
+effect. An unreadable file stops the command with `settings-unreadable`. Invalid
+UTF-8, TOML or settings fields give `settings-invalid`. The `connection` object in
+`sparkles memory setup codex --json` reports the settings path and status, target,
+dataset and MCP arguments without connecting. A local database uses `mcp --loc`.
+A server uses `mcp --url` with the server's tools and limits.
+
 From a project's directory:
 
 ```sh
@@ -5002,7 +5009,10 @@ Codex, the MCP entry for [harness integration](specs/C18-natural-language-questi
 with `--scope project`) or `~/.codex/hooks.json`. The hooks sync a memory file when
 Claude writes it, sync the project when a session ends, and print the brief when a
 session starts. A hook never fails a session, because `--if-reachable` exits 0 when the
-server cannot be reached. A harness without hooks can read a file that
+server cannot be reached. The session start hook has two seconds for the whole brief,
+including the probe and all reads. Running `sparkles memory brief --hook codex --diagnose`
+or its `claude-code` equivalent prints the reason for a skipped brief to standard error.
+Only brief text goes to standard output. A harness without hooks can read a file that
 `sparkles memory brief --write AGENTS.sparkles.md` writes from a scheduler. The file
 starts with a generated marker, so no import reads it back, and `--write` refuses to
 overwrite a file without the marker.

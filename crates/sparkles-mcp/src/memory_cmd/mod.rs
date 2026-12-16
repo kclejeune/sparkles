@@ -256,6 +256,9 @@ pub enum MemoryCmd {
         /// Read a session start hook's JSON from standard input: claude-code or codex
         #[arg(long, value_name = "HARNESS", value_parser = ["claude-code", "codex"])]
         hook: Option<String>,
+        /// Explain a skipped hook on stderr. The brief alone goes to stdout.
+        #[arg(long, requires = "hook")]
+        diagnose: bool,
         /// Write the brief into FILE with the generated marker
         #[arg(long, value_name = "FILE", conflicts_with = "hook")]
         write: Option<PathBuf>,
