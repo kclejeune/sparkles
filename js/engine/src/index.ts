@@ -1431,7 +1431,13 @@ export class Dataset extends Queryable implements QueryAdministration {
           ? undefined
           : Math.max(0, options.timeout - Math.ceil(performance.now() - started)),
     };
-    const tx = new Transaction(this, handle, remaining, () => this.transactions.delete(tx));
+    const tx = new Transaction(
+      this,
+      handle,
+      remaining,
+      () => this.transactions.delete(tx),
+      this.family,
+    );
     this.transactions.add(tx);
     return tx;
   }
@@ -2035,6 +2041,7 @@ export class Transaction extends Queryable {
     private handle: NativeTransaction,
     private options: UpdateOptions,
     private release: () => void,
+    private readonly family = ds.id,
   ) {
     // A transaction reads its private view eagerly, without a reader permit.
     const { execution, allowMaterialization, noWait, at, ...defaultsForTx } =
@@ -2217,7 +2224,8 @@ export class Transaction extends Queryable {
     const limits = this.batchLimits();
     return this.call({}, async () => {
       const producer = (this.producer = Symbol());
-      const context = new Set(transactionContext.getStore()).add(producer);
+      // A manually opened transaction has no callback context to guard its writer.
+      const context = new Set(transactionContext.getStore()).add(this.family).add(producer);
       let applied = false;
       try {
         return await transactionContext.run(context, async () => {

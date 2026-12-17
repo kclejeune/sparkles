@@ -263,6 +263,33 @@ test('a batch must fit its copied terms together under the query limit', async (
   }
 });
 
+test('wire memory refusal survives cursor close in terminal statistics', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  await ds.addAll(Array.from({ length: 36 }, (_, i) => quad(i, 'x'.repeat(64 << 10) + i)));
+  for (const [method, query] of [
+    ['select', select],
+    ['construct', 'CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }'],
+    ['construct', 'CONSTRUCT { GRAPH <urn:g> { ?s <urn:p> ?o } } WHERE { ?s <urn:p> ?o }'],
+  ]) {
+    const rows = await ds[method](query, {
+      execution: 'streaming',
+      batchSize: 36,
+      batchBytes: 4 << 20,
+      maxMemoryBytes: 2 << 20,
+    });
+    let message;
+    await assert.rejects(rows.next(), (error) => {
+      message = error.message;
+      return error instanceof BudgetExceededError;
+    });
+    await rows.close();
+    const { stats, sentRows } = await rows.stats();
+    assert.equal(stats.status, 'failed');
+    assert.equal(stats.error, message);
+    assert.equal(sentRows, 0);
+  }
+});
+
 test('external query buffers survive cursor and dataset closure', async (t) => {
   const ds = resource(t, Dataset.memory());
   await ds.addAll(Array.from({ length: 1200 }, (_, i) => quad(i)));

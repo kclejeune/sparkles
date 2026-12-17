@@ -367,6 +367,30 @@ test('bulk input cannot queue work behind itself', { timeout: 5000 }, async (t) 
   });
 });
 
+test('manual bulk input cannot wait for its own dataset writer', { timeout: 5000 }, async (t) => {
+  const ds = t.resource(Dataset.memory());
+  for (const method of ['addAll', 'deleteAll']) {
+    for (const write of [
+      () => ds.add(quad(2)),
+      async () => (await ds.beginTransaction()).rollback(),
+    ]) {
+      const tx = await ds.beginTransaction({ timeout: 500 });
+      try {
+        async function* input() {
+          await Promise.resolve();
+          await write();
+          yield quad(1);
+        }
+        await assert.rejects(tx[method](input()), ConflictError);
+      } finally {
+        await tx.rollback();
+      }
+      assert.ok(await ds.add(quad(2)));
+      assert.ok(await ds.delete(quad(2)));
+    }
+  }
+});
+
 test('a failed later input batch aborts the entire transaction', async (t) => {
   const ds = t.resource(Dataset.memory({ queryDefaults: { batchSize: 1 } }));
   const bad = { ...quad(12), object: factory.variable('unbound') };

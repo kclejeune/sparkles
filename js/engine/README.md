@@ -55,7 +55,9 @@ The query memory limit covers native batch storage as well as query execution.
 Text and small arrays release their credit after the runtime copies them. Large
 arrays keep their native storage and credit until the runtime frees the backing
 buffer. A pull can therefore exceed the memory limit while an earlier batch is
-still live.
+still live. If a streaming cursor cannot allocate a batch, `await rows.stats()`
+keeps the `failed` status and error after close. The `sentRows` count excludes
+the failed batch.
 
 - With the default `execution: 'auto'`, an ordinary unbound SELECT reads rows in bounded batches. Initial bindings can cause eager execution.
 - Use `execution: 'streaming'` to request a cursor. A streamed result has no `size`, pins its snapshot and can fail during iteration. Read it to completion or release it with `break` or `await rows.close()`.
@@ -112,9 +114,10 @@ administrative calls that capture snapshots reject inside the callback.
 An escaped handle rejects further operations after the transaction ends.
 
 `tx.addAll`, `tx.addBatch` and `tx.deleteAll` keep their place in the transaction
-queue while consuming input. A producer that queues another operation on the
-same transaction gets a `ConflictError`. If input or encoding fails after a
-batch has succeeded, the whole transaction rolls back even when the caller
+queue while consuming input. A producer gets a `ConflictError` if it queues work
+on the same transaction or requests its dataset’s writer. This also applies to
+transactions opened with `beginTransaction()`. If input or encoding fails after
+a batch has succeeded, the whole transaction rolls back even when the caller
 catches the error.
 
 Ordinary writes accept `message`, `noWait` and `ifHead`. Set `ifHead` when

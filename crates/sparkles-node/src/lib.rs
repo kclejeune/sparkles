@@ -1320,26 +1320,41 @@ fn graph_row(r: &QueryResult, pos: usize) -> Option<oxrdf::QuadRef<'_>> {
     }
 }
 
-/// Close and drop a cursor after a wire-encoding failure (such as a `u32` UTF-16 offset
-/// overflow) while recording terminal final statistics for streaming cursors.
-fn close_cursor_for_wire_error(lock: &mut Option<Cursor>, statistics: &Mutex<Option<String>>) {
-    if let Some(mut cursor) = lock.take() {
-        match &mut cursor.rows {
-            Rows::Streaming(state) => {
-                state.cursor.close();
-                if let Ok(json) = state.stats_json(cursor.pos, true) {
-                    *statistics.lock() = Some(json);
-                }
-            }
-            Rows::Graph(state) => {
-                state.cursor.close();
-                if let Ok(json) = state.stats_json(cursor.pos, true) {
-                    *statistics.lock() = Some(json);
-                }
-            }
-            _ => {}
+fn cursor_stats_json(stats: &sparkles::sparql::CursorStats, plan: &str, sent: usize) -> String {
+    format!(
+        "{{\"stats\":{},\"plan\":{plan},\"sentRows\":{sent}}}",
+        serde_json::to_string(stats).unwrap(),
+    )
+}
+
+/// A wire failure can follow a successful final engine batch. Record the
+/// binding's failure even if the engine already considers the cursor complete.
+fn close_cursor_for_wire_error(
+    lock: &mut Option<Cursor>,
+    statistics: &Mutex<Option<String>>,
+    error: &EngineError,
+) {
+    let Some(mut cursor) = lock.take() else {
+        return;
+    };
+    let (mut stats, plan) = match &mut cursor.rows {
+        Rows::Streaming(state) => {
+            state.cursor.close();
+            (state.cursor.stats(), state.cursor.plan_json())
         }
-    }
+        Rows::Graph(state) => {
+            state.cursor.close();
+            (state.cursor.stats(), state.cursor.plan_json())
+        }
+        _ => return,
+    };
+    stats.status = sparkles::sparql::CursorStatus::Failed;
+    stats.error = Some(error.to_string());
+    *statistics.lock() = Some(cursor_stats_json(
+        &stats,
+        plan.as_deref().unwrap_or("null"),
+        cursor.pos,
+    ));
 }
 
 /// One batch of a result in the binary form of `wire`, or `None` once it is drained.
@@ -1371,7 +1386,7 @@ fn pull(
     if let Err(error) = &result
         && !matches!(error, EngineError::Cancelled)
     {
-        close_cursor_for_wire_error(&mut lock, statistics);
+        close_cursor_for_wire_error(&mut lock, statistics, error);
     }
     result
 }
@@ -1630,11 +1645,7 @@ impl SelectCursor {
                 sparkles::sparql::CursorStatus::Open
             };
         }
-        Ok(format!(
-            "{{\"stats\":{},\"plan\":{},\"sentRows\":{sent}}}",
-            serde_json::to_string(&stats).unwrap(),
-            self.cursor.plan_json()?
-        ))
+        Ok(cursor_stats_json(&stats, &self.cursor.plan_json()?, sent))
     }
 }
 struct GraphStream {
@@ -1661,11 +1672,7 @@ impl GraphStream {
                 sparkles::sparql::CursorStatus::Open
             };
         }
-        Ok(format!(
-            "{{\"stats\":{},\"plan\":{},\"sentRows\":{sent}}}",
-            serde_json::to_string(&stats).unwrap(),
-            self.cursor.plan_json()?
-        ))
+        Ok(cursor_stats_json(&stats, &self.cursor.plan_json()?, sent))
     }
 }
 enum Rows {
@@ -2593,17 +2600,16 @@ mod history_error_tests {
             returned: None,
         });
         let statistics: Mutex<Option<String>> = Default::default();
-        close_cursor_for_wire_error(&mut lock, &statistics);
+        let error = EngineError::invalid("wire batch text exceeds u32 UTF-16 offset limit");
+        close_cursor_for_wire_error(&mut lock, &statistics, &error);
         assert!(lock.is_none());
         let saved = statistics
             .lock()
             .clone()
             .expect("final statistics must be recorded on wire error");
         let parsed: Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(
-            parsed["stats"]["status"], "stopped",
-            "wire-error close with buffered rows must record a terminal status, not open"
-        );
+        assert_eq!(parsed["stats"]["status"], "failed");
+        assert_eq!(parsed["stats"]["error"], error.to_string());
         assert_eq!(parsed["sentRows"], 2);
     }
 }
