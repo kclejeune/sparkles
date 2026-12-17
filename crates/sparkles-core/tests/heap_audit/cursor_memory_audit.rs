@@ -356,20 +356,13 @@ fn allowance(name: &str) -> Allowance {
             over: 260 * K,
             ..exact
         },
-        // items 1191 and 1192: the streamed text reader stays within its ledger except
-        // for small Tantivy searcher scratch, and overcharges its page estimate
-        // min(hits, 4096) * 192 bytes in text::Reader::open. Because enable_text builds
-        // with available_parallelism().min(8) Tantivy writer threads and hit_terms
-        // decodes one segment at a time, multi-segment builds hold a smaller peak heap
-        // than a single-segment build against the same 958,497-byte (959 kB) ledger peak.
-        // Measured granted-run heap peaks range from 313 kB (4-vCPU CI) to 407 kB
-        // (406,344 bytes on 1 segment), all rounded upward in decimal kB, while 8 balanced
-        // segments are estimated around 290 kB; 640 KiB (655,360 bytes) covers peaks down
-        // to 243 kB under the five-quarters check.
+        // The reader charges the heap and its sorted output together, then
+        // releases the heap. A single 256-hit page holds the term columns and
+        // transient decode buffers. Tantivy also has small searcher scratch.
         "text" => Allowance {
             under: 24 * K,
-            over: 880 * K,
-            peak: 640 * K,
+            over: 112 * K,
+            peak: 96 * K,
         },
         // item 1193: the external sort holds its pieces' sorts outside its ledger inside a
         // pull and charges its merge a formula above what it holds, and its runs are
@@ -729,6 +722,18 @@ fn the_text_reader_holds_its_ledger_and_no_more() {
         print("text", if granted { "granted" } else { "local" }, &a);
         assert!(a.rows > 0);
         found.extend(a.check("text", &allowance("text")));
+        // All 5,000 documents tie on the same term. The global top eight must
+        // fit without allocating all matches, even for single-row pulls.
+        let ranked = q.replace("text:query \"fox\"", "text:query (\"fox\" 8)");
+        let limited = run_under(&s, &ranked, granted, 1, 64 << 10, None);
+        print(
+            "text top eight",
+            if granted { "granted" } else { "local" },
+            &limited,
+        );
+        assert_eq!((limited.rows, limited.batches), (8, 8));
+        assert!(limited.peak < 128 << 10, "peak {}", limited.peak);
+        assert!(limited.ledger <= 64 << 10, "ledger {}", limited.ledger);
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
