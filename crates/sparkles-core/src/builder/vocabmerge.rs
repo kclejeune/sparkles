@@ -3,7 +3,7 @@
 //! Each batch's partial vocabulary is a file of its sorted distinct keys in blocks (see
 //! [`write_partial`]), with a sample of every [`SAMPLE_EVERY`]th key and the byte offset
 //! of its block kept in memory. Keys taken from the samples split the key space into
-//! ranges, and a worker merges consecutive ranges. It seeks every batch file to
+//! ranges, and workers claim short runs of consecutive ranges. Each worker seeks every batch file to
 //! its first key, merges the keys of each range, keeps the distinct ones
 //! front-coded, and writes each batch key's id, in rank order, to the map file (see
 //! [`Maps`]). The ranges are appended to the vocabulary in key order as they complete.
@@ -23,14 +23,14 @@ use crate::vocab::{VocabWriter, fsst, write_varint};
 use parking_lot::Mutex;
 use sparkles_budget::{MemoryLease, ParentHandle};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 /// Every this many keys of a partial vocabulary, a sample is kept.
 pub(super) const SAMPLE_EVERY: u64 = 4096;
@@ -162,7 +162,7 @@ pub(super) struct Maps {
     file: File,
     /// per batch, its records in rank order
     records: Vec<Vec<MapRecord>>,
-    /// the first global id of each range
+    /// The first global id of each range followed by the final term count.
     starts: Vec<u64>,
     read_pool: ParentHandle,
     #[cfg(test)]
@@ -226,7 +226,11 @@ impl Maps {
                 check()?;
                 let (data, tail) = tile_data.split_at(r.len as usize);
                 tile_data = tail;
-                let start = *self.starts.get(r.range).ok_or_else(bad)?;
+                let &[start, end] = self
+                    .starts
+                    .get(r.range..)
+                    .and_then(|rest| rest.first_chunk::<2>())
+                    .ok_or_else(bad)?;
                 let (mut pos, mut id) = (0, 0u64);
                 if (out.len() as u64)
                     .checked_add(u64::from(r.count))
@@ -237,7 +241,13 @@ impl Maps {
                 for _ in 0..r.count {
                     let v = read_varint_checked(data, &mut pos).ok_or_else(bad)?;
                     id = id.checked_add(v).ok_or_else(bad)?;
-                    out.push(start.checked_add(id).ok_or_else(bad)?);
+                    let global = start.checked_add(id).ok_or_else(bad)?;
+                    // Only the first id of a record is absolute. The prior
+                    // output also covers record, tile and range boundaries.
+                    if global >= end || out.last().is_some_and(|&prev| global <= prev) {
+                        return Err(bad());
+                    }
+                    out.push(global);
                 }
                 if pos != data.len() {
                     return Err(bad());
@@ -275,6 +285,63 @@ struct RangeOut {
     keys: RangeKeys,
     /// the batch of each of its map records
     records: Vec<(usize, MapRecord)>,
+}
+
+/// Keep one short run per worker and one ready for the next free worker.
+/// Read replies in dispatch order, so even a stalled first range cannot
+/// leave the rest of the vocabulary waiting in memory or spill files.
+fn ordered_ranges<S: Default, T: Send>(
+    ranges: usize,
+    workers: usize,
+    merge: impl Fn(&mut S, usize, bool) -> Result<T> + Sync,
+    mut append: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    let run = if ranges >= 2 * workers { 2 } else { 1 };
+    let closed = || Error::Corrupt("a vocabulary range was not merged".into());
+    std::thread::scope(|scope| {
+        let (dispatch, jobs) = mpsc::channel::<(std::ops::Range<usize>, mpsc::Sender<Result<T>>)>();
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..workers {
+            let jobs = jobs.clone();
+            let merge = &merge;
+            scope.spawn(move || {
+                let mut state = S::default();
+                let mut next = None;
+                loop {
+                    // Release the queue lock before doing any file work.
+                    let job = jobs.lock().recv();
+                    let Ok((claim, reply)) = job else { return };
+                    for r in claim {
+                        let out = merge(&mut state, r, next != Some(r));
+                        let failed = out.is_err();
+                        if reply.send(out).is_err() || failed {
+                            return;
+                        }
+                        next = Some(r + 1);
+                    }
+                }
+            });
+        }
+        let mut pending = VecDeque::new();
+        let mut first = 0;
+        loop {
+            while first < ranges && pending.len() <= workers {
+                let claim = first..(first + run).min(ranges);
+                first = claim.end;
+                let (reply, results) = mpsc::channel();
+                dispatch
+                    .send((claim.clone(), reply))
+                    .map_err(|_| closed())?;
+                pending.push_back((claim, results));
+            }
+            let Some((claim, results)) = pending.pop_front() else {
+                return Ok(());
+            };
+            for r in claim {
+                append(r, results.recv().map_err(|_| closed())??)?;
+            }
+        }
+    })
 }
 
 /// Merge the partial vocabularies into the vocabulary of `dir` with `threads` tasks.
@@ -339,14 +406,12 @@ pub(super) fn merge(
     let mut bounds: Vec<&[u8]> = (1..ranges).map(|i| all[i * all.len() / ranges]).collect();
     bounds.dedup();
     let ranges = bounds.len() + 1;
-    let stopped = std::sync::atomic::AtomicBool::new(false);
     let held = memory::pool(plan.share(RANGE_MEMORY));
     let map_path = tmp.join("vocab-map");
     let map_file: MapFile = Mutex::new((
         BufWriter::with_capacity(1 << 20, File::create(&map_path)?),
         0,
     ));
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<RangeOut>)>();
     let mut w = match codec {
         VocabCodec::Front => VocabWriter::create(dir)?,
         VocabCodec::Fsst => {
@@ -357,93 +422,66 @@ pub(super) fn merge(
         }
     };
     let mut records: Vec<Vec<MapRecord>> = (0..parts.len()).map(|_| Vec::new()).collect();
-    let mut starts = Vec::with_capacity(ranges);
-    let written: Result<()> = std::thread::scope(|s| {
-        let workers = threads.max(1).min(ranges);
-        for worker in 0..workers {
-            let tx = tx.clone();
-            let (stopped, bounds, held, map_file) = (&stopped, &bounds, &held, &map_file);
-            s.spawn(move || {
-                let mut cursors = Vec::new();
-                let first = worker * ranges / workers;
-                for r in first..(worker + 1) * ranges / workers {
-                    if stopped.load(Ordering::Relaxed) {
-                        return;
+    let mut starts = Vec::with_capacity(ranges + 1);
+    let mut key = Vec::new();
+    let written = ordered_ranges(
+        ranges,
+        threads.max(1).min(ranges),
+        |cursors: &mut Vec<Cursor>, r, restart| {
+            interrupted()?;
+            if restart {
+                cursors.clear();
+                let lo = r.checked_sub(1).map(|i| bounds[i]);
+                for (i, p) in parts.iter().enumerate() {
+                    interrupted()?;
+                    if p.keys != 0
+                        && let Some(c) = seek(parts, i, lo, interrupted)?
+                    {
+                        cursors.push(c);
                     }
-                    let lo = r.checked_sub(1).map(|i| bounds[i]);
-                    let hi = bounds.get(r).copied();
-                    let out = interrupted().and_then(|()| {
-                        if r == first {
-                            for (i, p) in parts.iter().enumerate() {
-                                interrupted()?;
-                                if p.keys != 0
-                                    && let Some(c) = seek(parts, i, lo, interrupted)?
-                                {
-                                    cursors.push(c);
-                                }
-                            }
-                        }
-                        merge_range(tmp, &mut cursors, r, hi, held, map_file, interrupted)
-                    });
-                    let failed = out.is_err();
-                    if tx.send((r, out)).is_err() || failed {
-                        return;
-                    }
-                }
-            });
-        }
-        drop(tx);
-        // append the ranges in order as they complete
-        let mut done: BTreeMap<usize, RangeOut> = BTreeMap::new();
-        let mut key = Vec::new();
-        for (r, out) in rx.iter() {
-            let out = out.inspect_err(|_| {
-                // the other threads take no further range
-                stopped.store(true, Ordering::Relaxed);
-            })?;
-            done.insert(r, out);
-            while let Some(out) = done.remove(&starts.len()) {
-                let range = starts.len();
-                starts.push(w.len());
-                key.clear();
-                match out.keys {
-                    RangeKeys::Memory(bytes, reserved) => {
-                        let mut r = &bytes[..];
-                        for i in 0..out.terms {
-                            if i.is_multiple_of(BLOCK_KEYS) {
-                                interrupted()?;
-                            }
-                            read_front_coded(&mut r, &mut key)?;
-                            w.push(&key)?;
-                        }
-                        drop(bytes);
-                        drop(reserved);
-                    }
-                    RangeKeys::File(path) => {
-                        let mut f = BufReader::with_capacity(1 << 20, File::open(&path)?);
-                        tmp_bytes.add(Tmp::VocabRanges, f.get_ref().metadata()?.len());
-                        for i in 0..out.terms {
-                            if i.is_multiple_of(BLOCK_KEYS) {
-                                interrupted()?;
-                            }
-                            read_front_coded(&mut f, &mut key)?;
-                            w.push(&key)?;
-                        }
-                        drop(f);
-                        std::fs::remove_file(&path)?;
-                    }
-                }
-                for (part, rec) in out.records {
-                    debug_assert_eq!(rec.range, range);
-                    records[part].push(rec);
                 }
             }
-        }
-        if starts.len() != ranges {
-            return Err(Error::Corrupt("a vocabulary range was not merged".into()));
-        }
-        Ok(())
-    });
+            let hi = bounds.get(r).copied();
+            merge_range(tmp, cursors, r, hi, &held, &map_file, interrupted)
+        },
+        |range, out| {
+            starts.push(w.len());
+            key.clear();
+            match out.keys {
+                RangeKeys::Memory(bytes, reserved) => {
+                    let mut r = &bytes[..];
+                    for i in 0..out.terms {
+                        if i.is_multiple_of(BLOCK_KEYS) {
+                            interrupted()?;
+                        }
+                        read_front_coded(&mut r, &mut key)?;
+                        w.push(&key)?;
+                    }
+                    drop(bytes);
+                    drop(reserved);
+                }
+                RangeKeys::File(path) => {
+                    let mut f = BufReader::with_capacity(1 << 20, File::open(&path)?);
+                    tmp_bytes.add(Tmp::VocabRanges, f.get_ref().metadata()?.len());
+                    for i in 0..out.terms {
+                        if i.is_multiple_of(BLOCK_KEYS) {
+                            interrupted()?;
+                        }
+                        read_front_coded(&mut f, &mut key)?;
+                        w.push(&key)?;
+                    }
+                    drop(f);
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            for (part, rec) in out.records {
+                debug_assert_eq!(rec.range, range);
+                records[part].push(rec);
+            }
+            Ok(())
+        },
+    );
+    starts.push(w.len());
     let (mut mw, map_len) = map_file.into_inner();
     let flushed = mw.flush();
     drop(mw);
@@ -924,6 +962,68 @@ mod tests {
     }
 
     #[test]
+    fn workers_claim_short_runs_with_bounded_reordering() {
+        const WORKERS: usize = 3;
+        const RANGES: usize = 127;
+        let first_claims = std::sync::Barrier::new(WORKERS);
+        let waiting = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let mut appended = Vec::new();
+        ordered_ranges(
+            RANGES,
+            WORKERS,
+            |next: &mut Option<usize>, r, restart| {
+                assert_eq!(restart, *next != Some(r));
+                if !r.is_multiple_of(2) {
+                    assert!(!restart, "lost the cursor inside a run");
+                }
+                *next = Some(r + 1);
+                let buffered = waiting.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(buffered, Ordering::Relaxed);
+                // Force concurrent claims before the first append.
+                if r < 2 * WORKERS && r.is_multiple_of(2) {
+                    first_claims.wait();
+                }
+                Ok(r)
+            },
+            |range, value| {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+                assert_eq!(range, value);
+                appended.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(appended.into_iter().eq(0..RANGES));
+        assert!((WORKERS..=2 * (WORKERS + 1)).contains(&peak.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn early_range_and_writer_failures_stop_waiting_workers() {
+        for fail_merge in [false, true] {
+            let result = ordered_ranges(
+                101,
+                3,
+                |_: &mut (), r, _| {
+                    if fail_merge && r == 2 {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |r, ()| {
+                    if !fail_merge && r == 2 {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(matches!(result, Err(Error::Cancelled)));
+        }
+    }
+
+    #[test]
     fn ranges_merge_like_one_merge() {
         ranges_merge_like_one_merge_with(VocabCodec::Front);
         ranges_merge_like_one_merge_with(VocabCodec::Fsst);
@@ -971,7 +1071,8 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!(terms, all.len() as u64);
-        assert!(maps.starts.len() > 2);
+        assert!(maps.starts.len() > 3);
+        assert_eq!(maps.starts.last(), Some(&terms));
         let v = Vocab::open(dir.path()).unwrap();
         assert_eq!(v.is_fsst(), codec == VocabCodec::Fsst);
         for (i, keys) in sets.iter().enumerate() {
@@ -987,6 +1088,58 @@ mod tests {
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), parts.len() + 1);
         maps.remove().unwrap();
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), parts.len());
+    }
+
+    fn check_map_ids(data: &[u8], second_range: usize, expected: Option<&[u64]>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map");
+        std::fs::write(&path, data).unwrap();
+        let record = |range, offset| MapRecord {
+            range,
+            offset,
+            len: 2,
+            count: 2,
+        };
+        let maps = Maps {
+            file: File::open(&path).unwrap(),
+            path,
+            starts: vec![0, 5, 10],
+            records: vec![vec![record(0, 0), record(second_range, 2)]],
+            read_pool: memory::pool(64),
+            reads: AtomicUsize::new(0),
+        };
+        let result = maps.read_with_room(0, 4, 0, &|| Ok(()));
+        match expected {
+            Some(ids) => assert_eq!(result.unwrap().0, ids),
+            None => assert!(
+                matches!(result, Err(Error::Corrupt(_))),
+                "accepted {data:?}"
+            ),
+        }
+        assert!(maps.read_pool.reserve(64).is_ok());
+    }
+
+    #[test]
+    fn map_ids_reject_duplicate_delta() {
+        check_map_ids(&[0, 0, 2, 1], 0, None);
+    }
+
+    #[test]
+    fn map_ids_reject_restart_regression() {
+        check_map_ids(&[0, 2, 1, 2], 0, None);
+        check_map_ids(&[0, 2, 2, 1], 0, None);
+    }
+
+    #[test]
+    fn map_ids_reject_range_overrun() {
+        check_map_ids(&[0, 5, 1, 1], 1, None);
+        check_map_ids(&[0, 4, 0, 5], 1, None);
+    }
+
+    #[test]
+    fn map_ids_allow_zero_first_rank_and_valid_restarts() {
+        check_map_ids(&[0, 1, 2, 2], 0, Some(&[0, 1, 2, 4]));
+        check_map_ids(&[0, 4, 0, 4], 1, Some(&[0, 4, 5, 9]));
     }
 
     #[test]
@@ -1032,6 +1185,7 @@ mod tests {
         assert_eq!(cursors[0].decoded, terms);
         assert!(cursors[0].exhausted);
         file.into_inner().0.flush().unwrap();
+        starts.push(terms);
         let count = records.len();
         let output = keys.len() * 8;
         let peak = output + MAP_TILE;

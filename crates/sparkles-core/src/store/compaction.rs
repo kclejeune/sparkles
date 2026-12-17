@@ -4253,11 +4253,15 @@ mod streaming_full {
         let mut decoder_guard = AdmitGuard::new(&mem);
         let mut decoder_admitted = 0u64;
         let mut decoder_key = Vec::new();
+        // Sparse hints build a block list while the decoder retains its key.
+        // A binding merge reserves the key only, so omit speculative hints.
+        let read_ahead = !mem.lock().has_binding();
         let mut process_chunk = |chunk: &[u64]| -> Result<Option<&'static str>> {
             interrupt()?;
             let res = g.vocab.get_sorted_checked_in(
                 chunk,
                 &mut decoder_key,
+                read_ahead,
                 |new_cap| -> std::result::Result<(), MergeAbort> {
                     let target = new_cap as u64;
                     if target > decoder_admitted {
@@ -5713,6 +5717,59 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "peer_stop failed to wake write-rate pacing promptly ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn binding_merge_skips_unadmitted_sparse_prefetch() {
+        if !crate::index::io_hints() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                build: crate::builder::BuildOptions {
+                    vocab_codec: Some(crate::builder::VocabCodec::Front),
+                    threads: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let data = b"<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n";
+        store
+            .load(&[crate::io::Source::from_bytes(
+                data.to_vec(),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "DELETE DATA { <urn:c> <urn:p> <urn:d> }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Three surviving ids take the sparse path. The old generation's
+        // bitmap records any speculative block-index allocation.
+        let old = store.snapshot();
+        let vocab = &old.generation.vocab;
+        assert!(!vocab.prefetch_would_skip([0].into_iter()));
+        let report = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                max_memory_bytes: Some(4 << 20),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.quads, 1);
+        assert_eq!(store.snapshot().generation.vocab.len(), 3);
+        assert!(
+            !vocab.prefetch_would_skip([0].into_iter()),
+            "unadmitted sparse prefetch"
         );
     }
 

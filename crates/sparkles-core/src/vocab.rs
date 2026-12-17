@@ -1725,18 +1725,19 @@ impl Vocab {
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.get_sorted_checked_in(ids, &mut Vec::new(), reserve, f)
+        self.get_sorted_checked_in(ids, &mut Vec::new(), true, reserve, f)
     }
 
     pub(crate) fn get_sorted_checked_in<E>(
         &self,
         ids: &[u64],
         key: &mut Vec<u8>,
+        read_ahead: bool,
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let mut scratch = CheckedScratch::<_, false> { reserve };
-        self.get_sorted_with(ids, key, &mut scratch, f, true)
+        self.get_sorted_with(ids, key, &mut scratch, f, read_ahead)
     }
 
     /// [`Vocab::get_sorted_checked`] with an optional raw-block prefilter. Before
