@@ -38,31 +38,93 @@ const MAX_UNITS: usize = 255;
 #[derive(Clone, Default)]
 pub struct StandardTokenizer;
 
-pub struct StandardTokenStream {
-    tokens: std::vec::IntoIter<Token>,
+pub struct StandardTokenStream<'a> {
+    text: &'a str,
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    // Two scanner windows allow consumed characters to be compacted in batches.
+    window: Vec<Ch>,
+    start: usize,
+    units: usize,
+    persian: bool,
+    position: usize,
     token: Token,
 }
 
 impl Tokenizer for StandardTokenizer {
-    type TokenStream<'a> = StandardTokenStream;
+    type TokenStream<'a> = StandardTokenStream<'a>;
 
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> StandardTokenStream {
-        StandardTokenStream {
-            tokens: tokens(text).into_iter(),
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> StandardTokenStream<'a> {
+        StandardTokenStream::new(text, false)
+    }
+}
+
+impl<'a> StandardTokenStream<'a> {
+    pub(crate) fn new(text: &'a str, persian: bool) -> Self {
+        Self {
+            text,
+            chars: text.char_indices().peekable(),
+            window: Vec::with_capacity(text.len().min(2 * MAX_UNITS)),
+            start: 0,
+            units: 0,
+            persian,
+            position: 0,
             token: Token::default(),
+        }
+    }
+
+    pub(crate) fn advance_typed(&mut self) -> Option<Kind> {
+        loop {
+            if self.start >= MAX_UNITS {
+                self.window.drain(..self.start);
+                self.start = 0;
+            }
+            while let Some(&(at, c)) = self.chars.peek() {
+                if self.units + c.len_utf16() > MAX_UNITS {
+                    break;
+                }
+                self.chars.next();
+                self.units += c.len_utf16();
+                // PersianCharFilter replaces the non-joiner with a separator.
+                // Both occupy one UTF-16 unit. Keep the original byte coordinate.
+                let c = if self.persian && c == '\u{200C}' {
+                    ' '
+                } else {
+                    c
+                };
+                self.window.push(Ch { at, c, p: props(c) });
+            }
+            let cs = &self.window[self.start..];
+            let from = cs.first()?.at;
+            let (end, kind) = Scan { cs, lim: cs.len() }.longest(0);
+            let consumed = end.max(1);
+            self.units -= cs[..consumed]
+                .iter()
+                .map(|ch| ch.c.len_utf16())
+                .sum::<usize>();
+            self.start += consumed;
+            if end == 0 {
+                continue;
+            }
+            let to = cs
+                .get(end)
+                .map(|ch| ch.at)
+                .or_else(|| self.chars.peek().map(|&(at, _)| at))
+                .unwrap_or(self.text.len());
+            self.token.text.clear();
+            self.token.text.push_str(&self.text[from..to]);
+            self.token.offset_from = from;
+            self.token.offset_to = to;
+            self.token.position = self.position;
+            self.token.position_length = 1;
+            self.position += 1;
+            return Some(kind);
         }
     }
 }
 
-impl TokenStream for StandardTokenStream {
+impl TokenStream for StandardTokenStream<'_> {
     fn advance(&mut self) -> bool {
-        match self.tokens.next() {
-            Some(t) => {
-                self.token = t;
-                true
-            }
-            None => false,
-        }
+        self.advance_typed().is_some()
     }
 
     fn token(&self) -> &Token {
@@ -449,35 +511,9 @@ impl Scan<'_> {
     }
 }
 
-/// The words of `text` with their byte offsets and positions.
-pub fn tokens(text: &str) -> Vec<Token> {
-    typed_tokens(text).into_iter().map(|(t, _)| t).collect()
-}
-
-/// The words of `text` with their byte offsets, positions and kinds.
-pub fn typed_tokens(text: &str) -> Vec<(Token, Kind)> {
-    let cs: Vec<Ch> = text
-        .char_indices()
-        .map(|(at, c)| Ch { at, c, p: props(c) })
-        .collect();
-    let byte = |i: usize| cs.get(i).map_or(text.len(), |c| c.at);
-    // units[i]: the UTF-16 code units before character i
-    let mut units = Vec::with_capacity(cs.len() + 1);
-    let mut n = 0;
-    units.push(0);
-    for c in &cs {
-        n += c.c.len_utf16();
-        units.push(n);
-    }
-    let mut out: Vec<(Token, Kind)> = Vec::new();
-    let mut lim = 0;
-    let mut i = 0;
-    while i < cs.len() {
-        while lim < cs.len() && units[lim + 1] - units[i] <= MAX_UNITS {
-            lim += 1;
-        }
-        let scan = Scan { cs: &cs, lim };
-        let c = cs[i];
+impl Scan<'_> {
+    fn longest(&self, i: usize) -> (usize, Kind) {
+        let c = self.cs[i];
         // the rules in the grammar's order: the longest match wins, and the earlier
         // rule of two of the same length
         let mut best = (i, Kind::Alphanum);
@@ -489,48 +525,48 @@ pub fn typed_tokens(text: &str) -> Vec<(Token, Kind)> {
         if c.p & (EMOJI | EXTENDED_PICTOGRAPHIC | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0
             || matches!(c.wb(), ZWJ | REGIONAL_INDICATOR)
         {
-            consider(scan.emoji(i), Kind::Alphanum);
+            consider(self.emoji(i), Kind::Alphanum);
         }
         let wb = c.wb();
         if matches!(wb, NUMERIC | EXTEND_NUM_LET) {
-            consider(scan.numeric(i), Kind::Alphanum);
+            consider(self.numeric(i), Kind::Alphanum);
         }
         if c.hangul() {
-            consider(scan.run(i, Ch::hangul), Kind::Hangul);
+            consider(self.run(i, Ch::hangul), Kind::Hangul);
         }
         if wb == KATAKANA {
-            consider(scan.run(i, |c| c.wb() == KATAKANA), Kind::Katakana);
+            consider(self.run(i, |c| c.wb() == KATAKANA), Kind::Katakana);
         }
         if c.ah_letter() || matches!(wb, NUMERIC | KATAKANA | EXTEND_NUM_LET) {
-            consider(scan.word(i), Kind::Alphanum);
+            consider(self.word(i), Kind::Alphanum);
         }
         if c.p & COMPLEX_CONTEXT != 0 {
-            consider(scan.run(i, |c| c.p & COMPLEX_CONTEXT != 0), Kind::Alphanum);
+            consider(self.run(i, |c| c.p & COMPLEX_CONTEXT != 0), Kind::Alphanum);
         }
         match c.p & SCRIPT {
-            HAN => consider(scan.ext(i + 1), Kind::Ideographic),
-            HIRAGANA => consider(scan.ext(i + 1), Kind::Hiragana),
+            HAN => consider(self.ext(i + 1), Kind::Ideographic),
+            HIRAGANA => consider(self.ext(i + 1), Kind::Hiragana),
             _ => {}
         }
-        let (end, kind) = best;
-        if end == i {
-            i += 1;
-            continue;
-        }
-        let (from, to) = (byte(i), byte(end));
-        out.push((
-            Token {
-                offset_from: from,
-                offset_to: to,
-                position: out.len(),
-                text: text[from..to].to_string(),
-                position_length: 1,
-            },
-            kind,
-        ));
-        i = end;
+        best
     }
-    out
+}
+
+/// The words of `text` with their byte offsets and positions.
+pub fn tokens(text: &str) -> Vec<Token> {
+    let mut stream = StandardTokenStream::new(text, false);
+    std::iter::from_fn(|| stream.advance().then(|| stream.token.clone())).collect()
+}
+
+/// The words of `text` with their byte offsets, positions and kinds.
+pub fn typed_tokens(text: &str) -> Vec<(Token, Kind)> {
+    let mut stream = StandardTokenStream::new(text, false);
+    std::iter::from_fn(|| {
+        stream
+            .advance_typed()
+            .map(|kind| (stream.token.clone(), kind))
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -637,6 +673,34 @@ mod tests {
             ]
         );
         assert_eq!(texts("© ♥ #"), ["©", "♥"]);
+    }
+
+    #[test]
+    fn long_stream_reuses_the_scanner_and_token_allocations() {
+        let text = "abc 東 𐐀 ".repeat(16384);
+        let mut stream = StandardTokenStream::new(&text, false);
+        let storage = stream.window.as_ptr();
+        assert!(stream.advance());
+        let word = stream.token.text.as_ptr();
+        let mut count = 1;
+        while stream.advance() {
+            assert_eq!(stream.window.as_ptr(), storage);
+            assert_eq!(stream.token.text.as_ptr(), word);
+            assert_eq!(stream.token.position, count);
+            assert_eq!(
+                stream.token.text,
+                text[stream.token.offset_from..stream.token.offset_to]
+            );
+            count += 1;
+        }
+        assert_eq!(count, 49152);
+        assert_eq!(stream.window.capacity(), 2 * MAX_UNITS);
+        eprintln!(
+            "input={} tokens={count} window_bytes={} token_bytes={}",
+            text.len(),
+            stream.window.capacity() * size_of::<Ch>(),
+            stream.token.text.capacity()
+        );
     }
 
     #[test]

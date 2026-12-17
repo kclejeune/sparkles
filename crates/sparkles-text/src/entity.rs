@@ -5375,6 +5375,20 @@ mod tests {
 
         // Phase 1: 3 segments, no deletes.
         assert_eq!(idx.segment_count(), 3);
+        let setup = EntitySearchOptions::new().with_limit(5);
+        let cold = idx.search("running quantum rare", &setup).unwrap();
+        let cold_stats = idx.bm25f_cache_stats();
+        assert_eq!(
+            cold,
+            idx.search_exhaustive_uncached("running quantum rare", &setup)
+                .unwrap()
+        );
+        let warm = idx.search("running quantum rare", &setup).unwrap();
+        let warm_stats = idx.bm25f_cache_stats();
+        assert_eq!(cold, warm);
+        assert_eq!(cold_stats.union_df_misses, warm_stats.union_df_misses);
+        assert!(warm_stats.union_df_searcher_hits > cold_stats.union_df_searcher_hits);
+        eprintln!("BM25F 600 documents, 3 segments, cold {cold_stats:?}, warm {warm_stats:?}");
         assert_parity(&idx, "3-seg-live");
         let stats_live = idx.bm25f_cache_stats();
         assert!(
