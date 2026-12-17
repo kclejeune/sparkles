@@ -18,7 +18,9 @@ use serde_json::{Value as J, json};
 use sparkles_core::Error;
 use sparkles_core::sparql::output::{OwnedRow, OwnedRows, OwnedTerm};
 use sparkles_core::sparql::results::term_json;
-use sparkles_core::sparql::{QueryOptions, QueryResult};
+use sparkles_core::sparql::{
+    CursorOptions, MemoryMeter, QueryBatch, QueryOptions, QueryResult, select_cursor,
+};
 use sparkles_core::store::{Generation, Snapshot};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -1096,10 +1098,38 @@ struct Run<'a> {
     scratch_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
 }
 
+enum RowSource {
+    Result(QueryResult),
+    Page(QueryBatch, Arc<MemoryMeter>),
+}
+
+impl RowSource {
+    fn variables(&self) -> &[String] {
+        match self {
+            Self::Result(result) => result.variables(),
+            Self::Page(batch, _) => batch.variables(),
+        }
+    }
+
+    fn output_budget(&self) -> sparkles_core::sparql::output::OutputBudget {
+        match self {
+            Self::Result(result) => result.output_budget(),
+            Self::Page(batch, _) => batch.output_budget(),
+        }
+    }
+
+    fn live_memory_bytes(&self) -> u64 {
+        match self {
+            Self::Result(result) => result.live_memory_bytes(),
+            Self::Page(_, meter) => meter.live_bytes(),
+        }
+    }
+}
+
 /// A diagnostic row keeps the genuine decoded payload and original names. Two
 /// fixed synthetic columns are separately receiving-owned, without a new name map.
 struct Row {
-    result: QueryResult,
+    result: RowSource,
     values: OwnedRow,
     extra: [Option<OwnedTerm>; 2],
 }
@@ -1141,9 +1171,6 @@ impl DecodedRows {
     fn len(&self) -> usize {
         self.values.len()
     }
-    fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
     fn terms<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a Term> {
         let column = self.result.variables().iter().position(|v| v == name);
         (0..self.len())
@@ -1167,7 +1194,7 @@ impl Iterator for DecodedRowIter {
             .expect("checked row");
         self.index += 1;
         Some(Row {
-            result: self.rows.result.clone(),
+            result: RowSource::Result(self.rows.result.clone()),
             values,
             extra: [None, None],
         })
@@ -1189,17 +1216,18 @@ impl IntoIterator for DecodedRows {
     }
 }
 
-/// The first and the largest page of candidate rows that [`Run::paged_findings`] reads.
-/// Pages double in size from the first to the largest.
+/// Bounds on the requested cursor batch size.
 const PAGE_FIRST: usize = 256;
 const PAGE_MAX: usize = 16_384;
 /// The candidate rows [`Run::paged_findings`] reads at most before it stops and reports
 /// the check truncated, and the ill-typed literals it looks up at most.
 const CANDIDATES_MAX: usize = 1 << 18;
-/// The rows of a finding that [`Run::asserted_row`] checks at most against the
+/// The rows of a finding that the checker probes at most against the
 /// asserted data. A finding whose first rows hold only with the inferences is reported as
 /// using them, which can only understate what the asserted data show.
 const BASIS_PROBES: usize = 8;
+/// Keep the assertion query and its binding table bounded independently of the page size.
+const PROBE_BATCH: usize = 32;
 /// The ill-typed literals [`Run::ill_typed_into`] looks up with one query.
 const ILL_TYPED_BATCH: usize = 256;
 /// The positions of the delta vocabulary [`ill_typed`] reads under one hold of its lock.
@@ -1381,8 +1409,9 @@ type PageHook = Box<dyn FnMut(Option<Instant>)>;
 
 #[cfg(test)]
 thread_local! {
-    /// Tests only: the page of [`Run::paged_findings`] (counted from 0) that fails with a
-    /// timeout before it runs its query.
+    static CURSORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ASSERTION_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Simulate a timeout before reading this zero-based page.
     static PAGE_TIMEOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests only: called by [`Run::paged_into`] with its deadline after each page of
     /// candidates is read and before they are compared.
@@ -1662,15 +1691,18 @@ impl Run<'_> {
         let truncated = keys.len() > limit || full;
         keys.truncate(limit);
         let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            let rows = &groups[&key];
-            let basis = if self.inferences && !self.holds_asserted(&rows[0])? {
-                Basis::UsesInferences
-            } else {
-                Basis::Asserted
-            };
-            if let Some(f) = self.finding(rows, basis)? {
-                self.push_finding(&mut out, f)?;
+        for chunk in keys.chunks(PROBE_BATCH) {
+            let rows = chunk.iter().map(|k| &groups[k][0]).collect::<Vec<_>>();
+            let asserted = self.assertions(&self.text, &rows)?;
+            for (key, held) in chunk.iter().zip(asserted) {
+                let basis = if held {
+                    Basis::Asserted
+                } else {
+                    Basis::UsesInferences
+                };
+                if let Some(f) = self.finding(&groups[key], basis)? {
+                    self.push_finding(&mut out, f)?;
+                }
             }
         }
         Ok((out, truncated))
@@ -1761,43 +1793,44 @@ impl Run<'_> {
                 values.join(" "),
                 limit - out.len() + 1
             );
-            for mut row in self.select(&text, self.inferences, Vec::new())? {
-                let Some(Term::Literal(l)) = row.get("lit") else {
-                    continue;
-                };
-                let budget = row.result.output_budget();
-                let range = budget.copy_term(oxrdf::TermRef::NamedNode(l.datatype()))?;
-                let via = budget.copy_term(via)?;
-                row.extra = [Some(range), Some(via)];
-                let Some(key) = self.key(&row) else { continue };
-                if seen.contains(&key) {
-                    continue;
+            let mut rows = self.select(&text, self.inferences, Vec::new())?.into_iter();
+            loop {
+                let chunk: Vec<_> = rows.by_ref().take(PROBE_BATCH).collect();
+                if chunk.is_empty() {
+                    break;
                 }
-                let Some(mut f) = self.finding(std::slice::from_ref(&row), Basis::Asserted)? else {
-                    continue;
-                };
-                if out.len() == limit {
-                    return Ok(true);
+                let asserted = self.assertions(
+                    "SELECT ?x ?p ?lit WHERE { ?x ?p ?lit }",
+                    &chunk.iter().collect::<Vec<_>>(),
+                )?;
+                for (mut row, held) in chunk.into_iter().zip(asserted) {
+                    let Some(Term::Literal(l)) = row.get("lit") else {
+                        continue;
+                    };
+                    let budget = row.result.output_budget();
+                    let range = budget.copy_term(oxrdf::TermRef::NamedNode(l.datatype()))?;
+                    let via = budget.copy_term(via)?;
+                    row.extra = [Some(range), Some(via)];
+                    let Some(key) = self.key(&row) else { continue };
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let Some(mut f) = self.finding(std::slice::from_ref(&row), Basis::Asserted)?
+                    else {
+                        continue;
+                    };
+                    if out.len() == limit {
+                        return Ok(true);
+                    }
+                    if !held {
+                        f.basis = Basis::UsesInferences;
+                    }
+                    seen.insert(key);
+                    self.push_finding(out, f)?;
                 }
-                if self.inferences && !self.occurs_asserted(&row)? {
-                    f.basis = Basis::UsesInferences;
-                }
-                seen.insert(key);
-                self.push_finding(out, f)?;
             }
         }
         Ok(truncated)
-    }
-
-    /// Whether the asserted data has the row's literal as the value of its subject and
-    /// property.
-    fn occurs_asserted(&self, row: &Row) -> sparkles_core::Result<bool> {
-        let bindings = ["x", "p", "lit"]
-            .iter()
-            .filter_map(|v| Some((v.to_string(), row.get(v)?.clone())))
-            .collect();
-        let rows = self.select("SELECT * WHERE { ?x ?p ?lit } LIMIT 1", false, bindings)?;
-        Ok(!rows.is_empty())
     }
 
     /// The findings of the literal typings of the inferences that no finding before
@@ -1875,15 +1908,9 @@ impl Run<'_> {
         Ok(false)
     }
 
-    /// The candidates of the range query, at most `limit` findings in `out` with those
-    /// found before, leaving out the findings whose keys are in `seen`. Each candidate is
-    /// judged before it counts toward the limit. The candidates are read in pages of one
-    /// total order ([`CANDIDATE_ORDER`]). Each page holds its rows, and the query's sort
-    /// keeps the rows up to the end of the page, at most 278,528. Every page runs the
-    /// query and its sort again, which trades repeated query work for that bound. The
-    /// pages stop at the first finding past the limit, when the candidates run out, at
-    /// the deadline, or after [`CANDIDATES_MAX`] candidate rows. Returns whether the
-    /// check is truncated, which it is in the first and the last case.
+    /// One ordered cursor per check. Carry only the eligible evidence for
+    /// the unfinished finding across batches. A group can be larger than a
+    /// batch, and its first matching data values can occur on a later page.
     fn paged_into(
         &self,
         limit: usize,
@@ -1891,157 +1918,205 @@ impl Run<'_> {
         seen: &mut HashSet<String>,
         order: &str,
     ) -> sparkles_core::Result<bool> {
-        let mut offset = 0usize;
-        let mut page = (2 * limit + 2).clamp(PAGE_FIRST, PAGE_MAX);
+        let cap = candidates_max();
+        let text = format!("{}\n{order}\nLIMIT {cap}", self.text);
+        let opts = self.options(self.inferences, Vec::new())?;
+        let mut cursor = select_cursor(
+            self.snap.clone(),
+            &text,
+            &opts,
+            &CursorOptions {
+                batch_rows: (2 * limit + 2).clamp(PAGE_FIRST, PAGE_MAX),
+                ..Default::default()
+            },
+        )?;
+        let meter = Arc::new(cursor.memory_meter());
+        let mut count = 0;
+        let mut pending: Option<(String, Vec<Row>)> = None;
+        let mut ready = Vec::new();
+        #[cfg(test)]
+        CURSORS.set(CURSORS.get() + 1);
         #[cfg(test)]
         let mut pages = 0usize;
         loop {
+            self.check()?;
             #[cfg(test)]
             {
-                if PAGE_TIMEOUT.with(std::cell::Cell::get) == Some(pages) {
+                if PAGE_TIMEOUT.get() == Some(pages) {
                     return Err(Error::Timeout);
                 }
                 pages += 1;
             }
-            let text = format!("{}\n{order}\nLIMIT {page} OFFSET {offset}", self.text);
-            let rows = self.select(&text, self.inferences, Vec::new())?;
+            let batch = cursor.next_batch()?;
             #[cfg(test)]
             AFTER_PAGE_HOOK.with(|h| {
                 if let Some(h) = h.borrow_mut().as_mut() {
                     h(self.deadline);
                 }
             });
-            let full = rows.len() >= page;
-            let n = rows.len();
-            // the rows of one finding are adjacent in the order
-            // (key, position of the first row in the page, rows)
-            let mut groups: Vec<(String, usize, Vec<Row>)> = Vec::new();
-            for (i, row) in rows.into_iter().enumerate() {
-                let Some(key) = self.key(&row) else { continue };
-                match groups.last_mut() {
-                    Some((k, _, g)) if *k == key => g.push(row),
-                    _ => groups.push((key, i, vec![row])),
-                }
-            }
-            // The last group of a full page may continue on the next page, so it is
-            // read again there, unless it starts the page.
-            let mut consumed = n;
-            if full && let Some(&(_, start, _)) = groups.last() {
-                if start > 0 {
-                    consumed = start;
-                    groups.pop();
-                } else if page < PAGE_MAX {
-                    page = (page * 2).min(PAGE_MAX);
-                    continue;
-                }
-            }
-            for (key, _, mut rows) in groups {
-                if seen.contains(&key) {
-                    continue;
-                }
-                // only the rows that the data values decide are a conflict, in order
-                let mut kept = 0;
-                for i in 0..rows.len() {
+            self.check()?;
+            if let Some(batch) = &batch {
+                count += batch.len();
+                for i in 0..batch.len() {
                     self.check()?;
-                    if self.joins_by_value(&rows[i])? {
-                        rows.swap(kept, i);
-                        kept += 1;
+                    let row = Row {
+                        result: RowSource::Page(batch.clone(), meter.clone()),
+                        values: batch.row(i)?,
+                        extra: [None, None],
+                    };
+                    let Some(key) = self.key(&row) else { continue };
+                    if pending.as_ref().is_some_and(|(k, _)| *k != key) {
+                        self.finish_group(pending.take().unwrap(), seen, &mut ready)?;
                     }
-                }
-                rows.truncate(kept);
-                if rows.is_empty() {
-                    continue;
-                }
-                let Some(mut f) = self.finding(&rows, Basis::Asserted)? else {
-                    continue;
-                };
-                if out.len() == limit {
-                    return Ok(true);
-                }
-                if self.inferences {
-                    match self.asserted_row(&rows)? {
-                        None => f.basis = Basis::UsesInferences,
-                        Some(0) => {}
-                        // the finding shows the row that the asserted data hold
-                        Some(i) => {
-                            rows.swap(0, i);
-                            if let Some(g) = self.finding(&rows, Basis::Asserted)? {
-                                f = g;
-                            }
+                    if (ready.len() == PROBE_BATCH || out.len() + ready.len() > limit)
+                        && self.flush_groups(limit, out, &mut ready)?
+                    {
+                        return Ok(true);
+                    }
+                    if seen.contains(&key) || !self.joins_by_value(&row)? {
+                        continue;
+                    }
+                    let (_, rows) = pending.get_or_insert_with(|| (key, Vec::new()));
+                    // Other checks name the rule of the first row only.
+                    let keep = match self.check.id {
+                        "negative-property-assertion" => {
+                            rows.first().is_none_or(|r| r.get("t") == row.get("t"))
                         }
+                        "same-different" | "all-different" => true,
+                        _ => rows.is_empty(),
+                    };
+                    if keep && rows.len() < BASIS_PROBES {
+                        rows.push(row);
                     }
                 }
-                seen.insert(key);
-                self.push_finding(out, f)?;
             }
-            if !full {
-                // a deadline that passed while the last page was compared leaves the
-                // check incomplete
-                self.check()?;
-                return Ok(false);
+            let done = batch.is_none() || count >= cap;
+            if done && let Some(group) = pending.take() {
+                self.finish_group(group, seen, &mut ready)?;
             }
-            offset += consumed;
-            if offset >= candidates_max() {
+            if self.flush_groups(limit, out, &mut ready)? {
                 return Ok(true);
             }
-            page = (page * 2).min(PAGE_MAX);
-        }
-    }
-
-    /// The same query with the row's bindings, over the asserted data only.
-    fn holds_asserted(&self, row: &Row) -> sparkles_core::Result<bool> {
-        let text = format!("{}\nLIMIT 1", self.text);
-        let mut bindings: Vec<(String, Term)> = row
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect();
-        // A row of a check that joins by value either matches by term, with its value
-        // variables unbound, or through two literals. A term row binds its value
-        // variables to one term, which the value branch's `!sameTerm` refuses, so that a
-        // literal of another value cannot make the term row hold in the asserted data.
-        let same = match self.check.id {
-            "negative-property-assertion" => Some(("y", &["v"][..])),
-            "same-different" | "all-different" => Some(("x", &["v1", "v2"][..])),
-            _ => None,
-        };
-        if let Some((from, vars)) = same
-            && vars.iter().all(|v| row.get(v).is_none())
-            && let Some(t) = row.get(from)
-        {
-            bindings.extend(vars.iter().map(|v| (v.to_string(), t.clone())));
-        }
-        Ok(!self.select(&text, false, bindings)?.is_empty())
-    }
-
-    /// The position of a row of the finding of `rows` that holds in the asserted data,
-    /// or `None` when the finding uses the inferences. The rows of a check that joins by
-    /// value are its term match and its forms of one value, and the first of the first
-    /// [`BASIS_PROBES`] of them that holds in the asserted data makes the finding
-    /// asserted. A row of `negative-property-assertion` must also name the rule of the
-    /// first row. The rows of an `all-different` finding can come from `owl:members` and
-    /// from `owl:distinctMembers`, which [`Run::key`] counts as one finding, so its probes
-    /// read both and the finding takes its rule from the row that holds. The other checks
-    /// read the first row,
-    /// since their rows can name different rules, and a finding is asserted only when
-    /// the asserted data state the rule it names.
-    fn asserted_row(&self, rows: &[Row]) -> sparkles_core::Result<Option<usize>> {
-        let rule = match self.check.id {
-            "negative-property-assertion" => Some("t"),
-            "same-different" | "all-different" => None,
-            _ => return Ok(self.holds_asserted(&rows[0])?.then_some(0)),
-        };
-        let first = rule.and_then(|v| rows[0].get(v));
-        let probes = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| rule.is_none_or(|v| row.get(v) == first))
-            .take(BASIS_PROBES);
-        for (i, row) in probes {
-            if self.holds_asserted(row)? {
-                return Ok(Some(i));
+            self.check()?;
+            if done {
+                return Ok(count >= cap);
             }
         }
-        Ok(None)
+    }
+
+    // Batch actual findings, not candidates. Even a page of mostly valid
+    // literals should require only one asserted-graph lookup.
+    fn finish_group(
+        &self,
+        (key, rows): (String, Vec<Row>),
+        seen: &mut HashSet<String>,
+        ready: &mut Vec<(Finding, Vec<Row>)>,
+    ) -> sparkles_core::Result<()> {
+        if let Some(finding) = self.finding(&rows, Basis::Asserted)? {
+            seen.insert(key);
+            ready.push((finding, rows));
+        }
+        Ok(())
+    }
+
+    fn flush_groups(
+        &self,
+        limit: usize,
+        out: &mut Vec<Finding>,
+        findings: &mut Vec<(Finding, Vec<Row>)>,
+    ) -> sparkles_core::Result<bool> {
+        let remaining = limit - out.len();
+        let truncated = findings.len() > remaining;
+        findings.truncate(remaining);
+        let probes: Vec<_> = findings.iter().flat_map(|(_, rows)| rows).collect();
+        let asserted = self.assertions(&self.text, &probes)?;
+        let mut start = 0;
+        for (mut finding, mut rows) in findings.drain(..) {
+            let end = start + rows.len();
+            match asserted[start..end].iter().position(|&held| held) {
+                None => finding.basis = Basis::UsesInferences,
+                Some(0) => {}
+                Some(i) => {
+                    rows.swap(0, i);
+                    if let Some(f) = self.finding(&rows, Basis::Asserted)? {
+                        finding = f;
+                    }
+                }
+            }
+            start = end;
+            self.push_finding(out, finding)?;
+        }
+        Ok(truncated)
+    }
+
+    /// Join the asserted projection to a small table of exact RDF bindings.
+    /// Bind parameters preserve blank identities and never put term text into
+    /// the query. Mark unbound value columns before the join so a term match
+    /// cannot stand in for a different literal pair, or vice versa.
+    fn assertions(&self, query: &str, rows: &[&Row]) -> sparkles_core::Result<Vec<bool>> {
+        use std::fmt::Write;
+        if !self.inferences {
+            return Ok(vec![true; rows.len()]);
+        }
+        let mut hits = vec![false; rows.len()];
+        for (chunk, hits) in rows.chunks(PROBE_BATCH).zip(hits.chunks_mut(PROBE_BATCH)) {
+            self.check()?;
+            let offset = query.find("SELECT ").expect("fixed diagnostic SELECT");
+            let (prefix, select) = query.split_at(offset);
+            let marker = match self.check.id {
+                "negative-property-assertion" => Some("v"),
+                "same-different" | "all-different" => Some("v1"),
+                _ => None,
+            };
+            let bytes = chunk
+                .iter()
+                .flat_map(|r| r.iter())
+                .try_fold(query.len() as u64 * 2 + 512, |total, (_, term)| {
+                    total.checked_add(
+                        sparkles_core::sparql::output::term_bytes(term)?.checked_add(256)?,
+                    )
+                })
+                .unwrap_or(u64::MAX);
+            let _scratch = chunk[0].result.output_budget().reserve(bytes)?;
+            let mut text = format!("{prefix}SELECT DISTINCT ?__probe WHERE {{ {{ {{ {select} }} ");
+            if let Some(name) = marker {
+                write!(text, "BIND(BOUND(?{name}) AS ?__value) ").unwrap();
+            }
+            text.push_str("} { ");
+            let mut bindings = Vec::new();
+            for (index, row) in chunk.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(" UNION ");
+                }
+                write!(text, "{{ BIND({index} AS ?__probe) ").unwrap();
+                if let Some(name) = marker {
+                    write!(text, "BIND({} AS ?__value) ", row.get(name).is_some()).unwrap();
+                }
+                for (name, term) in row.iter() {
+                    let param = format!("__arg{}", bindings.len());
+                    write!(text, "BIND(?{param} AS ?{name}) ").unwrap();
+                    bindings.push((param, term.clone()));
+                }
+                text.push('}');
+            }
+            text.push_str(" } }");
+            #[cfg(test)]
+            ASSERTION_BATCHES.set(ASSERTION_BATCHES.get() + 1);
+            let result = self.select(&text, false, bindings)?;
+            for term in result.terms("__probe") {
+                let Term::Literal(id) = term else {
+                    return Err(Error::invalid("invalid assertion probe"));
+                };
+                let slot = id
+                    .value()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| hits.get_mut(i))
+                    .ok_or_else(|| Error::invalid("invalid assertion probe index"))?;
+                *slot = true;
+            }
+        }
+        Ok(hits)
     }
 
     /// Whether a candidate row of a check that joins literals by value is a conflict:

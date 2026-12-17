@@ -9,7 +9,7 @@
 # decides value-space membership for each candidate and reports only the literals it can
 # decide are outside. Ranges outside the table below, rdfs:Literal and datatype
 # restrictions are never reported. The checker appends an ORDER BY over all the
-# projected variables and reads the candidates in LIMIT and OFFSET pages.
+# projected variables and reads the candidates through one bounded cursor.
 #
 # The check finds the literals that are ill-typed for their own datatype (dt-type2) by
 # a scan of the vocabulary instead, and the literals that a materialization's

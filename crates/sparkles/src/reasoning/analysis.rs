@@ -568,12 +568,66 @@ pub(crate) fn analyze(req: AnalyzeRequest<'_>) -> Result<State> {
 pub(super) enum Capture<'a> {
     Facts,
     Diagnostics,
-    /// Add the candidate to the already isolated copy before reserving
-    /// witness ordinals. The fresh graph is absent in the base snapshot.
-    Hypothesis {
-        graph: &'a str,
-        append: &'a mut dyn FnMut(&crate::store::Store) -> Result<()>,
+    /// A copy-on-write child of the already authorized, private base.
+    Overlay {
+        store: Arc<crate::store::Store>,
+        graph: Option<&'a str>,
+        ordinal: u16,
     },
+}
+
+/// The base is a request-private memory store containing only authorized inputs.
+/// Reserve the shared witness range before forking, so candidate placeholders
+/// and generated witnesses never occupy the same blank-node range.
+pub(super) fn probe_overlay(
+    req: AnalyzeRequest<'_>,
+    graph: Option<&str>,
+    storage_limit: Option<u64>,
+    append: impl FnOnce(&crate::store::Store) -> Result<()>,
+) -> Result<State> {
+    let base = req.dataset.store();
+    let control = req.control;
+    control.check()?;
+    if base.is_persistent()
+        || req.options.access.is_some()
+        || req.subset.is_some()
+        || !Arc::ptr_eq(req.snapshot, &base.snapshot())
+    {
+        return Err(Error::invalid(
+            "hypotheses require an isolated authorized base",
+        ));
+    }
+    // Memory branches inherit the storage limit but have no private parent
+    // account. Hold that limit against the request pool until the child drops.
+    let mut storage = Memory::new(None, req.dataset.pool().map(|p| p.work_parent()));
+    if let Some(bytes) = storage_limit {
+        storage.grow(bytes)?;
+    }
+    let ordinal =
+        base.reserve_simulation_blank_range(control.witnesses.get().map(|m| m.ordinal()))?;
+    const CHILD: &str = "hypothesis";
+    base.create_branch(CHILD, &Default::default())?;
+    let outcome = (|| {
+        control.check()?;
+        let store = base
+            .branch(CHILD)?
+            .shared()
+            .expect("a non-main memory branch");
+        append(&store).map_err(|error| control.error(error))?;
+        probe(
+            req,
+            Capture::Overlay {
+                store,
+                graph,
+                ordinal,
+            },
+        )
+    })();
+    let cleanup = base.delete_branch(CHILD, true);
+    let state = outcome?;
+    cleanup?;
+    control.check()?;
+    Ok(state)
 }
 
 pub(super) fn probe(req: AnalyzeRequest<'_>, capture: Capture<'_>) -> Result<State> {
@@ -615,31 +669,39 @@ fn analyze_with_cache_limit(
         share,
         pool.as_ref().map(|p| p.work_parent()),
     )?;
-    let copied = dataset
-        .store()
-        .copy_view_to_memory_with_parent(
-            &snapshot,
-            crate::store::StoreOptions {
-                max_memory_bytes: share.map(|bytes| bytes as u64),
-                result_cache_bytes: 0,
-                service_cache_bytes: 0,
-                union_default_graph: false,
-                ..Default::default()
-            },
-            &control.write_options(),
-            parent.clone(),
-            |quad| Ok(graphs.contains(&quad[3]) && subset.is_none_or(|keep| keep(quad))),
-        )
-        .map_err(|error| control.error(error))?;
     let retain_facts = matches!(capture, Capture::Facts);
-    let extra = if let Capture::Hypothesis { graph, append } = capture {
-        append(&copied).map_err(|error| control.error(error))?;
-        Some(GraphRef::Named(graph.to_string()))
+    let (copied, extra, ordinal) = if let Capture::Overlay {
+        store,
+        graph,
+        ordinal,
+    } = capture
+    {
+        (
+            store,
+            graph.map(|name| GraphRef::Named(name.to_owned())),
+            ordinal,
+        )
     } else {
-        None
+        let copied = dataset
+            .store()
+            .copy_view_to_memory_with_parent(
+                &snapshot,
+                crate::store::StoreOptions {
+                    max_memory_bytes: share.map(|bytes| bytes as u64),
+                    result_cache_bytes: 0,
+                    service_cache_bytes: 0,
+                    union_default_graph: false,
+                    ..Default::default()
+                },
+                &control.write_options(),
+                parent.clone(),
+                |quad| Ok(graphs.contains(&quad[3]) && subset.is_none_or(|keep| keep(quad))),
+            )
+            .map_err(|error| control.error(error))?;
+        let ordinal = copied
+            .reserve_simulation_blank_range(control.witnesses.get().map(|map| map.ordinal()))?;
+        (Arc::new(copied), None, ordinal)
     };
-    let ordinal =
-        copied.reserve_simulation_blank_range(control.witnesses.get().map(|map| map.ordinal()))?;
     let witnesses = control
         .witnesses
         .get_or_init(|| {
@@ -974,7 +1036,7 @@ mod review_regressions {
             checks: &checks,
         };
         let graph = "urn:private";
-        let mut append = |copy: &crate::store::Store| {
+        let append = |copy: &crate::store::Store| -> Result<()> {
             assert!(copy.snapshot().lookup_iri(graph).is_none());
             let mut tx = copy.write();
             // Diagnostics require the typed literal to occur in a checked graph.
@@ -990,21 +1052,32 @@ mod review_regressions {
             Ok(())
         };
         for include in [true, false, true] {
-            let keep = |_: &[crate::id::Id; 4]| include;
-            let state = probe(
-                AnalyzeRequest {
-                    subset: Some(&keep),
-                    ..request()
-                },
-                Capture::Hypothesis {
-                    graph,
-                    append: &mut append,
-                },
-            )
+            let state = probe_overlay(request(), Some(graph), None, |store| {
+                assert_ne!(store.branch_id(), dataset.store().branch_id());
+                assert!(store.snapshot().lookup_iri(graph).is_none());
+                if include {
+                    append(store)?;
+                }
+                Ok(())
+            })
             .unwrap();
+            assert_eq!(dataset.store().branch_count(), 1);
             assert_eq!(!state.diagnostics.findings.is_empty(), include);
             assert!(state.asserted.is_empty() && state.closure.is_empty());
         }
+        let keep = |_: &[crate::id::Id; 4]| false;
+        let empty = analyze(AnalyzeRequest {
+            subset: Some(&keep),
+            ..request()
+        })
+        .unwrap();
+        assert!(empty.asserted.is_empty());
+        let failed = probe_overlay(request(), Some(graph), None, |store| {
+            append(store)?;
+            Err(Error::Cancelled)
+        });
+        assert!(matches!(failed, Err(Error::Cancelled)));
+        assert_eq!(dataset.store().branch_count(), 1);
         let plain = probe(request(), Capture::Diagnostics).unwrap();
         assert!(plain.diagnostics.findings.is_empty());
         assert!(plain.asserted.is_empty() && plain.closure.is_empty());

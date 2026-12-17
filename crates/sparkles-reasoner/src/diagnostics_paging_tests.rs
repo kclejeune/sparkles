@@ -711,3 +711,101 @@ fn term_keys_distinguish_every_term() {
         );
     }
 }
+
+#[test]
+fn one_cursor_batches_exact_assertion_probes_across_pages() {
+    let _seams = Seams;
+    CURSORS.set(0);
+    ASSERTION_BATCHES.set(0);
+    let s = store(600, &(0..600).step_by(10).collect::<Vec<_>>());
+    let update = format!(
+        "INSERT DATA {{ GRAPH <{INFERRED_GRAPH}> {{
+        <http://ex.org/only> <http://ex.org/n> -3
+    }} }}"
+    );
+    sparkles_core::sparql::update::update(&s, &update, &QueryOptions::default()).unwrap();
+    let r = diagnose(
+        s.snapshot(),
+        &DiagnoseOptions {
+            checks: vec![ID.into()],
+            limit: 100,
+            inferences: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.checks[0].status,
+        CheckStatus::Violations,
+        "{:?}",
+        r.checks
+    );
+    assert_eq!(r.findings.len(), 61);
+    assert_eq!(CURSORS.get(), 1);
+    assert!(
+        (2..=6).contains(&ASSERTION_BATCHES.get()),
+        "{}",
+        ASSERTION_BATCHES.get()
+    );
+    for f in r.findings {
+        assert_eq!(
+            f.basis == Basis::UsesInferences,
+            f.focus.to_string() == "<http://ex.org/only>"
+        );
+    }
+}
+
+#[test]
+fn exact_candidate_cap_does_not_read_a_violation_from_the_rest_of_a_page() {
+    let _seams = Seams;
+    let s = store(5, &[3]);
+    CANDIDATES_CAP.set(Some(3));
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Truncated, 0, ReportStatus::Incomplete)
+    );
+    CANDIDATES_CAP.set(Some(4));
+    assert_eq!(
+        run(&s, 10),
+        (CheckStatus::Truncated, 1, ReportStatus::ViolationsFound)
+    );
+}
+
+#[test]
+fn negative_assertion_with_first_matching_value_beyond_a_page_is_reported_once() {
+    let _seams = Seams;
+    let mut ttl = String::from(
+        "_:axiom owl:sourceIndividual ex:a ; owl:assertionProperty ex:p ; owl:targetValue 999 .\n",
+    );
+    for i in 0..400 {
+        ttl.push_str(&format!("ex:a ex:p {i} .\n"));
+    }
+    ttl.push_str("ex:a ex:p \"999.0\"^^xsd:decimal, \"999.00\"^^xsd:decimal .");
+    let s = turtle(&ttl);
+    let check = || {
+        diagnose(
+            s.snapshot(),
+            &DiagnoseOptions {
+                checks: vec!["negative-property-assertion".into()],
+                limit: 1,
+                inferences: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    CANDIDATES_CAP.set(Some(256));
+    let limited = check();
+    assert_eq!(limited.checks[0].status, CheckStatus::Truncated);
+    assert!(limited.findings.is_empty());
+    CANDIDATES_CAP.set(None);
+    let r = check();
+    assert_eq!(
+        r.checks[0].status,
+        CheckStatus::Violations,
+        "{:?}",
+        r.checks
+    );
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(r.findings[0].basis, Basis::Asserted);
+}

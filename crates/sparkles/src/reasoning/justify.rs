@@ -110,14 +110,14 @@ struct Search<'a> {
 
 impl Search<'_> {
     fn oracle(&mut self, support: &[usize]) -> Result<Truth> {
-        if self.stopped || *self.checks >= self.max_checks {
-            self.stopped = true;
-            return Ok(Truth::Unknown);
-        }
         if let Err(error) = self.control.check() {
             if matches!(error, Error::Cancelled) {
                 return Err(error);
             }
+            self.stopped = true;
+            return Ok(Truth::Unknown);
+        }
+        if self.stopped || *self.checks >= self.max_checks {
             self.stopped = true;
             return Ok(Truth::Unknown);
         }
@@ -299,18 +299,6 @@ impl Search<'_> {
                 }
                 continue;
             };
-            // Every other minimal support must exclude at least one element of this
-            // support. The empty support therefore closes this whole search tree.
-            for &index in &support {
-                let mut child = forbidden.clone();
-                child.insert(index);
-                hold(
-                    self.options.max_memory,
-                    &mut self.bytes,
-                    64 + child.len() * 16,
-                )?;
-                queue.push_back(child);
-            }
             if known.insert(support.clone()) {
                 // A diagnostics-only probe does not decode the asserted facts.
                 // Admit each returned support under the same decoding share
@@ -355,9 +343,24 @@ impl Search<'_> {
                     });
                 }
                 results.push(Justification { facts });
-                if results.len() >= max {
-                    return Ok((results, queue.is_empty()));
+                // A cutoff cannot certify unvisited alternatives. Do not
+                // allocate a child for each fact if none can be searched.
+                if results.len() >= max || *self.checks >= self.max_checks {
+                    return Ok((results, support.is_empty() && queue.is_empty()));
                 }
+            }
+            // Every other minimal support must exclude at least one element of this
+            // support. The empty support therefore closes this whole search tree.
+            for &index in &support {
+                self.control.check()?;
+                hold(
+                    self.options.max_memory,
+                    &mut self.bytes,
+                    64 + (forbidden.len() + 1) * 16,
+                )?;
+                let mut child = forbidden.clone();
+                child.insert(index);
+                queue.push_back(child);
             }
         }
         Ok((results, true))
@@ -1430,4 +1433,59 @@ fn relevant_classes(
     }
     classes.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     Ok(classes)
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn nonmonotone_support_requires_complete_smaller_subset_checks() {
+        let dataset = Dataset::memory();
+        dataset
+            .update("INSERT DATA { <urn:x> <urn:p> 1 ; <urn:block> 1 }")
+            .unwrap();
+        let witness = Dataset::memory();
+        witness
+            .update("INSERT DATA { <urn:x> a <http://www.w3.org/2002/07/owl#Nothing> }")
+            .unwrap();
+        let target = witness
+            .reasoning()
+            .diagnostics(&sparkles_reasoner::diagnostics::DiagnoseOptions {
+                checks: vec!["nothing-member".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .report
+            .findings
+            .remove(0);
+        let mut request = JustifyRequest::new(JustifyTarget::Finding(target));
+        request.analysis.program = Some(AnalysisProgram {
+            profile: sparkles_reasoner::Profile::Rules("[r: (?x <urn:p> 1), noValue(?x, <urn:block>) -> (?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Nothing>)]".into()),
+            inputs: Default::default(),
+            extras: Default::default(),
+        });
+        for n in [0, 1] {
+            request.max_checks = n;
+            let r = justify(&dataset, &request).unwrap();
+            assert_eq!(r.checks, n);
+            assert!(!r.complete && r.results[0].justifications.is_empty());
+        }
+        request.max_checks = 20;
+        request.max_justifications = 1;
+        let limited = justify(&dataset, &request).unwrap();
+        assert!(!limited.complete);
+        assert!(limited.results[0].holds);
+        request.max_justifications = 2;
+        let r = justify(&dataset, &request).unwrap();
+        assert!(r.complete && r.results[0].holds);
+        let facts = &r.results[0].justifications[0].facts;
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].quad.predicate.as_str(), "urn:p");
+        dataset
+            .update("DELETE WHERE { <urn:x> <urn:p> ?v }")
+            .unwrap();
+        let absent = justify(&dataset, &request).unwrap();
+        assert!(absent.complete && !absent.results[0].holds);
+    }
 }

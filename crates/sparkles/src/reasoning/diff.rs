@@ -459,80 +459,103 @@ fn delta(
     result.warnings.extend(b.warnings.iter().cloned());
     result.warnings.sort();
     result.warnings.dedup();
-    for (adding, having, other) in [(true, &b, &a), (false, &a, &b)] {
-        for (key, triple) in &having.closure {
-            control.check()?;
-            if other.closure.contains_key(key) || having.asserted.contains_key(key) {
+    // Equal closure facts cancel even if their status changed between
+    // asserted and inferred. Advance all four ordered streams only forwards.
+    let mut left = a.closure.iter().peekable();
+    let mut right = b.closure.iter().peekable();
+    let mut old_assertions = a.asserted.keys().peekable();
+    let mut new_assertions = b.asserted.keys().peekable();
+    loop {
+        control.check()?;
+        let adding = match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some((old, _)), Some((new, _))) if old == new => {
+                left.next();
+                right.next();
                 continue;
             }
-            let count = if adding {
-                &mut result.added
-            } else {
-                &mut result.removed
-            };
-            *count += 1;
-            for (is_class, map, term) in [
-                (false, &mut result.by_predicate, &triple[1]),
-                (true, &mut result.by_class, &triple[2]),
-            ] {
-                if is_class
-                    && !matches!(&triple[1], Term::NamedNode(node)
+            (Some((old, _)), Some((new, _))) => old > new,
+        };
+        let ((key, triple), asserted) = if adding {
+            (right.next().unwrap(), &mut new_assertions)
+        } else {
+            (left.next().unwrap(), &mut old_assertions)
+        };
+        while asserted.next_if(|k| *k < key).is_some() {
+            control.check()?;
+        }
+        if asserted.next_if(|k| *k == key).is_some() {
+            continue;
+        }
+        let count = if adding {
+            &mut result.added
+        } else {
+            &mut result.removed
+        };
+        *count += 1;
+        for (is_class, map, term) in [
+            (false, &mut result.by_predicate, &triple[1]),
+            (true, &mut result.by_class, &triple[2]),
+        ] {
+            if is_class
+                && !matches!(&triple[1], Term::NamedNode(node)
                     if node.as_ref() == oxrdf::vocab::rdf::TYPE)
-                {
-                    continue;
-                }
-                let counts = if let Term::NamedNode(node) = term {
-                    let name = node.as_str();
-                    if let Some(counts) = map.get_mut(name) {
-                        counts
-                    } else {
-                        let mut peak = output.bytes() as usize;
-                        hold(output_limit, &mut peak, 96 + name.len())?;
-                        output.grow((96 + name.len()) as u64)?;
-                        map.entry(name.to_owned()).or_default()
-                    }
+            {
+                continue;
+            }
+            let counts = if let Term::NamedNode(node) = term {
+                let name = node.as_str();
+                if let Some(counts) = map.get_mut(name) {
+                    counts
                 } else {
                     let mut peak = output.bytes() as usize;
-                    let name_bytes = 160 + crate::explain::term_bytes(term) * 8;
-                    hold(output_limit, &mut peak, name_bytes)?;
-                    scratch.grow(name_bytes as u64)?;
-                    let name = term.to_string();
-                    if !map.contains_key(&name) {
-                        output.grow(96)?;
-                        scratch.shrink_to(name.capacity() as u64);
-                        output.absorb(&mut scratch)?;
-                    }
-                    let counts = map.entry(name).or_default();
-                    scratch.shrink_to(0);
-                    counts
-                };
-                if adding {
-                    counts.added += 1;
-                } else {
-                    counts.removed += 1;
+                    hold(output_limit, &mut peak, 96 + name.len())?;
+                    output.grow((96 + name.len()) as u64)?;
+                    map.entry(name.to_owned()).or_default()
                 }
-            }
-            let rows = if adding {
-                &mut result.added_triples
             } else {
-                &mut result.removed_triples
+                let mut peak = output.bytes() as usize;
+                let name_bytes = 160 + crate::explain::term_bytes(term) * 8;
+                hold(output_limit, &mut peak, name_bytes)?;
+                scratch.grow(name_bytes as u64)?;
+                let name = term.to_string();
+                if !map.contains_key(&name) {
+                    output.grow(96)?;
+                    scratch.shrink_to(name.capacity() as u64);
+                    output.absorb(&mut scratch)?;
+                }
+                let counts = map.entry(name).or_default();
+                scratch.shrink_to(0);
+                counts
             };
-            if request.all_changes && rows.len() >= request.sample_limit {
-                return Err(crate::Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Rows,
-                    limit: request.sample_limit as u64,
-                    requested: rows.len() as u64 + 1,
-                }));
-            }
-            if request.all_changes || rows.len() < request.sample_limit {
-                let bytes = fact_bytes(key, triple);
-                let mut live = output.bytes() as usize;
-                hold(output_limit, &mut live, bytes)?;
-                output.grow(bytes as u64)?;
-                rows.push(triple.clone());
+            if adding {
+                counts.added += 1;
             } else {
-                result.sample_truncated = true;
+                counts.removed += 1;
             }
+        }
+        let rows = if adding {
+            &mut result.added_triples
+        } else {
+            &mut result.removed_triples
+        };
+        if request.all_changes && rows.len() >= request.sample_limit {
+            return Err(crate::Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Rows,
+                limit: request.sample_limit as u64,
+                requested: rows.len() as u64 + 1,
+            }));
+        }
+        if request.all_changes || rows.len() < request.sample_limit {
+            let bytes = fact_bytes(key, triple);
+            let mut live = output.bytes() as usize;
+            hold(output_limit, &mut live, bytes)?;
+            output.grow(bytes as u64)?;
+            rows.push(triple.clone());
+        } else {
+            result.sample_truncated = true;
         }
     }
     let mut known = HashSet::new();
@@ -982,5 +1005,62 @@ mod review_regressions {
         // An unpinned synthetic comparison also cannot reopen selector names.
         let diff = compare(&dataset, &from, &to, &request, &control).unwrap();
         assert_eq!((diff.added, diff.removed), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod ordered_diff_tests {
+    use super::*;
+    use crate::access::{GraphAccess, GraphRule, Graphs};
+
+    #[test]
+    fn opposite_grants_merge_in_key_order_and_suppress_assertion_transitions() {
+        let dataset = Dataset::memory();
+        dataset
+            .update(
+                "INSERT DATA {
+            GRAPH <urn:left> { <urn:z> <urn:p> 1 . <urn:a> <urn:p> 1 . <urn:k> <urn:q> 1 }
+            GRAPH <urn:right> { <urn:y> <urn:p> 1 . <urn:b> <urn:p> 1 . <urn:k> <urn:p> 1 }
+            GRAPH <urn:excluded> { <urn:0> <urn:p> 1 }
+        }",
+            )
+            .unwrap();
+        let grant = |name: &str| {
+            Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new([name], &[])),
+                Graphs::none(),
+            ))
+        };
+        let mut req = DiffRequest::new("head", "head");
+        req.analysis.program = Some(analysis::AnalysisProgram {
+            profile: sparkles_reasoner::Profile::Rules(
+                "[r: (?x <urn:p> ?y) -> (?x <urn:q> ?y)]".into(),
+            ),
+            extras: Default::default(),
+            inputs: sparkles_reasoner::Inputs {
+                data_graphs: ["urn:left", "urn:right", "urn:excluded"]
+                    .map(|g| sparkles_reasoner::GraphRef::Named(g.into()))
+                    .to_vec(),
+                ..Default::default()
+            },
+        });
+        req.from_access = Some(grant("urn:left"));
+        req.to_access = Some(grant("urn:right"));
+        req.sample_limit = 1;
+        let delta = diff(&dataset, &req).unwrap();
+        assert_eq!((delta.added, delta.removed), (2, 2));
+        assert_eq!(delta.removed_triples[0][0].to_string(), "<urn:a>");
+        assert_eq!(delta.added_triples[0][0].to_string(), "<urn:b>");
+        assert!(delta.sample_truncated);
+        req.all_changes = true;
+        assert!(
+            matches!(diff(&dataset, &req), Err(crate::Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Rows)
+        );
+        req.sample_limit = 2;
+        std::mem::swap(&mut req.from_access, &mut req.to_access);
+        let reverse = diff(&dataset, &req).unwrap();
+        assert_eq!((reverse.added, reverse.removed), (2, 2));
+        assert_eq!(reverse.added_triples[1][0].to_string(), "<urn:z>");
+        assert!(!reverse.sample_truncated);
     }
 }

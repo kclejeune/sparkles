@@ -185,10 +185,15 @@ pub fn check_consistency(
             imports: sparkles_reasoner::ImportMode::None,
             location_mapping: Default::default(),
         };
+        let request_share = options.max_memory.map(|bytes| {
+            (bytes.saturating_sub(graphs_bytes.saturating_add(names_bytes)) / 8) as u64
+        });
+        let storage_limit = request_share
+            .into_iter()
+            .chain(pool.as_ref().map(|p| p.capacity() / 8))
+            .min();
         let copy_options = crate::store::StoreOptions {
-            max_memory_bytes: options.max_memory.map(|bytes| {
-                (bytes.saturating_sub(graphs_bytes.saturating_add(names_bytes)) / 8) as u64
-            }),
+            max_memory_bytes: storage_limit,
             result_cache_bytes: 0,
             service_cache_bytes: 0,
             ..Default::default()
@@ -223,7 +228,7 @@ pub fn check_consistency(
         private_options.max_inferred = private_options
             .max_inferred
             .or(Some(reasoner.max_derived()));
-        let before = analysis::probe(
+        let before = analysis::probe_overlay(
             analysis::AnalyzeRequest {
                 dataset: &base,
                 snapshot: &base_snapshot,
@@ -234,7 +239,9 @@ pub fn check_consistency(
                 subset: None,
                 checks: &checks,
             },
-            analysis::Capture::Diagnostics,
+            None,
+            storage_limit,
+            |_| Ok(()),
         )?;
         let known: HashSet<_> = before
             .diagnostics
@@ -247,7 +254,7 @@ pub fn check_consistency(
             .all(|check| check_complete(&before.diagnostics, check));
         for hypothesis in hypotheses.iter_mut() {
             control.check()?;
-            let mut append = |candidate: &crate::store::Store| -> Result<()> {
+            let append = |candidate: &crate::store::Store| -> Result<()> {
                 let mut transaction = candidate
                     .write_with(crate::commit::CommitKind::Update, control.write_options());
                 let placeholders: HashMap<_, _> = hypothesis
@@ -275,7 +282,7 @@ pub fn check_consistency(
                 transaction.commit()?;
                 Ok(())
             };
-            let after = analysis::probe(
+            let after = analysis::probe_overlay(
                 analysis::AnalyzeRequest {
                     dataset: &base,
                     snapshot: &base_snapshot,
@@ -286,10 +293,9 @@ pub fn check_consistency(
                     subset: None,
                     checks: &checks,
                 },
-                analysis::Capture::Hypothesis {
-                    graph: graph.as_str(),
-                    append: &mut append,
-                },
+                Some(graph.as_str()),
+                storage_limit,
+                append,
             )?;
             let new = after.diagnostics.findings.iter().any(|finding| {
                 !known.contains(&finding_key(finding))
@@ -416,5 +422,71 @@ mod tests {
             Ok(_) => panic!("copy must stop"),
         };
         assert!(matches!(error, Error::Cancelled), "{error}");
+    }
+
+    #[test]
+    fn private_overlays_share_only_the_authorized_inputs() {
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        use sparkles_reasoner::explain::DemandInput;
+        use sparkles_reasoner::whynot::{WhyNotOptions, why_not};
+        use sparkles_reasoner::{GraphRef, Inputs, Profile, query::QueryReasoner};
+
+        let dataset = Dataset::memory();
+        dataset
+            .update(
+                "INSERT DATA {
+            GRAPH <urn:visible> { <urn:a> a <urn:Cat> }
+            GRAPH <urn:secret> { <urn:Cat> <http://www.w3.org/2002/07/owl#disjointWith> <urn:Dog> }
+        }",
+            )
+            .unwrap();
+        let reasoner = QueryReasoner::new(Profile::Rules(
+            "[dog: (?x <urn:dog> ?y) -> (?x <urn:target> ?y), (?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:Dog>)]
+             [safe: (?x <urn:safe> ?y) -> (?x <urn:target> ?y)]".into()),
+            &Default::default(),
+            Inputs {
+                data_graphs: vec![GraphRef::Named("urn:visible".into()), GraphRef::Named("urn:secret".into())],
+                ..Default::default()
+            }).unwrap();
+        let snapshot = dataset.store().snapshot();
+        let iri = |s: &str| Term::NamedNode(NamedNode::new_unchecked(s));
+        let mut answer = why_not(
+            &DemandInput {
+                reasoner: &reasoner,
+                snap: snapshot.clone(),
+                readable: None,
+            },
+            &[iri("urn:a"), iri("urn:target"), iri("urn:b")],
+            &WhyNotOptions {
+                max_missing: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for secret in [false, true, false] {
+            let options = AnalysisOptions {
+                access: (!secret).then(|| {
+                    Arc::new(GraphAccess::graphs(
+                        Graphs::Only(GraphRule::new(["urn:visible"], &[])),
+                        Graphs::none(),
+                    ))
+                }),
+                ..Default::default()
+            };
+            check_consistency(&dataset, &snapshot, &reasoner, &options, &mut answer).unwrap();
+            let WhyNot::NotEntailed { hypotheses, .. } = &mut answer else {
+                panic!("missing hypotheses")
+            };
+            for (p, conflict) in [("urn:dog", secret), ("urn:safe", false)] {
+                let h = hypotheses
+                    .iter()
+                    .find(|h| h.missing == [[iri("urn:a"), iri(p), iri("urn:b")]])
+                    .unwrap();
+                assert_eq!(h.inconsistent, Some(conflict), "{p}");
+            }
+            hypotheses.reverse();
+            assert_eq!(dataset.store().branch_count(), 1);
+            assert!(Arc::ptr_eq(&snapshot, &dataset.store().snapshot()));
+        }
     }
 }
