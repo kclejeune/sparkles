@@ -4,6 +4,7 @@ use super::recipe::{self, Document, DocumentKind, Format, Plan, Recipe};
 use super::{CatalogFile, Pin};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{ApiResult, BodyBudget, err_code};
+use crate::server_memory::transfer::{Credit, Meter};
 use crate::state::{AppState, Dataset};
 use axum::http::StatusCode;
 use oxrdf::NamedNode;
@@ -322,9 +323,10 @@ pub fn allow_graphs(p: &Principal, ds: &Dataset, plan: &Plan, write: bool) -> Ap
     Ok(())
 }
 
-fn check_terms(catalog: &CatalogFile, plan: &Plan) -> ApiResult<()> {
+fn check_terms(catalog: &CatalogFile, plan: &Plan, opts: &WriteOptions) -> ApiResult<()> {
     let pins: BTreeSet<&Pin> = plan.files.iter().map(|f| &f.source).collect();
     for pin in pins {
+        opts.check()?;
         let report = super::report::license_report(
             catalog,
             &pin.resource,
@@ -381,6 +383,33 @@ fn prepare_manifests(root: &Path) -> io::Result<()> {
     }
 }
 
+fn poll_interval(opts: &WriteOptions) -> Duration {
+    let poll = Duration::from_millis(20);
+    opts.deadline.map_or(poll, |d| {
+        poll.min(d.saturating_duration_since(Instant::now()))
+    })
+}
+
+fn lock_checked<'a, T>(
+    lock: &'a parking_lot::Mutex<T>,
+    opts: &WriteOptions,
+) -> sparkles::Result<parking_lot::MutexGuard<'a, T>> {
+    loop {
+        opts.check()?;
+        if let Some(guard) = lock.try_lock_for(poll_interval(opts)) {
+            opts.check()?;
+            return Ok(guard);
+        }
+    }
+}
+
+fn read_catalog(st: &AppState, opts: &WriteOptions) -> ApiResult<CatalogFile> {
+    let mem = lock_checked(&st.resources.mem, opts)?;
+    let catalog = st.resources.load(&mem)?;
+    opts.check()?;
+    Ok(catalog)
+}
+
 async fn until_cancelled<T>(
     future: impl Future<Output = T>,
     opts: &WriteOptions,
@@ -389,9 +418,71 @@ async fn until_cancelled<T>(
     loop {
         opts.check()?;
         tokio::select! {
-            result = &mut future => return Ok(result),
-            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            result = &mut future => {
+                opts.check()?;
+                return Ok(result);
+            },
+            () = tokio::time::sleep(poll_interval(opts)) => {},
         }
+    }
+}
+
+fn staging_busy() -> crate::http::ApiError {
+    err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "source-staging-busy",
+        "source staging memory is busy",
+    )
+}
+
+/// Charge the complete transport frame while processing it, but only promise
+/// disk space for the next write. No frame is retained across a network wait.
+fn stage_frame(
+    chunk: &[u8],
+    meter: &Meter,
+    disk: &mut BodyBudget,
+    dir: &Path,
+    dest: &mut impl Write,
+    digest: &mut Sha256,
+    opts: &WriteOptions,
+) -> ApiResult<()> {
+    opts.check()?;
+    let _credit = meter.reserve(chunk.len()).map_err(|_| staging_busy())?;
+    disk.read(chunk.len())?;
+    for block in chunk.chunks(64 << 10) {
+        opts.check()?;
+        disk.disk(dir, block.len())?;
+        digest.update(block);
+        dest.write_all(block).map_err(sparkles::Error::from)?;
+    }
+    opts.check()?;
+    Ok(())
+}
+
+/// Limit the serialized manifest during encoding. Its credit stays with the
+/// worker until publication or rollback, including waits for another writer.
+struct ManifestBuffer {
+    bytes: Vec<u8>,
+    credit: Credit,
+}
+
+impl Write for ManifestBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_MANIFEST_BYTES - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let end = self.bytes.len() + data.len();
+        if end > self.credit.bytes() {
+            let target = end.next_power_of_two().max(256);
+            self.credit.grow(target - self.credit.bytes())?;
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -403,11 +494,20 @@ fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResu
         max_request_bytes: DOWNLOAD_LIMIT,
         ..st.outbound.clone()
     };
-    let deadline = Instant::now() + policy.request_timeout;
+    let deadline = Instant::now()
+        .checked_add(policy.request_timeout)
+        .ok_or(sparkles::Error::Timeout)?;
     let deadline = opts.deadline.map_or(deadline, |d| d.min(deadline));
+    let opts = &WriteOptions {
+        deadline: Some(deadline),
+        ..opts.clone()
+    };
+    opts.check()?;
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| unreadable("the source download runtime is unavailable"))?;
     let mut disk = BodyBudget::new(&st.limits);
+    // Refuse low or unknown capacity before opening a network connection.
+    disk.disk(dir, 0)?;
     let mut total = 0u64;
     let mut sources = Vec::with_capacity(plan.files.len());
     let mut staged = BTreeMap::new();
@@ -442,22 +542,31 @@ fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResu
                 .map_err(download_error)?
             {
                 let chunk = chunk.as_ref();
-                let n = chunk.len();
-                size += n as u64;
-                total += n as u64;
-                if size > policy.max_response_bytes || total > policy.max_request_bytes {
-                    return Err(fetch_error("the source download byte limit was exceeded"));
-                }
+                let n = chunk.len() as u64;
+                let exceeded = || fetch_error("the source download byte limit was exceeded");
+                size = size
+                    .checked_add(n)
+                    .filter(|&v| v <= policy.max_response_bytes)
+                    .ok_or_else(exceeded)?;
+                total = total
+                    .checked_add(n)
+                    .filter(|&v| v <= policy.max_request_bytes)
+                    .ok_or_else(exceeded)?;
                 if file.byte_size.is_some_and(|expected| size > expected) {
                     return Err(fetch_error(format!(
                         "source {} exceeded its pinned size",
                         file.url
                     )));
                 }
-                disk.read(n)?;
-                disk.disk(dir, n)?;
-                digest.update(chunk);
-                dest.write_all(chunk).map_err(sparkles::Error::from)?;
+                stage_frame(
+                    chunk,
+                    st.admission.decoded_meter(),
+                    &mut disk,
+                    dir,
+                    &mut dest,
+                    &mut digest,
+                    opts,
+                )?;
             }
             if file.sha256 != recipe::hex(&digest.finalize()) {
                 return Err(fetch_error(format!(
@@ -515,8 +624,12 @@ pub fn execute(
             .as_ref()
             .map_or_else(|| stop.clone(), |c| c.combine(&stop)),
     );
-    let catalog = st.resources.read()?;
-    let plan = recipe::plan(&catalog, &recipe)?;
+    opts.check()?;
+    let catalog = read_catalog(st, &opts)?;
+    let plan = recipe::plan_checked(&catalog, &recipe, || {
+        opts.check().map_err(crate::http::ApiError::from)
+    })?;
+    opts.check()?;
     allow_graphs(p, ds, &plan, true)?;
     if previous.as_ref().is_some_and(|(_, old)| old != &plan) {
         return Err(err_code(
@@ -525,7 +638,7 @@ pub fn execute(
             "the catalog no longer resolves to the same pinned files",
         ));
     }
-    check_terms(&catalog, &plan)?;
+    check_terms(&catalog, &plan, &opts)?;
     drop(catalog);
 
     let data_dir = if st.data_dir.as_os_str().is_empty() {
@@ -559,10 +672,35 @@ pub fn execute(
         reloaded_from: previous.map(|(seq, _)| seq),
         by: p.id(),
     };
-    let bytes = serde_json::to_vec(&manifest).map_err(|e| super::Error::Io(e.to_string()))?;
-    if bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(super::Error::Limit("the manifest exceeds 4 MiB".into()).into());
+    opts.check()?;
+    let mut encoded = ManifestBuffer {
+        bytes: Vec::new(),
+        credit: st.admission.decoded_meter().reserve(0).expect("zero bytes"),
+    };
+    if let Err(e) = serde_json::to_writer(&mut encoded, &manifest) {
+        return Err(match e.io_error_kind() {
+            Some(io::ErrorKind::FileTooLarge) => {
+                super::Error::Limit("the manifest exceeds 4 MiB".into()).into()
+            }
+            Some(io::ErrorKind::OutOfMemory) => staging_busy(),
+            _ => super::Error::Io(e.to_string()).into(),
+        });
     }
+    let ManifestBuffer {
+        bytes,
+        credit: _manifest_credit,
+    } = encoded;
+    let _manifest_disk = ds
+        .store
+        .root()
+        .map(|root| {
+            sparkles::disk::Reservation::new(
+                root,
+                st.limits.min_free_disk_bytes.unwrap_or(0),
+                bytes.len() as u64,
+            )
+        })
+        .transpose()?;
     opts.message = Some(format!("{ANNOTATION}{}", recipe::hash(&bytes)).into());
     // Every fixed target was checked above. These sources accept only single-graph RDF,
     // so the WriteOptions graph mask is unnecessary and would force a transactional load.
@@ -583,18 +721,21 @@ pub fn execute(
         memory: &st.resources.loads,
         bytes,
     };
-    let current = st.resources.read()?;
-    if recipe::plan(&current, &manifest.recipe)? != manifest.plan {
+    let current = read_catalog(st, &opts)?;
+    if recipe::plan_checked(&current, &manifest.recipe, || {
+        opts.check().map_err(crate::http::ApiError::from)
+    })? != manifest.plan
+    {
         return Err(err_code(
             StatusCode::CONFLICT,
             "source-plan-changed",
             "the catalog changed during the load",
         ));
     }
-    check_terms(&current, &manifest.plan)?;
+    check_terms(&current, &manifest.plan, &opts)?;
     drop(current);
     let _admission = if ds.store.root().is_none() {
-        let admission = st.resources.loads.admission.lock();
+        let admission = lock_checked(&st.resources.loads.admission, &opts)?;
         let mut live = BTreeMap::new();
         for dataset in st
             .datasets()
@@ -608,11 +749,13 @@ pub fn execute(
                 .first_retained;
             live.insert(dataset.store.dataset_id(), first);
         }
-        let mut manifests = st.resources.loads.records.lock();
+        let mut manifests = lock_checked(&st.resources.loads.records, &opts)?;
         manifests.retain(|(id, seq), _| live.get(id).is_some_and(|first| seq >= first));
         if manifests.len() >= MAX_MEMORY_MANIFESTS
-            || manifests.values().map(Vec::len).sum::<usize>() + intent.bytes.len()
-                > MAX_MEMORY_BYTES
+            || manifests
+                .values()
+                .try_fold(intent.bytes.len(), |n, m| n.checked_add(m.len()))
+                .is_none_or(|n| n > MAX_MEMORY_BYTES)
         {
             return Err(super::Error::Limit(
                 "the in-memory source manifest limit is reached".into(),
@@ -626,6 +769,7 @@ pub fn execute(
     let prefixes = crate::settings::resolved(st, ds, &crate::settings::prefixes::PREFIXES);
     let mut install = BTreeMap::new();
     for (prefix, iri) in &manifest.plan.prefixes {
+        opts.check()?;
         match prefixes
             .effective
             .get(prefix)
@@ -663,6 +807,203 @@ pub fn execute(
 mod tests {
     use super::*;
     use sparkles::store::StoreOptions;
+
+    #[test]
+    fn a_busy_catalog_lock_obeys_the_load_deadline() {
+        let lock = parking_lot::Mutex::new(());
+        let held = lock.lock();
+        let opts = WriteOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(5)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            lock_checked(&lock, &opts),
+            Err(sparkles::Error::Timeout)
+        ));
+        drop(held);
+        assert!(lock_checked(&lock, &WriteOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn catalog_staging_shares_memory_and_refuses_low_or_unknown_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let meter = Meter::new(128 << 10);
+        let opts = WriteOptions::default();
+        let limits = crate::state::Limits {
+            max_upload_bytes: Some(128 << 10),
+            min_free_disk_bytes: None,
+            ..Default::default()
+        };
+        let frame = vec![7; 128 << 10];
+        let mut out = Vec::new();
+        let mut digest = Sha256::new();
+        let mut disk = BodyBudget::new(&limits);
+        let other = meter.reserve(1).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                stage_frame(
+                    &frame,
+                    &meter,
+                    &mut disk,
+                    dir.path(),
+                    &mut out,
+                    &mut digest,
+                    &opts,
+                )
+            });
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        });
+        drop(other);
+        let mut low = BodyBudget::new(&limits);
+        low.reserve = Some(u64::MAX);
+        assert_eq!(
+            stage_frame(
+                &frame,
+                &meter,
+                &mut low,
+                dir.path(),
+                &mut out,
+                &mut digest,
+                &opts
+            )
+            .unwrap_err()
+            .status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        let mut unknown = BodyBudget::new(&limits);
+        assert!(
+            stage_frame(
+                &frame,
+                &meter,
+                &mut unknown,
+                &dir.path().join("missing"),
+                &mut out,
+                &mut digest,
+                &opts
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+        assert!(
+            stage_frame(
+                &frame,
+                &meter,
+                &mut disk,
+                dir.path(),
+                &mut out,
+                &mut digest,
+                &opts
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            stage_frame(
+                &[1],
+                &meter,
+                &mut disk,
+                dir.path(),
+                &mut out,
+                &mut digest,
+                &opts
+            )
+            .unwrap_err()
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(out, frame);
+        assert_eq!(digest.finalize(), Sha256::digest(&frame));
+        assert!(meter.reserve(frame.len()).is_ok());
+    }
+
+    #[test]
+    fn cancellation_between_staging_writes_releases_the_whole_frame() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CancelAfterWrite(Arc<AtomicBool>, usize);
+        impl Write for CancelAfterWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1 += buf.len();
+                self.0.store(true, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let meter = Meter::new(256 << 10);
+        let mut out = CancelAfterWrite(Arc::new(AtomicBool::new(false)), 0);
+        let opts = WriteOptions {
+            cancel: Some(out.0.clone()),
+            ..Default::default()
+        };
+        let mut disk = BodyBudget::new(&crate::state::Limits::default());
+        let error = stage_frame(
+            &vec![1; 256 << 10],
+            &meter,
+            &mut disk,
+            dir.path(),
+            &mut out,
+            &mut Sha256::new(),
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(error.audit_code(), "cancelled");
+        assert_eq!(out.1, 64 << 10);
+        assert!(meter.reserve(256 << 10).is_ok());
+    }
+
+    #[tokio::test]
+    async fn download_wait_rechecks_cancellation_on_completion_and_obeys_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+        let opts = WriteOptions {
+            cancel: Some(flag.clone()),
+            ..Default::default()
+        };
+        let done = async { flag.store(true, Ordering::Relaxed) };
+        assert!(matches!(
+            until_cancelled(done, &opts).await,
+            Err(sparkles::Error::Cancelled)
+        ));
+        let opts = WriteOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(5)),
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            until_cancelled(std::future::pending::<()>(), &opts),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(sparkles::Error::Timeout)));
+    }
+
+    #[test]
+    fn manifest_growth_reserves_before_allocation_and_rolls_back_on_drop() {
+        let meter = Meter::new(512);
+        let mut buf = ManifestBuffer {
+            bytes: Vec::new(),
+            credit: meter.reserve(0).unwrap(),
+        };
+        buf.write_all(&[0; 300]).unwrap();
+        assert!(meter.reserve(1).is_err());
+        assert_eq!(
+            buf.write_all(&[0; 213]).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            buf.write_all(&vec![0; MAX_MANIFEST_BYTES])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(buf.bytes.len(), 300);
+        drop(buf);
+        assert!(meter.reserve(512).is_ok());
+    }
 
     #[test]
     fn a_failed_manifest_write_refuses_publication_until_reopen() {

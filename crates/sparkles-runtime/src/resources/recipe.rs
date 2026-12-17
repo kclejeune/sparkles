@@ -282,42 +282,47 @@ fn syntax(input: &Input, d: &Distribution, name: &str) -> Result<RdfSyntax> {
 /// Plan a load without fetching anything. Each step names explicit graph targets and
 /// verifies that an input selects at least one immutable, checksum-pinned file.
 pub fn plan(catalog: &CatalogFile, recipe: &Recipe) -> Result<Plan> {
+    plan_checked(catalog, recipe, || Ok(()))
+}
+
+pub(super) fn plan_checked<E: From<Error>>(
+    catalog: &CatalogFile,
+    recipe: &Recipe,
+    check: impl Fn() -> std::result::Result<(), E>,
+) -> std::result::Result<Plan, E> {
     super::list("inputs", &recipe.inputs)?;
     if recipe.inputs.is_empty() {
-        return Err(super::invalid("a recipe needs at least one input"));
+        return Err(super::invalid("a recipe needs at least one input").into());
     }
     if recipe.prefixes.len() > super::MAX_LIST || recipe.recommended_indexes.len() > super::MAX_LIST
     {
-        return Err(Error::Limit(
-            "too many prefixes or index recommendations".into(),
-        ));
+        return Err(Error::Limit("too many prefixes or index recommendations".into()).into());
     }
     for (name, iri) in &recipe.prefixes {
+        check()?;
         sparkles::store::check_prefix(name, iri).map_err(|e| super::invalid(e.to_string()))?;
     }
     let mut files = BTreeMap::new();
     for input in &recipe.inputs {
+        check()?;
         super::iri("input.graph", &input.graph)?;
         if input
             .graph
             .get(.."urn:x-sparkles:".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:x-sparkles:"))
         {
-            return Err(super::invalid(
-                "recipes cannot replace a reserved Sparkles graph",
-            ));
+            return Err(super::invalid("recipes cannot replace a reserved Sparkles graph").into());
         }
         if let Some(glob) = &input.files {
             super::text("input.files", glob, 256, true)?;
         }
         let (resource, version) = resolve(catalog, &input.source)?;
         if resource.input.kind == Kind::Dataset {
-            return Err(super::invalid(
-                "recipe inputs must be sources or vocabularies",
-            ));
+            return Err(super::invalid("recipe inputs must be sources or vocabularies").into());
         }
         let mut matched = false;
         for d in &version.input.distributions {
+            check()?;
             let url = url::Url::parse(&d.url)
                 .map_err(|e| super::invalid(format!("distribution URL: {e}")))?;
             let filename = url.path_segments().and_then(Iterator::last).unwrap_or("");
@@ -336,7 +341,8 @@ pub fn plan(catalog: &CatalogFile, recipe: &Recipe) -> Result<Plan> {
             {
                 return Err(super::invalid(
                     "recipe distributions need HTTP(S) URLs without user credentials or fragments",
-                ));
+                )
+                .into());
             }
             let format = syntax(input, d, filename)?;
             let sha256 = d.sha256.clone().ok_or_else(|| {
@@ -359,10 +365,11 @@ pub fn plan(catalog: &CatalogFile, recipe: &Recipe) -> Result<Plan> {
             {
                 return Err(super::invalid(
                     "a recipe selected the same distribution twice for one graph",
-                ));
+                )
+                .into());
             }
             if files.len() > super::MAX_LIST {
-                return Err(Error::Limit("too many files in the recipe".into()));
+                return Err(Error::Limit("too many files in the recipe".into()).into());
             }
             matched = true;
         }
@@ -370,7 +377,8 @@ pub fn plan(catalog: &CatalogFile, recipe: &Recipe) -> Result<Plan> {
             return Err(super::invalid(format!(
                 "{} {} has no matching distributions",
                 input.source.resource, input.source.version
-            )));
+            ))
+            .into());
         }
     }
     Ok(Plan {

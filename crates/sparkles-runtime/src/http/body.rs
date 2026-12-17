@@ -211,7 +211,10 @@ impl BodyBudget {
 
     /// Count `n` more bytes of the body: `413` past `--max-upload-mb`.
     pub fn read(&mut self, n: usize) -> ApiResult<()> {
-        self.read += n as u64;
+        self.read = self
+            .read
+            .checked_add(n as u64)
+            .ok_or_else(|| err(StatusCode::PAYLOAD_TOO_LARGE, "request body size overflows"))?;
         match self.max {
             Some(max) if self.read > max => Err(err(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -316,6 +319,20 @@ pub async fn spool_after(
 #[cfg(test)]
 mod spool_tests {
     use super::*;
+
+    #[test]
+    fn streamed_upload_size_cannot_wrap_when_the_limit_is_disabled() {
+        let mut budget = BodyBudget::new(&crate::state::Limits {
+            max_upload_bytes: None,
+            ..Default::default()
+        });
+        budget.read = u64::MAX - 1;
+        assert_eq!(
+            budget.read(2).unwrap_err().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(budget.read, u64::MAX - 1);
+    }
 
     /// A protobuf body with two copies of `literal`, which N-Quads escapes to twice its
     /// size when it is newlines.
