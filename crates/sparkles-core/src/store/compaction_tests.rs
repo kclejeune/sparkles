@@ -2242,3 +2242,199 @@ fn small_edit_bounds_point_reads_and_old_column_bytes() {
     assert_eq!(reopened.snapshot().len(), 119_999);
     assert!(!reopened.snapshot().contains(&q).unwrap());
 }
+
+/// Both generation directories own their vocabulary name. Reclaiming the
+/// source must leave a self-contained, readable generation, including after
+/// another partial rewrite. File systems without links can still copy.
+#[test]
+fn partial_vocabulary_survives_source_reclamation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let s = partial_store(root, 500, PartialMode::Always);
+    let pinned = s.snapshot();
+    let old = pinned.generation.dir.as_ref().unwrap();
+    let link_probe = dir.path().join("link-probe");
+    let can_link = std::fs::hard_link(old.join("vocab.dat"), &link_probe).is_ok();
+    if can_link {
+        std::fs::remove_file(link_probe).unwrap();
+    }
+    let id = pinned.lookup_iri("urn:s6").unwrap();
+    let original = lines(&pinned);
+    s.set_retention(Retention {
+        keep_commits: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
+    upd(&s, "DELETE DATA { <urn:s6> <urn:q> 6 }");
+    let report = s.compact_with(&Default::default()).unwrap();
+    assert_eq!(report.mode, "partial");
+    let snap = s.snapshot();
+    let new = snap.generation.dir.as_ref().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(lines(&pinned), original);
+    assert_eq!(dump_at(&s, pinned.commit), original);
+    assert_eq!(snap.lookup_iri("urn:s6"), Some(id));
+    assert_eq!(snap.len() + 1, pinned.len());
+    if can_link {
+        assert!(same_file::is_same_file(old.join("vocab.dat"), new.join("vocab.dat")).unwrap());
+        assert!(!same_file::is_same_file(old.join("wal.log"), new.join("wal.log")).unwrap());
+    }
+    let source = old.clone();
+    drop((pinned, snap));
+    s.set_retention(Retention::default()).unwrap();
+    upd(&s, "INSERT DATA { <urn:s6> <urn:q> 6 }");
+    assert_eq!(s.compact_with(&Default::default()).unwrap().mode, "partial");
+    drop(s);
+    let reopened = Store::open(root, Default::default()).unwrap();
+    assert!(!source.exists());
+    assert_eq!(dump(&reopened), original);
+}
+
+/// Compare three independent layouts on one small edit. The reference
+/// permutation remains the oracle. No experimental encoding is persisted.
+#[test]
+#[ignore]
+fn measure_sealed_ranges_graph_order_and_scalars() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = partial_store(dir.path(), 40_000, PartialMode::Always);
+    s.set_retention(Retention {
+        keep_commits: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
+    upd(&s, "INSERT DATA { GRAPH <urn:s2> { <urn:s3> <urn:q> 3 } }");
+    s.compact().unwrap();
+    let before = s.snapshot();
+    upd(&s, "DELETE DATA { <urn:s6> <urn:q> 6 }");
+    let plan = partial::plan(&s.snapshot()).unwrap();
+    let r = s.compact_with(&Default::default()).unwrap();
+    assert_eq!(r.mode, "partial");
+    let after = s.snapshot();
+    let old = before.generation.dir.as_ref().unwrap();
+    let new = after.generation.dir.as_ref().unwrap();
+    let mut linked = 0;
+    for name in [
+        "vocab.dat",
+        "vocab.off",
+        "vocab.idx",
+        crate::vocab::numeric::FILE,
+        crate::vocab::fsst::FILE,
+    ] {
+        if new.join(name).exists()
+            && same_file::is_same_file(old.join(name), new.join(name)).unwrap()
+        {
+            linked += new.join(name).metadata().unwrap().len();
+        }
+    }
+    let mut shared = 0;
+    let mut written = 0;
+    let mut scalar_frames = 0;
+    let mut scalar_bytes = 0;
+    let mut frames = 0;
+    let mut retained = 0;
+    for perm in Perm::ALL {
+        let src = before.perm(perm);
+        let dst = after.perm(perm);
+        // A directory of borrowed sealed blocks pins each source file with
+        // even one borrowed range. Measure the cost after history expires.
+        let mut borrows = false;
+        for (b, block) in dst.blocks.iter().enumerate() {
+            let data = dst.raw_block(b).unwrap();
+            let source = src
+                .blocks
+                .binary_search_by_key(&block.first, |m| m.first)
+                .ok()
+                .map(|i| src.raw_block(i).unwrap())
+                .filter(|bytes| *bytes == data);
+            let range = match source {
+                Some(original) => {
+                    shared += original.len() as u64;
+                    borrows = true;
+                    original
+                }
+                None => {
+                    written += data.len() as u64;
+                    data
+                }
+            };
+            // Reconstruct the candidate through the borrowed byte range.
+            // Keep only one segment in scratch and compare it to the ordinary
+            // decoder. The scalar arm uses one u64 payload for a constant
+            // segment and otherwise leaves the compressed frame unchanged.
+            let segments = dst.segs.as_ref().unwrap();
+            let mut offset = 0;
+            for c in 0..4 {
+                for seg in 0..dst.segment_count(b).unwrap() {
+                    let col = dst.decode_segment(b, c, seg, false).unwrap();
+                    let len = segments.frame_len(b, seg, c);
+                    let encoded = &range[offset..offset + len];
+                    offset += len;
+                    let mut decoded = vec![0; col.len()];
+                    crate::index::decode_frame_into(encoded, &mut decoded).unwrap();
+                    assert_eq!(&decoded[..], &col[..]);
+                    frames += 1;
+                    if col.iter().all(|&v| v == col[0]) {
+                        let scalar = col[0].to_le_bytes();
+                        decoded.fill(u64::from_le_bytes(scalar));
+                        assert_eq!(&decoded[..], &col[..]);
+                        scalar_frames += 1;
+                        scalar_bytes += len;
+                    }
+                }
+            }
+            assert_eq!(offset, range.len());
+        }
+        if borrows {
+            retained += old
+                .join(format!("{}.dat", perm.name()))
+                .metadata()
+                .unwrap()
+                .len();
+        }
+    }
+    assert_eq!(shared, plan.column_bytes - plan.rewritten_bytes);
+    let graph = after.lookup_iri("urn:s2").unwrap();
+    let gspo = after.perm(Perm::Gspo);
+    let spo = after.perm(Perm::Spo);
+    let key = Perm::Gspo.to_key(&[
+        after.lookup_iri("urn:s3").unwrap(),
+        after.lookup_iri("urn:q").unwrap(),
+        Id::from_i64(3).unwrap(),
+        graph,
+    ]);
+    let mut inspected = 0;
+    let mut matches = 0;
+    for b in 0..spo.blocks.len() {
+        let block = spo.decode_block(b).unwrap();
+        for i in 0..block.len() {
+            inspected += 1;
+            let q = Perm::Spo.to_quad(&block.key(i));
+            if q[3] == graph {
+                matches += 1;
+                assert_eq!(Perm::Gspo.to_key(&q), key);
+            }
+        }
+    }
+    assert_eq!(matches, 1);
+    let (lo, hi) = gspo.block_range(&[graph.0]);
+    let mut candidates = 0;
+    let mut found = 0;
+    for b in lo..hi {
+        let block = gspo.decode_block(b).unwrap();
+        candidates += block.len();
+        let (start, end) = block.prefix_range(&[graph.0]);
+        for i in start..end {
+            assert_eq!(block.key(i), key);
+            found += 1;
+        }
+    }
+    assert_eq!(found, matches);
+    let order: u64 = ["dat", "meta", "seg"]
+        .iter()
+        .map(|ext| new.join(format!("gspo.{ext}")).metadata().unwrap().len())
+        .sum();
+    eprintln!(
+        "linked_vocab={linked} sealed_dat={shared} rewritten_dat={written} retained_dat={retained} gspo={order} gspo_block_rows={candidates} spo_rows={inspected} scalar_frames={scalar_frames}/{frames} scalar_encoded={scalar_bytes} scalar_u64={}",
+        scalar_frames * 8
+    );
+}
