@@ -34,10 +34,8 @@
 //! The sample is drawn at fixed places, so that a run plans the same way each time. In
 //! the derived tier those are evenly spaced candidates in the order of their ids, which
 //! is the same however the facts fall into runs, so the sampled orders follow the facts
-//! and not the runs, as the greedy planner's statistics do. That holds while no fact is
-//! dead. A dead fact stays among an order's candidates until a compaction of its run
-//! drops it, which depends on the runs, so a graph that holds dead facts, as an
-//! incremental run does after a deletion, keeps the greedy order of every body. In the
+//! and not the runs. After a deletion a bounded walk counts live rows and
+//! samples in live-id order. A larger probe keeps the greedy plan. In the
 //! store the places are the starts of blocks along a scan, which are fixed for a
 //! snapshot. The same quads in other blocks, after another sequence of loads or a
 //! compaction, can give another sample and another order.
@@ -60,7 +58,7 @@
 //! delta can decode more than it delivers, as [`Base::sample`](crate::facts::Base::sample)
 //! says. A
 //! plan makes at most [`PROBES`] probes, and the facts they keep are charged to the
-//! run's memory budget, [`PROBE_BYTES`] each, until the plan is made. A plan that
+//! run's memory budget, [`PROBE_BYTES`] each, until the iteration is planned. A plan that
 //! needs more probes, or more memory than the budget has left, or whose costs
 //! overflow, or that fails to read the store, keeps the greedy order. The planner's
 //! scans of the store count in the run's scans.
@@ -222,6 +220,17 @@ fn atom_order(steps: &[Step]) -> Vec<usize> {
 pub(crate) fn order_matters(rule: &CRule) -> bool {
     rule.builtins.iter().enumerate().any(|(j, f)| {
         f.outputs.iter().any(|&v| {
+            // A check stays a check if one required input can only be
+            // supplied by an atom that binds this output at the same time.
+            let contains = |a: &Atom, x| [a.s, a.p, a.o].contains(&Slot::Var(x));
+            if f.inputs.iter().any(|&x| {
+                x == v
+                    || (!rule.builtins.iter().any(|b| b.outputs.contains(&x))
+                        && rule.atoms.iter().any(|a| contains(a, x))
+                        && rule.atoms.iter().all(|a| !contains(a, x) || contains(a, v)))
+            }) {
+                return false;
+            }
             let holds = |s: Slot| s == Slot::Var(v);
             rule.atoms
                 .iter()
@@ -244,24 +253,55 @@ fn saves(cost: f64, greedy: f64) -> bool {
 
 /// The plan of `rule` over `ranges`: the greedy planner's, or the sampled order when
 /// the sample makes it at least [`SAVING`] times cheaper. The flag says which.
+#[cfg(test)]
 pub(crate) fn plan(g: &Graph, rule: &CRule, ranges: &[(u32, u32)]) -> Option<(Vec<Step>, bool)> {
     plan_within(g, rule, ranges, PROBES)
 }
 
 /// [`plan`] with at most `probes` probes.
+#[cfg(test)]
 fn plan_within(
     g: &Graph,
     rule: &CRule,
     ranges: &[(u32, u32)],
     probes: usize,
 ) -> Option<(Vec<Step>, bool)> {
-    let greedy = super::plan(rule, ranges, Some(g))?;
-    if rule.atoms.len() < MIN_ATOMS {
-        return Some((greedy, false));
+    plan_cached(g, rule, ranges, &mut Samples::new(g, None), probes)
+}
+
+/// All plans here read one immutable snapshot. The key includes the old/delta
+/// split. A failed probe never enters this table.
+pub(super) struct Samples<'a> {
+    memo: Memo,
+    probes: FxHashMap<Pattern, std::rc::Rc<Probe>>,
+    held: Held,
+    limits: Option<&'a Limits>,
+}
+
+impl<'a> Samples<'a> {
+    pub(super) fn new(g: &Graph, limits: Option<&'a Limits>) -> Self {
+        Self {
+            memo: Memo::default(),
+            probes: FxHashMap::default(),
+            held: Held::new(g.budget()),
+            limits,
+        }
     }
-    // a rule whose order can change its facts keeps the order it had, and a graph with
-    // dead facts has candidates that depend on its runs
-    if order_matters(rule) || g.dead_rows() > 0 {
+
+    fn stopped(&self) -> bool {
+        self.limits.is_some_and(Limits::stopped)
+    }
+}
+
+pub(super) fn plan_cached(
+    g: &Graph,
+    rule: &CRule,
+    ranges: &[(u32, u32)],
+    cache: &mut Samples<'_>,
+    probes: usize,
+) -> Option<(Vec<Step>, bool)> {
+    let greedy = super::plan(rule, ranges, Some(g))?;
+    if rule.atoms.len() < MIN_ATOMS || order_matters(rule) || cache.stopped() {
         return Some((greedy, false));
     }
     let greedy_order = atom_order(&greedy);
@@ -272,14 +312,28 @@ fn plan_within(
     if !search_all && !guessed && estimated_cost(g, rule, ranges, &greedy_order) < LARGE_COST {
         return Some((greedy, false));
     }
-    let mut memo = Memo::default();
+    // Include the previous and extended samples and their ordering scratch.
+    let bytes = rule
+        .nvars
+        .checked_mul(size_of::<u64>())
+        .and_then(|n| n.checked_add(size_of::<Vec<u64>>()))
+        .and_then(|n| n.checked_mul(4 * SAMPLE + 1))
+        .and_then(|n| {
+            n.checked_add(
+                rule.atoms
+                    .len()
+                    .checked_add(rule.builtins.len())?
+                    .checked_mul(128)?,
+            )
+        });
+    let Some(_scratch) = bytes.and_then(|n| Held::try_new(g.budget(), n).ok()) else {
+        return Some((greedy, false));
+    };
     let mut walk = Walk {
         g,
         rule,
         ranges,
-        memo: &mut memo,
-        probes: FxHashMap::default(),
-        held: Held::new(g.budget()),
+        cache,
         limit: probes,
         spent: false,
     };
@@ -316,7 +370,7 @@ fn plan_within(
         Some(steps)
     })();
     if let Some(b) = g.base() {
-        b.add_scans(memo.scans);
+        b.add_scans(std::mem::take(&mut cache.memo.scans));
     }
     Some(match chosen {
         Some(steps) => (steps, true),
@@ -333,17 +387,11 @@ struct Probe {
     facts: Vec<Triple>,
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'l> {
     g: &'a Graph,
     rule: &'a CRule,
     ranges: &'a [(u32, u32)],
-    memo: &'a mut Memo,
-    /// the probes made so far: the walk of the greedy order and the search share the
-    /// bindings of the steps they have in common, and a step's facts extend the sample
-    /// after its count chose it
-    probes: FxHashMap<Pattern, std::rc::Rc<Probe>>,
-    /// the probes' charge to the run's memory budget, released when the plan is made
-    held: Held,
+    cache: &'a mut Samples<'l>,
     /// the probes the plan may make
     limit: usize,
     /// whether the plan ran out of probes or of memory, or a read of the store failed:
@@ -351,7 +399,7 @@ struct Walk<'a> {
     spent: bool,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     /// Walk an order of the rule's atoms with a sample of its bindings: `forced` when
     /// given, and otherwise the order that places the atom with the fewest sampled
     /// candidates at each step. Returns the order and its cost, the candidates its steps
@@ -368,6 +416,10 @@ impl Walk<'_> {
         let (mut card, mut cost) = (1.0f64, 0.0f64);
         let mut scratch = Vec::new();
         while !left.is_empty() {
+            if self.spent || self.cache.stopped() {
+                self.spent = true;
+                return (order, f64::INFINITY);
+            }
             place_builtins(rule, &mut bound, &mut builtins, &mut scratch);
             let (at, fanout) = match forced {
                 Some(f) => {
@@ -379,6 +431,10 @@ impl Walk<'_> {
                     // the fewest sampled candidates, then the greedy planner's choice
                     let mut best: Option<(usize, f64, f64)> = None;
                     for (at, &i) in left.iter().enumerate() {
+                        if self.spent || self.cache.stopped() {
+                            self.spent = true;
+                            return (order, f64::INFINITY);
+                        }
                         let f = self.fanout(i, &bound, &known, &sample);
                         let e = estimate(&rule.atoms[i], &bound, self.ranges[i], Some(self.g));
                         let better = match best {
@@ -458,11 +514,12 @@ impl Walk<'_> {
     /// nothing bound, takes its count from the statistics and its facts from along the
     /// relation.
     fn probe(&mut self, pattern: [Option<u64>; 3], lo: u32, hi: u32) -> std::rc::Rc<Probe> {
-        if let Some(p) = self.probes.get(&(pattern, lo, hi)) {
+        if let Some(p) = self.cache.probes.get(&(pattern, lo, hi)) {
             return p.clone();
         }
         if !self.spent
-            && (self.probes.len() >= self.limit || self.held.try_grow(PROBE_BYTES).is_err())
+            && (self.cache.probes.len() >= self.limit
+                || self.cache.held.try_grow(PROBE_BYTES).is_err())
         {
             self.spent = true;
         }
@@ -476,7 +533,11 @@ impl Walk<'_> {
         // a buffer of the facts' number, whatever the one they were gathered in holds
         p.facts = p.facts.as_slice().to_vec();
         let p = std::rc::Rc::new(p);
-        self.probes.insert((pattern, lo, hi), p.clone());
+        if !self.spent {
+            self.cache.probes.insert((pattern, lo, hi), p.clone());
+        } else {
+            self.cache.held.shrink(PROBE_BYTES);
+        }
         p
     }
 
@@ -496,7 +557,7 @@ impl Walk<'_> {
                 .cands(Some(s), Some(p), Some(o), lo, hi)
                 .iter()
                 .any(|id| g.alive(id))
-                || base.is_some_and(|b| match b.contains_with(self.memo, &t) {
+                || base.is_some_and(|b| match b.contains_with(&mut self.cache.memo, &t) {
                     Ok(held) => held,
                     Err(_) => {
                         self.spent = true;
@@ -512,19 +573,53 @@ impl Walk<'_> {
             };
         }
         let cands = g.cands(s, p, o, lo, hi);
-        for id in cands.spread(VISIT) {
-            if g.alive(id) {
+        let derived = if g.dead_rows() == 0 {
+            for id in cands.spread(VISIT) {
                 let t = g.triple(id);
                 if matches(&t) {
                     facts.push(t);
                 }
             }
-        }
+            cands.count()
+        } else {
+            // Bound even filtered ranges by their physical length. Use a
+            // second pass to keep the same spacing as a compacted tier.
+            if cands.len() > 4096 {
+                self.spent = true;
+                return Probe { count: 0.0, facts };
+            }
+            let mut live = 0usize;
+            for (i, id) in cands.iter().enumerate() {
+                if i.is_multiple_of(VISIT) && self.cache.stopped() {
+                    self.spent = true;
+                    return Probe { count: 0.0, facts };
+                }
+                live += usize::from(g.alive(id));
+            }
+            let step = live.div_ceil(VISIT).max(1);
+            let mut ordinal = 0usize;
+            for (i, id) in cands.iter().enumerate() {
+                if i.is_multiple_of(VISIT) && self.cache.stopped() {
+                    self.spent = true;
+                    return Probe { count: 0.0, facts };
+                }
+                if !g.alive(id) {
+                    continue;
+                }
+                if ordinal.is_multiple_of(step) {
+                    let t = g.triple(id);
+                    if matches(&t) {
+                        facts.push(t);
+                    }
+                }
+                ordinal += 1;
+            }
+            live
+        } as f64;
         if facts.len() > SAMPLE {
             let step = facts.len().div_ceil(SAMPLE);
             facts = facts.into_iter().step_by(step).collect();
         }
-        let derived = cands.count() as f64;
         let Some(base) = base else {
             return Probe {
                 count: derived,
@@ -542,7 +637,7 @@ impl Walk<'_> {
             let stored = stored as f64;
             let want = SAMPLE - facts.len().min(SAMPLE / 2);
             let mut some = Vec::new();
-            let read = base.sample(self.memo, [s, p, o], want, STORE_STARTS, |t| {
+            let read = base.sample(&mut self.cache.memo, [s, p, o], want, STORE_STARTS, |t| {
                 some.push(t);
                 true
             });
@@ -558,7 +653,7 @@ impl Walk<'_> {
         // the end of the pattern's range, at the end of its block or of its allowance of
         // rows, leaves the count to the index.
         let mut some = Vec::new();
-        let read = base.sample(self.memo, [s, p, o], SAMPLE + 1, 1, |t| {
+        let read = base.sample(&mut self.cache.memo, [s, p, o], SAMPLE + 1, 1, |t| {
             some.push(t);
             true
         });

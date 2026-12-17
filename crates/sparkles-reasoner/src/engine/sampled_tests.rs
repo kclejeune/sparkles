@@ -143,6 +143,26 @@ fn a_key_is_read_before_the_class_is_joined_with_itself() {
     assert!(position(&sampled, 6) < position(&sampled, 5), "{sampled:?}");
     let (greedy_rows, greedy_out) = evaluate(&g, &r, &greedy);
     let (sampled_rows, sampled_out) = evaluate(&g, &r, &sampled);
+    let mut cache = Samples::new(&g, None);
+    let mut walk = Walk {
+        g: &g,
+        rule: &r,
+        ranges: &ranges,
+        cache: &mut cache,
+        limit: PROBES,
+        spent: false,
+    };
+    let (_, estimate) = walk.run(Some(&atom_order(&sampled)), SAMPLE);
+    let (_, greedy_estimate) = walk.run(Some(&atom_order(&greedy)), SAMPLE);
+    assert!(!walk.spent);
+    eprintln!(
+        "key join sampled estimate {estimate} actual {sampled_rows}, greedy estimate {greedy_estimate} actual {greedy_rows}"
+    );
+    assert!((estimate - sampled_rows as f64).abs() <= 0.1 * sampled_rows as f64);
+    assert!(plan_cached(&g, &r, &ranges, &mut cache, PROBES).unwrap().1);
+    let n = cache.probes.len();
+    assert!(plan_cached(&g, &r, &ranges, &mut cache, PROBES).unwrap().1);
+    assert_eq!(cache.probes.len(), n);
     assert_eq!(greedy_out, sampled_out);
     // each member with itself, and the two that share a value with each other
     assert_eq!(sampled_out.len(), members as usize + 2);
@@ -213,22 +233,18 @@ fn no_order_over_the_whole_tier_is_added() {
     assert!((!s || gs) && (!o || go));
 }
 
-/// A graph that holds a dead fact keeps the greedy order, however its facts fall
-/// into runs: an order's candidates count a dead fact until a compaction drops it.
 #[test]
-fn a_graph_with_dead_facts_keeps_the_greedy_order() {
+fn live_samples_after_deletions_ignore_dead_members() {
     let r = key_rule();
     for batch in [usize::MAX, 97, 5000] {
         let mut g = key_graph_in(400, batch);
         let ranges = vec![(0, g.len()); r.atoms.len()];
-        assert!(plan(&g, &r, &ranges).unwrap().1, "batches of {batch}");
-        assert!(g.kill(&[20_000, TYPE, 2001]).unwrap());
+        assert!(g.kill(&[10_399, TYPE, PERSON]).unwrap());
         let (steps, by_sample) = plan(&g, &r, &ranges).unwrap();
-        assert!(!by_sample, "batches of {batch}");
-        assert_eq!(
-            atom_order(&steps),
-            atom_order(&super::super::plan(&r, &ranges, Some(&g)).unwrap())
-        );
+        assert!(by_sample, "batches of {batch}");
+        let greedy = super::super::plan(&r, &ranges, Some(&g)).unwrap();
+        assert_eq!(evaluate(&g, &r, &steps).1, evaluate(&g, &r, &greedy).1);
+        assert_eq!(evaluate(&g, &r, &steps).1.len(), 399);
     }
 }
 
@@ -312,6 +328,14 @@ fn a_rule_whose_order_matters_keeps_the_greedy_order() {
     // a test of two bound variables
     r.builtins = vec![builtin(BuiltinKind::NotEqual, vec![Var(3), Var(5)])];
     assert!(!order_matters(&r));
+    // The first atom supplying the list binds the class at the same time.
+    r.builtins = vec![builtin(BuiltinKind::Sum, vec![Var(1), Const(1), Var(0)])];
+    // The list also occurs in first/rest atoms, so this is unsafe.
+    assert!(order_matters(&r));
+    let mut check = key_rule();
+    check.atoms.truncate(1);
+    check.builtins = vec![builtin(BuiltinKind::Sum, vec![Var(1), Const(1), Var(0)])];
+    assert!(!order_matters(&check));
     // a sum that goes to a variable of the head alone
     r.nvars = 7;
     r.builtins = vec![builtin(BuiltinKind::Sum, vec![Var(4), Const(1), Var(6)])];

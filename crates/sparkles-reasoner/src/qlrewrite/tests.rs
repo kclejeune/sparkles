@@ -309,10 +309,29 @@ fn a_reflexive_property_relates_every_individual_to_itself() {
         "{PREFIXES} ex:knows a owl:ObjectProperty , owl:ReflexiveProperty . \
          ex:meets a owl:ObjectProperty . ex:knows rdfs:subPropertyOf ex:meets ."
     ));
-    assert_eq!(
-        branches(&rewrite_text(&t, "SELECT ?x ?y { ?x ex:meets ?y }")),
-        vec![3]
+    // Both stored predicates share a table beside the reflexive branch.
+    let q = "SELECT ?x ?y { ?x ex:meets ?y }";
+    let r = rewrite_text(&t, q);
+    assert_eq!(branches(&r), vec![2]);
+    let sse = r.query.to_sse();
+    assert!(
+        sse.contains("(table ") && sse.contains("knows") && sse.contains("meets"),
+        "{sse}"
     );
+    let store = test_store(
+        "ex:knows a owl:ObjectProperty , owl:ReflexiveProperty .
+         ex:meets a owl:ObjectProperty . ex:knows rdfs:subPropertyOf ex:meets .
+         ex:a ex:knows ex:b ; ex:meets ex:b . ex:b ex:meets ex:c .",
+    );
+    for query in [
+        q,
+        "SELECT ?x ?y { VALUES ?x { UNDEF ex:a ex:a } ?x ex:meets ?y }",
+    ] {
+        assert_eq!(
+            sorted_rows(&run_sparql(&store, query, &ql_opts(2))),
+            sorted_rows(&run_flat_ql(&store, query, 1024, vec![])),
+        );
+    }
 }
 
 /// Item 985: `owl:Thing ⊑ A` makes every individual an `A`, and an existential with
@@ -568,8 +587,8 @@ fn factored_graph_names_cover_witness_copies_and_live_originals() {
     let names = algebra.matches(INPUT_GRAPH_PREFIX).count();
     let name_bytes = INPUT_GRAPH_PREFIX.len() + graph.as_str().len();
     assert!(budget.used() >= names * name_bytes + graph.as_str().len());
-    // At least the B and W branches coexist with their own emitted copies.
-    assert!(budget.peak() >= budget.used() + 2 * name_bytes);
+    // Original branches move to the union. The exclusion alone is copied.
+    assert!(budget.peak() < budget.used() + 2 * name_bytes);
     drop(guarded);
     assert_eq!(budget.used(), 0);
 }
@@ -1005,17 +1024,24 @@ fn run_flat_ql(
     max_union: usize,
     initial_bindings: Vec<(String, Term)>,
 ) -> sparkles_core::sparql::QueryResult {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DISABLE_FACTORING.set(false);
-        }
-    }
-    DISABLE_FACTORING.set(true);
-    let _reset = Reset;
     let mut opts = ql_opts(max_union);
     opts.initial_bindings = initial_bindings;
-    run_sparql(s, q, &opts)
+    run_flat_ql_with_opts(s, q, &opts)
+}
+
+fn run_flat_ql_with_opts(
+    s: &sparkles_core::store::Store,
+    q: &str,
+    opts: &sparkles_core::sparql::QueryOptions,
+) -> sparkles_core::sparql::QueryResult {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FACTORING.set(self.0);
+        }
+    }
+    let _reset = Reset(DISABLE_FACTORING.replace(true));
+    run_sparql(s, q, opts)
 }
 
 /// Execute `q` against a full OWL 2 RL materialization of `ttl` (for non-anonymous queries).
@@ -1799,6 +1825,9 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
     let q_sym = t.lookup(&format!("{EX}q")).unwrap();
     let base = t.names.len() as u32;
     let bgp = Bgp {
+        extensions: None,
+        calls: Vec::new(),
+        stored_vars: 3,
         tbox: &t,
         vars: vec![
             (TermPattern::Variable(Variable::new_unchecked("x")), true),
@@ -1956,6 +1985,138 @@ fn exists_closure_empty_role_lookups_poll_stop_boundedly() {
     assert_eq!(pool.granted(), 0);
 }
 
+/// The callback binds the same object twice for every bound subject.
+fn repeated_property(iri: &str, max_union: usize) -> sparkles_core::sparql::QueryOptions {
+    use sparkles_core::sparql::extensions::{
+        ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
+        PropertyInput, PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+    };
+
+    struct Repeated;
+    struct Rows(u8);
+    impl PropertyStream for Rows {
+        fn next(
+            &mut self,
+            _: &PropertyContext<'_>,
+        ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+            if self.0 == 0 {
+                return Ok(None);
+            }
+            self.0 -= 1;
+            Ok(Some(PropertyRow {
+                subject: vec![None],
+                object: vec![Some(Term::NamedNode(NamedNode::new_unchecked(format!(
+                    "{EX}B"
+                ))))],
+            }))
+        }
+    }
+    impl PropertyFunction for Repeated {
+        fn open<'q>(
+            &self,
+            _: PropertyContext<'q>,
+            input: PropertyInput,
+        ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+            assert!(input.subject[0].is_some());
+            Ok(Box::new(Rows(2)))
+        }
+    }
+    let mut registry = ExtensionRegistry::builder();
+    registry
+        .register_property(
+            PropertyDescriptor::new(
+                iri,
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![PropertyPosition::Subject(0)],
+                vec![PropertyPosition::Object(0)],
+                Repeated,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut opts = ql_opts(max_union);
+    opts.extensions = Some(registry.build());
+    opts
+}
+
+#[test]
+fn registered_rdf_type_does_not_expand_classes_or_domains() {
+    let store = test_store(
+        "ex:A a owl:Class . ex:B a owl:Class ; rdfs:subClassOf ex:A .
+         ex:p a owl:ObjectProperty ; rdfs:domain ex:A . ex:bob ex:p ex:object .",
+    );
+    let opts = repeated_property(oxrdf::vocab::rdf::TYPE.as_str(), 64);
+    let direct = run_sparql(&store, "SELECT ?v { ex:bob a ?v }", &opts);
+    assert_eq!(sorted_rows(&direct), vec![format!("<{EX}B>"); 2]);
+    let result = run_sparql(
+        &store,
+        "SELECT ?v { ex:bob a ex:A . ex:bob ex:p ?v }",
+        &opts,
+    );
+    assert!(
+        sorted_rows(&result).is_empty(),
+        "{:?}",
+        sorted_rows(&result)
+    );
+    assert_eq!(result.reasoning().unwrap().report.tables, 0);
+}
+
+fn check_reflexive_with_registered_type(flat: bool) {
+    let store = test_store(
+        "ex:knows a owl:ObjectProperty, owl:ReflexiveProperty .
+         ex:A a owl:Class . ex:alice a ex:A . ex:dave a owl:NamedIndividual .
+         ex:bob ex:friend ex:carol ; ex:knows ex:bob .",
+    );
+    let query = "SELECT ?x { ?x ex:knows ?x }";
+    let opts = repeated_property(oxrdf::vocab::rdf::TYPE.as_str(), 64);
+    let result = if flat {
+        run_flat_ql_with_opts(&store, query, &opts)
+    } else {
+        run_sparql(&store, query, &opts)
+    };
+    // Alice and Dave occur only in stored type assertions. Bob has both
+    // an explicit self-edge and a reflexive proof and must appear once.
+    let expected = ["alice", "bob", "carol", "dave"].map(|id| format!("<{EX}{id}>"));
+    assert_eq!(sorted_rows(&result), expected);
+    assert_eq!(result.reasoning().unwrap().report.tables, 0);
+}
+
+#[test]
+fn registered_type_is_not_called_by_reflexive_individuals_flat() {
+    check_reflexive_with_registered_type(true);
+}
+
+#[test]
+fn registered_type_is_not_called_by_reflexive_individuals_factored() {
+    check_reflexive_with_registered_type(false);
+}
+
+#[test]
+fn registered_callback_keeps_duplicate_rows_after_class_rewriting() {
+    let store = test_store(
+        "ex:A a owl:Class . ex:B a owl:Class ; rdfs:subClassOf ex:A .
+         ex:bob a ex:A, ex:B ; ex:label ex:one . ex:alice a ex:B ; ex:label ex:two .",
+    );
+    // Bob has two proofs of A. Each distinct subject supplies exactly two rows.
+    for cap in [1, 64] {
+        let opts = repeated_property("http://ex.org/repeat", cap);
+        for query in [
+            "SELECT ?v { ?x a ex:A . ?x ex:repeat ?v }",
+            "SELECT ?v { _:x ex:repeat ?v . _:x a ex:A }",
+            "SELECT ?v { ?x ex:repeat ?v . ?x a ex:A . ?x ex:label ?label }",
+        ] {
+            let result = run_sparql(&store, query, &opts);
+            assert_eq!(
+                sorted_rows(&result),
+                vec![format!("<{EX}B>"); 4],
+                "{query} at cap {cap}"
+            );
+            assert_eq!(result.reasoning().unwrap().report.tables, 0);
+        }
+    }
+}
+
 #[test]
 fn values_factoring_preserves_builtin_and_registered_property_functions_as_constant_predicates() {
     use sparkles_core::sparql::extensions::{
@@ -2094,27 +2255,18 @@ fn values_factoring_preserves_builtin_and_registered_property_functions_as_const
     let factored = run_sparql(&ext_store, ext_q, &factored_opts);
     assert_eq!(factored.reasoning().unwrap().report.tables, 0);
 
-    let flat = {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                DISABLE_FACTORING.set(false);
-            }
-        }
-        DISABLE_FACTORING.set(true);
-        let _reset = Reset;
-        let mut flat_opts = ql_opts(4_096);
-        flat_opts.extensions = Some(registry);
-        run_sparql(&ext_store, ext_q, &flat_opts)
-    };
+    let mut flat_opts = ql_opts(4_096);
+    flat_opts.extensions = Some(registry);
+    let flat = run_flat_ql_with_opts(&ext_store, ext_q, &flat_opts);
     let got = sorted_rows(&factored);
-    assert!(
-        got.contains(&format!("\"pf:<{EX}bob>\"")),
-        "registered property function must execute in factored rewrite: {got:?}"
-    );
-    assert!(
-        got.contains(&"\"stored-rel\"".to_string()),
-        "factored VALUES alternatives must also execute: {got:?}"
+    assert_eq!(got, vec!["\"stored-rel\""]);
+    // An explicitly invoked function never inherits stored subproperties.
+    ext_ttl.push_str("ex:stored a owl:ObjectProperty ; rdfs:subPropertyOf ex:customPf . ex:bob ex:stored \"decoy\" .");
+    let calls = test_store(&ext_ttl);
+    let explicit = "SELECT ?v { ?x a ex:A . ?x ex:customPf ?v }";
+    assert_eq!(
+        sorted_rows(&run_sparql(&calls, explicit, &factored_opts)),
+        vec![format!("\"pf:<{EX}bob>\"")]
     );
     assert_eq!(got, sorted_rows(&flat));
 }
@@ -3689,7 +3841,7 @@ fn factored_eight_reflexive_properties_collapse_without_spurious_fallback() {
 }
 
 #[test]
-fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies() {
+fn factored_borrows_reducer_slots_and_moves_original_groups() {
     // Finding 5 (P1):
     // (a) Tight-budget admission on the coupled reducer path (`factored.rs:1445`): two
     //     coupled slots sharing a non-distinguished variable with wide shared closures.
@@ -3721,7 +3873,7 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
     drop(ok_red);
     assert_eq!(big_pool.granted(), 0);
 
-    // Sweeping tight pools below peak saturation memory (including reducer clones + scratch)
+    // Sweeping tight pools below peak saturation memory (including reduction scratch)
     // must cleanly refuse with `ServerMemory` and release 100% of credit.
     for cap in [8 * 1024, 16 * 1024, 24 * 1024, 32 * 1024] {
         let p = sparkles_core::sparql::pool::QueryPool::new(cap);
@@ -3744,11 +3896,8 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
         assert_eq!(p.granted(), 0, "leaked pool credit at cap {cap}");
     }
 
-    // (b) Tight-budget admission on witness-suppression group copies (`factored.rs:2772`):
-    //     while `groups` stays live so wider groups can be cloned, each group's `own`
-    //     patterns are also cloned into `parts`. Peak credit MUST include `own_bytes` on
-    //     top of `bgp_emitted` (`own_bytes + wider_copy_bytes`), then release `own_bytes`
-    //     once `groups` drops.
+    // With long names a second copy of the original groups would
+    // dominate the temporary memory of the witness suppression step.
     let pad = "w".repeat(512);
     let mut ttl_ws = format!(
         "{PREFIXES}\n\
@@ -3787,17 +3936,14 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
         final_emitted > 40 * 1024,
         "expected sizeable emitted algebra, got {final_emitted}"
     );
+    eprintln!("QL witness rewrite peak {peak}, retained {final_emitted}");
     assert!(
-        peak > final_emitted + 40 * 1024,
-        "expected own-group clone overlap during witness suppression: peak={peak}, final={final_emitted}"
+        peak < final_emitted + 40 * 1024,
+        "originals cloned: {peak} vs {final_emitted}"
     );
     drop(guarded_ws);
     assert_eq!(measure_budget.used(), 0);
-
-    // A tight memory cap strictly between `final_emitted` (`own_bytes + wider_copy_bytes`)
-    // and `peak` (`2 * own_bytes + wider_copy_bytes`) MUST fail during witness suppression
-    // before cloning and release 100% of parent pool credit.
-    let tight_cap = (final_emitted + peak) / 2;
+    let tight_cap = final_emitted / 2;
     let tight_ws = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
     let err = rewrite_query_guarded_with_parent(
         &q_ws,
@@ -3811,7 +3957,7 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
     .unwrap_err();
     assert!(
         err.to_string().contains("memory limit"),
-        "expected memory-limit refusal when own-group clone overlaps live groups (final={final_emitted}, peak={peak}, cap={tight_cap}), got {err:?}"
+        "expected memory-limit refusal before retaining emitted branches (final={final_emitted}, peak={peak}, cap={tight_cap}), got {err:?}"
     );
     assert_eq!(tight_ws.granted(), 0);
 }
@@ -4516,4 +4662,44 @@ fn ql_global_admits_and_polls_xml_literal_scratch() {
         .unwrap()
     );
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn shared_rewrite_work_and_memory_against_flat() {
+    let mut schema = format!("{PREFIXES} ex:A a owl:Class . ex:B a owl:Class . ");
+    for i in 0..12 {
+        schema += &format!(
+            "ex:A{i} a owl:Class ; rdfs:subClassOf ex:A . ex:B{i} a owl:Class ; rdfs:subClassOf ex:B . "
+        );
+    }
+    let t = tbox(&schema);
+    let measure = |body: &str, flat, max| {
+        let query = parse(&format!("PREFIX ex: <{EX}> SELECT * WHERE {{ {body} }}"));
+        let budget = crate::budget::Budget::new(Some(16 << 20));
+        let old = DISABLE_FACTORING.replace(flat);
+        let result = rewrite_query_in_budget(&query, &[], &t, max, &budget, &|| Ok(()));
+        DISABLE_FACTORING.set(old);
+        let guarded = result.unwrap().unwrap();
+        let result = (
+            branches(&guarded.rewritten),
+            budget.peak(),
+            budget.used(),
+            guarded.rewritten.derive.len(),
+        );
+        drop(guarded);
+        assert_eq!(budget.used(), 0);
+        result
+    };
+    for (body, flat_count) in [("?x a ex:A", 13), ("?x a ex:A . ?y a ex:B", 169)] {
+        let flat = measure(body, true, 1024);
+        let factored = measure(body, false, 1);
+        eprintln!(
+            "QL {body} flat {flat:?}, shared {factored:?} (branches, peak, retained, fallback)"
+        );
+        assert_eq!(flat.0, vec![flat_count]);
+        assert_eq!(factored.0, vec![1]);
+        assert_eq!(factored.3, 0);
+        assert!(factored.2 < flat.2);
+        assert_eq!(measure(body, true, 1).3, 1);
+    }
 }

@@ -142,6 +142,7 @@ impl<'a> OneAtomMemo<'a> {
     fn get_or_compute(
         &mut self,
         key: ClosureKey,
+        bgp: &Bgp<'_>,
         stop: &dyn Fn() -> Result<()>,
         held: &mut crate::budget::Held,
     ) -> Result<&ClosureEntry> {
@@ -174,6 +175,11 @@ impl<'a> OneAtomMemo<'a> {
             *steps += 1;
             if (*steps).is_multiple_of(256) {
                 stop()?;
+            }
+            if matches!(a, TAtom::R(p, ..) | TAtom::Rd(p, ..) if bgp.registered(p))
+                || matches!(a, TAtom::C(..) if bgp.registered_type())
+            {
+                return Ok(());
             }
             if admit_hashset_insert(seen, a, held, seen_charged)? {
                 admit_vec_push(queue, a, held, queue_charged)?;
@@ -372,7 +378,7 @@ impl<'a> OneAtomMemo<'a> {
         out_charged: &mut usize,
     ) -> Result<bool> {
         let (key, s_term, o_term) = Self::key_and_binding(atom, s_unbound, o_unbound);
-        let entry = self.get_or_compute(key, stop, held)?;
+        let entry = self.get_or_compute(key, bgp, stop, held)?;
         let map_slot = |sl: Slot| match sl {
             Slot::S => s_term,
             Slot::O => o_term,
@@ -413,10 +419,13 @@ struct ChoiceSet {
     atoms: Vec<Atom>,
     vars: Vec<u32>,
     has_top: bool,
+    /// A negative intersection proves that no pair can reduce. Collisions
+    /// only cost a walk of the sorted alternatives.
+    heads: u64,
 }
 
 impl ChoiceSet {
-    fn from_sorted_atoms(atoms: Vec<Atom>) -> Self {
+    fn from_sorted_atoms(atoms: Vec<Atom>, stop: &dyn Fn() -> Result<()>) -> Result<Self> {
         let mut vars = Vec::new();
         if let Some(first) = atoms.first() {
             for t in first.terms() {
@@ -427,12 +436,25 @@ impl ChoiceSet {
             vars.sort_unstable();
             vars.dedup();
         }
-        let has_top = atoms.iter().any(|a| matches!(a, Atom::Top(_)));
-        Self {
+        let mut has_top = false;
+        let mut heads = 0u64;
+        for (i, a) in atoms.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(256) {
+                stop()?;
+            }
+            match *a {
+                Atom::C(c, _) => heads |= 1 << (c % 32),
+                Atom::R(p, ..) => heads |= 1 << (32 + p % 32),
+                Atom::Top(_) => has_top = true,
+                Atom::Rd(..) => {}
+            }
+        }
+        Ok(Self {
             atoms,
             vars,
             has_top,
-        }
+            heads,
+        })
     }
 
     fn heap_bytes(&self) -> usize {
@@ -490,11 +512,12 @@ impl ChoiceArena {
         &mut self,
         atoms: Vec<Atom>,
         held: &mut crate::budget::Held,
+        stop: &dyn Fn() -> Result<()>,
     ) -> Result<ChoiceSetId> {
         if let Some(&id) = self.intern.get(&atoms) {
             return Ok(id);
         }
-        let cs = ChoiceSet::from_sorted_atoms(atoms);
+        let cs = ChoiceSet::from_sorted_atoms(atoms, stop)?;
         let id = ChoiceSetId(self.sets.len() as u32);
         let key_bytes = cs.atoms.len().saturating_mul(size_of::<Atom>());
         let payload = cs.heap_bytes().saturating_add(key_bytes);
@@ -916,7 +939,7 @@ fn saturate_independent_factor(
     for (_mask, mut atoms) in by_mask {
         atoms.sort_unstable();
         atoms.dedup();
-        let cs_id = arena.intern_sorted(atoms, held)?;
+        let cs_id = arena.intern_sorted(atoms, held, stop)?;
         conjs.push(FConj {
             slots: vec![cs_id],
             binds: Vec::new(),
@@ -974,7 +997,7 @@ fn clean_choice_set(
             filtered.push(a);
         }
     }
-    let id = arena.intern_sorted(filtered, held)?;
+    let id = arena.intern_sorted(filtered, held, stop)?;
     drop(tmp_held);
     Ok(Some(Some(id)))
 }
@@ -1032,7 +1055,7 @@ fn apply_sub_to_choice_set(
     }
     mapped.sort_unstable();
     mapped.dedup();
-    let id = arena.intern_sorted(mapped, held)?;
+    let id = arena.intern_sorted(mapped, held, stop)?;
     drop(tmp_held);
     Ok(Some(Some(id)))
 }
@@ -1227,7 +1250,7 @@ fn saturate_coupled_component(
         for (_mask, mut atoms) in by_mask {
             atoms.sort_unstable();
             atoms.dedup();
-            let id = arena.intern_sorted(atoms, held)?;
+            let id = arena.intern_sorted(atoms, held, stop)?;
             opts.push(Some(id));
         }
         if opts.is_empty() {
@@ -1357,7 +1380,7 @@ fn saturate_coupled_component(
                             .copied()
                             .filter(|a| a.names_individual(tv, &bgp.tbox.objects))
                             .collect();
-                        let interned = arena.intern_sorted(good, held)?;
+                        let interned = arena.intern_sorted(good, held, stop)?;
                         drop(tmp_held);
                         interned
                     };
@@ -1485,7 +1508,7 @@ fn saturate_coupled_component(
                 {
                     wl.superseded[ci] = true;
                 }
-                let new_cs = arena.intern_sorted(atoms, held)?;
+                let new_cs = arena.intern_sorted(atoms, held, stop)?;
                 let mut new_slots = conj.slots.clone();
                 new_slots[s_idx] = new_cs;
                 let f = normalize_fconj(new_slots, conj.binds.clone());
@@ -1555,7 +1578,7 @@ fn saturate_coupled_component(
                         _ => None,
                     };
                     if !is_tautology(bgp, top) {
-                        new_slots.push(arena.intern_sorted(vec![top], held)?);
+                        new_slots.push(arena.intern_sorted(vec![top], held, stop)?);
                     }
                     let mut sat = true;
                     for (k, &other_id) in conj.slots.iter().enumerate() {
@@ -1620,19 +1643,14 @@ fn saturate_coupled_component(
         for i in 0..conj.slots.len() {
             for j in i + 1..conj.slots.len() {
                 poll()?;
+                if arena.get(conj.slots[i]).heads & arena.get(conj.slots[j]).heads == 0 {
+                    continue;
+                }
                 let mut scratch_held = crate::budget::Held::new(budget);
-                let clone_bytes = arena
-                    .get(conj.slots[i])
-                    .atoms
-                    .len()
-                    .saturating_add(arena.get(conj.slots[j]).atoms.len())
-                    .saturating_mul(size_of::<Atom>());
-                scratch_held
-                    .try_grow(clone_bytes)
-                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-                let atoms_i: Vec<Atom> = arena.get(conj.slots[i]).atoms.clone();
-                let atoms_j: Vec<Atom> = arena.get(conj.slots[j]).atoms.clone();
-
+                // The intersection only reads the arena. Borrow both sorted
+                // slices and allocate reduction groups only for compatible heads.
+                let atoms_i = &arena.get(conj.slots[i]).atoms;
+                let atoms_j = &arena.get(conj.slots[j]).atoms;
                 // Key: `(sorted_sub, sorted_binds, unified_vars)` -> unified atoms.
                 type ReduceKey = (Vec<(u32, T)>, Vec<(u32, T)>, Vec<u32>);
                 let mut grouped: BTreeMap<ReduceKey, Vec<Atom>> = BTreeMap::new();
@@ -1656,10 +1674,12 @@ fn saturate_coupled_component(
                         std::cmp::Ordering::Equal => {
                             let mut ei = pi + 1;
                             while ei < atoms_i.len() && unify_head(atoms_i[ei]) == Some(hi) {
+                                poll()?;
                                 ei += 1;
                             }
                             let mut ej = pj + 1;
                             while ej < atoms_j.len() && unify_head(atoms_j[ej]) == Some(hj) {
+                                poll()?;
                                 ej += 1;
                             }
                             for &a in &atoms_i[pi..ei] {
@@ -1731,9 +1751,6 @@ fn saturate_coupled_component(
                         }
                     }
                 }
-                drop(atoms_i);
-                drop(atoms_j);
-                scratch_held.shrink(clone_bytes);
 
                 for ((canon_sub, canon_binds, _u_vars), mut u_atoms) in grouped {
                     poll()?;
@@ -1745,7 +1762,7 @@ fn saturate_coupled_component(
                         .try_grow(sub_bytes)
                         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
                     let sub_map: FxHashMap<u32, T> = canon_sub.into_iter().collect();
-                    let u_cs = arena.intern_sorted(u_atoms, held)?;
+                    let u_cs = arena.intern_sorted(u_atoms, held, stop)?;
                     let mut new_slots = Vec::with_capacity(conj.slots.len() - 1);
                     new_slots.push(u_cs);
                     let mut sat = true;
@@ -1870,7 +1887,7 @@ fn saturate_coupled_component(
         }
         atoms.sort_unstable();
         atoms.dedup();
-        let cs_id = arena.intern_sorted(atoms, held)?;
+        let cs_id = arena.intern_sorted(atoms, held, stop)?;
         let fc = FConj {
             slots: vec![cs_id],
             binds,
@@ -2340,6 +2357,7 @@ fn lower_fconj(
         }
         // VALUES shares one triple per shape. Property functions bypass
         // read_in, and individuals expands into three separate reads.
+        est_bytes = est_bytes.saturating_add(bgp.member_filter_bytes(shapes.tops.len()));
         let top_reads = shapes.tops.len().saturating_mul(3);
         let reads = shapes
             .classes
@@ -2576,7 +2594,7 @@ fn lower_fconj(
             }
             for v in shapes.tops {
                 let x = names[v as usize].clone();
-                slot_alts.push(BgpAlt::Complex(individuals(&x, graphs, || rw.fresh_var())));
+                slot_alts.push(BgpAlt::Complex(individuals(&x, bgp, rw)));
             }
             pf_slots.push(slot_alts);
             continue;
@@ -2674,7 +2692,7 @@ fn lower_fconj(
 
         for v in shapes.tops {
             let x = names[v as usize].clone();
-            alts.push(individuals(&x, graphs, || rw.fresh_var()));
+            alts.push(individuals(&x, bgp, rw));
         }
 
         if let Some(local) = balanced_union(alts) {
@@ -2810,6 +2828,69 @@ fn lower_fconj(
     })
 }
 
+/// A single closure serves both the small flat representation and the
+/// factored lowering. Crossing maxUnion never restarts the hierarchy walk.
+pub(super) struct Single<'a> {
+    atoms: Vec<Atom>,
+    coupled: bool,
+    memo: OneAtomMemo<'a>,
+    held: crate::budget::Held,
+}
+
+impl<'a> Single<'a> {
+    pub(super) fn expand(bgp: &Bgp<'a>, q: &Cq, atom: Atom, rw: &Rewriter<'_>) -> Result<Self> {
+        let unbound = bgp.unbound_terms(q);
+        let (s, o) = match atom {
+            Atom::R(_, s, o) => (unbound.contains(&s), unbound.contains(&o)),
+            Atom::C(_, x) | Atom::Rd(_, x, _) => (unbound.contains(&x), false),
+            Atom::Top(_) => (false, false),
+        };
+        let mut held = crate::budget::Held::new(&rw.budget);
+        let mut memo = OneAtomMemo::new(bgp.tbox);
+        let mut atoms = Vec::new();
+        let coupled = memo.expand_atom(atom, s, o, bgp, rw.stop, &mut held, &mut atoms, &mut 0)?;
+        Ok(Self {
+            atoms,
+            coupled,
+            memo,
+            held,
+        })
+    }
+
+    pub(super) fn fits(&self, max: usize) -> bool {
+        !self.coupled
+            && self.atoms.len() <= max
+            && !self.atoms.iter().any(|a| matches!(a, Atom::Top(_)))
+    }
+
+    pub(super) fn flat(
+        self,
+        bgp: &Bgp<'_>,
+        rw: &Rewriter<'_>,
+    ) -> Result<(Vec<Cq>, crate::budget::Held)> {
+        let bytes = self
+            .atoms
+            .len()
+            .checked_mul(size_of::<Cq>() + size_of::<Atom>() + 32)
+            .ok_or_else(|| sparkles_core::Error::invalid("OWL 2 QL branch count overflow"))?;
+        let held = crate::budget::Held::try_new(&rw.budget, bytes)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        let mut branches = Vec::with_capacity(self.atoms.len());
+        for (i, atom) in self.atoms.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                (rw.stop)()?;
+            }
+            if !is_unrenderable(bgp, atom) {
+                branches.push(Cq {
+                    atoms: vec![atom],
+                    binds: Vec::new(),
+                });
+            }
+        }
+        Ok((branches, held))
+    }
+}
+
 /// Rewrite a normalized BGP `q0` using factored choice-set saturation and in-place
 /// lowering.
 ///
@@ -2826,19 +2907,30 @@ pub(super) fn rewrite_bgp_factored(
     extra: &[NamedNode],
     pattern_count: usize,
     t0: std::time::Instant,
+    single: Option<Single<'_>>,
 ) -> Result<Outcome> {
     (rw.stop)()?;
     let q0_norm = bgp.normalize(q0);
     let tbox = rw.tbox;
 
-    let mut work_held = crate::budget::Held::new(&rw.budget);
-    let mut memo = OneAtomMemo::new(tbox);
     let mut arena = ChoiceArena::new();
-
     let iri = IriTable { tbox, base, extra };
-
-    // 1. Separate independent factors from coupled components.
-    let partition = partition_factors(bgp, &q0_norm, rw, iri, &mut memo, rw.stop, &mut work_held)?;
+    let (partition, mut memo, mut work_held) = if let Some(single) = single {
+        (
+            FactorPartition {
+                components: vec![vec![0]],
+                init_closures: vec![single.atoms],
+                has_coupled_reflexive: vec![single.coupled],
+            },
+            single.memo,
+            single.held,
+        )
+    } else {
+        let mut held = crate::budget::Held::new(&rw.budget);
+        let mut memo = OneAtomMemo::new(tbox);
+        let partition = partition_factors(bgp, &q0_norm, rw, iri, &mut memo, rw.stop, &mut held)?;
+        (partition, memo, held)
+    };
 
     // 2. Saturate each component independently (never cross-multiplying independent factors).
     let mut comp_results: Vec<ComponentResult> = Vec::with_capacity(partition.components.len());
@@ -2928,6 +3020,11 @@ pub(super) fn rewrite_bgp_factored(
     //    products, and witness-suppression copies) BEFORE reserving or allocating any emitted
     //    algebra, so cap overflows cleanly return `Outcome::Derive` even under tight memory.
     let mut comp_units: Vec<usize> = Vec::with_capacity(comp_results.len());
+    // Keep the exact exclusion lists from the cap check. Lowering groups
+    // masks in the same first-occurrence order, so no second index is needed.
+    let mut exclusion_held = crate::budget::Held::new(&rw.budget);
+    let mut exclusion_bytes = 0;
+    let mut exclusions = Vec::new();
     let mut total_copies = 0usize;
     let mut bvars_buf: Vec<u32> = Vec::new();
     for comp in &comp_results {
@@ -2964,18 +3061,44 @@ pub(super) fn rewrite_bgp_factored(
         }
         comp_units.push(comp_unit_sum);
 
+        let mut component = Vec::new();
         if mask_units.len() > 1 {
             let mask_idx = MaskIndex::build(
                 mask_units.iter().map(|(s, _)| s.as_slice()).collect(),
                 &rw.budget,
                 rw.stop,
             )?;
-            let mut wider_ids: Vec<usize> = Vec::new();
+            let capacity = mask_units
+                .len()
+                .checked_mul(size_of::<usize>())
+                .ok_or_else(|| sparkles_core::Error::invalid("OWL 2 QL mask count overflow"))?;
+            let _scratch = crate::budget::Held::try_new(&rw.budget, capacity)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+            let mut wider_ids = Vec::with_capacity(mask_units.len());
             for (set, _) in &mask_units {
+                (rw.stop)()?;
                 mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
-                for &w_idx in &wider_ids {
+                let mut wider = Vec::new();
+                for (i, &w_idx) in wider_ids.iter().enumerate() {
+                    if i.is_multiple_of(256) {
+                        (rw.stop)()?;
+                    }
                     total_copies = total_copies.saturating_add(mask_units[w_idx].1);
+                    if total_copies <= rw.max_union {
+                        admit_vec_push(
+                            &mut wider,
+                            w_idx,
+                            &mut exclusion_held,
+                            &mut exclusion_bytes,
+                        )?;
+                    }
                 }
+                admit_vec_push(
+                    &mut component,
+                    wider,
+                    &mut exclusion_held,
+                    &mut exclusion_bytes,
+                )?;
             }
             drop(mask_idx);
             if total_copies > rw.max_union {
@@ -2990,6 +3113,12 @@ pub(super) fn rewrite_bgp_factored(
                 )));
             }
         }
+        admit_vec_push(
+            &mut exclusions,
+            component,
+            &mut exclusion_held,
+            &mut exclusion_bytes,
+        )?;
     }
 
     // 5. Prepare shared variable names for BGP projection (including blank nodes) and lower
@@ -3005,16 +3134,9 @@ pub(super) fn rewrite_bgp_factored(
     let mut names_held = crate::budget::Held::try_new(&rw.budget, names_bytes)
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     let mut names = Vec::with_capacity(bgp.vars.len());
-    let mut visible_len = 0usize;
-    let mut visible_bytes = 0usize;
     for (x, _) in &bgp.vars {
         names.push(match x {
-            TermPattern::Variable(v) => {
-                visible_len += 1;
-                visible_bytes =
-                    visible_bytes.saturating_add(size_of::<Variable>() + v.as_str().len());
-                v.clone()
-            }
+            TermPattern::Variable(v) => v.clone(),
             _ => rw.fresh_var(),
         });
     }
@@ -3075,11 +3197,10 @@ pub(super) fn rewrite_bgp_factored(
             .fold(0usize, usize::saturating_add)
     };
 
-    // 6. Apply witness suppression within each component (using MaskIndex) and assemble
-    //    each component's algebra, charging both each group's own cloned patterns (while
-    //    the original rendered groups remain live) and wider-group copies before cloning.
+    // Process narrower masks first. Once the last possible user of a
+    // group has taken its exclusion copy, move the original into the UNION.
     let mut comp_patterns: Vec<GraphPattern> = Vec::with_capacity(comp_groups.len());
-    for groups in comp_groups {
+    for (mut groups, component) in comp_groups.into_iter().zip(exclusions) {
         (rw.stop)()?;
         if groups.len() == 1 {
             let (_, group) = groups.into_iter().next().expect("one group");
@@ -3089,54 +3210,27 @@ pub(super) fn rewrite_bgp_factored(
             continue;
         }
 
-        let mask_idx = MaskIndex::build(
-            groups.iter().map(|(s, _)| s.as_slice()).collect(),
-            &rw.budget,
-            rw.stop,
-        )?;
-        let mut wider_ids: Vec<usize> = Vec::new();
-
-        // Admit both each group's own cloned patterns (held temporarily while `groups`
-        // remains live) and all wider-group anti-join copies up front before cloning.
-        let mut own_bytes = 0usize;
-        let mut copy_bytes = 0usize;
-        let mut copy_steps = 0usize;
-        for (set, group) in &groups {
-            for r in group {
-                copy_steps += 1;
-                if copy_steps.is_multiple_of(256) {
-                    (rw.stop)()?;
-                }
-                own_bytes = own_bytes.saturating_add(r.bytes);
-            }
-            mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
-            for &w_idx in &wider_ids {
-                for r in &groups[w_idx].1 {
-                    copy_steps += 1;
-                    if copy_steps.is_multiple_of(256) {
-                        (rw.stop)()?;
-                    }
-                    copy_bytes = copy_bytes.saturating_add(r.bytes);
-                }
-            }
-        }
-        bgp_emitted
-            .try_grow(copy_bytes)
+        let scratch_bytes = groups
+            .len()
+            .checked_mul(size_of::<usize>() + size_of::<Option<GraphPattern>>())
+            .ok_or_else(|| sparkles_core::Error::invalid("OWL 2 QL group count overflow"))?;
+        let _scratch = crate::budget::Held::try_new(&rw.budget, scratch_bytes)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        let own_clone_held = crate::budget::Held::try_new(&rw.budget, own_bytes)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-
-        let mut parts: Vec<GraphPattern> = Vec::with_capacity(groups.len());
-        for (set, group) in &groups {
+        let mut order: Vec<_> = (0..groups.len()).collect();
+        order.sort_unstable_by_key(|&i| groups[i].0.len());
+        let mut parts: Vec<_> = (0..groups.len()).map(|_| None).collect();
+        for i in order {
             (rw.stop)()?;
-            let own = balanced_union(group.iter().map(|r| r.pattern.clone()).collect())
+            let group = std::mem::take(&mut groups[i].1);
+            let set = &groups[i].0;
+            let own_est: Option<f64> = group.iter().map(|r| r.estimate).sum();
+            let own = balanced_union(group.into_iter().map(|r| r.pattern).collect())
                 .expect("group has a branch");
-            mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
+            let wider_ids = &component[i];
             if wider_ids.is_empty() {
-                parts.push(own);
+                parts[i] = Some(own);
                 continue;
             }
-            let own_est: Option<f64> = group.iter().map(|r| r.estimate).sum();
             let wider_est: Option<f64> = wider_ids
                 .iter()
                 .flat_map(|&w_idx| groups[w_idx].1.iter())
@@ -3149,12 +3243,26 @@ pub(super) fn rewrite_bgp_factored(
                     _ => false,
                 },
             };
-            let wider_pats: Vec<GraphPattern> = wider_ids
-                .iter()
-                .flat_map(|&w_idx| groups[w_idx].1.iter().map(|r| r.pattern.clone()))
-                .collect();
+            let mut wider_pats = Vec::new();
+            let mut charged = 0;
+            let mut scratch = crate::budget::Held::new(&rw.budget);
+            for &idx in wider_ids {
+                debug_assert!(groups[idx].0.len() > set.len() && !groups[idx].1.is_empty());
+                for r in &groups[idx].1 {
+                    (rw.stop)()?;
+                    bgp_emitted
+                        .try_grow(r.bytes)
+                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+                    admit_vec_push(
+                        &mut wider_pats,
+                        r.pattern.clone(),
+                        &mut scratch,
+                        &mut charged,
+                    )?;
+                }
+            }
             let w = balanced_union(wider_pats).expect("wider is non-empty");
-            parts.push(if per_row {
+            parts[i] = Some(if per_row {
                 GraphPattern::Filter {
                     expr: Expression::Not(Box::new(Expression::Exists(Box::new(w)))),
                     inner: Box::new(own),
@@ -3171,11 +3279,11 @@ pub(super) fn rewrite_bgp_factored(
                 }
             });
         }
-        drop(mask_idx);
-        drop(groups);
-        drop(own_clone_held);
-        comp_patterns.push(balanced_union(parts).expect("non-empty component"));
+        comp_patterns.push(
+            balanced_union(parts.into_iter().flatten().collect()).expect("non-empty component"),
+        );
     }
+    drop(exclusion_held);
     drop(groups_meta_held);
 
     // 7. Join independent components at the BGP boundary, project to all original BGP
@@ -3193,26 +3301,7 @@ pub(super) fn rewrite_bgp_factored(
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     drop(names_held);
 
-    let mut gp = GraphPattern::Distinct {
-        inner: Box::new(GraphPattern::Project {
-            inner: Box::new(joined),
-            variables: names,
-        }),
-    };
-    if visible_len < bgp.vars.len() {
-        bgp_emitted
-            .try_grow(visible_bytes)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        let mut visible = Vec::with_capacity(visible_len);
-        visible.extend(bgp.vars.iter().filter_map(|(term, _)| match term {
-            TermPattern::Variable(v) => Some(v.clone()),
-            _ => None,
-        }));
-        gp = GraphPattern::Project {
-            inner: Box::new(gp),
-            variables: visible,
-        };
-    }
+    let gp = bgp.project_matches(joined, names, &mut bgp_emitted, rw.stop)?;
 
     // Transfer candidate BGP reservation to `rw.emitted_held` only after successful lowering.
     rw.emitted_held

@@ -559,7 +559,8 @@ fn check_owl_ql_registered_property(max_millis: Option<u64>) {
         .unwrap();
     let registry = registry.build();
 
-    // Only the role expands. The type pattern binds the subject for the generated call.
+    // A subproperty declaration must not turn a stored relation into a callback.
+    // Only an explicit call receives the subject bound by the type pattern.
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("db")).unwrap();
     ds.load_str(
@@ -584,7 +585,7 @@ fn check_owl_ql_registered_property(max_millis: Option<u64>) {
         .unwrap();
     }
     let query = "PREFIX ex: <http://ex.org/> SELECT ?v { ?x a ex:A . ?x ex:rel ?v }";
-    let values = |opts: &QueryOptions| {
+    let values = |query: &str, opts: &QueryOptions| {
         let result = ds.query_with(query, opts).unwrap();
         assert_eq!(result.reasoning().unwrap().report.tables, 0);
         let mut rows: Vec<_> = result
@@ -597,7 +598,7 @@ fn check_owl_ql_registered_property(max_millis: Option<u64>) {
         rows
     };
     let mut auto_opts = auto(&ds, Some(Profile::OwlQl));
-    assert_eq!(values(&auto_opts), ["\"stored-rel\""]);
+    assert_eq!(values(query, &auto_opts), ["\"stored-rel\""]);
 
     let mut demand_opts = ds
         .inference_view(ReasoningMode::Demand(Demand {
@@ -608,9 +609,11 @@ fn check_owl_ql_registered_property(max_millis: Option<u64>) {
         .query_options();
     demand_opts.extensions = Some(registry.clone());
     auto_opts.extensions = Some(registry);
-    let expected = ["\"pf:<http://ex.org/bob>\"", "\"stored-rel\""];
-    assert_eq!(values(&demand_opts), expected);
-    assert_eq!(values(&auto_opts), expected);
+    let explicit = "PREFIX ex: <http://ex.org/> SELECT ?v { ?x a ex:A . ?x ex:customPf ?v }";
+    for opts in [&demand_opts, &auto_opts] {
+        assert_eq!(values(query, opts), ["\"stored-rel\""]);
+        assert_eq!(values(explicit, opts), ["\"pf:<http://ex.org/bob>\""]);
+    }
 }
 
 /// `budget.maxMillis` bounds the OWL 2 QL rewriting, which a query answered by the

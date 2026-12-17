@@ -657,7 +657,47 @@ fn witnesses_are_the_same() {
             out.push((t.to_string(), kept));
         }
         out.sort();
-        ((w.facts, w.truncated, w.witnesses), out)
+
+        // Replace the only shared key. The cached proof for the old
+        // equality must disappear and its replacement must use live facts.
+        let equality =
+            |a, b| oxrdf::Triple::new(ex(a), oxrdf::NamedNode::new_unchecked(SAME_AS), ex(b));
+        let old = equality("x78", "x79");
+        let new = equality("x4", "x5");
+        assert!(cache.witnesses(&old).is_some());
+        assert!(cache.witnesses(&new).is_none());
+        delete(
+            &s,
+            &[oxrdf::Triple::new(
+                ex("x79"),
+                ex("id"),
+                oxrdf::Literal::new_simple_literal("78"),
+            )],
+        );
+        s.load(&[Source::from_bytes(
+            format!("{PREFIXES}ex:x5 ex:id \"4\" .").into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        let update = materialize_incremental(
+            &s,
+            &Profile::OwlRl,
+            &Extras::default(),
+            Incremental {
+                since: Some(r.receipt.unwrap().commit.seq),
+                cache: Some(&cache),
+            },
+            &o,
+        )
+        .unwrap();
+        assert_eq!(update.method, Method::Incremental, "{:?}", update.fallback);
+        assert!(cache.witnesses(&old).is_none());
+        let replacement = cache.witnesses(&new).unwrap();
+        assert!(!replacement.annotation.witnesses.is_empty());
+        let mut proofs = replacement.annotation.witnesses.clone();
+        proofs.sort();
+        ((w.facts, w.truncated, w.witnesses), out, proofs)
     };
     let before = bench_sampled_plans();
     let sampled = witnesses(true);
@@ -671,4 +711,5 @@ fn witnesses_are_the_same() {
     );
     assert_eq!(sampled.0, greedy.0);
     assert_eq!(sampled.1, greedy.1);
+    assert_eq!(sampled.2, greedy.2);
 }
