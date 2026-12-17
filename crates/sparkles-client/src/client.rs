@@ -206,6 +206,7 @@ pub(crate) struct Resp {
 
 pub(crate) struct Inner {
     pub http: reqwest::Client,
+    read_only: bool,
     pub base: Option<Url>,
     pub auth: Auth,
     pub retry: RetryPolicy,
@@ -242,7 +243,21 @@ pub struct ClientBuilder {
     insecure_http: bool,
     user_agent: Option<String>,
     headers: Vec<(String, String)>,
-    http: Option<reqwest::Client>,
+    http: Option<HttpConfig>,
+}
+
+enum HttpConfig {
+    Prebuilt(reqwest::Client),
+    Builder(Box<reqwest::ClientBuilder>),
+}
+
+fn build_http(builder: reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    // Only send_inner may decide to submit a write a second time.
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| Error::config(format!("building the HTTP client: {e}")))
 }
 
 impl ClientBuilder {
@@ -320,10 +335,18 @@ impl ClientBuilder {
         self
     }
 
-    /// Use this reqwest client (its proxy, TLS and pool settings) instead of building
-    /// one. The builder's timeouts, user agent and default headers then do not apply.
+    /// Use a prebuilt reqwest client for reads. Its redirect policy cannot be
+    /// changed or verified, so writes require [`Self::http_client_builder`].
+    /// The supplied client provides its own connection settings and headers.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
-        self.http = Some(http);
+        self.http = Some(HttpConfig::Prebuilt(http));
+        self
+    }
+
+    /// Supply custom proxy, TLS, pool and header settings for reads and writes.
+    /// Sparkles disables automatic redirects and handles retries itself.
+    pub fn http_client_builder(mut self, builder: reqwest::ClientBuilder) -> Self {
+        self.http = Some(HttpConfig::Builder(Box::new(builder)));
         self
     }
 
@@ -358,8 +381,9 @@ impl ClientBuilder {
         if let Some(b) = &base {
             check_insecure(b, &auth, self.insecure_http)?;
         }
-        let http = match self.http {
-            Some(h) => h,
+        let (http, read_only) = match self.http {
+            Some(HttpConfig::Prebuilt(client)) => (client, true),
+            Some(HttpConfig::Builder(builder)) => (build_http(*builder)?, false),
             None => {
                 let mut headers = HeaderMap::new();
                 for (k, v) in &self.headers {
@@ -370,19 +394,19 @@ impl ClientBuilder {
                             .map_err(|e| Error::config(format!("header {k}: {e}")))?,
                     );
                 }
-                reqwest::Client::builder()
+                let builder = reqwest::Client::builder()
                     .connect_timeout(self.connect_timeout.unwrap_or(Duration::from_secs(30)))
                     .user_agent(self.user_agent.unwrap_or_else(|| {
                         concat!("sparkles-client/", env!("CARGO_PKG_VERSION")).into()
                     }))
-                    .default_headers(headers)
-                    .build()
-                    .map_err(|e| Error::config(format!("building the HTTP client: {e}")))?
+                    .default_headers(headers);
+                (build_http(builder)?, false)
             }
         };
         Ok(Client {
             inner: Arc::new(Inner {
                 http,
+                read_only,
                 base,
                 auth,
                 retry: self.retry.unwrap_or_default(),
@@ -588,6 +612,11 @@ impl Client {
         deadline: Option<Duration>,
         end: Option<Instant>,
     ) -> Result<reqwest::Response> {
+        if self.inner.read_only && !r.safe {
+            return Err(Error::config(
+                "a prebuilt HTTP client may follow write redirects. Use http_client_builder for writes",
+            ));
+        }
         let policy = &self.inner.retry;
         let max = if r.call.no_retry {
             0
@@ -859,9 +888,13 @@ async fn status_error(
         && !matches!(cause, StatusCause::Cancelled | StatusCause::Timeout)
         && body["retryable"] != false
         && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"))
-        && (r.safe || (!truncated && json_diagnostic(&headers) && write_refused(&bytes)));
+        // Serde also accepts a positional array for a struct. Replay requires
+        // named fields on a complete object, with duplicate keys rejected.
+        && (r.safe || (!truncated && body.is_object() && json_diagnostic(&headers) && write_refused(&bytes)));
     let status = status.as_u16();
-    let message = s("error")
+    let message = (!r.safe && matches!(status, 301 | 302 | 303 | 307 | 308))
+        .then(|| "refusing to redirect a write".to_owned())
+        .or_else(|| s("error"))
         .or_else(|| s("error_description"))
         .unwrap_or_else(|| {
             let t: String = String::from_utf8_lossy(&bytes)

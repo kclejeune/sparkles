@@ -90,6 +90,14 @@ async fn handle(State(m): State<Mock>, Path(case): Path<String>, headers: Header
                 Body::from_stream(body),
             )
         }
+        "redirect-307" => reply(307, &[("location", "/redirected")], "moved"),
+        "redirect-308" => reply(308, &[("location", "/redirected")], "moved"),
+        "redirected" => reply(204, &[], ""),
+        "array-write" => reply(
+            503,
+            &[("content-type", "application/json"), ("retry-after", "0")],
+            r#"["not-committed",true,null]"#,
+        ),
         "oversized-write" => reply(
             503,
             &[("content-type", "application/json"), ("retry-after", "0")],
@@ -552,6 +560,7 @@ async fn unverifiable_diagnostics_never_authorize_write_replay() {
     let (base, mock) = start().await;
     let client = Client::new(&base).unwrap();
     for case in [
+        "array-write",
         "oversized-write",
         "rate-write",
         "plain-write",
@@ -576,4 +585,66 @@ async fn unverifiable_diagnostics_never_authorize_write_replay() {
             assert_eq!(status.truncated, case == "oversized-write");
         }
     }
+}
+
+#[tokio::test]
+async fn write_redirects_never_resubmit_a_request() {
+    use reqwest::Method;
+
+    let (base, mock) = start().await;
+    let client = Client::new(&base).unwrap();
+    for status in [307, 308] {
+        let path = format!("redirect-{status}");
+        for (index, method) in [Method::POST, Method::PUT, Method::DELETE]
+            .into_iter()
+            .enumerate()
+        {
+            let body = serde_json::json!({"update": "INSERT DATA {}"});
+            let payload = (method != Method::DELETE).then_some(&body);
+            let result = client.call_json(method, &path, &[], payload).await;
+            assert_eq!(mock.hits(&path), index + 1);
+            assert_eq!(mock.hits("redirected"), 0);
+            let Error::Status(failure) = result.unwrap_err() else {
+                panic!("expected a redirect status");
+            };
+            assert_eq!(failure.status, status);
+            assert!(failure.message.contains("redirect"));
+            assert!(!failure.retryable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_http_settings_cannot_bypass_write_redirect_protection() {
+    use reqwest::Method;
+    let (base, mock) = start().await;
+    let client = Client::builder(&base)
+        .http_client(reqwest::Client::new())
+        .build()
+        .unwrap();
+    client
+        .call_json(Method::GET, "redirect-307", &[], None)
+        .await
+        .unwrap();
+    assert_eq!(mock.hits("redirected"), 1);
+    let error = client
+        .call_json(Method::DELETE, "redirect-308", &[], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Config(_)));
+    assert_eq!(mock.hits("redirect-308"), 0);
+
+    let client = Client::builder(&base)
+        .http_client_builder(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(2)),
+        )
+        .build()
+        .unwrap();
+    let error = client
+        .call_json(Method::DELETE, "redirect-308", &[], None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), Some(308));
+    assert_eq!(mock.hits("redirect-308"), 1);
+    assert_eq!(mock.hits("redirected"), 1);
 }

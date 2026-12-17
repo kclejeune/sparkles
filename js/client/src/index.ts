@@ -435,7 +435,7 @@ export class SparklesClient {
   private transport: (
     input: RequestInfo | URL,
     init?: RequestInit,
-    write?: boolean,
+    safe?: boolean,
   ) => Promise<Response>;
   readonly baseUrl: string;
   /** The origins that receive the configured credentials: the server's and the endpoint URLs'. */
@@ -470,21 +470,19 @@ export class SparklesClient {
     this.baseUrl = base.href.replace(/\/$/, '');
     this.trusted.add(base.origin);
     const fetcher = options.fetch ?? globalThis.fetch;
-    this.transport = async (input, init, write = false) => {
+    this.transport = async (input, init, safe = false) => {
       const requestInit: (RequestInit & { duplex?: 'half' }) | undefined =
         init?.body instanceof ReadableStream ? { ...init, duplex: 'half' } : init;
       const request = new Request(input, requestInit);
       checkSignal(request.signal);
+      const mutatingMethod = !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
+      const write = !safe && mutatingMethod;
       const headers = new Headers(request.headers);
       // Credentials go only to configured origins, never to an absolute URL that a server
       // response (such as a page's next link) or a caller supplied for another host.
       const trusted = this.trusted.has(new URL(request.url).origin);
       if (trusted) auth(options).forEach((v, k) => headers.set(k, v));
-      if (
-        trusted &&
-        options.credentials === 'include' &&
-        !['GET', 'HEAD', 'OPTIONS'].includes(request.method)
-      ) {
+      if (trusted && options.credentials === 'include' && mutatingMethod) {
         const provider = options.csrfToken;
         const supplied =
           typeof provider === 'function'
@@ -509,9 +507,24 @@ export class SparklesClient {
       const outgoing = new Request(request, {
         headers,
         credentials: options.credentials ?? request.credentials,
+        // Fetch can replay a buffered request before the caller sees a 307/308.
+        // Preserve the stricter redirect mode on batch and preview requests.
+        redirect: write && request.redirect === 'follow' ? 'manual' : request.redirect,
       });
       try {
-        return await fetchControlled(fetcher, outgoing, options.transferIdleTimeout);
+        const response = await fetchControlled(fetcher, outgoing, options.transferIdleTimeout);
+        if (
+          write &&
+          (response.type === 'opaqueredirect' ||
+            [301, 302, 303, 307, 308].includes(response.status))
+        ) {
+          void response.body?.cancel().catch(() => {});
+          throw new SparklesError('Refusing to redirect a write', 'ERR_SPARKLES_HTTP', {
+            status: response.status,
+            requestId: response.headers.get('x-request-id'),
+          });
+        }
+        return response;
       } catch (cause) {
         // A lost write response cannot establish whether the server committed.
         if (!write) throw cause;
@@ -580,9 +593,7 @@ export class SparklesClient {
     const retries = safe ? (this.options.maxRetries ?? 3) : 0;
     for (let attempt = 0; ; attempt++) {
       checkSignal(init.signal);
-      const write =
-        !safe && !acceptError && ['POST', 'PUT', 'DELETE'].includes(init.method ?? 'GET');
-      const response = await this.transport(url, init, write);
+      const response = await this.transport(url, init, safe);
       if (safe && [429, 502, 503, 504].includes(response.status) && attempt < retries) {
         const after = response.headers.get('retry-after');
         const wait = after

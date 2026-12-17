@@ -33,6 +33,10 @@
 //!
 //! # Retries
 //!
+//! The default client returns redirects as HTTP errors. For custom HTTP
+//! settings on writes, use [`ClientBuilder::http_client_builder`]. A prebuilt
+//! [`ClientBuilder::http_client`] retains its own redirect policy for reads only.
+//!
 //! The client retries reads on transport failures and on `429`, `502`, `503` and
 //! `504`, up to [`RetryPolicy::max_retries`] times. A write, including PUT or
 //! DELETE, can retry if the connection was never made. After submission, only

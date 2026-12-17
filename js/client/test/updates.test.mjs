@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
@@ -425,8 +426,6 @@ test('batch POSTs refuse Fetch redirects in both overloads', async () => {
   );
   assert.deepEqual(firstHop, [insert, insert]);
   assert.deepEqual(secondHop, []);
-  await ds.update(insert);
-  assert.deepEqual(secondHop, [insert]);
 });
 
 test('a runtime middle refusal reaches the caller from the single batch request', async () => {
@@ -509,4 +508,55 @@ test('both batch overloads bound the final UTF-8 request including declarations 
     await ds.batch(input, { ...options, maxRequestBytes: bytes });
   }
   assert.deepEqual(bodies, [body, body]);
+});
+
+test('write redirects never resubmit updates, graph writes or generated API calls', async () => {
+  const calls = [];
+  let status;
+  const server = createServer((request, response) => {
+    request.resume();
+    calls.push([request.method, request.url]);
+    if (request.url === '/redirected') response.writeHead(204);
+    else response.writeHead(status, { location: '/redirected' });
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const client = new SparklesClient(`http://127.0.0.1:${server.address().port}`);
+    const ds = client.dataset('wiki');
+    for (status of [307, 308]) {
+      for (const send of [
+        () => ds.update(insert),
+        () => ds.graphs.put(undefined, '<urn:s> <urn:p> 1 .'),
+        () => ds.graphs.post(undefined, '<urn:s> <urn:p> 1 .'),
+        () => ds.graphs.delete(undefined),
+        () => client.api.DELETE('/$/datasets/{name}', { params: { path: { name: 'wiki' } } }),
+      ]) {
+        calls.length = 0;
+        const failure = await send().catch((error) => error);
+        assert.equal(calls.length, 1, JSON.stringify(calls));
+        assert.match(failure.message, /redirect/i);
+        assert.equal(failure.details.status, status);
+        assert.equal(failure.details.retryable, false);
+        assert.equal(failure.details.writeOutcome, 'unknown');
+      }
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('query POSTs keep Fetch redirects and opaque write redirects fail closed', async () => {
+  const modes = [];
+  const ds = endpoint(async (request) => {
+    modes.push(request.redirect);
+    if (request.headers.get('content-type') === 'application/sparql-query')
+      return Response.json({ head: {}, boolean: true });
+    // Browsers hide both the status and Location of a manual redirect.
+    return Object.defineProperty(Response.error(), 'type', { value: 'opaqueredirect' });
+  });
+  assert.equal(await ds.ask('ASK {}'), true);
+  await assert.rejects(ds.update(insert), /redirect/i);
+  assert.deepEqual(modes, ['follow', 'manual']);
 });

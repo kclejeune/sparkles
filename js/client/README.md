@@ -73,7 +73,7 @@ up to 2,147,483,647 and the idle timeout must be positive.
 
 On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/$/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The report exposes exact `bigint` values in `quotaBytes.storage` and, for a refusal, `quotaBytes.limit` and `quotaBytes.requested`. The original numeric fields can round large values.
 
-Batch and preview POSTs refuse redirects.
+The client refuses redirects on previews, updates, batches, Graph Store writes and generated administration writes.
 
 ## Writes and batches
 
