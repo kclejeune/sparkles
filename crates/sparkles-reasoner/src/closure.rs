@@ -2409,28 +2409,6 @@ impl Local {
         )
     }
 
-    /// With one successor at each visited node, a first return to zero
-    /// after n steps proves a single cycle. A repeated nonzero node would
-    /// trap the walk away from zero. No visited set is needed.
-    fn single_cycle(&self, poll: &mut Poll) -> anyhow::Result<bool> {
-        let n = self.ids.len();
-        if n <= 1 || self.adj.len() != n {
-            return Ok(false);
-        }
-        let mut x = 0;
-        for step in 1..=n {
-            poll.tick(1)?;
-            let &[next] = self.out(x) else {
-                return Ok(false);
-            };
-            if next == 0 {
-                return Ok(step == n);
-            }
-            x = next;
-        }
-        Ok(false)
-    }
-
     /// Visit positive-length reachability once per SCC in reverse topological
     /// order. The visitor may reorder the nonempty words for emission.
     fn transitive_rows(
@@ -2440,15 +2418,6 @@ impl Local {
         mut visit: impl FnMut(&[u32], bool, Targets<'_>, usize, &mut Poll) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let n = self.ids.len();
-        if self.single_cycle(poll)? {
-            let work = Held::try_new(budget, n * size_of::<u32>())?;
-            let mut members = Vec::with_capacity(n);
-            for x in 0..n as u32 {
-                poll.tick(1)?;
-                members.push(x);
-            }
-            return visit(&members, true, Targets::All, work.reserved(), poll);
-        }
         let (mut comp, ncomp, mut work) = self.components(budget, poll)?;
         if ncomp == 1 && n > 1 {
             // Reuse Tarjan's charged array for the one ascending member list.
@@ -3636,47 +3605,6 @@ mod directed_tests {
     }
 
     #[test]
-    fn cycle_proof_requires_every_node_and_only_charges_members() {
-        let graph = |edges: &[(u64, u64)]| {
-            let mut b = Builder::new(&Budget::unlimited());
-            for &(x, y) in edges {
-                b.edge(x, y).unwrap();
-            }
-            b.finish(Vec::new()).unwrap()
-        };
-        for local in [
-            graph(&[(0, 1), (1, 0), (2, 3), (3, 2)]),
-            graph(&[(0, 1), (1, 2), (2, 1)]),
-            graph(&[(0, 1), (0, 2), (1, 0)]),
-            graph(&[(0, 0)]),
-        ] {
-            assert!(!local.single_cycle(&mut Poll::new(None)).unwrap());
-        }
-        // Local numbering follows first mention, not successor order.
-        let local = graph(&[(0, 1), (3, 0), (1, 2), (2, 3)]);
-        let bytes = 4 * size_of::<u32>();
-        let budget = Budget::new(Some(bytes));
-        local
-            .transitive_rows(
-                &budget,
-                &mut Poll::new(None),
-                |mine, cyclic, row, held, _| {
-                    assert!(cyclic && matches!(row, Targets::All));
-                    assert_eq!(mine, [0, 1, 2, 3]);
-                    assert_eq!(held, bytes);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(budget.used(), 0);
-        assert!(
-            local
-                .single_cycle(&mut Poll::new(Some(&AtomicBool::new(true))))
-                .is_err()
-        );
-    }
-
-    #[test]
     fn one_component_emits_only_sorted_gaps_and_checks_room_first() {
         // Only sources 0 and 2 emit. The extra edges include a diagonal,
         // a duplicate, and a gap on either side of an existing edge.
@@ -3825,7 +3753,6 @@ mod directed_tests {
     fn directed_scratch_is_pre_admitted_and_released() {
         for local in [
             path_with_returns(130, &[(129, 0)]),
-            path_with_returns(130, &[(129, 0), (0, 9)]),
             chain(130),
             path_with_returns(130, &[(49, 0), (128, 72)]),
         ] {

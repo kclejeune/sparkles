@@ -300,6 +300,7 @@ impl External {
                 Err(error) => return Err(error),
             }
         }
+        drop(table);
         drop(charge);
         Ok(())
     }
@@ -325,7 +326,7 @@ impl External {
         let mut raw = matches!(self.keys, Keys::Raw(_))
             .then(|| ctx.charge(Self::raw_scratch_bytes(piece.charge.bytes(), n)))
             .transpose()?;
-        piece.table = exec::apply_blocking(ctx, &self.sort, piece.table, report)?;
+        piece.table = exec::sort_run(ctx, &self.sort, piece.table, report)?;
         // Raw Sort can add order metadata. Keep that part of its credit.
         piece
             .charge
@@ -637,12 +638,20 @@ impl Head {
                                         | crate::id::Tag::Delta
                                         | crate::id::Tag::Local => {
                                             let decode = ctx.charge(0)?;
-                                            let val = ctx.value_checked_into(id, &decode)?;
+                                            let val =
+                                                ctx.decode_checked_into(id, &decode, false)?;
+                                            let payload =
+                                                val.as_ref().and_then(|v| v.text_heap_bytes());
                                             let sk = SortKey::new(val);
-                                            bytes = bytes.saturating_add(sk.payload_bytes());
-                                            charge.cover(bytes, key_step)?;
+                                            bytes = bytes.saturating_add(
+                                                payload.unwrap_or_else(|| sk.payload_bytes()),
+                                            );
+                                            charge.cover_with(
+                                                bytes,
+                                                key_step,
+                                                &mut Some(decode),
+                                            )?;
                                             col.push(sk);
-                                            drop(decode);
                                         }
                                         _ => {
                                             let sk = SortKey::new(ctx.value(id));

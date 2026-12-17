@@ -4,6 +4,17 @@
 
 ### Pre-Wave D delivery checks
 
+#### Complete the workflows
+
+Step 3 covers the [museum workflows](docs/examples/museum/README.md) for
+curating an identity change, tracking query results, replaying a corrected
+claim and restoring a collection. Item 971 completed the reasoning checks
+in `16f7dee53` through `55cfccef0`. OWL RL materialization and query sessions
+run the same DL-safe SWRL rules. A late equality can connect a property
+chain through an inverse role and expose a positive-length cycle. The tests
+also cover named aliases of blank nodes, literal value equality, exact result
+terms and work limits.
+
 #### Shared resource admission, storage and compaction
 
 - Point reads remain sparse across scans and repeated cache evictions with checked
@@ -78,9 +89,11 @@
 - ShEx guards check reverse dependency offsets and two-state reader limits
   (`9483d06bd`), and incremental validation checks simultaneous selector and inverse
   path edits against full validation (`56682ff10`).
-- Single-cycle closure inputs recognize one directed cycle before allocating
-  component scratch (`019b66b63`). Quiet-`forge` latency confirmation remains open
-  under [roadmap item 1753](docs/ROADMAP-DETAILS.md#test-the-limits).
+- Item 1753 reverted the single-cycle shortcut from `019b66b63` in `200107e5d`.
+  The [quiet forge comparison](docs/benchmarks/reasoning/RESULTS.md#directed-closure)
+  found matching answers and a 2.6% slowdown on the 1,024-vertex cycle.
+  Item 1753 remains open to verify the separate report that `d359588bd`
+  took 9.3% longer than `0a5ce3938` on one large cycle.
 
 #### Server runtime, CLI, MCP and deployment
 

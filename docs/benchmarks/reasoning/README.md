@@ -17,6 +17,22 @@ rewriter against Ontop 5.5.0 over H2 on LUBM, NPD and OWL2Bench on quiet `forge`
 [OWL 2 RL reference comparison](RESULTS.md#against-nemo) compares derived closures and
 materialization timings against Nemo 0.10.1.
 
+## Directed closure
+
+The [directed closure comparison](RESULTS.md#directed-closure) times derivation
+of one transitive property in an in-memory store. A chain of consecutive vertices
+forms the input. The cycle adds a return edge, the chord adds a further edge
+from vertex 0 to 3, and the mixed graph closes the first and last quarters of
+the chain separately. Loading and answer hashing fall outside the timer.
+
+Both release builds used Rust 1.99.1 on `wally` with the same lock file and
+driver. The [source hashes](records/closure-1753/sources.txt) identify both binaries. Quiet `forge` ran each executable
+in a fresh process with one thread, closure operators enabled and a 2 GiB
+reasoning limit. Two warm-up pairs preceded 30 pairs alternating AB and BA.
+The driver checked the derived count and set digest on every invocation.
+Each interval uses the median of the paired time ratios in 10,000 bootstrap
+resamples of the 30 measured pairs with seed 1753.
+
 ## Derived-table cache calibration
 
 Unit-test allocator checks compare live requested heap (plus 16 B per allocation) against

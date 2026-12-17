@@ -13,6 +13,40 @@ query speed, typically using more RAM than QLever and less than Jena and Oxigrap
 caching (`--result-cache-mb`, 256 MiB default shared across datasets, 64 MiB in `small`)
 was off throughout. See [Run environment](#run-environment) for revisions and records.
 
+### External sort memory
+
+The [X19 audit](README.md#external-sort-audit) on `wally` found the same
+readings under both reallocation rules. All sizes are bytes. The two gap
+columns give the largest heap excess over the ledger during and after a
+pull. The ledger stayed below the heap after every pull. Each gap must
+stay within 16 KiB, and the ledger peak must stay within 64 KiB of five
+quarters of the heap peak.
+
+| Case | Account | Batch rows | During | After | Heap peak | Ledger peak |
+|---|---|---:|---:|---:|---:|---:|
+| Full sort | local | 256 | 8,683 | 8,019 | 621,074 | 702,566 |
+| First read | local | 256 | 6,139 | 1,849 | 621,074 | 702,566 |
+| Full sort | local | 4,096 | 6,395 | 5,731 | 579,337 | 759,230 |
+| First read | local | 4,096 | 5,995 | 1,849 | 579,337 | 759,230 |
+| Full sort | granted | 256 | 8,915 | 8,251 | 621,306 | 702,566 |
+| First read | granted | 256 | 6,371 | 2,081 | 621,306 | 702,566 |
+| Full sort | granted | 4,096 | 6,627 | 5,963 | 579,569 | 759,230 |
+| First read | granted | 4,096 | 6,227 | 2,081 | 579,569 | 759,230 |
+| Deep offset | local | 256 | 6,936 | 6,400 | 622,492 | 703,699 |
+| Deep offset | local | 4,096 | 6,280 | 1,800 | 580,431 | 759,907 |
+| Deep offset | granted | 256 | 7,168 | 6,632 | 622,724 | 703,699 |
+| Deep offset | granted | 4,096 | 6,512 | 2,032 | 580,663 | 759,907 |
+| Sparse vocabulary | local | 4,096 | 6,523 | 5,859 | 584,002 | 756,486 |
+| Sparse vocabulary | granted | 4,096 | 6,755 | 6,091 | 584,234 | 756,486 |
+
+On the full sort and deep offset fixtures before the change, the largest
+heap excess during a pull was 87,880 bytes and the largest ledger excess
+afterward was 258,330 bytes. The 4,096-row full sort peaked at 2,008,486
+charged bytes.
+Both the original sorter at `55cfccef0` and the revised sorter returned
+all 4,096 ordered keys in the separate budget sweep at every 16 KiB step
+from 64 through 512 KiB. Both refused the three lower steps.
+
 ### Server memory and index size
 
 Resident sets (`VmRSS` / `VmHWM`) and on-disk index sizes from the synthetic suite (lower

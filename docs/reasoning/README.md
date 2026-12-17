@@ -98,7 +98,8 @@ same rule type. A query reads only rules visible to its caller. The rules join
 the OWL RL program, so a rule can derive an OML forward relation from a named
 relation instance's source and target and another rule can use that relation.
 Inverse properties, transitive properties and property chains participate in
-the same fixpoint.
+the same fixpoint. For example, an equality inferred by a rule can join two
+ends of a property chain and let another rule detect a cycle.
 
 Individual variables bind to IRIs, including a named alias of a blank node.
 The atom `owl:Thing(?x)` matches named individuals with an asserted or derived

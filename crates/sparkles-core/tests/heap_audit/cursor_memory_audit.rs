@@ -371,14 +371,6 @@ fn allowance(name: &str) -> Allowance {
             over: 880 * K,
             peak: 640 * K,
         },
-        // item 1193: the external sort holds its pieces' sorts outside its ledger inside a
-        // pull and charges its merge a formula above what it holds, and its runs are
-        // written under the in-memory sort's charge of item 1187
-        "sort spilled" | "deep offset" => Allowance {
-            under: 100 * K,
-            over: 300 * K,
-            peak: 1300 * K,
-        },
         // X19's growth rule charges a block that the allocator grows in place as a
         // move, its old and new bytes together, and `AUDIT_REALLOC=exact` counts such
         // a block once, at its larger size. The row arena of DISTINCT grows in place
@@ -444,22 +436,32 @@ fn run_under_with_opt(
     spill: Option<Arc<Spill>>,
     optimizations: Option<Optimizations>,
 ) -> Audit {
-    heap::audit(|| {
-        let pool = QueryPool::new(1 << 40);
-        let opts = QueryOptions {
-            no_cache: true,
-            max_memory_bytes: Some(budget),
-            grant: granted.then(|| Arc::new(pool.try_grant(0).unwrap())),
-            spill,
-            optimizations,
-            ..Default::default()
-        };
-        let cursor = CursorOptions {
-            batch_rows: batch,
-            ..Default::default()
-        };
-        select_cursor(s.snapshot(), q, &opts, &cursor).unwrap()
-    })
+    heap::audit(|| audit_cursor(s, q, granted, batch, budget, spill, optimizations))
+}
+
+fn audit_cursor(
+    s: &Store,
+    q: &str,
+    granted: bool,
+    batch: usize,
+    budget: u64,
+    spill: Option<Arc<Spill>>,
+    optimizations: Option<Optimizations>,
+) -> sparkles_core::sparql::QueryCursor {
+    let pool = QueryPool::new(1 << 40);
+    let opts = QueryOptions {
+        no_cache: true,
+        max_memory_bytes: Some(budget),
+        grant: granted.then(|| Arc::new(pool.try_grant(0).unwrap())),
+        spill,
+        optimizations,
+        ..Default::default()
+    };
+    let cursor = CursorOptions {
+        batch_rows: batch,
+        ..Default::default()
+    };
+    select_cursor(s.snapshot(), q, &opts, &cursor).unwrap()
 }
 
 fn print(name: &str, mode: &str, a: &Audit) {
@@ -503,6 +505,19 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
         }
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+fn audit_spill() -> (tempfile::TempDir, Arc<Spill>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = Spill::open(&SpillOptions {
+        dir: tmp.path().to_path_buf(),
+        max_bytes: 1 << 30,
+        query_bytes: 1 << 30,
+        min_free_bytes: 0,
+        encrypted: false,
+    })
+    .unwrap();
+    (tmp, spill)
 }
 
 /// The operators that spill, each under a budget that its state outgrows, so that the
@@ -576,25 +591,79 @@ fn join_store(n: usize) -> Store {
     s
 }
 
-/// Every spilling fixture holds its ledger while it spills, under both accounts and at
-/// both batch sizes.
 #[test]
-fn every_spilling_operator_holds_its_ledger_and_no_more() {
+fn spilled_sort_holds_its_ledger_and_no_more() {
+    audit_spills(true);
+}
+
+/// The first run spans more than 4 KiB per selected key. A mapped vocabulary
+/// therefore builds a block list for prefetch instead of reading ahead.
+#[test]
+fn spilled_sort_admits_sparse_mapped_vocabulary_hints() {
+    use std::fmt::Write;
+
+    let _serial = heap::serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = StoreOptions::default();
+    opts.build.vocab_codec = Some(sparkles_core::builder::VocabCodec::Front);
+    let s = Store::open(dir.path(), opts).unwrap();
+    let mut data = String::new();
+    for i in 0..8192 {
+        let prefix = if i < 1024 { 'a' } else { 'z' };
+        writeln!(data, "<urn:s:{i:04}> <urn:name> \"{prefix}{i:04}\" .").unwrap();
+    }
+    // Unselected terms keep the two ranges more than 16 MiB apart even
+    // after front coding. Each term differs before its long suffix.
+    let padding = "x".repeat(4352);
+    for i in 0..4096 {
+        writeln!(data, "<urn:s:{i:04}> <urn:pad> \"m{i:04}{padding}\" .").unwrap();
+    }
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::NQuads,
+        None,
+    )])
+    .unwrap();
+    assert!(s.snapshot().generation.vocab.disk_bytes() > 16 << 20);
+    let (_tmp, spill) = audit_spill();
+    let q = "SELECT ?s ?n { ?s <urn:name> ?n } ORDER BY DESC(?n)";
+    for granted in [false, true] {
+        let go = || run_under(&s, q, granted, 4096, 2 << 20, Some(spill.clone()));
+        go();
+        go();
+        let a = go();
+        let mode = if granted { "granted" } else { "local" };
+        print("sort sparse", mode, &a);
+        assert_eq!(a.rows, 8192);
+        spilled(&a.plan, "OrderBy").unwrap();
+        assert_eq!(spill.reserved_bytes(), 0);
+        let found = a.check(mode, &Allowance::EXACT);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+}
+
+#[test]
+fn every_other_spilling_operator_holds_its_ledger_and_no_more() {
+    audit_spills(false);
+}
+
+/// Audit the external sort independently of the other spilling operators,
+/// under both accounts and at both batch sizes.
+fn audit_spills(sort: bool) {
     let _serial = heap::serial();
     let s = store(20_000);
-    let joins = join_store(30_000);
-    let tmp = tempfile::tempdir().unwrap();
-    let spill = Spill::open(&SpillOptions {
-        dir: tmp.path().to_path_buf(),
-        max_bytes: 1 << 30,
-        query_bytes: 1 << 30,
-        min_free_bytes: 0,
-        encrypted: false,
-    })
-    .unwrap();
+    let joins = std::cell::OnceCell::new();
+    let (_tmp, spill) = audit_spill();
     let mut found = Vec::new();
     for &(name, q, budget, operator, join) in SPILLED {
-        let s = if join { &joins } else { &s };
+        if (operator == "OrderBy") != sort {
+            continue;
+        }
+        let s = if join {
+            joins.get_or_init(|| join_store(30_000))
+        } else {
+            &s
+        };
         for (granted, mode) in [(false, "local"), (true, "granted")] {
             for batch in [256, 4096] {
                 let go = || run_under(s, q, granted, batch, budget, Some(spill.clone()));
@@ -603,15 +672,80 @@ fn every_spilling_operator_holds_its_ledger_and_no_more() {
                     a = go();
                 }
                 print(name, &format!("{mode}/{batch}"), &a);
-                assert!(a.rows > 0, "{name}: no rows");
+                match name {
+                    "sort spilled" => assert_eq!(a.rows, 20_000),
+                    "deep offset" => assert_eq!(a.rows, 257),
+                    _ => assert!(a.rows > 0, "{name}: no rows"),
+                }
                 if let Err(e) = spilled(&a.plan, operator) {
                     panic!("{name} ({mode}, batch {batch}): {e}");
                 }
                 found.extend(a.check(&format!("{name} ({mode}, batch {batch})"), &allowance(name)));
+                if name == "sort spilled" {
+                    // Stop at the first frame checksum, before decoding merge keys.
+                    // A large merge heap must not hide excessive run-writing credit.
+                    spill.inject_fault(sparkles_core::spill::Fault::Read, 1);
+                    let (runs, error) = heap::audit_result(|| {
+                        audit_cursor(s, q, granted, batch, budget, Some(spill.clone()), None)
+                    });
+                    assert!(matches!(
+                        error,
+                        Some(sparkles_core::Error::Corrupt(msg)) if msg == "spill frame: CRC mismatch"
+                    ));
+                    assert_eq!(spill.reserved_bytes(), 0);
+                    print("sort runs", &format!("{mode}/{batch}"), &runs);
+                    found.extend(runs.check(
+                        &format!("sort runs ({mode}, batch {batch})"),
+                        &Allowance::EXACT,
+                    ));
+                }
             }
         }
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Pin the pre-change budgets of the sorter and check every output key.
+/// The fixture's multiplier is odd, so the 4096 names form a permutation.
+#[test]
+fn spilled_sort_keeps_its_order_and_budget() {
+    let _serial = heap::serial();
+    let s = store(4096);
+    let (_tmp, spill) = audit_spill();
+    let fit = heap::fits(16..513, 16, |kib| {
+        let opts = QueryOptions {
+            no_cache: true,
+            max_memory_bytes: Some(kib << 10),
+            spill: Some(spill.clone()),
+            ..Default::default()
+        };
+        let cursor = CursorOptions {
+            batch_rows: 256,
+            ..Default::default()
+        };
+        let mut c = select_cursor(
+            s.snapshot(),
+            "SELECT ?n { ?s <urn:name> ?n } ORDER BY DESC(?n)",
+            &opts,
+            &cursor,
+        )?;
+        let mut rows = 0;
+        while let Some(batch) = c.next_batch()? {
+            for i in 0..batch.len() {
+                assert_eq!(
+                    batch.term(i, 0)?.unwrap().to_string(),
+                    format!("\"name {:08}\"", 4095 - rows)
+                );
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 4096);
+        spilled(&c.plan_json().unwrap(), "OrderBy").unwrap();
+        Ok(())
+    });
+    assert_eq!(spill.reserved_bytes(), 0);
+    // At 55cfccef0 the sorter fitted every step from 64 KiB.
+    assert_eq!(fit, (64..=512).step_by(16).collect::<Vec<_>>());
 }
 
 /// The plan checks fail a spill counted only on a child, a target whose counter is zero,

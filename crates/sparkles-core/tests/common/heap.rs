@@ -705,7 +705,15 @@ impl Audit {
 /// batch is dropped before the next pull, so the consumer holds nothing. `make` runs
 /// inside the window, so what the cursor allocates for its plan counts.
 pub fn audit(make: impl FnOnce() -> QueryCursor + Send) -> Audit {
+    let (audit, error) = audit_result(make);
+    assert!(error.is_none(), "unexpected cursor error: {error:?}");
+    audit
+}
+
+/// Keep the final reading when an injected error ends a pull.
+pub fn audit_result(make: impl FnOnce() -> QueryCursor + Send) -> (Audit, Option<Error>) {
     pool().install(|| {
+        let mut error = None;
         let window = open();
         let mut c = make();
         let meter = c.memory_meter();
@@ -722,13 +730,17 @@ pub fn audit(make: impl FnOnce() -> QueryCursor + Send) -> Audit {
         {
             let _watch = Watch::new(&meter);
             loop {
-                let ended = match c.next_batch().unwrap() {
-                    Some(b) => {
+                let ended = match c.next_batch() {
+                    Ok(Some(b)) => {
                         a.rows += b.len();
                         a.batches += 1;
                         false
                     }
-                    None => true,
+                    Ok(None) => true,
+                    Err(e) => {
+                        error = Some(e);
+                        true
+                    }
                 };
                 let heap = live() as i64;
                 let admitted = meter.live_bytes() as i64;
@@ -743,7 +755,7 @@ pub fn audit(make: impl FnOnce() -> QueryCursor + Send) -> Audit {
         a.ledger = c.stats().mem_peak_bytes;
         a.plan = c.plan_json().unwrap_or_default();
         drop(meter);
-        a
+        (a, error)
     })
 }
 

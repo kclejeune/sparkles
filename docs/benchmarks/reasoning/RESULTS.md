@@ -272,6 +272,30 @@ The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-15-rl
 [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json) and
 [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 
+## Directed closure
+
+The [single-cycle experiment](README.md#directed-closure) compared `12113680c`
+as A with `019b66b63` as B on quiet `forge`. The time columns give each arm’s
+median over all 32 invocations, including warm-ups. The B/A column and 95%
+interval use only the 30 measured pairs. Counts and digests matched throughout
+the [128-vertex](records/closure-1753/n-128.jsonl) and
+[1,024-vertex](records/closure-1753/n-1024.jsonl) runs.
+
+| Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
+|---:|---|---:|---:|---:|---|
+| 128 | Cycle | 3.529 | 3.748 | 1.0111 | 0.9823–1.0509 |
+| 128 | Chord | 3.472 | 3.600 | 1.0008 | 0.9629–1.0669 |
+| 128 | Chain | 2.240 | 2.274 | 1.0154 | 0.9829–1.0430 |
+| 128 | Mixed | 2.451 | 2.478 | 0.9885 | 0.9741–1.0373 |
+| 1,024 | Cycle | 89.590 | 91.530 | 1.0261 | 1.0023–1.0456 |
+| 1,024 | Chord | 90.259 | 91.338 | 1.0111 | 1.0002–1.0258 |
+| 1,024 | Chain | 46.559 | 45.400 | 0.9733 | 0.9524–0.9884 |
+| 1,024 | Mixed | 51.377 | 51.233 | 1.0001 | 0.9790–1.0293 |
+
+The shortcut slowed its target cycle by 2.6% at 1,024 vertices. Finding one
+component takes little work compared with emitting 1,047,552 derived facts.
+The larger chain ran faster, but the shortcut applies only to cycles.
+
 ## Derived-table cache calibration
 
 Allocator calibration confirms the cache estimate equals live requested heap plus 16 B per

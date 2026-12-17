@@ -9601,6 +9601,52 @@ fn topk_candidates(
     Ok(Some((selected, charge)))
 }
 
+/// Admit the column numbers, sorted IDs and block hints only until prefetch returns.
+fn prefetch_order_keys(ctx: &Ctx, t: &Table, keys: &[(Expr, bool)]) -> Result<()> {
+    use super::charged::Charged;
+
+    let mut cols = Charged::<Vec<usize>, _>::empty(ctx.charge(0)?)?;
+    for (expr, _) in keys {
+        if let Expr::Var(v) = expr
+            && let Some(c) = t.col_of(*v)
+        {
+            cols.push(c)?;
+        }
+    }
+    cols.sort_dedup();
+    let values = || {
+        cols.iter()
+            .flat_map(|&c| &t.cols[c])
+            .filter(|id| id.tag() == crate::id::Tag::Vocab)
+            .map(|id| id.payload())
+    };
+    let vocab = &ctx.snap.generation.vocab;
+    if !vocab.has_unhinted_value_pages(values()) {
+        return Ok(());
+    }
+    let mut ids = Charged::<Vec<u64>, _>::empty(ctx.charge(0)?)?;
+    ids.reserve(values().count())?;
+    for id in values() {
+        ids.push(id)?;
+    }
+    ids.sort_dedup();
+    let blocks = ctx.charge(0)?;
+    vocab.prefetch_value_pages_checked(&ids, |bytes| blocks.resize(bytes as u64))
+}
+
+// Small sorts do not use decode_for’s bulk value columns. A hint that
+// does not fit must leave room for the actual sort.
+fn hint_order_keys(ctx: &Ctx, t: &Table, keys: &[(Expr, bool)]) -> Result<()> {
+    if (256..4096).contains(&t.len())
+        && crate::index::io_hints()
+        && let Err(error) = prefetch_order_keys(ctx, t, keys)
+        && !super::ctx::is_memory_refusal(&error)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// ORDER BY (with an optional LIMIT); also returns how many rows the numeric top-k
 /// prefilter kept, if it ran.
 fn order_by(
@@ -9610,28 +9656,7 @@ fn order_by(
     limit: Option<usize>,
     report: &mut ExprReport,
 ) -> Result<(Table, Option<String>)> {
-    // Small sorts do not use decode_for's bulk value columns. Their dictionary
-    // keys can still span hundreds of cold pages (e.g. country populations).
-    if (256..4096).contains(&t.len()) && crate::index::io_hints() {
-        let mut cols: Vec<usize> = keys
-            .iter()
-            .filter_map(|(e, _)| match e {
-                Expr::Var(v) => t.col_of(*v),
-                _ => None,
-            })
-            .collect();
-        cols.sort_unstable();
-        cols.dedup();
-        let mut ids: Vec<u64> = cols
-            .into_iter()
-            .flat_map(|c| t.cols[c].iter())
-            .filter(|id| id.tag() == crate::id::Tag::Vocab)
-            .map(|id| id.payload())
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ctx.snap.generation.vocab.prefetch_values(&ids);
-    }
+    hint_order_keys(ctx, &t, keys)?;
     let mut notes = Vec::new();
     let mut candidate_charge = None;
     if let Some(k) = limit
@@ -10738,12 +10763,39 @@ fn key_column(
     })
 }
 
+/// A run has no LIMIT or top-k prefilter. Its caller can retry a smaller
+/// piece if the sort cannot admit positions after decoding the keys.
+pub(super) fn sort_run(
+    ctx: &Ctx,
+    node: &Node,
+    table: Table,
+    report: &mut ExprReport,
+) -> Result<Table> {
+    if let Kind::OrderBy { keys, limit: None } = &node.kind {
+        hint_order_keys(ctx, &table, keys)?;
+        sort_rows(ctx, table, keys, None, report, true)
+    } else {
+        apply_blocking(ctx, node, table, report)
+    }
+}
+
 fn order_by_rows(
     ctx: &Ctx,
     t: Table,
     keys: &[(Expr, bool)],
     limit: Option<usize>,
     report: &mut ExprReport,
+) -> Result<Table> {
+    sort_rows(ctx, t, keys, limit, report, false)
+}
+
+fn sort_rows(
+    ctx: &Ctx,
+    t: Table,
+    keys: &[(Expr, bool)],
+    limit: Option<usize>,
+    report: &mut ExprReport,
+    run: bool,
 ) -> Result<Table> {
     // Fast path for a single inline variable key (full sort on large tables): sort
     // directly on homogeneous inline IDs via 8-bit LSD radix sort without decoding
@@ -10817,13 +10869,25 @@ fn order_by_rows(
         ctx.check_output(idx.len(), t.width())?;
         return Ok(t.take_rows(&idx));
     }
-    // the sort's positions and the sorted copy of the table
-    let _sort_charge = ctx.charge(
+    // A spill run already holds its input on the cursor ledger. The position
+    // vector overlaps comparison scratch or the reordered copy, never both.
+    // Radix sort admits its additional buffers separately.
+    let scratch = if run {
+        (t.len() as u64)
+            .saturating_mul(size_of::<usize>() as u64)
+            .saturating_add(t.mem_bytes())
+            .saturating_add(t.width() as u64 * 40)
+    } else {
         (t.len() as u64)
             .saturating_mul(24)
             .saturating_add(t.mem_bytes().saturating_mul(2))
-            .saturating_add(keys.len() as u64 * 128 + 1024),
-    )?;
+    };
+    let metadata = keys.len() as u64 * 128 + 1024;
+    let sort_charge = ctx.charge(if run {
+        metadata
+    } else {
+        metadata.saturating_add(scratch)
+    })?;
     let mut cached = Vec::with_capacity(keys.len());
     for (e, _) in keys {
         cached.push(key_per_value(ctx, &t, e, report)?);
@@ -10851,6 +10915,10 @@ fn order_by_rows(
         })
         .collect::<Result<_>>()?;
     ctx.check()?;
+    if run {
+        // The distinct decoder's scratch has now dropped.
+        sort_charge.resize(metadata.saturating_add(scratch))?;
+    }
     // The rows compare as the heap's SortKey compares them, but classifying the values
     // for each comparison measured about 2% slower on a 102,000-row string sort, so
     // the full sort calls order_cmp directly. A cursor heap that kept every row sorts
