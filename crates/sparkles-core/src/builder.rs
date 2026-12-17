@@ -475,23 +475,38 @@ pub(crate) fn staged_load_bytes() -> usize {
     BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(768))
 }
 
-/// All parsers write into one private generation. Count even bytes still
-/// buffered in their writers. No parse file is removed before the merge.
-#[derive(Default)]
-struct ParseDisk(Option<Mutex<(crate::disk::Reservation, u64)>>);
+/// All parsers share one generation estimate. Count compressed batches
+/// (including buffered bytes) and the live blank-node spill files together.
+#[derive(Clone, Default)]
+struct ParseDisk(Option<Arc<Mutex<ParseSpace>>>);
+
+struct ParseSpace {
+    volume: crate::disk::Reservation,
+    estimate: u64,
+    scratch: u64,
+}
 
 impl ParseDisk {
     fn admit(&self, bytes: u64) -> Result<()> {
         if let Some(state) = &self.0 {
             let mut state = state.lock();
             let next = state
-                .1
+                .scratch
                 .checked_add(bytes)
                 .ok_or_else(|| Error::StorageFull("bulk scratch size overflow".into()))?;
-            state.0.grow_build(next)?;
-            state.1 = next;
+            state.volume.grow_build(next)?;
+            state.scratch = next;
         }
         Ok(())
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Some(state) = &self.0 {
+            let mut state = state.lock();
+            state.scratch -= bytes;
+            let peak = state.estimate.max(state.scratch);
+            state.volume.shrink_build(peak);
+        }
     }
 }
 
@@ -575,13 +590,19 @@ impl Builder {
     /// The estimate already includes parse scratch. Extend it only when the
     /// actual encoded output or the final input count requires more space.
     pub(crate) fn with_volume(mut self, reservation: crate::disk::Reservation) -> Self {
-        self.parse_disk = ParseDisk(Some(Mutex::new((reservation, 0))));
+        self.parse_disk = ParseDisk(Some(Arc::new(Mutex::new(ParseSpace {
+            estimate: reservation.bytes(),
+            volume: reservation,
+            scratch: 0,
+        }))));
         self
     }
 
     pub(crate) fn grow_volume(&mut self, peak: u64) -> Result<()> {
-        if let Some(state) = &mut self.parse_disk.0 {
-            state.get_mut().0.grow_build(peak)?;
+        if let Some(state) = &self.parse_disk.0 {
+            let mut state = state.lock();
+            state.volume.grow_build(peak)?;
+            state.estimate = state.estimate.max(peak);
         }
         Ok(())
     }
@@ -750,6 +771,7 @@ impl Builder {
         let scope = Arc::new(LabelScope::new(
             self.tmp.path(),
             self.memory.share(512) / documents,
+            self.parse_disk.clone(),
         ));
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         match lines::parse(src, self.memory, documents, || TrackedSink {
@@ -787,7 +809,11 @@ impl Builder {
     }
 
     pub fn new_scope(&self) -> Arc<LabelScope> {
-        Arc::new(LabelScope::new(self.tmp.path(), self.memory.share(512)))
+        Arc::new(LabelScope::new(
+            self.tmp.path(),
+            self.memory.share(512),
+            self.parse_disk.clone(),
+        ))
     }
 
     pub fn encoder(&self, scope: Arc<LabelScope>) -> Encoder<'_> {

@@ -53,7 +53,7 @@ impl<W: std::io::Write> std::io::Write for GuardedFile<W> {
             return Err(std::io::Error::other("cancelled"));
         }
         self.window
-            .admit(&self.dir, self.reserve, buf.len())
+            .admit_buffered(&self.dir, self.reserve, buf.len(), &mut self.inner)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.inner.write(buf)
     }

@@ -163,7 +163,7 @@ struct Reserve<W> {
 impl<W: Write> Write for Reserve<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.window
-            .admit(&self.dir, self.reserve, buf.len())
+            .admit_buffered(&self.dir, self.reserve, buf.len(), &mut self.inner)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.inner.write(buf)
     }

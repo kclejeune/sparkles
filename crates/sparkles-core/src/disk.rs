@@ -2,7 +2,7 @@
 //! ([`StoreOptions::min_free_disk_bytes`](crate::store::StoreOptions::min_free_disk_bytes)).
 
 mod volume;
-pub use volume::Reservation;
+pub use volume::{DISK_CHECK_EVERY, DiskWindow, Reservation};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

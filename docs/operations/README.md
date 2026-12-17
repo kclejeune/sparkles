@@ -63,13 +63,15 @@ storage writers share reservations by filesystem. A new reservation must leave
 room for outstanding writes and the highest active free-space reserve, including
 when the new writer has no floor of its own. Uploads, tabular conversions and
 N-Quads backups reserve 64 MiB at a time or enough for a larger single write.
-Restore downloads release credit as blobs land.
+Buffered writers flush before renewing a reservation. Restore downloads
+release credit as blobs land.
 
-Bulk loads reserve space for compressed batches before writing them, including
-on temporary storage for in-memory datasets. When space is tight, the check
-subtracts generation output already on disk from the estimated peak. Separate
-processes and unrelated filesystem users can still consume space. Dataset
-quotas and per-query spill limits apply independently.
+Bulk loads reserve space for compressed batches and blank-node spills before
+writing them, including on temporary storage for in-memory datasets. When
+space is tight, the check subtracts generation output already on disk from
+the estimated peak. For anonymous spill files it counts only allocated blocks.
+Separate processes and unrelated filesystem users can still consume space.
+Dataset quotas and per-query spill limits apply independently.
 
 Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
 through `DatasetOptions::pool`. The retained allowance covers cache entries and

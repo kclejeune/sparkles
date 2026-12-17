@@ -352,7 +352,7 @@ async fn spool_files(
         let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(io)?);
         while let Some(chunk) = field.chunk().await.map_err(mp_err)? {
             budget.read(chunk.len())?;
-            budget.disk(dir, chunk.len())?;
+            budget.disk_buffered(dir, chunk.len(), &mut out)?;
             std::io::Write::write_all(&mut out, &chunk).map_err(io)?;
         }
         std::io::Write::flush(&mut out).map_err(io)?;

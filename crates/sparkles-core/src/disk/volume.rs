@@ -5,7 +5,7 @@ use super::free_bytes;
 use crate::{Error, Result};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -30,11 +30,43 @@ fn volume(path: &Path) -> Result<Volume> {
 }
 
 #[derive(Debug, Default)]
+struct Build {
+    peak: u64,
+    // These files have no directory entry. Weak handles let a pressure
+    // check see allocated blocks without keeping any spill alive.
+    spills: Vec<Weak<std::fs::File>>,
+}
+
+// set_len creates a sparse bucket table. Only blocks already charged by
+// statvfs can offset the promise. The fake disk counts named files only.
+fn spill_occupied(_dir: &Path, file: &std::fs::File) -> u64 {
+    #[cfg(test)]
+    if super::fake::disk(_dir).is_some() {
+        return 0;
+    }
+    use std::os::unix::fs::MetadataExt;
+    file.metadata()
+        .map_or(0, |m| m.len().min(m.blocks().saturating_mul(512)))
+}
+
+impl Build {
+    fn occupied(&self, path: &Path) -> u64 {
+        self.spills
+            .iter()
+            .filter_map(Weak::upgrade)
+            .fold(crate::store::dir_size(path), |used, file| {
+                used.saturating_add(spill_occupied(path, &file))
+            })
+            .min(self.peak)
+    }
+}
+
+#[derive(Debug, Default)]
 struct Ledger {
     promised: u64,
     // A build owns a fresh output directory. Its temporary files can be
     // removed or rewritten, so cumulative writes do not measure occupancy.
-    builds: HashMap<std::path::PathBuf, u64>,
+    builds: HashMap<PathBuf, Build>,
     floors: BTreeMap<u64, usize>,
 }
 
@@ -55,8 +87,8 @@ impl Ledger {
                 .and_then(|n| n.checked_sub(others))
                 .is_none_or(|n| n < bytes)
         {
-            for (path, peak) in &self.builds {
-                others = others.saturating_sub(crate::store::dir_size(path).min(*peak));
+            for (path, build) in &self.builds {
+                others = others.saturating_sub(build.occupied(path));
             }
             free = free.min(free_bytes(dir)?);
         }
@@ -83,7 +115,7 @@ pub struct Reservation {
     ledger: Arc<Mutex<Ledger>>,
     floor: u64,
     bytes: u64,
-    build: Option<std::path::PathBuf>,
+    build: Option<PathBuf>,
 }
 
 impl Reservation {
@@ -118,7 +150,13 @@ impl Reservation {
 
     /// Track the peak of a generation built in a private output directory.
     pub(crate) fn building(mut self, dir: &Path) -> Self {
-        self.ledger.lock().builds.insert(dir.to_owned(), self.bytes);
+        self.ledger.lock().builds.insert(
+            dir.to_owned(),
+            Build {
+                peak: self.bytes,
+                ..Default::default()
+            },
+        );
         self.build = Some(dir.to_owned());
         self
     }
@@ -135,14 +173,41 @@ impl Reservation {
             .ok_or_else(|| Error::StorageFull("generation size overflow".into()))?;
         // A stream may already have produced scratch against the new
         // estimate. Credit that output in the same check as the increase.
-        held.builds.insert(dir.clone(), peak);
+        held.builds.get_mut(dir).unwrap().peak = peak;
         if let Err(e) = held.check(dir, self.floor, proposed, 0) {
-            held.builds.insert(dir.clone(), self.bytes);
+            held.builds.get_mut(dir).unwrap().peak = self.bytes;
             return Err(e);
         }
         held.promised = proposed;
         self.bytes = peak;
         Ok(())
+    }
+
+    /// A standalone encoder has no generation estimate to grow.
+    pub(crate) fn resize_spill(
+        &mut self,
+        dir: &Path,
+        file: &std::fs::File,
+        end: u64,
+    ) -> Result<()> {
+        self.resize(dir, end.saturating_sub(spill_occupied(dir, file)))
+    }
+
+    pub(crate) fn track_spill(&self, file: &Arc<std::fs::File>) {
+        let mut held = self.ledger.lock();
+        let build = held.builds.get_mut(self.build.as_ref().unwrap()).unwrap();
+        build.spills.retain(|f| f.strong_count() != 0);
+        build.spills.push(Arc::downgrade(file));
+    }
+
+    pub(crate) fn shrink_build(&mut self, peak: u64) {
+        let mut held = self.ledger.lock();
+        held.builds
+            .get_mut(self.build.as_ref().unwrap())
+            .unwrap()
+            .peak = peak;
+        held.promised -= self.bytes - peak;
+        self.bytes = peak;
     }
 
     /// Release the part of a reservation now visible on disk.
@@ -189,9 +254,86 @@ impl Drop for Reservation {
     }
 }
 
+/// Minimum reservation for a streamed write.
+pub const DISK_CHECK_EVERY: u64 = 64 << 20;
+
+/// A streamed writer's outstanding promise on its current volume. Even a
+/// writer with no free-space floor must honor other writers' promises.
+#[derive(Default)]
+pub struct DiskWindow {
+    held: Option<(PathBuf, u64, Reservation)>,
+    remaining: u64,
+}
+
+impl DiskWindow {
+    /// Cover the next unbuffered write or preflight a new stream.
+    pub fn admit(&mut self, dir: &Path, floor: Option<u64>, bytes: usize) -> Result<()> {
+        self.admit_buffered(dir, floor, bytes, &mut std::io::sink())
+    }
+
+    /// The previous window still owns any bytes in the writer's buffer.
+    /// Flush before releasing its reservation or measuring available space.
+    pub fn admit_buffered(
+        &mut self,
+        dir: &Path,
+        floor: Option<u64>,
+        bytes: usize,
+        writer: &mut impl std::io::Write,
+    ) -> Result<()> {
+        let floor = floor.unwrap_or(0);
+        let bytes = bytes as u64;
+        if self.remaining < bytes
+            || !self
+                .held
+                .as_ref()
+                .is_some_and(|(path, reserve, _)| path == dir && *reserve == floor)
+        {
+            if self.held.is_some() {
+                writer.flush()?;
+                self.held = None;
+            }
+            let window = DISK_CHECK_EVERY.max(bytes);
+            let lease = Reservation::new(dir, floor, window)?;
+            self.held = Some((dir.to_owned(), floor, lease));
+            self.remaining = window;
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_window_flushes_before_admitting_the_next_window() {
+        use std::io::{BufWriter, Seek, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let size = DISK_CHECK_EVERY;
+        let _disk = super::super::fake::install(root, 2 * size + 4095);
+        let sibling = Reservation::new(root, 0, 4096).unwrap();
+        let mut window = DiskWindow::default();
+        let mut file = std::fs::File::create(root.join("out")).unwrap();
+        // Leave the last eight bytes of the first window in the buffer.
+        window.admit(root, None, (size - 8) as usize).unwrap();
+        file.set_len(size - 8).unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        let mut out = BufWriter::new(file);
+        window.admit_buffered(root, None, 8, &mut out).unwrap();
+        out.write_all(&[0; 8]).unwrap();
+        assert_eq!(out.buffer().len(), 8);
+        // Without the flush the new window appears to fit by seven bytes.
+        assert!(matches!(
+            window.admit_buffered(root, None, 1, &mut out),
+            Err(Error::StorageFull(_))
+        ));
+        assert!(out.buffer().is_empty());
+        assert_eq!(out.get_ref().metadata().unwrap().len(), size);
+        drop(sibling);
+        window.admit_buffered(root, None, 1, &mut out).unwrap();
+    }
 
     #[test]
     fn streaming_build_credits_output_when_the_row_count_becomes_known() {

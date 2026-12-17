@@ -187,43 +187,7 @@ limited_body!(
     "--max-admin-body-mb"
 );
 
-/// How often, in bytes written, a spooled body re-checks the free disk space.
-pub const DISK_CHECK_EVERY: u64 = 64 << 20;
-
-/// A streamed writer's outstanding promise on its current volume. Even a
-/// writer with no free-space floor must honor other writers' promises.
-#[derive(Default)]
-pub struct DiskWindow {
-    held: Option<(std::path::PathBuf, u64, sparkles::disk::Reservation)>,
-    remaining: u64,
-}
-
-impl DiskWindow {
-    /// Cover the next write before passing any bytes to a buffered writer.
-    pub fn admit(
-        &mut self,
-        dir: &std::path::Path,
-        floor: Option<u64>,
-        bytes: usize,
-    ) -> sparkles::Result<()> {
-        let floor = floor.unwrap_or(0);
-        let bytes = bytes as u64;
-        if self.remaining < bytes
-            || !self
-                .held
-                .as_ref()
-                .is_some_and(|(path, reserve, _)| path == dir && *reserve == floor)
-        {
-            self.held = None;
-            let window = DISK_CHECK_EVERY.max(bytes);
-            let lease = sparkles::disk::Reservation::new(dir, floor, window)?;
-            self.held = Some((dir.to_owned(), floor, lease));
-            self.remaining = window;
-        }
-        self.remaining -= bytes;
-        Ok(())
-    }
-}
+pub use sparkles::disk::{DISK_CHECK_EVERY, DiskWindow};
 
 /// The ceilings of a streamed request body (Graph Store writes, uploads): its size
 /// after decoding (`--max-upload-mb`), and the free space its temporary files leave on
@@ -262,10 +226,31 @@ impl BodyBudget {
 
     /// Reserve space for the next write or return 507 before spooling.
     pub fn disk(&mut self, dir: &std::path::Path, n: usize) -> ApiResult<()> {
-        self.window.admit(dir, self.reserve, n).map_err(|e| err(
+        self.window.admit(dir, self.reserve, n).map_err(spool_error)
+    }
+
+    /// Flush pending multipart data under its original disk reservation.
+    pub fn disk_buffered(
+        &mut self,
+        dir: &std::path::Path,
+        n: usize,
+        out: &mut impl std::io::Write,
+    ) -> ApiResult<()> {
+        self.window
+            .admit_buffered(dir, self.reserve, n, out)
+            .map_err(spool_error)
+    }
+}
+
+fn spool_error(e: sparkles::Error) -> ApiError {
+    match e {
+        sparkles::Error::StorageFull(_) => err(
             StatusCode::INSUFFICIENT_STORAGE,
-            format!("not enough free disk space to receive the request body (--min-free-disk-mb): {e}"),
-        ))
+            format!(
+                "not enough free disk space to receive the request body (--min-free-disk-mb): {e}"
+            ),
+        ),
+        _ => e.into(),
     }
 }
 

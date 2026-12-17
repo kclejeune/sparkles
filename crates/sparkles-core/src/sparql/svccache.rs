@@ -581,6 +581,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 thread_local! {
     static BETWEEN_TIERS: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_DISK_KEEP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_DISK_PUT: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -753,29 +755,31 @@ impl ServiceCache {
             let used = held.as_ref().map_or(0, |l| l.bytes());
             retained.resize(&mut held, used.saturating_add(n))
         };
-        self.lookup(key, &admit, |entry| {
-            if entry.range(want) == Some(0..entry.rows.rows.len())
-                && let Some(lease) = entry.lease.get()
-            {
-                return Ok(Some(Arc::new(CachedRows {
-                    inner: entry.rows.clone(),
-                    _lease: Some(lease.clone()),
-                })));
+        let (inner, shared) = self
+            .lookup(key, &admit, |entry| {
+                if entry.range(want) == Some(0..entry.rows.rows.len())
+                    && let Some(lease) = entry.lease.get()
+                {
+                    return Ok(Some((entry.rows.clone(), Some(lease.clone()))));
+                }
+                Ok(entry.serve_admitted(want, &admit)?.map(|rows| (rows, None)))
+            })
+            .ok()??;
+        // A disk lookup still owns the entire decoded entry while waiting
+        // for keep_gate. Only now has keep charged it or dropped it.
+        let lease = match shared {
+            Some(lease) => Some(lease),
+            None if retained.bound() => {
+                let mut held = scratch.into_inner();
+                retained.resize(&mut held, inner.retained_bytes()).ok()?;
+                held.map(Arc::new)
             }
-            let Some(inner) = entry.serve_admitted(want, &admit)? else {
-                return Ok(None);
-            };
-            let mut held = scratch.take();
-            if retained.bound() {
-                retained.resize(&mut held, inner.retained_bytes())?;
-            }
-            Ok(Some(Arc::new(CachedRows {
-                inner,
-                _lease: held.map(Arc::new),
-            })))
-        })
-        .ok()
-        .flatten()
+            None => None,
+        };
+        Some(Arc::new(CachedRows {
+            inner,
+            _lease: lease,
+        }))
     }
 
     /// [`ServiceCache::get`] admits disk reads, decoded rows and partial copies
@@ -806,6 +810,10 @@ impl ServiceCache {
             && let Some(e) = disk.get(key, self.ttl(), admit)?
         {
             r = serve(&e)?;
+            #[cfg(test)]
+            if let Some(f) = BEFORE_DISK_KEEP.with(|hook| hook.take()) {
+                f();
+            }
             let e = Arc::new(e);
             let _gate = self
                 .store
@@ -1212,6 +1220,55 @@ mod tests {
                 "{shards} shards dropped the entry"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_partial_disk_hits_keep_the_full_decode_charged() {
+        use super::super::svcdisk::DiskTier;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(ServiceCache::new(0));
+        cache.set_disk(Some(Arc::new(
+            DiskTier::open(dir.path().join("svc"), 1 << 20).unwrap(),
+        )));
+        let key = key("a", "http://e/sparql", "?s ?p ?o .", &[]);
+        cache.put(key.clone(), parts("a"), Slice::ALL, rows(256));
+        let want = Slice {
+            offset: 1,
+            limit: Some(1),
+        };
+        // Measure one file read, its full decoded entry and a one-row copy.
+        let peak = std::cell::Cell::new(0);
+        assert!(
+            cache
+                .get_admitted(&key, want, &|n| {
+                    peak.set(peak.get() + n);
+                    Ok(())
+                })
+                .unwrap()
+                .is_some()
+        );
+        let peak = peak.get();
+        let pool =
+            super::super::pool::QueryPool::with_retained_capacity(1024, peak + peak / 4).unwrap();
+        cache.store.retained.bind(&pool);
+        let other = cache.clone();
+        let other_key = key.clone();
+        let observed = pool.clone();
+        BEFORE_DISK_KEEP.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                // The first reader holds its slice and the full entry. The
+                // second would fit if only the slice were still charged.
+                assert_eq!(observed.domain_stats().retained_reserved, peak);
+                let second = std::thread::spawn(move || other.get(&other_key, want));
+                assert!(second.join().unwrap().is_none());
+            })));
+        });
+        let hit = cache.get(&key, want).unwrap();
+        assert!(BEFORE_DISK_KEEP.with(|hook| hook.take().is_none()));
+        assert_eq!(pool.domain_stats().retained_reserved, hit.retained_bytes());
+        assert!(cache.get(&key, want).is_some());
+        drop(hit);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]
