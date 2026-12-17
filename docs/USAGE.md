@@ -6401,6 +6401,54 @@ opts.rdfs = None;                                  // and without RDFS on read
 ds.query_with(q, &opts)?;
 ```
 
+### Prepared queries and pinned reads
+
+`Dataset::read_snapshot` pins the current state. `read_at` resolves a historical
+selector once. A `ReadSnapshot` keeps reading that state across writes, compaction,
+branch renames and reuse of the old branch name.
+
+```rust
+use sparkles::{QueryRequest, oxrdf::{NamedNode, Variable}};
+
+let read = ds.read_snapshot();
+let query = ds.prepare("SELECT ?value WHERE { ?item <urn:p> ?value }")?;
+let request = QueryRequest::new(&ds)
+    .bind(Variable::new("item")?, NamedNode::new("urn:a")?);
+let answer = query.query(&read, &request)?;
+assert_eq!(answer.variables(), query.metadata().variables);
+```
+
+A `PreparedQuery` owns the parsed query. Each execution takes a snapshot and a fresh
+request with its own graph access, extensions, budgets, cancellation and deadline.
+`PreparedQuery::parse` also accepts a base IRI and prefixes. The last binding of a
+variable wins. `bind_list` preserves duplicate values. Lists and graph bindings that
+require a VALUES clause reparse with the original base and prefixes. Unknown parameters
+return an error. Unbound columns keep their positions and contain `None`.
+`execute` accepts cursor options and an execution mode for streaming results.
+
+### Search, reports and progress
+
+`ReadSnapshot::search_text`, `search_vector` and `search_hybrid` return hits with the
+commit they read. A `VectorSearch` accepts coordinates, an entity IRI or text for a
+configured embedding provider. `HybridSearch` sets separate text and vector candidate
+limits and a final limit. A hit has a rank for each list it appeared in. Text and
+hybrid search require the text feature and a suitable index.
+
+`graph_report`, `facets_report` and `explain` return typed reports on the same snapshot.
+A graph or facet request may omit its selector or specify the pinned commit. With the
+ontology feature, `ontology_report` returns the summary and warnings for that state.
+
+The vector handle's `prepare_put` and the text and spatial handles' `prepare_enable`
+return an `IndexWork`. Calling `run` applies the configuration. The vector build runs
+in the background. `wait_with` observes an index under a `task::Control` and reports
+progress. Its `Observation` distinguishes readiness, failure, disappearance,
+cancellation and timeout. It retains the last status seen, if any.
+
+`Dataset::compaction_work` returns the work and a separate observer. The caller
+chooses where to run the work. The observer exposes the latest phase through
+`status`. Cancelling a `wait` or reaching its deadline leaves the work running.
+`CompactionObserver::cancel` requests cancellation of the work itself.
+
 ### Incremental query execution
 
 Rust callers can open a cursor and consume one owned batch at a time:
@@ -6420,11 +6468,24 @@ let stats = cursor.stats();
 The cursor reads from its own snapshot, so later writes and compactions do not change
 the answer. A batch can still resolve its terms after the cursor is closed. Batches
 that the application keeps count against the query's memory budget, so drop them once
-they are processed. Terms copied out of a batch are ordinary application memory.
+they are processed. An owned term keeps its query credit. An application that clones
+the underlying RDF value pays for its own copy.
 `close()` stops the query, and dropping the cursor closes it. A failed pull returns the
 error once. Later pulls return no batch, and the cursor's status and stats still show
 the failure. `collect()` reads a fresh cursor into memory and refuses a cursor that has
 already returned batches.
+
+`BoundedCursor::select` and `BoundedCursor::graph` take over the remaining batches.
+`CursorLimits` bounds the number and estimated bytes of live exports. Each projected
+slot counts, including repeated terms. `detach_term` copies a single term and
+`detach_bytes` copies an encoded buffer under the same limits. Each detached item holds its query memory credit until its last
+clone drops. Keeping it after `close` retains neither the snapshot nor the batch.
+
+`pull` returns `Item`, `Full` or `End`. After `Full`, dropping earlier items frees
+space to retry the same row. `collect_page` stops at either limit or the end of the
+stream. An empty page with an open cursor means earlier items still hold credit.
+An oversized row or a read error closes the cursor and returns an error for the
+whole page. Use `pull` to keep a successful prefix when a later row fails.
 
 `select_cursor_with(query, &QueryOptions, &CursorOptions)` sets the budgets, the batch
 size and the fallback policy. By default a batch aims for 4,096 rows and 1 MiB of IDs.
@@ -7874,6 +7935,20 @@ return an error for another. Results are parsed as they arrive, and dropping a s
 closes the connection, which cancels the query on the server. Every result carries
 `meta()`, with the commit it read (`Sparkles-Commit`), the state of an `at` read, the
 entity tag and the rate-limit fields.
+
+Both the async and blocking clients offer `bounded(CursorLimits)` on solutions,
+triples and quads. The resulting cursor supports `pull`, `collect_page`, `retained`
+and `close`. The same live export limits and retry rules apply as for embedded
+cursors. The byte estimate excludes transport and parser buffers and one parsed
+candidate waiting for credit. Closing releases the response immediately. Detached
+items keep only their data and shared credit until their last clone drops.
+
+`Dataset::index_status` reads a text, spatial or named vector index.
+`Dataset::compact` starts a compaction and returns its task. `wait_for_index`
+and `Client::wait_for_task_with` report each observation to a callback. The
+`WaitOptions` deadline and cancellation token cover requests and polling intervals.
+A timeout, cancellation or disappearance preserves the last known status and
+leaves the underlying job alone.
 
 An update returns a `Receipt` with the commit it produced, the commit's counts and the
 server's whole JSON answer. `UpdateOptions` sets a commit message, a dry run,
