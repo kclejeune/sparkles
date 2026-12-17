@@ -1628,13 +1628,15 @@ fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
 /// The individuals of the stored facts, each once, as `x`: the subjects and the objects
 /// other than literals of the triples whose property is outside the RDF, RDFS and OWL
 /// vocabularies, and the members of the classes outside them, of `owl:Thing` and of
-/// `owl:NamedIndividual`. `fresh` names the pattern's other variables.
-fn individuals(
-    x: &Variable,
-    graphs: &[NamedNode],
-    mut fresh: impl FnMut() -> Variable,
-) -> GraphPattern {
-    let (p, o, s, c) = (fresh(), fresh(), fresh(), fresh());
+/// `owl:NamedIndividual`.
+fn individuals(x: &Variable, bgp: &Bgp<'_>, rw: &mut Rewriter<'_>) -> GraphPattern {
+    let graphs = rw.graphs;
+    let (p, o, s, c) = (
+        rw.fresh_var(),
+        rw.fresh_var(),
+        rw.fresh_var(),
+        rw.fresh_var(),
+    );
     let not = |e: Expression| Expression::Not(Box::new(e));
     let var = |v: &Variable| TermPattern::Variable(v.clone());
     let subjects = GraphPattern::Filter {
@@ -1665,20 +1667,36 @@ fn individuals(
             graphs,
         )),
     };
-    let members = GraphPattern::Filter {
-        expr: Expression::Or(
-            Box::new(not(reserved_test(&c))),
-            Box::new(Expression::In(
-                Box::new(Expression::Variable(c.clone())),
-                [OWL_THING, OWL_NAMED_INDIVIDUAL]
-                    .map(|i| Expression::NamedNode(NamedNode::new_unchecked(i)))
-                    .to_vec(),
+    let mut member_test = Expression::Or(
+        Box::new(not(reserved_test(&c))),
+        Box::new(Expression::In(
+            Box::new(Expression::Variable(c.clone())),
+            [OWL_THING, OWL_NAMED_INDIVIDUAL]
+                .map(|i| Expression::NamedNode(NamedNode::new_unchecked(i)))
+                .to_vec(),
+        )),
+    );
+    // Only fixed predicates invoke registered functions. Read the stored
+    // assertions through a variable so type-only individuals still count.
+    let ty = oxrdf::vocab::rdf::TYPE.into();
+    let predicate = if bgp.registered_type() {
+        member_test = Expression::And(
+            Box::new(Expression::SameTerm(
+                Box::new(Expression::Variable(p.clone())),
+                Box::new(Expression::NamedNode(ty)),
             )),
-        ),
+            Box::new(member_test),
+        );
+        NamedNodePattern::Variable(p)
+    } else {
+        NamedNodePattern::NamedNode(ty)
+    };
+    let members = GraphPattern::Filter {
+        expr: member_test,
         inner: Box::new(read_in(
             vec![TriplePattern {
                 subject: var(x),
-                predicate: NamedNodePattern::NamedNode(oxrdf::vocab::rdf::TYPE.into()),
+                predicate,
                 object: var(&c),
             }],
             graphs,
@@ -2099,6 +2117,15 @@ impl Bgp<'_> {
     fn registered_type(&self) -> bool {
         self.extensions
             .is_some_and(|ext| ext.property(oxrdf::vocab::rdf::TYPE.as_str()).is_some())
+    }
+
+    /// Extra predicate tests in generated individual scans.
+    fn member_filter_bytes(&self, scans: usize) -> usize {
+        if scans != 0 && self.registered_type() {
+            scans.saturating_mul(FILTER_BYTES)
+        } else {
+            0
+        }
     }
 
     /// Suppress duplicate proofs before invoking application callbacks. Their
@@ -4428,20 +4455,20 @@ impl Rewriter<'_> {
         };
         for q in &branches {
             (self.stop)()?;
-            let est_bytes = estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
+            let mut est_bytes = estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
                 .saturating_mul(graph_factor);
-            // Only individuals have already expanded their graphs while
-            // the temporary branch is live. Each one reads three patterns.
-            let est_bytes = if graphs.is_empty() {
-                est_bytes
-            } else {
+            // Each individual enumeration reads three patterns and filters
+            // stored type assertions once across the input graphs.
+            if !graphs.is_empty() || bgp.registered_type() {
                 let tops = q
                     .atoms
                     .iter()
                     .filter(|a| matches!(a, Atom::Top(T::Var(_))))
                     .count();
-                est_bytes.saturating_add(self.graph_bytes.saturating_mul(3).saturating_mul(tops))
-            };
+                est_bytes = est_bytes
+                    .saturating_add(self.graph_bytes.saturating_mul(3).saturating_mul(tops))
+                    .saturating_add(bgp.member_filter_bytes(tops));
+            }
             groups_held
                 .try_grow(est_bytes)
                 .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
@@ -4475,7 +4502,7 @@ impl Rewriter<'_> {
                     // other individual atom in a branch
                     Atom::Top(T::Var(v)) => {
                         let x = names[v as usize].clone();
-                        tops.push(individuals(&x, graphs, || self.fresh_var()));
+                        tops.push(individuals(&x, &bgp, self));
                         continue;
                     }
                     Atom::Top(_) => continue,
@@ -4595,7 +4622,9 @@ impl Rewriter<'_> {
         )?;
         let mut wider_ids: Vec<usize> = Vec::new();
         let branch_bytes = |bytes: usize, b: &Rendered| {
-            let bytes = bytes.saturating_add(b.bytes().saturating_mul(graph_factor));
+            let bytes = bytes
+                .saturating_add(b.bytes().saturating_mul(graph_factor))
+                .saturating_add(bgp.member_filter_bytes(b.extra.len()));
             if graphs.is_empty() {
                 return bytes;
             }

@@ -2357,6 +2357,7 @@ fn lower_fconj(
         }
         // VALUES shares one triple per shape. Property functions bypass
         // read_in, and individuals expands into three separate reads.
+        est_bytes = est_bytes.saturating_add(bgp.member_filter_bytes(shapes.tops.len()));
         let top_reads = shapes.tops.len().saturating_mul(3);
         let reads = shapes
             .classes
@@ -2593,7 +2594,7 @@ fn lower_fconj(
             }
             for v in shapes.tops {
                 let x = names[v as usize].clone();
-                slot_alts.push(BgpAlt::Complex(individuals(&x, graphs, || rw.fresh_var())));
+                slot_alts.push(BgpAlt::Complex(individuals(&x, bgp, rw)));
             }
             pf_slots.push(slot_alts);
             continue;
@@ -2691,7 +2692,7 @@ fn lower_fconj(
 
         for v in shapes.tops {
             let x = names[v as usize].clone();
-            alts.push(individuals(&x, graphs, || rw.fresh_var()));
+            alts.push(individuals(&x, bgp, rw));
         }
 
         if let Some(local) = balanced_union(alts) {

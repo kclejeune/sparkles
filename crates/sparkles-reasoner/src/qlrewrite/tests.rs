@@ -1024,17 +1024,24 @@ fn run_flat_ql(
     max_union: usize,
     initial_bindings: Vec<(String, Term)>,
 ) -> sparkles_core::sparql::QueryResult {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DISABLE_FACTORING.set(false);
-        }
-    }
-    DISABLE_FACTORING.set(true);
-    let _reset = Reset;
     let mut opts = ql_opts(max_union);
     opts.initial_bindings = initial_bindings;
-    run_sparql(s, q, &opts)
+    run_flat_ql_with_opts(s, q, &opts)
+}
+
+fn run_flat_ql_with_opts(
+    s: &sparkles_core::store::Store,
+    q: &str,
+    opts: &sparkles_core::sparql::QueryOptions,
+) -> sparkles_core::sparql::QueryResult {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FACTORING.set(self.0);
+        }
+    }
+    let _reset = Reset(DISABLE_FACTORING.replace(true));
+    run_sparql(s, q, opts)
 }
 
 /// Execute `q` against a full OWL 2 RL materialization of `ttl` (for non-anonymous queries).
@@ -2055,6 +2062,36 @@ fn registered_rdf_type_does_not_expand_classes_or_domains() {
     assert_eq!(result.reasoning().unwrap().report.tables, 0);
 }
 
+fn check_reflexive_with_registered_type(flat: bool) {
+    let store = test_store(
+        "ex:knows a owl:ObjectProperty, owl:ReflexiveProperty .
+         ex:A a owl:Class . ex:alice a ex:A . ex:dave a owl:NamedIndividual .
+         ex:bob ex:friend ex:carol ; ex:knows ex:bob .",
+    );
+    let query = "SELECT ?x { ?x ex:knows ?x }";
+    let opts = repeated_property(oxrdf::vocab::rdf::TYPE.as_str(), 64);
+    let result = if flat {
+        run_flat_ql_with_opts(&store, query, &opts)
+    } else {
+        run_sparql(&store, query, &opts)
+    };
+    // Alice and Dave occur only in stored type assertions. Bob has both
+    // an explicit self-edge and a reflexive proof and must appear once.
+    let expected = ["alice", "bob", "carol", "dave"].map(|id| format!("<{EX}{id}>"));
+    assert_eq!(sorted_rows(&result), expected);
+    assert_eq!(result.reasoning().unwrap().report.tables, 0);
+}
+
+#[test]
+fn registered_type_is_not_called_by_reflexive_individuals_flat() {
+    check_reflexive_with_registered_type(true);
+}
+
+#[test]
+fn registered_type_is_not_called_by_reflexive_individuals_factored() {
+    check_reflexive_with_registered_type(false);
+}
+
 #[test]
 fn registered_callback_keeps_duplicate_rows_after_class_rewriting() {
     let store = test_store(
@@ -2218,19 +2255,9 @@ fn values_factoring_preserves_builtin_and_registered_property_functions_as_const
     let factored = run_sparql(&ext_store, ext_q, &factored_opts);
     assert_eq!(factored.reasoning().unwrap().report.tables, 0);
 
-    let flat = {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                DISABLE_FACTORING.set(false);
-            }
-        }
-        DISABLE_FACTORING.set(true);
-        let _reset = Reset;
-        let mut flat_opts = ql_opts(4_096);
-        flat_opts.extensions = Some(registry.clone());
-        run_sparql(&ext_store, ext_q, &flat_opts)
-    };
+    let mut flat_opts = ql_opts(4_096);
+    flat_opts.extensions = Some(registry);
+    let flat = run_flat_ql_with_opts(&ext_store, ext_q, &flat_opts);
     let got = sorted_rows(&factored);
     assert_eq!(got, vec!["\"stored-rel\""]);
     // An explicitly invoked function never inherits stored subproperties.
