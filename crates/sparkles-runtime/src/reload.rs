@@ -1,5 +1,5 @@
-//! Request entry pins one policy generation. Publication never waits for a
-//! handler, and no request has to wait for a publisher or hold a read lock.
+//! Request entry pins one policy generation without a read lock. While a
+//! reload waits for authorized writes the current generation keeps serving.
 use crate::{
     models, ratelimit,
     replication::config::{PeerRoster, ReplicationCliArgs, ReplicationConfig},
@@ -88,6 +88,19 @@ pub(crate) fn request_limits(rl: &ratelimit::RateLimiter) -> Option<Arc<ratelimi
         .ok()
         .flatten()
 }
+
+/// Contention and startup can resolve without a change to a watched file.
+/// Use a typed cause so a validation message can never trigger a retry.
+#[derive(Debug)]
+pub(crate) struct Transient(pub(crate) &'static str);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
 
 // Parser messages can quote whole lines, URLs or secret references. Report
 // structured locations and I/O causes only, never the input or error chain.
@@ -203,31 +216,44 @@ impl Sources {
         anyhow::ensure!(st.phase() != crate::obs::Phase::Draining, "server draining");
         anyhow::ensure!(
             Arc::ptr_eq(&previous, &st.generation.load()) && unchanged(),
-            "configuration changed during reload"
+            Transient("configuration changed during reload")
         );
         st.replication.install(st, cfg, peers, || {
             #[cfg(feature = "backup")]
             if let Some(apply) = backup {
                 apply().map_err(|e| rejected("invalid backup registry", e))?;
             }
-            // All fallible operations are finished. Freeze the old pointers
-            // before installing the new roster and the remaining policies.
-            previous.retired.get_or_init(|| Policies::read(st));
             Ok(())
         })?;
+        // Evidence publications take declarations before authority. Follow
+        // that order and keep the old generation live until both are held.
+        #[cfg(all(feature = "auth", any(test, feature = "failpoints")))]
+        if let Some(a) = &st.auth {
+            a.run_hook(|hooks| &mut hooks.before_reload);
+        }
+        let declarations = st.settings.declaration_update();
         #[cfg(feature = "auth")]
-        if let Some(apply) = auth {
-            apply(&st.replication);
+        let update = st
+            .auth
+            .as_ref()
+            .map(|a| a.authority_registry().begin_update());
+        previous.retired.get_or_init(|| Policies::read(st));
+        #[cfg(feature = "auth")]
+        if let Some((apply, guard)) = auth.zip(update.as_ref()) {
+            apply(&st.replication, guard);
         }
         if let Some(apply) = rate {
             apply();
         }
-        models();
+        models(declarations.as_ref());
         let published = previous.number + 1;
         st.generation.store(Arc::new(Generation {
             number: published,
             ..Default::default()
         }));
+        #[cfg(feature = "auth")]
+        drop(update);
+        drop(declarations);
         drop(_guard);
         #[cfg(feature = "backup")]
         if let Some(b) = &st.backup
@@ -352,6 +378,54 @@ mod tests {
         assert_eq!(st.generation.load().number, 0);
         #[cfg(feature = "auth")]
         assert_eq!(st.auth.as_ref().unwrap().policy().realm, "before");
+    }
+
+    #[tokio::test]
+    async fn opening_replica_target_defers_reload_until_durable_conversion() {
+        use crate::{config_watch, replication::follower, state::DbType};
+        let root = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        {
+            let st = AppState::new(root.path(), Default::default(), wait).unwrap();
+            st.create("demo", DbType::Persistent).unwrap();
+        }
+        let (st, pending) =
+            AppState::deferred(root.path(), Default::default(), wait, None).unwrap();
+        assert_eq!(pending, ["demo"]);
+        let st = Arc::new(st);
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["demo".into()];
+        let src = Arc::new(src);
+        let result = src.clone().reload(st.clone()).await;
+        assert!(!config_watch::handled(&result));
+        assert!(result.unwrap_err().to_string().contains("still opening"));
+        assert_eq!(st.generation.load().number, 0);
+        assert!(st.replication.config.load().replicas.is_empty());
+        assert!(st.replication.follower("demo").is_none());
+
+        st.catalog.open_registered("demo").unwrap();
+        let ds = st.get("demo").unwrap();
+        // An earlier follower may already have exited on seeing this primary.
+        let spec = ReplicationConfig::from_cli(&src.replication)
+            .unwrap()
+            .replicas
+            .remove(0);
+        let old = follower::spawn_or_replace(st.clone(), "demo".into(), spec);
+        tokio::time::timeout(wait, async {
+            while !old.task_handle.lock().as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(src.reload(st.clone()).await.unwrap(), 1);
+        assert!(ds.store.role().is_replica());
+        assert!(ds.store.replication_file().role().unwrap().is_replica());
+        let live = st.replication.follower("demo").unwrap();
+        assert!(!Arc::ptr_eq(&old, &live));
+        assert!(!live.task_handle.lock().as_ref().unwrap().is_finished());
+        st.stop_tasks();
     }
 
     #[tokio::test]

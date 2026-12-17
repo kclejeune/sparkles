@@ -15,6 +15,7 @@ use arc_swap::ArcSwap;
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use parking_lot::Mutex;
+use sparkles::access::authority::AuthorityUpdate;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -697,6 +698,8 @@ pub type TestHook = Box<dyn FnMut(&Auth) + Send>;
 #[cfg(any(test, feature = "failpoints"))]
 #[derive(Default)]
 pub struct TestHooks {
+    /// Just before a managed policy reload waits for authorized publications.
+    pub before_reload: Option<TestHook>,
     /// after a stored token or session record was copied, before it is used
     pub after_lookup: Option<TestHook>,
     /// after a password verification finished
@@ -917,7 +920,8 @@ impl Auth {
 
     pub(crate) fn prepare_reload(
         &self,
-    ) -> Result<impl FnOnce(&crate::replication::ReplicationManager) + '_> {
+    ) -> Result<impl FnOnce(&crate::replication::ReplicationManager, &AuthorityUpdate<'_>) + '_>
+    {
         let bytes = std::fs::read(self.path.as_ref().context("no auth file")?)?;
         let cfg = FileConfig::parse(std::str::from_utf8(&bytes)?)?;
         let p = Policy::build(&cfg)?;
@@ -929,8 +933,8 @@ impl Auth {
             .prepare_reload(&throttle_config(&p))
             .map_err(anyhow::Error::msg)?;
         Ok(
-            move |replication: &crate::replication::ReplicationManager| {
-                let _update = self.authority.begin_update();
+            move |replication: &crate::replication::ReplicationManager,
+                  _update: &AuthorityUpdate<'_>| {
                 self.oidc.install(oidc);
                 *self.cloudflare.write() = cloudflare.into_inner();
                 throttle();

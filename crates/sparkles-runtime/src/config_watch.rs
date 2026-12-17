@@ -12,6 +12,7 @@
 //! least [`SETTLE`], so that several files written one after another, or a file written
 //! in pieces, give one reload. The managed server submits the same coalesced reload
 //! as SIGHUP and keeps the previous generation if a policy fails validation.
+//! Invalid contents are handled once. Only transient conflicts retry unchanged.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -82,7 +83,7 @@ fn fingerprints(paths: &[PathBuf]) -> Vec<Option<u64>> {
 
 /// The debounce state consumes observations, independently of thread scheduling.
 struct Debounce {
-    applied: Vec<Option<u64>>,
+    handled: Vec<Option<u64>>,
     seen: Vec<Option<u64>>,
     since: Instant,
 }
@@ -91,7 +92,7 @@ impl Debounce {
     fn new(initial: Vec<Option<u64>>, now: Instant) -> Self {
         Self {
             seen: initial.clone(),
-            applied: initial,
+            handled: initial,
             since: now,
         }
     }
@@ -107,22 +108,22 @@ impl Debounce {
             self.since = now;
             return None;
         }
-        if self.seen == self.applied || now.saturating_duration_since(self.since) < settle {
+        if self.seen == self.handled || now.saturating_duration_since(self.since) < settle {
             return None;
         }
         let changed = self
             .seen
             .iter()
-            .zip(&self.applied)
+            .zip(&self.handled)
             .enumerate()
-            .filter_map(|(i, (seen, applied))| (seen != applied).then_some(i))
+            .filter_map(|(i, (seen, handled))| (seen != handled).then_some(i))
             .collect();
         Some(changed)
     }
 
-    fn acknowledge(&mut self, success: bool) {
-        if success {
-            self.applied.clone_from(&self.seen);
+    fn acknowledge(&mut self, handled: bool) {
+        if handled {
+            self.handled.clone_from(&self.seen);
         }
     }
 }
@@ -140,9 +141,18 @@ pub fn spawn(
     })
 }
 
+/// A successful reload or permanent rejection consumes the observed
+/// fingerprint. A temporary conflict needs another attempt at the same files.
+pub fn handled(result: &anyhow::Result<u64>) -> bool {
+    !result
+        .as_ref()
+        .is_err_and(|error| error.is::<crate::reload::Transient>())
+}
+
 /// Keep at most one reload outstanding. Preserve the observed contents until
 /// its matching acknowledgment arrives, then compare the latest files again.
-/// A failed or dropped reply retries even if no other file changes.
+/// Send the result of [`handled`] for each attempt. A retry request or
+/// dropped reply leaves the observed contents pending.
 pub fn spawn_acknowledged(
     paths: Vec<PathBuf>,
     timing: Timing,
@@ -151,12 +161,12 @@ pub fn spawn_acknowledged(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // the state to compare with is the one when this returns
-    let applied = fingerprints(&paths);
+    let handled = fingerprints(&paths);
     let handle = std::thread::Builder::new()
         .name("config-watch".into())
         .spawn(move || {
             use tokio::sync::oneshot::{self, error::TryRecvError};
-            let mut pending = Debounce::new(applied, Instant::now());
+            let mut pending = Debounce::new(handled, Instant::now());
             let mut reply: Option<oneshot::Receiver<bool>> = None;
             loop {
                 std::thread::park_timeout(timing.interval);
@@ -432,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_reload_retries_the_same_contents_until_acknowledged() {
+    fn transient_reload_retries_the_same_contents_until_acknowledged() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -447,6 +457,53 @@ mod tests {
         first.send(false).unwrap();
         rx.recv_timeout(wait).unwrap().send(true).unwrap();
         assert!(rx.recv_timeout(FAST.settle * 2).is_err());
+    }
+
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn invalid_policy_is_tried_once_but_role_contention_retries_unchanged_files() {
+        use crate::{auth, reload::Sources, state::AppState};
+        use tokio::time::timeout;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("auth.toml");
+        let wait = Duration::from_secs(3);
+        std::fs::write(&path, "version = 1\nrealm = 'before'").unwrap();
+        let mut st = AppState::new(root.path(), Default::default(), wait).unwrap();
+        st.auth = auth::load(Some(&path), root.path(), "127.0.0.1", false).unwrap();
+        let st = Arc::new(st);
+        let auth = st.auth.as_ref().unwrap();
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["demo".into()];
+        let src = Arc::new(src);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watch = spawn_acknowledged(vec![path.clone()], FAST, move |_, ack| {
+            tx.send(ack).unwrap();
+        })
+        .unwrap();
+        std::fs::write(&path, "version = 2").unwrap();
+        let ack = timeout(wait, rx.recv()).await.unwrap().unwrap();
+        let result = src.clone().reload(st.clone()).await;
+        assert!(result.is_err());
+        ack.send(handled(&result)).unwrap();
+        assert!(timeout(FAST.settle * 2, rx.recv()).await.is_err());
+        assert_eq!(auth.metrics.reloads[1].load(Ordering::Relaxed), 1);
+        assert_eq!(auth.policy().realm, "before");
+
+        let busy = st.replication.try_lock_role("demo").unwrap();
+        std::fs::write(&path, "version = 1\nrealm = 'after'").unwrap();
+        let ack = timeout(wait, rx.recv()).await.unwrap().unwrap();
+        let result = src.clone().reload(st.clone()).await;
+        assert!(result.is_err());
+        drop(busy);
+        ack.send(handled(&result)).unwrap();
+        let retry = timeout(wait, rx.recv()).await.unwrap().unwrap();
+        let result = src.reload(st.clone()).await;
+        retry.send(handled(&result)).unwrap();
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(auth.policy().realm, "after");
+        assert!(timeout(FAST.settle * 2, rx.recv()).await.is_err());
+        st.stop_tasks();
     }
 
     #[test]

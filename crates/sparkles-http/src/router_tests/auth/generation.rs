@@ -2,6 +2,84 @@
 
 use super::*;
 
+#[tokio::test]
+async fn waiting_for_an_authorized_publication_keeps_probes_available() {
+    use axum::routing::get;
+    use tokio::time::timeout;
+
+    let server = auth_server();
+    let auth = server.auth();
+    let wait = Duration::from_secs(3);
+    let (entered, mut holding) = tokio::sync::mpsc::unbounded_channel();
+    let slow = {
+        let auth = auth.clone();
+        get(move || async move {
+            tokio::task::spawn_blocking(move || {
+                let _hold = auth.authority_registry().begin_hold();
+                let (release, finish) = std::sync::mpsc::channel();
+                entered.send(release).unwrap();
+                finish.recv_timeout(wait * 3).unwrap();
+            })
+            .await
+            .unwrap();
+        })
+    };
+    let app = crate::router_with_extra(
+        server.state.clone(),
+        crate::ExtraRoutes::new(Router::new().route("/", slow)),
+    );
+    let handler = tokio::spawn(async move { get_as(&app, "/", Some(&b("bob"))).await.status });
+    let release = timeout(wait, holding.recv()).await.unwrap().unwrap();
+    check_probes_during_reload(&server.state, &server.app, || release.send(()).unwrap()).await;
+    assert_eq!(handler.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn waiting_for_settings_declarations_keeps_auth_and_probes_available() {
+    use sparkles_runtime::settings;
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("auth.toml");
+    let file = root.path().join("settings.json");
+    std::fs::write(&config, "version = 1").unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    let mut state = auth_test_support::default_app_state(root.path(), Default::default());
+    auth_test_support::configure_auth_state(&mut state, root.path(), &config, &Fixture::default());
+    settings::server::start(&mut state, Some(&file), &Default::default()).unwrap();
+    assert!(state.mark_ready());
+    let st = Arc::new(state);
+    let app = router(st.clone());
+    let declarations = st.settings.hold_evidence_declarations();
+    check_probes_during_reload(&st, &app, || drop(declarations)).await;
+}
+
+async fn check_probes_during_reload(st: &Arc<AppState>, app: &Router, release: impl FnOnce()) {
+    use sparkles_runtime::reload::Sources;
+    use tokio::time::timeout;
+    let auth = st.auth.as_ref().unwrap();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let signal = waiting.clone();
+    auth.hooks.lock().before_reload = Some(Box::new(move |_| signal.notify_one()));
+    let wait = Duration::from_secs(3);
+    let mut reload = tokio::spawn(Arc::new(Sources::default()).reload(st.clone()));
+    timeout(wait, waiting.notified()).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), &mut reload)
+            .await
+            .is_err()
+    );
+    for path in ["/$/ping", "/$/ready"] {
+        let response = timeout(wait, get_as(app, path, None)).await.unwrap();
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{path}: {}",
+            response.text()
+        );
+    }
+    release();
+    assert_eq!(timeout(wait, reload).await.unwrap().unwrap().unwrap(), 1);
+}
+
 /// A Basic authentication whose verification overlaps a reload is decided again
 /// under the new policy: the old grants never reach the route, and the caller gets
 /// the current answer instead of a refusal.

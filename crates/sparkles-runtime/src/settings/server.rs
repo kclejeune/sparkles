@@ -566,7 +566,7 @@ pub(crate) fn unchanged_since_now(st: &AppState) -> impl FnOnce() -> bool + '_ {
 pub(crate) fn prepare<'a>(
     st: &'a AppState,
     args: &ModelArgs,
-) -> anyhow::Result<impl FnOnce() + 'a> {
+) -> anyhow::Result<impl FnOnce(Option<&super::DeclarationUpdate<'_>>) + 'a> {
     let settings = &st.settings;
     let layers = ServerLayers {
         dir: settings.server.dir.clone(),
@@ -598,14 +598,14 @@ pub(crate) fn prepare<'a>(
             .validate_manifests(&m.config)
             .map_err(|e| rejected("model manifest verification failed", e))?;
     }
-    Ok(move || {
+    Ok(move |declarations: Option<&super::DeclarationUpdate<'_>>| {
         *settings.server.declared.lock() = layers.declared.into_inner();
         *settings.server.sources.lock() = layers.sources.into_inner();
         *settings.server.runtime.lock() = layers.runtime.into_inner();
         *settings.server.others.lock() = layers.others.into_inner();
         st.set_models(models);
-        if settings.file.is_some() {
-            settings.replace_declared(d);
+        if let Some(guard) = declarations {
+            settings.publish_declared(d, guard);
             let mut s = settings.status.lock();
             s.read_at = Some(super::now());
             s.error = None;
@@ -619,7 +619,7 @@ pub fn reload(st: &AppState, args: &ModelArgs) {
     let lock = st.settings.write_lock("", &MODELS);
     let _guard = lock.lock();
     match prepare(st, args) {
-        Ok(apply) => apply(),
+        Ok(apply) => apply(st.settings.declaration_update().as_ref()),
         Err(_) => st
             .settings
             .models_reloaded(Err("invalid model configuration or settings".into())),

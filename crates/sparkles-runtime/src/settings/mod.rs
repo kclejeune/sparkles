@@ -976,6 +976,8 @@ pub struct Settings {
     pub server: server::ServerLayers,
 }
 
+pub(crate) type DeclarationUpdate<'a> = parking_lot::RwLockWriteGuard<'a, ()>;
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -1060,8 +1062,15 @@ impl Settings {
         Ok(true)
     }
 
-    fn replace_declared(&self, mut d: Arc<Declared>) {
-        let _guard = self.declaration_guard.write();
+    pub(crate) fn declaration_update(&self) -> Option<DeclarationUpdate<'_>> {
+        self.file.as_ref().map(|_| self.declaration_guard.write())
+    }
+
+    fn replace_declared(&self, d: Arc<Declared>) {
+        self.publish_declared(d, &self.declaration_guard.write());
+    }
+
+    fn publish_declared(&self, mut d: Arc<Declared>, _guard: &DeclarationUpdate<'_>) {
         Arc::make_mut(&mut d).index_defaults = self.declared.load().index_defaults;
         self.declared.store(d);
     }

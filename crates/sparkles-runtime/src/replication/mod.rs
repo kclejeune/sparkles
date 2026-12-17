@@ -1261,6 +1261,10 @@ impl ReplicationManager {
         peers: Arc<PeerRoster>,
         commit_registry: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        use crate::{
+            reload::Transient,
+            state::{Lookup, Unavailable},
+        };
         let previous = self.config.load_full();
         let names: BTreeSet<_> = previous
             .replicas
@@ -1274,29 +1278,44 @@ impl ReplicationManager {
         for &name in &names {
             locks.push(
                 self.try_lock_role(name)
-                    .map_err(|_| anyhow::anyhow!("replication role transition in progress"))?,
+                    .map_err(|_| Transient("replication role transition in progress"))?,
             );
             if let Some(fh) = self.follower(name)
-                && !cfg
-                    .replicas
-                    .iter()
-                    .any(|s| s.dataset == name && *s == *fh.spec.read())
+                && (fh
+                    .task_handle
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|task| task.is_finished())
+                    || !cfg
+                        .replicas
+                        .iter()
+                        .any(|s| s.dataset == name && *s == *fh.spec.read()))
             {
                 locks.push(
                     fh.work_lock
                         .clone()
                         .try_lock_owned()
-                        .map_err(|_| anyhow::anyhow!("replication store mutation in progress"))?,
+                        .map_err(|_| Transient("replication store mutation in progress"))?,
                 );
                 replace.insert(name, fh);
             }
         }
+        // Check every target before touching durable roles. An opening
+        // dataset may still publish a primary that a follower cannot convert.
+        let mut targets = Vec::with_capacity(cfg.replicas.len());
+        for spec in &cfg.replicas {
+            let target = st.lookup(&spec.dataset);
+            if matches!(target, Lookup::Unavailable(Unavailable::Opening)) {
+                return Err(Transient("replication target is still opening").into());
+            }
+            targets.push((spec, target));
+        }
         let mut start = Vec::new();
         let mut undo = Vec::new();
         let result = (|| {
-            for spec in &cfg.replicas {
+            for (spec, target) in targets {
                 let name = spec.dataset.as_str();
-                if let crate::state::Lookup::Open(d) = st.lookup(name) {
+                if let Lookup::Open(d) = target {
                     let role = d.store.role();
                     if role == Role::Demoted
                         || (role == Role::Primary

@@ -1824,7 +1824,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 let reply = watch_reply.lock().take();
                 let result = sources.clone().reload(reload_state.clone()).await;
                 if let Some(reply) = reply {
-                    let _ = reply.send(result.is_ok());
+                    let _ = reply.send(config_watch::handled(&result));
                 }
                 match result {
                     Ok(generation) => {
