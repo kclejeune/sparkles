@@ -69,10 +69,8 @@ fn jitter() -> u64 {
     z ^ (z >> 31)
 }
 
-/// Whether a response with this status may be retried. `safe` requests (reads, PUT,
-/// DELETE, queries) are retried on 429, 502, 503 and 504. Other writes only when the
-/// server refused them before doing any work: 429 from the rate limiter, and 503 with
-/// `Retry-After` from a concurrency cap or a restore.
+/// Status and header eligibility only. Writes also require a complete JSON
+/// refusal that explicitly authorizes replay.
 pub(crate) fn retryable_status(status: StatusCode, headers: &HeaderMap, safe: bool) -> bool {
     match status.as_u16() {
         429 => true,

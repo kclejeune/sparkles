@@ -467,9 +467,20 @@
         "in": "query",
         "name": "reasoning",
         "schema": {
-          "type": [
-            "boolean",
-            "string"
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "true",
+                "false",
+                "materialized",
+                "demand",
+                "auto"
+              ],
+              "type": "string"
+            }
           ]
         }
       },

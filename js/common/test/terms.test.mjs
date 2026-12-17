@@ -57,7 +57,17 @@ test('Unicode blank labels follow Turtle grammar and receipt counts fit u64', ()
     assert.equal(factory.blankNode(label).value, label);
   for (const label of ['', '.a', 'a.', '-a', 'a:b', '\u0301a', 'a b'])
     assert.throws(() => factory.blankNode(label), InvalidInputError);
-  for (const value of [-1, '-1', '18446744073709551616', 9007199254740992])
+  for (const value of [
+    null,
+    true,
+    false,
+    '',
+    '1.1',
+    -1,
+    '-1',
+    '18446744073709551616',
+    9007199254740992,
+  ])
     assert.throws(() => receiptOf({ datasetId: 'id', commit: { seq: value } }), InvalidInputError);
   assert.equal(
     receiptOf({ datasetId: 'id', commit: { seq: '18446744073709551615' } }).commit.seq,

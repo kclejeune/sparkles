@@ -20,6 +20,7 @@ use builders::{
 use http::Method;
 use serde_json::{Map, Value as J, json};
 
+const QUERY_REASONING_MODES: &[&str] = &["true", "false", "materialized", "demand", "auto"];
 const QUERY_REASONING_DESCRIPTION: &str = "Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read.";
 
 /// Authorization requirement for an OpenAPI route, decoupled from the server's auth types.
@@ -744,7 +745,7 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
         (
             "queryReasoning",
             "reasoning",
-            string_enum(&["true", "false", "materialized", "demand", "auto"]),
+            string_enum(QUERY_REASONING_MODES),
             QUERY_REASONING_DESCRIPTION,
         ),
         // Explain and stored queries originally advertised a boolean. Keep
@@ -752,7 +753,7 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
         (
             "queryReasoningCompat",
             "reasoning",
-            json!({"type": ["boolean", "string"]}),
+            builders::one_of([boolean(), string_enum(QUERY_REASONING_MODES)]),
             QUERY_REASONING_DESCRIPTION,
         ),
         (

@@ -389,8 +389,15 @@ fn resolved_read_options(
         })
         .transpose()?;
     let mut policy: inference::Overrides = match v.get("inference") {
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|e| EngineError::invalid(format!("invalid inference options: {e}")))?,
+        Some(value) => {
+            // A nonfinite JavaScript number arrives as JSON null. It must
+            // never become an omitted override during Option deserialization.
+            for key in ["maxDerived", "max_derived"] {
+                checked_unit(value, key, (1 << 53) - 1)?;
+            }
+            serde_json::from_value(value.clone())
+                .map_err(|e| EngineError::invalid(format!("invalid inference options: {e}")))?
+        }
         None => Default::default(),
     };
     policy.inherit_materialized = true;
@@ -2575,6 +2582,11 @@ mod inference_tests {
         for v in [
             json!({"inference":{"mode":"classify"}}),
             json!({"inference":{"maxDerived":0}}),
+            // JSON.stringify turns both NaN and infinity into null.
+            json!({"inference":{"maxDerived":null}}),
+            json!({"inference":{"maxDerived":1.25}}),
+            json!({"inference":{"maxDerived":1u64 << 53}}),
+            json!({"inference":{"max_derived":null}}),
             json!({"inference":{"mode":"off","profile":"owl-ql"}}),
             json!({"includeInferred":false,"inference":{"mode":"auto"}}),
         ] {

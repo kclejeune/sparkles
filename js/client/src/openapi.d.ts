@@ -15680,7 +15680,7 @@ export interface components {
         /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
         queryReasoning: "true" | "false" | "materialized" | "demand" | "auto";
         /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
-        queryReasoningCompat: boolean | string;
+        queryReasoningCompat: boolean | ("true" | "false" | "materialized" | "demand" | "auto");
         /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
         reasoning: boolean;
         /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */

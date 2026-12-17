@@ -33,14 +33,14 @@
 //!
 //! # Retries
 //!
-//! A request is retried, up to [`RetryPolicy::max_retries`] times, when the connection
-//! could not be made, or when the server answers `429`, or `503` with `Retry-After`: the
-//! server refused it before doing any work. Reads, `PUT`, `DELETE` and queries are also
-//! retried after other transport errors and on `502`, `503` and `504`. The wait is the
-//! server's `Retry-After`, else the reset time of an exhausted `RateLimit` field, else
-//! exponential backoff with jitter. A typed cancellation, timeout, refusal marked
-//! non-retryable or an unknown or committed write outcome prevents replay. The
-//! client reads at most 64 KiB of diagnostics and never parses a truncated prefix.
+//! The client retries reads on transport failures and on `429`, `502`, `503` and
+//! `504`, up to [`RetryPolicy::max_retries`] times. A write, including PUT or
+//! DELETE, can retry if the connection was never made. After submission, only
+//! a `429` or a `503` with `Retry-After` permits a retry. Both require a complete
+//! JSON diagnostic with `writeOutcome: "not-committed"` and `retryable: true`.
+//! Cancellation, timeout and unknown or committed outcomes veto replay. The client
+//! reads at most 64 KiB of diagnostics. It waits for `Retry-After`, the reset time
+//! of an exhausted `RateLimit` field or exponential backoff with jitter.
 //!
 //! # Cancellation
 //!

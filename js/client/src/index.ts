@@ -93,7 +93,7 @@ export interface ClientOptions {
 async function diagnosticText(response: Response): Promise<string | undefined> {
   if (!response.body) return '';
   const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decoder = new TextDecoder('utf-8');
   let remaining = 64 * 1024;
   let text = '';
   try {
@@ -126,16 +126,18 @@ async function diagnostic(response: Response): Promise<Record<string, unknown>> 
       if (
         (key === 'limit' || key === 'requested') &&
         typeof value === 'number' &&
-        !Number.isSafeInteger(value)
+        !Number.isSafeInteger(value) &&
+        context?.source
       )
-        return context?.source;
+        return context.source;
       return value;
     });
     if (body && typeof body === 'object' && !Array.isArray(body))
       return body as Record<string, unknown>;
     return {};
   } catch {
-    return {};
+    const message = text.trim();
+    return message ? { error: message.slice(0, 500) } : {};
   }
 }
 
@@ -211,7 +213,7 @@ async function writeResult(response: Response): Promise<UpdateResult> {
     const receipt = receiptOf(body);
     if (
       ('receipt' in body || 'commit' in body || 'committed' in body) &&
-      (!receipt || receipt.commit.seq === undefined || typeof receipt.committed !== 'boolean')
+      (!receipt || typeof receipt.committed !== 'boolean')
     )
       throw new TypeError('Malformed receipt');
     return {

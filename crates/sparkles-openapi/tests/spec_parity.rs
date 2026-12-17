@@ -212,9 +212,25 @@ fn query_and_explain_share_sparse_inference_parameters() {
     }
     let params = &doc["components"]["parameters"];
     assert_eq!(
-        params["queryReasoningCompat"]["schema"]["type"],
-        serde_json::json!(["boolean", "string"])
+        params["queryReasoningCompat"]["schema"]["oneOf"],
+        serde_json::json!([{"type":"boolean"}, params["queryReasoning"]["schema"]])
     );
+    let mode = &params["queryReasoningCompat"]["schema"];
+    for value in serde_json::json!([
+        true,
+        false,
+        "true",
+        "false",
+        "materialized",
+        "demand",
+        "auto"
+    ])
+    .as_array()
+    .unwrap()
+    {
+        assert!(sparkles_openapi::mismatch(doc, mode, value, "reasoning").is_none());
+    }
+    assert!(sparkles_openapi::mismatch(doc, mode, &J::from("classify"), "reasoning").is_some());
     assert_eq!(params["maxDerived"]["schema"]["minimum"], 1);
     assert!(
         params["reasoningProfile"]["schema"]["enum"]

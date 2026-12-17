@@ -3672,6 +3672,11 @@ each evaluation child.
 
 ### Compatibility
 
+The OpenAPI description of Explain and stored queries keeps boolean values for
+`reasoning` and lists the same string values as SPARQL queries. The Rust client
+retries a submitted write only when a complete JSON refusal explicitly confirms
+that the write did not commit and permits a retry.
+
 The OpenAPI description of `POST /{ds}/update` includes existing marked write
 preview reports for `412`, `422` and `507`. The `412` report applies when a write
 precondition is evaluated. A preview report has an object-valued `commit`. An ordinary

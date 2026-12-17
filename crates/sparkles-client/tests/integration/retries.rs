@@ -90,9 +90,54 @@ async fn handle(State(m): State<Mock>, Path(case): Path<String>, headers: Header
                 Body::from_stream(body),
             )
         }
+        "oversized-write" => reply(
+            503,
+            &[("content-type", "application/json"), ("retry-after", "0")],
+            format!(
+                r#"{{"retryable":true,"message":"{}","writeOutcome":"unknown"}}"#,
+                "x".repeat(65537)
+            ),
+        ),
+        "rate-write" => reply(429, &[("retry-after", "0")], ""),
+        "plain-write" => reply(503, &[("retry-after", "0")], "upstream unavailable"),
+        "conflicting-media-write" => reply(
+            503,
+            &[
+                ("content-type", "text/plain, application/problem+json"),
+                ("retry-after", "0"),
+            ],
+            r#"{"retryable":true,"writeOutcome":"not-committed"}"#,
+        ),
+        "wrong-media-write" => reply(
+            503,
+            &[("content-type", "text/plain"), ("retry-after", "0")],
+            r#"{"retryable":true,"writeOutcome":"not-committed"}"#,
+        ),
+        "malformed-write" | "ambiguous-write" | "duplicate-write" | "cancelled-write" => {
+            let json = match case.as_str() {
+                "malformed-write" => "{",
+                "ambiguous-write" => r#"{"retryable":true}"#,
+                "duplicate-write" => {
+                    r#"{"writeOutcome":"unknown","writeOutcome":"not-committed","retryable":true}"#
+                }
+                _ => r#"{"code":"cancelled","retryable":true,"writeOutcome":"not-committed"}"#,
+            };
+            reply(
+                503,
+                &[("content-type", "application/json"), ("retry-after", "0")],
+                json,
+            )
+        }
         "bad-gateway" => reply(502, &[], "upstream down"),
         "busy" => reply(503, &[], "{\"error\":\"wal failed\"}"),
-        "busy-retry" if n == 1 => reply(503, &[("retry-after", "0")], ""),
+        "busy-retry" | "always-busy" if n == 1 || case == "always-busy" => reply(
+            503,
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("retry-after", "0"),
+            ],
+            r#"{"code":"writer-busy","retryable":true,"writeOutcome":"not-committed"}"#,
+        ),
         "busy-retry" => reply(
             200,
             &[
@@ -101,7 +146,6 @@ async fn handle(State(m): State<Mock>, Path(case): Path<String>, headers: Header
             ],
             "{\"inserted\":1}",
         ),
-        "always-busy" => reply(503, &[("retry-after", "0")], ""),
         "long-wait" => reply(429, &[("retry-after", "3600")], ""),
         "two-seconds" => reply(429, &[("retry-after", "2")], ""),
         "auth" => {
@@ -230,7 +274,7 @@ async fn retries_waits_and_cancellation() {
     assert!(!status.retryable);
     assert_eq!(mock.hits("indeterminate"), 1);
 
-    // 503 with Retry-After: refused before any work, so a write is retried
+    // An explicit refusal and Retry-After permit a safe replay.
     let r = ep("busy-retry").update("INSERT DATA {}").await.unwrap();
     assert_eq!(r.commit_seq, Some(7));
     assert_eq!(r.body["inserted"], 1);
@@ -275,9 +319,15 @@ async fn retries_waits_and_cancellation() {
         .build()
         .unwrap()
         .endpoint(format!("{base}/auth"))
+        .unwrap()
+        .with_update_url(format!("{base}/auth"))
         .unwrap();
     assert!(authed.ask("ASK {}").await.unwrap());
     assert_eq!(mock.hits("auth"), 2);
+    // Refreshing a token cannot authorize a second submission of a write.
+    let failure = authed.update("INSERT DATA {}").await.unwrap_err();
+    assert_eq!(failure.status(), Some(401));
+    assert_eq!(mock.hits("auth"), 3);
     let e = ClientBuilder::new()
         .bearer_token("wrong")
         .build()
@@ -343,7 +393,9 @@ async fn multipart_preflight_and_unknown_receipts_do_not_replay_writes() {
 
     let hits = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
-        .route("/ds/upload", axum::routing::post(|State(hits): State<Arc<AtomicUsize>>| async move {
+        // Consume the tiny upload before answering. An early response can
+        // interrupt the file stream before the client receives the receipt.
+        .route("/ds/upload", axum::routing::post(|State(hits): State<Arc<AtomicUsize>>, _: axum::body::Bytes| async move {
             let response = r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"upload","generation":"gen-1","bulk":true}}"#;
             match hits.fetch_add(1, Ordering::Relaxed) {
                 0 => reply(200, &[("content-type", "application/json")], "not json"),
@@ -492,4 +544,36 @@ async fn typed_diagnostics_veto_replay_and_preserve_budget_precision() {
     };
     assert!(status.truncated && status.body.is_null());
     assert!(status.message.len() <= 500);
+}
+
+#[tokio::test]
+async fn unverifiable_diagnostics_never_authorize_write_replay() {
+    use reqwest::Method;
+    let (base, mock) = start().await;
+    let client = Client::new(&base).unwrap();
+    for case in [
+        "oversized-write",
+        "rate-write",
+        "plain-write",
+        "wrong-media-write",
+        "conflicting-media-write",
+        "malformed-write",
+        "ambiguous-write",
+        "duplicate-write",
+        "cancelled-write",
+    ] {
+        for (i, method) in [Method::POST, Method::PUT, Method::DELETE]
+            .into_iter()
+            .enumerate()
+        {
+            let failure = client.call_json(method, case, &[], None).await.unwrap_err();
+            assert_eq!(mock.hits(case), i + 1, "{case}");
+            let Error::Status(status) = failure else {
+                panic!("expected an HTTP refusal for {case}");
+            };
+            assert_eq!(status.status, if case == "rate-write" { 429 } else { 503 });
+            assert!(!status.retryable, "{case}");
+            assert_eq!(status.truncated, case == "oversized-write");
+        }
+    }
 }

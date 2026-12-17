@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 /// A source of bearer tokens, for OIDC access tokens that expire. The client asks for a
 /// token before each request (`refresh == false`) and once more with `refresh == true`
-/// after a `401`, then retries the request with the new token.
+/// after a read receives a `401`, then retries the read with the new token.
 pub trait TokenSource: Send + Sync + 'static {
     fn token(&self, refresh: bool) -> Pin<Box<dyn Future<Output = Result<String>> + Send + '_>>;
 }
@@ -138,17 +138,14 @@ pub(crate) struct Req {
     pub headers: Vec<(String, String)>,
     pub accept: Option<&'static str>,
     pub body: ReqBody,
-    /// Reads, PUT, DELETE and queries: retried on any retryable failure.
+    /// Read-only operations, including queries sent by POST.
     pub safe: bool,
     pub call: CallOptions,
 }
 
 impl Req {
     pub(crate) fn new(method: Method, url: Url) -> Req {
-        let safe = matches!(
-            method,
-            Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS
-        );
+        let safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         Req {
             method,
             url,
@@ -275,7 +272,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Bearer tokens from a source that can refresh them after a `401`.
+    /// Bearer tokens from a source that can refresh them after a read returns `401`.
     pub fn token_source(mut self, source: impl TokenSource) -> Self {
         self.auth = Some(Auth::Source(Arc::new(source)));
         self
@@ -613,7 +610,8 @@ impl Client {
                     if status.is_success() || status == StatusCode::NOT_MODIFIED {
                         return Ok(resp);
                     }
-                    if status == StatusCode::UNAUTHORIZED
+                    if r.safe
+                        && status == StatusCode::UNAUTHORIZED
                         && !refreshed
                         && matches!(self.inner.auth, Auth::Source(_))
                     {
@@ -625,13 +623,9 @@ impl Client {
                     let retry = attempt < max
                         && retry::retryable_status(status, resp.headers(), r.safe)
                         && delay.is_none_or(|d| d <= policy.max_retry_after);
-                    // A JSON refusal may veto replay. Drop other retry responses
-                    // without waiting for an upstream proxy to finish its body.
-                    if !retry
-                        || crate::results::ResponseMeta::of(&resp)
-                            .content_type
-                            .is_some_and(|ct| ct.ends_with("json"))
-                    {
+                    // Only a read can skip a proxy's non-JSON diagnostic. A write
+                    // needs an explicit, verifiable refusal before any replay.
+                    if !retry || !r.safe || json_diagnostic(resp.headers()) {
                         let failure = status_error(r, resp, deadline).await?;
                         if !retry || !failure.retryable {
                             return Err(Error::Status(failure));
@@ -673,7 +667,7 @@ impl Client {
     /// `/$/compaction/lib`), the query parameters and an optional JSON body. It returns
     /// the JSON body, `Null` when the body is empty. Requests sent this way go through the
     /// same authentication, retries and errors, but the contract test does not cover
-    /// them. A GET, HEAD, PUT or DELETE is retried as a safe request.
+    /// them. GET, HEAD and OPTIONS are treated as reads.
     pub async fn call_json(
         &self,
         method: Method,
@@ -760,6 +754,50 @@ pub(crate) async fn read_bytes(resp: Resp) -> Result<Bytes> {
     })
 }
 
+fn json_diagnostic(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+    let Some(value) = types.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    types.next().is_none()
+        && (media == "application/json"
+            || media
+                .strip_prefix("application/")
+                .and_then(|subtype| subtype.strip_suffix("+json"))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+                }))
+}
+
+/// Decode the replay decision from the original bytes. A JSON map would silently
+/// keep the last of two conflicting outcomes or retry flags.
+fn write_refused(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Refusal<'a> {
+        write_outcome: &'a str,
+        retryable: bool,
+        code: Option<&'a str>,
+    }
+    serde_json::from_slice::<Refusal>(bytes).is_ok_and(|refusal| {
+        refusal.retryable
+            && refusal.write_outcome == "not-committed"
+            && !matches!(
+                refusal.code,
+                Some("cancelled" | "timeout" | "query-timeout")
+            )
+    })
+}
+
 /// The error of a non-2xx response, with the server's JSON error body when it has one.
 async fn status_error(
     r: &Req,
@@ -820,7 +858,8 @@ async fn status_error(
     let retryable = retry::retryable_status(status, &headers, r.safe)
         && !matches!(cause, StatusCause::Cancelled | StatusCause::Timeout)
         && body["retryable"] != false
-        && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"));
+        && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"))
+        && (r.safe || (!truncated && json_diagnostic(&headers) && write_refused(&bytes)));
     let status = status.as_u16();
     let message = s("error")
         .or_else(|| s("error_description"))
@@ -862,6 +901,29 @@ async fn status_error(
         retry_after: retry::retry_after(&headers),
         body,
     }))
+}
+
+#[tokio::test]
+async fn an_interrupted_refusal_cannot_authorize_a_write() {
+    let bytes = Bytes::from_static(br#"{"writeOutcome":"not-committed","retryable":true}"#);
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
+        Ok(bytes),
+        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+    ]));
+    let response = axum::http::Response::builder()
+        .status(503)
+        .header("retry-after", "0")
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap();
+    let req = Req::new(
+        Method::POST,
+        Url::parse("https://example.org/update").unwrap(),
+    );
+    let failure = status_error(&req, response.into(), None).await.unwrap();
+    assert!(failure.truncated);
+    assert!(!failure.retryable);
+    assert!(failure.write_outcome.is_none());
 }
 
 /// Base64 for the Basic header, without a dependency.

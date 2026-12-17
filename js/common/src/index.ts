@@ -788,22 +788,30 @@ export interface SparqlDataset {
   construct(q: string, o?: QueryOptions): Promise<QuadsResult>;
   update(u: string, o?: UpdateOptions): Promise<UpdateResult>;
 }
-export function unsigned(value: number | bigint, name = 'integer'): string {
+function checkedU64(value: unknown, name: string): bigint {
+  if (
+    typeof value !== 'number' &&
+    typeof value !== 'bigint' &&
+    !(typeof value === 'string' && /^\d+$/.test(value))
+  )
+    throw new InvalidInputError(`${name} must be an unsigned integer`);
   if (typeof value === 'number' && !Number.isSafeInteger(value))
     throw new InvalidInputError(`${name} must be a safe integer or bigint`);
   const v = BigInt(value);
   if (v < 0n || v > 18446744073709551615n) throw new InvalidInputError(`${name} is outside u64`);
-  return String(v);
+  return v;
+}
+export function unsigned(value: number | bigint, name = 'integer'): string {
+  return String(checkedU64(value, name));
 }
 export function receiptOf(value: any): CommitReceipt | undefined {
   const r = value?.receipt ?? value;
   if (!r?.commit || !r?.datasetId) return undefined;
   const c = { ...r.commit };
-  for (const key of ['seq', 'parent', 'inserted', 'deleted', 'quads'])
-    if (c[key] != null) {
-      if (typeof c[key] === 'number' && !Number.isSafeInteger(c[key]))
-        throw new InvalidInputError(`Remote ${key} exceeds JavaScript's safe integer range`);
-      c[key] = BigInt(unsigned(c[key], `Remote ${key}`));
-    }
+  for (const key of ['seq', 'parent', 'inserted', 'deleted', 'quads']) {
+    const n = c[key];
+    if (key !== 'seq' && n == null) continue;
+    c[key] = checkedU64(n, `Remote ${key}`);
+  }
   return { ...r, commit: c };
 }

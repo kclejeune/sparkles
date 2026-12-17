@@ -840,6 +840,10 @@ test('queries and Explain share sparse inference overrides on historical reads',
     for (const inference of [
       { mode: 'classify' },
       { maxDerived: 0 },
+      { maxDerived: NaN },
+      { maxDerived: Infinity },
+      { maxDerived: 1.5 },
+      { maxDerived: null },
       { mode: 'off', profile: 'owl-ql' },
       { mode: 'materialized', maxDerived: 1 },
       { profile: 'unknown' },
@@ -1044,4 +1048,57 @@ test('a lost write response preserves its cause and forbids replay', async () =>
     invalid.update('INSERT DATA {}'),
     (e) => e.details.writeOutcome === 'unknown',
   );
+});
+
+test('malformed receipt integers never turn into commit identifiers or counts', async () => {
+  for (const commit of [
+    { seq: null },
+    { seq: true },
+    { seq: false },
+    { seq: 5, inserted: false },
+  ]) {
+    const ds = dataset(async () => Response.json({ datasetId: 'id', committed: true, commit }));
+    await assert.rejects(
+      ds.update('INSERT DATA {}'),
+      (e) =>
+        e instanceof InvalidInputError &&
+        e.details.writeOutcome === 'unknown' &&
+        !e.details.retryable,
+    );
+  }
+});
+
+test('invalid UTF-8 in a diagnostic preserves the cause and the readable text', async () => {
+  const ds = dataset(
+    async () =>
+      new Response(
+        new Blob(['{"code":"cancelled","error":"bad ', new Uint8Array([0xff]), ' input"}']),
+        { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '0' } },
+      ),
+  );
+  await assert.rejects(
+    ds.ask('ASK {}'),
+    (e) => e instanceof CancelledError && e.message === 'bad � input' && !e.details.retryable,
+  );
+  const plain = dataset(async () => new Response(new Uint8Array([65, 255, 66]), { status: 400 }));
+  await assert.rejects(plain.ask('ASK {}'), (e) => e.message === 'A�B');
+});
+
+test('a JSON reviver without source context cannot erase a budget field', async () => {
+  const ds = dataset(async () =>
+    Response.json({ budget: 'rows', limit: 2 ** 53, requested: 2 ** 54 }, { status: 507 }),
+  );
+  const parse = JSON.parse;
+  try {
+    JSON.parse = (text, reviver) => parse(text, reviver && ((key, value) => reviver(key, value)));
+    await assert.rejects(
+      ds.ask('ASK {}'),
+      (e) =>
+        e instanceof BudgetExceededError &&
+        e.details.limit === 2 ** 53 &&
+        e.details.requested === 2 ** 54,
+    );
+  } finally {
+    JSON.parse = parse;
+  }
 });

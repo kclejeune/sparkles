@@ -204,6 +204,11 @@ function wireOptions(options: QueryOptions | UpdateOptions = {}) {
 }
 function wireObject(options: QueryOptions | UpdateOptions) {
   const { signal, onProgress: _onProgress, ...rest } = options;
+  if ('inference' in options) {
+    const limit = options.inference?.maxDerived;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0))
+      throw new InvalidInputError('maxDerived must be a positive safe integer');
+  }
   const object: any = { ...rest };
   delete object.factory;
   delete object.answersWhenStopped;

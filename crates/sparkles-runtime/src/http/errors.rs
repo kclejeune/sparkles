@@ -93,8 +93,8 @@ impl ApiError {
     }
 
     fn respond(self) -> Response {
-        // engine errors with an outcome of their own have their own status codes (see
-        // `From<Error>`): 408 timeout, 503 cancelled, 507 with a `budget` field
+        // Only a typed cancellation counts as cancelled. Busy writers and
+        // unavailable datasets also return 503.
         let budget = self
             .1
             .get("budget")
@@ -105,17 +105,9 @@ impl ApiError {
             StatusCode::SERVICE_UNAVAILABLE if budget == Some(BudgetKind::ServerMemory) => {
                 Some(Outcome::Budget)
             }
-            // a dataset that does not serve yet is an error of the server, not a
-            // cancelled request
-            StatusCode::SERVICE_UNAVAILABLE
-                if matches!(
-                    self.1.get("code").and_then(J::as_str),
-                    Some("dataset-opening" | "dataset-failed")
-                ) =>
-            {
-                None
+            StatusCode::SERVICE_UNAVAILABLE if self.1["code"] == "cancelled" => {
+                Some(Outcome::Cancelled)
             }
-            StatusCode::SERVICE_UNAVAILABLE => Some(Outcome::Cancelled),
             StatusCode::INSUFFICIENT_STORAGE if budget.is_some() => Some(Outcome::Budget),
             _ => None,
         };
@@ -424,6 +416,13 @@ impl From<Error> for ApiError {
         };
         let body = match e {
             Error::SparqlSyntax(_) => syntax_error_body(&msg),
+            Error::Cancelled => json!({ "error": msg, "code": e.code(), "retryable": false }),
+            Error::WriterBusy => json!({
+                "error": msg,
+                "code": e.code(),
+                "retryable": true,
+                "writeOutcome": "not-committed",
+            }),
             Error::HistoryGone(g) => history::gone_body(&g),
             Error::Rejected(r) => return validation::rejection(&r),
             Error::HistoryUnsupported(_) => json!({ "error": msg, "code": "history-unsupported" }),
@@ -616,16 +615,50 @@ pub async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::syntax_error_body;
+    #[tokio::test]
+    async fn service_unavailable_distinguishes_busy_from_cancelled_on_the_wire() {
+        use super::{
+            ApiError, Error, IntoResponse, Outcome, RequestReport, StatusCode,
+            finalize_error_response,
+        };
+
+        for (error, code, outcome) in [
+            (Error::Cancelled, "cancelled", Some(Outcome::Cancelled)),
+            (Error::WriterBusy, "writer-busy", None),
+        ] {
+            let mut response = ApiError::from(error).into_response();
+            finalize_error_response(&mut response, Some("r1".into()), false);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<RequestReport>()
+                    .unwrap()
+                    .outcome,
+                outcome
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["code"], code);
+            assert_eq!(json["requestId"], "r1");
+            assert_eq!(json["retryable"], code == "writer-busy");
+            if code == "writer-busy" {
+                assert_eq!(json["writeOutcome"], "not-committed");
+            } else {
+                assert!(json.get("writeOutcome").is_none());
+            }
+        }
+    }
+
     #[test]
     fn writer_busy_maps_to_service_unavailable() {
         use super::{ApiError, Error, StatusCode};
 
         let busy = ApiError::from(Error::WriterBusy);
         assert_eq!(busy.0, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            busy.1,
-            serde_json::json!({"error": "another write is in progress"})
-        );
+        assert_eq!(busy.message(), "another write is in progress");
         for (error, expected) in [
             (
                 Error::PreconditionFailed("changed".into()),

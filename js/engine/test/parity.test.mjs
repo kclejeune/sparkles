@@ -384,6 +384,25 @@ test('long-held write transaction emits SPARKLES_LONG_TRANSACTION warning when t
   }
 });
 
+test('invalid derived limits cannot silently inherit the dataset setting', async () => {
+  const ds = Dataset.memory();
+  try {
+    await ds.reasoning.setQuerySetting({
+      default: 'demand',
+      profile: 'rdfs',
+      budget: { maxDerived: 10 },
+    });
+    for (const maxDerived of [NaN, Infinity, -Infinity, 1.5, 0, 2 ** 53, null]) {
+      const options = { inference: { maxDerived } };
+      await assert.rejects(async () => ds.ask('ASK {}', options), InvalidInputError);
+      await assert.rejects(async () => ds.explain('ASK {}', options), InvalidInputError);
+    }
+    assert.equal(await ds.ask('ASK {}', { inference: {} }), true);
+  } finally {
+    await ds.close();
+  }
+});
+
 test('query settings and inference overrides follow the execution snapshot', async () => {
   const path = await mkdtemp(join(tmpdir(), 'sparkles-policy-'));
   const query = 'SELECT ?x { ?x a <urn:Person> } ORDER BY ?x';
