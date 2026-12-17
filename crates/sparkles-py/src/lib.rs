@@ -11,6 +11,7 @@ static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
 mod admin;
 mod algorithms;
 mod backups;
+mod batches;
 mod branches;
 mod catalog;
 mod dataset;

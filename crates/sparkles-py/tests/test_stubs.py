@@ -53,6 +53,7 @@ def test_async_consumer_types(tmp_path: Path) -> None:
     source = tmp_path / "async_consumer.py"
     source.write_text(
         "from sparkles import QuerySolutions, QuerySolution, Quad, UpdateStats, aio\n"
+        "from sparkles import administration as admin\n"
         "async def consume() -> None:\n"
         "    async with aio.Dataset() as ds:\n"
         "        rows: QuerySolutions = await ds.select('SELECT * {}')\n"
@@ -72,6 +73,10 @@ def test_async_consumer_types(tmp_path: Path) -> None:
         "        dumped: bytes | None = await ds.dump(format='ntriples')\n"
         "        snaps = await ds.snapshots.list()\n"
         "        comp = await ds.compact()\n"
+        "        report: admin.SchemaReport = await ds.schema.report()\n"
+        "        quota: admin.QuotaStatus = await ds.settings.quota.get()\n"
+        "        async with await ds.quad_cursor() as scan:\n"
+        "            found: Quad = await anext(scan)\n"
     )
     env = dict(
         os.environ,
@@ -92,6 +97,8 @@ def test_async_consumer_types(tmp_path: Path) -> None:
         "from sparkles import aio\n"
         "async def wrong(ds: aio.Dataset, cursor: aio.QueryCursor) -> None:\n"
         "    await ds.select(123)\n"
+        "    await ds.settings.quota.set(max_bytes='bad')\n"
+        "    unknown = (await ds.schema.report())['missing']\n"
         "    for row in cursor:\n"
         "        pass\n"
         "    with ds:\n"
@@ -102,6 +109,8 @@ def test_async_consumer_types(tmp_path: Path) -> None:
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert 'Argument 1 to "select"' in result.stdout
+    assert 'Argument "max_bytes"' in result.stdout
+    assert 'has no key "missing"' in result.stdout
     assert 'has no attribute "__iter__"' in result.stdout
     assert 'has no attribute "__enter__"' in result.stdout
 

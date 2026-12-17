@@ -11,13 +11,13 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Generic, TypeVar, final
 
-from ._inference import InferenceOverrides
 from ._aio_admin import (
     Branches,
     GeoIndex,
     History,
     Indexes,
     Reasoning,
+    Schema,
     Settings,
     Snapshots,
     StoredQueries,
@@ -25,16 +25,25 @@ from ._aio_admin import (
     Validation,
     VectorIndexes,
 )
-from ._aio_common import _ProgressBridge, _deadline, _finish, _options, _remaining, _token
+from ._aio_common import (
+    _deadline,
+    _finish,
+    _options,
+    _ProgressBridge,
+    _remaining,
+    _token,
+)
 from ._aio_transaction import Transaction
 from ._aio_worker import _Worker
 from ._errors import CancelledError, InvalidInputError
+from ._inference import InferenceOverrides
 from ._sparkles import CancelToken
 from ._sparkles import Dataset as _NativeDataset
 
 _T = TypeVar("_T")
 _C = TypeVar("_C", bound="_Cursor[Any]")
 __all__ = [
+    "BatchStream",
     "Branches",
     "Dataset",
     "GeoIndex",
@@ -44,6 +53,7 @@ __all__ = [
     "PreparedQuery",
     "QueryCursor",
     "Reasoning",
+    "Schema",
     "Settings",
     "Snapshots",
     "StoredQueries",
@@ -584,10 +594,8 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> list[bool]:
-        items = list(quads)
-        return await self._call(
-            lambda ds: ds.contains_all(items), cancel=cancel, timeout=timeout
-        )
+        async with await self.probe_cursor(quads, cancel=cancel, timeout=timeout) as stream:
+            return [answer async for answer in stream]
 
     async def count(
         self, *, cancel: CancelToken | None = None, timeout: float | None = None
@@ -611,11 +619,77 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> list[Any]:
-        return await self._call(
-            lambda ds: list(ds.quads_for_pattern(subject, predicate, object, graph_name)),
-            cancel=cancel,
-            timeout=timeout,
+        async with await self.quad_cursor(
+            subject, predicate, object, graph_name, cancel=cancel, timeout=timeout
+        ) as stream:
+            return [quad async for quad in stream]
+
+    async def quad_cursor(
+        self,
+        subject: Any = None,
+        predicate: Any = None,
+        object: Any = None,
+        graph_name: Any = None,
+        *,
+        batch_rows: int = 1024,
+        batch_bytes: int = 1048576,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> BatchStream[Any]:
+        """Stream one quad pattern from the snapshot at cursor creation."""
+        return await self._batches(
+            lambda ds: ds._quad_batches(subject, predicate, object, graph_name),
+            batch_rows,
+            batch_bytes,
+            cancel,
+            timeout,
         )
+
+    async def probe_cursor(
+        self,
+        quads: Iterable[Any],
+        *,
+        batch_rows: int = 1024,
+        batch_bytes: int = 1048576,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> BatchStream[bool]:
+        """Read the input on the worker and test every quad against one snapshot."""
+        return await self._batches(
+            lambda ds: ds._probe_batches(quads),
+            batch_rows,
+            batch_bytes,
+            cancel,
+            timeout,
+        )
+
+    async def _batches(
+        self,
+        create: Callable[[Any], Any],
+        rows: int,
+        size: int,
+        cancel: CancelToken | None,
+        timeout: float | None,
+    ) -> BatchStream[Any]:
+        if any(type(n) is not int or n <= 0 for n in (rows, size)):
+            raise InvalidInputError("batch limits must be positive integers")
+        deadline = _deadline({"timeout": timeout})
+        native = await self._ensure_open()
+        token = _token(cancel)
+        self._worker.retain()
+
+        def open_stream() -> Any:
+            _remaining(deadline)
+            return create(native)
+
+        try:
+            source = await self._worker.call(
+                open_stream, token, discard=lambda s: s.close()
+            )
+            return BatchStream(self._worker, token, source, rows, size, deadline)
+        except BaseException:
+            await self._worker.release()
+            raise
 
     async def clear_graph(
         self,
@@ -797,6 +871,10 @@ class Dataset:
         return Branches(self)
 
     @property
+    def schema(self) -> Schema:
+        return Schema(self)
+
+    @property
     def settings(self) -> Settings:
         return Settings(self)
 
@@ -878,18 +956,20 @@ class Dataset:
             await self._worker.release()
 
 
-class _Cursor(Generic[_T]):
+class BatchStream(Generic[_T]):
+    """A single-consumer, loop-bound iterator holding one worker lease."""
+
     def __init__(
         self,
         worker: _Worker,
         token: CancelToken,
         native: Any,
-        stats: dict[str, Any],
-        plan: dict[str, Any],
-        variables: Any,
+        rows: int,
+        size: int,
+        deadline: float | None,
     ) -> None:
         self._worker, self._token, self._native = worker, token, native
-        self._stats, self._plan, self._variables = stats, plan, variables
+        self._rows, self._size, self._deadline = rows, size, deadline
         self._pending: deque[_T] = deque()
         self._emitted = 0
         self._closed = False
@@ -897,17 +977,21 @@ class _Cursor(Generic[_T]):
         self._error: BaseException | None = None
         self._close_task: asyncio.Task[None] | None = None
 
-    @property
-    def status(self) -> str:
-        if self._error is not None:
-            return "failed"
-        status = self._stats["status"]
-        return "open" if status == "complete" and self._pending else status
+    async def _fetch(self) -> Any:
+        def read() -> Any:
+            _remaining(self._deadline)
+            result = self._native._next_batch(self._rows, self._size, self._token)
+            _remaining(self._deadline)
+            if self._token.cancelled:
+                raise CancelledError("stream cancelled")
+            return result
 
-    def __aiter__(self) -> _Cursor[_T]:
+        return await self._worker.call(read, self._token)
+
+    def __aiter__(self) -> BatchStream[_T]:
         return self
 
-    async def __aenter__(self) -> _Cursor[_T]:
+    async def __aenter__(self) -> BatchStream[_T]:
         self._worker._bind()
         return self
 
@@ -925,16 +1009,11 @@ class _Cursor(Generic[_T]):
             raise InvalidInputError("a cursor operation is in progress")
         self._busy = True
         try:
+            if self._token.cancelled:
+                raise CancelledError("stream cancelled")
+            _remaining(self._deadline)
             if not self._pending:
-                native = self._native
-
-                # The plan is read when it is asked for and when the cursor closes, so a
-                # batch brings only the statistics that `status` reads.
-                def fetch() -> tuple[Any, dict[str, Any]]:
-                    rows = native._next_batch()
-                    return rows, native.stats()
-
-                rows, self._stats = await self._worker.call(fetch, self._token)
+                rows = await self._fetch()
                 if rows is None:
                     self._busy = False
                     await self.aclose()
@@ -951,9 +1030,11 @@ class _Cursor(Generic[_T]):
             self._emitted += 1
             return result
         except StopAsyncIteration:
+            if not self._closed:
+                await self.aclose()
             raise
         except BaseException as error:
-            self._error = error
+            self._error = InvalidInputError(str(error))
             try:
                 await self.aclose()
             except BaseException as cleanup:
@@ -961,6 +1042,84 @@ class _Cursor(Generic[_T]):
             raise
         finally:
             self._busy = False
+
+    async def aclose(self) -> None:
+        self._worker._bind()
+        if self._close_task is None:
+            self._closed = True
+            self._token.cancel()
+            self._close_task = asyncio.create_task(self._close())
+        await _finish(self._close_task)
+
+    async def _close(self) -> None:
+        try:
+            await self._worker.call(self._native.close, _token(), interruptible=False)
+        finally:
+            self._pending.clear()
+            self._native = None
+            await self._worker.release()
+
+
+class _Cursor(BatchStream[_T]):
+    def __init__(
+        self,
+        worker: _Worker,
+        token: CancelToken,
+        native: Any,
+        stats: dict[str, Any],
+        plan: dict[str, Any],
+        variables: Any,
+    ) -> None:
+        super().__init__(worker, token, native, 0, 0, None)
+        self._stats, self._plan, self._variables = stats, plan, variables
+
+    @property
+    def status(self) -> str:
+        if self._error is not None:
+            return "failed"
+        status = self._stats["status"]
+        return "open" if status == "complete" and self._pending else status
+
+    async def _fetch(self) -> Any:
+        native = self._native
+
+        def fetch() -> tuple[Any, dict[str, Any]]:
+            return native._next_batch(), native.stats()
+
+        rows, self._stats = await self._worker.call(fetch, self._token)
+        return rows
+
+    async def serialize(
+        self, output: Any = None, format: str | None = None, *, partial: bool = False
+    ) -> bytes | None:
+        """Consume the cursor. After iteration, partial=True writes only the suffix."""
+        self._worker._bind()
+        if self._closed or self._busy:
+            raise InvalidInputError("expected an idle open cursor")
+        if self._emitted and partial is not True:
+            raise InvalidInputError("use partial=True to serialize only remaining rows")
+        native = self._native
+        if format is None:
+            format = "json" if isinstance(self, QueryCursor) else "turtle"
+
+        def write() -> tuple[bytes | None, int]:
+            if self._emitted:
+                data = native._serialize_remaining(list(self._pending), output, format)
+            else:
+                data = native.serialize(output, format)
+            return data, native.stats()["emittedRows"]
+
+        self._busy = True
+        try:
+            result, self._emitted = await self._worker.call(write, self._token)
+            self._pending.clear()
+            return result
+        except BaseException as error:
+            self._error = InvalidInputError(str(error))
+            raise
+        finally:
+            self._busy = False
+            await self.aclose()
 
     async def stats(self) -> dict[str, Any]:
         self._worker._bind()
@@ -981,14 +1140,6 @@ class _Cursor(Generic[_T]):
                 self._native.plan, _token(), interruptible=False
             )
         return dict(self._plan)
-
-    async def aclose(self) -> None:
-        self._worker._bind()
-        if self._close_task is None:
-            self._closed = True
-            self._token.cancel()
-            self._close_task = asyncio.create_task(self._close())
-        await _finish(self._close_task)
 
     async def _close(self) -> None:
         pending = bool(self._pending) or self._busy

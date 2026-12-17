@@ -7068,6 +7068,20 @@ Their `stats`, `plan` and `aclose` methods are awaited, and SELECT cursor variab
 remain `Variable` objects. The async signatures are in
 `crates/sparkles-py/python/sparkles/aio.pyi`.
 
+`await ds.quad_cursor(predicate=p)` scans a pattern and
+`await ds.probe_cursor(quads)` tests membership in input order. Each captures
+one snapshot when opened. The worker consumes the probe iterable incrementally.
+`batch_rows` and `batch_bytes` bound each delivery by count and estimated decoded
+size. One oversized item can travel alone, and the worker can hold one more quad
+for the next batch. `quads_for_pattern` and `contains_all` collect lists.
+
+`await cursor.serialize()` consumes a fresh SELECT or graph cursor. After iteration
+starts, `await cursor.serialize(partial=True)` writes the remaining rows, including
+the unread portion of the current batch. It uses the original execution and closes
+the cursor. The [administration types](../crates/sparkles-py/python/sparkles/administration.py)
+describe cursor plans and statistics, explanations, schema reports, history and
+settings. These results retain their native dictionary keys.
+
 Use async context management or `await cursor.aclose()` when stopping early. A bare
 `async for` followed by `break` does not immediately close its cursor. Transactions
 commit on normal context exit and roll back on an exception while still open.

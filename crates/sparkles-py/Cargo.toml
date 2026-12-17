@@ -31,6 +31,7 @@ sparkles-alloc = { path = "../sparkles-alloc", optional = true, features = ["loc
 rustc-hash = "2"
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
 oxrdfio = { version = "0.2", features = ["rdf-12"] }
+sparesults = { version = "0.3", features = ["sparql-12"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

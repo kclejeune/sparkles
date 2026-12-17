@@ -10,9 +10,9 @@ import builtins
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol, final
 
-from ._inference import EffectiveInference, InferenceOverrides, InferencePolicy
-from ._aio_common import _ProgressBridge, _deadline, _remaining, _token
+from ._aio_common import _deadline, _ProgressBridge, _remaining, _token
 from ._aio_worker import _Worker
+from ._inference import EffectiveInference, InferenceOverrides, InferencePolicy
 from ._sparkles import CancelToken
 
 _OMITTED: Any = object()
@@ -503,6 +503,41 @@ class _SettingHandle(_HandleBase):
             cancel=cancel,
             timeout=timeout,
             write=True,
+        )
+
+
+@final
+class Schema(_HandleBase):
+    async def report(
+        self,
+        *,
+        graph: str = "default",
+        declared_graph: str | None = None,
+        include_inferred: bool = True,
+        at: int | str | None = None,
+        limit: int = 1000,
+        cursor: str | None = None,
+        max_entries: int = 100000,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.schema.report(
+                graph=graph,
+                declared_graph=declared_graph,
+                include_inferred=include_inferred,
+                at=at,
+                limit=limit,
+                cursor=cursor,
+                max_entries=max_entries,
+                cancel=tok,
+                progress=prog,
+                timeout=rem,
+            ),
+            cancel=cancel,
+            progress=progress,
+            timeout=timeout,
         )
 
 

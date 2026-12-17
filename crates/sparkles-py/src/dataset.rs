@@ -889,7 +889,7 @@ impl PyDataset {
             };
             sparkles::sparql::select_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
-        crate::query_cursor::PyQueryCursor::new(cursor, cancel).py(py)
+        crate::query_cursor::PyQueryCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
     /// Open a fallible CONSTRUCT / DESCRIBE iterator over bounded engine batches.
@@ -963,7 +963,7 @@ impl PyDataset {
             };
             sparkles::sparql::graph_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
-        crate::query_cursor::PyGraphCursor::new(cursor, cancel).py(py)
+        crate::query_cursor::PyGraphCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
     /// Run an ASK query.
@@ -1302,6 +1302,43 @@ impl PyDataset {
             return Ok(PyQuadIterator::from_memory_scan(scan()));
         }
         Ok(PyQuadIterator::from_scan(py.detach(scan)))
+    }
+
+    #[pyo3(signature = (subject, predicate, object, graph_name))]
+    fn _quad_batches(
+        &self,
+        py: Python<'_>,
+        subject: Option<&Bound<'_, PyAny>>,
+        predicate: Option<&Bound<'_, PyAny>>,
+        object: Option<&Bound<'_, PyAny>>,
+        graph_name: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<crate::batches::Batches> {
+        let s = opt(subject, subject_from_py)?;
+        let p = opt(predicate, named_node_from_py)?;
+        let o = opt(object, term_from_py)?;
+        let g = opt(graph_name, graph_from_py)?;
+        let ds = self.ds(py)?;
+        Ok(crate::batches::Batches::scan(py.detach(|| {
+            ds.quads(
+                g.as_ref().map(GraphName::as_ref),
+                s.as_ref(),
+                p.as_ref(),
+                o.as_ref(),
+            )
+        })))
+    }
+
+    fn _probe_batches(
+        &self,
+        py: Python<'_>,
+        items: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::batches::Batches> {
+        let ds = self.ds(py)?;
+        let snapshot = py.detach(|| ds.store().snapshot());
+        Ok(crate::batches::Batches::probes(
+            snapshot,
+            items.try_iter()?.unbind(),
+        ))
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<PyQuadIterator> {

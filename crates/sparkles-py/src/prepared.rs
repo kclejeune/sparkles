@@ -411,7 +411,7 @@ impl PyPreparedQuery {
             };
             sparkles::sparql::select_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
-        crate::query_cursor::PyQueryCursor::new(cursor, cancel).py(py)
+        crate::query_cursor::PyQueryCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
     #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
@@ -485,7 +485,7 @@ impl PyPreparedQuery {
             };
             sparkles::sparql::graph_cursor(snapshot, &query, &opts, &cursor_opts)
         })?;
-        crate::query_cursor::PyGraphCursor::new(cursor, cancel).py(py)
+        crate::query_cursor::PyGraphCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
     #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]

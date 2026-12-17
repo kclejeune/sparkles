@@ -846,6 +846,13 @@ impl PyQuerySolution {
         }
     }
 
+    pub(crate) fn cursor_terms(&self) -> sparkles::Result<&[Option<Term>]> {
+        match &self.values {
+            Values::Terms(values) => Ok(values),
+            _ => Err(sparkles::Error::invalid("expected a cursor row")),
+        }
+    }
+
     fn width(&self) -> usize {
         match &self.values {
             Values::Terms(v) => v.len(),

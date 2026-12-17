@@ -51,7 +51,7 @@ impl PyCancelToken {
     }
 
     #[getter]
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.flag.load(Ordering::Relaxed)
             || self
                 .additional

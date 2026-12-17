@@ -38,6 +38,12 @@ fn term_bytes(term: &oxrdf::Term) -> usize {
     }
 }
 
+fn row_bytes(row: &[Option<oxrdf::Term>]) -> usize {
+    row.iter()
+        .map(|cell| cell.as_ref().map_or(64, term_bytes))
+        .sum()
+}
+
 /// The text of a subject.
 fn subject_bytes(subject: &oxrdf::NamedOrBlankNode) -> usize {
     match subject {
@@ -47,7 +53,7 @@ fn subject_bytes(subject: &oxrdf::NamedOrBlankNode) -> usize {
 }
 
 /// [`term_bytes`] for every field of a quad.
-fn quad_bytes(quad: &oxrdf::Quad) -> usize {
+pub(crate) fn quad_bytes(quad: &oxrdf::Quad) -> usize {
     192 + subject_bytes(&quad.subject)
         + quad.predicate.as_str().len()
         + term_bytes(&quad.object)
@@ -113,10 +119,7 @@ impl State {
             // The row kept ahead owns its terms, as the Python solution will.
             let row = row.values().to_vec();
             // an unbound cell still takes its place in the row
-            bytes += row
-                .iter()
-                .map(|cell| cell.as_ref().map_or(64, term_bytes))
-                .sum::<usize>();
+            bytes += row_bytes(&row);
             self.row += 1;
             self.ahead.push_back(row);
         }
@@ -317,10 +320,15 @@ pub struct PyQueryCursor {
     vars: Arc<Vars>,
     state: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
+    batch_bytes: usize,
 }
 
 impl PyQueryCursor {
-    pub(crate) fn new(cursor: QueryCursor, cancel: Arc<AtomicBool>) -> sparkles::Result<Self> {
+    pub(crate) fn new(
+        cursor: QueryCursor,
+        cancel: Arc<AtomicBool>,
+        batch_bytes: usize,
+    ) -> sparkles::Result<Self> {
         let vars = Vars::new(cursor.variables());
         let stats = cursor.stats();
         let plan = cursor.plan_json()?;
@@ -336,6 +344,7 @@ impl PyQueryCursor {
                 plan,
                 serializing: false,
             })),
+            batch_bytes,
             cancel,
         })
     }
@@ -439,10 +448,10 @@ impl PyQueryCursor {
         self.state.try_lock().ok().map(|state| state.ahead.len())
     }
 
-    /// Internal async bridge: deliver one remaining native batch, without prefetch. The
-    /// whole batch is decoded in one detached call, so the event loop's thread can run
-    /// while it is.
+    /// Bound decoded text as well as engine IDs. A single large item can
+    /// exceed the target. Never fetch a second engine batch to fill this one.
     fn _next_batch(&self, py: Python<'_>) -> PyResult<Option<Vec<Py<PyQuerySolution>>>> {
+        let limit = self.batch_bytes;
         let state = self.state.clone();
         let rows = interrupt::run(py, &self.cancel, move || {
             let mut state = state
@@ -457,11 +466,24 @@ impl PyQueryCursor {
                 };
                 rows.push(first);
             }
-            while state.buffered() {
-                match state.next_row()? {
-                    Some(row) => rows.push(row),
-                    None => break,
+            let mut bytes: usize = rows.iter().map(|item| row_bytes(item)).sum();
+            while rows.len() < 1024 && bytes < limit && state.buffered() {
+                // Defer a decoding failure to its own fetch, after the valid prefix.
+                let Some(Ok(row)) = state.batch.as_ref().map(|b| b.row(state.row)) else {
+                    break;
+                };
+                bytes = bytes.saturating_add(row_bytes(row.values()));
+                if bytes > limit {
+                    break;
                 }
+                rows.push(row.values().to_vec());
+                state.row += 1;
+                state.emitted += 1;
+            }
+            // Handed-out Python objects own their terms, so a drained batch
+            // need not pin the query's snapshot and local vocabulary.
+            if !state.buffered() {
+                state.batch = None;
             }
             Ok(Some(rows))
         })?;
@@ -516,6 +538,71 @@ impl PyQueryCursor {
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, PyTuple>) -> PyResult<bool> {
         self.close(py)?;
         Ok(false)
+    }
+
+    /// Async iteration has already fetched the first batch. Write its unconsumed
+    /// rows first, then drain this same execution without rerunning the query.
+    #[pyo3(signature = (pending, output, format))]
+    fn _serialize_remaining<'py>(
+        &self,
+        py: Python<'py>,
+        pending: Vec<Py<PyQuerySolution>>,
+        output: Option<&Bound<'py, PyAny>>,
+        format: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        use sparesults::{QueryResultsFormat, QueryResultsSerializer};
+        let fmt = match SolutionsFormat::from_name(format) {
+            Some(SolutionsFormat::Json) => QueryResultsFormat::Json,
+            Some(SolutionsFormat::Xml) => QueryResultsFormat::Xml,
+            Some(SolutionsFormat::Csv) => QueryResultsFormat::Csv,
+            Some(SolutionsFormat::Tsv) => QueryResultsFormat::Tsv,
+            _ => return Err(invalid(py, "expected json, xml, csv or tsv")),
+        };
+        let out = output_from_py(output)?;
+        let vars = self.vars.clone();
+        let state = self.state.clone();
+        let ctl = sparkles::task::Control::with_cancel(self.cancel.clone());
+        let buf = py
+            .detach(|| {
+                let mut state = state
+                    .try_lock()
+                    .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
+                let names: Vec<_> = vars
+                    .names()
+                    .iter()
+                    .map(oxrdf::Variable::new_unchecked)
+                    .collect();
+                write_checked(
+                    out,
+                    None,
+                    crate::export::DEFAULT_LIMIT,
+                    &|| ctl.check(),
+                    |w| {
+                        let mut writer = QueryResultsSerializer::from_format(fmt)
+                            .serialize_solutions_to_writer(w, names.clone())?;
+                        let mut write = |row: &[Option<oxrdf::Term>]| -> sparkles::Result<()> {
+                            ctl.check()?;
+                            writer.serialize(
+                                names
+                                    .iter()
+                                    .zip(row)
+                                    .filter_map(|(v, t)| t.as_ref().map(|t| (v, t))),
+                            )?;
+                            Ok(())
+                        };
+                        for row in &pending {
+                            write(row.get().cursor_terms()?)?;
+                        }
+                        while let Some(row) = state.next_row()? {
+                            write(&row)?;
+                        }
+                        writer.finish()?;
+                        Ok(0)
+                    },
+                )
+            })
+            .py(py)?;
+        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
     }
 
     #[pyo3(signature = (output = None, format = "json"))]
@@ -680,10 +767,15 @@ impl GraphState {
 pub struct PyGraphCursor {
     state: Arc<Mutex<GraphState>>,
     cancel: Arc<AtomicBool>,
+    batch_bytes: usize,
 }
 
 impl PyGraphCursor {
-    pub(crate) fn new(cursor: GraphCursor, cancel: Arc<AtomicBool>) -> sparkles::Result<Self> {
+    pub(crate) fn new(
+        cursor: GraphCursor,
+        cancel: Arc<AtomicBool>,
+        batch_bytes: usize,
+    ) -> sparkles::Result<Self> {
         let stats = cursor.stats();
         let plan = cursor.plan_json()?;
         Ok(Self {
@@ -697,6 +789,7 @@ impl PyGraphCursor {
                 plan,
                 serializing: false,
             })),
+            batch_bytes,
             cancel,
         })
     }
@@ -791,9 +884,10 @@ impl PyGraphCursor {
         self.state.try_lock().ok().map(|state| state.ahead.len())
     }
 
-    /// Internal async bridge: deliver one remaining native batch, without prefetch, copied
-    /// in one detached call.
+    /// Bound decoded text as well as engine IDs. A single large item can
+    /// exceed the target. Never fetch a second engine batch to fill this one.
     fn _next_batch(&self, py: Python<'_>) -> PyResult<Option<Vec<Py<PyAny>>>> {
+        let limit = self.batch_bytes;
         let state = self.state.clone();
         let quads = interrupt::run(py, &self.cancel, move || {
             let mut state = state
@@ -807,11 +901,23 @@ impl PyGraphCursor {
                 };
                 quads.push(first);
             }
-            while state.buffered() {
-                match state.next_quad()? {
-                    Some(quad) => quads.push(quad),
-                    None => break,
+            let mut bytes: usize = quads.iter().map(quad_bytes).sum();
+            while quads.len() < 1024 && bytes < limit && state.buffered() {
+                let Some(quad) = state.batch.as_ref().map(|b| &b.quads()[state.row]) else {
+                    break;
+                };
+                bytes = bytes.saturating_add(quad_bytes(quad));
+                if bytes > limit {
+                    break;
                 }
+                quads.push(quad.clone());
+                state.row += 1;
+                state.emitted += 1;
+            }
+            // Handed-out Python objects own their terms, so a drained batch
+            // need not pin the query's snapshot and local vocabulary.
+            if !state.buffered() {
+                state.batch = None;
             }
             Ok(Some(quads))
         })?;
@@ -868,6 +974,42 @@ impl PyGraphCursor {
     fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, PyTuple>) -> PyResult<bool> {
         self.close(py)?;
         Ok(false)
+    }
+
+    #[pyo3(signature = (pending, output, format))]
+    fn _serialize_remaining<'py>(
+        &self,
+        py: Python<'py>,
+        pending: Vec<Py<crate::terms::PyQuad>>,
+        output: Option<&Bound<'py, PyAny>>,
+        format: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let fmt = crate::io::format_from_py(Some(format))?
+            .ok_or_else(|| invalid(py, "expected an RDF format"))?;
+        let out = output_from_py(output)?;
+        let state = self.state.clone();
+        let ctl = sparkles::task::Control::with_cancel(self.cancel.clone());
+        let buf = py
+            .detach(|| {
+                let mut state = state
+                    .try_lock()
+                    .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
+                let buffered = pending.iter().map(|q| Ok(q.get().inner.clone()));
+                let rest = std::iter::from_fn(|| state.next_quad().transpose());
+                let quads = buffered.chain(rest).map(|q| {
+                    ctl.check()?;
+                    q
+                });
+                write_checked(
+                    out,
+                    None,
+                    crate::export::DEFAULT_LIMIT,
+                    &|| ctl.check(),
+                    |w| crate::io::serialize_quads(w, fmt, Default::default(), quads, true),
+                )
+            })
+            .py(py)?;
+        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
     }
 
     #[pyo3(signature = (output = None, format = "turtle"))]
