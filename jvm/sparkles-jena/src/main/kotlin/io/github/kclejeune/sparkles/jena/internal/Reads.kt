@@ -103,9 +103,7 @@ internal class QuadIter(
     private var nextSize = FIRST_FIND_ROWS * 2
     private var pending: Quad? = null
 
-    private fun checkTxn() {
-        if (txn != null && !txn.active) throw JenaTransactionException("the transaction of this iterator has ended")
-    }
+    private var closed = false
 
     private fun fetch(): Boolean {
         val c = cursor ?: return false
@@ -126,10 +124,21 @@ internal class QuadIter(
     }
 
     override fun hasNext(): Boolean {
-        checkTxn()
+        if (closed) return false
+        try {
+            if (txn != null && !txn.active) throw JenaTransactionException("the transaction of this iterator has ended")
+            if (Thread.currentThread().isInterrupted) throw org.apache.jena.query.QueryCancelledException()
+            return advance()
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
+    }
+
+    private fun advance(): Boolean {
         while (pending == null) {
             if (row >= batch.rows && !fetch()) {
-                closeCursor()
+                close()
                 return false
             }
             val q = decodeRow()
@@ -157,7 +166,18 @@ internal class QuadIter(
         cursor = null
     }
 
-    override fun close() = closeCursor()
+    override fun close() {
+        if (closed) return
+        closed = true
+        pending = null
+        batch = EMPTY_BATCH
+        decoder.clear()
+        closeCursor()
+    }
+
+    private companion object {
+        val EMPTY_BATCH = RowBatch(0, 4, IntArray(0))
+    }
 }
 
 /** The triples of a [QuadIter], for a graph view. */

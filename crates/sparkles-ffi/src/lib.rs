@@ -121,7 +121,7 @@ pub struct DatasetOptions {
     pub blank_node_labels: BlankNodeMode,
     /// refuse every write
     pub read_only: bool,
-    /// the most terms a result's term table holds before it restarts
+    /// terms retained between batches across all open results of this dataset
     pub term_cache_size: u32,
 }
 
@@ -196,6 +196,7 @@ pub(crate) struct Inner {
     pub(crate) ds: Dataset,
     labels: Option<Arc<RwLock<LabelTable>>>,
     opts: DatasetOptions,
+    term_budget: Arc<encode::TermBudget>,
 }
 
 impl Inner {
@@ -206,8 +207,8 @@ impl Inner {
         }
     }
 
-    pub(crate) fn term_cache(&self) -> usize {
-        self.opts.term_cache_size.max(1) as usize
+    pub(crate) fn term_cache(&self) -> Arc<encode::TermBudget> {
+        self.term_budget.clone()
     }
 
     fn check_writable(&self) -> FfiResult<()> {
@@ -232,7 +233,12 @@ impl FfiDataset {
         let labels = (opts.blank_node_labels == BlankNodeMode::Dataset)
             .then(|| Arc::new(RwLock::new(LabelTable::default())));
         Arc::new(FfiDataset {
-            inner: Arc::new(Inner { ds, labels, opts }),
+            inner: Arc::new(Inner {
+                ds,
+                labels,
+                term_budget: encode::TermBudget::new(opts.term_cache_size as usize),
+                opts,
+            }),
         })
     }
 
@@ -246,6 +252,43 @@ impl FfiDataset {
             labels,
             term_cache: self.inner.term_cache(),
         }
+    }
+}
+
+fn load_syntax(format: &str) -> FfiResult<RdfSyntax> {
+    RdfSyntax::from_name(format)
+        .or_else(|| RdfSyntax::from_extension(format))
+        .ok_or_else(|| {
+            FfiError::new(
+                ErrorKind::Unsupported,
+                format!("unknown RDF format {format}"),
+            )
+        })
+}
+
+impl FfiDataset {
+    fn load_source(
+        &self,
+        mut src: Source,
+        base: Option<String>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Receipt> {
+        self.inner.check_writable()?;
+        operation.control.check()?;
+        operation.report(0.0, "loading data");
+        src.base = base;
+        let opts = sparkles::guard::WriteOptions {
+            cancel: Some(operation.control.cancel.flag()),
+            deadline: operation.control.deadline,
+            ..Default::default()
+        };
+        let receipt =
+            self.inner
+                .ds
+                .store()
+                .load_with(&[src], sparkles::commit::CommitKind::Load, &opts)?;
+        operation.report(1.0, "loaded data");
+        Ok((&receipt).into())
     }
 }
 
@@ -466,31 +509,24 @@ impl FfiDataset {
         graph: Option<String>,
         operation: Arc<FfiOperation>,
     ) -> FfiResult<Receipt> {
+        let source = Source::from_bytes(data, load_syntax(&format)?, graph_iri(graph)?);
+        self.load_source(source, base, operation)
+    }
+
+    /// A caller-owned spool. Its filename must never become the RDF base or select a
+    /// syntax or codec. Open it before taking the writer and stream from the open file.
+    pub fn load_staged(
+        &self,
+        path: String,
+        format: String,
+        base: Option<String>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Receipt> {
         self.inner.check_writable()?;
         operation.control.check()?;
-        operation.report(0.0, "loading data");
-        let f = RdfSyntax::from_name(&format)
-            .or_else(|| RdfSyntax::from_extension(&format))
-            .ok_or_else(|| {
-                FfiError::new(
-                    ErrorKind::Unsupported,
-                    format!("unknown RDF format {format}"),
-                )
-            })?;
-        let mut src = Source::from_bytes(data, f, graph_iri(graph)?);
-        src.base = base;
-        let opts = sparkles::guard::WriteOptions {
-            cancel: Some(operation.control.cancel.flag()),
-            deadline: operation.control.deadline,
-            ..Default::default()
-        };
-        let receipt =
-            self.inner
-                .ds
-                .store()
-                .load_with(&[src], sparkles::commit::CommitKind::Load, &opts)?;
-        operation.report(1.0, "loaded data");
-        Ok((&receipt).into())
+        let file = std::fs::File::open(path).map_err(sparkles::Error::from)?;
+        let source = Source::from_reader(file, load_syntax(&format)?, None);
+        self.load_source(source, base, operation)
     }
 
     pub fn capabilities(&self) -> Capabilities {

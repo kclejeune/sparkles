@@ -140,7 +140,11 @@ internal class ByteBuf(initial: Int = 256) {
  * Writes terms into a batch. A term already written at the top level of the batch is
  * sent as a repeat of its position (tag 11), so a batch of quads sends each shared IRI once.
  */
-internal class TermWriter(val buf: ByteBuf = ByteBuf(), repeats: Boolean = true) {
+internal class TermWriter(
+    val buf: ByteBuf = ByteBuf(),
+    repeats: Boolean = true,
+    private val cacheLimit: Int = Int.MAX_VALUE,
+) {
     /** `null` when every term is written in full, which suits a pattern of a few terms */
     private val positions: HashMap<Node, Int>? = if (repeats) HashMap() else null
     private var next = 0
@@ -181,7 +185,8 @@ internal class TermWriter(val buf: ByteBuf = ByteBuf(), repeats: Boolean = true)
             return
         }
         raw(n)
-        positions[n] = next++
+        if (positions.size < cacheLimit) positions[n] = next
+        next++
     }
 
     private fun raw(n: Node) {
@@ -298,8 +303,9 @@ internal fun returnPatternWriter(w: TermWriter) {
  * Writes the patterns of a batch of probes one after another, each as [encodePattern]
  * writes it. A term that an earlier pattern of the batch wrote is sent as a repeat.
  */
-internal class PatternBatch(quads: Int) {
-    private val w = TermWriter(ByteBuf(maxOf(128, 16 * quads)))
+internal class PatternBatch(quads: Int, cacheLimit: Int = Int.MAX_VALUE) {
+    private val w = TermWriter(ByteBuf(maxOf(128, 16 * minOf(quads, WRITE_BATCH_OPS))), cacheLimit = cacheLimit)
+    val full: Boolean get() = w.buf.size >= WRITE_BATCH_BYTES
 
     fun add(g: Node?, s: Node?, p: Node?, o: Node?) {
         w.graph(g)
@@ -412,6 +418,11 @@ internal class RowDecoder {
      */
     private var table: Array<Node?> = EMPTY
     private var size = 0
+
+    fun clear() {
+        table = EMPTY
+        size = 0
+    }
 
     fun decode(bytes: ByteArray): RowBatch {
         val r = ByteReader(bytes)

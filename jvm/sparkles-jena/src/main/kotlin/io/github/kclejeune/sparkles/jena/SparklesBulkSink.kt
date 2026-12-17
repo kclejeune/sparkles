@@ -74,7 +74,7 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
         writer.term(o)
         ops++
         count++
-        if (ops >= BATCH) flushPending()
+        if (ops >= BATCH || writer.buf.size >= io.github.kclejeune.sparkles.jena.internal.WRITE_BATCH_BYTES) flushPending()
     }
 
     private fun flushPending() {
@@ -117,6 +117,7 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
     /** Abort the load if it has not finished. */
     override fun close() {
         finished = true
+        writer.reset()
         val w = write
         write = null
         operation?.cancel()

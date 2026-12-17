@@ -38,6 +38,17 @@ public class SparklesProjections internal constructor(private val owner: Dataset
     }
 }
 
+/** The completed write-back, including its input snapshot and number of durable batches. */
+public data class AlgorithmWriteReport(
+    public val run: String,
+    public val algorithm: String,
+    public val sourceCommit: Long,
+    public val rows: Long,
+    public val triples: Long,
+    public val commits: Long,
+    public val status: String,
+)
+
 /** Graph algorithms over the dataset or its retained view. */
 public class SparklesAlgorithms internal constructor(private val owner: DatasetGraphSparkles) {
     public fun projections(): SparklesProjections = SparklesProjections(owner)
@@ -55,5 +66,21 @@ public class SparklesAlgorithms internal constructor(private val owner: DatasetG
     public fun runWrite(request: JsonObject, options: AlgorithmOptions, author: String?, operation: SparklesOperation): JsonObject {
         owner.checkNoTxn("algorithms.runWrite")
         return document(ffi { owner.handle.ffi.algorithmRunWrite(request.bytes(), options.native(owner), author, operation.native) }).asObject
+    }
+
+    /** Typed form of [runWrite], with the same partial-commit semantics. */
+    @JvmOverloads
+    public fun runWriteReport(
+        request: JsonObject,
+        options: AlgorithmOptions = AlgorithmOptions(),
+        author: String? = null,
+        operation: SparklesOperation? = null,
+    ): AlgorithmWriteReport {
+        val report = if (operation == null) runWrite(request, options, author) else runWrite(request, options, author, operation)
+        return AlgorithmWriteReport(
+            report.getString("run"), report.getString("algorithm"), report.getNumber("sourceCommit").toLong(),
+            report.getNumber("rows").toLong(), report.getNumber("triples").toLong(),
+            report.getNumber("commits").toLong(), report.getString("status"),
+        )
     }
 }

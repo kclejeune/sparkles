@@ -207,10 +207,16 @@ pub struct FfiCursor {
 
 impl CursorState {
     /// Up to `max` quads as a batch of four columns, the graph first, with its row count.
-    fn batch(&mut self, snap: &Snapshot, labels: &Labels, max: u32) -> FfiResult<(Vec<u8>, u32)> {
+    fn batch(
+        &mut self,
+        snap: &Snapshot,
+        labels: &Labels,
+        max: u32,
+        max_bytes: usize,
+    ) -> FfiResult<(Vec<u8>, u32)> {
         let mut w = RowWriter::new(&mut self.table, 4);
         labels.with(|_, label| -> FfiResult<()> {
-            while w.rows() < max {
+            while w.rows() < max && w.bytes() < max_bytes {
                 let q = match self.peeked.take() {
                     Some(q) => q,
                     None => match self.iter.next_ids() {
@@ -273,17 +279,19 @@ impl FfiCursor {
                 *st = CursorInner::Failed(msg.clone());
                 return Err(FfiError::new(ErrorKind::Other, msg));
             }
-            CursorInner::Open(mut s) => match s.batch(&self.snap, &self.labels, requested) {
-                Ok((batch, rows)) => {
-                    let done = s.done;
-                    let rest = (!done).then_some(s);
-                    (Batch { batch, done }, rows, rest)
+            CursorInner::Open(mut s) => {
+                match s.batch(&self.snap, &self.labels, requested, encode::MAX_BATCH_BYTES) {
+                    Ok((batch, rows)) => {
+                        let done = s.done;
+                        let rest = (!done).then_some(s);
+                        (Batch { batch, done }, rows, rest)
+                    }
+                    Err(e) => {
+                        *st = CursorInner::Open(s);
+                        return Err(e);
+                    }
                 }
-                Err(e) => {
-                    *st = CursorInner::Open(s);
-                    return Err(e);
-                }
-            },
+            }
             CursorInner::Done => (
                 Batch {
                     batch: encode::empty_batch(4),
@@ -341,19 +349,21 @@ impl FfiCursor {
                 *st = CursorInner::Failed(msg.clone());
                 Err(FfiError::new(ErrorKind::Other, msg))
             }
-            CursorInner::Open(mut s) => match s.batch(&self.snap, &self.labels, requested) {
-                Ok((batch, _)) => {
-                    let done = s.done;
-                    if !done {
-                        *st = CursorInner::Open(s);
+            CursorInner::Open(mut s) => {
+                match s.batch(&self.snap, &self.labels, requested, encode::MAX_BATCH_BYTES) {
+                    Ok((batch, _)) => {
+                        let done = s.done;
+                        if !done {
+                            *st = CursorInner::Open(s);
+                        }
+                        Ok(Batch { batch, done })
                     }
-                    Ok(Batch { batch, done })
+                    Err(e) => {
+                        *st = CursorInner::Open(s);
+                        Err(e)
+                    }
                 }
-                Err(e) => {
-                    *st = CursorInner::Open(s);
-                    Err(e)
-                }
-            },
+            }
             CursorInner::Done => Ok(Batch {
                 batch: encode::empty_batch(4),
                 done: true,
@@ -372,7 +382,7 @@ impl FfiCursor {
 pub struct SnapReader<'a> {
     pub snap: &'a Arc<Snapshot>,
     pub labels: &'a Labels,
-    pub term_cache: usize,
+    pub term_cache: Arc<encode::TermBudget>,
 }
 
 impl SnapReader<'_> {
@@ -390,11 +400,16 @@ impl SnapReader<'_> {
         };
         let mut st = CursorState {
             iter: quads_in(self.snap.clone(), &p),
-            table: TermTable::new(self.term_cache),
+            table: TermTable::shared(&self.term_cache),
             peeked: None,
             done: false,
         };
-        let (batch, _) = st.batch(self.snap, self.labels, first_rows.clamp(1, MAX_FIND_ROWS))?;
+        let (batch, _) = st.batch(
+            self.snap,
+            self.labels,
+            first_rows.clamp(1, MAX_FIND_ROWS),
+            encode::MAX_BATCH_BYTES,
+        )?;
         let cursor = (!st.done).then(|| {
             Arc::new(FfiCursor {
                 snap: self.snap.clone(),
@@ -413,11 +428,11 @@ impl SnapReader<'_> {
         };
         let mut st = CursorState {
             iter: quads_in(self.snap.clone(), &p),
-            table: TermTable::new(self.term_cache),
+            table: TermTable::shared(&self.term_cache),
             peeked: None,
             done: false,
         };
-        Ok(st.batch(self.snap, self.labels, u32::MAX)?.0)
+        Ok(st.batch(self.snap, self.labels, u32::MAX, usize::MAX)?.0)
     }
 
     pub fn count(&self, pattern: &[u8]) -> FfiResult<u64> {

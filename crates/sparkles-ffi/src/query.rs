@@ -1,6 +1,6 @@
 //! Prepared queries and their results (`FfiQuery`).
 
-use crate::encode::{self, GraphKey, Item, Reader, RowWriter, TermTable};
+use crate::encode::{self, GraphKey, Item, MAX_BATCH_BYTES, Reader, RowWriter, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
 use crate::read::Batch;
@@ -40,9 +40,8 @@ type ParsedExecutor =
 
 pub use sparkles::reasoning::INFERRED_GRAPH;
 
-/// Rows of a later batch at most, and its size in bytes at most.
+/// Maximum rows per batch.
 const MAX_ROWS: u32 = 1 << 16;
-const MAX_BATCH_BYTES: usize = 1 << 20;
 /// The rows of a cursor batch that automatic execution reads, as the server's cursors.
 const CURSOR_ROWS: usize = 4096;
 
@@ -244,7 +243,7 @@ pub struct FfiQuery {
     opts: QueryOptions,
     cancel: Arc<AtomicBool>,
     labels: Labels,
-    term_cache: usize,
+    term_cache: Arc<encode::TermBudget>,
     state: Mutex<Option<State>>,
     executed: AtomicBool,
     cursor_allowed: bool,
@@ -254,13 +253,13 @@ pub struct FfiQuery {
 }
 
 impl FfiQuery {
-    pub fn prepare(
+    pub(crate) fn prepare(
         snap: Arc<Snapshot>,
         text: String,
         opts: &QueryOpts,
         dataset: &sparkles::Dataset,
         labels: Labels,
-        term_cache: usize,
+        term_cache: Arc<encode::TermBudget>,
         in_write: bool,
     ) -> FfiResult<FfiQuery> {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -295,7 +294,7 @@ impl FfiQuery {
         opts: QueryOptions,
         cancel: Arc<AtomicBool>,
         labels: Labels,
-        term_cache: usize,
+        term_cache: Arc<encode::TermBudget>,
         cursor_allowed: bool,
         executor: ParsedExecutor,
         parsed_kind: FfiQueryKind,
@@ -342,11 +341,11 @@ impl FfiQuery {
                     timing,
                 });
             }
-            QueryKind::Select => Rows::Select(Box::new(r), TermTable::new(self.term_cache)),
+            QueryKind::Select => Rows::Select(Box::new(r), TermTable::shared(&self.term_cache)),
             // the batches read the result's graph in place, and copy a term only the
             // first time the term table meets it
             QueryKind::Construct | QueryKind::Describe => {
-                Rows::Quads(Box::new(r), TermTable::new(self.term_cache))
+                Rows::Quads(Box::new(r), TermTable::shared(&self.term_cache))
             }
         };
         let mut st = State { rows, pos: 0 };
@@ -372,33 +371,27 @@ impl FfiQuery {
                 let view = r.table();
                 let cols = view.width();
                 let n = view.len();
-                let mut w = RowWriter::new(table, cols as u16);
+                let width = u16::try_from(cols).map_err(|_| {
+                    FfiError::new(
+                        ErrorKind::Invalid,
+                        "too many columns for the JVM row encoding",
+                    )
+                })?;
+                let mut w = RowWriter::new(table, width);
                 let mut row = vec![0u32; cols];
                 // A decoding refusal, such as the result's memory budget or its
                 // cancellation, ends the batch with that error.
-                let mut failed = None;
                 while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
-                    let i = st.pos;
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err(sparkles::Error::Cancelled.into());
+                    }
                     for (c, cell) in row.iter_mut().enumerate() {
-                        let id = view.get(i, c)?;
+                        let id = view.get(st.pos, c)?;
                         *cell = if id.is_undef() {
                             0
                         } else {
-                            w.cell(
-                                id.0,
-                                || match r.term(id) {
-                                    Ok(term) => term.map(|t| t.as_term().clone()),
-                                    Err(error) => {
-                                        failed = Some(error);
-                                        None
-                                    }
-                                },
-                                label,
-                            )
+                            w.query_cell(id.0, || r.term(id), label)?
                         };
-                        if let Some(error) = failed.take() {
-                            return Err(error.into());
-                        }
                     }
                     w.push_row(&row);
                     st.pos += 1;
@@ -410,6 +403,9 @@ impl FfiQuery {
                 let n = triples.len() + quads.len();
                 let mut w = RowWriter::new(table, 4);
                 while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err(sparkles::Error::Cancelled.into());
+                    }
                     match triples.get(st.pos) {
                         Some(t) => push_quad(
                             &mut w,
@@ -628,7 +624,7 @@ impl FfiQuery {
                     crate::FfiSelectCursor::new(*cursor, self.labels.clone(), self.cancel.clone());
                 let variables = cursor.variables();
                 // the batches share one dictionary, as an eager result's do
-                let mut table = TermTable::new(self.term_cache);
+                let mut table = TermTable::shared(&self.term_cache);
                 let first = cursor.fill(first_rows, Some(&mut table))?;
                 // the timing of the work the first batch did, which is the whole query's
                 // when the batch ends the rows
@@ -658,7 +654,7 @@ impl FfiQuery {
                             batch: None,
                             row: 0,
                         }),
-                        TermTable::new(self.term_cache),
+                        TermTable::shared(&self.term_cache),
                     ),
                     pos: 0,
                 };
@@ -701,7 +697,7 @@ impl FfiQuery {
     }
 
     /// The next batch of up to `max_rows` rows (fewer when the batch reaches 1 MiB). Only
-    /// a query that `execute_with` streams can fail here, and its rows then end.
+    /// a completed batch is delivered. Cancellation or decoding errors end the result.
     pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
         let _timer = NanosGuard::new(&self.native_nanos);
         let mut guard = self.state.lock();
@@ -838,11 +834,18 @@ impl FfiPlan {
         if let Some(rows) = max_rows {
             opts.max_rows = Some(rows as usize);
         }
-        if !binding_names.is_empty() {
+        if !binding_names.is_empty() || !binding_values.is_empty() {
             labels.with(|resolve, _| -> FfiResult<()> {
                 let mut r = Reader::new(binding_values, resolve);
+                let mut seen = HashSet::new();
                 for raw in binding_names {
-                    let name = raw.trim_start_matches(['?', '$']);
+                    let name = raw.strip_prefix(['?', '$']).unwrap_or(raw);
+                    if !seen.insert(name) {
+                        return Err(FfiError::new(
+                            ErrorKind::Invalid,
+                            format!("duplicate binding for '?{name}'"),
+                        ));
+                    }
                     if !self.parameter_set.contains(name) {
                         return Err(FfiError::new(
                             ErrorKind::Invalid,
@@ -851,9 +854,19 @@ impl FfiPlan {
                             ),
                         ));
                     }
-                    if let Item::Term(t) = r.item()? {
-                        opts.initial_bindings.push((name.to_owned(), t));
+                    match r.item()? {
+                        Item::Term(t) => opts.initial_bindings.push((name.to_owned(), t)),
+                        Item::None => (),
+                        _ => {
+                            return Err(FfiError::new(
+                                ErrorKind::Invalid,
+                                "expected a parameter term",
+                            ));
+                        }
                     }
+                }
+                if !r.at_end() {
+                    return Err(FfiError::new(ErrorKind::Malformed, "extra parameter data"));
                 }
                 Ok(())
             })?;

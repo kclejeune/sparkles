@@ -17,6 +17,20 @@ class AlgorithmsTest {
     private val rank = JSON.parse("""{"algorithm":"pageRank","projection":"p"}""")
     private val write = JSON.parse("""{"algorithm":"pageRank","projection":"p","write":{"graph":"urn:out","predicates":{"score":"urn:rank"},"batchSize":2}}""")
 
+    @Test fun typed_write_report_describes_the_input_commit_and_result_batches() {
+        SparklesDatasets.memory().use { ds ->
+            val head = ds.load(initial.byteInputStream(), Lang.TURTLE).commit.seq
+            val algorithms = ds.algorithms()
+            algorithms.projections().put("p", definition)
+            val report = algorithms.runWriteReport(write)
+            assertEquals(head, report.sourceCommit)
+            assertEquals("complete", report.status)
+            assertEquals(5L, report.triples)
+            assertEquals(3L, report.commits)
+            assertTrue(report.run.isNotBlank())
+        }
+    }
+
     @Test fun stats_honours_dataset_override_of_standard_prefix() {
         SparklesDatasets.memory().use { ds ->
             ds.load(ByteArrayInputStream(initial.toByteArray()), Lang.TURTLE)

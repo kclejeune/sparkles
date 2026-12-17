@@ -96,7 +96,7 @@ fn rows(batch: &[u8], table: &mut Vec<Option<Term>>) -> Vec<Vec<Option<Term>>> {
         });
     }
     // the reader consumed the terms; find where the rows start
-    let consumed = 6 + r_pos(&batch[6..], n);
+    let consumed = 6 + r.position();
     let rows = u32::from_le_bytes(batch[consumed..consumed + 4].try_into().unwrap()) as usize;
     let cols = u16::from_le_bytes(batch[consumed + 4..consumed + 6].try_into().unwrap()) as usize;
     let mut out = Vec::new();
@@ -112,18 +112,6 @@ fn rows(batch: &[u8], table: &mut Vec<Option<Term>>) -> Vec<Vec<Option<Term>>> {
     }
     assert_eq!(at, batch.len());
     out
-}
-
-/// The length of `n` terms at the start of `b`.
-fn r_pos(b: &[u8], n: usize) -> usize {
-    for len in 0..=b.len() {
-        let none = |_: &str| None;
-        let mut r = Reader::new(&b[..len], &none);
-        if (0..n).all(|_| r.item().is_ok()) && r.at_end() {
-            return len;
-        }
-    }
-    panic!("terms do not parse")
 }
 
 fn find_all(ds: &FfiDataset, pat: &[u8]) -> Vec<Vec<Option<Term>>> {
@@ -1695,4 +1683,252 @@ fn construct_batches_read_the_result_in_place() {
     let (small, many) = read(3, 4, 5);
     assert!(many > 3);
     assert_eq!(small, all);
+}
+
+mod boundaries {
+    use super::*;
+    use crate::encode::{FLAG_RESTART, IRI};
+    fn dataset() -> Arc<FfiDataset> {
+        FfiDataset::memory(DatasetOptions {
+            blank_node_labels: BlankNodeMode::Transaction,
+            read_only: false,
+            term_cache_size: 1,
+        })
+    }
+
+    fn add(ds: &FfiDataset, name: &str) {
+        let data = format!("<urn:{name}> <urn:p> <urn:o> .");
+        let r = ds
+            .load_bytes(data.into_bytes(), "nt".into(), None, None)
+            .unwrap();
+        assert!(r.committed);
+        assert_eq!(r.commit.inserted, 1);
+    }
+
+    fn encoded_iri(text: &str) -> Vec<u8> {
+        assert!(text.len() < 128);
+        let mut term = vec![IRI, text.len() as u8];
+        term.extend_from_slice(text.as_bytes());
+        term
+    }
+
+    #[test]
+    fn parsed_projection_and_rebinding_use_the_requested_read() {
+        let ds = dataset();
+        add(&ds, "first");
+        let read = ds.begin_read();
+        let plan = ds
+            .prepare_plan(
+                "# ?ghost\nSELECT ?absent ?o WHERE { ?s <urn:p> ?o }".into(),
+                qopts(),
+            )
+            .unwrap();
+        assert_eq!(plan.variables(), ["absent", "o"]);
+        assert!(!plan.parameters().iter().any(|p| p == "ghost"));
+        add(&ds, "second");
+        let names = vec!["s".to_string()];
+        let pinned = plan
+            .bind_read(read, names.clone(), encoded_iri("urn:second"), None, None)
+            .unwrap();
+        let empty = pinned.execute(1).unwrap();
+        assert!(empty.done);
+        assert_eq!(empty.variables, plan.variables());
+        for name in ["urn:first", "urn:second", "urn:first"] {
+            let q = plan
+                .bind(names.clone(), encoded_iri(name), None, None)
+                .unwrap();
+            let rows = q.execute(1).unwrap();
+            assert_eq!(rows.variables, plan.variables());
+            assert!(rows.batch.windows(5).any(|w| w == b"urn:o"));
+            assert_eq!(
+                &rows.batch[rows.batch.len() - 8..rows.batch.len() - 4],
+                &[0; 4]
+            );
+            assert!(empty.batch.len() < rows.batch.len());
+        }
+    }
+
+    #[test]
+    fn find_splits_large_terms_without_truncating_the_explicit_graph_copy() {
+        let ds = dataset();
+        let literal = "a".repeat(encode::MAX_BATCH_BYTES / 2);
+        let input: String = (0..5)
+            .map(|i| format!("<urn:s{i}> <urn:p> \"{literal}{i}\" .\n"))
+            .collect();
+        ds.load_bytes(input.into_bytes(), "nt".into(), None, None)
+            .unwrap();
+        let pattern = pattern(G::Any, None, None, None);
+        let first = ds.find(pattern.clone(), 64).unwrap();
+        let mut dictionary = Vec::new();
+        let mut actual = rows(&first.batch, &mut dictionary);
+        assert_eq!(actual.len(), 2);
+        let cursor = first.cursor.unwrap();
+        let next = cursor.next_batch(64).unwrap();
+        assert!(!next.done);
+        actual.extend(rows(&next.batch, &mut dictionary));
+        assert_eq!(actual.len(), 4);
+        let last = cursor.next_batch(64).unwrap();
+        assert!(last.done);
+        actual.extend(rows(&last.batch, &mut dictionary));
+        assert_eq!(actual.len(), 5);
+        assert_eq!(
+            actual,
+            rows(&ds.find_all(pattern).unwrap(), &mut Vec::new())
+        );
+    }
+
+    #[test]
+    fn batch_probes_remain_pinned_in_caller_order() {
+        let ds = dataset();
+        add(&ds, "first");
+        let read = ds.begin_read();
+        add(&ds, "second");
+        let mut patterns = Vec::new();
+        for name in ["urn:second", "urn:first", "urn:second"] {
+            patterns.push(DEFAULT_GRAPH);
+            patterns.extend(encoded_iri(name));
+            patterns.extend([NONE, NONE]);
+        }
+        assert_eq!(read.contains_all(patterns.clone()).unwrap(), [0, 1, 0]);
+        assert_eq!(ds.contains_all(patterns).unwrap(), [1, 1, 1]);
+    }
+
+    #[test]
+    fn restart_and_release_do_not_poison_the_next_graph_execution() {
+        let ds = dataset();
+        for s in ["a", "b", "c"] {
+            add(&ds, s);
+        }
+        let plan = ds
+            .prepare_plan("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }".into(), qopts())
+            .unwrap();
+        for _ in 0..2 {
+            let q = plan.bind(vec![], vec![], None, None).unwrap();
+            assert!(!q.execute(1).unwrap().done);
+            let next = q.next_batch(1).unwrap();
+            assert_ne!(next.batch[1] & FLAG_RESTART, 0);
+            assert!(!next.done);
+            q.release();
+            assert!(q.next_batch(1).unwrap().done);
+        }
+    }
+
+    #[test]
+    fn cancelled_operations_leave_the_writer_and_plan_reusable() {
+        let ds = dataset();
+        let op = FfiOperation::new(None);
+        op.cancel();
+        assert!(
+            ds.load_bytes_with(
+                b"<urn:a> <urn:p> <urn:o> .".to_vec(),
+                "nt".into(),
+                None,
+                None,
+                op
+            )
+            .is_err()
+        );
+        assert_eq!(ds.head_commit().quads, 0);
+        let plan = ds.prepare_plan("ASK { ?s ?p ?o }".into(), qopts()).unwrap();
+        let q = plan.bind(vec![], vec![], None, None).unwrap();
+        q.cancel();
+        assert!(q.execute(1).is_err());
+        add(&ds, "ok");
+        assert!(
+            plan.bind(vec![], vec![], None, None)
+                .unwrap()
+                .execute(1)
+                .unwrap()
+                .boolean
+        );
+    }
+
+    #[test]
+    fn competing_results_return_their_dictionary_credit_on_close() {
+        let mut options = opts(BlankNodeMode::Transaction);
+        options.term_cache_size = 3;
+        let ds = FfiDataset::memory(options);
+        for s in ["a", "b", "c"] {
+            add(&ds, s);
+        }
+        let open = || {
+            ds.prepare_query("SELECT ?s ?o { ?s ?p ?o }".into(), qopts())
+                .unwrap()
+        };
+        let first = open();
+        let second = open();
+        assert!(!first.execute(1).unwrap().done);
+        assert_eq!(ds.inner.term_budget.used(), 2);
+        assert!(!second.execute(1).unwrap().done);
+        assert_eq!(ds.inner.term_budget.used(), 2);
+        first.release();
+        assert_eq!(ds.inner.term_budget.used(), 0);
+        assert_ne!(second.next_batch(1).unwrap().batch[1] & FLAG_RESTART, 0);
+        assert_eq!(ds.inner.term_budget.used(), 2);
+        drop(second);
+        assert_eq!(ds.inner.term_budget.used(), 0);
+    }
+
+    #[test]
+    fn rejects_duplicate_aliases_and_extra_encoded_terms() {
+        let ds = dataset();
+        let p = ds.prepare_plan("ASK { ?s ?p ?o }".into(), qopts()).unwrap();
+        let mut values = encoded_iri("urn:a");
+        values.extend(encoded_iri("urn:b"));
+        for names in [vec!["?s".into(), "$s".into()], vec!["s".into()], vec![]] {
+            assert!(p.bind(names, values.clone(), None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn staged_source_uses_the_supplied_base_and_checks_control_before_open() {
+        let ds = dataset();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "<a> <p> <o> .").unwrap();
+        let path = file.path().to_str().unwrap().to_owned();
+        let receipt = ds
+            .load_staged(
+                path.clone(),
+                "ttl".into(),
+                Some("http://ex.org/".into()),
+                FfiOperation::new(None),
+            )
+            .unwrap();
+        assert_eq!(receipt.commit.inserted, 1);
+        assert!(
+            ds.contains(pattern(G::Default, Some(&iri("a")), None, None))
+                .unwrap()
+        );
+        drop(file);
+        let op = FfiOperation::new(None);
+        op.cancel();
+        assert_eq!(
+            ds.load_staged(path, "ttl".into(), None, op)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Cancelled
+        );
+    }
+
+    #[test]
+    fn cancel_between_eager_batches_discards_rows_and_credit() {
+        let ds = FfiDataset::memory(opts(BlankNodeMode::Transaction));
+        add(&ds, "a");
+        add(&ds, "b");
+        for text in [
+            "SELECT * WHERE { ?s ?p ?o }",
+            "CONSTRUCT WHERE { ?s ?p ?o }",
+        ] {
+            let q = ds.prepare_query(text.into(), qopts()).unwrap();
+            assert!(!q.execute(1).unwrap().done);
+            assert!(ds.inner.term_budget.used() > 0);
+            q.cancel();
+            assert_eq!(
+                q.next_batch(1).err().expect("cancelled batch").kind(),
+                ErrorKind::Cancelled
+            );
+            assert_eq!(ds.inner.term_budget.used(), 0);
+            assert!(q.next_batch(1).unwrap().done);
+        }
+    }
 }

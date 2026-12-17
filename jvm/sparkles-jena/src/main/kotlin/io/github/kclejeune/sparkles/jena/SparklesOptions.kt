@@ -49,7 +49,7 @@ public class SparklesOptions private constructor(b: Builder) {
     public val readOnly: Boolean = b.readOnly
     public val outboundPolicy: SparklesOutbound = b.outboundPolicy
 
-    /** The most terms a result's term table holds before it restarts (P04 §5.2). */
+    /** The shared budget for terms retained between result batches. A current batch may exceed it. */
     public val termCacheSize: Int = b.termCacheSize
 
     /** A builder that starts from these options. */

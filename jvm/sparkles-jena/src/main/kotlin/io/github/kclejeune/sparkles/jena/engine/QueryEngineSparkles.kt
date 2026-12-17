@@ -92,6 +92,7 @@ public object QueryEngineSparkles {
     }
 
     private fun plan(query: Query, dsg: DatasetGraphSparkles, input: Binding, context: Context): Plan {
+        context.remove(Sparkles.FALLBACK_REASON)
         DescribeSparkles.select(query, context)
         val at = context.get<Any>(Sparkles.AT)
         if (at != null && !dsg.isPinned()) {
@@ -137,6 +138,7 @@ public object QueryEngineSparkles {
                     throw QueryExecException("the query needs ARQ: $reason, but $it")
                 }
             }
+            context.set(Sparkles.FALLBACK_REASON, reason)
             log.debug("query runs in ARQ: {}", reason)
             dsg.handle.fallbackQueries.incrementAndGet()
             return arqPlan(query, dsg, input, context)
@@ -148,6 +150,7 @@ public object QueryEngineSparkles {
             return QueryEngineMain(query, dsg, input, context).plan
         }
         if (mode == SparklesFallback.AUTO && SmallQueries.route(query, dsg, context, input)) {
+            context.set(Sparkles.FALLBACK_REASON, "the query fits the small-query find limit")
             dsg.handle.smallQueries.incrementAndGet()
             return arqPlan(query, dsg, input, context)
         }
@@ -315,8 +318,7 @@ internal class QueryIterSparkles(
             startCursor(q)
             return
         }
-        val signal = cancelSignal
-        if (signal != null) CancelWatcher.watch(q, signal)
+        CancelWatcher.watch(q, cancelSignal)
         val timed = try {
             SparklesJni.executeTimed(q, FIRST_ROWS, auto = streaming == null)
         } catch (e: FfiException.Engine) {
@@ -357,8 +359,7 @@ internal class QueryIterSparkles(
 
     private fun startCursor(q: FfiQuery) {
         val allowMaterialization = context.get<Boolean>(Sparkles.STREAMING_STRICT) != true
-        val signal = cancelSignal
-        if (signal != null) CancelWatcher.watch(q, signal)
+        CancelWatcher.watch(q, cancelSignal)
         val first = try {
             val c = q.openCursor(4096u, 1048576uL, allowMaterialization)
             drainQueryNanos(q)
@@ -404,6 +405,7 @@ internal class QueryIterSparkles(
             recordFailure()
             throw QueryExecException("Sparkles cannot run the query: $why, and $it")
         }
+        context.set(Sparkles.FALLBACK_REASON, why)
         LOG.debug("query runs in ARQ after Sparkles refused it: {}", why)
         dsg.handle.nativeQueries.decrementAndGet()
         dsg.handle.fallbackQueries.incrementAndGet()
@@ -415,8 +417,7 @@ internal class QueryIterSparkles(
         val q = ffiQuery ?: return false
         val c = cursor
         // an automatic query can be streaming, and then its batches run the query
-        val watch = cancelSignal != null
-        if (watch) CancelWatcher.watch(q, cancelSignal)
+        CancelWatcher.watch(q, cancelSignal)
         val b = try {
             // one native call reads the batch and takes its native time
             if (c != null) {
@@ -437,7 +438,7 @@ internal class QueryIterSparkles(
             release()
             throw SparklesInternalException("Internal", e.message ?: "a failure in the native library")
         } finally {
-            if (watch) CancelWatcher.unwatch(q)
+            CancelWatcher.unwatch(q)
         }
         dsg.handle.queryTimeNanos.addAndGet(b.nativeNanos)
         setBatch(b.batch)
@@ -453,6 +454,11 @@ internal class QueryIterSparkles(
         if (txn != null && !txn.active) {
             closeIterator()
             throw JenaTransactionException("the transaction of this query has ended")
+        }
+        if (Thread.currentThread().isInterrupted) {
+            requestCancel()
+            closeIterator()
+            throw org.apache.jena.query.QueryCancelledException()
         }
         if (!started) start()
         delegate?.let { return it.hasNext() }
@@ -484,8 +490,14 @@ internal class QueryIterSparkles(
 
     override fun closeIterator() {
         closed = true
-        delegate?.close()
-        release()
+        batch = null
+        nodes = NO_NODES
+        decoder.clear()
+        try {
+            delegate?.close()
+        } finally {
+            release()
+        }
     }
 
     /**
@@ -592,8 +604,14 @@ internal class BindingSparkles(
         return if (i >= 0) node(i) else null
     }
 
-    override fun detachWithNewParent(newParent: Binding?): Binding =
-        BindingSparkles(newParent, vars, index, nodes, cells, base)
+    override fun detachWithOriginalParent(): Binding = detachWithNewParent(parent)
+
+    override fun detachWithNewParent(newParent: Binding?): Binding {
+        // A retained row must not retain the other rows or their entire term table.
+        val builder = org.apache.jena.sparql.engine.binding.BindingBuilder.create(newParent)
+        for (i in vars.indices) node(i)?.let { builder.add(vars[i], it) }
+        return builder.build()
+    }
 
     internal companion object {
         /** The variables a row looks for by a linear scan, which beats a map lookup. */

@@ -32,6 +32,10 @@ use oxrdf::{
 use rustc_hash::FxBuildHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Stop after the row that crosses the target. A single large term stays intact.
+pub(crate) const MAX_BATCH_BYTES: usize = 1 << 20;
 
 /// The version of the encoding, which the Kotlin side checks when it loads the library.
 pub const ENCODING_VERSION: u32 = 1;
@@ -206,20 +210,89 @@ pub enum Cell<'a> {
     DefaultGraph,
 }
 
-/// The term table of one result: each distinct term gets a dense index the first time a
-/// batch sends it, keyed by `K` (the term's id, or the term itself for results that have
-/// no ids). When it holds `limit` terms, the next batch restarts it.
+/// Credit for dictionaries retained between batches of all results on one dataset.
+/// A batch being encoded may exceed this limit. It is then self-contained next time.
+#[derive(Debug)]
+pub(crate) struct TermBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl TermBudget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            used: AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
 pub struct TermTable<K> {
     index: hashbrown::HashMap<K, u32, FxBuildHasher>,
+    budget: Option<Arc<TermBudget>>,
+    retained: usize,
+    restart: bool,
     limit: usize,
 }
 
-impl<K: Hash + Eq> TermTable<K> {
-    pub fn new(limit: usize) -> TermTable<K> {
-        TermTable {
+impl<K> TermTable<K> {
+    pub fn new(limit: usize) -> Self {
+        Self {
             index: hashbrown::HashMap::default(),
+            budget: None,
+            retained: 0,
+            restart: false,
             limit: limit.max(1),
         }
+    }
+
+    pub(crate) fn shared(budget: &Arc<TermBudget>) -> Self {
+        let mut table = Self::new(budget.limit);
+        table.budget = Some(budget.clone());
+        table
+    }
+
+    fn release(&mut self) {
+        if self.retained != 0 {
+            if let Some(budget) = &self.budget {
+                budget.used.fetch_sub(self.retained, Ordering::Relaxed);
+            }
+            self.retained = 0;
+        }
+    }
+
+    // Charge once per batch, never per term. The receiver keeps the current row
+    // buffer until consumed and discards its dictionary on the next restart flag.
+    fn retain_batch(&mut self) {
+        let size = self.index.len();
+        let Some(budget) = &self.budget else { return };
+        let extra = size - self.retained;
+        if size < self.limit
+            && (extra == 0
+                || budget
+                    .used
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        used.checked_add(extra).filter(|total| *total <= self.limit)
+                    })
+                    .is_ok())
+        {
+            self.retained = size;
+            return;
+        }
+        self.release();
+        self.index = hashbrown::HashMap::default();
+        self.restart = true;
+    }
+}
+
+impl<K> Drop for TermTable<K> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -315,7 +388,7 @@ pub struct RowWriter<'t, K> {
 impl<'t, K: Hash + Eq> RowWriter<'t, K> {
     pub fn new(table: &'t mut TermTable<K>, columns: u16) -> RowWriter<'t, K> {
         let mut flags = 0;
-        if table.index.len() >= table.limit {
+        if std::mem::take(&mut table.restart) || table.index.len() >= table.limit {
             table.index.clear();
             flags |= FLAG_RESTART;
         }
@@ -344,6 +417,21 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
         let Some(t) = term() else { return 0 };
         write_term(&mut self.terms, &t, label);
         self.add(key)
+    }
+
+    /// Borrow the decoded term under its original query credit until encoding completes.
+    pub(crate) fn query_cell(
+        &mut self,
+        key: K,
+        decode: impl FnOnce() -> sparkles::Result<Option<sparkles::sparql::output::OwnedTerm>>,
+        label: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> sparkles::Result<u32> {
+        if let Some(i) = self.table.index.get(&key) {
+            return Ok(i + 1);
+        }
+        let Some(term) = decode()? else { return Ok(0) };
+        write_term(&mut self.terms, term.as_term(), label);
+        Ok(self.add(key))
     }
 
     /// The cell of the default graph.
@@ -379,6 +467,7 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
     }
 
     pub fn finish(self) -> Vec<u8> {
+        self.table.retain_batch();
         let mut out = Vec::with_capacity(16 + self.terms.len() + self.cells.len() * 4);
         out.push(ENCODING_VERSION as u8);
         out.push(self.flags);
@@ -466,6 +555,11 @@ impl<'a> Reader<'a> {
             seen: Vec::new(),
             resolve,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn position(&self) -> usize {
+        self.pos
     }
 
     pub fn at_end(&self) -> bool {

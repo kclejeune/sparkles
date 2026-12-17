@@ -23,6 +23,7 @@ impl Probe {
     /// consume it. Only a feature-enabled isolated process can supply the directory.
     pub(super) fn install(
         original: &Control,
+        query_deadline: Option<Instant>,
         request: &serde_json::Value,
         author: Option<&str>,
     ) -> io::Result<Option<(Self, Control)>> {
@@ -69,9 +70,8 @@ impl Probe {
         let dir_for_callback = dir.clone();
         let flag = original.cancel.flag();
         let forward = original.progress.clone();
-        let deadline = original.deadline;
         let mut control = original.clone();
-        let deadline_forwarded = control.deadline == deadline && deadline.is_some();
+        let deadline_forwarded = control.deadline == query_deadline && query_deadline.is_some();
         control.progress = Progress::new(move |fraction, message| {
             forward.report(fraction, message);
             let at_boundary = if mode == "batch2" {

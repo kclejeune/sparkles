@@ -1,6 +1,7 @@
 package io.github.kclejeune.sparkles.jena.engine
 
 import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles
+import io.github.kclejeune.sparkles.jena.Sparkles
 import io.github.kclejeune.sparkles.jena.SparklesFallback
 import io.github.kclejeune.sparkles.jena.SparklesInternalException
 import io.github.kclejeune.sparkles.jena.internal.ffi.ErrorKind
@@ -83,6 +84,7 @@ public object UpdateEngineSparkles {
         private val sink = SinkImpl()
 
         override fun startRequest() {
+            context.remove(Sparkles.FALLBACK_REASON)
             val t = dsg.txn()
             if (t == null) {
                 dsg.begin(TxnType.WRITE)
@@ -142,6 +144,7 @@ public object UpdateEngineSparkles {
                 if (e.kind == ErrorKind.SPARQL_SYNTAX && fallbackMode(dsg, context) != SparklesFallback.NEVER) {
                     // a syntax error changed nothing: run the operations in ARQ
                     log.debug("update runs in ARQ after Sparkles refused it: {}", e.detail)
+                    context.set(Sparkles.FALLBACK_REASON, e.detail)
                     ops.forEach(::runInArq)
                     return
                 }
@@ -186,6 +189,7 @@ public object UpdateEngineSparkles {
                             }
                             log.debug("update operation runs in ARQ: {}", reason)
                             flushPending()
+                            context.set(Sparkles.FALLBACK_REASON, reason)
                             runInArq(update)
                         }
                     }

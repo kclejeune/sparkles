@@ -1,7 +1,9 @@
 package io.github.kclejeune.sparkles.jena
 
+import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
 import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
 import io.github.kclejeune.sparkles.jena.internal.Handle
+import io.github.kclejeune.sparkles.jena.internal.LoadInput
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.PrefixMapSparkles
 import io.github.kclejeune.sparkles.jena.internal.QuadIter
@@ -10,6 +12,7 @@ import io.github.kclejeune.sparkles.jena.internal.Source
 import io.github.kclejeune.sparkles.jena.internal.Tag
 import io.github.kclejeune.sparkles.jena.internal.TxnState
 import io.github.kclejeune.sparkles.jena.internal.FIRST_FIND_ROWS
+import io.github.kclejeune.sparkles.jena.internal.WRITE_BATCH_OPS
 import io.github.kclejeune.sparkles.jena.internal.decodeColumn
 import io.github.kclejeune.sparkles.jena.internal.encodePattern
 import io.github.kclejeune.sparkles.jena.internal.withPattern
@@ -37,6 +40,7 @@ import java.io.OutputStream
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiReadTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import java.nio.file.FileSystems
+import java.nio.file.Files
 import java.nio.file.Path
 
 /**
@@ -122,36 +126,52 @@ public class DatasetGraphSparkles internal constructor(
     /**
      * Whether each quad is in the dataset, in the order given: element `i` of the answer
      * is what `contains` returns for the quad at position `i`. The quads cross into the
-     * engine in one call, in which a term that several quads share is sent once, so a
-     * batch costs much less per quad than as many calls of `contains`. Every answer is
-     * read from one state, which is the thread's transaction, or the newest commit
-     * outside a transaction.
+     * engine in bounded batches. All batches use the same read, including outside a transaction.
      */
-    public fun containsAll(quads: Collection<Quad>): BooleanArray {
-        if (quads.isEmpty()) {
-            checkOpen()
-            return BooleanArray(0)
-        }
-        val batch = PatternBatch(quads.size)
-        for (q in quads) batch.add(q.graph, q.subject, q.predicate, q.`object`)
-        return probe(batch, quads.size)
+    public fun containsAll(quads: Collection<Quad>): BooleanArray = probe(quads) { batch, q ->
+        batch.add(q.graph, q.subject, q.predicate, q.`object`)
     }
 
     /** [containsAll] for the triples of one graph, as `getGraph(graph).contains` answers each. */
-    public fun containsAll(graph: Node, triples: Collection<Triple>): BooleanArray {
-        if (triples.isEmpty()) {
-            checkOpen()
-            return BooleanArray(0)
-        }
-        val batch = PatternBatch(triples.size)
-        for (t in triples) batch.add(graph, t.subject, t.predicate, t.`object`)
-        return probe(batch, triples.size)
+    public fun containsAll(graph: Node, triples: Collection<Triple>): BooleanArray = probe(triples) { batch, t ->
+        batch.add(graph, t.subject, t.predicate, t.`object`)
     }
 
-    private fun probe(batch: PatternBatch, count: Int): BooleanArray {
-        val found = source().containsAll(batch.toByteArray())
-        check(found.size == count) { "the engine answered ${found.size} of $count probes" }
-        return BooleanArray(count) { found[it] != 0.toByte() }
+    private inline fun <T> probe(items: Collection<T>, add: (PatternBatch, T) -> Unit): BooleanArray {
+        checkOpen()
+        if (items.isEmpty()) return BooleanArray(0)
+        val answers = BooleanArray(items.size)
+        val transaction = txn()
+        var src = source()
+        var read: FfiReadTxn? = null
+        try {
+            val iterator = items.iterator()
+            var offset = 0
+            while (iterator.hasNext()) {
+                val batch = PatternBatch(answers.size - offset, options.termCacheSize)
+                var count = 0
+                do {
+                    if (Thread.currentThread().isInterrupted) throw QueryCancelledException()
+                    add(batch, iterator.next())
+                    count++
+                } while (count < WRITE_BATCH_OPS && !batch.full && iterator.hasNext())
+                if (transaction !== txn() || transaction?.active == false) {
+                    throw JenaTransactionException("the transaction changed during a probe")
+                }
+                // Keep the single-call fast path when the whole request fits.
+                if (src is Source.Head && offset + count < answers.size) {
+                    read = ffi { SparklesJni.beginRead(handle.ffi) }
+                    src = Source.Read(read)
+                }
+                val found = src.containsAll(batch.toByteArray())
+                check(found.size == count) { "the engine answered ${found.size} of $count probes" }
+                for (answer in found) answers[offset++] = answer != 0.toByte()
+            }
+            check(offset == answers.size) { "the collection changed during a probe" }
+            return answers
+        } finally {
+            read?.close()
+        }
     }
 
     override fun isEmpty(): Boolean = !contains(null, null, null, null)
@@ -332,6 +352,7 @@ public class DatasetGraphSparkles internal constructor(
 
     override fun commit() {
         val t = txn() ?: throw JenaTransactionException("Not in an active transaction")
+        if (t.loading) throw JenaTransactionException("cannot commit while loading transaction input")
         try {
             if (t.mode == ReadWrite.WRITE) {
                 val w = t.writeOrThrow()
@@ -447,37 +468,91 @@ public class DatasetGraphSparkles internal constructor(
     public fun load(input: InputStream, lang: Lang): CommitReceipt = load(input, lang, null)
 
     /** Load RDF data with Sparkles' parsers in one commit, resolving relative IRIs against `base`. */
-    public fun load(input: InputStream, lang: Lang, base: String?): CommitReceipt {
-        checkNoTxn("load")
-        val bytes = input.readAllBytes()
-        val r = ffi { handle.ffi.loadBytes(bytes, lang.contentType.contentTypeStr, base, null) }.toReceipt()
-        handle.lastReceipt.set(r)
-        return r
-    }
+    public fun load(input: InputStream, lang: Lang, base: String?): CommitReceipt =
+        SparklesOperation().use { load(input, lang, base, it) }
 
     /** Load RDF data with cancellation, deadline, and progress reporting. */
-    public fun load(input: InputStream, lang: Lang, base: String?, operation: SparklesOperation): CommitReceipt {
+    public fun load(input: InputStream, lang: Lang, base: String?, operation: SparklesOperation): CommitReceipt =
+        load(input, lang, base, operation, Long.MAX_VALUE)
+
+    /**
+     * The input stays open. The byte limit counts the bytes supplied by the caller, before
+     * decompression. Large inputs are staged before acquiring the writer, so a slow or
+     * failing producer does not occupy it. Small inputs still use the native byte API.
+     */
+    public fun load(
+        input: InputStream, lang: Lang, base: String?, operation: SparklesOperation, maxBytes: Long,
+    ): CommitReceipt {
         checkNoTxn("load")
-        val bytes = readBytesChecked(input, operation)
-        val r = ffi {
-            handle.ffi.loadBytesWith(bytes, lang.contentType.contentTypeStr, base, null, operation.native)
-        }.toReceipt()
-        handle.lastReceipt.set(r)
-        return r
+        val source = LoadInput(input, operation, maxBytes) { checkNoTxn("load") }
+        val prefix = source.readNBytes(65536)
+        val format = lang.contentType.contentTypeStr
+        val receipt = if (prefix.size < 65536) {
+            CancelWatcher.duringLoad(operation) {
+                ffi { handle.ffi.loadBytesWith(prefix, format, base, null, operation.native) }
+            }
+        } else {
+            val path = Files.createTempFile("sparkles-load-", ".rdf")
+            try {
+                Files.newOutputStream(path).use { out ->
+                    out.write(prefix)
+                    source.copyTo(out, 65536)
+                }
+                source.checkActive()
+                CancelWatcher.duringLoad(operation) {
+                    ffi { handle.ffi.loadStaged(path.toString(), format, base, operation.native) }
+                }
+            } finally {
+                try {
+                    Files.deleteIfExists(path)
+                } catch (failure: java.io.IOException) {
+                    // A cleanup failure cannot turn an already committed write into a failed load.
+                    org.slf4j.LoggerFactory.getLogger(javaClass).warn("Could not remove load spool {}", path, failure)
+                    path.toFile().deleteOnExit()
+                }
+            }
+        }
+        return receipt.toReceipt().also { handle.lastReceipt.set(it) }
     }
 
-    private fun readBytesChecked(input: InputStream, operation: SparklesOperation): ByteArray {
-        ffi { operation.native.check() }
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(65536)
-        while (true) {
-            ffi { operation.native.check() }
-            val n = input.read(buf)
-            if (n < 0) break
-            if (n > 0) out.write(buf, 0, n)
+    /**
+     * Parse into the caller's active write transaction with RIOT. The caller commits or
+     * aborts it. A failed parse aborts the transaction so a prefix cannot be committed.
+     */
+    public fun loadIntoTransaction(
+        input: InputStream, lang: Lang, base: String?, operation: SparklesOperation, maxBytes: Long,
+    ): TransactionLoadReport {
+        val t = txn()
+        if (t == null || t.mode != ReadWrite.WRITE) throw JenaTransactionException("load requires a write transaction")
+        if (t.loading) throw JenaTransactionException("a transaction load is already active")
+        val source = LoadInput(input, operation, maxBytes) {
+            if (txn() !== t || !t.active) throw JenaTransactionException("the load transaction has ended")
+            checkOpen()
         }
-        ffi { operation.native.check() }
-        return out.toByteArray()
+        var count = 0L
+        t.loading = true
+        try {
+            source.checkActive()
+            val parser = org.apache.jena.riot.RDFParser.create().source(source).lang(lang)
+            if (base != null) parser.base(base)
+            parser.parse(object : org.apache.jena.riot.system.StreamRDFBase() {
+                override fun triple(triple: Triple) = quad(Quad.create(Quad.defaultGraphIRI, triple))
+                override fun quad(quad: Quad) {
+                    if (count % WRITE_BATCH_OPS == 0L) source.checkActive()
+                    add(quad)
+                    count++
+                }
+            })
+            source.checkActive()
+            return TransactionLoadReport(source.bytes, count)
+        } catch (failure: Throwable) {
+            if (txn() === t) {
+                try { abort() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
+            }
+            throw failure
+        } finally {
+            t.loading = false
+        }
     }
 
     /**
@@ -491,7 +566,7 @@ public class DatasetGraphSparkles internal constructor(
 
     public fun applyPatch(input: InputStream, binary: Boolean, operation: SparklesOperation): PatchReport {
         checkNoTxn("applyPatch")
-        val bytes = readBytesChecked(input, operation)
+        val bytes = LoadInput(input, operation, Long.MAX_VALUE) { checkNoTxn("applyPatch") }.readBytes()
         val r = ffi { handle.ffi.applyPatch(bytes, binary, operation.native) }
         val receipt = r.receipt.toReceipt()
         handle.lastReceipt.set(receipt)

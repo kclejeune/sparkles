@@ -143,3 +143,6 @@ public class DatasetStats internal constructor(
     override fun toString(): String = "DatasetStats(nativeQueries=$nativeQueries, fallbackQueries=$fallbackQueries, " +
         "nativeUpdates=$nativeUpdates, fallbackUpdates=$fallbackUpdates, smallQueries=$smallQueries)"
 }
+
+/** Input consumed and statements parsed before the caller decides whether to commit. */
+public data class TransactionLoadReport(public val bytes: Long, public val statements: Long)

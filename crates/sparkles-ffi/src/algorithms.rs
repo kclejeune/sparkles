@@ -154,13 +154,17 @@ impl FfiDataset {
         let q = options(&self.inner.ds, opts, &operation);
         let control = operation.control.clone();
         #[cfg(all(feature = "algorithm-test-probe", unix))]
-        let (probe, control) =
-            match probe::Probe::install(&control, &decode(&request_bytes)?, author.as_deref())
-                .map_err(|e| FfiError::new(ErrorKind::Invalid, e.to_string()))?
-            {
-                Some((probe, control)) => (Some(probe), control),
-                None => (None, control),
-            };
+        let (probe, control) = match probe::Probe::install(
+            &control,
+            q.deadline,
+            &decode(&request_bytes)?,
+            author.as_deref(),
+        )
+        .map_err(|e| FfiError::new(ErrorKind::Invalid, e.to_string()))?
+        {
+            Some((probe, control)) => (Some(probe), control),
+            None => (None, control),
+        };
         let result =
             self.inner
                 .ds

@@ -125,7 +125,7 @@ impl FfiSelectCursor {
             };
             let mut writer = RowWriter::new(table, self.variables.len() as u16);
             let mut row = vec![0; self.variables.len()];
-            while writer.rows() < limit as u32 && writer.bytes() < 1 << 20 {
+            while writer.rows() < limit as u32 && writer.bytes() < encode::MAX_BATCH_BYTES {
                 if self.closed.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed) {
                     return Err(sparkles::Error::Cancelled);
                 }
@@ -141,7 +141,7 @@ impl FfiSelectCursor {
                         *cell = 0;
                         continue;
                     };
-                    *cell = writer.cell(key, || batch.transient_term(key), label);
+                    *cell = writer.query_cell(key, || batch.term(state.row, column), label)?;
                 }
                 writer.push_row(&row);
                 state.row += 1;

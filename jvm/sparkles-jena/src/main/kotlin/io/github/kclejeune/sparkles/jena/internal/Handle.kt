@@ -148,6 +148,9 @@ internal class TxnState(val handle: Handle, val type: TxnType) {
     @Volatile
     var active = true
 
+    /** The producer may call back into the dataset. Never let it commit a partial parse. */
+    var loading = false
+
     private var writer: TermWriter? = null
     var ops = 0
 

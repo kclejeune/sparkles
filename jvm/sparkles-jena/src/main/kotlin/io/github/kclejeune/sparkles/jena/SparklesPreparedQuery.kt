@@ -1,15 +1,16 @@
 package io.github.kclejeune.sparkles.jena
 
-import io.github.kclejeune.sparkles.jena.engine.BindingSparkles
+import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.encodeTerms
 import io.github.kclejeune.sparkles.jena.internal.ffi
-import io.github.kclejeune.sparkles.jena.internal.ffi.Batch
-import io.github.kclejeune.sparkles.jena.internal.ffi.Execution
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiPlan
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQuery
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiQueryKind
+import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import org.apache.jena.graph.Node
+import org.apache.jena.query.QueryCancelledException
+import org.apache.jena.sparql.engine.binding.BindingBuilder
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.sparql.core.Quad
 import org.apache.jena.sparql.core.Var
@@ -48,7 +49,17 @@ public class SparklesPreparedQuery internal constructor(
 
     public val text: String = ffi { plan.text() }
 
-    public val variables: List<String> = Collections.unmodifiableList(ffi { plan.variables() })
+    // Preserve Jena's parsed SELECT * order even when a comment or literal mentions
+    // a variable first. Native extensions may have no Jena parse, so keep their metadata.
+    public val variables: List<String> = Collections.unmodifiableList(ffi { plan.variables() }.let { native ->
+        if (native.size < 2) return@let native
+        try {
+            val parsed = org.apache.jena.query.QueryFactory.create(text, org.apache.jena.query.Syntax.syntaxARQ)
+            parsed.resultVars.takeIf { parsed.isQueryResultStar && it.toSet() == native.toSet() } ?: native
+        } catch (_: org.apache.jena.query.QueryException) {
+            native
+        }
+    })
 
     public val parameters: List<String> = Collections.unmodifiableList(ffi { plan.parameters() })
 
@@ -71,6 +82,14 @@ public class SparklesPreparedQuery internal constructor(
         checkUsable()
         require(timeoutMillis == null || timeoutMillis >= 0) { "timeoutMillis must be nonnegative" }
         require(maxRows == null || maxRows >= 0) { "maxRows must be nonnegative" }
+        if (Thread.currentThread().isInterrupted) throw QueryCancelledException()
+        val seen = HashSet<String>()
+        for ((i, raw) in names.withIndex()) {
+            val name = if (raw.startsWith('?') || raw.startsWith('$')) raw.substring(1) else raw
+            if (name !in parameters || !seen.add(name) || values[i]?.isConcrete != true) {
+                throw SparklesInvalidException("Invalid", "unknown, repeated or non-concrete binding for '$raw'")
+            }
+        }
         val encoded = if (names.isEmpty()) ByteArray(0) else encodeTerms(values)
         val timeout = timeoutMillis?.toULong()
         val limit = maxRows?.toULong()
@@ -136,66 +155,36 @@ public class SparklesPreparedQuery internal constructor(
         return runSelect(names, values, timeoutMillis, maxRows)
     }
 
-    private fun drainQueryNanos(query: FfiQuery) {
-        owner.handle.queryTimeNanos.addAndGet(query.takeNativeNanos().toLong())
-    }
-
-    private fun executeInitial(query: FfiQuery, firstRows: UInt): Execution = try {
-        ffi { query.executeTimed(firstRows) }.let {
-            owner.handle.queryTimeNanos.addAndGet(it.nativeNanos.toLong())
-            it.execution
-        }
-    } catch (t: Throwable) {
-        drainQueryNanos(query)
-        owner.handle.queryFailures.incrementAndGet()
-        throw t
-    }
-
-    private fun fetchNext(query: FfiQuery, maxRows: UInt): Batch = try {
-        ffi { query.nextBatch(maxRows) }.also {
-            drainQueryNanos(query)
-        }
-    } catch (t: Throwable) {
-        drainQueryNanos(query)
-        owner.handle.queryFailures.incrementAndGet()
-        throw t
+    /** Bind the snapshot now and read solutions on demand. Close after early termination. */
+    @JvmOverloads
+    public fun streamSelect(
+        bindings: Map<String, Node> = emptyMap(),
+        timeoutMillis: Long? = null,
+        maxRows: Long? = null,
+    ): PreparedRows<Binding> {
+        val (names, values) = unpackMap(bindings)
+        return selectRows(names, values, timeoutMillis, maxRows, true)
     }
 
     private fun runSelect(
-        names: List<String>,
-        values: List<Node?>,
-        timeoutMillis: Long?,
-        maxRows: Long?,
-    ): List<Binding> {
+        names: List<String>, values: List<Node?>, timeoutMillis: Long?, maxRows: Long?,
+    ): List<Binding> = selectRows(names, values, timeoutMillis, maxRows, false).use { it.asSequence().toList() }
+
+    private fun selectRows(
+        names: List<String>, values: List<Node?>, timeoutMillis: Long?, maxRows: Long?, auto: Boolean,
+    ): PreparedRows<Binding> {
         if (kind != PreparedQueryKind.SELECT) {
             throw SparklesInvalidException("Invalid", "expected a SELECT prepared query, got $kind")
         }
+        val vars = variables.map { Var.alloc(it) }
         val query = bindNative(names, values, timeoutMillis, maxRows)
-        owner.handle.preparedQueries.incrementAndGet()
-        try {
-            val exec = executeInitial(query, FIRST_ROWS.toUInt())
-            val vars = exec.variables.map { Var.alloc(it) }.toTypedArray()
-            val index = BindingSparkles.indexOf(vars)
-            val decoder = RowDecoder()
-            val out = ArrayList<Binding>()
-            fun append(raw: ByteArray) {
-                val batch = decoder.decode(raw)
-                val nodes = decoder.nodes()
-                for (r in 0 until batch.rows) {
-                    out.add(BindingSparkles(null, vars, index, nodes, batch.cells, r * batch.columns))
-                }
+        return PreparedRows(owner, query, auto, variables) { decoder, cells, base, columns ->
+            val builder = BindingBuilder.create()
+            for (i in vars.indices) {
+                val column = columns[i]
+                if (column >= 0) decoder.node(cells[base + column])?.let { builder.add(vars[i], it) }
             }
-            append(exec.batch)
-            var done = exec.done
-            while (!done) {
-                val next = fetchNext(query, LATER_ROWS.toUInt())
-                append(next.batch)
-                done = next.done
-            }
-            return out
-        } finally {
-            query.release()
-            query.close()
+            builder.build()
         }
     }
 
@@ -230,8 +219,14 @@ public class SparklesPreparedQuery internal constructor(
         val query = bindNative(names, values, timeoutMillis, null)
         owner.handle.preparedQueries.incrementAndGet()
         try {
-            return executeInitial(query, 1u).boolean
+            CancelWatcher.watch(query)
+            return ffi { query.execute(1u) }.boolean
+        } catch (t: Throwable) {
+            owner.handle.queryFailures.incrementAndGet()
+            throw t
         } finally {
+            CancelWatcher.unwatch(query)
+            owner.handle.queryTimeNanos.addAndGet(query.takeNativeNanos().toLong())
             query.release()
             query.close()
         }
@@ -259,43 +254,35 @@ public class SparklesPreparedQuery internal constructor(
         return runConstruct(names, values, timeoutMillis, maxRows)
     }
 
+    /** Stream CONSTRUCT or DESCRIBE quads. An execution owns its cursor independently of the plan. */
+    @JvmOverloads
+    public fun streamConstruct(
+        bindings: Map<String, Node> = emptyMap(),
+        timeoutMillis: Long? = null,
+        maxRows: Long? = null,
+    ): PreparedRows<Quad> {
+        val (names, values) = unpackMap(bindings)
+        return graphRows(names, values, timeoutMillis, maxRows, true)
+    }
+
     private fun runConstruct(
-        names: List<String>,
-        values: List<Node?>,
-        timeoutMillis: Long?,
-        maxRows: Long?,
-    ): List<Quad> {
+        names: List<String>, values: List<Node?>, timeoutMillis: Long?, maxRows: Long?,
+    ): List<Quad> = graphRows(names, values, timeoutMillis, maxRows, false).use { it.asSequence().toList() }
+
+    private fun graphRows(
+        names: List<String>, values: List<Node?>, timeoutMillis: Long?, maxRows: Long?, auto: Boolean,
+    ): PreparedRows<Quad> {
         if (kind != PreparedQueryKind.CONSTRUCT && kind != PreparedQueryKind.DESCRIBE) {
             throw SparklesInvalidException("Invalid", "expected a CONSTRUCT or DESCRIBE prepared query, got $kind")
         }
         val query = bindNative(names, values, timeoutMillis, maxRows)
-        owner.handle.preparedQueries.incrementAndGet()
-        try {
-            val exec = executeInitial(query, FIRST_ROWS.toUInt())
-            val decoder = RowDecoder()
-            val out = ArrayList<Quad>()
-            fun append(raw: ByteArray) {
-                val batch = decoder.decode(raw)
-                for (r in 0 until batch.rows) {
-                    val base = r * batch.columns
-                    val g = decoder.node(batch.cells[base]) ?: Quad.defaultGraphIRI
-                    val s = decoder.node(batch.cells[base + 1])!!
-                    val p = decoder.node(batch.cells[base + 2])!!
-                    val o = decoder.node(batch.cells[base + 3])!!
-                    out.add(Quad.create(g, s, p, o))
-                }
-            }
-            append(exec.batch)
-            var done = exec.done
-            while (!done) {
-                val next = fetchNext(query, LATER_ROWS.toUInt())
-                append(next.batch)
-                done = next.done
-            }
-            return out
-        } finally {
-            query.release()
-            query.close()
+        return PreparedRows(owner, query, auto) { decoder, cells, base, _ ->
+            Quad.create(
+                decoder.node(cells[base]) ?: Quad.defaultGraphIRI,
+                decoder.node(cells[base + 1])!!,
+                decoder.node(cells[base + 2])!!,
+                decoder.node(cells[base + 3])!!,
+            )
         }
     }
 
@@ -305,8 +292,114 @@ public class SparklesPreparedQuery internal constructor(
         plan.close()
     }
 
-    private companion object {
-        const val FIRST_ROWS = 256
-        const val LATER_ROWS = 8192
+}
+
+/**
+ * A single-pass result. The consuming thread closes it on exhaustion, error or early exit.
+ * [cancel] is also safe from another thread. Native automatic execution may materialize
+ * a write transaction or a parameterized query before delivering batches.
+ */
+public class PreparedRows<T> internal constructor(
+    private val owner: DatasetGraphSparkles,
+    private val query: FfiQuery,
+    private val auto: Boolean,
+    private val projection: List<String> = emptyList(),
+    private val decode: (RowDecoder, IntArray, Int, IntArray) -> T,
+) : Iterator<T>, AutoCloseable {
+    private val txn = owner.txn()
+    private val decoder = RowDecoder()
+    private var batch: io.github.kclejeune.sparkles.jena.internal.RowBatch? = null
+    private var row = 0
+    private var done = false
+    private var closed = false
+    @Volatile private var cancelled = false
+    private var columns = IntArray(0)
+
+    init {
+        owner.handle.preparedQueries.incrementAndGet()
+    }
+
+    public fun cancel() {
+        cancelled = true
+        try {
+            query.cancel()
+        } catch (_: IllegalStateException) {
+            // The consumer already released its handle.
+        }
+    }
+
+    private fun checkActive() {
+        if (cancelled || Thread.currentThread().isInterrupted) throw QueryCancelledException()
+        if (txn != null && (!txn.active || owner.txn() !== txn)) {
+            throw org.apache.jena.sparql.JenaTransactionException("the transaction of this result has ended or belongs to another thread")
+        }
+        owner.checkOpen()
+    }
+
+    private fun fetch() {
+        CancelWatcher.watch(query)
+        try {
+            val bytes = if (batch == null) {
+                val first = ffi { SparklesJni.executeTimed(query, 256, auto) }
+                owner.handle.queryTimeNanos.addAndGet(first.nativeNanos.toLong())
+                val execution = first.execution
+                columns = IntArray(projection.size) { execution.variables.indexOf(projection[it]) }
+                done = execution.done
+                execution.batch
+            } else {
+                val next = ffi { SparklesJni.nextBatchTimed(query, 8192) }
+                owner.handle.queryTimeNanos.addAndGet(next.nativeNanos)
+                done = next.done
+                next.batch
+            }
+            checkActive()
+            batch = decoder.decode(bytes)
+            row = 0
+        } finally {
+            CancelWatcher.unwatch(query)
+        }
+    }
+
+    override fun hasNext(): Boolean {
+        if (closed) return false
+        try {
+            checkActive()
+            while (row >= (batch?.rows ?: 0)) {
+                if (done) {
+                    close()
+                    return false
+                }
+                fetch()
+            }
+            return true
+        } catch (t: Throwable) {
+            owner.handle.queryFailures.incrementAndGet()
+            owner.handle.queryTimeNanos.addAndGet(query.takeNativeNanos().toLong())
+            close()
+            throw t
+        }
+    }
+
+    override fun next(): T {
+        if (!hasNext()) throw NoSuchElementException()
+        val current = checkNotNull(batch)
+        return try {
+            decode(decoder, current.cells, row++ * current.columns, columns)
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        batch = null
+        decoder.clear()
+        try {
+            if (!done) query.release()
+        } finally {
+            query.close()
+        }
     }
 }

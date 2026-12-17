@@ -76,6 +76,10 @@ public object Sparkles {
     @JvmField
     public val FALLBACK: Symbol = Symbol.create(NS + "fallback")
 
+    /** Why this execution chose ARQ, available on the execution context after planning. */
+    @JvmField
+    public val FALLBACK_REASON: Symbol = Symbol.create(NS + "fallbackReason")
+
     internal val RESOLVED_AT: Symbol = Symbol.create(NS + "resolvedAt")
 
     /** The version of this library. */
