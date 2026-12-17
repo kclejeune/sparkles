@@ -23,34 +23,12 @@ lists the original sections. Existing section links work with
 
 ## Delivery checks
 
-These delivery checks come before any remaining work in Waves D, E or F.
-Verified improvements ship as they are ready. Work on the guides, interface
-and client libraries can proceed alongside engine fixes wherever the behavior
-they depend on is stable.
-
-### Finish the current changes
-
-Start with the moments when someone has to trust what’s on screen. Moving
-through history should keep the selected revision and the displayed rows
-together. Explaining another query must leave the original download intact.
-A repair previewed on a draft must never reach the published collection by
-accident.
-
-The [first set of checks](ROADMAP-DETAILS.md#finish-the-current-changes)
-also covers large imports, inference and how much memory a query can use.
-The [museum tutorial](examples/museum/README.md) walks through the attribution
-from the command line. The next step is to carry that same example into
-Workbench and the client guides, with a result readers can check at each step.
-
-### Protect reads and writes
-
-A colleague might update the draft while the curator is reviewing it.
-Sparkles should detect the change at the moment of writing and ask for a
-fresh review. The same protection should apply from a script. A saved query
-that someone replaces with an update must never turn a read into a write.
-
-[Read and write checks](ROADMAP-DETAILS.md#protect-reads-and-writes) cover
-concurrent edits, changes in access, interrupted requests and recovery.
+These remaining delivery checks come before any work in Waves D, E, F or G.
+Completed checks are archived in the
+[changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
+[specification outcomes](specs/README.md), and extension evaluations live in the
+[extension decision records](specs/EXTENSION-DECISIONS.md). Verified
+improvements ship as they are ready.
 
 ### Complete the workflows
 
@@ -61,33 +39,23 @@ concurrent edits, changes in access, interrupted requests and recovery.
 | Developer building AI memory | Retrieve a claim with its source, correct it and replay what the application knew when it answered. |
 | Operator | Restore the collection, verify access and tell which queries are ready while indexes recover. |
 
-The [workflow checks](ROADMAP-DETAILS.md#complete-the-workflows) cover the
-whole task, including how to recover when something goes wrong. The same
-terms, defaults and errors should make sense in the Workbench, command line
-and language bindings.
+The [museum tutorials](examples/museum/README.md) and [feature guide](FEATURES.md)
+document the shipped curator, application, memory and operator workflows. The
+remaining [workflow check](ROADMAP-DETAILS.md#complete-the-workflows) finishes
+SWRL equality and property chains in rule materialization and query-time reasoning.
 
 ### Test the limits
 
-The planned [scale tests](ROADMAP-DETAILS.md#test-the-limits) will measure
-time to first useful answer, memory per edit and query responsiveness during
-bulk import. Each test should check answers against a reference. The
-[benchmark reports](BENCHMARKS.md) should identify comparable workloads
-and explain how to reproduce each measurement.
-
-### Decide which extensions to pursue
-
-One proposal would let a developer find the first revision that changed an
-answer, even if a later edit reversed the change. Another would let a reviewer
-test a proposed merge against the answers an application relies on.
-
-For each [proposal](ROADMAP-DETAILS.md#decide-which-extensions-to-pursue),
-compare a prototype with the simplest existing way to do the job. Record what
-the evidence supports, including when to stop or revisit an idea. This step
-ends when each proposal has a decision.
+The planned [scale tests](ROADMAP-DETAILS.md#test-the-limits) measure time to
+first useful answer, memory per edit, single-component closure latency on quiet
+hardware, batch query and write screens, and query responsiveness during bulk
+import. Each test checks answers against a reference. The
+[benchmark reports](BENCHMARKS.md) identify comparable workloads and explain how
+to reproduce each measurement.
 
 ## Delivery priorities
 
-Once the five steps are complete, the following waves cover the remaining
+Once the remaining delivery checks pass, the following waves cover the remaining
 work. When an earlier check already proves a requirement, carry that evidence
 forward and test only the gaps.
 

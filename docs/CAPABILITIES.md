@@ -81,7 +81,7 @@ own vectors and distance metric before choosing a mode.
 | [Kept classification reads](API.md#reading-a-kept-classification) | Partial | Reuse a result for a matching commit. Restart reload restores the class taxonomy alone, excluding property hierarchies and individual types. |
 | [Ontology browser](visualization/ontology-workbench.md#ontology-browser) | Core complete | Browse hierarchies and edit axioms with write permission. Some property and individual views still rely on materialized facts. |
 | [Ontology editor](visualization/ontology-workbench.md#ontology-editor) | Core complete | Edit Manchester syntax, review changes and collaborate on branches. Schema diagrams are read-only. |
-| [Thesaurus editor](visualization/ontology-workbench.md#thesaurus-editor) | Core complete | Preview changes to SKOS concepts, hierarchies and mappings. Forms cannot target a single graph. |
+| [Thesaurus editor](visualization/ontology-workbench.md#thesaurus-editor) | Core complete | Preview changes to SKOS concepts, hierarchies and mappings in scoped graphs. Large concept trees and inverse cross-dataset mappings remain limited. |
 | [Visual SHACL shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor) | Complete | Author SHACL Core shapes and validate samples. The editor preserves unrecognized RDF alongside the fields it understands. |
 
 The [OWL 2 RL test roster](DEVELOPMENT.md#conformance-suites) expects 97 of
@@ -110,7 +110,7 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 | [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) | Core complete | Generate and refresh community summaries. A dataset cannot keep separate report configurations for different audiences. |
 | [Web graph, map and editing tools](visualization/explore-and-query.md) | Partial | Explore graphs, maps and query plans. The server does not stream live profiles or cache graph layouts. |
 | [App shell and design system](visualization/ui-tour.md#app-shell-and-command-palette) | Complete | Open the command palette with `Ctrl+K` or `Cmd+K`. The web UI provides light and dark themes. |
-| [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings) | Core complete | Build embedded libraries from source. Transaction boundaries, administrative operations and [Jena fallback](USAGE.md#jena-queries-and-updates) vary by binding. |
+| [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings) | Core complete | Build embedded libraries and typed HTTP clients from source. Transaction boundaries, administrative coverage and [Jena fallback](USAGE.md#jena-queries-and-updates) vary by binding. |
 
 ### Evidence and planned extensions
 

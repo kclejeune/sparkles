@@ -3978,6 +3978,11 @@ is read, which the [item 318 record](OUTCOME.md#ask-median-latency-item-318) mea
 Item 914 follows the schema context that a fresh process computes before its first
 draft.
 
+Workbench Ask turns stay bound to their evidence, preview and rerun actions across
+reordered thread responses, interrupted streams, partial deletions and handoffs
+(`470cfda2c`, `9e39a8f51`), and memory review filters claims by citation while flagging
+uncertain history differences (`b59479a18`).
+
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)
 owns the current delivery status.

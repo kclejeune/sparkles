@@ -1443,7 +1443,7 @@ design remains part of its original record.
 
 ## Outcome
 
-The embedded Jena engine and typed administration surfaces, including branch relink, are available. The JVM algorithm handle supports projection list, get, put and delete, query text, query execution, statistics and write-back. Callback, reusable-plan, per-call cost, release and integration follow-ups remain under items 25, 32, 33, 58 and 76.
+The embedded Jena engine, typed Java HTTP client (`fab11f91c`) and typed administration surfaces, including branch relink, are available. Jena loads, prepared results, probes and FFI cursor output budgets stay pinned to transaction boundaries with serialized bulk completion and validated HTTP confirmations (`a24a0f97f`, `03164ceb2`, `6b11f5fb5`). The JVM algorithm handle supports projection list, get, put and delete, query text, query execution, statistics and write-back. Callback, reusable-plan, per-call cost, release and integration follow-ups remain under items 25, 32, 33, 58 and 76.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

@@ -2170,7 +2170,7 @@ design remains part of its original record.
 
 ## Outcome
 
-The formatter, language server and browser WebAssembly build are available for the implemented language scope, which includes SHACL Compact Syntax.
+The formatter, language server and browser WebAssembly build are available for the implemented language scope, which includes SHACL Compact Syntax. HTTP formatting and linting workspace memory is budgeted separately from syntax ceilings (`dc9c49cda`).
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

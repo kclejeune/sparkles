@@ -1085,3 +1085,19 @@ the earlier candidate list for the first eight phases on 2026-11-09 after an aud
 code, which found about 114 twin readers rather than 80, three publish paths with a
 compaction writer rather than three paths alone, a 17-field snapshot rather than 20, and
 readable windows wider than the earlier text named.
+
+### Pre-Wave D storage, compaction and resource admission
+
+Point reads remain sparse through repeated cache eviction with checked block-key
+boundaries (`173634c9b`), and both vocabulary openers validate offsets, key lengths and
+numeric ranks while polling sparse comparisons and refusing corrupt base probes before
+delta allocation (`5b9289679`, `6585e6eae`, `b81344c14`). Bulk loading routes parsing,
+vocabulary, sorting and statistics through shared bulk-load grants (`270fc1bab`),
+loads independent documents concurrently under one byte grant (`e7f3a7f8d`,
+`db2a869e7`), and shares exact per-graph replacement staging (`f53caa11c`, `250ed42d1`).
+Online compaction meters output and drains oversized publication tails outside the
+writer lock (`06c673250`, `250ed42d1`), startup WAL recovery and reverse history replay
+stream validated records under bounded scratch (`6da4536a6`), change capture applies
+identical limits to cached and replayed deltas (`192707058`), and per-volume unwritten
+bytes are reserved across spill, storage and backup writers (`86f59057e`, `c2fdd8059`,
+`8971be02d`).

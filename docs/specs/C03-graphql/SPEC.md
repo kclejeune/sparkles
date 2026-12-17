@@ -1140,7 +1140,7 @@ design remains part of its original record.
 
 ## Outcome
 
-The read-only GraphQL adapter, schema configuration and schema drafts are available. Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
+The read-only GraphQL adapter, schema configuration and schema drafts are available. HTTP GraphQL responses serialize wire output once under a shared byte grant while preserving partial errors (`dc9c49cda`). Seeded child execution, bounded per-parent windows and the remaining administration surfaces are tracked under item 37.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

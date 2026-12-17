@@ -2927,3 +2927,21 @@ PY
 exit "$status"
 SH
 ```
+
+### Pre-Wave D admission, spill, federation and cursor ownership
+
+Query planning and execution admit checked BGP variables, graph groups, root plans,
+closure paths, `OPTIONAL` join storage and spilled join chunk addresses before
+construction (`966ce01dd`, `470c2ca55`, `8c8b2e41c`, `90cd85e2e`). Grouping spill carries
+`COUNT` weights and admits `DISTINCT` frames (`2ee5d1325`, `38572b579`), while oversized
+ordered prefixes and expression, band and keyless joins spill under bounded memory
+(`53a0fb36e`). First-row hash join planning and cache-provenance reporting are shared
+across eager and cursor execution (`ff9d9b686`), and federated `SERVICE` execution
+reserves transfer bytes, interrupts stalled remote requests on cancellation and
+propagates outbound admission timeouts through eager `SERVICE SILENT` bound joins
+(`732001436`, `ef67baaf0`, `959a1a4f2`). HTTP endpoints enforce ingress and response
+backpressure under shared transfer credit (`54577f3a0`, `55fffc326`), embedded and HTTP
+cursors bound exported term budgets with detached credit release on drop (`4b27fc19d`,
+`0545892c4`, `72abb475f`), and shared resource admission covers retained caches,
+spatial columns, vector and `SERVICE` payloads and per-volume disk reservations
+(`86f59057e`, `5554363a7`, `29c2fedbc`, `84538d7c9`, `8971be02d`, `959a1a4f2`).

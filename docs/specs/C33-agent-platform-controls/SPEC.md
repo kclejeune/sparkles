@@ -134,3 +134,13 @@ Reviewed Ontology Evolution lives under
 [testsuite/memory/agent-memory](../../../testsuite/memory/agent-memory/README.md) to fix shared IDs, error
 codes, replay semantics, competency queries and ontology-migration expectations ahead of
 cross-surface integration.
+
+### MCP transport, setup diagnostics and bounded previews
+
+MCP stdio and Streamable HTTP transports bound frame intake and in-flight calls, drain
+pending replies within a deadline on EOF, account for pending writes when error intake
+stops, and report unknown outcomes by request ID (`49661ce53`, `e5476ac79`, `6c93172da`).
+Local memory setup diagnoses absent, unreadable and invalid settings distinctly, checks
+named and project-scoped MCP database owners, and exposes caller-specific limits
+(`0d1d9a0bd`, `8fe5629ea`, `e21e1ffb8`, `7dbc9a7f3`). `SELECT` previews default to
+bounded pages with cursors pinned to ordered snapshot reads (`29b1875fc`, `8fe5629ea`).

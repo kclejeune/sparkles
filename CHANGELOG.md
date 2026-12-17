@@ -2,6 +2,149 @@
 
 ## Unreleased
 
+### Pre-Wave D delivery checks
+
+#### Shared resource admission, storage and compaction
+
+- Point reads remain sparse across scans and repeated cache evictions with checked
+  block-key boundaries (`173634c9b`). Vocabulary openers apply consistent offset and
+  block-count validation, check sparse key lengths and numeric rank overflow, poll
+  sparse key comparisons and refuse corrupt base probes before allocating delta IDs
+  (`5b9289679`, `6585e6eae`, `b81344c14`).
+- Bulk loading latches final-write failures and validates source history before
+  publication (`0c90c1aab`), routes parsing, vocabulary, sorting and statistics
+  through shared bulk-load grants (`270fc1bab`), schedules concurrent independent
+  documents under one byte grant (`e7f3a7f8d`, `db2a869e7`), and shares exact
+  per-graph replacement staging and charged statistics collection across builds and
+  compaction (`f53caa11c`, `250ed42d1`, `335cdef9b`).
+- Online compaction meters output and drains oversized publication tails outside the
+  writer lock (`06c673250`, `250ed42d1`). Startup WAL recovery and reverse history
+  replay stream validated records under bounded scratch (`6da4536a6`), and store
+  change capture applies the same limits to cached and replayed deltas (`192707058`).
+- Shared memory and per-volume disk admission now cover retained caches, inference
+  and index owners, timeline metadata, spatial columns, vector and `SERVICE`
+  payloads, backup reservations, and unwritten bytes across spill and storage
+  writers (`86f59057e`, `22f59bd99`, `5554363a7`, `29c2fedbc`, `84538d7c9`,
+  `0bc0beaac`, `c2fdd8059`, `8971be02d`, `959a1a4f2`).
+
+#### Query execution, spill, federation and live queries
+
+- Query planning and execution admit checked BGP variables, graph groups, root
+  plans, closure paths, `OPTIONAL` join storage and spilled join chunk addresses
+  before construction (`966ce01dd`, `470c2ca55`, `8c8b2e41c`, `90cd85e2e`).
+- Composite join keys are computed on demand for eager joins and bounded counts with
+  transitive collation ties (`2d6c40e10`, `f211c59af`), and vector rejoins admit
+  cumulative matching rows before growing cursor batches (`bc599554f`).
+- Grouping spill carries `COUNT` multiplicities and admits `DISTINCT` frames
+  (`2ee5d1325`, `38572b579`), while oversized ordered prefixes and expression, band
+  and keyless joins spill under bounded memory (`53a0fb36e`). First-row hash join
+  planning and cache-provenance reporting are shared across eager and cursor
+  execution (`ff9d9b686`).
+- Federated `SERVICE` execution reserves transfer bytes, interrupts stalled remote
+  requests on cancellation and propagates outbound admission timeouts through eager
+  `SERVICE SILENT` bound joins (`732001436`, `38572b579`, `ef67baaf0`, `959a1a4f2`).
+- Live queries advance resume checkpoints only after a complete snapshot or reset
+  page (`e17be33b9`), enforce active named-view and live-query limits at rebuild and
+  read time (`c3a4ea8ff`, `534f46bd4`), and generate SSE pages on demand under
+  shared byte and per-principal admission (`5a5332ed4`).
+
+#### Reasoning, classification and validation
+
+- Lenient OWL property mapping resolves property kinds deterministically, preserves
+  reserved vocabulary and charges unmapped lists once (`73fb21b34`, `621cb5d02`).
+- Deletion dispatch and proof search poll work and admit wide bindings before growth
+  (`b94f79d84`, `85b2cc44c`), while selective property-value postings prune
+  multivalued OWL 2 RL key candidates (`3fb65ca3c`, `d06c75658`). Graph-scoped
+  reasoning changes probe explicit deletion paths on demand (`0e6b722cd`), and
+  reasoning diagnostics reuse authorized hypothesis overlays with batched probes
+  (`80ff2302b`, `8806f64f4`).
+- DL settlement meters pending obligations and releases scratch on every exit
+  (`eed3a4d76`, `d96d56d35`), OWL profile checking bounds expression walks and
+  defers unused reader and range indexes (`5e252d7c4`, `d06c75658`), and retained
+  classification paths share coverage transitions and release optional state on
+  refusal (`c236acc6f`). The forge OWL 2 DL benchmark record was refreshed for
+  `daed58f82` (`adcc0d425`, `236fbb98a`).
+- Explicit inference overrides suppress materialized and on-read inference across
+  HTTP, Node and CLI clients (`1525e197f`, `10661f06f`, `ed360bc99`), declared
+  `queryReasoning` locks apply across HTTP and startup writes (`9e7176c1f`),
+  named-graph inference freshness checks reversed histories and copied stores
+  (`4b0612d26`), and background reasoning refresh isolates admission and publication
+  rechecks (`c9bbbb327`, `ddd1ec599`).
+- ShEx guards check reverse dependency offsets and two-state reader limits
+  (`9483d06bd`), and incremental validation checks simultaneous selector and inverse
+  path edits against full validation (`56682ff10`).
+- Single-cycle closure inputs recognize one directed cycle before allocating
+  component scratch (`019b66b63`); quiet-`forge` latency confirmation remains open
+  under [roadmap item 1753](docs/ROADMAP-DETAILS.md#test-the-limits).
+
+#### Server runtime, CLI, MCP and deployment
+
+- HTTP endpoints enforce ingress and response backpressure under shared transfer
+  credit (`54577f3a0`, `55fffc326`), GraphQL serializes wire output once within a
+  byte grant, and formatter and linter workspaces keep separate budgets (`dc9c49cda`).
+- CLI and SDK commands reject conflicting targets and inputs, require explicit local
+  creation, preflight multi-file loads, publish staged exports after codec close,
+  version machine-readable reports, discover installed capabilities and stream typed
+  loads and patches with checked receipts (`1e9fab752`, `a7d3bf471`, `2dea9a4cc`,
+  `b788d5b1e`, `73cc335e4`, `958209f52`, `778d7950b`, `ec7b69b51`, `b1180bebd`,
+  `3408e841d`, `2019e9205`, `5161d9280`). Remote update previews require advertised
+  support and explicit batch boundaries (`50545d1ec`).
+- Checked resource units, unified operation deadlines and typed client diagnostics
+  preserve failure causes and verifiable write refusals across clients (`5d201f002`,
+  `1aac1ebae`, `6b4eb8b2c`, `7267ffbf9`).
+- Server startup, supervisor shutdown, compiled deployment and Fuseki plans, and
+  atomic policy and model reloads publish one validated generation while keeping
+  probes available and draining replication workers (`a6de296b7`, `e33837fef`,
+  `00997597b`, `b593003dc`, `06598359b`, `41bb4eac2`, `438d11ffa`, `ca5344435`).
+- MCP transports bound stdio and HTTP intake, drain pending replies on EOF, report
+  unknown outcomes by request ID, diagnose local memory settings and database
+  owners, and pin SELECT previews and cursors to ordered snapshots (`49661ce53`,
+  `e5476ac79`, `6c93172da`, `0d1d9a0bd`, `29b1875fc`, `8fe5629ea`, `e21e1ffb8`,
+  `7dbc9a7f3`).
+
+#### Language bindings and clients
+
+- The Rust API exposes pinned snapshot reads, reusable parsed queries with typed
+  parameters, byte-bounded embedded and HTTP cursor ownership, and independent index
+  and compaction observers (`aabeb27cc`, `4b27fc19d`, `0545892c4`, `d2293f8eb`,
+  `9e4ff1427`, `72abb475f`).
+- Python adds snapshot-pinned streaming quad scans, typed native administration, and
+  generated sync and async HTTP dataset adapters with verified write outcomes
+  (`f3f1ded8c`, `2e5993448`, `12113680c`).
+- JavaScript and Node align local and remote query settings, publish declared SELECT
+  projections before yielding rows, select result writers by query form and bound
+  streaming transfers and manual bulk writers (`35bd43954`, `ad16682f9`, `059666431`,
+  `22246c80d`, `fb7c1cbcf`, `03308ff73`, `b2b078906`).
+- JVM adds a typed Java HTTP client (`fab11f91c`) and pins Jena loads, prepared
+  results, probes and cursor budgets to transaction boundaries (`a24a0f97f`,
+  `03164ceb2`, `6b11f5fb5`).
+
+#### Workbench, museum guides and extension decisions
+
+- The Workbench unifies accessible theme tokens, keyboard and touch controls
+  (`663bb5903`, `aa97ee141`), guards saved reads and branch-bound forms and fix
+  previews (`412dbaddc`, `371cddf29`), pins query runs, comparisons, uploads,
+  downloads and historical navigation to their original scope (`7ce9d18f1`,
+  `8ef4fc63b`, `bc6131c1a`, `cdeb63151`, `015e3eb63`, `8900683ab`, `75c56c9dc`,
+  `d2de13235`, `9575ad652`, `e079a49a2`), and adds scoped ontology comparisons,
+  paged unsatisfiable classes, validation queues, graph/text/map exploration, pinned
+  change review, accessible renderer fallbacks, dataset import onboarding, scoped
+  health/task history, retrieval comparisons, citation-filtered memory review and
+  Ask turn recovery (`0926ce06c`, `82ddbe0c3`, `af0b2f4e3`, `70a657b14`, `84634d290`,
+  `91b8eba37`, `86b172a51`, `37be25ce3`, `46e149036`, `9a5ebf2ca`, `c7589c1d1`,
+  `6768a09e6`, `b59479a18`, `470cfda2c`, `9e39a8f51`).
+- Public documentation aligns the README, overview, capability matrix, comparison,
+  reference chapters, benchmark charts and museum tutorials across querying,
+  ontology/validation and memory/evidence workflows (`4fe3aeeff`, `1c8ddab09`,
+  `236fbb98a`, `01d0bce5a`, `489761538`, `5da8bc4d9`, `fd122e030`, `73f1db4e3`,
+  `9e70f2668`, `dbf08e7fb`, `a19e42b3c`, `ee74c2202`, `8ec480a0e`, `f5cf7513b`).
+- All seven extension proposals now have recorded engineering decisions in
+  [docs/specs/EXTENSION-DECISIONS.md](docs/specs/EXTENSION-DECISIONS.md)
+  (`85bf05ddb`, `236fbb98a`): pursue portable read receipts, executable answer
+  contracts for merges and lossless Arrow result batches; defer first changed answer
+  across revisions, scoped retrieval explanations, federated read consistency
+  records and offline answer reproductions with explicit reopen criteria.
+
 ### Graph query responses
 
 - Native JSON now returns all statements of a CONSTRUCT that can name graphs in

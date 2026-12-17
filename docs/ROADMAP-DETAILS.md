@@ -57,11 +57,13 @@ Value estimates in Tiers 1 to 3 describe expected impact.
 
 | Order | Work | What lets the next step proceed |
 |---|---|---|
-| Step 1 | [Finish the current changes](#finish-the-current-changes) | An answer, its explanation and its download agree. Independent work on the interface and guides proceeds at the same time. |
-| Step 2 | [Protect reads and writes](#protect-reads-and-writes) | The server and clients agree on the target, permissions and revision. A failed operation leaves the previous state usable. |
-| Step 3 | [Complete the workflows](#complete-the-workflows) | Curators, application developers, memory developers and operators can each complete a task, verify the result and recover from an error. |
-| Step 4 | [Test the limits](#test-the-limits) | Measurements with verified answers establish which changes to keep and where performance still prevents useful work. |
-| Step 5 | [Decide which extensions to pursue](#decide-which-extensions-to-pursue) | Each proposal has a concrete reason to proceed or a reason to stop. A decision to defer does not hold up the later waves. |
+| Step 3 | [Complete the workflows](#complete-the-workflows) | SWRL equality and property chains preserve consistency and completeness across unions, inverse roles, literal equality, cycles and work exhaustion. |
+| Step 4 | [Test the limits](#test-the-limits) | Measurements with verified answers on quiet hardware establish which changes to keep, close item 1753 and batch query/write screens, and locate where performance still prevents useful work. |
+
+Completed delivery checks are archived in the
+[changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
+[specification outcomes](specs/README.md). Extension evaluations are recorded in the
+[extension decision records](specs/EXTENSION-DECISIONS.md).
 
 Work on independent checks in parallel as soon as their inputs are stable.
 A change to a shared interface needs one agreed example of success and one
@@ -69,157 +71,16 @@ of failure before the clients implement it. Ship verified improvements in
 small releases throughout this sequence.
 
 A required check passes when its example works against the assembled build.
-For experiments, record the measured outcome. For conditional proposals, record
-the decision and supporting evidence. Collect baselines early. Independent MCP,
-ShEx and JavaScript work can begin when its interfaces are stable.
+For experiments, record the measured outcome. Collect baselines early.
 
 | Before starting | Verify first |
 |---|---|
 | Classification and repair in the Workbench | Verify profile selection and routing. Pin classification, comparison and explanation endpoints to the authorized revision. Share one fixture across 457 and 1381, including arbitrary axioms. |
-| Client generation | Agree on inference settings, units, deadlines and typed errors. Pin the generated interface before writing the Python, JavaScript and JVM adapters. |
 | Adaptive limits | Measure memory and disk use, then validate common units and ceilings. Never raise a limit set by an operator. |
-| Portable receipts | Verify inference and view overrides, freshness, output schema and the identity of the displayed result. |
-| First changed answer and merge contracts | Validate receipts, then test access changes, moved heads, expiry and incomplete evaluations. |
-| Retrieval explanations | Qualify bounded text ranking and graph-scoped vector results before attributing a match. |
-| Federated consistency | Bound remote work and reuse cancellation and SERVICE SILENT cases. |
-| Offline reproduction | Verify receipts and define the supported browser subset. |
-| Arrow batches | Establish the byte limit and lifetime of cursor buffers across clients. |
-
-### Finish the current changes
-
-Close the outstanding correctness and performance work while improving the
-first experience. Keep the example data, commands and expected answers in
-sync across the website, Workbench and client guides.
-
-A query result belongs to the request that produced it. Hold a read on a
-second branch, explain a different query and finish the comparison in either
-order. The table, revision, reasoning settings and download must still agree.
-A cancelled retry must restore the previous rows and their selectors together.
-A report of expired history must leave newer commits selectable.
-
-For the engine, compare mixed-coordinate nearest neighbours with a full scan.
-Exercise long property keys and rules on a bounded stack. Check both small
-in-memory sorts and the transition to disk. Verify that a large import can
-fall back to summary history without discarding exact changes that still fit.
-
-#### Storage, answers and published examples
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Sparse cache reads and load codec parity | Keep point reads sparse after scans and repeated evictions, and prevent cache key aliasing at the block limit. Verify checking, local loading and upload agree on forced codecs and parser settings for compressed RDF and plain converted tables, with separate input and net-addition counts. | 14, 516 |
-| Deterministic OWL property mapping | Resolve lenient OWL property kinds across chains and cycles independently of triple order, including conflicts, all seven property characteristics and literal evidence. Verify strict and terminology reads, and collect charged, lexically ordered warnings that sample each matching triple once per inferred name. | 973 |
-| Bounded deletion and proof search | Charge and poll deletion dispatch before routing and deduplicating rule work in bounded waves, and maintain charged proof dependencies as supports arrive. Verify closure parity on wide deletions, cancellation before publication, and shortest and alternative proofs with cycles, late shorter supports and depth cutoffs. | 837, 836, 18 |
-| Live-query resume checkpoints | Advance the live-query checkpoint only after the terminal snapshot or reset page, retaining the prior complete answer until replacement is complete. Disconnect at every page boundary, including repeated disconnects with a moving head and explicit start revision, and compare reconstructed row multiplicities. | 17, 423, 224 |
-| Repeatable Workbench downloads and named graphs | Replay full downloads at the original revision and scope with executed text or saved definition, options and bindings, and label fresh reruns when exact replay is unavailable. Verify default and named quads survive display limits, comparison and export, with lossy formats refused or marked. | 1111, 27 |
-| Product claims and runnable quickstarts | Align RDF and SPARQL messaging, scoped suite counts and exceptions, reasoning modes, retained history, shared cache, source-only distribution, format migration, loopback exposure, and Fuseki and binding limits. Run every setup tab from installation against one fixture, including asynchronous Node, JVM and read-only MCP. | 58, 59, 60 |
-| Reproducible benchmark claims | Restore missing benchmark artifacts or qualify unsupported claims, and reconcile hosts, builds, cohorts, taxonomy scope, rounding and ties. Verify closure and derivation counts, durability revisions, Ask latency, memory, provider accuracy and costs, loading peers, response caps, ranking eligibility and search percentiles. | 1, 452, 91 |
-| Working examples and accurate diagrams | Run hybrid, path, plan, ontology and branch examples, and warn before catalog graph replacement. Verify restore instructions, encryption scope, and diagrams for execution, validation baselines, reasoning, Workbench endpoints and search, then check table rendering, legacy anchors, profile links and publication rules. | 7, 24, 61, 65 |
-| Public website links and faithful charts | Link approved unpublished documents to public sources or published alternatives while preserving private exclusions. Verify chart highlights use the named series and symmetric tie rules, zeros and missing values have distinct marks, small bars retain scale, and spatial and graph headlines match plotted cases. | 452 |
-
-#### Writes, reasoning and recovery
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Scoped Query submission and write status | Scope shortcuts to visible editor or saved controls, let Run supersede Explain, and revoke preparations on close, edit or navigation. Verify saved reads stay read-only after replacement or recreation, saved updates stay disabled, and each submission retains one receipt or an unknown outcome. | 27, 49 |
-| Branch-bound validation fixes | Bind validation, preview and apply to dataset, branch UUID, graph, shape source, focus, fix and head. Verify focus preserves history and comparison, scope changes reset expansion, and atomic apply refuses stale approvals or unsupported targets while leaving recreated branches and main unchanged. | 49, 120, 121, 642 |
-| Bulk encoder failure and exact publication | Latch final-write failures, check packed slots and counts, deduplicate after the first sort and share versioned run framing. Verify codec byte parity, history metadata across flush, reopen and expiry, and rejection of overflow or failed writes before an empty replacement or partial history publishes. | 455, 14 |
-| Metered DL settlement | Meter and poll batched DL traversal against pending obligations, and release sibling-path scratch charges on every return. Compare hierarchy decisions with singleton proofs and verify peak limits and live charges match retained results under cancellation, fallback and tight final classification. | 1264, 603 |
-
-#### First use and the museum collection
-
-| Task | Acceptance | Items |
-|---|---|---|
-| A first graph answer | Lead the README, documentation index and Nimbus homepage with three reader tasks, one purposeful screenshot, experimental status and source setup with recovery guidance. Verify dataset readiness, the post-update count, and links to scoped query, load and reasoning evidence, adoption questions and contributor setup. | 58, 59 |
-| Museum application tutorial | Run the catalog query locally and remotely. Check results before and after an edit, reconnect and read a pinned revision. Link separate guides for search, spatial and graph queries, tools and administration. Illustrate locking, recovery, spill, history expiry, replication grants and optional encryption there. | 7, 24, 52, 61 |
-| Museum ontology and validation tutorial | Trace a museum attribution to its graph, preview an artist identity assertion on a branch and catch an unintended inference. Verify reasoning choices, coverage and fallback, validation baselines and warn or reject outcomes, an untouched source branch and reproducible Workbench screenshots on desktop and mobile. | 457, 603, 742, 1381 |
-| Museum memory and evidence tutorial | Without a model, review, recall, correct and withdraw a museum claim, checking citations, recorded revision, valid time and last support. Show grants, privacy, costs and evaluation, and diagram optional retrieval and generation separately from review, query checks and source assessment. | 81, 341, 340, 462 |
-| Accessible Workbench themes and controls | Share theme tokens, type, spacing, overlays, icons and RDF and status styles, and check all token references. In dense and mobile layouts, verify system and explicit themes, destructive hover and editor comment contrast, visible field edges and focus, labeled states and touch targets. | 742 |
-
-#### Guides and navigation
-
-Give each page one job. Separate tutorials, procedures, explanations and
-reference material. Merge duplicates, remove obsolete engineering notes and
-replace internal task numbers with the behavior a reader needs to understand.
-Keep useful links working. Show a screenshot where it helps someone recognize
-a decision or check an outcome. Refresh it when that workflow changes.
-
-Group benchmark results by workload. Lead with a chart and the question it
-answers. Compare products on the same task with verified answers. Keep
-comparisons between Sparkles revisions in engineering records. Link to shared
-methods and raw data so readers can reproduce a result without reading the
-setup on every page.
-
-For each release, run the examples on the packaged build. Verify navigation,
-redirects, anchors and API claims. Recapture only the workflows that changed.
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Capability and comparison guides | Give each task one capability entry with source availability, status, supported scope and limits. Verify classifier coverage, planner fallback, quantization and guide links against the code, and check coverage and selected peer strengths, including write durability and binding latency, against versioned benchmark reports. | 34, 35, 82, 454, 464 |
-| Nimbus navigation and benchmark presentation | Lead Nimbus with museum tasks and check desktop and mobile guide navigation, deep links, metadata and assets. Verify Nimbus compatibility, diagram fallbacks without scripts, distinct documentation and dataset tools, and source-linked charts with separate methods and results links, descriptive tables and matching exports. | 55 |
-| Operation and client reference | Split CLI, API, settings and package references by operation, with concise tables, consistent terms, stable links and exports. Verify grants, readiness and isolated restore against a known query and commit, and run embedded and HTTP examples using shared JavaScript types. | 58, 61, 76 |
-| Architecture diagrams and benchmark methods | Show request direction, refused and empty commits, bulk eligibility, term encoding and snapshot timelines in readable mobile diagrams. Verify chart labels, accessible titles and export tables, and link workload inputs, timing boundaries, answer checks, exclusions and reproducible records to central generation and verification methods. | 1, 452 |
-
-#### Resource limits and outstanding measurements
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Single-component closure latency | Recover the original run record and verify the host, baseline, settings, rounds and interval. Compare a bounded fast path on cycles, acyclic graphs and mixed inputs. Check latency, answer parity, scratch memory and cancellation. | 1753 |
-| Shared memory and disk admission | Measure shared resource use before tuning defaults, then charge caches, query width and work, retained generations, geometry, embedded owners and inference to shared grants. Verify small cgroups, unknown capacity, paged timelines and concurrent per-volume reservations for spill and storage under explicit ceilings. | 40, 88, 1735, 1298, 845 |
-
-### Protect reads and writes
-
-Replace a saved read with an update between selection and execution. The
-server must execute the already-bound read or refuse before mutation.
-Separately, recreate a branch between preview and Apply. Reject the stale
-approval atomically at the write boundary, checking both branch identity
-and expected head. Exercise both cases against a real server and in browser
-tests with controlled response order.
-
-#### Reliable operations
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Explicit targets, inputs and creation | Reject competing destinations, orphan flags and conflicting inline, file or stdin input across CLI, memory, vector and report commands. Verify `--file -` reads stdin, explicit local targets ignore ambient remote settings, receipts name target and branch, and creation requires explicit intent. | 45, 60 |
-| Atomic multi-file loads and partial receipts | Preflight every source and use one atomic multipart commit when supported. Inject second-file failure and malformed success replies to verify graph and document scope, completed and pending paths, commit identities, optional counts, progress on stderr and explicit unknown receipts without automatic retries. | 14, 74 |
-| Atomic and cancellable file exports | Resolve syntax, graph and compression independently, then publish staged CLI, Node, Python and JVM exports after codec finish and close. Verify aborts, disk and codec failures preserve existing files, caller-owned streams report partial output, and collected output is bounded. | 14, 58 |
-| Bounded MCP transport and reply handling | Limit MCP frame size and in-flight calls, reserve cancellation capacity and drain pending replies within a deadline at end of input. Verify broken replies report errors by request ID, notifications accept empty acknowledgments, streaming replies work and unfinished writes report unknown outcomes. | 42, 1305 |
-| Workbench scope and upload identity | Keep dataset, branch and revision consistent across navigation, refresh and delayed saved-query or memory replies. Review upload and replacement targets, distinguish duplicate files, and verify new entries survive uploads, receipts keep original targets and verified predecessors, and interrupted or partial outcomes stay visible. | 45, 49, 52 |
-| ShEx guard and dependency limits | Stream ShEx guard neighbors while charging distinct readers and scanned edges separately, and check both dependency offset arrays before growth. Test high-degree insertions and deletions, deduplicated edges and exact offset limits, and distinguish full-validation fallback from cancellation and resource refusal. | 78, 1164 |
-| Explicit inference overrides and Python views | Make explicit false suppress materialized and on-read inference in Node and HTTP, preserving defaults when omitted. Verify asserted, inferred and Python stored-view answers across eager, cursor, prepared and historical queries, including transaction and historical view restrictions. | 913, 19 |
-| Consistent named-graph inference freshness | Define whether named-graph freshness tracks intervening changes or net contents, and apply the same rule to status and automatic reasoning. Verify add-then-remove sequences agree across cold, warm, reopened and backward reads, and isolate diverging copies that share a stored UUID. | 9, 19, 910 |
-| Result formats, graph scope and wire fidelity | Choose writer and media type together by query form, honoring exact exclusions, wildcards and overrides across HTTP and Node. Parse wire bytes independently, check late failures and truncation, require scope for lossy dumps, reject binary text output and distinguish archives from backup repositories. | 1111, 1195 |
-| Stable remote JavaScript result schemas | Publish declared SELECT columns before yielding rows, including never-bound variables and empty answers, with bounded handling of a late header. Verify both JSON member orders, Unicode variables, sparse and reordered bindings, one-byte chunks and rejection of missing headers or undeclared keys. | 60, 468 |
-| Capability-gated previews and explicit update batches | Require advertised preview support and a typed change summary for remote CLI and JavaScript previews, with no write on unsupported endpoints. Validate statement boundaries, prologues and size in explicit batches, and verify a rejected statement leaves an atomic update unapplied. | 49, 36 |
-
-#### Query correctness
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Checked query row addresses | Check partition-local row addresses, sort slots, exclusive endpoints and the absent-row sentinel before narrowing. Exercise synthetic lengths around the 32-bit boundary and verify oversized materializations refuse safely while streaming and count-only plans can exceed that total. | 1236, 1238, 1239, 1245 |
-| Composite join keys and bounded counts | Use guaranteed-bound tuple keys in hash, merge and spilled joins, count matching runs with checked arithmetic and avoid pair vectors. Compare peak memory with the eager fallback retaining both inputs and pair indices. Verify bag multiplicity, unbound compatibility, scoped MINUS, OPTIONAL and stable order under collisions and skew with a constant first key. | 1129, 1103, 1245, 454 |
-| Vector rejoin admission by actual matches | Rejoin ranked vector hits by subject, preserve duplicate inputs and unbound compatibility, and charge actual matching rows and bytes before growth. Verify sparse hits over large input, many vectors for one subject, both join directions and cancellation inside large hit groups. | 1245, 34, 464 |
-| Vocabulary and numeric index width checks | Check both individual sparse vocabulary key lengths and cumulative offsets before writing, and handle numeric rank overflow explicitly. Exercise synthetic limits, preserve lexical identity and exact fallback, and verify any widened disk layout has a version and rejects unknown versions. | 848, 949, 455 |
-| Bounded RL key traversal and chase sorting | Use a charged stack for RL key lists and full and delta matching, and poll during chase consolidation, sorting and nested comparisons. Verify deep, repeated and cyclic keys, shared tails, stable witnesses and bounded cancellation after workers finish. | 839, 837 |
-
-#### Workbench navigation and results
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Roadmap readability and history | Archive completed work in the changelog and spec outcomes, and use public terminology. Verify that concise tables and outcome diagrams render with distinct dependencies and stable links, and preserve each open item's owner, prerequisites, recovery deadline and per-query costs with host and revision provenance. | 1025, 1621, 1365, 1608, 1690 |
-| Pinned query runs and plans | Freeze text, parameters, scope and reasoning on submission, with one options editor, query library and result coverage label. Keep draft patterns, cancellable Explain plans, history and results separate, and verify that edits during formatting or Explain leave comparison and download bound to the submitted runs. | 27, 986 |
-| Query draft recovery and historical navigation | Recover scoped drafts after reload or tab closure and synchronize saved queries across entry points. Verify that closing History keeps the revision, inspecting an IRI opens its historical context, stale diagnostics point to the executed text, and every execution path offers appropriate empty-result actions. | 52, 986 |
-| Bounded and navigable query results | Stream query and comparison results with row and byte limits, progress, cancellation and explicit truncation. Test a huge literal, retained drafts, stable sorting and keyboard navigation, and verify exact RDF term copies, confirmed partial selections with undo, and bounded downloads of the original run. | 27, 1306, 534 |
-| Reasoning comparisons and operator charts | Compare independently cancellable runs at the same revision and execution policy, showing ASK truth, exact totals, prefixes and unknowns. Cap both runs below their different totals and verify that the comparison suppresses exact deltas while proportional operator charts support keyboard drill-down. | 27, 986 |
-| Scoped Workbench navigation and onboarding | Offer permission-aware onboarding, task navigation, scoped links and tab titles, explicit theme and entity settings, and freshness-aware health. Verify keyboard dataset switching and a local-first command palette offline, and test that narrow layouts preserve focus and selection when Ask opens without rescanning the document. | 689, 690, 468 |
-| Workbench focus and operation recovery | Standardize keyboard tabs and resizing, proof focus, confirmation and waiting states. Exercise stacked dialogs with one Escape per layer, a failed sign-in check and a dismissed long operation, and verify that creation inputs, actionable errors and task outcomes remain available in the owning view. | 690, 742 |
-
-#### Shared client behavior
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Shared inference policy | Publish one typed inference policy and sparse overrides across HTTP, CLI, schema and bindings, with effective options and classification routing distinct from query Auto. Test inheritance, QL, explicit Off, zero-derived limits and unsupported combinations on query and Explain paths, including historical reads under documented defaults. | 19, 913, 909, 986, 53 |
-| Checked resource units and operation deadlines | Use checked units, sparse overrides and one remaining deadline through admission, parsed view waits, history, execution and retries, with a separate transfer idle clock. Verify CLI, HTTP and SDK agreement on zero, nonfinite values, overflow, contradictory ceilings and expiry while queued or backing off. | 1030, 1341, 1165 |
-| Typed errors and bounded diagnostics | Preserve typed causes, retryability, request identifiers and write outcomes across metrics and clients, and decode typed successes and bounded diagnostics directly. Verify empty success, malformed payloads, precise budget values, busy and timeout distinctions, cancellation and failures after streaming headers. | 60, 1165, 47 |
+| Portable read receipts | Verify inference and view overrides, freshness, output schema and the identity of the displayed result. |
+| Executable answer contracts for merges | Validate portable read receipts and C31 merge requests (1139), then test access changes, moved heads, expiry and incomplete evaluations. |
+| Lossless Arrow result batches | Establish the byte limit and lifetime of cursor buffers across clients under 1306. |
+| Deferred extensions | Reopen first changed answer, retrieval explanations, federated consistency records or offline reproductions only when the prerequisites and evidence in [extension decisions](specs/EXTENSION-DECISIONS.md) are met. |
 
 ### Complete the workflows
 
@@ -237,100 +98,16 @@ establish incremental parity.
 | Task | Acceptance | Items |
 |---|---|---|
 | SWRL equality and property chains | Maintain SWRL facts by equality representative and join transitive paths and role chains through shared endpoints. Verify facts, consistency and completeness under late unions, inverse roles, literal equality, anonymous individuals, positive-length cycles and work exhaustion. | 971 |
-| Bounded OWL profile checking and expression traversal | Share sparse role reachability, build profile and reader indexes on demand, and bound DL expression walks. Verify inverse and datatype cycles, deep expressions, strict and multi-profile coverage, stable diagnostics and cancellation against existing decisions. | 1264, 539, 1309 |
-| Consistent retained classification coverage | Share retained coverage transitions and incomplete-reference handling across incremental classification paths. Verify edits and restart preserve coverage decisions, and inject cancellation and admission denial to check incomplete flags, dirty and clean classes, retained charges and cold fallback. | 603, 1365, 1259 |
-| Dependency-aware incremental validation | Route SHACL focus discovery by predicate and inverse path, and reuse ShEx typing only when negative, missing and selector dependencies can be invalidated. Verify insertions, deletions, branch changes, prior violations and budget fallback against full validation, with exhaustion surfaced explicitly. | 78, 958, 1164 |
-| Graph-scoped reasoning changes and deletion reachability | Share bounded graph-keyed changes across reasoning and validation and traverse only demanded deletion reachability. Verify cross-graph moves, authorized scope, blank nodes, provenance, split cycles and conservative fallback against fresh closure and validation, including cancellation before publication. | 837, 958, 815, 816, 941 |
-| Selective RL matching for multivalued keys | Prune multivalued RL key candidates with property-value postings where exact matching permits it, retaining existing equality checks and a fallback for dense keys. Compare equality and explanations against full derivation on mixed numeric values, late merges, key edits and deletions. | 9, 836, 845 |
-| Bounded reasoning diagnostics and comparisons | Reuse an authorized base with private hypothesis overlays, minimize justifications with true, false and unknown verdicts, merge ordered semantic diffs and page diagnostics through one cursor with batched assertion probes. Verify nonmonotone cases, independent access scopes, cutoffs and diagnostics spanning pages. | 18, 285, 286, 796 |
-
-Check item 1193 on the sorter rewrite first. Measure heap usage during
-each pull and immediately after it. Keep unresolved discrepancies under
-1193. Reuse those measurements for deep offsets and join spill.
-
-#### Storage and execution
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Byte-bounded compaction pacing and catch-up | Account for bytes at writes and cap catch-up by queued bytes and remaining writer time. Cross the pacing deadline and exercise tiny commits, large commits and sustained lag to verify bounded lock holds, prompt cancellation and exact replay across the publication fence. | 14, 1490, 600, 601 |
-| Streaming recovery and history replay | Stream validated transactions on startup and reverse history reads, batching immutable membership probes while applying operations in order. Verify valid prefixes, corrupt or allocated tails, unknown versions, repeated toggles and linked generations against existing snapshots, counts and ordering under bounded memory. | 1175, 1190, 402, 946 |
-| Bounded store change capture and subscriptions | Release pinned generations on last disconnect, translate outside the publication lock and capture bulk changes in bounded ordered batches. Verify identical read limits on cached and replayed pages, exact history after restart, and explicit gaps or resets on oversized commits or subscriber lag. | 52, 74, 226, 467 |
-| Exact staged graph replacement | Share per-graph staging and exact change counts for vector and run replacements. Verify empty replacement clears staged appends, identical graphs report no change, and mixed append, delete, clear, drop and replace sequences preserve neighboring graphs and rollback behavior against a transaction reference. | 14, 455 |
-| Linear record scanning and ordered document loading | Scan only newly read bytes for record boundaries and schedule concurrent documents under one byte grant. Test split line endings, giant literals, many small compressed files and late corruption while preserving document blank-node scope, prefix order and the first error. | 14, 669 |
-| Bounded full and incremental statistics | Share charged statistics collection across builds and compaction, merging each touched subject once and scanning hub degrees under a hard cap. Compare exact counts and sketch error against fresh builds on skew, including type edges that contribute multiple correlation items. | 700, 705, 40 |
-| Validated vocabulary lookup with cancellation | Apply the same offset and block-count checks in both vocabulary openers and keep sparse search available during cancellable lookup. Compare present and absent keys with long common prefixes, corrupt offsets and low-memory fallback, and verify cancellation during comparisons. | 848, 949, 847 |
-| Weighted grouping and bounded DISTINCT spill | Carry COUNT multiplicities through spill and bound the largest group, callback input and ordered DISTINCT run. Compare duplicate bags, wide values, empty groups and stable first occurrences with eager results, and verify a typed refusal when required state cannot fit. | 1066, 1185, 1194, 497 |
-| Spill for deep offsets and difficult joins | Use bounded external sort for oversized offset heaps and spill skewed, expression, band and keyless joins. Verify stable ordered prefixes, numeric comparisons, cancellation and unmatched rows emitted once, and measure first-pull work and repeated partition reads while checking eager result parity. | 853, 496, 210, 1193, 1186 |
-| Bounded federated SERVICE execution | Stream eager and cursor SERVICE results under remaining time, bytes and concurrency, retaining one remote observation, bounded caches and explicit expiry. Verify correlated and unbound rows, late headers, whitespace, stalls and cancellation, and stage SILENT results so late errors preserve its fallback. | 1104, 1125, 1154, 1340, 1341, 1342, 1349, 1609 |
-| Shared execution planning and work reporting | Share streaming, first-row demand and blocking decisions across eager and cursor execution, UNION, VALUES, Top-K and EXPLAIN. Verify scheduler hints distinguish branch, inference and response shape, and report cache provenance separately from actual work on hits, bypasses and mixed vector methods. | 453, 27, 947, 1106 |
-
-#### Server and runtime
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Demand-driven live query pages | Generate SSE pages on demand under shared decoded and encoded byte grants and per-principal subscriber ceilings, rechecking access per page. Test slow readers, large terms, ordered windows and cancellation, and verify explicit resets or expiry preserve reconstruction across oversized changes and stale resumes. | 224, 423, 1296, 1298, 430 |
-| HTTP ingress and response backpressure | Meter queued request bodies, decompression and response bytes separately, and release worker slots while receivers stall. Test concurrent slow and fast transfers, wide results, unknown lengths and compressed uploads with disk quotas, idle and total deadlines, disconnects and first-byte latency. | 40, 88, 534, 1195 |
-| Bounded GraphQL and formatting responses | Serialize HTTP GraphQL results once within a byte grant, and budget formatter memory separately from syntax ceilings. Verify exact-limit and one-byte-over output, large scalars, nested lists, per-parent pagination and preserved partial errors. | 37 |
-| Targeted reasoning refresh and conditional publication | Measure writer hold time and catalog scans, wake affected datasets and compute from pinned inputs outside the writer when justified. Verify guarded publication rechecks inputs and authority under edits, imports, replacement and restart, with bounded conflict fallback and maximum refresh delay. | 9, 1497, 1498 |
-| Managed server startup and shutdown | Share a validated lifecycle for CLI and embedded servers, bound background admission with foreground priority, and expose readiness, reload and drain. Test startup failure, repeated start and joined shutdown, pending jobs and coalesced reloads, verifying workers release stores within the shutdown deadline. | 402, 902 |
-| Shared bulk-load grants | Connect bulk-load parsing, vocabulary, sorting and statistics to the process grant. Test simultaneous builders under cgroup limits with wide terms, unknown widths and compressed sources, and verify byte-based flushing, scratch admission and reporting of skipped optional structures. | 14, 455, 1735 |
-
-#### Command line and deployment
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Machine-readable CLI results and outcomes | Version JSON and JSON Lines reports, plan formats, receipts and exit outcomes, with payloads separate from progress and errors. Verify bounded terminal previews, redirect streaming, explicit formats, closed pipes, stable pagination, distinct partial and refusal outcomes and hook skips without a commit. | 27, 60 |
-| CLI command discovery and compatibility | Generate installed-command discovery, help, completions and noninteractive checks from shared capability declarations. Replay legacy invocations and verify explicit target and flag handling, canonical index and Jena tools, guard settings, compaction, quotas, health, branch actions, history, dumps and restorable backups. | 55, 60, 1355, 24 |
-| Streaming CLI and SDK writes | Share SDK transport and a typed loader for files, bytes, term streams, stdin and remote patches, with consistent write receipts. Test explicit stdin syntax, compressed inputs, bounded encoding and staging, and verify cancellation, atomicity and opt-in replay for nonseekable input. | 14, 47, 74 |
-| Typed deployment plans | Compile versioned deployment and Fuseki inputs into one dry-run plan with typed server, dataset, index and guard settings. Verify environment and flag precedence, adaptive defaults, explicit watch and readiness choices, provenance, locks, skipped checks and conflicts without changing persistent state. | 1739, 909, 76 |
-| Atomic policy and model configuration | Validate referenced auth, backup, rate, replication and model manifests as one reload generation, with consistent parsing across builds and redacted secret references. Test missing files, model identity mismatches and failed reloads, and verify that the previous generation keeps serving. | 1739, 402, 66 |
-| Deployment parity across packages | Render Nix, Compose and Helm deployments from the same validated plan and omit unset memory limits. Check bare image and Compose exposure, prohibit two writers on a shared volume, and verify matching watches, listeners, health probes and drain behavior across restarts. | 59, 800, 402 |
-| Memory setup and tool discovery | Diagnose absent, unreadable and invalid personal settings distinctly, and expose the effective target, tools and caller limits for standalone and bridged MCP. Test transport setup and explicit diagnostics, and verify that unavailable servers produce a reason within the hook's overall deadline. | 42, 462 |
-| Bounded MCP previews and stable paging | Default to bounded previews with explicit exact counts and separate response, compute and session limits. Pin continuations to commit, ordering and effective options, then verify that moved heads preserve retained pages and that unstable ordering, expiry and cancellation produce explicit outcomes. | 424, 1305, 462 |
-
-#### Libraries and bindings
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Typed Rust requests and prepared snapshots | Expose stable Rust request, snapshot and prepared query handles with typed controls and feature-specific exports. Carry parsed projections and parameters into JVM execution, then verify comments, unbound columns, repeated bindings and pinned reads after branch changes. | 32, 25, 45 |
-| Byte-bounded cursor ownership | Give embedded and HTTP cursors clear streaming, collection and close contracts, with row and byte limits for exported terms and detached buffers. Verify wide and aliased terms, slow consumers, partial collection, early close and retained rows after snapshot closure without pinning whole results. | 1306, 33, 465 |
-| Typed reporting and cancellable index progress | Expose typed snapshot search, including vector and hybrid retrieval, and typed graph, plan and ontology reports. Separate index setup, work and observation, and verify compaction progress and cancellable waits with deadlines and last-known state for missing, failed and timed-out indexes across bindings. | 14, 34, 1030, 901 |
-| Python and Java HTTP adapters | Generate Python sync and async and Java HTTP adapters with typed queries, previews, uploads, receipts and administration. Run portable notebook and JVM examples against local and remote servers, checking negotiated capabilities, unsupported options, streamed errors and closure after early iteration. | 468, 47, 60 |
-| Python streaming and typed administration | Stream async quads and pinned probes in byte-bounded batches, limit GIL work and preserve transaction affinity. Verify concurrent reads, cancellation during close, explicit partial serialization and typed plans, reports and settings against native behavior, and measure first-batch latency and peak memory. | 58, 33, 1306, 404 |
-| JavaScript streaming and portable options | Align local and Fetch DESCRIBE, query and administration contracts with explicit unsupported options. Test byte-bounded binary batches, yielding input and probes, transfer ownership, detached rows and per-client defaults while measuring event-loop delay and external memory under concurrent streams. | 33, 329, 1306, 468 |
-| Jena transaction and streaming boundaries | Pin Jena transactions through streamed loads, prepared results, probes and cancellation. Exercise interruption, input exceptions and early close while checking allocations, writer occupancy, byte limits, detached bindings, shared term-cache budgets, typed reports and reusable graph results, and expose the reason for ARQ fallback. | 76, 33, 405, 1306 |
-
-#### Curate and review
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Ontology coverage and hierarchy comparison | Show profile coverage, inference freshness, classification consistency, and comparison cost, deadline and partial policy. Verify that partial or cancelled runs preserve matching prior results, filters retain evidence per parent, hierarchy comparisons stay responsive and archived queries retain their own profile and rewrite evidence. | 457, 1380, 1381 |
-| Unsatisfiable classes and repair previews | Page unsatisfiable classes, distinguish hierarchy roots from proven causes and connect revision-pinned justifications and alternative supports to permission-checked branch previews. Verify that a curator can select an ambiguous class in DL Query, review the repair and discard an unchanged draft without affecting the source branch. | 457, 1381, 121, 1730 |
-| Validation work queues and report history | Unify validation queues across shapes, drafts and write policies, with visible and total SKOS findings. Change inputs during validation and verify that late results retain their scope, saved reports differ from revalidation downloads, and failed vocabulary discovery appears separately from an empty vocabulary. | 31, 120, 121, 638, 641 |
-| Scoped graph, text and map exploration | Preserve dataset, branch, graph and revision across graph, text, schema, query and map handoffs. Test removed entities on the correct side, paged values and schema coverage, geometry failures and source-linked spatial queries, and verify that bounded path searches and saved exploration can be retraced. | 140, 658, 723, 468 |
-| Pinned change review | Share pinned base and target revisions across entity, quad, graph, query, schema, inference and validation. Page a large review, verify access and retention, distinguish visible, unseen, rule-covered and decided changes, and require renewed review of hidden changes or moved heads. | 45, 52, 1139, 1659 |
-| Accessible graph and embedding renderer fallback | Keep a paged, searchable keyboard fallback for graphs and embedding points with shared selections and sample coverage. Fail renderer setup, select a distant point without a pointer, and verify that live theme and reduced-motion changes preserve camera, selection and focus. | 29, 141, 737, 740 |
-
-#### Build and operate
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Dataset creation, import and graph actions | Lead new datasets into import and show formats, target graphs and sample mapped IRIs before loading. Verify progress and failures, useful actions for empty or permission-limited datasets, distinct server dumps and graph downloads, and next steps for unavailable Ask and new watches. | 901, 233, 14 |
-| Scoped health, statistics and task history | Pin statistics and tasks to their targets, separate historical reads from live actions and label health freshness and latency windows. Reverse responses and fail a health poll or repository request, then verify stale health, stable task links and independently loaded backup inventories. | 402, 61, 901, 27 |
-
-#### Find and cite
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Scoped hybrid search and retrieval comparisons | Unify text, vector, hybrid and recall with index freshness, fallback reasons, trace-backed ranks, relative scores and restorable vector references. Compare exact and approximate runs with identical scope, and verify that overlap, misses and sampled selection counts are visible before creating a query. | 140, 142, 464, 1031 |
-| Memory evidence and review | Filter memory by source, recording identity and scope, show confidence per citation and align validity, observation, commit and review timelines. Verify two disagreeing sources and a withdrawal with missing history, flag uncertain differences, and connect saved tool schemas and effective policy to the review queue. | 81, 341, 396, 462, 1332 |
-| Ask turn integrity and thread recovery | Bind each turn's context, answer, evidence, preview, execution and rerun actions together. Reverse thread response order, interrupt a stream and fail part of a confirmed deletion, then verify that the selected thread stays current, incomplete answers are labeled and remaining deletions can be retried. | 718, 462 |
 
 ### Test the limits
 
 Choose a workload where faster execution changes what someone can do. Set a latency
 or memory target, verify the answers and compare both variants under the same
 conditions. Keep the raw evidence and record any cost that needs recovery.
+
+Check item 1193 on the sorter rewrite first. Measure heap usage during
+each pull and immediately after it. Keep unresolved discrepancies under
+1193. Reuse those measurements for deep offsets and join spill.
 
 For join planning and the bounded exchange, use an isolated build of the
 existing executor candidate. Pin its revision and compare both variants on
@@ -342,6 +119,7 @@ the integrated executor before adopting either change under 454 or 857.
 
 | Task | Acceptance | Items |
 |---|---|---|
+| Batch query and write screens | Run matched query and write screens on quiet Intel hardware for the assembled pre-Wave D baseline, verifying answer parity, sub-0.3 ms thresholds and write-path durability and latency before Wave D integration begins. | 452, 469, 470, 471, 472, 473, 1134 |
 | Bounded work for small edits | Reuse ordered runs for staging, graph replacement and narrow reads, and price loading, caching and compaction by bytes, reuse and replay cost. Verify results, history and recovery, and measure old bytes touched per changed row, point reads and small writes. | 14, 455, 1097, 1127, 600, 1490 |
 | Bounded vocabulary merges | Compare sparse and rank/select remaps with dense maps, admit merges independently of sort capacity, and reuse ordered runs, vocabulary cursors and tiled map reads. Verify ranks, lookups and restart boundaries while measuring peak memory, repeated decoding and positioned reads. | 14, 455, 949 |
 | Shared compaction ranges | Prototype shared sealed ranges, then independently test omitting the graph-first order and storing constant columns as scalars. Adopt each change only with lower measured write or storage cost, bounded read overhead, exact snapshots and crash recovery, safe reclamation and unknown-version refusal. | 14, 455, 1490 |
@@ -365,6 +143,7 @@ the integrated executor before adopting either change under 454 or 857.
 
 | Task | Acceptance | Items |
 |---|---|---|
+| Single-component closure latency | Recover the original run record and verify the host, baseline, settings, rounds and interval on quiet `forge`. Measure the landed single-cycle fast path (`019b66b63`) on cycles, acyclic graphs and mixed inputs, checking latency, answer parity, scratch memory and cancellation. | 1753 |
 | Structure-aware classification attempts | Unify classification retries and share normalized inputs, lower results and evidence traversal while preserving distinct proof requirements and indexing reusable obligations by structure. Around routing and work limits, compare work per settled obligation, peak memory and completeness against reference runs. | 603, 1745, 1705, 1264 |
 | Bounded tableau and cardinality work | Reuse assertion setup, index counted blocking and conditional clauses, share candidate reduction and compare sparse exact cardinality objectives. Against the reference solver, require valid witnesses and matching exact and partial outcomes while measuring peak memory, affected work and fallback cost. | 603, 1565, 1526, 1665 |
 | Bounded Horn saturation under skew | Test high-fanout dominance, destination-local queue control, shared forwarding, distinct role targets and owner-specific conjunction checks. Require exact closure, unchanged witness conditions and correct resource charges on skewed parallel runs, and measure queue bytes, duplicate work and cancellation latency. | 693, 991, 1528, 1299, 1748 |
@@ -374,24 +153,6 @@ the integrated executor before adopting either change under 454 or 857.
 | Chase scheduling and witness checks | Schedule chase rules on relevant growth, stream deduplicated frontiers and reuse independent witness probes within one snapshot. Verify both chase modes against full evaluation for duplicate triggers, iteration caps, cancellation and equivalent fresh nulls, counting queued work and witness probes. | 839, 1005 |
 | Shared OWL QL query rewrites | Skip incompatible rewrite slots, retain single-atom expansions across overflow and preserve shared exclusions through lowering. Compare branch counts and memory with unfactored rewriting, and require identical multiplicity for schema cases, property functions and unbound values, with explicit cap outcomes. | 1740, 1205, 794 |
 | Analysis and operations budgets | Measure schema analysis coverage, telemetry cardinality, graph CPU, history growth, replication lag, provider work and catalog staging under shared limits. Under concurrency, low disk and unknown capacity, verify deadline and cancellation bounds and enforce explicit sampling, retention, freshness and spending policies. | 8, 61, 66, 458, 1030, 467 |
-
-### Decide which extensions to pursue
-
-Start with a reproducible answer that another client can check. Evaluate each
-extension against a real task and the simplest existing way to do it. Record the
-evidence needed to reopen a deferred idea. The decision completes this step.
-
-#### Reproducible answers and new capabilities
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Portable read receipts | Prototype versioned SELECT and ASK receipts pinning inputs, scope, revision, effective settings, index and model generations and completion. Adopt only if Workbench, CLI and SDK agree on result multisets and report observed order, revoked access, expiry, volatility and partial runs separately. | 340, 27, 52 |
-| First changed answer across revisions | Prototype bounded replay along a chosen merge lineage, isolating data, policy and query definition and scanning when answers can revert. Adopt only if a saved witness reproduces the first transition in change, revert and merge fixtures and reports history gaps. | 52, 429, 285 |
-| Executable answer contracts for merges | Prototype role-scoped assertions for prospective merges covering multiplicity, unbound values, citations, freshness and allowed changes. Adopt only if a shape-valid answer break fails, role-dependent expectations hold without privilege escalation, moved heads trigger fresh checks and partial evaluations cannot pass. | 459, 1139, 1730, 462 |
-| Scoped retrieval explanations | Prototype explaining text and vector contributions, inferred eligibility, citations and cutoff, with bounded reruns and exact rescoring. Adopt only if tests distinguish misses from filtering against exact visible top-k, explain withdrawn citations and keep protected candidates private. | 464, 1030, 1031, 286 |
-| Federated read consistency records | Prototype per-source snapshot identity, retries, cache age and uncertainty for federated reads. Adopt only if mixed endpoints, changed batches and SERVICE SILENT distinguish empty from unavailable, strict reads reject missing pins and round trips fit the workload budget. | 1340, 1341, 1125 |
-| Offline answer reproductions | Prototype replay of a reviewed dataset slice and pinned query in an offline browser worker with explicit CLI export. Adopt only if desktop answers match, missing dependencies surface, memory and cancellation stay bounded and sharing makes no network requests. | 44, 52 |
-| Lossless Arrow result batches | Prototype Arrow C streams and IPC with nullable term references, scoped recursive dictionaries and checked scalar conversion. Adopt only if DuckDB and Polars round-trip RDF terms, batches outlive closed cursors within byte limits and measured copy costs and cancellation meet targets. | 465, 1306, 33 |
 
 ## Delivery priorities
 
@@ -565,7 +326,11 @@ separately from regression gates.
 - Use 1730–1734 for conservativity, locality modules, offline derivation
   verification, semantic SSSOM certification and coverage-aware first-order or
   SMT export. Bring a bounded slice into Wave E or F only where a demo depends
-  on it. Other extensions follow the prerequisites and workloads in their specs.
+  on it. Follow the [extension decision records](specs/EXTENSION-DECISIONS.md)
+  to sequence portable read receipts, executable merge answer contracts and
+  lossless Arrow result batches, and keep deferred proposals gated on their
+  recorded reopen criteria. Other extensions follow the prerequisites and
+  workloads in their specs.
 
 ### How the waves share capacity
 
@@ -883,7 +648,7 @@ flowchart TD
     J["339 · Delivered durable jobs"] --> A
     L3["416 · Reasoner witnesses"] --> V["18 · F18 Phase 3 supported visibility"]
     E --> V
-    W["write-path competitive work"] --> L8["421 · Commit-time table views"]
+    W["Write-path competitive work"] --> L8["421 · Commit-time table views"]
     P223["223 · Parallel view passes"] --> L14["427 · Per-branch views and keepCommits"]
     D["66 · Replicas and recovery"] --> S["66 · Synchronous replication and fenced failover"]
 ```
@@ -1457,7 +1222,7 @@ spec sections.
 | 523 | **Entailment analysis with the full OWL 2 RL rule set.** The rules added to `owl-rl` raise its rule count from 108 to 152, and each oracle run of a justification evaluates all of them, so the class-support justification test with about 3,000 checks went from 5.9 to 7.5 s in a development build. Evaluate only the rules relevant to the analysed target in each oracle run, or reuse one run's closure across the checks that share it. | [F23](specs/F23-reasoner-core/SPEC.md#owl-2-rl-rules) | S–M |
 | 1222 | **Demand closures for the values asked alone.** A query-time closure operator emits the pairs of every value its copy's magic facts hold, and the magic rules of a transitive copy ask for every value the chain reaches, so a chain of n values asked from its first derives about n²/2 pairs where n would answer it, as the joins do. Give the operator its own edge key so that it emits only the pairs of the query's own seeds, and measure OWL2Bench q2, q7, q12 and q19 and the reasoning latency gate against the current operators. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half) | M |
 | 1226 | **Closed relations across the runs of a demand session.** Within one run, a closure operator skips a relation that a copy binding neither end closed, until an edge that is not a merged pair arrives. A later staged run of the session still scans the closed relation once, with a copy that binds neither end, which at OWL2Bench(1) q12 reads 1.3 million edges and merges nothing. Keep the closed rows and merged pairs across the session's runs, clear them on a restart without operators, and measure q2, q7, q12 and q19 and the reasoning latency gate. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half) | S |
-| 1753 | **Closure on one large cycle.** Before the next closure change, reproduce and recover or explain the reported 9.3% slowdown. Check candidate revision `d359588bd` against the recorded baseline. | [Closure operators](specs/F23-reasoner-core/SPEC.md#closure-operators) | S |
+| 1753 | **Closure on one large cycle.** The single-cycle fast path landed in `019b66b63`. Before the next closure change, reproduce and confirm on quiet `forge` that it recovers or explains the reported 9.3% slowdown from candidate revision `d359588bd` against the recorded baseline. | [Closure operators](specs/F23-reasoner-core/SPEC.md#closure-operators) | S |
 | 1244 | **Small costs of the closure operators in demand programs.** It holds one line per accepted small cost. On `forge`, `owl-rl` uncached demand `q6` of `5ef06e3f` was 2.5 to 3.6% slower than `5f3f69c2` in 29 of 30 rounds at about 1.6 s. On `forge`, `owl-rl` uncached demand `q5` of `5ef06e3f` was 4 to 8% slower than `5f3f69c2` in 27 of 30 rounds at about 35 ms. Count instructions for both queries, and if the sort of a session's exported facts causes the cost, sort only the tables that are cached or reused, by the next F23 Phase 2 change or 2026-12-04, whichever comes first. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [measurements](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench) | S |
 | 445 | **First-call cost of a Python file-object load.** A one-triple load from a file object in a new process measured 6.4 ms on atlas, against 2.7 ms for the previous binding's transaction. Find where the 4 ms go, such as the start of the signal watcher and of the request's thread, and remove the fixed cost. | [Loading results](benchmarks/loading/RESULTS.md#python-file-objects) | S |
 | 1 | **Benchmark refresh.** Later X06 batches, BSBM at 100M, a rerun of the BSBM BI driver cells and the regeneration of the published tables remain. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
@@ -1581,14 +1346,14 @@ spec sections.
 | 1110 | **A recheck of `rdfs/on-read/q7` after the rule frontend.** In ten interleaved rounds on forge, item 839's phase 5 read 1.33 against phase 4 on this query, 2.7 against 3.6 ms in 7 of 10 rounds, while a three-round run of the same pair read below 1.05. Rerun it pinned and unpinned with more repetitions and close the item, or find the cost. Priority is low. | [F23](specs/F23-reasoner-core/README.md) | S |
 | 1126 | **A reliable latency harness for short reasoning queries on hybrid hosts.** At 12 threads on atlas and forge, which mix performance and efficiency cores, item 472's harness moves sub-millisecond queries by 10% to 150% between runs of the same pair, in rows that change from run to run, while instruction counts stay equal. Give the harness more repetitions, a per-query noise floor or core pinning, so that its gate can tell a cost from placement. Priority is medium. | [F23](specs/F23-reasoner-core/README.md) | S |
 | 1128 | **`GROUP_CONCAT(DISTINCT …)` over no rows in the reference's Jena reading.** The test-only reference evaluator models the `jena` reading of aggregate errors but not Jena making `GROUP_CONCAT(DISTINCT …)` over no rows unbound, and no note marks that case for a second evaluation. No current comparison reaches it, because the random generator emits no GROUP_CONCAT. Model the case and add a generated GROUP_CONCAT form. Priority is low. | [X14](specs/X14-unified-executor/README.md) | S |
-| 1169 | **A disk watch through a gate's run.** A lane CI job stops its run when the host's free space falls under `REMOTE_CI_RUN_FLOOR_GIB` and reports the host's disk as below its floor, but a gate checks its floor only under the heavy lock before it builds. Another job or a growing cache can still fill the disk during the gate's steps, which then fail as test failures, and an ssh gate's `gate-start.sh` creates its worktree before the lock, where a full disk fails the start without the structured exit 4. Watch the free space through `gate-inner.sh`'s steps in the same way, run them in a child cgroup, and create the ssh worktree after the admission under the lock. Priority is low. | [Remote executors](REMOTE-EXECUTORS.md) | S |
+| 1169 | **A disk watch through a gate's run.** A remote CI job stops its run when the host's free space falls under `REMOTE_CI_RUN_FLOOR_GIB` and reports the host's disk as below its floor, but a gate checks its floor only under the heavy lock before it builds. Another job or a growing cache can still fill the disk during the gate's steps, which then fail as test failures, and an ssh gate's `gate-start.sh` creates its worktree before the lock, where a full disk fails the start without the structured exit 4. Watch the free space through `gate-inner.sh`'s steps in the same way, run them in a child cgroup, and create the ssh worktree after the admission under the lock. Priority is low. | [Remote executors](REMOTE-EXECUTORS.md) | S |
 | 1170 | **A results directory per start of a remote CI job.** A job of `scripts/remote-ci.sh` keeps its results on the host under its name, and a later start of the same name moves them aside. The waiting script then refuses the replaced results by their start id rather than reading them, so its run ends without a result. Give each start its own directory on the host, keyed by its start id, with the name as a link to the newest, so that a waiter always finds its own. A job also writes its outcome and exit records on the disk its run may have filled, after giving back a 1 MiB reserve that another writer can take first, so keep those records on another filesystem or in storage allocated for them, and report a failed write as a host failure. A job that is killed outright, or that ends with exit 6, leaves its `~/gate/tmp-NAME.XXXXXX` directory and its worktree on the host, and nothing removes them later, so a host cleanup should remove those of units that are no longer active. Priority is low. | [Remote executors](REMOTE-EXECUTORS.md) | S |
 | 1158 | **Run the browser tests against a real server in CI.** No GitHub workflow and no batch gate runs `mise run ui:e2e`, and the Nix workflow leaves the flake's `ui-e2e` check out of its build set, so a change that breaks a browser test against a real server goes unnoticed until someone runs the suite by hand. Run the suite when a change reaches the UI or the server's HTTP surface, in the batch gate or a workflow with the flake's Chromium, and decide whether it runs on every batch or only on those changes. Under a load average of 20 to 50 on an eight-worker local run, `watches.spec.ts` "a subtree watch made in the entity frame", `diff-graph.spec.ts` A12 and `forms.spec.ts` A4 each failed once on a timeout and passed on a rerun, so a CI run needs a quiet host or fewer workers. Priority is low. | [Visualization](visualization/README.md) | S |
 | 1159 | **The dev shell's mise is older than mise.toml requires.** The flake's dev shell provides mise 2026.8.6, below the 2026.8.16 that `mise.toml` sets as `min_version`, so the documented `nix develop -c mise run ui:e2e` fails. A `PLAYWRIGHT_BROWSERS_PATH` inherited from an older shell also lets `ui:e2e:browsers` pass without leaving a usable Chromium. Update the flake's mise and make the browser task check that the browser it reports exists. Priority is low. | [Development](DEVELOPMENT.md#browser-integration-tests) | S |
 | 1133 | **Remote query-screen calibration.** [Archived evidence](../CHANGELOG.md#key-matching-optional-probes-and-remote-calibration). | [Benchmarking](BENCHMARKING.md#explicit-remote-executors) | — |
-| 1240 | **A shared kit for Intel timing runs.** Lane A/B comparisons and matrices take most of the time of `atlas` and `forge`, and each lane writes its own harness. Give them one kit with a pre-flight check that refuses a run whose CPU pinning, locks, binaries or validity setup are wrong before it books the host, and a queue that times several pairs that share a base binary in one unit. A split of the batch screen's queries between the two hosts is optional and is kept only if it saves enough. | [Benchmarking](BENCHMARKING.md#choosing-a-host) | M |
+| 1240 | **A shared kit for Intel timing runs.** Branch A/B comparisons and matrices take most of the time of `atlas` and `forge`, and each comparison writes its own harness. Give them one kit with a pre-flight check that refuses a run whose CPU pinning, locks, binaries or validity setup are wrong before it books the host, and a queue that times several pairs that share a base binary in one unit. A split of the batch screen's queries between the two hosts is optional and is kept only if it saves enough. | [Benchmarking](BENCHMARKING.md#choosing-a-host) | M |
 | 1241 | **Historical instruction-count selection study.** Use item 1240 to replay prior flags, including `lang-filter` with equal counts. Mandatory Intel timing still covers sub-0.3 ms queries and changes to memory charging, allocation, atomics, locks, hand-offs, system calls, responses, memory layout or concurrency. | [Benchmarking](BENCHMARKING.md#instruction-counts-before-timing) | S |
-| 1242 | **Early stopping in Intel timing runs.** End a query's rounds once its interval lies clearly inside or outside the run's bound, while the same-binary validity check stays. Validate the rule on the raw rounds of past screens and lane runs, show that it reaches the same verdicts as the full rounds, and report the host time it saves. | [Benchmarking](BENCHMARKING.md#query-screens) | S |
+| 1242 | **Early stopping in Intel timing runs.** End a query's rounds once its interval lies clearly inside or outside the run's bound, while the same-binary validity check stays. Validate the rule on the raw rounds of past screens and branch runs, show that it reaches the same verdicts as the full rounds, and report the host time it saves. | [Benchmarking](BENCHMARKING.md#query-screens) | S |
 | 1004 | **Orders on the tail columns of relations.** A relation of arity three or more stores its first column in the derived tier's row and the rest behind a tail handle, so a join that binds only a column of the tail scans the relation and checks each tail. Build an order per tail column, used by the planner's estimates and by demand's adornments, once a consumer's plans need it. The probe measurement that decides when is in F23's plan. | [F23](specs/F23-reasoner-core/PLAN.md#a-native-n-ary-core-is-a-generalization-of-the-tier-not-a-second-engine) | M |
 | 1005 | **Canonical identities for the nulls of existential rules.** The restricted chase makes a fresh blank node for each null, so a program with an existential runs in full on every update and a rerun equals the last one only up to a renaming of its nulls. Give each null a canonical identity, derived from its rule and its trigger's frontier, that maintenance can recompute, so the closure of an existential program can be maintained and a stored null explained without the kept closure. | [F23](specs/F23-reasoner-core/PLAN.md#phase-6-the-native-n-ary-datalog-core-item-839) | M |
 | 1006 | **Rules that read lists and call `makeTemp` beside relations.** A program with relations or negated atoms replays a rule that reads lists when list cells arrive, which would make new blank nodes for old instances of a rule that calls `makeTemp`, so such a rule is refused there. Track the list cells an instance reads, so that the replay fires only instances that read a new cell. | [F23](specs/F23-reasoner-core/PLAN.md#phase-6-the-native-n-ary-datalog-core-item-839) | S |
@@ -1888,8 +1653,8 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 849 | **Allocation admission of the historical base lookup on the segmented layout.** The two tests that held a cold and a backward replay to a read budget while the base index was decoded used the whole-column layout, which the format cutoff refuses, and went with it. The remaining tests start from an empty base or exercise the permission scan, so the order of allocations in the base lookup that `wal::apply_forward_limited` and `wal::apply_backward_limited` make through `PermIndex::contains_limited` is unobserved. Add both tests on a compacted format 5 generation with the block cache off, with a cap that admits the selector, WAL and seed work and refuses the segment workspace of the lookup, asserting `BudgetExceeded`, the largest and cumulative caller allocations under the cap, unchanged durable bytes and the exact state on a larger retry. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) | S |
 | 814 | **Faster one-file rebuilds of the server on a Boat worker.** A one-line change in `sparkles-server` takes about 17 minutes to rebuild on the 8-vCPU worker, nearly all of it in the final `sparkles` crate with thin LTO and debuginfo. Measure a screen profile with lighter LTO or debuginfo against the release screen's ratios, so a warm Boat screen of a new commit stays near the Namespace screen's turnaround. | [Remote executors](REMOTE-EXECUTORS.md) | S |
 | 1092 | **Admit a 13 GiB screen build on a Boat worker.** The server's final rustc peaks just above 12 GiB at any job count, so a screen build needs `SPARKLES_BOAT_BUILD_MEMORY_MAX=13G`, and the dedicated screen worker admits it on its user slice's headroom alone. The host check is left out because a resumed 16 GiB worker has shown from 0.6 to 2.2 GB of host memory it cannot reclaim, and on one worker it stayed between 1.6 and 2.1 GB for 45 minutes after the restore, through a build, while the 14.5 GiB the build needs allows at most 1.2 GB. Find what holds that memory outside the user slice and whether a worker image can release it, so that the host check can return, or lower the compile's peak below 12 GiB. | [Remote executors](REMOTE-EXECUTORS.md) | S |
-| 1060 | **Shrink the server's unit-test compile below 10 GiB.** The rustc that builds the `sparkles` unit-test binary reaches 11.4 GiB of memory the kernel cannot reclaim. Every job on a 16 GiB Boat worker has a 12 GiB cap, which leaves 0.6 GiB and a margin that shrinks as the crate grows. Two cargo jobs lowered the peak to 10.8 GiB in one warm run, and turning debuginfo off did not help. Split the crate's tests or the crate itself, or find a compile setting that lowers the peak, so that lane CI keeps a margin under the cap at full parallelism. | [Remote executors](REMOTE-EXECUTORS.md) | M |
-| 858 | **Keep a Boat worker's saved files under the restore limit.** The provider restores at most 111 GB of a large worker's own files, and the snapshot holds the 40 GiB store budget as well as any build directories under `~/lanes`, which nothing prunes. Prune those directories or lower the budget, and refuse admission when the saved files approach the limit. | [Remote executors](REMOTE-EXECUTORS.md) | S |
+| 1060 | **Shrink the server's unit-test compile below 10 GiB.** The rustc that builds the `sparkles` unit-test binary reaches 11.4 GiB of memory the kernel cannot reclaim. Every job on a 16 GiB Boat worker has a 12 GiB cap, which leaves 0.6 GiB and a margin that shrinks as the crate grows. Two cargo jobs lowered the peak to 10.8 GiB in one warm run, and turning debuginfo off did not help. Split the crate's tests or the crate itself, or find a compile setting that lowers the peak, so that remote CI keeps a margin under the cap at full parallelism. | [Remote executors](REMOTE-EXECUTORS.md) | M |
+| 858 | **Keep a Boat worker's saved files under the restore limit.** The provider restores at most 111 GB of a large worker's own files, and the snapshot holds the 40 GiB store budget as well as remote build directories under `~/lanes`, which nothing prunes. Prune those directories or lower the budget, and refuse admission when the saved files approach the limit. | [Remote executors](REMOTE-EXECUTORS.md) | S |
 | 840 | **Variadic arguments of the writes screen tasks.** `bench:remote-writes` passes `$usage_variants` to its script unquoted, and mise renders a variadic argument as a shell-quoted list, so the script receives `'base=origin/main'` with its quotes and refuses the variant name. Expand the list with `eval "set -- $usage_variants"`, or take the variants through a flag that repeats, and check the other `var=#true` arguments the same way. Until then, `scripts/writes-remote.sh --executor boat:bx_ID` runs directly under `mbx sparkles-task`, and write-screen acceptance waits for item 1134. | [DEVELOPMENT](DEVELOPMENT.md) | S |
 | 1134 | **A write screen on Boat or a local host.** The historical Namespace write screen supplies the scenario inventory. `bench:remote-writes` already accepts an admitted Boat worker, but no write screen there or on a local host has been qualified. Qualify one with the same scenarios, receipts, rounds and `delay-us` calibration, record its noise in an A/A run, and use it for the write-path items of F13. | [Benchmarking](BENCHMARKING.md#write-screens) | S |
 | 1135 | **Remove the Namespace scripts and tasks.** The `bench:nsc`, `bench:nsc-writes` and `bench:jena-nsc` tasks, the `nsc` executor of the remote scripts and the `nsc` and `nsc:MACHINE` test shares are retired. `bench:remote` and `bench:remote-writes` require `--executor`, and `bench:jena-remote` still needs its shared-script fallback removed. Once nothing references them, remove the Namespace paths, make the executor required in the shared script, and rename the shared `nsc-*` scripts and the `SPARKLES_NSC_*` settings that the Boat screens and build hosts use. | [Remote executors](REMOTE-EXECUTORS.md) | S |
@@ -1966,8 +1731,12 @@ for them.
 
 ## Completed
 
-See the [changelog](../CHANGELOG.md#replication-design-classification-and-query-execution)
-for replication design, classification and query execution results. Each
+See the [changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) for archived
+Pre-Wave D delivery checks and
+[earlier milestones](../CHANGELOG.md#replication-design-classification-and-query-execution)
+for replication design, classification and query execution results. Recorded
+extension evaluations live in the
+[extension decision records](specs/EXTENSION-DECISIONS.md). Each
 [specification](specs/README.md) records its implementation history under Outcome.
 
 ## Keeping this current

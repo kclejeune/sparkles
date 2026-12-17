@@ -1442,3 +1442,16 @@ reach open pages through the commit feed (roadmap item 1630), and charging histo
 recomputations to the query memory pool grant is tracked in roadmap item 1631. Real-time
 co-editing for notebooks stays out of scope for
 [U05](../U05-notebooks.md#1-summary-goals-non-goals).
+
+### Pre-Wave D accessibility, curation and pinned review
+
+The Workbench unifies accessible theme tokens, badges, RDF swatches, keyboard navigation
+and touch controls (`663bb5903`, `aa97ee141`), pins query runs, downloads, comparisons,
+uploads and historical navigation to their submitted scope (`7ce9d18f1`, `8ef4fc63b`,
+`bc6131c1a`, `cdeb63151`, `015e3eb63`, `8900683ab`, `75c56c9dc`, `d2de13235`,
+`9575ad652`, `e079a49a2`), and keeps ontology comparisons, paged unsatisfiable classes,
+validation queues and branch repair previews scoped to their inputs (`0926ce06c`,
+`82ddbe0c3`, `af0b2f4e3`, `70a657b14`). Explore, change review, dataset onboarding and
+health/task views retain dataset, branch, graph and revision scope across handoffs and
+renderer fallbacks (`84634d290`, `91b8eba37`, `86b172a51`, `37be25ce3`, `46e149036`,
+`9a5ebf2ca`, `c7589c1d1`, `6768a09e6`).

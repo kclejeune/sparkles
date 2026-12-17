@@ -247,7 +247,7 @@ Two surfaces stay out of scope:
 ### Extension decision records
 
 [EXTENSION-DECISIONS.md](EXTENSION-DECISIONS.md) evaluates the seven candidate extensions
-from the [roadmap appendix](../ROADMAP-DETAILS.md#decide-which-extensions-to-pursue)
+sequenced under [Wave G](../ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 against real tasks and existing Sparkles capabilities, recording which proposals proceed
 into Wave G and the concrete evidence required to reopen deferred ones.
 

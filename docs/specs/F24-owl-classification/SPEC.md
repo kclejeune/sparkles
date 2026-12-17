@@ -13448,3 +13448,13 @@ Recover these three small costs by unifying the polled EL-and-top scan with
 `certainly_el` across both arms and checking code layout under item 722, and confirm
 the ORE 2015 DL development timings for unrooted against default on one and four
 threads on `atlas` or `forge`, against the pre-consolidation baseline.
+
+### Pre-Wave D metering, profile bounds and retained coverage
+
+DL settlement meters pending obligations, guards heap transfers and releases scratch on
+every exit, with strict refusal coverage for non-simple cardinalities (`eed3a4d76`,
+`d96d56d35`, `85b2cc44c`). Profile checking bounds DL rule, signature and expression
+walks and defers unused reader and range indexes (`5e252d7c4`, `d06c75658`). Retained
+classification paths share coverage transition decisions and release optional state on
+refusal (`c236acc6f`), and the forge OWL 2 DL benchmark record was refreshed for
+`daed58f82` (`adcc0d425`, `236fbb98a`).

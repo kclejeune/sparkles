@@ -1159,3 +1159,16 @@ record-based `FixedPoint<RuleProgram>` with live derived-only output, shared pas
 admission and net derived delta reporting across rebuilds. OWL classification in
 [F24](../F24-owl-classification/README.md) remains decoupled from this rule core through
 the [F21](../F21-ontology-api.md) axiom model.
+
+### Pre-Wave D hardening and closure updates
+
+Deletion dispatch and proof search now poll work and admit wide proof-binding capacity
+before growth (`b94f79d84`, `85b2cc44c`), while selective property-value postings prune
+multivalued OWL 2 RL key candidates while retaining dense fallback and identifiable
+exclusions (`3fb65ca3c`, `d06c75658`). Graph-scoped reasoning changes probe explicit
+deletion paths on demand (`0e6b722cd`), and reasoning diagnostics reuse authorized
+hypothesis overlays with batched assertion probes (`80ff2302b`, `8806f64f4`).
+Single-cycle closure inputs recognize one directed cycle before allocating component
+scratch (`019b66b63`); quiet-`forge` latency confirmation against the baseline remains
+tracked under item 1753, and SWRL equality and property chains remain open under item
+971.
