@@ -21,7 +21,20 @@ pub struct OutputBudget {
     ctx: Arc<Ctx>,
 }
 
+/// Credit for an independently allocated export. Holds the memory ledger alone.
+/// Store after the payload so the allocation is freed before its credit returns.
+pub struct DetachedReservation {
+    _lease: super::query_memory::QueryMemoryLease,
+}
+
 impl OutputBudget {
+    /// Admit a detached buffer before allocating it, without retaining any query data.
+    pub fn reserve_detached(&self, bytes: u64) -> Result<DetachedReservation> {
+        Ok(DetachedReservation {
+            _lease: self.ctx.memory_lease(bytes)?,
+        })
+    }
+
     pub(crate) fn new(ctx: Arc<Ctx>) -> Self {
         Self { ctx }
     }
@@ -971,7 +984,8 @@ impl std::fmt::Debug for OwnedRows {
     }
 }
 
-pub(super) fn term_depth(mut term: &Term) -> usize {
+/// Number of nested triple boxes for stack-safe copies and drops.
+pub fn term_depth(mut term: &Term) -> usize {
     let mut nesting = 0;
     while let Term::Triple(triple) = term {
         nesting += 1;

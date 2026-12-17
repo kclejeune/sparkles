@@ -18,6 +18,7 @@ pub mod backup;
 mod branches;
 pub mod catalog;
 pub mod cloning;
+pub mod cursor;
 pub mod dataset;
 pub mod embed;
 pub mod evidence;
@@ -57,6 +58,7 @@ pub use request::{Budgets, QueryRequest};
 pub use sparkles_core::{Budget, BudgetKind, Error, Result};
 pub use syntax::RdfSyntax;
 
+pub use cursor::{BoundedCursor, CursorLimits, CursorStep, Detached, DetachedRow};
 #[cfg(feature = "backup")]
 pub use handles::Backups;
 #[cfg(feature = "graphql")]

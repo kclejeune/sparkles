@@ -650,3 +650,56 @@ impl Iterator for Quads {
         self.rt.block_on(self.inner.next())
     }
 }
+
+/// The same live output window as the asynchronous cursor.
+pub struct BoundedCursor<T> {
+    inner: crate::BoundedCursor<T>,
+    rt: Arc<Runtime>,
+}
+
+impl<T> BoundedCursor<T> {
+    pub fn pull(&mut self) -> std::result::Result<crate::CursorStep<T>, crate::CursorError> {
+        self.rt.block_on(self.inner.pull())
+    }
+    pub fn collect_page(
+        &mut self,
+    ) -> std::result::Result<Vec<crate::Detached<T>>, crate::CursorError> {
+        self.rt.block_on(self.inner.collect_page())
+    }
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    pub fn retained(&self) -> (usize, usize) {
+        self.inner.retained()
+    }
+    pub fn meta(&self) -> &ResponseMeta {
+        self.inner.meta()
+    }
+}
+impl BoundedCursor<QuerySolution> {
+    pub fn variables(&self) -> &[Variable] {
+        self.inner.variables()
+    }
+}
+
+macro_rules! bounded {
+    ($source:ty, $item:ty) => {
+        impl $source {
+            pub fn close(self) {
+                drop(self);
+            }
+            pub fn bounded(self, limits: crate::CursorLimits) -> Result<BoundedCursor<$item>> {
+                Ok(BoundedCursor {
+                    inner: self.inner.bounded(limits)?,
+                    rt: self.rt,
+                })
+            }
+        }
+    };
+}
+bounded!(Solutions, QuerySolution);
+bounded!(Triples, Triple);
+bounded!(Quads, Quad);

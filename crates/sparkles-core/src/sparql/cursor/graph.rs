@@ -358,6 +358,11 @@ pub(super) fn from_pattern(
     })
 }
 impl GraphCursor {
+    /// The same query account that admits the graph batches.
+    pub fn output_budget(&self) -> crate::sparql::output::OutputBudget {
+        self.where_cursor.output_budget()
+    }
+
     pub fn kind(&self) -> QueryKind {
         self.spec.kind()
     }

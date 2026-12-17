@@ -66,6 +66,8 @@ mod admin;
 mod batch;
 mod body;
 mod client;
+mod cursor;
+pub use cursor::{BoundedCursor, CursorError, CursorLimits, CursorStep, Detached};
 pub mod credentials;
 mod dataset;
 mod endpoint;
