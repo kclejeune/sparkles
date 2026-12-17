@@ -251,3 +251,75 @@ test('memory provenance listings and recall use the same named graph and revisio
     at: 'commit:1',
   });
 });
+
+test('production citations keep agent attribution separate from unavailable metadata', async ({
+  page,
+}) => {
+  const subject = '<' + ANA + '>';
+  await page.route('**/org/recall', (r) =>
+    r.fulfill({
+      json: {
+        dataset: 'org',
+        commit: 3,
+        prefixes: {},
+        conflicts: [],
+        truncated: false,
+        entities: [
+          {
+            iri: subject,
+            types: [],
+            hop: 0,
+            facts: [{ s: subject, p: '<urn:team>', o: '"red"', citation: 1 }],
+          },
+        ],
+        citations: [
+          {
+            id: 1,
+            graph: 'urn:notes',
+            reifier: '<urn:r>',
+            by: '<urn:x-sparkles:principal:agent-7>',
+            at: '2026-10-08T09:14:03Z',
+            confidence: '0.80',
+            status: 'unreviewed',
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto('/ui/explore?ds=org&iri=' + encodeURIComponent(ANA) + '&view=memory');
+  const m = page.getByLabel('Memory', { exact: true });
+  await m.getByTitle('Show citation 1').first().click();
+  const citation = m.getByRole('definition');
+  await expect(citation).toContainText('agent-7');
+  await expect(citation).toContainText('2026-10-08T09:14:03Z');
+  await expect(citation).toContainText('0.80');
+  await expect(citation).toContainText('unreviewed');
+  for (const field of ['Recorded by', 'Scope', 'Validity', 'Observation', 'Review']) {
+    await expect(
+      citation.locator('.kv').filter({ has: page.getByText(field, { exact: true }) }),
+    ).toContainText('unknown');
+  }
+  await expect(m.getByLabel('Recorded by', { exact: true })).toHaveCount(0);
+  await expect(m.getByLabel('Scope', { exact: true })).toHaveCount(0);
+});
+
+test('branch recall stays disabled in Similar, Memory and Explore without reading main', async ({
+  page,
+}) => {
+  const calls: string[] = [];
+  page.on('request', (req) => {
+    if (new URL(req.url()).pathname.endsWith('/recall')) calls.push(req.url());
+  });
+  const why = page.getByText(/Recall is available only on the main branch/);
+  await page.goto('/ui/similar?ds=org&branch=scratch-s2&mode=recall&q=team');
+  await expect(why).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeDisabled();
+  await page.goto('/ui/memory?ds=org&branch=scratch-s2');
+  await expect(why).toBeVisible();
+  await expect(page.getByRole('searchbox', { name: 'Search memory' })).toHaveCount(0);
+  await page.goto(
+    '/ui/explore?ds=org&branch=scratch-s2&iri=' + encodeURIComponent(ANA) + '&view=memory',
+  );
+  await expect(why).toBeVisible();
+  expect(calls).toEqual([]);
+});

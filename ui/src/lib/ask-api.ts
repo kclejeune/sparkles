@@ -2,6 +2,7 @@
 // the memory settings, the suggested examples of stored queries, and from Phase 2 asking
 // the server a question, the assistant settings and the history of asked questions.
 
+import { MAIN, splitTarget } from './branches';
 import { RESULT_BYTES } from './query-stream';
 import { json, normalizeResult, request, type SparklesResult } from './api';
 
@@ -201,7 +202,16 @@ export type RecallRequest = {
   timeoutSeconds?: number;
 };
 
+export function recallUnavailable(target: string): string | null {
+  const { branch } = splitTarget(target);
+  return branch === MAIN
+    ? null
+    : `Recall is available only on the main branch. The selected branch is ${branch}.`;
+}
+
 export function recall(ds: string, req: RecallRequest, signal?: AbortSignal) {
+  const reason = recallUnavailable(ds);
+  if (reason) return Promise.reject(new Error(reason));
   return json<RecallResult>(`/${enc(ds)}/recall`, post(req, signal));
 }
 
@@ -526,22 +536,25 @@ export async function askStream(
     body: JSON.stringify(body),
     signal,
   });
+  // A server error can end the stream or be followed by usage accounting.
+  let failed = false;
   let complete = false;
   const checkEnd = () => {
     if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
-    if (!complete)
+    if (!complete && !failed)
       throw new Error('Incomplete answer. The stream ended before the final usage event.');
   };
   const parser = new SseParser();
   const deliver = (text: string) => {
     for (const { event, data } of parser.push(text)) {
-      if (complete) continue;
+      if (complete || (failed && event !== 'usage')) continue;
       let parsed: unknown;
       try {
         parsed = JSON.parse(data);
       } catch {
         throw new Error('Incomplete answer. The stream contained an invalid event.');
       }
+      if (event === 'error') failed = true;
       if (event === 'usage' && parsed && typeof parsed === 'object') complete = true;
       if (event === 'result') {
         const r = parsed as AskResult;

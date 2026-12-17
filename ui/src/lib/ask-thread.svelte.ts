@@ -265,12 +265,12 @@ class AskThreadState {
     if (this.ds) saveSession(this.#principal ?? null, this.ds, this.thread);
   }
 
-  newThread() {
+  newThread(draft = '') {
     this.#selection++;
     this.stop();
     this.thread = { turns: [] };
     this.chipRemoved = false;
-    this.draft = '';
+    this.draft = draft;
     this.#persist();
     queueMicrotask(() => this.focus());
   }
@@ -489,7 +489,7 @@ class AskThreadState {
           (t) => !t.id || pending.has(t.id) || !ids.includes(t.id),
         );
         if (!this.thread.turns.length && !pending.size && selection === this.#selection)
-          this.newThread();
+          this.newThread(this.draft);
         else this.#persist();
       }
       await this.loadHistory();

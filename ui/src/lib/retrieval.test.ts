@@ -69,3 +69,39 @@ it('restores pasted vectors only with the same scope and tab', () => {
   entries.clear();
   expect(restoreVector('a', ref, storage)).toBeNull();
 });
+
+it('bounds vector history by count and size without ever reassigning an old link', () => {
+  const entries = new Map<string, string>();
+  const storage = {
+    setItem: (k: string, v: string) => entries.set(k, v),
+    getItem: (k: string) => entries.get(k) ?? null,
+  } as unknown as Storage;
+  const refs = Array.from({ length: 12 }, (_, i) => rememberVector('a', `[${i}]`, storage)!);
+  expect(entries.size).toBe(1);
+  expect(restoreVector('a', refs[3], storage)).toBeNull();
+  expect(restoreVector('a', refs[4], storage)).toBe('[4]');
+  expect(restoreVector('a', refs[11], storage)).toBe('[11]');
+  const large = '[' + ' '.repeat(280000) + '1]';
+  const first = rememberVector('a', large, storage)!;
+  const second = rememberVector('a', large, storage)!;
+  expect(restoreVector('a', first, storage)).toBeNull();
+  expect(restoreVector('a', second, storage)).toBe(large);
+  expect(rememberVector('a', ' '.repeat(530000) + '[1]', storage)).toBeNull();
+  expect(restoreVector('a', second, storage)).toBe(large);
+});
+
+it('evicts older vectors when the remaining session quota only fits a single link', () => {
+  const entries = new Map<string, string>();
+  const storage = {
+    setItem: (k: string, v: string) => {
+      if (JSON.parse(v).length > 1) throw new DOMException('full', 'QuotaExceededError');
+      entries.set(k, v);
+    },
+    getItem: (k: string) => entries.get(k) ?? null,
+  } as unknown as Storage;
+  const old = rememberVector('a', '[1]', storage)!;
+  expect(restoreVector('a', old, storage)).toBe('[1]');
+  const current = rememberVector('a', '[2]', storage)!;
+  expect(restoreVector('a', old, storage)).toBeNull();
+  expect(restoreVector('a', current, storage)).toBe('[2]');
+});

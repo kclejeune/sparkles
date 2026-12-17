@@ -16,7 +16,7 @@
   import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
   import { compareSearch, rememberVector, restoreVector } from '$lib/retrieval';
   import { buildTextQuery } from '$lib/textsearch';
-  import { recall, type RecallResult } from '$lib/ask-api';
+  import { recall, recallUnavailable, type RecallResult } from '$lib/ask-api';
   import RecallView from '$components/RecallView.svelte';
   import { branchParam, onBranch } from '$lib/branches';
   import * as ex from '$lib/explore';
@@ -306,9 +306,11 @@
     ownVectors?.map((v) => parseVector(v)?.length ?? null).filter((n) => n != null) ?? [],
   );
 
+  const unavailable = $derived(ds && kind === 'recall' ? recallUnavailable(ds) : null);
   /** What is wrong with the query, in words; null when it can run. */
   const problem = $derived.by((): string | null => {
     if (!ds) return 'Pick a dataset.';
+    if (unavailable) return unavailable;
     if (kind !== 'vector' && !words.trim()) return 'Enter search text.';
     if (!needsVector) return null;
     if (!predicate) return target === 'other' ? 'Type the embedding predicate.' : 'Pick an index.';
@@ -597,7 +599,9 @@
             <option value="recall">Recall</option>
           </select>
         </label>
-        {#if kind !== 'vector'}
+        {#if unavailable}
+          <p class="muted">{unavailable}</p>
+        {:else if kind !== 'vector'}
           <label class="field">Search text<input class="input" bind:value={words} /></label>
           <p class="small faint">
             Live text index · {textError ||
@@ -801,7 +805,7 @@
           {/if}
         </div>
         <div class="row">
-          {#if problem && (mode === 'vector' ? vectorText.trim() : entityText.trim())}
+          {#if needsVector && problem && (mode === 'vector' ? vectorText.trim() : entityText.trim())}
             <span class="faint small">{problem}</span>
           {/if}
           <span class="spacer"></span>
@@ -851,6 +855,13 @@
       {:else if result}
         {#if comparison}
           <section class="panel-body" aria-label="Ranking comparison">
+            {#if kind === 'hybrid'}
+              <h3>Fused ranking comparison</h3>
+              <p>
+                Overlap and misses use the combined text and vector results. The methods below
+                describe the vector search.
+              </p>
+            {/if}
             <strong
               >Overlap {comparison.overlap} of {comparison.total} · Misses {comparison.misses
                 .length}</strong

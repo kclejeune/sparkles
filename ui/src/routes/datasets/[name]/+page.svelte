@@ -22,7 +22,7 @@
   import { branchOption, branchParam, MAIN, onBranch, splitTarget } from '$lib/branches';
   import { commitParent } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
-  import { normalizeAt, validAt } from '$lib/history';
+  import { matchesRevision, normalizeAt, validAt } from '$lib/history';
   import { formatEditor } from '$lib/fmt-edit';
   import { formatAny, lintAny } from '$lib/fmt-wasm';
   import { lintCounts, lintSummary } from '$lib/lint-view';
@@ -291,7 +291,7 @@
       if (!current()) return;
       if (
         at &&
-        (result.at !== at ||
+        (!matchesRevision(at, result.at) ||
           result.commit == null ||
           (at.startsWith('commit:') && Number(at.slice(7)) !== result.commit))
       )

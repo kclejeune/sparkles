@@ -245,6 +245,12 @@ describe('the Similar page', () => {
     expect(searchModeText(hnsw!)).toBe('hnsw ef=128');
     const exact = searchMode(node('VectorSearch', { method: 'exact', exactBecause: 'few rows' }));
     expect(searchModeText(exact!)).toBe('exact (few rows)');
+    expect(searchMode(node('HybridSearch', { vectorMethod: 'hnsw', rows: 30 }))).toEqual({
+      method: 'hnsw',
+    });
+    expect(searchMode(node('HybridSearch', { vectorMethod: 'exact' }))).toEqual({
+      method: 'exact',
+    });
     expect(searchMode(node('Scan'))).toBeNull();
   });
 });

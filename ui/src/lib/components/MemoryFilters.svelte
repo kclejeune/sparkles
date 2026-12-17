@@ -15,7 +15,7 @@
   const choices = $derived(filterChoices({ citations }));
   const fields = $derived([
     { key: 'source', label: 'Source', values: citations.map((c) => c.source) },
-    { key: 'recorder', label: 'Recorded by', values: citations.map((c) => c.recordedBy ?? c.by) },
+    { key: 'recorder', label: 'Recorded by', values: citations.map((c) => c.recordedBy) },
     { key: 'scope', label: 'Scope', values: citations.map((c) => c.scope) },
     {
       key: 'status',

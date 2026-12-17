@@ -314,15 +314,18 @@ test('thread selection wins a reversed response and confirmed deletion retries o
     outcome: 'none',
     result: 'answered',
     branch: 'dev',
+    answer: { entities: ['http://example.org/resource/ana'] },
     commit: 4,
     query: 'ASK {}',
   }));
+  const deleting = Promise.withResolvers<void>();
   const deleted: string[] = [];
   await page.route('**/$/asks/org?*', async (route) => {
     const params = new URL(route.request().url()).searchParams;
     const id = params.get('id');
     if (route.request().method() === 'DELETE') {
       deleted.push(id!);
+      if (id === 'b') await deleting.promise;
       if (id === 'c' && deleted.length === 2)
         return route.fulfill({ status: 500, json: { message: 'retry' } });
       records.splice(
@@ -339,6 +342,10 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   });
   await openAsk(page);
   const list = page.getByRole('complementary', { name: 'Threads' });
+  const recalls: string[] = [];
+  page.on('request', (req) => {
+    if (new URL(req.url()).pathname.endsWith('/recall')) recalls.push(req.url());
+  });
   const first = page.waitForRequest(/asks\/org\?.*thread=first/);
   await list.getByRole('button', { name: /Question a/ }).click();
   await first;
@@ -346,17 +353,30 @@ test('thread selection wins a reversed response and confirmed deletion retries o
   await expect(thread(page).getByRole('article')).toHaveCount(2);
   hold.resolve();
   await expect(thread(page)).toContainText('dev · commit:4');
+  const selected = turn(thread(page), 'Question b');
+  await selected.getByRole('button', { name: /^Sources/ }).click();
+  await expect(selected).toContainText('Recall is available only on the main branch');
+  expect(recalls).toEqual([]);
   const remove = thread(page).getByRole('button', { name: 'Delete', exact: true });
   page.once('dialog', (d) => d.dismiss());
   await remove.click();
   expect(deleted).toEqual([]);
   page.once('dialog', (d) => d.accept());
   await remove.click();
+  const composer = thread(page).getByRole('form', { name: 'Ask a question' });
+  const input = composer.getByRole('textbox', { name: 'Question' });
+  await input.fill('Keep this draft');
+  await expect(composer.getByRole('button', { name: 'Ask', exact: true })).toBeDisabled();
+  await input.press('Enter');
+  await expect(input).toHaveValue('Keep this draft');
+  deleting.resolve();
   await expect(thread(page)).toContainText('1 deletion');
   await expect(thread(page)).not.toContainText('Question b');
   await thread(page).getByText('Retry remaining deletions').click();
   await expect(thread(page).getByRole('article')).toHaveCount(0);
   expect(deleted).toEqual(['b', 'c', 'c']);
+  await expect(input).toHaveValue('Keep this draft');
+  await expect(composer.getByRole('button', { name: 'Ask', exact: true })).toBeEnabled();
 });
 test('an interrupted stream labels a partial answer and excludes it from follow-up context', async ({
   page,
@@ -375,4 +395,67 @@ test('an interrupted stream labels a partial answer and excludes it from follow-
   await askIn(thread(page), 'another');
   await expect(turn(thread(page), 'another')).toContainText('Incomplete answer');
   expect(requests[1].context).toBeUndefined();
+});
+
+for (const action of ['preview', 'answer', 'save'] as const) {
+  test(`pinned Ask handoff for ${action} never executes SPARQL`, async ({ page }) => {
+    const reads: string[] = [];
+    await page.route('**/org/ask', (route) => {
+      const query = 'SELECT ?name WHERE { VALUES ?name { "rerun" } }';
+      const results =
+        action === 'answer'
+          ? {
+              queryType: 'SELECT',
+              vars: ['name'],
+              rows: [[{ type: 'literal', value: 'original row' }]],
+              meta: { commit: 1, sentRows: 1, totalRows: 1 },
+            }
+          : undefined;
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body:
+          'event: result\ndata: ' +
+          JSON.stringify({ query, commit: 1, results }) +
+          '\n\nevent: usage\ndata: {"outcome":"checked"}\n\n',
+      });
+    });
+    await openAsk(page);
+    if (action !== 'answer')
+      await thread(page).getByRole('radio', { name: 'Preview first' }).click();
+    await askIn(thread(page), 'Pinned question');
+    const card = turn(thread(page), 'Pinned question');
+    await expect(card).toContainText('commit:1');
+    page.on('request', (req) => {
+      if (new URL(req.url()).pathname === '/org/sparql') reads.push(req.postData() ?? req.url());
+    });
+    await card
+      .getByRole('button', { name: action === 'save' ? 'Save as query' : 'Open in Query' })
+      .click();
+    await expect(page).toHaveURL(/\/ui\/query/);
+    if (action === 'save')
+      await expect(page.getByRole('dialog', { name: 'Save as example' })).toBeVisible();
+    else {
+      await expect(page.locator('.cm-content')).toContainText('VALUES ?name');
+      await expect.poll(() => new URL(page.url()).searchParams.get('at')).toBe('commit:1');
+      if (action === 'answer') await expect(page.getByRole('grid')).toContainText('original row');
+    }
+    await page.waitForLoadState('networkidle');
+    expect(reads).toEqual([]);
+  });
+}
+
+test('a terminal Ask error retains the server explanation without a usage event', async ({
+  page,
+}) => {
+  await page.route('**/org/ask', (r) =>
+    r.fulfill({
+      contentType: 'text/event-stream',
+      body: 'event: error\ndata: {"code":"provider-unavailable","message":"unavailable"}\n\n',
+    }),
+  );
+  await openAsk(page);
+  await askIn(thread(page), 'No provider');
+  await expect(turn(thread(page), 'No provider').getByRole('alert')).toContainText(
+    'model provider is not responding',
+  );
 });

@@ -226,6 +226,9 @@ describe('source-specific review', () => {
       { id: 1, graph: 'g', source: 'a', recordedBy: 'bob', scope: 'work' },
       { id: 2, graph: 'g', source: 'b', by: 'bob', scope: 'home' },
     ];
+    expect(
+      filterFacts(facts, evidence, { ...none, recorder: 'bob' }).every((f) => f.citation === 1),
+    ).toBe(true);
     const f = { ...none, source: 'a', recorder: 'bob', scope: 'work' };
     expect(filterFacts(facts, evidence, f).map((x) => x.citation)).toEqual([1, 1]);
     expect(filterFacts(facts, evidence, { ...f, scope: 'home' })).toEqual([]);

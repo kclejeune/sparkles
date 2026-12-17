@@ -8,6 +8,7 @@ import {
   historyBy,
   historyLine,
   historyTerm,
+  matchesRevision,
   normalizeAt,
   readable,
   unrecordedNote,
@@ -154,4 +155,21 @@ describe('history queries', () => {
     expect(historyTerm('  ')).toBeNull();
     expect(historyTerm(' <urn:a> ')).toBe('<urn:a>');
   });
+});
+
+it('matches only equivalent timestamp instants and exact commit or snapshot selectors', () => {
+  const utc = 'time:2026-09-30T14:03:11.000Z';
+  expect(matchesRevision('time:2026-09-30T16:03:11+02:00', utc)).toBe(true);
+  expect(matchesRevision('time:2026-09-30T14:03:11Z', utc)).toBe(true);
+  for (const other of [
+    'time:2026-09-30T14:03:11.001Z',
+    'time:bad',
+    'time:2026-09-30',
+    'commit:1',
+    null,
+  ])
+    expect(matchesRevision(utc, other)).toBe(false);
+  expect(matchesRevision('time:bad', 'time:bad')).toBe(false);
+  expect(matchesRevision('snapshot:one', 'snapshot:two')).toBe(false);
+  expect(matchesRevision('commit:4', 'commit:04')).toBe(false);
 });

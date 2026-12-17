@@ -22,7 +22,7 @@
   function submit(e: SubmitEvent) {
     e.preventDefault();
     const q = askThread.draft.trim();
-    if (!q || busy) return;
+    if (!q || busy || askThread.deleting) return;
     askThread.draft = '';
     void askThread.ask(q);
   }
@@ -64,7 +64,10 @@
           ><Icon name="x" size={12} /> Stop</button
         >
       {:else}
-        <button type="submit" class="btn primary" disabled={!askThread.draft.trim()}
+        <button
+          type="submit"
+          class="btn primary"
+          disabled={askThread.deleting || !askThread.draft.trim()}
           ><Icon name="sparkle" size={12} /> Ask</button
         >
       {/if}

@@ -27,6 +27,13 @@ export function normalizeAt(input: string): string | null {
   throw new Error('Use head, a commit number, commit:N, time:<RFC 3339> or snapshot:<name>');
 }
 
+// The server renders RFC 3339 selectors in UTC with millisecond precision.
+export function matchesRevision(requested: string, served?: string | null): boolean {
+  if (!requested.startsWith('time:')) return requested === served;
+  if (!served?.startsWith('time:') || !validAt(requested) || !validAt(served)) return false;
+  return Date.parse(requested.slice(5)) === Date.parse(served.slice(5));
+}
+
 /** Whether `input` is a selector `normalizeAt` accepts. */
 export function validAt(input: string): boolean {
   try {

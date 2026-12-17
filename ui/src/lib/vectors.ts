@@ -377,6 +377,8 @@ export type SearchMode = {
 export function searchMode(plan: api.PlanNode | undefined): SearchMode | null {
   if (!plan) return null;
   const c = plan.counters;
+  if (plan.operator === 'HybridSearch' && c?.vectorMethod != null)
+    return { method: String(c.vectorMethod) };
   if (plan.operator === 'VectorSearch' && c?.method != null) {
     const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
     const mode: SearchMode = { method: String(c.method) };

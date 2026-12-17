@@ -190,7 +190,7 @@
               {/if}
               <div class="kv">
                 <span class="faint">Recorded by</span><span
-                  >{principalName(c.recordedBy ?? c.by ?? 'unknown')}</span
+                  >{principalName(c.recordedBy ?? 'unknown')}</span
                 >
               </div>
               <div class="kv">
@@ -212,7 +212,9 @@
                   >{c.reviewedAt ?? 'time unknown'} · {c.status ?? 'status unknown'}</span
                 >
               </div>
-              {#if c.scope}<div class="kv"><span>Scope</span><span>{c.scope}</span></div>{/if}
+              <div class="kv">
+                <span class="faint">Scope</span><span>{c.scope ?? 'unknown'}</span>
+              </div>
               {#each result.claims?.occurrences.filter( (x) => c.claims?.includes(x.id) ) ?? [] as occurrence (occurrence.id)}
                 <p>
                   {occurrence.claim} · {occurrence.state} · {occurrence.decision ?? 'No decision'}
@@ -237,7 +239,7 @@
                 </div>
               {/if}
               {#if !c.reifier}
-                <div class="faint small">Cited by graph only. No other details were recorded.</div>
+                <div class="faint small">No reifier was supplied for this citation.</div>
               {/if}
             </dd>
           </dl>

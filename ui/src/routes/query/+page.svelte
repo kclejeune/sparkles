@@ -3434,6 +3434,8 @@
   );
   onMount(() => {
     webglOk = hasWebGL2();
+    // A pinned Ask turn provides its own preview, results or save dialog.
+    const askHandoff = !!app.pendingQuery?.question;
     if (app.pendingQuery) {
       const { query, title, question, result, ask: text, saveExample: saveFlag } = app.pendingQuery;
       app.pendingQuery = null;
@@ -3503,7 +3505,7 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (fromUrl && !urlParams.has('saved')) readHistoryLink();
+    if (fromUrl && !askHandoff && !urlParams.has('saved')) readHistoryLink();
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);

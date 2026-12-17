@@ -148,7 +148,7 @@ export function filterChoices(r: { citations: (RecallCitation | RecallSuperseded
 export const citationPasses = (c: RecallCitation | RecallSuperseded | undefined, f: MemoryFilter) =>
   !!c &&
   (!f.source || c.source === f.source) &&
-  (!f.recorder || (c.recordedBy ?? c.by) === f.recorder) &&
+  (!f.recorder || c.recordedBy === f.recorder) &&
   (!f.scope || c.scope === f.scope) &&
   (!f.status || ('status' in c && c.status === f.status)) &&
   (!f.graphs.size || f.graphs.has(c.graph)) &&

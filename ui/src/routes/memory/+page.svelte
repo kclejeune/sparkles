@@ -48,6 +48,7 @@
   const actor = $derived(
     JSON.stringify([auth.who?.principal.kind, auth.who?.principal.name, auth.who?.principal.owner]),
   );
+  const unavailable = $derived(askApi.recallUnavailable(target));
   const scope = $derived({ target, at, graph, actor });
   let filter = $state<MemoryFilter>({ graphs: new Set(), agents: new Set() });
   let inboxCount = $state<number | null>(null);
@@ -258,7 +259,7 @@
   async function search() {
     const name = ds;
     const q = text.trim();
-    if (!name || !q) return;
+    if (!name || !q || unavailable) return;
     const selected = scope;
     const latest = runs.claim('search');
     const owns = () => latest() && selected === scope && q === text.trim() && tab === 'overview';
@@ -376,13 +377,15 @@
     {:else}
       <StatChips items={chips} label="Memory counts" />
       <!-- the page's search is a field across the content, as on Browse (ROADMAP item 633) -->
-      <PageSearch
-        bind:value={text}
-        label="Search memory"
-        placeholder="Search what agents remember"
-        busy={searching}
-        onsubmit={() => void search()}
-      />
+      {#if unavailable}<p class="muted">{unavailable}</p>
+      {:else}<PageSearch
+          bind:value={text}
+          label="Search memory"
+          placeholder="Search what agents remember"
+          busy={searching}
+          onsubmit={() => void search()}
+        />
+      {/if}
       {#if searchError}
         <div class="error-box">{searchError}</div>
       {:else if found}

@@ -111,3 +111,26 @@ test('a failed catalog still loads dataset backups without a retry loop', async 
   await expect(page.getByRole('row', { name: /nightly-foaf/ }).first()).toBeVisible();
   expect(requests).toBe(1);
 });
+
+test('time statistics accept the same instant in canonical UTC and reject a different one', async ({
+  page,
+}) => {
+  const input = 'time:2026-09-30T16:03:11+02:00';
+  await page.route('**/$/stats/foaf?*', async (route) => {
+    const res = await route.fetch({ url: route.request().url().split('?')[0] });
+    await route.fulfill({
+      json: { ...(await res.json()), commit: 7, at: 'time:2026-09-30T14:03:11.000Z' },
+    });
+  });
+  await page.goto('/ui/datasets/foaf?at=' + encodeURIComponent(input));
+  await expect(page.getByText('Historical · commit 7')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Explore', exact: true }).last()).toHaveAttribute(
+    'href',
+    /at=commit%3A7/,
+  );
+  await navigate(
+    page,
+    '/ui/datasets/foaf?at=' + encodeURIComponent('time:2026-09-30T14:03:11.001Z'),
+  );
+  await expect(page.getByText(/did not confirm the requested revision/)).toBeVisible();
+});

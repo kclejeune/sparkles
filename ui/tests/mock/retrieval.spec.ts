@@ -28,7 +28,7 @@ test('hybrid comparison keeps scope, exposes actual component ranks and misses, 
           sentRows: 2,
           totalRows: 2,
           timing: { totalMs: 3 },
-          plan: { operator: 'VectorSearch', counters: { method: exact ? 'exact' : 'hnsw' } },
+          plan: { operator: 'HybridSearch', counters: { vectorMethod: exact ? 'exact' : 'hnsw' } },
         },
       },
     });
@@ -42,6 +42,9 @@ test('hybrid comparison keeps scope, exposes actual component ranks and misses, 
   await form.getByLabel(/^Vector/).fill(vector);
   await form.getByText('Compare exact and approximate').click();
   const result = page.getByRole('region', { name: 'Similar results' });
+  await expect(result).toContainText('Fused ranking');
+  await expect(result).toContainText('Candidate · hnsw');
+  await expect(result).not.toContainText('Approximation was not confirmed');
   await expect(result).toContainText('Overlap 1 of 2 · Misses 1');
   await expect(result).toContainText('<urn:miss>');
   await expect(result).toContainText('7 / —');
