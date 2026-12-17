@@ -2970,3 +2970,49 @@ fn unified_changelog_decoder_and_settings_parity_across_controls() {
         Err(Error::Timeout)
     ));
 }
+
+#[test]
+fn bulk_history_merges_many_batches_without_losing_duplicates_or_order_on_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        bulk_threshold: 1,
+        change_log_bulk_max_quads: 10_000,
+        ..Default::default()
+    };
+    let store = Store::open(root.path(), opts.clone()).unwrap();
+    let rows = |start, end| {
+        (start..end)
+            .rev()
+            .map(|i| format!("<urn:s{i:05}> <urn:p> <urn:o> .\n"))
+            .collect::<String>()
+    };
+    store.load(&[history_source(&rows(0, 2000))]).unwrap();
+    // Only the candidates fit the cap, and a reader forces the builder tap.
+    let body = rows(1500, 10_500) + &rows(5000, 5500);
+    let source = Source::from_reader(
+        std::io::Cursor::new(body.into_bytes()),
+        crate::io::RdfFormat::NTriples,
+        None,
+    );
+    assert_eq!(store.load(&[source]).unwrap(), 8500);
+    store.flush_change_log().unwrap();
+    drop(store);
+    let store = Store::open(root.path(), opts).unwrap();
+    let mut seen = 0;
+    store
+        .change_log()
+        .unwrap()
+        .commits(2, 2, &mut || Ok(()), &mut |record| {
+            let LogCommit::Changes(_, changes) = record else {
+                panic!("missing bulk detail")
+            };
+            for (add, key) in changes {
+                assert!(add);
+                assert_eq!(&*key[1], format!("<urn:s{:05}", 2000 + seen).as_bytes());
+                seen += 1;
+            }
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(seen, 8500);
+}

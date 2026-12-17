@@ -4551,7 +4551,11 @@ fn candidate_changes(
             quads.push(keys.quad(&q).ok()?);
         }
     }
-    quads.sort_unstable();
+    // Source batches have already been merged in key order. Re-sort only
+    // when the transaction or the replaced graphs supplied additional rows.
+    if !quads.is_sorted() {
+        quads.sort_unstable();
+    }
     quads.dedup();
     // a term missing from a state's dictionary means the quad is absent there; a read
     // error means nothing is known, and the commit becomes a summary

@@ -147,15 +147,11 @@ impl Page<'_> {
         if self.commits.len() >= self.o.max_commits.max(1) {
             return false;
         }
-        let max = self.o.max_quads;
-        let c = if max > 0 && c.len() > max {
-            CommitChanges::counts_only(c.commit)
-        } else {
-            c
+        let c = match self.o.detail(self.listed, c.len()) {
+            Detail::Summary => CommitChanges::counts_only(c.commit),
+            Detail::NextPage => return false,
+            Detail::Full => c,
         };
-        if max > 0 && !self.commits.is_empty() && self.listed + c.len() > max {
-            return false;
-        }
         self.listed += c.len();
         self.commits.push(c);
         true
@@ -196,7 +192,25 @@ impl Page<'_> {
     }
 }
 
+pub(super) enum Detail {
+    Full,
+    Summary,
+    NextPage,
+}
+
 impl ChangesOptions {
+    /// A commit too large even for an empty page costs no detail rows.
+    /// A commit that fits alone but not here starts the next page.
+    pub(super) fn detail(&self, listed: u64, rows: u64) -> Detail {
+        if self.max_quads > 0 && rows > self.max_quads {
+            Detail::Summary
+        } else if self.max_quads > 0 && rows > self.max_quads.saturating_sub(listed) {
+            Detail::NextPage
+        } else {
+            Detail::Full
+        }
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         self.diff_options(0).check()
     }

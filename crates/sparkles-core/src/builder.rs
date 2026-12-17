@@ -422,8 +422,11 @@ struct ChangeTap {
     count: AtomicU64,
     remaining: AtomicUsize,
     overflow: AtomicBool,
-    keys: Mutex<Vec<QuadKey>>,
+    runs: Mutex<Vec<Vec<QuadKey>>>,
 }
+
+// Bound sorting and handoff independently of the vocabulary batch size.
+const CAPTURE_BATCH: usize = 4096;
 
 impl ChangeTap {
     // Charges span all encoders and flushed batches. The tap is consumed
@@ -525,7 +528,7 @@ impl Builder {
             count: AtomicU64::new(0),
             remaining: AtomicUsize::new(available.min(self.memory.change_tap_bytes())),
             overflow: AtomicBool::new(false),
-            keys: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
         });
         self
     }
@@ -536,13 +539,27 @@ impl Builder {
         let t = self.tap.as_ref()?;
         // Compare before deduplication. A missing batch must never turn a
         // prefix into purportedly complete history, even with duplicate rows.
-        let keys = std::mem::take(&mut *t.keys.lock());
+        let runs = std::mem::take(&mut *t.runs.lock());
         if t.overflow.load(Ordering::Relaxed)
             || self.flush_error.lock().is_some()
-            || keys.len() as u64 != parsed
+            || runs.iter().map(|r| r.len() as u64).sum::<u64>() != parsed
             || t.count.load(Ordering::Relaxed) != parsed
         {
             return None;
+        }
+        // Workers can finish in any order. Merge the independently sorted
+        // batches outside the lock, retaining duplicates until evidence is
+        // checked against the commit's input count.
+        let mut heap = std::collections::BinaryHeap::with_capacity(runs.len());
+        for (i, run) in runs.iter().enumerate() {
+            heap.push(Reverse((&run[0], i, 0)));
+        }
+        let mut keys = Vec::with_capacity(parsed as usize);
+        while let Some(Reverse((q, i, j))) = heap.pop() {
+            keys.push(q.clone());
+            if let Some(next) = runs[i].get(j + 1) {
+                heap.push(Reverse((next, i, j + 1)));
+            }
         }
         Some((keys, t.remaining.load(Ordering::Relaxed)))
     }
@@ -1893,21 +1910,25 @@ impl Encoder<'_> {
             }
             return;
         }
-        // Both the encoder and the accumulated batch vector can have
-        // spare capacity. Include space for both copies during append.
+        // Allow for spare capacity and the merged output. Charge the run
+        // descriptor, heap slot and minimum allocation once per batch.
         if t.count
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < t.cap).then(|| n + 1)
             })
             .is_ok()
+            && (!self.tapped.is_empty() || t.charge(256))
             && t.charge(4 * size_of::<QuadKey>())
             && let Some(k) = self.tap_keys_for_quad(t, q)
         {
             self.tapped.push(k);
+            if self.tapped.len() == CAPTURE_BATCH {
+                self.flush_capture();
+            }
             return;
         }
         t.overflow.store(true, Ordering::Relaxed);
-        *t.keys.lock() = Vec::new();
+        *t.runs.lock() = Vec::new();
         self.tapped = Vec::new();
         self.tap_keys = FxHashMap::default();
     }
@@ -1980,17 +2001,21 @@ impl Encoder<'_> {
         self.flush_batch().inspect_err(|e| self.b.record_failure(e))
     }
 
-    fn flush_batch(&mut self) -> Result<()> {
+    fn flush_capture(&mut self) {
         if !self.tapped.is_empty()
             && let Some(t) = &self.b.tap
         {
-            let mut keys = t.keys.lock();
-            if t.overflow.load(Ordering::Relaxed) {
-                self.tapped = Vec::new();
-            } else {
-                keys.append(&mut self.tapped);
+            let mut batch = std::mem::take(&mut self.tapped);
+            batch.sort_unstable();
+            let mut runs = t.runs.lock();
+            if !t.overflow.load(Ordering::Relaxed) {
+                runs.push(batch);
             }
         }
+    }
+
+    fn flush_batch(&mut self) -> Result<()> {
+        self.flush_capture();
         self.tap_keys.clear();
         let written = self
             .b
@@ -2341,8 +2366,8 @@ mod tests {
         b.add_source(&source).unwrap();
         assert_eq!(b.input_quads(), 3);
         let tap = b.tap.as_ref().unwrap();
-        assert_eq!(tap.keys.lock().len(), 3);
-        tap.keys.lock().pop();
+        assert_eq!(tap.runs.lock().len(), 3);
+        tap.runs.lock().pop();
         assert!(b.take_tapped(b.input_quads()).is_none());
         assert_eq!(b.finish().unwrap().quads, 2);
     }
@@ -2433,12 +2458,12 @@ mod tests {
             )
         };
         b.add_source(&source(0)).unwrap();
-        assert_eq!(b.tap.as_ref().unwrap().keys.lock().len(), 2);
+        assert_eq!(b.tap.as_ref().unwrap().runs.lock()[0].len(), 2);
         for i in 1..8 {
             b.add_source(&source(i)).unwrap();
         }
         assert!(b.take_tapped(b.input_quads() - 1).is_none());
-        assert_eq!(b.tap.as_ref().unwrap().keys.lock().capacity(), 0);
+        assert_eq!(b.tap.as_ref().unwrap().runs.lock().capacity(), 0);
         assert_eq!(b.finish().unwrap().quads, 17);
     }
 
