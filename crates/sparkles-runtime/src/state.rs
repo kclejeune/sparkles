@@ -1099,6 +1099,8 @@ pub struct FormatConf {
     pub endpoint: FormatEndpoint,
     /// the largest request body (`--format-max-mb`; `None`: unlimited)
     pub max_bytes: Option<u64>,
+    /// Estimated workspace and response bytes, independent of the input syntax limit.
+    pub memory_bytes: Option<u64>,
     /// how long a request may take, waiting for a slot included (`--format-timeout`)
     pub timeout: std::time::Duration,
     /// requests formatting at once (one per core); more wait until their deadline
@@ -1112,6 +1114,7 @@ impl Default for FormatConf {
         FormatConf {
             endpoint: FormatEndpoint::On,
             max_bytes: Some(16 << 20),
+            memory_bytes: Some(512 << 20),
             timeout: std::time::Duration::from_secs(10),
             permits: Arc::new(tokio::sync::Semaphore::new(cores)),
         }

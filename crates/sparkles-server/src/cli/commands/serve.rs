@@ -733,6 +733,10 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub format_max_mb: u64,
+    /// Estimated workspace and output per format or lint request, in MiB (0: pool only)
+    #[cfg(feature = "fmt")]
+    #[arg(long, default_value_t = 512, help_heading = ADVANCED_MEMORY_LIMITS, hide_short_help = true)]
+    pub format_memory_mb: u64,
     /// Seconds a POST /$/format request may take, waiting for a slot included
     #[cfg(feature = "fmt")]
     #[arg(
@@ -1067,6 +1071,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         #[cfg(feature = "fmt")]
         format_max_mb,
         #[cfg(feature = "fmt")]
+        format_memory_mb,
+        #[cfg(feature = "fmt")]
         format_timeout,
         #[cfg(feature = "mcp")]
         mcp,
@@ -1384,6 +1390,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         st.format = state::FormatConf {
             endpoint: format_endpoint,
             max_bytes: mib(format_max_mb),
+            memory_bytes: mib(format_memory_mb),
             timeout: Duration::from_secs_f64(format_timeout),
             ..Default::default()
         };
@@ -2323,6 +2330,8 @@ mod advanced_flag_tests {
         ("format-max-mb", ADVANCED_REQUEST_LIMITS),
         #[cfg(feature = "fmt")]
         ("format-timeout", ADVANCED_REQUEST_LIMITS),
+        #[cfg(feature = "fmt")]
+        ("format-memory-mb", ADVANCED_MEMORY_LIMITS),
         ("query-admission-wait", ADVANCED_MEMORY_LIMITS),
         ("spill-max-mb", ADVANCED_MEMORY_LIMITS),
         ("query-spill-mb", ADVANCED_MEMORY_LIMITS),
@@ -2452,6 +2461,10 @@ mod advanced_flag_tests {
                     "--format-timeout",
                     #[cfg(feature = "fmt")]
                     "45",
+                    #[cfg(feature = "fmt")]
+                    "--format-memory-mb",
+                    #[cfg(feature = "fmt")]
+                    "47",
                     #[cfg(feature = "backup")]
                     "--backup-max-tasks",
                     #[cfg(feature = "backup")]
@@ -2498,6 +2511,7 @@ mod advanced_flag_tests {
                 {
                     assert_eq!(s.format_max_mb, 44);
                     assert_eq!(s.format_timeout, 45.0);
+                    assert_eq!(s.format_memory_mb, 47);
                 }
                 #[cfg(feature = "backup")]
                 assert_eq!(s.backup_max_tasks, 46);

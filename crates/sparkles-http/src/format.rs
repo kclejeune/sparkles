@@ -43,6 +43,20 @@ struct Job {
     raw: Option<String>,
 }
 
+/// Reserve for input decoding, syntax trees, layout and verification. This is an
+/// estimate, independent of the parser's hard input and nesting ceilings.
+pub(super) fn workspace(
+    st: &AppState,
+    len: usize,
+) -> ApiResult<sparkles_runtime::linked_data::MemoryCharge> {
+    let mut memory = sparkles_runtime::linked_data::MemoryCharge::new(
+        sparkles_runtime::server_memory::current_grant(),
+        st.format.memory_bytes,
+    );
+    memory.charge((len as u64).saturating_mul(24))?;
+    Ok(memory)
+}
+
 async fn format(
     axum::extract::State(st): St,
     Extension(p): Extension<Principal>,
@@ -66,6 +80,7 @@ async fn format(
         _ => {}
     }
     let bytes = read_body(body, st.format.max_bytes, "--format-max-mb").await?;
+    let memory = workspace(&st, bytes.len())?;
     let params = Params::from_query(&uri);
     let opts = query_options(&params)?;
     let mt = content_type(&headers);
@@ -84,49 +99,52 @@ async fn format(
     .map_err(|_| timed_out())?
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     job.opts.deadline = Some(deadline);
-    let (job, result) = blocking(move || {
+    blocking(move || {
         let _permit = permit;
-        let r = sparkles_fmt::format(&job.text, job.language, &job.opts);
-        Ok((job, r))
-    })
-    .await?;
-    let f = result.map_err(|e| format_error(&e, &job))?;
-    Ok(match job.raw {
-        Some(mt) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, mt),
-                (
-                    header::HeaderName::from_static(SPARKLES_FORMAT_CHANGED),
-                    f.changed.to_string(),
-                ),
-            ],
-            f.text,
-        )
-            .into_response(),
-        None => {
-            let warnings: Vec<J> = f
-                .warnings
-                .iter()
-                .map(|w| {
-                    json!({
-                        "code": w.code,
-                        "message": w.message,
-                        "line": w.line,
-                        "column": w.column,
+        let f = sparkles_fmt::format(&job.text, job.language, &job.opts)
+            .map_err(|e| format_error(&e, &job))?;
+        Ok(match job.raw {
+            Some(mt) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mt),
+                    (
+                        header::HeaderName::from_static(SPARKLES_FORMAT_CHANGED),
+                        f.changed.to_string(),
+                    ),
+                ],
+                super::buffered::text(f.text, memory)?,
+            )
+                .into_response(),
+            None => {
+                let warnings: Vec<J> = f
+                    .warnings
+                    .iter()
+                    .map(|w| {
+                        json!({
+                            "code": w.code,
+                            "message": w.message,
+                            "line": w.line,
+                            "column": w.column,
+                        })
                     })
-                })
-                .collect();
-            axum::Json(json!({
-                "cursorOffset": f.cursor.map(|c| byte_to_utf16(&f.text, c)),
-                "text": f.text,
-                "changed": f.changed,
-                "language": f.language.name(),
-                "warnings": warnings,
-            }))
-            .into_response()
-        }
+                    .collect();
+                let answer = json!({
+                    "cursorOffset": f.cursor.map(|c| byte_to_utf16(&f.text, c)),
+                    "text": f.text,
+                    "changed": f.changed,
+                    "language": f.language.name(),
+                    "warnings": warnings,
+                });
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    super::buffered::json(&answer, memory, None)?,
+                )
+                    .into_response()
+            }
+        })
     })
+    .await
 }
 
 fn timed_out() -> ApiError {

@@ -27,6 +27,8 @@ mod aggerrors;
 pub mod algo;
 pub mod branches;
 mod budgets;
+#[cfg(any(feature = "fmt", feature = "graphql"))]
+mod buffered;
 pub use sparkles_runtime::http::caller;
 mod changes;
 mod commit_graph;

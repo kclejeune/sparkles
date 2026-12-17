@@ -499,9 +499,20 @@ fn run(
     body.insert("extensions".into(), json!({ "sparkles": ext }));
     let body = J::Object(body);
     if let Some(limit) = opts.max_result_bytes {
-        let n = serde_json::to_vec(&body)
-            .map(|v| v.len() as u64)
-            .unwrap_or(0);
+        // Library callers keep the JSON tree. Count without allocating a wire copy.
+        struct Size(u64);
+        impl std::io::Write for Size {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len() as u64);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut size = Size(0);
+        serde_json::to_writer(&mut size, &body).expect("JSON value");
+        let n = size.0;
         if n > limit {
             return Err(GqlError::new(
                 Code::BudgetExceeded,

@@ -233,11 +233,13 @@ pub(super) async fn run(
         explain: params.get("explain").is_some_and(super::truthy),
         get: method == Method::GET || method == Method::HEAD,
         at,
-        max_result_bytes: asked.result_limit(st.limits.max_result_bytes),
+        // The transport enforces this while writing the wire representation.
+        max_result_bytes: None,
         query: qopts,
     };
     let resolved: Arc<Mutex<Option<Resolved>>> = Arc::new(Mutex::new(None));
-    let r = {
+    let result_limit = asked.result_limit(st.limits.max_result_bytes);
+    let (r, bytes) = {
         let (ds, resolved) = (ds.clone(), resolved.clone());
         blocking(move || {
             let hist_opts = opts.query.clone();
@@ -248,13 +250,33 @@ pub(super) async fn run(
                 }
                 Ok(snap)
             };
-            Ok(ds.dataset.graphql().execute_with(&req, &opts, &resolve)?)
+            let mut r = ds.dataset.graphql().execute_with(&req, &opts, &resolve)?;
+            let memory = sparkles_runtime::linked_data::MemoryCharge::new(
+                opts.query.grant.clone(),
+                opts.query.max_memory_bytes,
+            );
+            let limit = (r.outcome == sparkles_graphql::Outcome::Executed)
+                .then_some(result_limit)
+                .flatten();
+            let bytes = match super::buffered::json(&r.body, memory, limit) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // A refusal must still fit on the wire when the result limit is zero.
+                    let error = GqlError::from_engine(e);
+                    r.outcome = sparkles_graphql::Outcome::of(error.code);
+                    r.body = json!({"errors":[error.to_json()]});
+                    if let Some(commit) = r.commit {
+                        r.body["extensions"] = json!({"sparkles":{"commit":commit}});
+                    }
+                    axum::body::Bytes::from(serde_json::to_vec(&r.body).expect("JSON value"))
+                }
+            };
+            Ok((r, bytes))
         })
         .await?
     };
     let status = StatusCode::from_u16(r.outcome.status(ct == GRAPHQL_RESPONSE))
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let bytes = serde_json::to_vec(&r.body).unwrap_or_default();
     let n = bytes.len() as u64;
     let mut resp = (status, [(header::CONTENT_TYPE, ct)], bytes).into_response();
     if let Some(commit) = r.commit {

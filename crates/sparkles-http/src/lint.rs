@@ -51,6 +51,7 @@ pub(super) async fn lint_handler(
         ));
     }
     let bytes = read_body(body, st.format.max_bytes, "--format-max-mb").await?;
+    let memory = super::format::workspace(&st, bytes.len())?;
     let req: J =
         serde_json::from_slice(&bytes).map_err(|e| bad_request(format!("invalid JSON: {e}")))?;
     let Some(obj) = req.as_object() else {
@@ -106,10 +107,10 @@ pub(super) async fn lint_handler(
     .map_err(|_| timed_out())?
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     opts.deadline = Some(deadline);
-    let answer = blocking(move || {
+    blocking(move || {
         let _permit = permit;
         let within = Some(deadline);
-        Ok(if fix {
+        let answer = if fix {
             lint::fix(&text, language, &opts).and_then(|f| {
                 Ok(json!({
                     "language": language.name(),
@@ -125,11 +126,15 @@ pub(super) async fn lint_handler(
                     "diagnostics": diagnostics(&text, &l.diagnostics, within)?,
                 }))
             })
-        })
+        }
+        .map_err(|e| lint_error(&e))?;
+        Ok((
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            super::buffered::json(&answer, memory, None)?,
+        )
+            .into_response())
     })
-    .await?;
-    let j = answer.map_err(|e| lint_error(&e))?;
-    Ok(axum::Json(j).into_response())
+    .await
 }
 
 /// `415` with `code: "unsupported-language"`: RDF/XML is not linted.

@@ -515,3 +515,56 @@ fragment TypeRef on __Type {
   ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } }
 }
 "#;
+
+#[tokio::test]
+async fn wire_limit_keeps_nested_pages_and_partial_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let ds = state.create("org", DbType::Persistent).unwrap();
+    let fixture = format!(
+        "{}\nex:p01 ex:name \"other\" . ex:p02 ex:email \"{}\" .",
+        data(),
+        "Ω".repeat(70_000)
+    );
+    ds.store
+        .load(&[Source::from_bytes(
+            fixture.into_bytes(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let query =
+        "{ allPerson(first: 8) { nodes { name email knows(first: 1) { email(first: 1) } } } }";
+    let app = router(Arc::new(state));
+    assert_eq!(install(&app, SDL).await.status, StatusCode::CREATED);
+    let original = gql(&app, query).await;
+    assert_eq!(original.codes(), ["MULTIPLE_VALUES"]);
+    let j = original.json();
+    let nodes = j["data"]["allPerson"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 8);
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n["knows"].as_array().unwrap().len() == 1)
+    );
+    assert!(original.body.len() > 140_000);
+    drop(app);
+    drop(ds);
+    for delta in [0, 1] {
+        state =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        state.limits.max_result_bytes = Some(original.body.len() as u64 - delta);
+        let r = gql(&router(Arc::new(state)), query).await;
+        if delta == 0 {
+            assert_eq!(r.json(), j);
+        } else {
+            assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE);
+            assert_eq!(
+                r.json()["errors"][0]["extensions"]["budget"],
+                "result-bytes"
+            );
+            assert!(r.json().get("data").is_none());
+        }
+    }
+}

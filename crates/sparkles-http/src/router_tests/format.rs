@@ -500,3 +500,16 @@ async fn lints_json_bodies() {
     let r = post_json(&app, "/$/lint", json!({ "text": "ASK {}" })).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn format_and_lint_memory_is_independent_of_body_limit() {
+    let (_d, app) = fmt_server(|st| {
+        st.format.max_bytes = None;
+        st.format.memory_bytes = Some(16);
+    });
+    for uri in ["/$/format", "/$/lint"] {
+        let r = post_json(&app, uri, json!({"text":"ASK {}","language":"sparql"})).await;
+        assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+        assert_eq!(r.json()["budget"], "memory");
+    }
+}

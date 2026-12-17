@@ -823,6 +823,11 @@ impl MemoryCharge {
         self.held -= n;
     }
 
+    /// Release temporary workspace, retaining at most the final buffer's charge.
+    pub fn retain(&mut self, bytes: u64) {
+        self.release(self.held.saturating_sub(bytes));
+    }
+
     pub fn set_external(&mut self, bytes: u64) {
         self.external_held = bytes;
     }
