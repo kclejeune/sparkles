@@ -715,3 +715,31 @@ macro_rules! bounded {
 bounded!(Solutions, QuerySolution);
 bounded!(Triples, Triple);
 bounded!(Quads, Quad);
+
+impl Client {
+    pub fn wait_for_task_with(
+        &self,
+        id: &str,
+        opts: &crate::WaitOptions,
+        progress: impl FnMut(&Task),
+    ) -> Result<crate::Observation<Task>> {
+        self.wait(self.inner.wait_for_task_with(id, opts, progress))
+    }
+}
+
+impl Dataset {
+    pub fn compact(&self) -> Result<Task> {
+        self.wait(self.ds().compact())
+    }
+    pub fn index_status(&self, index: &crate::Index) -> Result<crate::IndexStatus> {
+        self.wait(self.ds().index_status(index))
+    }
+    pub fn wait_for_index(
+        &self,
+        index: &crate::Index,
+        opts: &crate::WaitOptions,
+        progress: impl FnMut(&crate::IndexStatus),
+    ) -> Result<crate::Observation<crate::IndexStatus>> {
+        self.wait(self.ds().wait_for_index(index, opts, progress))
+    }
+}

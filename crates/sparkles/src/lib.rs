@@ -32,10 +32,13 @@ pub mod jobs;
 mod lookup;
 pub mod overview;
 pub mod prepared;
+pub mod progress;
 pub mod querybuilder;
 mod read;
 pub mod reasoning;
+pub mod reports;
 pub mod request;
+pub mod search;
 pub mod shared_entity;
 pub mod skos;
 pub mod stats;
@@ -50,24 +53,33 @@ pub mod write_guard;
 pub use sparkles_owl as owl;
 
 pub use catalog::{Catalog, CatalogOptions};
+pub use cursor::{BoundedCursor, CursorLimits, CursorStep, Detached, DetachedRow};
 pub use dataset::{
     ConstructedDataset, ConstructedGraph, ConstructedQuadIter, Dataset, DatasetOptions, GraphView,
     QuadIter, Solution, Solutions, SolutionsIter, Transaction,
 };
-pub use request::{Budgets, QueryRequest};
-pub use sparkles_core::{Budget, BudgetKind, Error, Result};
-pub use syntax::RdfSyntax;
-
-pub use cursor::{BoundedCursor, CursorLimits, CursorStep, Detached, DetachedRow};
 #[cfg(feature = "backup")]
 pub use handles::Backups;
 #[cfg(feature = "graphql")]
 pub use handles::GraphQl;
 #[cfg(feature = "ontology")]
 pub use handles::ontology::{OntologyRequest, Summary as OntologySummary};
+pub use handles::{TextHit, TextHits, TextSearch};
 pub use oxrdf;
 pub use prepared::QueryMetadata;
+pub use progress::{
+    CompactProgress, CompactionObserver, CompactionWork, IndexWork, Observation, WaitState,
+};
 pub use read::{PreparedQuery, ReadSnapshot};
+#[cfg(feature = "reasoning")]
+pub use reasoning::{ReasonOutcome, ReasonRequest};
+#[cfg(feature = "ontology")]
+pub use reports::OntologyReport;
+pub use reports::{FacetsReport, GraphReport, PlanReport};
+pub use request::{Budgets, QueryRequest};
+pub use search::{HybridSearch, SearchHit, SearchHits, VectorQuery, VectorSearch};
+pub use sparkles_core::{Budget, BudgetKind, Error, Result};
 pub use sparql::{
     CursorOptions, ExecutionMode, FallbackPolicy, QueryExecution, QueryKind, QueryResult,
 };
+pub use syntax::RdfSyntax;

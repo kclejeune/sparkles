@@ -302,6 +302,15 @@ op!(
     &["repository"]
 );
 op!(BACKUP_FILES, "listBackupFiles", GET, "/$/backups-list");
+op!(COMPACT, "compactDataset", POST, "/$/compact/{ds}");
+op!(
+    VECTOR_STATUS,
+    "getVectorIndex",
+    GET,
+    "/$/vector/{ds}/{name}"
+);
+op!(GEO_STATUS, "getGeoIndex", GET, "/$/geo/{ds}");
+op!(TEXT_STATUS, "getTextIndex", GET, "/$/text/{ds}");
 op!(LIST_TASKS, "listTasks", GET, "/$/tasks");
 op!(GET_TASK, "getTask", GET, "/$/tasks/{id}");
 op!(CANCEL_TASK, "cancelTask", DELETE, "/$/tasks/{id}");
@@ -396,6 +405,10 @@ pub const ALL: &[&Op] = &[
     &BACKUP_NQUADS,
     &DATASET_BACKUPS,
     &BACKUP_FILES,
+    &COMPACT,
+    &VECTOR_STATUS,
+    &GEO_STATUS,
+    &TEXT_STATUS,
     &LIST_TASKS,
     &GET_TASK,
     &CANCEL_TASK,
@@ -702,6 +715,7 @@ mod tests {
         for (op, schema) in [
             (&GET_COMMIT, "CommitResponse"),
             (&LIST_COMMITS, "CommitList"),
+            (&COMPACT, "Task"),
             (&LIST_TASKS, "[Task]"),
             (&GET_TASK, "Task"),
             (&CANCEL_TASK, "Task"),

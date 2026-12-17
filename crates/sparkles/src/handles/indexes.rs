@@ -1,8 +1,8 @@
 //! The full-text, vector and spatial indexes.
 //!
-//! The vector and spatial index builds run in the store's background threads, so their
-//! `put`, `enable` and `rebuild` return once the build starts, and `wait` blocks until it
-//! ends. Full-text configuration waits for the online build to publish.
+//! Vector setup starts a background build. Spatial and full-text configuration
+//! normally wait for publication. The prepared operations in [`crate::progress`]
+//! let callers choose a worker and observe progress independently.
 
 use crate::Dataset;
 use crate::error::Result;
@@ -472,7 +472,7 @@ impl GeoIndex {
         self.ds.store().geo_enabled()
     }
 
-    /// Enable (or reconfigure) the index; the build runs in the background.
+    /// Enable or reconfigure the spatial index and wait for the build to finish.
     pub fn enable(&self, cfg: GeoConfig) -> Result<GeoStatus> {
         self.ds.store().enable_geo(cfg)
     }
@@ -482,7 +482,7 @@ impl GeoIndex {
         self.ds.store().disable_geo()
     }
 
-    /// Rebuild the index of the current generation in the background.
+    /// Rebuild the spatial index of the current generation and wait for the result.
     pub fn rebuild(&self) -> Result<GeoStatus> {
         self.ds.store().rebuild_geo()
     }

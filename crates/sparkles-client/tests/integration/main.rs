@@ -1,5 +1,6 @@
 mod commit_visibility;
 mod cursors;
+mod progress;
 mod retries;
 mod truncated;
 mod typed_admin;

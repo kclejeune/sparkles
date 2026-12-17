@@ -74,6 +74,8 @@ mod endpoint;
 mod error;
 mod history;
 mod input;
+mod progress;
+pub use progress::{Index, IndexStatus, Observation, WaitOptions, WaitState};
 mod results;
 mod retry;
 mod routes;
