@@ -109,6 +109,7 @@ pub(super) async fn query(uri: Uri, headers: HeaderMap, AdminBody(body): AdminBo
     let q = r.one("query")?;
     sparql_syntax(&r)?;
     let doc = super::super::blocking(move || {
+        let _decoded_body = body;
         let mut doc = json!({ "input": q });
         match sparkles::sparql::parse_query(&q, Some(BASE), &[]) {
             Ok(parsed) => {
@@ -129,6 +130,7 @@ pub(super) async fn update(uri: Uri, headers: HeaderMap, AdminBody(body): AdminB
     let u = r.one("update")?;
     sparql_syntax(&r)?;
     let doc = super::super::blocking(move || {
+        let _decoded_body = body;
         let mut doc = json!({ "input": u });
         let parser = sparkles::sparql::aggext::register(spargebra::SparqlParser::new())
             .with_base_iri(BASE)

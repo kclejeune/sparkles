@@ -909,6 +909,16 @@ async fn disconnected_sparql_parsers_hold_decoded_body_credit_through_blocking_h
             "application/sparql-query",
             "SELECT * WHERE { ?s ?p ?o }",
         ),
+        (
+            "/$/validate/query",
+            "application/x-www-form-urlencoded",
+            "query=ASK+%7B%7D",
+        ),
+        (
+            "/$/validate/update",
+            "application/x-www-form-urlencoded",
+            "update=CLEAR+ALL",
+        ),
     ] {
         let body = format!(
             "{text}{}",
