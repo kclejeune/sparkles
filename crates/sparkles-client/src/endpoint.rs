@@ -909,19 +909,21 @@ pub(crate) fn message_header(m: &str) -> String {
 /// after the send loop so a malformed reply never triggers a second write.
 pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
     let headers = resp.response.headers().clone();
-    let unknown = |reason| {
-        Error::parse(
-            "load",
-            format!("receipt unknown for {target} ({reason}). Check the server before retrying"),
-        )
+    let request_id = ResponseMeta::of(&resp.response).request_id;
+    let unknown = |reason: &str| Error::UnknownReceipt {
+        target: target.to_owned(),
+        reason: reason.to_owned(),
+        request_id: request_id.clone(),
+        source: None,
     };
-    let mut result = receipt(resp).await.map_err(|error| match error {
-        Error::Transport { .. }
-        | Error::Cancelled
-        | Error::Deadline(_)
-        | Error::TransferIdle(_) => unknown("incomplete reply"),
-        other => other,
-    })?;
+    let mut result = decode_receipt(resp)
+        .await
+        .map_err(|error| Error::UnknownReceipt {
+            target: target.to_owned(),
+            reason: "incomplete reply".into(),
+            request_id: request_id.clone(),
+            source: Some(Box::new(error)),
+        })?;
     let dry_run = if preview { "true" } else { "false" };
     if result.dry_run != preview
         || headers
@@ -1026,6 +1028,19 @@ fn preview_head(
 
 /// The receipt of a write response.
 pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
+    let target = resp.response.url().path().to_owned();
+    let request_id = ResponseMeta::of(&resp.response).request_id;
+    decode_receipt(resp)
+        .await
+        .map_err(|source| Error::UnknownReceipt {
+            target,
+            reason: "incomplete reply".into(),
+            request_id,
+            source: Some(Box::new(source)),
+        })
+}
+
+async fn decode_receipt(resp: Resp) -> Result<Receipt> {
     let meta = ResponseMeta::of(&resp.response);
     let dry_run = resp
         .response
@@ -1037,12 +1052,22 @@ pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
         .as_deref()
         .is_some_and(|c| c.ends_with("json"));
     let bytes = read_bytes(resp).await?;
-    let body: serde_json::Value = if is_json {
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    let body: serde_json::Value = if is_json && !bytes.iter().all(u8::is_ascii_whitespace) {
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| Error::parse("JSON", e))?;
+        if !body.is_object() {
+            return Err(Error::parse("JSON", "expected a write response object"));
+        }
+        body
     } else {
         serde_json::Value::Null
     };
-    let parsed: Option<ReceiptBody> = serde_json::from_value(body.clone()).ok();
+    let parsed: Option<ReceiptBody> =
+        if !dry_run && (body.get("committed").is_some() || body.get("commit").is_some()) {
+            Some(serde_json::from_slice(&bytes).map_err(|e| Error::parse("receipt", e))?)
+        } else {
+            None
+        };
     let dry_commit = if dry_run {
         body.get("commit")
             .and_then(|c| serde_json::from_value(c.clone()).ok())
@@ -1051,6 +1076,7 @@ pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
     };
     Ok(Receipt {
         status: meta.status,
+        request_id: meta.request_id,
         commit_seq: meta.commit,
         dataset_id: meta.dataset_id,
         committed: parsed
@@ -1159,6 +1185,39 @@ mod tests {
             .unwrap();
         assert_eq!(unchanged.commit_seq, Some(7));
         assert_eq!(unchanged.commit.unwrap().seq, 7);
+    }
+
+    #[tokio::test]
+    async fn direct_typed_decode_handles_empty_and_duplicate_fields() {
+        use crate::client::read_typed;
+        let empty: Option<Explanation> = read_typed(upload_preview("  ".into(), "commit"))
+            .await
+            .unwrap();
+        assert!(empty.is_none());
+        for text in [
+            "",
+            "broken",
+            r#"{"algebra":"first","algebra":"second","plan":{}}"#,
+        ] {
+            let mut reply = upload_preview(text.into(), "commit");
+            reply
+                .response
+                .headers_mut()
+                .insert("x-request-id", "explain-test".parse().unwrap());
+            let error = read_typed::<Explanation>(reply).await.unwrap_err();
+            assert!(matches!(error, Error::Parse { .. }));
+            assert_eq!(error.request_id(), Some("explain-test"));
+        }
+        let mut response = upload_preview("malformed".into(), "commit");
+        response
+            .response
+            .headers_mut()
+            .insert("x-request-id", "receipt-test".parse().unwrap());
+        let error = receipt(response).await.unwrap_err();
+        assert_eq!(error.request_id(), Some("receipt-test"));
+        assert!(
+            matches!(error, Error::UnknownReceipt { source: Some(e), .. } if matches!(*e, Error::Parse { .. }))
+        );
     }
 
     #[tokio::test]

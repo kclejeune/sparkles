@@ -11,6 +11,8 @@ import {
   InvalidInputError,
   WriteRejectedError,
   ConflictError,
+  BusyError,
+  SparklesError,
 } from '../dist/index.js';
 
 const jsonHeaders = { 'content-type': 'application/sparql-results+json' };
@@ -880,5 +882,166 @@ test('the transfer idle clock bounds a stalled body independently of the operati
       e instanceof QueryTimeoutError &&
       e.details.phase === 'transfer' &&
       e.details.requestId === 'stalled',
+  );
+});
+
+test('503 diagnostics distinguish cancellation, timeout, explicit busy and budget refusals', async () => {
+  for (const [code, Class] of [
+    ['cancelled', CancelledError],
+    ['timeout', QueryTimeoutError],
+    ['writer-busy', BusyError],
+  ]) {
+    let attempts = 0;
+    const ds = dataset(async () => {
+      attempts++;
+      return Response.json(
+        { code, retryable: false, requestId: 'body-id' },
+        {
+          status: 503,
+          headers: { 'retry-after': '0', 'x-request-id': 'header-id' },
+        },
+      );
+    });
+    await assert.rejects(
+      ds.ask('ASK {}'),
+      (e) =>
+        e instanceof Class &&
+        e.details.code === code &&
+        e.details.requestId === 'body-id' &&
+        !e.details.retryable,
+    );
+    assert.equal(attempts, 1);
+  }
+  const ds = dataset(
+    async () =>
+      new Response(
+        '{"error":"limit","budget":"server-memory","limit":9007199254740993,"requested":18446744073709551615}',
+        {
+          status: 503,
+          headers: { 'content-type': 'application/json', 'x-request-id': 'header-id' },
+        },
+      ),
+    { maxRetries: 0 },
+  );
+  await assert.rejects(
+    ds.ask('ASK {}'),
+    (e) =>
+      e instanceof BudgetExceededError &&
+      e.details.requestId === 'header-id' &&
+      e.details.limit === '9007199254740993' &&
+      e.details.requested === '18446744073709551615',
+  );
+});
+
+test(
+  'a diagnostic larger than 64 KiB is cancelled without trusting its JSON prefix',
+  { timeout: 1500 },
+  async () => {
+    const source = stream('{"requestId":"wrong"}' + ' '.repeat(65537), { chunk: 8192, hang: true });
+    const ds = dataset(
+      async () =>
+        new Response(source.body, {
+          status: 400,
+          headers: { 'x-request-id': 'header-id' },
+        }),
+    );
+    await assert.rejects(
+      ds.ask('ASK {}'),
+      (e) =>
+        e instanceof InvalidInputError &&
+        e.details.truncated &&
+        e.details.requestId === 'header-id',
+    );
+    assert.equal(source.cancels, 1);
+  },
+);
+
+test('empty write successes and unverifiable receipts stay distinct and never replay', async () => {
+  let requests = 0;
+  const ds = dataset(
+    async () =>
+      new Response(requests++ ? '{' : '  ', {
+        headers: { 'content-type': 'application/json', 'x-request-id': 'write-id' },
+      }),
+  );
+  assert.equal((await ds.update('INSERT DATA {}')).countsReported, false);
+  await assert.rejects(
+    ds.update('INSERT DATA {}'),
+    (e) =>
+      e instanceof SparklesError &&
+      e.cause instanceof SyntaxError &&
+      e.details.requestId === 'write-id' &&
+      e.details.writeOutcome === 'unknown' &&
+      !e.details.retryable,
+  );
+  assert.equal(requests, 2);
+});
+
+test('a transfer failure after graph headers preserves its cause and request id', async () => {
+  const failure = new Error('producer failed');
+  const ds = dataset(
+    async () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(failure);
+          },
+        }),
+        { headers: { 'content-type': 'application/n-triples', 'x-request-id': 'graph-id' } },
+      ),
+  );
+  const graph = await ds.construct('CONSTRUCT WHERE {?s ?p ?o}');
+  await assert.rejects(
+    graph.toArray(),
+    (e) => e instanceof SparklesError && e.cause === failure && e.details.requestId === 'graph-id',
+  );
+});
+
+test('typed administrative failures stop at the same byte limit', { timeout: 2000 }, async () => {
+  const source = stream('x'.repeat(65537), { chunk: 8192, hang: true });
+  const client = new SparklesClient('http://example.test', {
+    fetch: async () =>
+      new Response(source.body, {
+        status: 500,
+        headers: { 'x-request-id': 'admin-id' },
+      }),
+  });
+  const { response, error } = await client.api.GET('/$/datasets');
+  assert.equal(response.headers.get('x-request-id'), 'admin-id');
+  assert.deepEqual(error, { truncated: true });
+  assert.equal(source.cancels, 1);
+});
+
+test('Explain identifies malformed success payloads', async () => {
+  const ds = dataset(async () => new Response('{', { headers: { 'x-request-id': 'explain-id' } }));
+  await assert.rejects(
+    ds.explain('ASK {}'),
+    (e) =>
+      e instanceof InvalidInputError &&
+      e.cause instanceof SyntaxError &&
+      e.details.requestId === 'explain-id',
+  );
+});
+
+test('a lost write response preserves its cause and forbids replay', async () => {
+  const cause = new TypeError('disconnected');
+  let calls = 0;
+  const ds = dataset(async () => {
+    calls++;
+    throw cause;
+  });
+  await assert.rejects(
+    ds.update('INSERT DATA {}'),
+    (e) =>
+      e instanceof SparklesError &&
+      e.cause === cause &&
+      e.details.writeOutcome === 'unknown' &&
+      !e.details.retryable,
+  );
+  assert.equal(calls, 1);
+  const invalid = dataset(async () => Response.json({ inserted: true, deleted: 0 }));
+  await assert.rejects(
+    invalid.update('INSERT DATA {}'),
+    (e) => e.details.writeOutcome === 'unknown',
   );
 });

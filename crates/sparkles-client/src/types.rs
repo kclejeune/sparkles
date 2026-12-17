@@ -206,6 +206,7 @@ pub(crate) struct ReceiptBody {
 #[derive(Clone, Debug)]
 pub struct Receipt {
     pub status: u16,
+    pub request_id: Option<String>,
     /// The commit the write produced, or the unchanged head for a write with no net
     /// effect.
     pub commit_seq: Option<u64>,

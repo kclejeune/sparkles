@@ -38,13 +38,16 @@
 //! server refused it before doing any work. Reads, `PUT`, `DELETE` and queries are also
 //! retried after other transport errors and on `502`, `503` and `504`. The wait is the
 //! server's `Retry-After`, else the reset time of an exhausted `RateLimit` field, else
-//! exponential backoff with jitter.
+//! exponential backoff with jitter. A typed cancellation, timeout, refusal marked
+//! non-retryable or an unknown or committed write outcome prevents replay. The
+//! client reads at most 64 KiB of diagnostics and never parses a truncated prefix.
 //!
 //! # Cancellation
 //!
 //! Dropping a future or a result stream closes the connection, and Sparkles then
 //! cancels the query or write. Each options type also takes a deadline and a
-//! [`CancellationToken`].
+//! [`CancellationToken`]. A deadline covers authentication, retries and body
+//! consumption. A separate transfer idle timeout limits each wait for more bytes.
 
 mod admin;
 mod batch;
@@ -75,7 +78,7 @@ pub use endpoint::{
     InferenceProfile, QueryLimits, QueryMethod, QueryOptions, ReadOptions, UpdateOptions,
     WriteOptions,
 };
-pub use error::{Error, Result, StatusError};
+pub use error::{Error, Result, StatusCause, StatusError};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};
 pub use results::{Quads, QueryResults, ResponseMeta, Solutions, Triples};
 pub use retry::{RateLimit, RetryPolicy};

@@ -180,7 +180,13 @@ impl Body {
 
 /// The error of a parser, telling cancellations, deadlines and transport failures apart
 /// from malformed data.
-fn io_or_parse(e: io::Error, format: &str, url: &str, deadline: Option<Duration>) -> Error {
+fn io_or_parse(
+    e: io::Error,
+    format: &str,
+    url: &str,
+    deadline: Option<Duration>,
+    meta: &ResponseMeta,
+) -> Error {
     if e.get_ref().is_some_and(|i| i.is::<CancelledMarker>()) {
         return Error::Cancelled;
     }
@@ -191,8 +197,9 @@ fn io_or_parse(e: io::Error, format: &str, url: &str, deadline: Option<Duration>
         return Error::Deadline(deadline.unwrap_or_default());
     }
     if e.kind() == io::ErrorKind::Other && e.get_ref().is_some_and(|i| i.is::<reqwest::Error>()) {
-        return Error::Io {
-            path: url.to_string(),
+        return Error::Stream {
+            url: url.to_string(),
+            request_id: meta.request_id.clone(),
             source: e,
         };
     }
@@ -204,16 +211,23 @@ fn results_error(
     f: QueryResultsFormat,
     url: &str,
     d: Option<Duration>,
+    meta: &ResponseMeta,
 ) -> Error {
     match e {
-        sparesults::QueryResultsParseError::Io(io) => io_or_parse(io, f.name(), url, d),
+        sparesults::QueryResultsParseError::Io(io) => io_or_parse(io, f.name(), url, d, meta),
         e => Error::parse(f.name(), e),
     }
 }
 
-fn rdf_error(e: oxrdfio::RdfParseError, f: RdfFormat, url: &str, d: Option<Duration>) -> Error {
+fn rdf_error(
+    e: oxrdfio::RdfParseError,
+    f: RdfFormat,
+    url: &str,
+    d: Option<Duration>,
+    meta: &ResponseMeta,
+) -> Error {
     match e {
-        oxrdfio::RdfParseError::Io(io) => io_or_parse(io, f.name(), url, d),
+        oxrdfio::RdfParseError::Io(io) => io_or_parse(io, f.name(), url, d, meta),
         e => Error::parse(f.name(), e),
     }
 }
@@ -305,7 +319,7 @@ impl QueryResults {
                 match QueryResultsParser::from_format(f)
                     .for_tokio_async_reader(reader)
                     .await
-                    .map_err(|e| results_error(e, f, &url, deadline))?
+                    .map_err(|e| results_error(e, f, &url, deadline, &meta))?
                 {
                     TokioAsyncReaderQueryResultsParserOutput::Boolean(b) => {
                         Ok(QueryResults::Boolean(b, meta))
@@ -349,7 +363,7 @@ impl Solutions {
     /// The next solution, or `None` at the end.
     pub async fn next(&mut self) -> Option<Result<QuerySolution>> {
         let r = self.parser.next().await?;
-        Some(r.map_err(|e| results_error(e, self.format, &self.url, self.deadline)))
+        Some(r.map_err(|e| results_error(e, self.format, &self.url, self.deadline, &self.meta)))
     }
 
     /// The remaining solutions.
@@ -445,7 +459,7 @@ impl Quads {
     /// The next quad, or `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Quad>> {
         let r = self.parser.as_mut()?.next().await?;
-        Some(r.map_err(|e| rdf_error(e, self.format, &self.url, self.deadline)))
+        Some(r.map_err(|e| rdf_error(e, self.format, &self.url, self.deadline, &self.meta)))
     }
 
     /// The remaining quads.

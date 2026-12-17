@@ -40,7 +40,7 @@ async fn cutting_server(
                     .push(String::from_utf8_lossy(&request).into_owned());
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
-                     transfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                     x-request-id: cut-off\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -70,7 +70,8 @@ async fn a_cut_off_graph_answer_is_an_error() {
     while let Some(t) = triples.next().await {
         match t {
             Ok(_) => read += 1,
-            Err(_) => {
+            Err(e) => {
+                assert_eq!(e.request_id(), Some("cut-off"));
                 failed = true;
                 break;
             }
@@ -96,11 +97,15 @@ async fn a_cut_off_select_answer_is_an_error() {
         .aggregate_errors(sparkles_client::AggregateErrors::Spec);
     let result = ds.query_with("SELECT ?s WHERE {?s ?p ?o}", &opts).await;
     let failed = match result.and_then(|r| r.into_solutions()) {
-        Err(_) => true,
+        Err(e) => {
+            assert_eq!(e.request_id(), Some("cut-off"));
+            true
+        }
         Ok(mut solutions) => {
             let mut failed = false;
             while let Some(s) = solutions.next().await {
-                if s.is_err() {
+                if let Err(e) = s {
+                    assert_eq!(e.request_id(), Some("cut-off"));
                     failed = true;
                     break;
                 }

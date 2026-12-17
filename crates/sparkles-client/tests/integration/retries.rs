@@ -60,6 +60,36 @@ async fn handle(State(m): State<Mock>, Path(case): Path<String>, headers: Header
         // an exhausted RateLimit field without Retry-After
         "ratelimit" if n == 1 => reply(429, &[("ratelimit", "\"query\";r=0;t=1")], ""),
         "ratelimit" => ok_json(ASK_TRUE),
+        "cancelled" | "timeout" | "busy-typed" | "budget" | "indeterminate" => {
+            let body = match case.as_str() {
+                "indeterminate" => r#"{"writeOutcome":"unknown","retryable":true}"#,
+                "busy-typed" => r#"{"code":"writer-busy","retryable":false}"#,
+                "budget" => {
+                    r#"{"budget":"memory","limit":9007199254740993,"requested":18446744073709551615,"retryable":false}"#
+                }
+                "timeout" => r#"{"code":"timeout"}"#,
+                _ => r#"{"code":"cancelled"}"#,
+            };
+            reply(
+                503,
+                &[
+                    ("content-type", "application/json"),
+                    ("x-request-id", "test-id"),
+                    ("retry-after", "0"),
+                ],
+                body,
+            )
+        }
+        "huge" => {
+            let data = bytes::Bytes::from(vec![b'x'; 65_537]);
+            let body = futures_util::stream::once(async move { Ok::<_, std::io::Error>(data) })
+                .chain(futures_util::stream::pending());
+            reply(
+                400,
+                &[("x-request-id", "fallback")],
+                Body::from_stream(body),
+            )
+        }
         "bad-gateway" => reply(502, &[], "upstream down"),
         "busy" => reply(503, &[], "{\"error\":\"wal failed\"}"),
         "busy-retry" if n == 1 => reply(503, &[("retry-after", "0")], ""),
@@ -188,6 +218,17 @@ async fn retries_waits_and_cancellation() {
     assert_eq!(e.status(), Some(503));
     assert!(e.to_string().contains("wal failed"), "{e}");
     assert_eq!(mock.hits("busy"), 1);
+
+    let Error::Status(status) = ep("indeterminate")
+        .update("INSERT DATA {}")
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected the refusal");
+    };
+    assert_eq!(status.write_outcome.as_deref(), Some("unknown"));
+    assert!(!status.retryable);
+    assert_eq!(mock.hits("indeterminate"), 1);
 
     // 503 with Retry-After: refused before any work, so a write is retried
     let r = ep("busy-retry").update("INSERT DATA {}").await.unwrap();
@@ -401,4 +442,54 @@ async fn response_idle_limit_is_separate_from_the_overall_deadline() {
         .unwrap();
     assert!(stream.next().await.unwrap().is_ok());
     assert!(matches!(stream.next().await, Some(Err(Error::TransferIdle(d))) if d == idle));
+}
+
+#[tokio::test]
+async fn typed_diagnostics_veto_replay_and_preserve_budget_precision() {
+    use sparkles_client::StatusCause;
+    let (base, mock) = start().await;
+    let client = Client::new(&base).unwrap();
+    for (case, expected) in [
+        ("cancelled", StatusCause::Cancelled),
+        ("busy-typed", StatusCause::Busy),
+        ("timeout", StatusCause::Timeout),
+        (
+            "budget",
+            StatusCause::Budget {
+                kind: "memory".into(),
+                limit: 9_007_199_254_740_993,
+                requested: u64::MAX,
+            },
+        ),
+    ] {
+        let failure = client
+            .endpoint(format!("{base}/{case}"))
+            .unwrap()
+            .ask("ASK {}")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.request_id(), Some("test-id"));
+        let Error::Status(status) = failure else {
+            panic!("expected a status")
+        };
+        assert_eq!(status.cause, expected);
+        assert!(!status.retryable);
+        assert_eq!(mock.hits(case), 1);
+    }
+    let failure = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .endpoint(format!("{base}/huge"))
+            .unwrap()
+            .ask("ASK {}"),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(failure.request_id(), Some("fallback"));
+    let Error::Status(status) = failure else {
+        panic!("expected a status")
+    };
+    assert!(status.truncated && status.body.is_null());
+    assert!(status.message.len() <= 500);
 }

@@ -34,6 +34,7 @@ class SparklesError(Exception):
     """The root of the engine's exceptions."""
 
     code: str | None
+    retryable: bool = False
 
     def __init__(self, *args: object) -> None:
         super().__init__(*args)

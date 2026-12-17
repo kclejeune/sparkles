@@ -9,6 +9,8 @@ import {
   NotFoundError,
   PermissionDeniedError,
   ConflictError,
+  BusyError,
+  CancelledError,
   BudgetExceededError,
   SparqlSyntaxError,
   RdfSyntaxError,
@@ -86,14 +88,60 @@ export interface ClientOptions {
   /** Maximum milliseconds waiting for each response chunk, separate from the operation timeout. */
   transferIdleTimeout?: number;
 }
-async function error(response: Response): Promise<Error> {
-  let body: Record<string, any> = {};
+// Stop reading at the byte boundary even when the server never closes the body.
+// A prefix is never a trusted error document, even if it happens to be valid JSON.
+async function diagnosticText(response: Response): Promise<string | undefined> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let remaining = 64 * 1024;
+  let text = '';
   try {
-    const json: unknown = await response.json();
-    if (json && typeof json === 'object' && !Array.isArray(json)) body = json;
-  } catch {
-    /* Empty or non-JSON error body. */
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > remaining) {
+        void reader.cancel().catch(() => {});
+        return undefined;
+      }
+      remaining -= value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } catch (cause) {
+    if (cause instanceof SparklesError) throw cause;
+    void reader.cancel().catch(() => {});
+    return undefined;
+  } finally {
+    reader.releaseLock();
   }
+}
+
+async function diagnostic(response: Response): Promise<Record<string, unknown>> {
+  const text = await diagnosticText(response);
+  if (text === undefined) return { truncated: true };
+  try {
+    const body: unknown = JSON.parse(text, (key, value, context?: { source?: string }) => {
+      // Preserve the original integer spelling before a large u64 loses bits in Number.
+      if (
+        (key === 'limit' || key === 'requested') &&
+        typeof value === 'number' &&
+        !Number.isSafeInteger(value)
+      )
+        return context?.source;
+      return value;
+    });
+    if (body && typeof body === 'object' && !Array.isArray(body))
+      return body as Record<string, unknown>;
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+async function error(response: Response, safe: boolean): Promise<SparklesError> {
+  const body = await diagnostic(response);
+  const code = typeof body.code === 'string' ? body.code : undefined;
   const message =
     typeof body.detail === 'string'
       ? body.detail
@@ -103,28 +151,91 @@ async function error(response: Response): Promise<Error> {
   const details = {
     ...body,
     status: response.status,
-    requestId: body.requestId ?? response.headers.get('x-request-id'),
+    requestId:
+      typeof body.requestId === 'string' ? body.requestId : response.headers.get('x-request-id'),
+    retryable:
+      safe &&
+      body.retryable !== false &&
+      code !== 'cancelled' &&
+      code !== 'timeout' &&
+      code !== 'query-timeout' &&
+      body.writeOutcome !== 'unknown' &&
+      body.writeOutcome !== 'committed' &&
+      [429, 502, 503, 504].includes(response.status),
   };
-  const classes: Record<number, new (message: string, details?: Record<string, unknown>) => Error> =
-    {
-      401: PermissionDeniedError,
-      403: PermissionDeniedError,
-      404: NotFoundError,
-      409: ConflictError,
-      412: ConflictError,
-      422: WriteRejectedError,
-      408: QueryTimeoutError,
-      504: QueryTimeoutError,
-      507: BudgetExceededError,
-    };
+  if (code === 'cancelled') return new CancelledError(message, details);
+  if (code === 'timeout' || code === 'query-timeout')
+    return new QueryTimeoutError(message, details);
+  if (code === 'writer-busy' || code === 'busy') return new BusyError(message, details);
+  if (code === 'budget-exceeded' || code === 'reasoning-budget' || typeof body.budget === 'string')
+    return new BudgetExceededError(message, details);
+  const classes: Record<
+    number,
+    new (message: string, details?: Record<string, unknown>) => SparklesError
+  > = {
+    401: PermissionDeniedError,
+    403: PermissionDeniedError,
+    404: NotFoundError,
+    409: ConflictError,
+    412: ConflictError,
+    422: WriteRejectedError,
+    408: QueryTimeoutError,
+    504: QueryTimeoutError,
+    507: BudgetExceededError,
+  };
   if (response.status === 400)
     return body.line !== undefined
       ? new SparqlSyntaxError(message, details)
       : new InvalidInputError(message, details);
   return classes[response.status]
     ? new classes[response.status](message, details)
-    : new SparklesError(message, body.code ?? 'ERR_SPARKLES_HTTP', details);
+    : new SparklesError(message, code ?? 'ERR_SPARKLES_HTTP', details);
 }
+async function writeResult(response: Response): Promise<UpdateResult> {
+  const requestId = response.headers.get('x-request-id');
+  try {
+    const text = await response.text();
+    if (!text.trim())
+      return { inserted: 0n, deleted: 0n, countsReported: false, ...(requestId && { requestId }) };
+    const body = JSON.parse(text);
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      throw new TypeError('Expected a write response object');
+    for (const key of ['inserted', 'deleted']) {
+      if (
+        key in body &&
+        typeof body[key] !== 'number' &&
+        !(typeof body[key] === 'string' && /^\d+$/.test(body[key]))
+      )
+        throw new TypeError('Malformed write count');
+    }
+    const receipt = receiptOf(body);
+    if (
+      ('receipt' in body || 'commit' in body || 'committed' in body) &&
+      (!receipt || receipt.commit.seq === undefined || typeof receipt.committed !== 'boolean')
+    )
+      throw new TypeError('Malformed receipt');
+    return {
+      ...body,
+      ...(requestId && { requestId }),
+      inserted: BigInt(unsigned(body.inserted ?? receipt?.commit.inserted ?? 0, 'Remote inserted')),
+      deleted: BigInt(unsigned(body.deleted ?? receipt?.commit.deleted ?? 0, 'Remote deleted')),
+      receipt,
+    };
+  } catch (cause) {
+    if (cause instanceof SparklesError) {
+      cause.details = { ...cause.details, requestId, writeOutcome: 'unknown', retryable: false };
+      throw cause;
+    }
+    const failure = new SparklesError('Cannot verify write receipt', 'ERR_SPARKLES_RECEIPT', {
+      requestId,
+      writeOutcome: 'unknown',
+      retryable: false,
+    });
+    failure.cause = cause;
+    throw failure;
+  }
+}
+
 function auth(options: ClientOptions): Headers {
   const headers = new Headers();
   if (options.token) headers.set('authorization', 'Bearer ' + options.token);
@@ -319,7 +430,11 @@ function writeHeaders(options: UpdateOptions, sparkles: boolean): Headers {
 
 export class SparklesClient {
   readonly api;
-  private transport: typeof fetch;
+  private transport: (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    write?: boolean,
+  ) => Promise<Response>;
   readonly baseUrl: string;
   /** The origins that receive the configured credentials: the server's and the endpoint URLs'. */
   private trusted = new Set<string>();
@@ -353,7 +468,7 @@ export class SparklesClient {
     this.baseUrl = base.href.replace(/\/$/, '');
     this.trusted.add(base.origin);
     const fetcher = options.fetch ?? globalThis.fetch;
-    this.transport = async (input, init) => {
+    this.transport = async (input, init, write = false) => {
       const requestInit: (RequestInit & { duplex?: 'half' }) | undefined =
         init?.body instanceof ReadableStream ? { ...init, duplex: 'half' } : init;
       const request = new Request(input, requestInit);
@@ -389,13 +504,44 @@ export class SparklesClient {
         }
         if (token) headers.set('X-Sparkles-CSRF', token);
       }
-      return fetchControlled(
-        fetcher,
-        new Request(request, { headers, credentials: options.credentials ?? request.credentials }),
-        options.transferIdleTimeout,
-      );
+      const outgoing = new Request(request, {
+        headers,
+        credentials: options.credentials ?? request.credentials,
+      });
+      try {
+        return await fetchControlled(fetcher, outgoing, options.transferIdleTimeout);
+      } catch (cause) {
+        // A lost write response cannot establish whether the server committed.
+        if (!write) throw cause;
+        const failure =
+          cause instanceof SparklesError
+            ? cause
+            : new SparklesError(
+                cause instanceof Error ? cause.message : 'Write response lost',
+                'ERR_SPARKLES_TRANSFER',
+              );
+        if (failure !== cause) failure.cause = cause;
+        failure.details = { ...failure.details, writeOutcome: 'unknown', retryable: false };
+        throw failure;
+      }
     };
-    this.api = createOpenApiClient<paths>({ baseUrl: this.baseUrl, fetch: this.transport });
+    this.api = createOpenApiClient<paths>({
+      baseUrl: this.baseUrl,
+      fetch: async (request) => {
+        const response = await this.transport(request);
+        if (response.ok || !response.body) return response;
+        // openapi-fetch otherwise buffers the entire error with response.text().
+        const text = await diagnosticText(response);
+        const headers = new Headers(response.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        return new Response(text ?? '{"truncated":true}', {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      },
+    });
   }
   dataset(name: string, branch?: string): RemoteDataset {
     if (!name || /[\u0000-\u001f]/.test(name))
@@ -432,7 +578,9 @@ export class SparklesClient {
     const retries = safe ? (this.options.maxRetries ?? 3) : 0;
     for (let attempt = 0; ; attempt++) {
       checkSignal(init.signal);
-      const response = await this.transport(url, init);
+      const write =
+        !safe && !acceptError && ['POST', 'PUT', 'DELETE'].includes(init.method ?? 'GET');
+      const response = await this.transport(url, init, write);
       if (safe && [429, 502, 503, 504].includes(response.status) && attempt < retries) {
         const after = response.headers.get('retry-after');
         const wait = after
@@ -441,16 +589,24 @@ export class SparklesClient {
             : Math.max(0, Date.parse(after) - Date.now())
           : Math.random() * (250 * 2 ** attempt);
         if (!Number.isFinite(wait) || wait > 60_000) {
-          const failure = await error(response);
+          const failure = await error(response, safe);
           checkSignal(init.signal);
           throw failure;
         }
-        void response.body?.cancel().catch(() => {});
+        if (
+          response.headers.get('content-type')?.split(';')[0].trim().toLowerCase().endsWith('json')
+        ) {
+          const failure = await error(response, safe);
+          checkSignal(init.signal);
+          if (!failure.details.retryable) throw failure;
+        } else {
+          void response.body?.cancel().catch(() => {});
+        }
         await delay(wait, init.signal);
         continue;
       }
       if (!response.ok && response.status !== 304 && !acceptError?.(response)) {
-        const failure = await error(response);
+        const failure = await error(response, safe);
         checkSignal(init.signal);
         throw failure;
       }
@@ -592,14 +748,23 @@ export class RemoteDataset implements SparqlDataset {
       },
       true,
     );
-    const result = await response.json();
+    const result = await response.json().catch((cause) => {
+      if (!(cause instanceof SyntaxError)) throw cause;
+      const failure = new InvalidInputError('Malformed Explain response', {
+        requestId: response.headers.get('x-request-id'),
+      });
+      failure.cause = cause;
+      throw failure;
+    });
     if (
       typeof result?.algebra !== 'string' ||
       !result.plan ||
       typeof result.plan !== 'object' ||
       Array.isArray(result.plan)
     )
-      throw new InvalidInputError('Malformed Explain response');
+      throw new InvalidInputError('Malformed Explain response', {
+        requestId: response.headers.get('x-request-id'),
+      });
     return result;
   }
   async query(text: string, options: QueryOptions = {}): Promise<QueryResult> {
@@ -760,15 +925,7 @@ export class RemoteDataset implements SparqlDataset {
         { ...e.details, statements, requestBytes },
       );
     }
-    if (response.status === 204) return { inserted: 0n, deleted: 0n, countsReported: false };
-    const body = (await response.json()) as any;
-    const receipt = receiptOf(body);
-    return {
-      ...body,
-      inserted: BigInt(unsigned(body.inserted ?? receipt?.commit.inserted ?? 0, 'Remote inserted')),
-      deleted: BigInt(unsigned(body.deleted ?? receipt?.commit.deleted ?? 0, 'Remote deleted')),
-      receipt,
-    };
+    return writeResult(response);
   }
   /** Evaluate a Sparkles update and report its effects without committing. */
   async previewUpdate(text: string, options: UpdatePreviewOptions = {}): Promise<UpdatePreview> {
@@ -925,7 +1082,7 @@ export class RemoteDataset implements SparqlDataset {
       method === 'GET',
     );
     if (method === 'GET') return response;
-    return response.status === 204 ? undefined : receiptOf(await response.json());
+    return (await writeResult(response)).receipt;
   }
   async commits(
     options: {

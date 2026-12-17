@@ -16,6 +16,14 @@ pub enum Error {
         #[source]
         source: reqwest::Error,
     },
+    /// The transport failed after a streaming response had started.
+    #[error("response stream from {url} failed: {source}")]
+    Stream {
+        url: String,
+        request_id: Option<String>,
+        #[source]
+        source: std::io::Error,
+    },
     /// The call's deadline passed.
     #[error("the call did not finish within {0:?}")]
     Deadline(Duration),
@@ -25,9 +33,22 @@ pub enum Error {
     /// The call's cancellation token was cancelled.
     #[error("the call was cancelled")]
     Cancelled,
+    /// A successful write was acknowledged but its receipt could not be verified.
+    #[error("receipt unknown for {target} ({reason}). Check the server before retrying")]
+    UnknownReceipt {
+        target: String,
+        reason: String,
+        request_id: Option<String>,
+        #[source]
+        source: Option<Box<Error>>,
+    },
     /// The response body is not valid in the format it claims.
     #[error("malformed {format} response: {message}")]
-    Parse { format: String, message: String },
+    Parse {
+        format: String,
+        message: String,
+        request_id: Option<String>,
+    },
     /// The response has a media type the client cannot read.
     #[error("unsupported response media type '{0}'")]
     MediaType(String),
@@ -68,6 +89,17 @@ impl Error {
         }
     }
 
+    /// The request identifier, if a response supplied one.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Status(s) => s.request_id.as_deref(),
+            Self::Parse { request_id, .. }
+            | Self::UnknownReceipt { request_id, .. }
+            | Self::Stream { request_id, .. } => request_id.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn config(msg: impl Into<String>) -> Error {
         Error::Config(msg.into())
     }
@@ -76,8 +108,23 @@ impl Error {
         Error::Parse {
             format: format.to_string(),
             message: e.to_string(),
+            request_id: None,
         }
     }
+}
+
+/// Structured reasons for a refused request. Unrecognized codes remain in the status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusCause {
+    Busy,
+    Timeout,
+    Cancelled,
+    Budget {
+        kind: String,
+        limit: u64,
+        requested: u64,
+    },
+    Other,
 }
 
 /// A non-2xx response, with the members of the server's error body
@@ -85,6 +132,13 @@ impl Error {
 #[derive(Debug, Clone)]
 pub struct StatusError {
     pub status: u16,
+    pub cause: StatusCause,
+    /// Whether the refusal permits replay of this request under the HTTP policy.
+    pub retryable: bool,
+    /// The write outcome, when the server supplied one.
+    pub write_outcome: Option<String>,
+    /// The diagnostic exceeded the byte limit or ended prematurely.
+    pub truncated: bool,
     /// The method and URL of the request.
     pub method: String,
     pub url: String,

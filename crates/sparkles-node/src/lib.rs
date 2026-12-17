@@ -45,9 +45,8 @@ fn err(e: EngineError) -> napi::Error {
         EngineError::Unsupported(_) => "UnsupportedError",
         EngineError::Timeout => "QueryTimeoutError",
         EngineError::Cancelled => "CancelledError",
-        EngineError::Conflict(_) | EngineError::WriterBusy | EngineError::PreconditionFailed(_) => {
-            "ConflictError"
-        }
+        EngineError::WriterBusy => "BusyError",
+        EngineError::Conflict(_) | EngineError::PreconditionFailed(_) => "ConflictError",
         EngineError::NotFound(_) | EngineError::HistoryGone(_) => "NotFoundError",
         EngineError::NotPermitted(_) => "PermissionDeniedError",
         EngineError::BudgetExceeded(_) => "BudgetExceededError",
@@ -102,10 +101,11 @@ fn err(e: EngineError) -> napi::Error {
         }
         _ => "StorageError",
     };
-    let details = match &e {
+    let mut details = match &e {
         EngineError::Rejected(r) => json!({ "validation": r.summary, "head": r.head.to_string() }),
         EngineError::BudgetExceeded(b) => json!({
-            "budget": format!("{:?}", b.kind),
+            "budget": b.kind.as_str(),
+            "retryable": b.kind == sparkles::BudgetKind::ServerMemory && b.requested <= b.limit,
             "limit": b.limit.to_string(),
             "requested": b.requested.to_string(),
         }),
@@ -131,6 +131,12 @@ fn err(e: EngineError) -> napi::Error {
         }),
         _ => json!({}),
     };
+    if let Some(fields) = details.as_object_mut() {
+        fields.entry("code").or_insert_with(|| json!(e.code()));
+        fields
+            .entry("retryable")
+            .or_insert_with(|| json!(matches!(e, EngineError::WriterBusy)));
+    }
     coded(kind, &e.to_string(), details)
 }
 /// A JavaScript error of `kind`, which `nativeError` turns into its class.
@@ -2311,6 +2317,21 @@ impl NativeTransaction {
 #[cfg(test)]
 mod history_error_tests {
     use super::*;
+
+    #[test]
+    fn busy_timeout_and_cancellation_are_distinct() {
+        for (cause, class, retryable) in [
+            (EngineError::WriterBusy, "BusyError", true),
+            (EngineError::Timeout, "QueryTimeoutError", false),
+            (EngineError::Cancelled, "CancelledError", false),
+        ] {
+            let code = cause.code().to_owned();
+            let wire: Value = serde_json::from_str(&err(cause).reason).unwrap();
+            assert_eq!(wire["kind"], class);
+            assert_eq!(wire["details"]["code"], code);
+            assert_eq!(wire["details"]["retryable"], retryable);
+        }
+    }
 
     #[test]
     fn gone_history_keeps_node_classification_with_known_or_unresolved_sequence() {

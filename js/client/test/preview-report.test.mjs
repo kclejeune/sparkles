@@ -225,7 +225,16 @@ test('preview decoder accepts large quota bytes in successful and refused report
     assert.equal(result.outcome, outcome);
     assert.equal(result.head, 7n);
     assert.equal(result.commit.seq, 8n);
-    // The public quota fields are numbers and can be rounded by JSON parsing.
+    assert.deepEqual(result.quotaBytes.storage, {
+      limit: BigInt(quota),
+      used: BigInt(quota),
+      projected: BigInt(quota),
+    });
+    if (refused) {
+      assert.equal(result.quotaBytes.limit, BigInt(quota));
+      assert.equal(result.quotaBytes.requested, BigInt(quota));
+    }
+    // Existing number fields keep their types.
     assert.equal(result.storage.limit, Number(quota));
     assert.equal(result.storage.used, Number(quota));
     assert.equal(result.storage.projected, Number(quota));
@@ -234,4 +243,13 @@ test('preview decoder accepts large quota bytes in successful and refused report
       assert.equal(result.requested, Number(quota));
     }
   }
+});
+
+test('preview bytes reject a value just above u64 even if Number rounds it down', async () => {
+  const reply = response({ storage: { status: 'fits', limit: 'QUOTA' } });
+  const body = (await reply.text()).replace('"QUOTA"', '18446744073709551616');
+  await assert.rejects(
+    readUpdatePreview(new Response(body, { headers: reply.headers })),
+    RdfSyntaxError,
+  );
 });

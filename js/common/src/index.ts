@@ -73,6 +73,13 @@ export class ConflictError extends SparklesError {
     super(m, 'ERR_SPARKLES_CONFLICT', d);
   }
 }
+/** A writer or admission slot was unavailable. */
+export class BusyError extends ConflictError {
+  constructor(m: string, d = {}) {
+    super(m, d);
+    this.code = 'ERR_SPARKLES_BUSY';
+  }
+}
 export class NotFoundError extends SparklesError {
   constructor(m: string, d = {}) {
     super(m, 'ERR_SPARKLES_NOT_FOUND', d);
@@ -111,6 +118,7 @@ const errorClasses: Record<string, new (m: string, d?: Record<string, unknown>) 
     StorageError,
     DatasetLockedError,
     ConflictError,
+    BusyError,
     NotFoundError,
     PermissionDeniedError,
     ServiceError,
@@ -744,6 +752,9 @@ export interface CommitReceipt {
   validation?: unknown;
 }
 export interface UpdateResult {
+  requestId?: string;
+  /** False when a successful reply supplied no counts. */
+  countsReported?: boolean;
   inserted: bigint;
   deleted: bigint;
   receipt?: CommitReceipt;

@@ -1,4 +1,9 @@
-import { CancelledError, InvalidInputError, QueryTimeoutError } from '@sparkles-rdf/common';
+import {
+  CancelledError,
+  InvalidInputError,
+  QueryTimeoutError,
+  SparklesError,
+} from '@sparkles-rdf/common';
 import type { OperationOptions } from '@sparkles-rdf/common';
 
 export function abortError(signal: AbortSignal): Error {
@@ -132,7 +137,15 @@ function controlledResponse(response: Response, signal: AbortSignal, idle?: numb
           if (!ended) {
             finish();
             source.releaseLock();
-            c.error(e);
+            if (e instanceof SparklesError) {
+              c.error(e);
+            } else {
+              const error = new SparklesError('Response transfer failed', 'ERR_SPARKLES_TRANSFER', {
+                requestId: response.headers.get('x-request-id'),
+              });
+              error.cause = e;
+              c.error(error);
+            }
           }
         } finally {
           clearTimeout(timer);

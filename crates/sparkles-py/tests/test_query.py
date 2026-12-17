@@ -140,8 +140,11 @@ def test_timeout_and_budget_classes() -> None:
     query = "SELECT (COUNT(*) AS ?n) WHERE { ?a ?p ?x . ?b ?p ?y . ?c ?p ?z FILTER(?x + ?y + ?z < 0) }"
     with pytest.raises(sparkles.QueryTimeoutError):
         list(ds.query(query, timeout=0.05, max_rows=10**15))
-    with pytest.raises(BudgetExceededError, match="exceeds the limit of 200000000"):
+    with pytest.raises(BudgetExceededError, match="exceeds the limit of 200000000") as failure:
         list(ds.query(query))
+    assert failure.value.limit == 200_000_000
+    assert failure.value.requested > failure.value.limit
+    assert not failure.value.retryable
 
 
 @pytest.mark.parametrize("seconds", [-1.0, float("nan"), float("inf"), 1e300])

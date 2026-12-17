@@ -3,7 +3,7 @@
 
 use crate::body::{RdfBody, Source, UploadPart};
 use crate::credentials::{self, Credentials};
-use crate::error::{Error, Result, StatusError};
+use crate::error::{Error, Result, StatusCause, StatusError};
 use crate::retry::{self, RetryPolicy};
 use crate::routes::Op;
 use bytes::Bytes;
@@ -621,17 +621,23 @@ impl Client {
                         auth = self.auth_header(true).await?;
                         continue;
                     }
-                    let headers = resp.headers().clone();
-                    if attempt >= max || !retry::retryable_status(status, &headers, r.safe) {
-                        return Err(status_error(&r.method, resp).await);
-                    }
-                    match retry::server_delay(&headers) {
-                        Some(d) if d > policy.max_retry_after => {
-                            return Err(status_error(&r.method, resp).await);
+                    let delay = retry::server_delay(resp.headers());
+                    let retry = attempt < max
+                        && retry::retryable_status(status, resp.headers(), r.safe)
+                        && delay.is_none_or(|d| d <= policy.max_retry_after);
+                    // A JSON refusal may veto replay. Drop other retry responses
+                    // without waiting for an upstream proxy to finish its body.
+                    if !retry
+                        || crate::results::ResponseMeta::of(&resp)
+                            .content_type
+                            .is_some_and(|ct| ct.ends_with("json"))
+                    {
+                        let failure = status_error(r, resp, deadline).await?;
+                        if !retry || !failure.retryable {
+                            return Err(Error::Status(failure));
                         }
-                        Some(d) => d,
-                        None => policy.backoff(attempt),
                     }
+                    delay.unwrap_or_else(|| policy.backoff(attempt))
                 }
                 Err(e) => {
                     if e.is_timeout() {
@@ -696,21 +702,24 @@ impl Client {
 
 /// The JSON body of a response, `Null` when empty.
 pub(crate) async fn read_json(resp: Resp) -> Result<serde_json::Value> {
-    let url = resp.response.url().to_string();
-    let bytes = read_bytes(resp).await.map_err(|e| match e {
-        Error::Transport { source, .. } => Error::Transport { url, source },
-        e => e,
-    })?;
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(serde_json::Value::Null);
-    }
-    serde_json::from_slice(&bytes).map_err(|e| Error::parse("JSON", e))
+    read_typed(resp).await
 }
 
-/// A typed JSON body.
+/// Decode directly from the wire. An empty success has JSON null semantics, so a
+/// required response model still fails and an optional one can represent absence.
 pub(crate) async fn read_typed<T: serde::de::DeserializeOwned>(resp: Resp) -> Result<T> {
-    let v = read_json(resp).await?;
-    serde_json::from_value(v).map_err(|e| Error::parse("JSON", e))
+    let request_id = resp.response.headers().get("x-request-id").cloned();
+    let bytes = read_bytes(resp).await?;
+    let json: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) {
+        b"null"
+    } else {
+        &bytes
+    };
+    serde_json::from_slice(json).map_err(|e| Error::Parse {
+        format: "JSON".into(),
+        message: e.to_string(),
+        request_id: request_id.and_then(|v| v.to_str().ok().map(str::to_owned)),
+    })
 }
 
 /// The whole body, under the call's cancellation token.
@@ -752,18 +761,75 @@ pub(crate) async fn read_bytes(resp: Resp) -> Result<Bytes> {
 }
 
 /// The error of a non-2xx response, with the server's JSON error body when it has one.
-pub(crate) async fn status_error(method: &Method, resp: reqwest::Response) -> Error {
-    let status = resp.status().as_u16();
+async fn status_error(
+    r: &Req,
+    mut resp: reqwest::Response,
+    deadline: Option<Duration>,
+) -> Result<Box<StatusError>> {
+    const MAX_DIAGNOSTIC: usize = 64 * 1024;
+    let status = resp.status();
     let url = resp.url().to_string();
     let headers = resp.headers().clone();
-    let text = resp.text().await.unwrap_or_default();
-    let body: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let mut bytes = Vec::new();
+    let truncated = loop {
+        let chunk = match r.call.idle {
+            Some(idle) => tokio::time::timeout(idle, resp.chunk())
+                .await
+                .map_err(|_| Error::TransferIdle(idle))?,
+            None => resp.chunk().await,
+        };
+        match chunk {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_DIAGNOSTIC - bytes.len();
+                bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                if chunk.len() > remaining {
+                    break true;
+                }
+            }
+            Ok(None) => break false,
+            Err(e) if e.is_timeout() => return Err(Error::Deadline(deadline.unwrap_or_default())),
+            Err(_) => break true,
+        }
+    };
+    let body: serde_json::Value = if truncated {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    };
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    let n = |k: &str| body.get(k).and_then(serde_json::Value::as_u64);
+    let n = |k: &str| {
+        body.get(k)
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+    };
+    let code = s("code");
+    let cause = match code.as_deref() {
+        Some("cancelled") => StatusCause::Cancelled,
+        Some("timeout" | "query-timeout") => StatusCause::Timeout,
+        Some("writer-busy" | "busy") => StatusCause::Busy,
+        _ if status == StatusCode::REQUEST_TIMEOUT => StatusCause::Timeout,
+        _ => match (s("budget"), n("limit"), n("requested")) {
+            (Some(kind), Some(limit), Some(requested)) => StatusCause::Budget {
+                kind,
+                limit,
+                requested,
+            },
+            _ => StatusCause::Other,
+        },
+    };
+    let write_outcome = s("writeOutcome");
+    let retryable = retry::retryable_status(status, &headers, r.safe)
+        && !matches!(cause, StatusCause::Cancelled | StatusCause::Timeout)
+        && body["retryable"] != false
+        && !matches!(write_outcome.as_deref(), Some("committed" | "unknown"));
+    let status = status.as_u16();
     let message = s("error")
         .or_else(|| s("error_description"))
         .unwrap_or_else(|| {
-            let t: String = text.trim().chars().take(500).collect();
+            let t: String = String::from_utf8_lossy(&bytes)
+                .trim()
+                .chars()
+                .take(500)
+                .collect();
             if t.is_empty() {
                 StatusCode::from_u16(status)
                     .ok()
@@ -774,12 +840,16 @@ pub(crate) async fn status_error(method: &Method, resp: reqwest::Response) -> Er
                 t
             }
         });
-    Error::Status(Box::new(StatusError {
+    Ok(Box::new(StatusError {
         status,
-        method: method.to_string(),
+        cause,
+        retryable,
+        write_outcome,
+        truncated,
+        method: r.method.to_string(),
         url,
         message,
-        code: s("code"),
+        code,
         detail: s("detail"),
         line: n("line"),
         column: n("column"),

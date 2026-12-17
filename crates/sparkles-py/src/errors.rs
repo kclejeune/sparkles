@@ -56,6 +56,7 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
         let _ = err.value(py).setattr("code", code);
         return err;
     }
+    let busy = matches!(e, E::WriterBusy);
     let class = match e {
         E::Io(io) => return PyErr::from(io),
         E::SparqlSyntax(_) => "SparqlSyntaxError",
@@ -67,6 +68,10 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
             let v = err.value(py);
             let _ = v.setattr("code", code);
             let _ = v.setattr("kind", b.kind.as_str());
+            let _ = v.setattr(
+                "retryable",
+                b.kind == sparkles::BudgetKind::ServerMemory && b.requested <= b.limit,
+            );
             let _ = v.setattr("limit", b.limit);
             let _ = v.setattr("requested", b.requested);
             return err;
@@ -139,6 +144,7 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
         },
     };
     let err = new_err(py, class, msg);
+    let _ = err.value(py).setattr("retryable", busy);
     let _ = err.value(py).setattr("code", code);
     err
 }

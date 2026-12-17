@@ -56,18 +56,22 @@ RDF/JS factory.
 Consume the stream to completion before treating an answer as complete. Breaking
 out of a loop or calling `close()` cancels the body and releases the reader.
 `toArray()` collects the entire stream and closes it. A query's `signal` and
-local `timeout` in milliseconds cover the request and body consumption.
+local `timeout` in milliseconds cover the request, retry delays and body consumption.
+Zero expires immediately. The optional client setting `transferIdleTimeout` limits
+the wait for each chunk in milliseconds. Both timers accept whole milliseconds
+up to 2,147,483,647 and the idle timeout must be positive.
 
 ## Query options
 
 - Set `baseIri`, `prefixes`, `defaultGraph` and `namedGraphs` to control name resolution and graph selection.
-- On Sparkles, use `at` for a historical read, `includeInferred` for inference and `noCache` to bypass the cache. The server also accepts `execution`, `describe` and `aggregateErrors`.
+- On Sparkles, use `at` for a historical read and `noCache` to bypass the cache. The server also accepts `execution`, `describe` and `aggregateErrors`.
+- Queries and `explain()` inherit the current inference policy even at an older commit. Set `inference: { mode: 'demand', profile: 'owl-ql', maxDerived: 1000 }` to override those fields. Query mode `auto` selects how to answer patterns. Profile `auto` selects rules. Mode `off` reads only assertions. A profile or positive derived fact limit requires demand or auto. The legacy `includeInferred` option conflicts with an explicit mode.
 - Limit work with `maxRows`, `maxRowsProduced` and `maxMemoryBytes`. The remote memory limit must be a positive whole number of MiB expressed in bytes, such as `16 * 1024 * 1024`.
 - Remote queries reject `bindings`, `batchSize`, `batchBytes` and `unionDefaultGraph` with `UnsupportedError` before dispatch.
 
 ## Preview a change
 
-On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/$/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The storage byte fields and the refusal's `limit` and `requested` fields are JavaScript numbers. Values outside the safe integer range can be rounded by JSON decoding.
+On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client checks `/$/openapi.json` before each preview. It sends a preview-only POST only when the update route advertises the representation and requires a marked preview response. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The report exposes exact `bigint` values in `quotaBytes.storage` and, for a refusal, `quotaBytes.limit` and `quotaBytes.requested`. The original numeric fields can round large values.
 
 Batch and preview POSTs refuse redirects.
 
@@ -97,6 +101,11 @@ console.log(await books.ask(`ASK { ${pattern} "Second edition" }`)); // true
 Sparkles accepts a commit `message`. Remote writes reject `dryRun: true`,
 `noWait: true` and `ifHead`. Typed update counts and commit numbers use
 `bigint`. Unsafe JSON integers in those fields cause an error.
+
+The client reads at most 64 KiB of error diagnostics. Errors retain the server's
+request identifier in `details.requestId` when available. An empty write success
+sets `countsReported` to false. A malformed receipt sets `details.writeOutcome`
+to `unknown` on the error.
 
 The client never retries updates. A lost response can leave the outcome
 unknown. Check the selected branch with `books.commits({ limit: 10 })`

@@ -15,6 +15,12 @@ export interface UpdatePreview extends Omit<
   'head' | 'commit' | 'graphs' | 'changes'
 > {
   head: bigint;
+  /** Exact byte counts alongside the legacy numeric quota fields. */
+  quotaBytes: {
+    limit?: bigint;
+    requested?: bigint;
+    storage: { limit?: bigint; used?: bigint; projected?: bigint };
+  };
   commit: Pick<
     PreviewCommit,
     | 'bulk'
@@ -88,10 +94,8 @@ const string = (value: unknown) => typeof value === 'string';
 const boolean = (value: unknown) => typeof value === 'boolean';
 const integer = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-// Quota fields keep their wire number type. JSON decoding can round a u64,
-// including rounding the maximum up to 2^64.
 const quotaBytes = (value: unknown): boolean =>
-  typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2 ** 64;
+  integer(value) || (typeof value === 'bigint' && value >= 0n && value <= 0xffffffffffffffffn);
 const literalTrue = (value: unknown) => value === true;
 const optional =
   (check: FieldCheck): FieldCheck =>
@@ -299,7 +303,17 @@ export async function readUpdatePreview(response: Response): Promise<UpdatePrevi
   }
   let wire: unknown;
   try {
-    wire = await response.json();
+    wire = JSON.parse(await response.text(), (key, value, context?: { source?: string }) => {
+      if (
+        ['limit', 'requested', 'used', 'projected'].includes(key) &&
+        typeof value === 'number' &&
+        !Number.isSafeInteger(value) &&
+        context?.source &&
+        /^\d{1,20}$/.test(context.source)
+      )
+        return BigInt(context.source);
+      return value;
+    });
   } catch (e) {
     if (e instanceof SyntaxError) invalid();
     throw e;
@@ -319,6 +333,22 @@ export async function readUpdatePreview(response: Response): Promise<UpdatePrevi
     !Array.isArray(body.graphs)
   )
     invalid();
+  // Keep the existing number fields for callers that use them in arithmetic.
+  function exact<T extends string>(object: Record<string, unknown>, keys: T[]) {
+    const result: Partial<Record<T, bigint>> = {};
+    for (const key of keys) {
+      const value = object[key];
+      if (typeof value === 'number' || typeof value === 'bigint') {
+        result[key] = BigInt(value);
+        object[key] = Number(value);
+      }
+    }
+    return result;
+  }
+  const quotaBytes = {
+    ...exact(body, ['limit', 'requested']),
+    storage: exact(record(body.storage)!, ['limit', 'used', 'projected']),
+  };
   const report = body as PreviewReport;
   if (!matchesOutcome(report)) invalid();
   const graphs = body.graphs.map((value: unknown) => {
@@ -332,6 +362,7 @@ export async function readUpdatePreview(response: Response): Promise<UpdatePrevi
   });
   const preview: UpdatePreview = {
     ...report,
+    quotaBytes,
     head: count(body.head, 'head'),
     commit: {
       ...report.commit,
