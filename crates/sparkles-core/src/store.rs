@@ -9317,7 +9317,11 @@ impl Store {
             ));
         }
         let base = guard.staged.clone().unwrap_or_else(|| self.snapshot());
-        let mark = base.generation.dvocab.mark();
+        // Keep the predecessor's reservation boundary even if this transaction
+        // drains the group before admission. Abandoned terms beyond it remain
+        // addressable by existing transaction views and need a new reservation.
+        let reserved = guard.staged.as_ref().map_or(0, |s| s.dvocab_len);
+        let mark = base.generation.dvocab.mark_with_reserved_prefix(reserved);
         let start_bnode = guard.next_bnode;
         WriteTxn {
             _callback_owner: crate::sparql::extensions::WriterOwner::enter(self),
@@ -14147,14 +14151,17 @@ impl WriteTxn<'_> {
     }
 
     /// The pending dictionary and annotation records counted with a persistent commit.
-    fn pending_storage_bytes(&self, terms_from: u64, message: Option<&str>) -> (u64, u64) {
+    fn pending_storage_bytes(&self, terms_from: u64, message: Option<&str>) -> Result<(u64, u64)> {
         if self.store.root.is_none() {
-            return (0, 0);
+            return Ok((0, 0));
         }
-        (
-            self.base.generation.dvocab.key_bytes(terms_from),
+        Ok((
+            self.base
+                .generation
+                .dvocab
+                .key_bytes(terms_from, || self.opts.check())?,
             crate::annotations::record_len(message, self.store.commit_digests()),
-        )
+        ))
     }
 
     /// The most this commit may preallocate in the WAL past its records (see

@@ -335,7 +335,7 @@ impl WriteTxn<'_> {
                 Some(checks) => checks.storage,
                 None => {
                     let (vocab, annotation) =
-                        self.pending_storage_bytes(self.mark.entries(), message.as_deref());
+                        self.pending_storage_bytes(self.mark.unreserved_from, message.as_deref())?;
                     let bytes = self
                         .wal_bytes()
                         .saturating_add(vocab)

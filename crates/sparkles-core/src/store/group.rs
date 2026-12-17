@@ -1047,14 +1047,26 @@ impl WriteTxn<'_> {
             None => None,
         };
         let bytes = self.wal_bytes();
-        // The commit's new terms stay in memory until its fence writes them with its
-        // records, so the quota and the free-space reserve count them with the records
-        // until the fence has written both. The commit reserves them before it checks,
+        // The fence also writes terms left in memory by abandoned writers.
+        // Reserve the entire unreserved suffix together with the records for
+        // both quota and free space. The commit reserves them before it checks,
         // so that the check of a racing fence's preallocation sees them, or this check
         // sees its promise (see `Quota::unwritten`).
-        let (vocab, annotation) =
-            self.pending_storage_bytes(self.mark.entries(), message.as_deref());
-        let need = bytes.saturating_add(vocab).saturating_add(annotation);
+        let need = self
+            .pending_storage_bytes(self.mark.unreserved_from, message.as_deref())
+            .and_then(|(vocab, annotation)| {
+                bytes
+                    .checked_add(vocab)
+                    .and_then(|n| n.checked_add(annotation))
+                    .ok_or_else(|| Error::invalid("commit storage reservation overflow"))
+            });
+        let need = match need {
+            Ok(need) => need,
+            Err(e) => {
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
+                return Err(e);
+            }
+        };
         let reserved = store.quota.reserve(need);
         let volume = match store.reserve_disk(need) {
             Ok(volume) => volume,
@@ -1171,7 +1183,11 @@ impl WriteTxn<'_> {
             self.configuration,
             self.guard.next_bnode,
             wal::Seal::of(&c, annotated, unfenced),
-            || self.opts.check(),
+            || {
+                #[cfg(test)]
+                store.failpoint("group-encoding-wal");
+                self.opts.check()
+            },
         ) {
             Ok(data) => data,
             Err(e) => {
@@ -2982,6 +2998,81 @@ mod tests {
         assert_eq!(s.snapshot().commit, 1);
     }
 
+    /// Cancel at the final encoder poll, after the writer has reserved its terms.
+    /// The next fence would flush both abandoned terms even for a tiny insert.
+    #[test]
+    fn cancelled_wal_terms_count_against_the_next_fence() {
+        const RESERVE: u64 = 1 << 20;
+        const ROOM: u64 = 96 << 10;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(
+            dir.path(),
+            StoreOptions {
+                min_free_disk_bytes: Some(RESERVE),
+                wal_prealloc_bytes: 0,
+                ..quota_options()
+            },
+        )
+        .unwrap();
+        insert(&s, "seed").unwrap();
+        let generation = s.snapshot().generation.clone();
+        let before = generation.dvocab.file_state();
+        for i in 0..2 {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut t = speculative(&s);
+            t.opts.cancel = Some(cancel.clone());
+            let q = Quad::new(
+                NamedNode::new(format!("urn:cancelled{i}{}", "x".repeat(64 << 10))).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new("urn:o").unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = t.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(t.insert(ids).unwrap());
+            let started = AtomicBool::new(false);
+            s.set_failpoint(
+                "group-encoding-wal",
+                Some(Arc::new(move |store| {
+                    assert!(store.quota.queued() >= 64 << 10);
+                    if started.swap(true, Ordering::Relaxed) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                })),
+            );
+            assert!(matches!(t.commit(), Err(Error::Cancelled)));
+            s.set_failpoint("group-encoding-wal", None);
+            assert_eq!(s.quota.queued(), 0);
+            assert_eq!(generation.dvocab.file_state(), before);
+        }
+        s.set_quota(Some(s.disk_usage() + ROOM)).unwrap();
+        let refused = insert(&s, "small");
+        assert!(
+            matches!(&refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::DatasetBytes),
+            "{refused:?}"
+        );
+        let mut opts = crate::sparql::QueryOptions::default();
+        opts.write.dry_run = Some(Default::default());
+        let preview = crate::preview::catch(crate::sparql::update::update(
+            &s,
+            "INSERT DATA { <urn:small> <urn:p> <urn:o> }",
+            &opts,
+        ))
+        .unwrap();
+        assert_eq!(preview.outcome(), crate::preview::Outcome::StorageRefused);
+        s.set_quota(None).unwrap();
+        let disk = crate::disk::fake::install(dir.path(), dir_size(dir.path()) + RESERVE + ROOM);
+        assert!(matches!(insert(&s, "small"), Err(Error::StorageFull(_))));
+        assert_eq!(generation.dvocab.file_state(), before);
+        assert_eq!(s.quota.queued(), 0);
+        assert_eq!(s.snapshot().commit, 1);
+        drop(disk);
+        assert_eq!(insert(&s, "small").unwrap().commit.seq, 2);
+        drop((s, generation));
+        let reopened = Store::open(dir.path(), quota_options()).unwrap();
+        assert_eq!(reopened.snapshot().len(), 2);
+        assert!(has(&reopened.snapshot(), "small"));
+    }
+
     /// The quota counts a queued commit's new terms as well as its records, though its
     /// fence writes both later. Commits of long new literals queued behind a running fence
     /// reach the quota while the fence still runs.
@@ -3038,11 +3129,7 @@ mod tests {
             matches!(&refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::DatasetBytes),
             "{refused:?}"
         );
-        assert!(
-            waiting.len() < 4,
-            "{} commits of 300 KiB fit in 1 MiB",
-            waiting.len()
-        );
+        assert_eq!(waiting.len(), 3, "each queued term must count exactly once");
         go.send(()).unwrap();
         first.join().unwrap().unwrap();
         for t in waiting {
