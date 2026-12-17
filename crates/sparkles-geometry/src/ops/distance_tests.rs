@@ -375,3 +375,51 @@ fn windows() {
         }
     }
 }
+
+#[test]
+fn shortlist_matches_stable_sort_on_ties_and_zero_length_segments() {
+    for n in [1, 13, 4096] {
+        let line = |y| {
+            let mut shape = Shape {
+                pts: vec![],
+                segs: vec![],
+            };
+            shape.path((0..n).map(|i| Coord {
+                x: f64::from(i / 2) * 0.001,
+                y,
+            }));
+            shape
+        };
+        let (a, b) = (line(0.0), line(1.0));
+        let mut all = Vec::new();
+        nearest_to(&a.pts, &b, &b.pts, true, |c| all.push(c));
+        nearest_to(&b.pts, &a, &a.pts, false, |c| all.push(c));
+        all.sort_by(|x, y| x.d2.total_cmp(&y.d2));
+        for keep in [1, 3] {
+            let got = nearest_pairs(&a, &a.pts, &b, &b.pts, keep);
+            assert_eq!(got.len(), keep.min(all.len()));
+            assert_eq!(got.capacity(), keep);
+            eprintln!(
+                "candidates={} full_bytes={} shortlist_bytes={}",
+                all.len(),
+                all.len() * size_of::<Cand>(),
+                got.capacity() * size_of::<Cand>()
+            );
+            for (x, y) in got.iter().zip(&all) {
+                assert_eq!(
+                    (x.a_vertex, x.v, x.seg, x.t.to_bits()),
+                    (y.a_vertex, y.v, y.seg, y.t.to_bits())
+                );
+                let expected = y.refine(&a, &b).metres;
+                let actual = x.refine(&a, &b).metres;
+                assert_eq!(actual.to_bits(), expected.to_bits());
+                for threshold in [expected.next_down(), expected, expected.next_up()] {
+                    assert_eq!(
+                        (actual < threshold, actual <= threshold),
+                        (expected < threshold, expected <= threshold)
+                    );
+                }
+            }
+        }
+    }
+}
