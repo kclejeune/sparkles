@@ -40,7 +40,7 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 | `server.watchConfig` | `true` | `--watch-config`, which reloads the configuration files when Kubernetes updates their volumes. `false` passes `--no-watch-config`. |
 | `server.extraArgs` | `[]` | More `serve` arguments. |
 | `server.extraEnv`, `server.extraEnvFrom` | `[]` | More environment for the server and the `pull` init container. |
-| `terminationGracePeriodSeconds` | `40` | Must be longer than `server.shutdownGrace`. |
+| `terminationGracePeriodSeconds` | `40` | Allow at least five seconds beyond `server.shutdownGrace` for cancellation. |
 | `restartOnConfigChange` | `false` | Restart the pod when the rendered ConfigMap or inline Secrets change. |
 | `settings` | `{}` | Declared dataset settings, rendered as `settings.json` (`--settings`). |
 | `rateLimits` | `{}` | The rate-limit configuration, rendered as `rate-limits.json` (`--rate-limit-config`). |
@@ -90,7 +90,7 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 | `httpRoute.parentRefs`, `httpRoute.hostnames`, `httpRoute.rules`, `httpRoute.annotations` | | |
 | `podDisruptionBudget.enabled` | `false` | |
 | `podDisruptionBudget.maxUnavailable` | `0` | With one pod, this blocks node drains. |
-| `resources` | requests 500m and 1Gi, limit 4Gi | |
+| `resources` | requests 500m and 1Gi, no limit | |
 | `probes.scheme` | `HTTP` | `HTTPS` with `--tls-cert`. |
 | `probes.startup` | every 5 s, 360 failures | `GET /$/ping`, which answers once the process listens and before its datasets open. |
 | `probes.readiness` | every 10 s, 3 failures | `GET /$/ready`, which waits for the datasets and fails while one is failed unless `--ready-ignore-failed` is set. |

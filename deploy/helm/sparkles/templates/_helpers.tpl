@@ -104,8 +104,19 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.backup.enabled (not .Values.backup.existingSecret) (not .Values.backup.existingConfigMap) (not .Values.backup.config) }}
 {{- fail "backup.enabled needs backup.config, backup.existingSecret or backup.existingConfigMap" }}
 {{- end }}
-{{- if le (int .Values.terminationGracePeriodSeconds) (int (ceil .Values.server.shutdownGrace)) }}
-{{- fail "terminationGracePeriodSeconds must be longer than server.shutdownGrace, or Kubernetes kills requests the server is still finishing" }}
+{{- if and .Values.persistence.enabled (or (ne (len .Values.persistence.accessModes) 1) (not (has (first .Values.persistence.accessModes) (list "ReadWriteOnce" "ReadWriteOncePod")))) }}
+{{- fail "The data volume needs one single-writer access mode (ReadWriteOnce or ReadWriteOncePod)" }}
+{{- end }}
+{{- if and .Values.persistence.enabled .Values.persistence.existingClaim .Values.models.persistence.enabled (eq .Values.persistence.existingClaim .Values.models.persistence.existingClaim) }}
+{{- fail "The model store and the database must use separate claims" }}
+{{- end }}
+{{- range .Values.server.extraArgs }}
+{{- if regexMatch "^--(port|host|unix-socket|data|shutdown-grace)(=|$)" . }}
+{{- fail "Configure the listener, storage and termination settings through chart values" }}
+{{- end }}
+{{- end }}
+{{- if lt (int64 .Values.terminationGracePeriodSeconds) (add 5 (ceil .Values.server.shutdownGrace)) }}
+{{- fail "terminationGracePeriodSeconds must cover server.shutdownGrace and five seconds for cancellation" }}
 {{- end }}
 {{- if and (has .Values.models.delivery (list "image" "imageCopy")) (not .Values.models.image.reference) }}
 {{- fail "models.delivery image and imageCopy need models.image.reference" }}

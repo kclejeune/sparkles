@@ -157,17 +157,22 @@ let
     ) cfg.datasets
   );
 
+  cacheArgs =
+    lib.optionals (cfg.cacheMb != null) [
+      "--cache-mb"
+      (toString cfg.cacheMb)
+    ]
+    ++ lib.optionals (cfg.resultCacheMb != null) [
+      "--result-cache-mb"
+      (toString cfg.resultCacheMb)
+    ];
+
   args = [
-    "--cache-mb"
-    (toString cfg.cacheMb)
-    "--result-cache-mb"
-    (toString cfg.resultCacheMb)
-  ]
-  ++ lib.optional cfg.unionDefaultGraph "--union-default-graph"
-  ++ [
     "--aggregate-errors"
     cfg.aggregateErrors
   ]
+  ++ cacheArgs
+  ++ lib.optional cfg.unionDefaultGraph "--union-default-graph"
   ++ [
     "serve"
     "--data"
@@ -181,14 +186,16 @@ let
     "--shutdown-grace"
     (toString cfg.shutdownGrace)
   ]
+  ++ lib.optional (cfg.watchConfig != null) (
+    if cfg.watchConfig then "--watch-config" else "--no-watch-config"
+  )
   ++ lib.optionals (cfg.auth.configFile != null) [
     "--auth-config"
     cfg.auth.configFile
   ]
-  # always passed, so that declaring settings later reloads instead of restarting
   ++ [
     "--settings"
-    settingsFile
+    (if cfg.settingsFile == null then settingsFile else cfg.settingsFile)
   ]
   ++ lib.optionals (modelConfigFile != null) [
     "--model-config"
@@ -470,6 +477,12 @@ in
       );
     };
 
+    settingsFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Absolute path to externally managed server settings. The default uses the module's generated settings.";
+    };
+
     settings = mkOption {
       type = types.attrsOf json.type;
       default = { };
@@ -606,15 +619,21 @@ in
       };
     };
 
+    watchConfig = mkOption {
+      type = types.nullOr types.bool;
+      default = null;
+      description = "Watch configuration files for changes. The default follows the server's automatic selection.";
+    };
+
     cacheMb = mkOption {
-      type = types.ints.unsigned;
-      default = 1024;
+      type = types.nullOr types.ints.unsigned;
+      default = null;
       description = "Decoded index block cache size in MiB.";
     };
 
     resultCacheMb = mkOption {
-      type = types.ints.unsigned;
-      default = 512;
+      type = types.nullOr types.ints.unsigned;
+      default = null;
       description = "Query (sub)result cache size in MiB; 0 disables it.";
     };
 
@@ -1182,6 +1201,20 @@ in
   config = mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          cfg.settingsFile == null
+          || (cfg.settings == { } && lib.hasPrefix "/" cfg.settingsFile && cfg.settingsFile != settingsFile);
+        message = "An external settingsFile needs a distinct absolute path and empty generated settings.";
+      }
+      {
+        assertion =
+          let
+            paths = lib.mapAttrsToList datasetPath persistent;
+          in
+          builtins.length paths == builtins.length (lib.unique paths);
+        message = "Persistent Sparkles datasets must have distinct database paths.";
+      }
+      {
         assertion = lib.all validDatasetName (lib.attrNames cfg.datasets);
         message = "services.sparkles.datasets: names must match [A-Za-z0-9_.-]+ and must not be `ui`, `.` or `..`.";
       }
@@ -1363,6 +1396,25 @@ in
         };
       }) writablePaths
     );
+
+    # The readiness probe stays independent of restart policy. A degraded
+    # dataset should not cause a restart loop.
+    systemd.services.sparkles-ready = mkIf (cfg.unixSocket == null) {
+      description = "Check Sparkles readiness";
+      after = [ "sparkles.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        DynamicUser = true;
+        ExecStart = lib.escapeShellArgs [
+          (lib.getExe cfg.package)
+          "ping"
+          "--quiet"
+          "--timeout"
+          "4"
+          upstream
+        ];
+      };
+    };
 
     systemd.services.sparkles = {
       description = "Sparkles RDF / SPARQL server";

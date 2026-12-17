@@ -209,6 +209,43 @@ pub fn read_shapes_file(path: &std::path::Path) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+/// Check a guard declaration without opening a dataset or installing a guard.
+#[cfg(any(feature = "shacl", feature = "shex"))]
+pub fn check_file(path: &std::path::Path) -> Result<()> {
+    let mut j: J = serde_json::from_slice(&std::fs::read(path)?)?;
+    let single = j.get("language").is_some();
+    if let Some(guards) = j.get_mut("guards").and_then(J::as_array_mut) {
+        anyhow::ensure!(!single, "guards cannot have a top-level language");
+        for g in guards {
+            resolve_sources(g, path.parent())?;
+        }
+        #[cfg(all(feature = "shacl", feature = "shex"))]
+        {
+            sparkles::write_guard::parse_configs(j)?;
+            return Ok(());
+        }
+        #[cfg(not(all(feature = "shacl", feature = "shex")))]
+        anyhow::bail!("combined guards require both validators")
+    }
+    resolve_sources(&mut j, path.parent())?;
+    match j.get("language").and_then(J::as_str).unwrap_or("shacl") {
+        #[cfg(feature = "shacl")]
+        "shacl" => {
+            serde_json::from_value::<sparkles_shacl::guard::ValidationConfig>(j)?;
+        }
+        #[cfg(feature = "shex")]
+        "shex" => {
+            if let Some(o) = j.as_object_mut() {
+                o.entry("format")
+                    .or_insert(json!(sparkles_shex::guard::CONFIG_FORMAT));
+            }
+            serde_json::from_value::<sparkles_shex::guard::ShexValidationConfig>(j)?;
+        }
+        _ => anyhow::bail!("unsupported guard language"),
+    }
+    Ok(())
+}
+
 /// Read local sources for a startup validation configuration.
 #[cfg(any(feature = "shacl", feature = "shex"))]
 fn resolve_sources(entry: &mut J, dir: Option<&std::path::Path>) -> Result<()> {

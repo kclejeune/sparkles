@@ -451,6 +451,43 @@ fn apply_or_declared(st: &AppState, d: &Declared) -> Result<(), String> {
     }
 }
 
+/// Resolve the same declared and runtime layers as startup without preparing a
+/// secrets directory, publishing settings, or opening the catalog.
+pub fn preview(
+    data: &Path,
+    settings: Option<&Path>,
+    args: &ModelArgs,
+    outbound: sparkles::outbound::OutboundPolicy,
+) -> anyhow::Result<Option<Models>> {
+    let d = settings
+        .map(|p| read_file(p, Providers::Unchecked))
+        .transpose()?
+        .unwrap_or_default();
+    let mut layers = ServerLayers::default();
+    layers.set_dir(data);
+    layers.load_declared(args)?;
+    layers.load_runtime()?;
+    layers.load_others()?;
+    let resolve = |runtime| -> anyhow::Result<Option<Models>> {
+        if !layers.configured(&runtime) {
+            return Ok(None);
+        }
+        let r = resolve_models(&layers, &d, runtime);
+        r.status.map_err(anyhow::Error::msg)?;
+        let cfg = ModelsConfig::from_value(&r.effective)?;
+        Ok(Some(Models::new(
+            cfg,
+            layers.secret_sources(),
+            outbound.clone(),
+        )))
+    };
+    // Startup falls back to declared providers for a stale runtime override.
+    let models = resolve(layers.runtime()).or_else(|_| resolve(Value::Object(Map::new())))?;
+    d.validate(Providers::Checked(models.as_ref()))
+        .map_err(anyhow::Error::msg)?;
+    Ok(models)
+}
+
 /// Read the settings file, the model configuration and the runtime layer at the start
 /// of `serve`, and serve the effective configuration. A settings file or a model
 /// configuration that does not load fails the start, and so does a settings file whose

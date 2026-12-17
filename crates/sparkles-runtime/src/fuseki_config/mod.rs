@@ -244,11 +244,47 @@ pub struct ServeAdditions {
 /// `serve --fuseki-config PATH`: convert, refuse what is unsupported, and write the
 /// settings files under `<data>/fuseki`.
 pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAdditions> {
+    prepare_serve(path, data_dir, own_auth)?.install()
+}
+
+/// Conversion has no output side effects until the deployment is accepted.
+pub struct Prepared {
+    pub additions: ServeAdditions,
+    pub plan: Plan,
+    dir: PathBuf,
+    auth: Option<String>,
+}
+
+impl Prepared {
+    pub fn install(self) -> Result<ServeAdditions> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut report = report::Report::default();
+        write::write_dataset_files(&self.plan, &self.dir, &mut report)?;
+        if report.has_unsupported() {
+            bail!("{}", report.text());
+        }
+        if let Some(toml) = self.auth {
+            write::write_private(&self.dir.join("auth.toml"), toml.as_bytes())?;
+        }
+        Ok(self.additions)
+    }
+}
+
+pub fn prepare_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<Prepared> {
     let mut plan = plan_for(&[path.to_path_buf()], &UserSource::default(), Mode::Serve)?;
     let dir = data_dir.join("fuseki");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut auth = None;
     let mut report = std::mem::take(&mut plan.report);
-    write::write_dataset_files(&plan, &dir, &mut report)?;
+    for ds in &plan.datasets {
+        for src in ds
+            .rdfs
+            .iter()
+            .chain(ds.reasoning.iter().flat_map(|r| &r.rule_files))
+            .chain(ds.data.iter().map(|d| &d.path))
+        {
+            std::fs::File::open(src).with_context(|| format!("reading {}", src.display()))?;
+        }
+    }
     let mut add = ServeAdditions::default();
     if let Some(a) = &plan.auth {
         if own_auth {
@@ -259,7 +295,7 @@ pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAd
         } else {
             let toml = write::auth_toml(a, plan.server.realm.as_deref(), &mut report)?;
             let p = dir.join("auth.toml");
-            write::write_private(&p, toml.as_bytes())?;
+            auth = Some(toml);
             add.auth_config = Some(p);
         }
     }
@@ -343,7 +379,13 @@ pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAd
                 .push((ds.name.clone(), r.clone(), files.rules.map(|p| dir.join(p))));
         }
     }
-    Ok(add)
+    plan.report = report;
+    Ok(Prepared {
+        additions: add,
+        plan,
+        dir,
+        auth,
+    })
 }
 
 /// Give the query-time `setting` the reasoner's profile or rules and its input graphs, so

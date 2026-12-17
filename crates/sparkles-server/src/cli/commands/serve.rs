@@ -1,6 +1,7 @@
 //! `sparkles serve`: run the Fuseki-compatible HTTP/SPARQL server with web UI and optional
 //! MCP, GraphQL, TLS, replication, and OpenTelemetry services.
 
+pub(crate) mod plan;
 use super::{shex as shex_cmd, vector as vector_cmd};
 #[cfg(feature = "backup")]
 use crate::backup;
@@ -56,14 +57,37 @@ pub(crate) const ADVANCED_CONCURRENCY: &str = "Advanced: concurrency and backgro
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct ServeArgs {
+    /// Read a versioned JSON deployment. Explicit flags and environment values override unlocked settings.
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "SPARKLES_DEPLOYMENT",
+        help_heading = "Datasets and storage"
+    )]
+    pub deployment: Option<PathBuf>,
+    /// Print the validated JSON deployment plan without binding or writing files.
+    #[arg(long, help_heading = "Datasets and storage")]
+    pub dry_run: bool,
+    #[arg(skip)]
+    prepared: Option<fuseki_config::Prepared>,
     /// Directory holding the dataset registry, databases and backups
     #[arg(long, default_value = "./data", help_heading = "Datasets and storage")]
     pub data: PathBuf,
     /// Address to listen on; a non-loopback address needs --auth-config or
     /// --allow-open-network
-    #[arg(long, default_value = "127.0.0.1", help_heading = "Network and HTTP")]
+    #[arg(
+        long,
+        env = "SPARKLES_HOST",
+        default_value = "127.0.0.1",
+        help_heading = "Network and HTTP"
+    )]
     pub host: String,
-    #[arg(long, default_value_t = 3030, help_heading = "Network and HTTP")]
+    #[arg(
+        long,
+        env = "SPARKLES_PORT",
+        default_value_t = 3030,
+        help_heading = "Network and HTTP"
+    )]
     pub port: u16,
     /// Add an in-memory dataset (not persisted), e.g. --mem ds
     #[arg(long, help_heading = "Datasets and storage")]
@@ -949,13 +973,13 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         data,
         host,
         port,
-        mut mem,
-        mut loc,
-        fuseki_config,
+        mem,
+        loc,
+        prepared,
         timeout,
         max_timeout,
         default_execution,
-        mut read_only,
+        read_only,
         no_service,
         embedding_secret,
         no_embedding,
@@ -974,10 +998,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         no_code_prefault,
         prewarm,
         prewarm_interval,
-        mut text,
-        mut geo,
+        text,
+        geo,
         validate,
-        mut rdfs,
+        rdfs,
         query_reasoning,
         geo_mb,
         geo_op_vertices,
@@ -1039,7 +1063,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         require_all_datasets,
         open_threads,
         request_cpus,
-        mut auth_config,
+        auth_config,
         #[cfg(feature = "backup")]
         backup_config,
         #[cfg(feature = "backup")]
@@ -1084,30 +1108,14 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     sparkles::text::dict::set_dir(text_dicts.unwrap_or_else(|| data.join("text-dicts")));
     #[cfg(not(feature = "text-cjk-dict"))]
     let _ = text_dicts;
-    // a Fuseki configuration adds datasets, settings and access rules; the flags
-    // given on the command line win
-    let mut fuseki = None;
-    let mut config_direct: Vec<String> = Vec::new();
-    let (mut timeout, mut update_timeout) = (timeout, update_timeout);
-    if let Some(path) = &fuseki_config {
-        let f = fuseki_config::for_serve(path, &data, auth_config.is_some())?;
-        mem.extend(f.mem.iter().cloned());
-        loc.extend(f.loc.iter().cloned());
-        text.extend(f.text.iter().cloned());
-        geo.extend(f.geo.iter().cloned());
-        rdfs.extend(f.rdfs.iter().cloned());
-        timeout = timeout.or(f.timeout);
-        update_timeout = update_timeout.or(f.update_timeout);
-        read_only |= f.read_only;
+    let fuseki = prepared.map(fuseki_config::Prepared::install).transpose()?;
+    let mut config_direct = Vec::new();
+    if let Some(f) = &fuseki {
         config_direct = f.gsp_direct_naming.clone();
         metrics_fuseki_names |= f.metrics_fuseki_names && !no_metrics;
-        if auth_config.is_none() {
-            auth_config = f.auth_config.clone();
-        }
         if f.auto_reason && auto_reason.is_none() {
             auto_reason = Some(5.0);
         }
-        fuseki = Some(f);
     }
     let timeout = timeout.unwrap_or(60.0);
     let update_timeout = update_timeout.unwrap_or(0.0);

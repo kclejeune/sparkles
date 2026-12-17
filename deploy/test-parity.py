@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Exercise the package templates against one serve plan. Requires Helm, yq and Nix."""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+from pathlib import Path
+
+from render import render
+
+ROOT = Path(__file__).resolve().parents[1]
+CHART = ROOT / "deploy/helm/sparkles"
+
+
+def run(*cmd, data=None):
+    return subprocess.check_output(cmd, input=data, text=True, cwd=ROOT)
+
+
+def helm(values):
+    manifest = run(
+        "helm", "template", "example", CHART, "-f", "-", data=json.dumps(values)
+    )
+    return json.loads(
+        run("yq", "-o=json", 'select(.kind == "StatefulSet").spec', data=manifest)
+    )
+
+
+def nix(options):
+    expr = """
+    let system = import <nixpkgs/nixos> {
+      configuration = { pkgs, ... }: {
+        imports = [ ./nix/module.nix ];
+        services.sparkles = (builtins.fromJSON OPTIONS) // { package = pkgs.hello; };
+        system.stateVersion = "25.11";
+      };
+    };
+    in with system.config.systemd.services; {
+      args = sparkles.serviceConfig.ExecStart;
+      timeout = sparkles.serviceConfig.TimeoutStopSec;
+      restart = sparkles.serviceConfig.Restart;
+      probe = sparkles-ready.serviceConfig.ExecStart;
+    }
+    """.replace("OPTIONS", json.dumps(json.dumps(options)))
+    return json.loads(
+        run("nix-instantiate", "--eval", "--strict", "--json", "--expr", expr)
+    )
+
+
+def check(plan):
+    packages = render(plan)
+    srv = plan["server"]
+    port, grace = srv["port"], int(srv["shutdownGrace"])
+    addr = f"127.0.0.1:{port}"
+    compose = packages["compose"]["services"]
+    assert list(compose) == ["sparkles"]
+    service = compose["sparkles"]
+    assert service["ports"] == [f"{addr}:{port}"]
+    assert service["stop_grace_period"] == f"{grace + 15}s"
+    assert service["restart"] == "unless-stopped" and "deploy" not in service
+    assert service["healthcheck"]["test"][-1] == addr
+    sts = helm(packages["helm"])
+    pod = sts["template"]["spec"]
+    assert sts["replicas"] == 1 and pod["terminationGracePeriodSeconds"] == grace + 15
+    container = pod["containers"][0]
+    assert "memory" not in container["resources"].get("limits", {})
+    assert container["readinessProbe"]["httpGet"]["path"] == "/$/ready"
+    assert container["livenessProbe"]["httpGet"]["path"] == "/$/ping"
+    assert container["ports"][0]["containerPort"] == port
+    unit = nix(packages["nix"])
+    assert unit["timeout"] == grace + 15 and unit["restart"] == "on-failure"
+    assert unit["probe"].endswith(addr)
+    for args in (service["command"], container["args"], shlex.split(unit["args"])):
+        assert args[args.index("--host") + 1] == srv["host"]
+        assert args[args.index("--port") + 1] == str(port)
+        assert args[args.index("--shutdown-grace") + 1] == str(grace)
+        assert (
+            args[args.index("--deployment") + 1] == "/etc/sparkles/plan/deployment.json"
+        )
+        assert args.count("--watch-config") == int(srv["watchConfig"])
+        assert args.count("--no-watch-config") == int(not srv["watchConfig"])
+        for flag in (
+            "--cache-mb",
+            "--result-cache-mb",
+            "--query-memory-mb",
+            "--total-query-memory-mb",
+        ):
+            assert flag not in args
+    print(
+        f"Compose, Helm and NixOS match for port {port}, watchConfig={srv['watchConfig']}, grace={grace}s"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sparkles", default="sparkles")
+    args = parser.parse_args()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPARKLES_")}
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "deployment.json"
+        doc = json.loads((ROOT / "deploy/deployment.json").read_text())
+        cmd = [args.sparkles, "serve", "--dry-run", "--deployment", str(path)]
+        for watch in (False, True):
+            doc["server"]["watchConfig"] = watch
+            path.write_text(json.dumps(doc))
+            assert (
+                subprocess.run(
+                    cmd, env=env, capture_output=True, check=False
+                ).returncode
+                != 0
+            )
+            plan = json.loads(
+                subprocess.check_output([*cmd, "--allow-open-network"], env=env)
+            )
+            check(plan)
+    explicit = nix({"enable": True, "cacheMb": 0, "resultCacheMb": 8})
+    assert "--cache-mb 0 --result-cache-mb 8" in explicit["args"]
+    for override in (
+        "persistence.accessModes[0]=ReadWriteMany",
+        "server.extraArgs[0]=--port=1",
+        "terminationGracePeriodSeconds=21",
+    ):
+        bad = subprocess.run(
+            [
+                "helm",
+                "template",
+                "example",
+                CHART,
+                "--set",
+                "server.allowOpenNetwork=true",
+                "--set",
+                override,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert bad.returncode != 0
+    default = json.loads(run("yq", "-o=json", ".services.sparkles", "compose.yaml"))
+    assert default["ports"][0].startswith("127.0.0.1:")
+    assert default["environment"]["SPARKLES_ALLOW_OPEN_NETWORK"] == "1"
+    for file in ("Dockerfile", "nix/image.nix"):
+        image = "\n".join(
+            line
+            for line in (ROOT / file).read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert '"0.0.0.0"' in image and "SPARKLES_ALLOW_OPEN_NETWORK" not in image
+        assert "--allow-open-network" not in image
+    print(
+        "Explicit cache values, volume, exposure, listener and termination checks passed"
+    )
+
+
+if __name__ == "__main__":
+    main()

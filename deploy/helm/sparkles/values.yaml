@@ -237,15 +237,13 @@ podDisruptionBudget:
   enabled: false
   maxUnavailable: 0
 
-# -- Resources of the server container. Size the memory for the query budgets
+# -- The server has no memory limit unless resources.limits.memory is set. Size the memory for the query budgets
 # (`--query-memory-mb`, `--max-mem-dataset-mb`, `--vector-memory-mb`) plus the local
 # models that are loaded, such as about 1.2 GB for Qwen3-Embedding-0.6B in bf16.
 resources:
   requests:
     cpu: 500m
     memory: 1Gi
-  limits:
-    memory: 4Gi
 
 probes:
   # -- HTTPS when `server.extraArgs` turns on `--tls-cert`.

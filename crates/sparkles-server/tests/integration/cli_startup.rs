@@ -410,3 +410,70 @@ fn startup_readiness_event_keeps_sparkles_startup_json_target() {
     assert_eq!(readiness["level"], "INFO", "{readiness}");
     drop(child);
 }
+
+#[test]
+#[cfg(unix)]
+fn deployment_reopens_after_drain_and_excludes_a_second_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let file = dir.path().join("deployment.json");
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, "{}").unwrap();
+    let args = ["--deployment", file.to_str().unwrap()];
+    for watch in [true, false] {
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "version": 1, "server": {
+                    "data": data, "settings": settings, "watchConfig": watch,
+                    "readiness": "requireAll", "shutdownGrace": 1
+                },
+                "datasets": [{"name":"demo","storage":{"persistent":dir.path().join("demo")}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let dry = common::serve()
+            .args(args)
+            .arg("--dry-run")
+            .output()
+            .unwrap();
+        assert!(
+            dry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let plan: J = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(plan["server"]["watchConfig"], watch);
+        assert_eq!(plan["server"]["port"], 0);
+        assert_eq!(plan["server"]["shutdownGrace"], 1.0);
+        if watch {
+            assert!(!data.exists());
+            assert!(!dir.path().join("demo").exists());
+        }
+        let log = dir.path().join(format!("server-{watch}.log"));
+        let mut server = start(&data, &args, &log);
+        assert_eq!(settled(&mut server).0, 200);
+        assert_eq!(get(&format!("{}/$/ping", server.base)).unwrap().0, 200);
+        let mut other = common::ServerProcess::spawn(
+            common::serve().args(args),
+            std::fs::File::create(dir.path().join("second.log")).unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(exit) = other.try_wait().unwrap() {
+                assert!(!exit.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "second writer was admitted");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let began = Instant::now();
+        assert!(sigterm(&mut server).success());
+        assert!(began.elapsed() < Duration::from_secs(16));
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap().contains("watching "),
+            watch
+        );
+    }
+}
