@@ -331,6 +331,62 @@ test(
     await handled;
   },
 );
+test('bulk input cannot queue work behind itself', { timeout: 5000 }, async (t) => {
+  const ds = t.resource(Dataset.memory());
+  for (const method of ['addAll', 'deleteAll']) {
+    for (const read of [
+      (tx) => tx.ask('ASK {}'),
+      (tx) => tx.match().toArray(),
+      (tx) => tx.query('SELECT * WHERE {}'),
+      (tx) => tx.commit(),
+    ]) {
+      await assert.rejects(
+        ds.transaction(
+          async (tx) => {
+            async function* input() {
+              await Promise.resolve();
+              await read(tx);
+              yield quad(1);
+            }
+            await tx[method](input());
+          },
+          { timeout: 500 },
+        ),
+        ConflictError,
+      );
+      assert.ok(await ds.add(quad(2)));
+      assert.ok(await ds.delete(quad(2)));
+    }
+  }
+  // An independent caller can still queue a read while input is being consumed.
+  await ds.transaction(async (tx) => {
+    const write = tx.addAll([quad(3)]);
+    const read = tx.ask('ASK { <urn:s3> ?p ?o }');
+    assert.equal(await write, 1n);
+    assert.equal(await read, true);
+  });
+});
+
+test('a failed later input batch aborts the entire transaction', async (t) => {
+  const ds = t.resource(Dataset.memory({ queryDefaults: { batchSize: 1 } }));
+  const bad = { ...quad(12), object: factory.variable('unbound') };
+  for (const method of ['addBatch', 'addAll', 'deleteAll']) {
+    const tx = await ds.beginTransaction();
+    await tx.add(quad(10));
+    async function* broken() {
+      yield quad(10);
+      throw new Error('producer failed');
+    }
+    if (method === 'addBatch')
+      await assert.rejects(tx.addBatch([quad(11), bad]), /Variable cannot be stored/);
+    else await assert.rejects(tx[method](broken()), /producer failed/);
+    await assert.rejects(tx.commit());
+    assert.equal(await ds.count(), 0n);
+    assert.ok(await ds.add(quad(11)));
+    assert.ok(await ds.delete(quad(11)));
+  }
+});
+
 test('invalid native batches poison transactions without partial publication', async (t) => {
   const ds = t.resource(Dataset.memory());
   const tx = await ds.beginTransaction();

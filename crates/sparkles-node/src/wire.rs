@@ -20,11 +20,13 @@
 //! | 7 | the default graph | 0, 0 | 0 |
 //! | 8 | triple term | `a`, `b` and `c` are the entries of its subject, predicate and object | |
 
+use crate::credit::{Budget, Credit};
 use napi::bindgen_prelude::{ToNapiValue, TypeName, Uint32Array, ValidateNapiValue};
 use napi_derive::napi;
-use oxrdf::{BaseDirection, NamedOrBlankNode, Term};
+use oxrdf::{BaseDirection, Term, TermRef};
 use rustc_hash::FxHashMap;
 use sparkles::id::Id;
+use sparkles::sparql::output::OwnedTerm;
 use sparkles::store::Snapshot;
 
 pub const HEADER: usize = 4;
@@ -55,11 +57,32 @@ pub struct WireBatch {
 /// The words of a batch. A small batch, such as a lookup's, is copied into a new
 /// `ArrayBuffer`, which V8 frees with less work than an external buffer that calls back
 /// into Rust. A larger one is handed over without a copy.
-pub struct Words(Vec<u32>);
+pub struct Words {
+    values: Vec<u32>,
+    _credit: Credit,
+}
+
+impl Words {
+    fn into_external(mut self) -> Uint32Array {
+        // SAFETY: the finalizer takes the entire owner. Rust never accesses the
+        // words again, and the vector and its credit live until the backing
+        // ArrayBuffer is freed (or N-API copies it on a non-external runtime).
+        unsafe {
+            Uint32Array::with_external_data(
+                self.values.as_mut_ptr(),
+                self.values.len(),
+                move |_, _| drop(self),
+            )
+        }
+    }
+}
 
 impl From<Vec<u32>> for Words {
     fn from(words: Vec<u32>) -> Words {
-        Words(words)
+        Words {
+            values: words,
+            _credit: Credit::Scan,
+        }
     }
 }
 
@@ -82,10 +105,15 @@ impl ToNapiValue for Words {
         env: napi::sys::napi_env,
         val: Self,
     ) -> napi::Result<napi::sys::napi_value> {
-        let len = val.0.len();
-        if len == 0 || len > COPY_WORDS {
-            // SAFETY: caller upholds `ToNapiValue` preconditions (`env` is a valid N-API env).
-            return unsafe { Uint32Array::to_napi_value(env, Uint32Array::new(val.0)) };
+        let len = val.values.len();
+        if len == 0 {
+            // SAFETY: the runtime handles an empty array without a data pointer.
+            return unsafe { Uint32Array::to_napi_value(env, Uint32Array::new(val.values)) };
+        }
+        if len > COPY_WORDS {
+            let data = val.into_external();
+            // SAFETY: the caller supplied a valid env and data owns its backing.
+            return unsafe { Uint32Array::to_napi_value(env, data) };
         }
         let bytes = len * size_of::<u32>();
         let mut buffer = std::ptr::null_mut();
@@ -96,10 +124,14 @@ impl ToNapiValue for Words {
             unsafe { napi::sys::napi_create_arraybuffer(env, bytes, &mut data, &mut buffer) };
         napi::check_status!(status, "failed to create a result buffer")?;
         // SAFETY: `napi_create_arraybuffer` succeeded with `bytes = len * size_of::<u32>() > 0`,
-        // so `data` points to a distinct, writable `bytes`-byte buffer and `val.0` holds `bytes`
+        // so `data` points to a distinct, writable `bytes`-byte buffer and `val.values` holds `bytes`
         // readable bytes.
         unsafe {
-            std::ptr::copy_nonoverlapping(val.0.as_ptr().cast::<u8>(), data.cast::<u8>(), bytes)
+            std::ptr::copy_nonoverlapping(
+                val.values.as_ptr().cast::<u8>(),
+                data.cast::<u8>(),
+                bytes,
+            )
         };
         let mut out = std::ptr::null_mut();
         // SAFETY: `env` is valid, `buffer` is the `ArrayBuffer` of `len * size_of::<u32>()` bytes
@@ -126,7 +158,7 @@ impl napi::bindgen_prelude::FromNapiValue for Words {
     ) -> napi::Result<Self> {
         // SAFETY: caller upholds `FromNapiValue` preconditions (`env` and `value` are valid N-API handles).
         let array = unsafe { Uint32Array::from_napi_value(env, value)? };
-        Ok(Words(array.to_vec()))
+        Ok(Words::from(array.to_vec()))
     }
 }
 
@@ -136,6 +168,7 @@ impl napi::bindgen_prelude::FromNapiValue for Words {
 pub struct Text {
     text: String,
     ascii: bool,
+    _credit: Credit,
 }
 
 impl TypeName for Text {
@@ -183,6 +216,7 @@ impl napi::bindgen_prelude::FromNapiValue for Text {
         let text = unsafe { String::from_napi_value(env, value)? };
         Ok(Text {
             ascii: text.is_ascii(),
+            _credit: Credit::Scan,
             text,
         })
     }
@@ -204,7 +238,10 @@ pub struct TermTable {
     keys: FxHashMap<u64, (u32, u32)>,
     round: u32,
     /// the entries of the datatype IRIs, which few batches have more than a handful of
-    datatypes: Vec<(String, u32)>,
+    datatypes: Vec<(std::ops::Range<usize>, u32)>,
+    budget: Budget,
+    text_credit: Credit,
+    scratch: Credit,
 }
 
 #[derive(Clone, Copy)]
@@ -216,24 +253,71 @@ pub(crate) struct TableMark {
     datatypes_len: usize,
 }
 
+// Admit the peak of a reallocation before touching the allocator. Only the
+// old capacity can be refunded once the replacement is in place.
+fn grow<T>(values: &mut Vec<T>, extra: usize, credit: &mut Credit) -> sparkles::Result<()> {
+    let old = values.capacity();
+    let need = values.len() + extra;
+    if need > old {
+        let next = need.max(2 * old).max(8);
+        credit.add(next * size_of::<T>())?;
+        values
+            .try_reserve_exact(next - values.len())
+            .map_err(|_| sparkles::Error::invalid("cannot allocate result batch"))?;
+        credit.release(old * size_of::<T>())?;
+    }
+    Ok(())
+}
+
+// The hash table includes spare buckets and control bytes. Use the same
+// power-of-two estimate for both sides of a resize.
+fn reserve_key<K: Eq + std::hash::Hash, V>(
+    map: &mut FxHashMap<K, V>,
+    credit: &mut Credit,
+) -> sparkles::Result<()> {
+    if map.len() == map.capacity() {
+        let old = if map.is_empty() {
+            0
+        } else {
+            map.capacity().next_power_of_two()
+        };
+        let next = (2 * old).max(4);
+        let bytes = |buckets| {
+            if buckets == 0 {
+                0
+            } else {
+                buckets * (size_of::<(K, V)>() + 1) + 16
+            }
+        };
+        credit.add(bytes(next))?;
+        map.try_reserve(1)
+            .map_err(|_| sparkles::Error::invalid("cannot allocate result dictionary"))?;
+        credit.release(bytes(old))?;
+    }
+    Ok(())
+}
+
 impl TermTable {
-    /// A table sized for a batch of about `rows` rows. It grows as needed, and a small
-    /// first batch, such as a lookup's, allocates little.
-    pub fn new(rows: usize) -> Self {
-        let terms = rows.clamp(4, 256) * 2;
-        let mut entries = Vec::with_capacity(4 * terms);
-        entries.extend([0; 4]);
-        TermTable {
-            text: String::with_capacity(terms * 48),
+    pub fn new(budget: Budget) -> sparkles::Result<Self> {
+        let scratch = budget.reserve(4 * size_of::<u32>())?;
+        Ok(TermTable {
+            text: String::new(),
             units: 0,
             ascii: true,
-            entries,
+            entries: vec![0; 4],
             index: FxHashMap::default(),
             ids: FxHashMap::default(),
             keys: FxHashMap::default(),
             round: 0,
             datatypes: Vec::new(),
-        }
+            text_credit: budget.reserve(0)?,
+            budget,
+            scratch,
+        })
+    }
+
+    pub fn reserve_row(&mut self, cells: &mut Vec<u32>, width: usize) -> sparkles::Result<()> {
+        grow(cells, width, &mut self.scratch)
     }
 
     pub(crate) fn mark(&self) -> TableMark {
@@ -292,30 +376,68 @@ impl TermTable {
         if !is_ascii {
             self.ascii = false;
         }
+        let old = self.text.capacity();
+        let need = self.text.len() + s.len();
+        if need > old {
+            let next = need.max(2 * old).max(8);
+            self.text_credit.add(next)?;
+            self.text
+                .try_reserve_exact(next - self.text.len())
+                .map_err(|_| sparkles::Error::invalid("cannot allocate result text"))?;
+            self.text_credit.release(old)?;
+        }
         self.text.push_str(s);
         self.units = end;
         Ok((start, end))
     }
 
-    fn push_entry(&mut self, kind: u32, a: u32, b: u32, c: u32) -> u32 {
+    fn push_entry(&mut self, kind: u32, a: u32, b: u32, c: u32) -> sparkles::Result<u32> {
+        grow(&mut self.entries, 4, &mut self.scratch)?;
         let id = self.len() as u32;
         self.entries.extend([kind, a, b, c]);
-        id
+        Ok(id)
     }
 
     /// The entry of a cell, added if the batch does not have it yet.
     /// Rolls back all partial text/entry writes if a composite term overflows.
-    pub fn cell(&mut self, cell: Cell) -> sparkles::Result<u32> {
-        if let Some(id) = self.index.get(&cell) {
-            return Ok(*id);
+    pub fn cell(&mut self, term: Option<TermRef<'_>>) -> sparkles::Result<u32> {
+        // The graph dictionary owns its keys. Admit each clone while the
+        // borrowed graph batch (or decoded triple) still owns the source.
+        let bytes = match term {
+            None => 0,
+            Some(TermRef::NamedNode(n)) => n.as_str().len(),
+            Some(TermRef::BlankNode(n)) => n.as_str().len(),
+            Some(TermRef::Literal(l)) => {
+                l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+            }
+            Some(TermRef::Triple(t)) => {
+                let subject = match &t.subject {
+                    oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    oxrdf::NamedOrBlankNode::BlankNode(n) => n.as_str().len(),
+                };
+                subject
+                    + t.predicate.as_str().len()
+                    + size_of::<oxrdf::Triple>()
+                    + sparkles::sparql::output::term_bytes(&t.object)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| sparkles::Error::invalid("result term too large"))?
+            }
+        };
+        self.scratch.add(bytes)?;
+        let cell = term.map_or(Cell::DefaultGraph, |t| Cell::Term(t.into_owned()));
+        if let Some(&id) = self.index.get(&cell) {
+            drop(cell);
+            self.scratch.release(bytes)?;
+            return Ok(id);
         }
         let mark = self.mark();
-        let res = match &cell {
-            Cell::DefaultGraph => Ok(self.push_entry(DEFAULT_GRAPH, 0, 0, 0)),
-            Cell::Term(t) => self.term(t),
+        let res = match term {
+            None => self.push_entry(DEFAULT_GRAPH, 0, 0, 0),
+            Some(t) => self.term(t),
         };
         match res {
             Ok(id) => {
+                reserve_key(&mut self.index, &mut self.scratch)?;
                 self.index.insert(cell, id);
                 Ok(id)
             }
@@ -326,17 +448,17 @@ impl TermTable {
         }
     }
 
-    fn term(&mut self, t: &Term) -> sparkles::Result<u32> {
-        Ok(match t {
-            Term::NamedNode(n) => {
+    fn term(&mut self, t: TermRef<'_>) -> sparkles::Result<u32> {
+        match t {
+            TermRef::NamedNode(n) => {
                 let (a, b) = self.push_text(n.as_str())?;
                 self.push_entry(NAMED, a, b, 0)
             }
-            Term::BlankNode(n) => {
+            TermRef::BlankNode(n) => {
                 let (a, b) = self.push_text(n.as_str())?;
                 self.push_entry(BLANK, a, b, 0)
             }
-            Term::Literal(l) => match l.language() {
+            TermRef::Literal(l) => match l.language() {
                 Some(language) => {
                     let kind = match l.direction() {
                         None => LANG,
@@ -353,16 +475,13 @@ impl TermTable {
                     self.push_entry(TYPED, a, b, datatype)
                 }
             },
-            Term::Triple(t) => {
-                let subject = self.cell(Cell::Term(match &t.subject {
-                    NamedOrBlankNode::NamedNode(n) => n.clone().into(),
-                    NamedOrBlankNode::BlankNode(n) => n.clone().into(),
-                }))?;
-                let predicate = self.cell(Cell::Term(t.predicate.clone().into()))?;
-                let object = self.cell(Cell::Term(t.object.clone()))?;
+            TermRef::Triple(t) => {
+                let subject = self.cell(Some(t.subject.as_ref().into()))?;
+                let predicate = self.cell(Some(t.predicate.as_ref().into()))?;
+                let object = self.cell(Some(t.object.as_ref()))?;
                 self.push_entry(TRIPLE, subject, predicate, object)
             }
-        })
+        }
     }
 
     /// The entries of a quad of engine ids, each id decoded once per batch; `None` when
@@ -375,14 +494,14 @@ impl TermTable {
                 Some(e) => *e,
                 None => {
                     let res = if id == Id::DEFAULT_GRAPH {
-                        self.cell(Cell::DefaultGraph)
+                        self.cell(None)
                     } else {
                         // an id is one term, so the id map alone keeps it once
                         let Some(term) = snap.term(id) else {
                             self.rollback(mark);
                             return Ok(None);
                         };
-                        self.term(&term)
+                        self.term(term.as_ref())
                     };
                     match res {
                         Ok(e) => {
@@ -415,7 +534,7 @@ impl TermTable {
     pub fn keyed(
         &mut self,
         key: u64,
-        decode: impl FnOnce() -> sparkles::Result<Option<Term>>,
+        decode: impl FnOnce() -> sparkles::Result<Option<OwnedTerm>>,
     ) -> sparkles::Result<u32> {
         let round = self.round;
         if let Some((entry, asked)) = self.keys.get_mut(&key) {
@@ -427,7 +546,7 @@ impl TermTable {
         }
         let mark = self.mark();
         let entry = match decode()? {
-            Some(t) => match self.term(&t) {
+            Some(t) => match self.term(t.as_term().as_ref()) {
                 Ok(entry) => entry,
                 Err(e) => {
                     self.rollback(mark);
@@ -436,23 +555,38 @@ impl TermTable {
             },
             None => 0,
         };
+        reserve_key(&mut self.keys, &mut self.scratch)?;
         self.keys.insert(key, (entry, round));
         Ok(entry)
     }
 
     fn datatype(&mut self, iri: &str) -> sparkles::Result<u32> {
-        if let Some((_, id)) = self.datatypes.iter().find(|(d, _)| d == iri) {
+        if let Some((_, id)) = self
+            .datatypes
+            .iter()
+            .find(|(d, _)| &self.text[d.clone()] == iri)
+        {
             return Ok(*id);
         }
+        let start = self.text.len();
         let (a, b) = self.push_text(iri)?;
-        let id = self.push_entry(NAMED, a, b, 0);
-        self.datatypes.push((iri.to_owned(), id));
+        let id = self.push_entry(NAMED, a, b, 0)?;
+        grow(&mut self.datatypes, 1, &mut self.scratch)?;
+        self.datatypes.push((start..self.text.len(), id));
         Ok(id)
     }
 
     /// The finished batch: `cells` holds `rows` rows of `width` cells.
-    pub fn finish(self, cells: Vec<u32>, rows: usize, width: usize, done: bool) -> WireBatch {
-        let mut data = Vec::with_capacity(HEADER + self.entries.len() + cells.len());
+    pub fn finish(
+        self,
+        cells: Vec<u32>,
+        rows: usize,
+        width: usize,
+        done: bool,
+    ) -> sparkles::Result<WireBatch> {
+        let words = HEADER + self.entries.len() + cells.len();
+        let credit = self.budget.reserve(words * size_of::<u32>())?;
+        let mut data = Vec::with_capacity(words);
         data.extend([
             self.len() as u32,
             rows as u32,
@@ -461,13 +595,17 @@ impl TermTable {
         ]);
         data.extend_from_slice(&self.entries);
         data.extend_from_slice(&cells);
-        WireBatch {
+        Ok(WireBatch {
             text: Text {
                 text: self.text,
                 ascii: self.ascii,
+                _credit: self.text_credit,
             },
-            data: Words(data),
-        }
+            data: Words {
+                values: data,
+                _credit: credit,
+            },
+        })
     }
 }
 
@@ -477,7 +615,7 @@ mod tests {
 
     #[test]
     fn push_text_rejects_u32_utf16_offset_overflow_without_wrapping() {
-        let mut table = TermTable::new(4);
+        let mut table = TermTable::new(Budget::Scan).unwrap();
         table.units = u32::MAX - 2;
         assert_eq!(table.push_text("ab").unwrap(), (u32::MAX - 2, u32::MAX));
         assert!(table.ascii);
@@ -499,13 +637,148 @@ mod tests {
 
         // Composite terms (e.g. language-tagged literals) must roll back earlier fields
         // when a later field overflows.
-        let mut table = TermTable::new(4);
+        let mut table = TermTable::new(Budget::Scan).unwrap();
         table.units = u32::MAX - 1;
         let lit = oxrdf::Literal::new_language_tagged_literal("a", "en").unwrap();
-        let err = table.cell(Cell::Term(Term::Literal(lit))).unwrap_err();
+        let err = table.cell(Some(lit.as_ref().into())).unwrap_err();
         assert!(err.to_string().contains("UTF-16 offset"), "{err}");
         assert_eq!(table.units, u32::MAX - 1);
         assert!(table.text.is_empty());
         assert_eq!(table.len(), 1);
+    }
+
+    fn answer(shared: bool) -> sparkles::sparql::QueryResult {
+        let ds = sparkles::Dataset::memory();
+        let options = sparkles::sparql::QueryOptions {
+            no_cache: true,
+            max_memory_bytes: Some(if shared { 32 << 20 } else { 1 << 20 }),
+            pool: shared.then(|| sparkles::sparql::pool::QueryPool::new(8 << 20)),
+            ..Default::default()
+        };
+        sparkles::sparql::query(
+            ds.snapshot(),
+            "SELECT ?x WHERE { VALUES ?x { <urn:x> } }",
+            &options,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wire_text_and_final_words_refuse_before_allocation_and_refund_scratch() {
+        for shared in [false, true] {
+            let r = answer(shared);
+            let before = r.live_memory_bytes();
+            let kind = if shared {
+                sparkles::BudgetKind::ServerMemory
+            } else {
+                sparkles::BudgetKind::Memory
+            };
+            let limit = if shared { 8 << 20 } else { 1 << 20 };
+            let budget = Budget::Query(r.output_budget());
+            let mut table = TermTable::new(budget.clone()).unwrap();
+            table.push_text("held").unwrap();
+            let err = table.push_text(&"x".repeat(limit)).unwrap_err();
+            assert!(
+                matches!(err, sparkles::Error::BudgetExceeded(b) if b.kind == kind && b.limit == limit as u64)
+            );
+            assert_eq!(table.text, "held");
+            drop(table);
+            assert_eq!(r.live_memory_bytes(), before);
+            let table = TermTable::new(budget).unwrap();
+            let err = table
+                .finish(vec![0; limit / 4], 1, limit / 4, true)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, sparkles::Error::BudgetExceeded(b) if b.kind == kind && b.limit == limit as u64)
+            );
+            assert_eq!(r.live_memory_bytes(), before);
+        }
+    }
+
+    #[test]
+    fn cursor_close_leaves_the_wire_owners_charged() {
+        use crate::{NativeResult, open_query_cursor, pull};
+        use sparkles::sparql::{ExecutionMode, QueryExecution};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let ds = sparkles::Dataset::memory();
+        for text in [
+            "SELECT ?s WHERE { VALUES ?s { <urn:s> } }",
+            "CONSTRUCT { ?s <urn:p> 1 } WHERE { VALUES ?s { <urn:s> } }",
+            "CONSTRUCT { GRAPH <urn:g> { ?s <urn:p> 1 } } WHERE { VALUES ?s { <urn:s> } }",
+        ] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let opened = open_query_cursor(
+                None,
+                &ds,
+                text,
+                &serde_json::json!({}),
+                flag.clone(),
+                ExecutionMode::Streaming,
+            )
+            .unwrap();
+            let live: Box<dyn Fn() -> u64> = match &opened.0 {
+                QueryExecution::Select(c) => {
+                    let meter = c.memory_meter();
+                    Box::new(move || meter.live_bytes())
+                }
+                QueryExecution::Graph(_) => {
+                    let graph = opened.1.clone();
+                    Box::new(move || graph.used())
+                }
+                _ => panic!("expected a streaming query"),
+            };
+            let result = NativeResult::streaming(opened, flag).unwrap();
+            let WireBatch { text, data } = pull(
+                &result.cursor,
+                &result.statistics,
+                &result.cancel,
+                &result.close_requested,
+                1,
+                65536,
+            )
+            .unwrap()
+            .unwrap();
+            drop(result);
+            let held = live();
+            let bytes = text.text.capacity() as u64;
+            let words = (size_of::<u32>() * data.values.capacity()) as u64;
+            assert!(text.text.contains("urn:s"));
+            drop(text);
+            assert_eq!(live(), held - bytes);
+            let external = data.into_external();
+            assert_eq!(live(), held - bytes);
+            assert_eq!(external[1], 1);
+            drop(external);
+            assert_eq!(live(), held - bytes - words);
+        }
+    }
+
+    #[test]
+    fn published_buffers_hold_only_their_own_capacity_until_retired() {
+        for shared in [false, true] {
+            let r = answer(shared);
+            let before = r.live_memory_bytes();
+            let mut table = TermTable::new(Budget::Query(r.output_budget())).unwrap();
+            let id = r.table().get(0, 0).unwrap();
+            let entry = table.keyed(id.0, || r.term(id)).unwrap();
+            let mut cells = Vec::new();
+            table.reserve_row(&mut cells, COPY_WORDS).unwrap();
+            cells.resize(COPY_WORDS, entry);
+            let WireBatch { text, data } = table.finish(cells, COPY_WORDS, 1, true).unwrap();
+            let words = (size_of::<u32>() * data.values.capacity()) as u64;
+            assert_eq!(text.text, "urn:x");
+            assert_eq!(
+                r.live_memory_bytes(),
+                before + words + text.text.capacity() as u64
+            );
+            drop(text);
+            assert_eq!(r.live_memory_bytes(), before + words);
+            let external = data.into_external();
+            assert_eq!(r.live_memory_bytes(), before + words);
+            drop(external);
+            assert_eq!(r.live_memory_bytes(), before);
+        }
     }
 }

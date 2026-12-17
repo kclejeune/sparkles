@@ -9,6 +9,7 @@ mod admin;
 #[cfg(feature = "backup")]
 mod backups;
 mod catalog;
+mod credit;
 mod environment;
 mod input;
 mod prepared;
@@ -20,6 +21,7 @@ mod utilities;
 mod wire;
 pub use utilities::utility;
 
+use credit::{Budget, GraphGrant};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use parking_lot::Mutex;
@@ -35,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use wire::{Cell, TermTable, WireBatch};
+use wire::{TermTable, WireBatch};
 
 fn err(e: EngineError) -> napi::Error {
     let kind = match &e {
@@ -480,6 +482,8 @@ fn execution(v: &Value, in_transaction: bool) -> napi::Result<sparkles::sparql::
     })
     .map_err(|e| invalid(e.message()))
 }
+type OpenCursor = (sparkles::sparql::QueryExecution, GraphGrant);
+
 /// Open a query that the policy runs as a cursor or automatically (`mode`).
 fn open_query_cursor(
     deadline: Option<Instant>,
@@ -488,18 +492,18 @@ fn open_query_cursor(
     v: &Value,
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
-) -> sparkles::Result<sparkles::sparql::QueryExecution> {
+) -> sparkles::Result<OpenCursor> {
     let opts = read_options(ds, v, flag, false, deadline)?;
-    open_cursor_with(ds, text, v, &opts, mode)
+    open_cursor_with(ds, text, v, opts, mode)
 }
 
 fn open_cursor_with(
     ds: &Dataset,
     text: &str,
     v: &Value,
-    opts: &QueryOptions,
+    mut opts: QueryOptions,
     mode: sparkles::sparql::ExecutionMode,
-) -> sparkles::Result<sparkles::sparql::QueryExecution> {
+) -> sparkles::Result<OpenCursor> {
     let cursor_opts = sparkles::sparql::CursorOptions {
         batch_rows: v["batchSize"]
             .as_u64()
@@ -517,7 +521,16 @@ fn open_cursor_with(
             sparkles::sparql::FallbackPolicy::AllowMaterialization
         },
     };
-    sparkles::sparql::query_execution(query_snapshot(ds, v, opts)?, text, opts, &cursor_opts, mode)
+    let graph = GraphGrant::attach(&mut opts);
+    let execution = sparkles::sparql::query_execution(
+        query_snapshot(ds, v, &opts)?,
+        text,
+        &opts,
+        &cursor_opts,
+        mode,
+    )
+    .map_err(|e| graph.error(e))?;
+    Ok((execution, graph))
 }
 fn normalize_store_options(mut v: Value) -> Value {
     let defaults = sparkles::store::StoreOptions::default();
@@ -783,7 +796,7 @@ impl NativeDataset {
                 let cancellation = flag.clone();
                 let result = blocking(move || {
                     match open_query_cursor(deadline, &shared.ds, &text, &v, flag, mode)? {
-                        sparkles::sparql::QueryExecution::Eager(result) => {
+                        (sparkles::sparql::QueryExecution::Eager(result), _) => {
                             NativeResult::query(result.into_result()).with_first(first)
                         }
                         cursor => NativeResult::streaming(cursor, cancellation),
@@ -1285,7 +1298,7 @@ fn cancelled(flag: &AtomicBool) -> impl FnMut() -> sparkles::Result<()> + '_ {
 /// controls.
 const EAGER_CHECK: usize = 64;
 
-/// The rows `query_result_row` gives for a result.
+/// The number of rows a materialized result can send.
 fn query_result_len(r: &QueryResult) -> usize {
     if r.kind == QueryKind::Select {
         r.table().len()
@@ -1293,50 +1306,18 @@ fn query_result_len(r: &QueryResult) -> usize {
         r.triples().len() + r.quads().len()
     }
 }
-/// A quad as the four cells of a wire row: subject, predicate, object and graph.
-fn quad_cells(q: oxrdf::Quad) -> Vec<Option<Cell>> {
-    let graph = match q.graph_name {
-        oxrdf::GraphName::DefaultGraph => Cell::DefaultGraph,
-        oxrdf::GraphName::NamedNode(n) => Cell::Term(n.into()),
-        oxrdf::GraphName::BlankNode(n) => Cell::Term(n.into()),
-    };
-    vec![
-        Some(Cell::Term(q.subject.into())),
-        Some(Cell::Term(q.predicate.into())),
-        Some(Cell::Term(q.object)),
-        Some(graph),
-    ]
-}
-
-/// A SELECT row is decoded under the result's own memory budget, which can refuse.
-/// Graph rows are application copies of the result's triples and quads.
-fn query_result_row(r: &QueryResult, pos: usize) -> sparkles::Result<Option<Vec<Option<Cell>>>> {
+/// Borrow the engine's credited graph output until its wire copy is admitted.
+fn graph_row(r: &QueryResult, pos: usize) -> Option<oxrdf::QuadRef<'_>> {
     let triples = r.triples();
-    Ok(if r.kind == QueryKind::Select {
-        if pos < r.table().len() {
-            Some(
-                r.row(pos)?
-                    .values()
-                    .iter()
-                    .map(|term| term.clone().map(Cell::Term))
-                    .collect(),
-            )
-        } else {
-            None
-        }
-    } else if pos < triples.len() {
-        let t = &triples[pos];
-        Some(quad_cells(oxrdf::Quad::new(
-            t.subject.clone(),
-            t.predicate.clone(),
-            t.object.clone(),
-            oxrdf::GraphName::DefaultGraph,
-        )))
+    if pos < triples.len() {
+        Some(
+            triples[pos]
+                .as_ref()
+                .in_graph(oxrdf::GraphNameRef::DefaultGraph),
+        )
     } else {
-        r.quads()
-            .get(pos - triples.len())
-            .map(|q| quad_cells(q.clone()))
-    })
+        r.quads().get(pos - triples.len()).map(oxrdf::Quad::as_ref)
+    }
 }
 
 /// Close and drop a cursor after a wire-encoding failure (such as a `u32` UTF-16 offset
@@ -1377,11 +1358,37 @@ fn pull(
     max_bytes: u32,
 ) -> sparkles::Result<Option<WireBatch>> {
     let mut lock = cursor.lock();
+    let result = encode_batch(
+        &mut lock,
+        statistics,
+        cancel,
+        close_requested,
+        max_rows,
+        max_bytes,
+    );
+    // A refused batch can have advanced the engine cursor. Never resume it
+    // past rows the caller did not receive. Explicit close finalizes cancellation.
+    if let Err(error) = &result
+        && !matches!(error, EngineError::Cancelled)
+    {
+        close_cursor_for_wire_error(&mut lock, statistics);
+    }
+    result
+}
+
+fn encode_batch(
+    lock: &mut Option<Cursor>,
+    statistics: &Mutex<Option<String>>,
+    cancel: &Option<Arc<AtomicBool>>,
+    close_requested: &AtomicBool,
+    max_rows: u32,
+    max_bytes: u32,
+) -> sparkles::Result<Option<WireBatch>> {
     let Some(c) = lock.as_mut() else {
         return Ok(None);
     };
     let max_rows = max_rows.clamp(1, 65536) as usize;
-    let mut table = TermTable::new(max_rows);
+    let mut table = TermTable::new(c.rows.budget())?;
     let mut cells: Vec<u32> = Vec::new();
     let mut rows = 0usize;
     let mut width = 0usize;
@@ -1426,17 +1433,10 @@ fn pull(
                 drained = true;
                 break;
             };
-            match table.quad_ids(scan.snapshot(), q) {
-                Ok(Some(ids)) => {
-                    cells.extend_from_slice(&ids);
-                    width = 4;
-                    rows += 1;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    close_cursor_for_wire_error(&mut lock, statistics);
-                    return Err(e);
-                }
+            if let Some(ids) = table.quad_ids(scan.snapshot(), q)? {
+                cells.extend_from_slice(&ids);
+                width = 4;
+                rows += 1;
             }
             continue;
         }
@@ -1460,37 +1460,13 @@ fn pull(
                 drained = true;
                 break;
             };
-            // The first cell of a key in each batch of the query decodes its term, which
-            // asks the query's memory budget for it as every cell's decode did, and a
-            // refusal fails the wire batch. A later cell of the same key in the same
-            // query batch asks nothing: the reservation ends with the decode and the
-            // query does not run in between, so it would ask the same budget for the
-            // same term again.
+            // Keep the source owner through encoding. The wire dictionary
+            // reserves its own storage before copying any bytes.
             width = batch.width();
+            table.reserve_row(&mut cells, width)?;
             for column in 0..width {
                 cells.push(match batch.key(state.row, column)? {
-                    // The table keeps its own copy of the term's text, so the handle
-                    // and its credit end with the decode. Only wire-encoding failures
-                    // drop the cursor; decode errors (such as `Cancelled` during an
-                    // explicit `close()`) leave the cursor intact for `close()` to
-                    // finalize its statistics.
-                    Some(key) => {
-                        let mut decode_failed = false;
-                        match table.keyed(key, || {
-                            batch
-                                .term(state.row, column)
-                                .map(|term| term.map(|t| t.as_term().clone()))
-                                .inspect_err(|_| decode_failed = true)
-                        }) {
-                            Ok(entry) => entry,
-                            Err(e) => {
-                                if !decode_failed {
-                                    close_cursor_for_wire_error(&mut lock, statistics);
-                                }
-                                return Err(e);
-                            }
-                        }
-                    }
+                    Some(key) => table.keyed(key, || batch.term(state.row, column))?,
                     None => 0,
                 });
             }
@@ -1520,45 +1496,33 @@ fn pull(
                 r.output_budget().check()?;
             }
             width = view.width();
+            table.reserve_row(&mut cells, width)?;
             for column in 0..width {
                 let id = view.get(pos, column)?;
                 cells.push(if id.is_undef() {
                     0
                 } else {
-                    let mut decode_failed = false;
-                    match table.keyed(id.0, || {
-                        r.term(id)
-                            .map(|term| term.map(|t| t.as_term().clone()))
-                            .inspect_err(|_| decode_failed = true)
-                    }) {
-                        Ok(entry) => entry,
-                        Err(e) => {
-                            if !decode_failed {
-                                close_cursor_for_wire_error(&mut lock, statistics);
-                            }
-                            return Err(e);
-                        }
-                    }
+                    table.keyed(id.0, || r.term(id))?
                 });
             }
             rows += 1;
             continue;
         }
-        let row: Option<Vec<Option<Cell>>> = match &mut c.rows {
+        let row = match &mut c.rows {
             Rows::Streaming(_) => unreachable!("streamed rows are read above"),
             Rows::Graph(state) => {
                 if state.batch.as_ref().is_none_or(|b| state.row == b.len()) {
                     state.batch = None;
                     state.row = 0;
                     state.batch = cursor_batch(
-                        state.cursor.next_batch(),
+                        state.cursor.next_batch().map_err(|e| state.grant.error(e)),
                         &mut state.closed_by_cancel,
                         close_requested,
                         cancel,
                     )?;
                 }
                 state.batch.as_ref().map(|batch| {
-                    let row = quad_cells(batch.quads()[state.row].clone());
+                    let row = batch.quads()[state.row].as_ref();
                     state.row += 1;
                     row
                 })
@@ -1568,25 +1532,27 @@ fn pull(
                 None
             }
             Rows::Scan(..) => unreachable!("scans are read above"),
-            Rows::Query(r) => query_result_row(r, c.pos + rows)?,
-            Rows::Collected(r) => query_result_row(r.result(), c.pos + rows)?,
+            Rows::Query(r) => graph_row(r, c.pos + rows),
+            Rows::Collected(r) => graph_row(r.result(), c.pos + rows),
         };
         let Some(row) = row else {
             drained = true;
             break;
         };
-        width = row.len();
-        for cell in row {
-            cells.push(match cell {
-                Some(cell) => match table.cell(cell) {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        close_cursor_for_wire_error(&mut lock, statistics);
-                        return Err(e);
-                    }
-                },
-                None => 0,
-            });
+        width = 4;
+        table.reserve_row(&mut cells, width)?;
+        let graph = match row.graph_name {
+            oxrdf::GraphNameRef::DefaultGraph => None,
+            oxrdf::GraphNameRef::NamedNode(n) => Some(n.into()),
+            oxrdf::GraphNameRef::BlankNode(n) => Some(n.into()),
+        };
+        for cell in [
+            Some(row.subject.into()),
+            Some(row.predicate.into()),
+            Some(row.object),
+            graph,
+        ] {
+            cells.push(table.cell(cell)?);
         }
         rows += 1;
     }
@@ -1601,19 +1567,19 @@ fn pull(
     }
     // Commit `c.pos` only once the batch is complete and ready to publish, so a cancelled
     // or failed in-flight pull never overcounts `sentRows`.
-    c.pos += rows;
     // Materialized results and scans know they are drained once a row is missing. A
     // materialized result also knows it when the last row has been sent.
     if !drained {
         drained = match &c.rows {
-            Rows::Query(r) => c.pos >= query_result_len(r),
-            Rows::Collected(r) => c.pos >= query_result_len(r.result()),
+            Rows::Query(r) => c.pos + rows >= query_result_len(r),
+            Rows::Collected(r) => c.pos + rows >= query_result_len(r.result()),
             _ => false,
         };
     }
     let eager = matches!(c.rows, Rows::Query(_) | Rows::Collected(_) | Rows::Scan(..));
     let done = drained && eager;
-    let batch = table.finish(cells, rows, width, done);
+    let batch = table.finish(cells, rows, width, done)?;
+    c.pos += rows;
     if done {
         lock.take();
     } else {
@@ -1654,10 +1620,8 @@ impl SelectCursor {
             stats.status = sparkles::sparql::CursorStatus::Stopped;
             stats.error = None;
         }
-        if self
-            .batch
-            .as_ref()
-            .is_some_and(|batch| self.row < batch.len())
+        if (self.batch.as_ref().is_some_and(|b| self.row < b.len())
+            || (sent as u64) < stats.emitted_rows)
             && stats.status == sparkles::sparql::CursorStatus::Complete
         {
             stats.status = if closing {
@@ -1674,6 +1638,7 @@ impl SelectCursor {
     }
 }
 struct GraphStream {
+    grant: GraphGrant,
     cursor: sparkles::sparql::GraphCursor,
     batch: Option<sparkles::sparql::GraphBatch>,
     row: usize,
@@ -1686,7 +1651,8 @@ impl GraphStream {
             stats.status = sparkles::sparql::CursorStatus::Stopped;
             stats.error = None;
         }
-        if self.batch.as_ref().is_some_and(|b| self.row < b.len())
+        if (self.batch.as_ref().is_some_and(|b| self.row < b.len())
+            || (sent as u64) < stats.emitted_rows)
             && stats.status == sparkles::sparql::CursorStatus::Complete
         {
             stats.status = if closing {
@@ -1709,6 +1675,19 @@ enum Rows {
     Query(Box<QueryResult>),
     Collected(Box<sparkles::sparql::MaterializedResult>),
     Scan(Box<sparkles::QuadIter>, Option<[sparkles::id::Id; 4]>),
+}
+impl Rows {
+    fn budget(&self) -> Budget {
+        match self {
+            Self::Streaming(state) => Budget::Query(state.cursor.output_budget()),
+            Self::Graph(state) => Budget::Graph(state.grant.clone()),
+            Self::Query(result) => Budget::Query(result.output_budget()),
+            Self::Collected(result) | Self::Ask(result) => {
+                Budget::Query(result.result().output_budget())
+            }
+            Self::Scan(..) => Budget::Scan,
+        }
+    }
 }
 struct Cursor {
     rows: Rows,
@@ -1791,7 +1770,7 @@ impl NativeResult {
         }
     }
     fn streaming(
-        execution: sparkles::sparql::QueryExecution,
+        (execution, graph): OpenCursor,
         cancel: Arc<AtomicBool>,
     ) -> sparkles::Result<Self> {
         use sparkles::sparql::QueryExecution;
@@ -1839,6 +1818,7 @@ impl NativeResult {
                 closed_by_cancel: false,
             })),
             QueryExecution::Graph(cursor) => Rows::Graph(Box::new(GraphStream {
+                grant: graph,
                 cursor: *cursor,
                 batch: None,
                 row: 0,
@@ -1868,6 +1848,12 @@ impl NativeResult {
         if let Some((rows, bytes)) = first {
             // A drained result still sends an empty batch that says so, so that
             // JavaScript does not ask the pool for a batch that cannot come.
+            let budget = self
+                .cursor
+                .lock()
+                .as_ref()
+                .map(|c| c.rows.budget())
+                .unwrap_or(Budget::Scan);
             let batch = pull(
                 &self.cursor,
                 &self.statistics,
@@ -1876,8 +1862,10 @@ impl NativeResult {
                 rows,
                 bytes,
             )?;
-            *self.first.lock() =
-                Some(batch.unwrap_or_else(|| TermTable::new(0).finish(Vec::new(), 0, 0, true)));
+            *self.first.lock() = Some(match batch {
+                Some(batch) => batch,
+                None => TermTable::new(budget)?.finish(Vec::new(), 0, 0, true)?,
+            });
         }
         Ok(self)
     }
@@ -2439,7 +2427,7 @@ mod history_error_tests {
         )
         .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let exec = open_query_cursor(
+        let (exec, _) = open_query_cursor(
             None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
@@ -2472,12 +2460,8 @@ mod history_error_tests {
         assert!(first.is_some());
         assert_eq!(cursor.lock().as_ref().unwrap().pos, 1);
 
-        // Second pull encodes row 2 (`rows == 1`), then hits cancellation before finishing
-        // the batch; the discarded in-flight row must not inflate `sentRows` past 1.
-        // Force a 2-row pull where row 2 succeeds and row 3 observes cancellation via the
-        // query's cancel flag (set after one row by a tight budget/cancel boundary: here
-        // we verify both immediate decode cancel after prior sent rows and mid-batch cancel
-        // at the outer row check after encoding row 2).
+        // The second pull now checks cancellation when it reserves the wire
+        // header, even before it attempts to decode the next term.
         close_requested.store(true, Ordering::Release);
         cancel.store(true, Ordering::Release);
 
@@ -2504,22 +2488,27 @@ mod history_error_tests {
         )
         .unwrap();
         let cancel3 = Arc::new(AtomicBool::new(false));
-        let exec3 = open_query_cursor(
-            None,
-            &ds3,
-            "SELECT ?b WHERE { ?s <http://e/a> ?v OPTIONAL { ?s <http://e/b> ?b } } ORDER BY ?v",
-            &json!({}),
-            cancel3.clone(),
-            sparkles::sparql::ExecutionMode::Streaming,
-        )
-        .unwrap();
-        let sparkles::sparql::QueryExecution::Select(mut select_cursor3) = exec3 else {
-            panic!("expected streaming SELECT cursor");
+        // Use separate cancellation flags for the preloaded source batch
+        // and the receiving cursor. The wire header and unbound row must
+        // still be admitted so that cancellation occurs inside batch.term().
+        let stream = |flag| {
+            let (exec, _) = open_query_cursor(
+                None,
+                &ds3,
+                "SELECT ?b WHERE { ?s <http://e/a> ?v OPTIONAL { ?s <http://e/b> ?b } } ORDER BY ?v",
+                &json!({}),
+                flag,
+                sparkles::sparql::ExecutionMode::Streaming,
+            )
+            .unwrap();
+            let sparkles::sparql::QueryExecution::Select(cursor) = exec else {
+                panic!("expected streaming SELECT cursor");
+            };
+            cursor
         };
-        let preloaded3 = select_cursor3
-            .next_batch()
-            .unwrap()
-            .expect("expected 2-row batch");
+        let mut source = stream(cancel3.clone());
+        let select_cursor3 = stream(Arc::new(AtomicBool::new(false)));
+        let preloaded3 = source.next_batch().unwrap().expect("expected 2-row batch");
         assert_eq!(preloaded3.len(), 2);
         // Row 0 has `?b = None` (unbound, skips `batch.term()`), row 1 has `?b = <http://e/opt>`
         // (calls `batch.term()` and observes `cancel3`).
@@ -2573,7 +2562,7 @@ mod history_error_tests {
             sparkles::io::RdfFormat::NTriples,
         )
         .unwrap();
-        let exec = open_query_cursor(
+        let (exec, _) = open_query_cursor(
             None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",

@@ -13,20 +13,27 @@ mod dump_file;
 const CHUNK: usize = 64 << 10;
 enum StreamResult {
     Eager(Box<QueryResult>),
-    Streaming(QueryExecution),
+    Streaming(OpenCursor),
 }
 impl StreamResult {
     fn kind(&self) -> QueryKind {
         match self {
             Self::Eager(result) => result.kind,
-            Self::Streaming(execution) => execution.kind(),
+            Self::Streaming((execution, _)) => execution.kind(),
+        }
+    }
+
+    fn budget(&self) -> Budget {
+        match self {
+            Self::Eager(result) => Budget::Query(result.output_budget()),
+            Self::Streaming((execution, graph)) => Budget::for_execution(execution, graph.clone()),
         }
     }
 
     fn source(&mut self) -> results::Source<'_> {
         match self {
             Self::Eager(result) => results::Source::Result(result),
-            Self::Streaming(execution) => match execution {
+            Self::Streaming((execution, _)) => match execution {
                 QueryExecution::Eager(r) => results::Source::Result(r.result()),
                 QueryExecution::Ask(r) => results::Source::Result(r.result()),
                 QueryExecution::Select(c) => results::Source::Select(c),
@@ -496,20 +503,60 @@ impl ReaderSlot {
 }
 // Only the producer's successful final flush means EOF. Dropping the channel
 // without a terminal message must never turn a partial document into success.
-type Chunk = sparkles::Result<Option<Vec<u8>>>;
+type Chunk = sparkles::Result<Option<OutputChunk>>;
+
+pub struct OutputChunk {
+    bytes: Vec<u8>,
+    credit: credit::Credit,
+}
+
+impl ToNapiValue for OutputChunk {
+    unsafe fn to_napi_value(
+        env: napi::sys::napi_env,
+        val: Self,
+    ) -> napi::Result<napi::sys::napi_value> {
+        if matches!(val.credit, credit::Credit::Scan) {
+            // SAFETY: the caller supplied a valid N-API environment.
+            return unsafe { Buffer::to_napi_value(env, val.bytes.into()) };
+        }
+        // A runtime-owned copy retires query credit promptly, even if V8 keeps
+        // the JS Buffer for many more pulls without running its collector.
+        let mut out = std::ptr::null_mut();
+        // SAFETY: val owns the initialized bytes throughout the synchronous
+        // copy, env is supplied by N-API and out is writable.
+        let status = unsafe {
+            napi::sys::napi_create_buffer_copy(
+                env,
+                val.bytes.len(),
+                val.bytes.as_ptr().cast(),
+                std::ptr::null_mut(),
+                &mut out,
+            )
+        };
+        napi::check_status!(status, "failed to copy result chunk")?;
+        Ok(out)
+    }
+}
+
 struct Sink {
     sender: mpsc::Sender<Chunk>,
     buffer: Vec<u8>,
+    credit: credit::Credit,
+    budget: Budget,
+    refused: Option<EngineError>,
     reader: Option<ReaderSlot>,
     /// the deadline pause of the query written to this sink, which a wait for JavaScript
     /// to read adds to
     pause: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl Sink {
-    fn new(sender: mpsc::Sender<Chunk>, reader: Option<ReaderSlot>) -> Self {
+    fn new(sender: mpsc::Sender<Chunk>, reader: Option<ReaderSlot>, budget: Budget) -> Self {
         Sink {
             sender,
-            buffer: Vec::with_capacity(CHUNK),
+            buffer: Vec::new(),
+            credit: credit::Credit::Scan,
+            budget,
+            refused: None,
             reader,
             pause: None,
         }
@@ -519,7 +566,10 @@ impl Sink {
             return Ok(());
         }
         let closed = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed");
-        let bytes = std::mem::replace(&mut self.buffer, Vec::with_capacity(CHUNK));
+        let bytes = OutputChunk {
+            bytes: std::mem::take(&mut self.buffer),
+            credit: std::mem::replace(&mut self.credit, credit::Credit::Scan),
+        };
         let bytes = match self.sender.try_send(Ok(Some(bytes))) {
             Ok(()) => return Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
@@ -549,6 +599,13 @@ impl Write for Sink {
     fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
         let n = bytes.len();
         while !bytes.is_empty() {
+            if self.buffer.capacity() == 0 {
+                self.credit = self.budget.reserve(CHUNK).map_err(|e| {
+                    self.refused = Some(e);
+                    std::io::Error::other("query output allocation refused")
+                })?;
+                self.buffer = Vec::with_capacity(CHUNK);
+            }
             let take = bytes.len().min(CHUNK - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
@@ -585,8 +642,11 @@ impl NativeByteStream {
         self.content_type.to_owned()
     }
 
-    #[napi]
-    pub fn next<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, Option<Buffer>>> {
+    #[napi(ts_return_type = "Promise<Buffer | null>")]
+    pub fn next<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, Option<OutputChunk>>> {
         let receiver = self.receiver.clone();
         let flag = self.flag.clone();
         let pending = self.pending.lock().take();
@@ -600,6 +660,7 @@ impl NativeByteStream {
             loop {
                 if flag.load(Ordering::Relaxed) {
                     receiver.close();
+                    while receiver.try_recv().is_ok() {}
                     return Err(err(EngineError::Cancelled));
                 }
                 if let Ok(value) =
@@ -607,7 +668,6 @@ impl NativeByteStream {
                 {
                     return value
                         .ok_or_else(|| internal("stream producer stopped before completion"))?
-                        .map(|v| v.map(Buffer::from))
                         .map_err(err);
                 }
             }
@@ -619,6 +679,7 @@ impl NativeByteStream {
         self.pending.lock().take();
         if let Ok(mut receiver) = self.receiver.try_lock() {
             receiver.close();
+            while receiver.try_recv().is_ok() {}
         }
     }
 }
@@ -627,6 +688,7 @@ impl Drop for NativeByteStream {
         self.flag.store(true, Ordering::Relaxed);
         if let Ok(mut receiver) = self.receiver.try_lock() {
             receiver.close();
+            while receiver.try_recv().is_ok() {}
         }
     }
 }
@@ -840,7 +902,7 @@ impl NativeDataset {
         napi::bindgen_prelude::spawn_blocking(move || {
             let completion = sender.clone();
             let result = (|| {
-                let sink = Sink::new(sender, None);
+                let sink = Sink::new(sender, None, Budget::Scan);
                 let mut writer = compression.writer(sink, None, 1)?;
                 if let Some(graph) = graph {
                     shared.ds.dump_graph(graph.as_ref(), &mut writer, fmt)?;
@@ -910,7 +972,7 @@ impl NativeDataset {
         let workerflag = flag.clone();
         let opened = Instant::now();
         let (deadline, pause) = match &result {
-            StreamResult::Streaming(execution) => {
+            StreamResult::Streaming((execution, _)) => {
                 (execution.deadline(), execution.deadline_pause())
             }
             StreamResult::Eager(_) => (deadline, Default::default()),
@@ -923,8 +985,8 @@ impl NativeDataset {
             };
             let completion = sender.clone();
             let result = (|| {
-                let mut sink = Sink::new(sender, Some(slot));
-                if let StreamResult::Streaming(execution) = &result {
+                let mut sink = Sink::new(sender, Some(slot), result.budget());
+                if let StreamResult::Streaming((execution, _)) = &result {
                     sink.pause = Some(execution.deadline_pause());
                 }
                 let prefixes = if matches!(fmt, results::Format::Rdf(_)) {
@@ -935,7 +997,11 @@ impl NativeDataset {
                 let rows = results::RowCount::new();
                 let mut options = results::WriteOptions::new(fmt, &rows);
                 options.prefixes = &prefixes;
-                results::write(result.source(), options, &mut sink)?;
+                let written = results::write(result.source(), options, &mut sink);
+                if let Some(error) = sink.refused {
+                    return Err(error);
+                }
+                written?;
                 if workerflag.load(Ordering::Relaxed) {
                     return Err(EngineError::Cancelled);
                 }
@@ -962,5 +1028,27 @@ impl NativeDataset {
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             flag,
         })
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn queued_and_received_chunks_repay_only_when_freed() {
+        let ds = Dataset::memory();
+        let r = ds.query("SELECT ?x { VALUES ?x { 1 } }").unwrap();
+        let before = r.live_memory_bytes();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let mut sink = Sink::new(sender, None, Budget::Query(r.output_budget()));
+        sink.write_all(&vec![1; CHUNK + 1]).unwrap();
+        assert_eq!(r.live_memory_bytes(), before + 2 * CHUNK as u64);
+        let chunk = receiver.try_recv().unwrap().unwrap().unwrap();
+        assert_eq!(chunk.bytes.len(), CHUNK);
+        drop(sink);
+        assert_eq!(r.live_memory_bytes(), before + CHUNK as u64);
+        drop(chunk);
+        assert_eq!(r.live_memory_bytes(), before);
     }
 }

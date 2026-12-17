@@ -39,12 +39,12 @@ fn open_prepared_cursor(
     v: &Value,
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
-) -> sparkles::Result<sparkles::sparql::QueryExecution> {
+) -> sparkles::Result<OpenCursor> {
     let mut opts = read_options(ds, v, flag, false, deadline)?;
     if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
         promote_graph_bindings(&mut opts);
     }
-    open_cursor_with(ds, text, v, &opts, mode)
+    open_cursor_with(ds, text, v, opts, mode)
 }
 
 #[napi]
@@ -154,7 +154,7 @@ impl NativePreparedQuery {
             let cancellation = flag.clone();
             let result = blocking(move || {
                 match open_prepared_cursor(deadline, &shared.ds, &text, kind, &v, flag, mode)? {
-                    sparkles::sparql::QueryExecution::Eager(result) => {
+                    (sparkles::sparql::QueryExecution::Eager(result), _) => {
                         NativeResult::query(result.into_result()).with_first(first)
                     }
                     cursor => NativeResult::streaming(cursor, cancellation),

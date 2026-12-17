@@ -1,3 +1,4 @@
+import { adminOptions } from './admin-options.js';
 import { EventEmitter } from 'node:events';
 import {
   Administration,
@@ -69,7 +70,7 @@ import {
 } from './native.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { TermCache, quadBatches, type QuadInput } from './terms.js';
-const transactionContext = new AsyncLocalStorage<ReadonlySet<string>>();
+const transactionContext = new AsyncLocalStorage<ReadonlySet<string | symbol>>();
 /** The term numbering of each native dataset, which every wrapper of it must share. */
 const termCaches = new WeakMap<NativeDataset, TermCache>();
 function termsOf(handle: NativeDataset) {
@@ -721,10 +722,11 @@ export class Dataset extends Queryable implements QueryAdministration {
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
-    const controls = ['timeout', 'signal', 'onProgress'];
     if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
       supportedOptions(op, options, [
-        ...controls,
+        'timeout',
+        'signal',
+        'onProgress',
         'noWait',
         'unionDefaultGraph',
         'includeInferred',
@@ -740,74 +742,28 @@ export class Dataset extends Queryable implements QueryAdministration {
         'defaultGraph',
         'namedGraphs',
       ]);
-    } else if (op.startsWith('ontology.')) {
-      supportedOptions(op, options, [
-        ...controls,
-        'answersWhenStopped',
-        'maxMemoryBytes',
-        'maxRows',
-        'maxRowsProduced',
-        ...(lock ? ['noWait'] : []),
-        ...Object.keys(args),
-      ]);
-    } else if (
-      op.startsWith('settings.') ||
-      op === 'info' ||
-      op === 'stats' ||
-      op === 'compact' ||
-      op === 'applyPatch'
-    ) {
-      supportedOptions(op, options, [
-        ...controls,
-        ...(lock ? ['noWait'] : []),
-        ...(op === 'stats' ? ['at'] : []),
-        ...(op === 'applyPatch' ? ['message', 'ifHead'] : []),
-      ]);
     } else {
-      for (const key of [
-        'execution',
-        'allowMaterialization',
-        'batchSize',
-        'batchBytes',
-        'factory',
-        'describe',
-        'bindings',
-        'defaultGraph',
-        'namedGraphs',
-        'noCache',
-        'unionDefaultGraph',
-        'includeInferred',
-        'inference',
-        'aggregateErrors',
-        'maxRows',
-        'maxRowsProduced',
-        'maxMemoryBytes',
-      ] as const)
-        if ((options as QueryOptions)[key] !== undefined)
-          throw new UnsupportedError(`${op} does not support ${key}`);
-      if (options.noWait !== undefined && !lock)
-        throw new UnsupportedError(`${op} does not support noWait`);
-      if (!op.startsWith('evidence.')) {
-        supportedOptions(op, options, [
-          ...controls,
-          'answersWhenStopped',
-          'noWait',
-          ...Object.keys(args),
-        ]);
-      }
+      supportedOptions(op, options, adminOptions(op, lock));
     }
+    // Only these operations can return a valid answer after a stop request.
+    const answersWhenStopped =
+      (op === 'ontology.classify' && args.partial === true) ||
+      ['evidence.configure', 'evidence.propose', 'evidence.review', 'evidence.withdraw'].includes(
+        op,
+      );
+    const runOptions = answersWhenStopped ? { ...options, answersWhenStopped } : options;
+    const encode = (v: unknown) =>
+      JSON.stringify(v, (_, value) => (typeof value === 'bigint' ? value.toString() : value));
     const progress = makeProgress(options.onProgress);
     try {
       const value = JSON.parse(
         await this.run<string>(
-          options,
+          runOptions,
           (cancel) =>
             this.handle.admin(
               op,
-              typeof args === 'string'
-                ? args
-                : JSON.stringify(args, (_, v) => (typeof v === 'bigint' ? v.toString() : v)),
-              wireOptions(options),
+              typeof args === 'string' ? args : encode(args),
+              encode(wireObject(options)),
               cancel,
               progress.callback,
             ),
@@ -2065,6 +2021,8 @@ export class Transaction extends Queryable {
   private requests: Promise<unknown> = Promise.resolve();
   /** requests queued in `requests` and not settled, which a write must not overtake */
   private inflight = 0;
+  private producer?: symbol;
+
   private timer?: ReturnType<typeof setTimeout>;
   private longWarningTimer?: ReturnType<typeof setTimeout>;
   private readonly inputs = new AbortController();
@@ -2078,7 +2036,10 @@ export class Transaction extends Queryable {
     private options: UpdateOptions,
     private release: () => void,
   ) {
-    super(ds.options.queryDefaults ?? {});
+    // A transaction reads its private view eagerly, without a reader permit.
+    const { execution, allowMaterialization, noWait, at, ...defaultsForTx } =
+      ds.options.queryDefaults ?? {};
+    super(defaultsForTx);
     this.interrupted = new Promise((_, reject) => {
       this.interrupt = reject;
     });
@@ -2106,10 +2067,15 @@ export class Transaction extends Queryable {
     this.interrupt(reason);
     void this.rollback().catch(() => {});
   }
+  private checkProducer() {
+    if (this.producer && transactionContext.getStore()?.has(this.producer))
+      throw new ConflictError('A bulk input producer cannot wait on its own transaction');
+  }
   private async call<T>(
     options: OperationOptions,
     f: (cancel: NativeCancellation) => T | Promise<T>,
   ): Promise<T> {
+    this.checkProducer();
     if (this.ended) throw new InvalidInputError('Transaction has ended');
     options.signal?.throwIfAborted();
     // only an operation that takes the token gets one; a write such as `add` does not
@@ -2250,12 +2216,27 @@ export class Transaction extends Queryable {
     // Reserve the request before the first yield so a later write cannot pass it.
     const limits = this.batchLimits();
     return this.call({}, async () => {
-      let changed = 0n;
-      for await (const batch of quadBatches(quads, limits, this.inputs.signal)) {
-        this.inputs.signal.throwIfAborted();
-        changed += BigInt(await this.writeNow(insert, batch));
+      const producer = (this.producer = Symbol());
+      const context = new Set(transactionContext.getStore()).add(producer);
+      let applied = false;
+      try {
+        return await transactionContext.run(context, async () => {
+          let changed = 0n;
+          for await (const batch of quadBatches(quads, limits, this.inputs.signal)) {
+            this.inputs.signal.throwIfAborted();
+            changed += BigInt(await this.writeNow(insert, batch));
+            applied = true;
+          }
+          return changed;
+        });
+      } catch (e) {
+        // A JS iterator or encoder failure never reaches the native poison flag.
+        // Abort before settling this request, including for a queued commit.
+        if (applied) await this.rollback();
+        throw e;
+      } finally {
+        this.producer = undefined;
       }
-      return changed;
     });
   }
   addAll(quads: QuadInput) {
@@ -2309,6 +2290,7 @@ export class Transaction extends Queryable {
     );
   }
   async commit(): Promise<CommitReceipt> {
+    this.checkProducer();
     await this.requests;
     if (this.ended) throw new InvalidInputError('Transaction has ended');
     return receiptOf(JSON.parse((await this.end(true)) as string))!;

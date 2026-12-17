@@ -51,6 +51,12 @@ dictionary, cells and UTF-8 text. A row larger than the limit travels alone.
 The iterator requests at most one batch ahead. Ordinary, prepared and stored
 queries share the execution policy.
 
+The query memory limit covers native batch storage as well as query execution.
+Text and small arrays release their credit after the runtime copies them. Large
+arrays keep their native storage and credit until the runtime frees the backing
+buffer. A pull can therefore exceed the memory limit while an earlier batch is
+still live.
+
 - With the default `execution: 'auto'`, an ordinary unbound SELECT reads rows in bounded batches. Initial bindings can cause eager execution.
 - Use `execution: 'streaming'` to request a cursor. A streamed result has no `size`, pins its snapshot and can fail during iteration. Read it to completion or release it with `break` or `await rows.close()`.
 - Use `execution: 'eager'` to collect the answer before iteration and obtain its `size`.
@@ -99,15 +105,24 @@ try {
 
 Transaction queries run eagerly. Omit `execution` or set it to `'eager'`.
 Explicit `'auto'` and `'streaming'` fail inside a write transaction.
+Transactions ignore dataset defaults for `execution`, `allowMaterialization`,
+`noWait` and `at`. Other query defaults still apply.
 Use the transaction handle until the callback ends. Dataset writes and
 administrative calls that capture snapshots reject inside the callback.
 An escaped handle rejects further operations after the transaction ends.
+
+`tx.addAll`, `tx.addBatch` and `tx.deleteAll` keep their place in the transaction
+queue while consuming input. A producer that queues another operation on the
+same transaction gets a `ConflictError`. If input or encoding fails after a
+batch has succeeded, the whole transaction rolls back even when the caller
+catches the error.
 
 Ordinary writes accept `message`, `noWait` and `ifHead`. Set `ifHead` when
 beginning a transaction. `tx.update` rejects both `ifHead` and `dryRun`.
 For a preview without a commit, use `ds.update(text, { dryRun: true })` or
 a branch preview. Loads, administration and transactions do not support dry runs.
-Some administrative operations also reject `ifHead`.
+Stored query writes accept `ifVersion`. An unsupported condition such as
+`ifRevision` raises `UnsupportedError` before any change.
 
 ## Dataset ownership and durability
 

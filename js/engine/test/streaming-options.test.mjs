@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import {
   Dataset,
   Bindings,
+  BudgetExceededError,
   InvalidInputError,
   UnsupportedError,
   QueryTimeoutError,
@@ -100,6 +101,58 @@ test('local options reject ignored controls and malformed values before executio
   assert.equal((await ds.settings.describe.get()).mode, 'cbd');
 });
 
+test('unsupported administration conditions cannot overwrite a stored query', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  const { stored } = await ds.queries.put('guarded', { query: select });
+  for (const options of [{ ifRevision: 7 }, { ifMatch: 'stale' }, { ifHead: 0 }]) {
+    await assert.rejects(ds.queries.put('guarded', { query: describe }, options), UnsupportedError);
+    assert.deepEqual(await ds.queries.get('guarded'), stored);
+  }
+  await assert.rejects(ds.history.commits({ ifRevision: 7 }), UnsupportedError);
+  await assert.rejects(ds.evidence.configure({}, { ifRevision: 7 }), UnsupportedError);
+  await assert.rejects(ds.evidence.holds({ ifRevision: 7 }), UnsupportedError);
+  await assert.rejects(ds.ontology.summary({ limit: 5 }), UnsupportedError);
+  const changed = await ds.queries.put(
+    'guarded',
+    { query: describe },
+    { ifVersion: stored.version },
+  );
+  assert.notEqual(changed.stored.version, stored.version);
+});
+
+test('transaction reads inherit only applicable dataset defaults', async (t) => {
+  const ds = resource(
+    t,
+    Dataset.memory({
+      queryDefaults: {
+        execution: 'auto',
+        noWait: true,
+        at: 'head',
+        allowMaterialization: false,
+        prefixes: { ex: 'urn:' },
+        batchSize: 1,
+      },
+    }),
+  );
+  await ds.transaction(async (tx) => {
+    await tx.add(quad(1));
+    assert.equal((await (await tx.select('SELECT ?s WHERE { ?s ex:p ?o }')).toArray()).length, 1);
+    assert.equal((await (await tx.describe('DESCRIBE ex:s1')).toArray()).length, 1);
+    for (const options of [
+      { execution: 'auto' },
+      { at: 'head' },
+      { noWait: true },
+      { allowMaterialization: false },
+    ])
+      await assert.rejects(
+        tx.select(select, options),
+        (e) => e instanceof InvalidInputError || e instanceof UnsupportedError,
+      );
+  });
+  assert.equal(ds.options.queryDefaults.at, 'head');
+  assert.equal(ds.options.queryDefaults.execution, 'auto');
+});
+
 test('local defaults are copied and query overrides do not change later or prepared reads', async (t) => {
   const defaults = { prefixes: { ex: 'urn:' }, batchSize: 1, describe: { mode: 'scbd' } };
   const a = resource(t, Dataset.memory({ queryDefaults: defaults }));
@@ -189,6 +242,50 @@ test('native words remain owned by the recipient after close, and an unclaimed f
   await handle.close();
   await ds.close();
   assert.deepEqual(data, snapshot);
+});
+
+test('a batch must fit its copied terms together under the query limit', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  const input = Array.from({ length: 36 }, (_, i) => quad(i, 'x'.repeat(64 << 10) + i));
+  await ds.addAll(input);
+  for (const execution of ['eager', 'streaming']) {
+    const read = async (batchSize) => {
+      const rows = await ds.select(select, {
+        execution,
+        batchSize,
+        batchBytes: 4 << 20,
+        maxMemoryBytes: 2 << 20,
+      });
+      return (await rows.toArray()).length;
+    };
+    assert.equal(await read(1), input.length);
+    await assert.rejects(read(input.length), BudgetExceededError);
+  }
+});
+
+test('external query buffers survive cursor and dataset closure', async (t) => {
+  const ds = resource(t, Dataset.memory());
+  await ds.addAll(Array.from({ length: 1200 }, (_, i) => quad(i)));
+  const saved = [];
+  for (const execution of ['eager', 'streaming']) {
+    for (const query of [
+      select,
+      'CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }',
+      'CONSTRUCT { GRAPH <urn:g> { ?s <urn:p> ?o } } WHERE { ?s <urn:p> ?o }',
+    ]) {
+      const handle = await ds.handle.query(
+        query,
+        JSON.stringify({ execution, firstBatch: [1024, 1 << 20] }),
+        new native.Cancellation(),
+      );
+      const { data } = handle.takeFirst() ?? (await handle.nextBatch(1024, 1 << 20));
+      assert.ok(data.length > 4096);
+      saved.push([new Uint32Array(data.buffer), data.slice()]);
+      await handle.close();
+    }
+  }
+  await ds.close();
+  for (const [view, expected] of saved) assert.deepEqual(view, expected);
 });
 
 test('input batches bound encoded bytes and retain input order across oversized literals', async () => {

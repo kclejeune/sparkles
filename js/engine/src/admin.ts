@@ -13,6 +13,7 @@ import {
   QueryTimeoutError,
   decodeTerm,
   unsigned,
+  supportedOptions,
   aggregateSetting,
   describeOptions,
 } from '@sparkles-rdf/common';
@@ -1589,8 +1590,7 @@ export class Administration {
             projection: o.projection,
             lang: o.lang,
           },
-          // a partial answer comes after the timeout that stopped the run
-          o.partial ? ({ ...o, answersWhenStopped: true } as typeof o) : o,
+          o,
           o.target !== undefined,
         ),
       /**
@@ -1726,7 +1726,8 @@ export class Administration {
         call<Configuration>(
           'queries.put',
           {
-            ...options,
+            author: options.author,
+            message: options.message,
             name,
             definition,
             ifVersion: options.ifVersion === undefined ? undefined : unsigned(options.ifVersion),
@@ -2028,10 +2029,6 @@ export class Administration {
         reset: (o?: UpdateOptions) => call<void>('validation.guard.reset', {}, o, true),
       },
     };
-    const evidenceOpts = (o?: OperationOptions): OperationOptions | undefined =>
-      o ? { signal: o.signal, timeout: o.timeout } : undefined;
-    const evidenceWriteOpts = (o?: OperationOptions): OperationOptions =>
-      ({ ...(evidenceOpts(o) ?? {}), answersWhenStopped: true }) as OperationOptions;
     this.evidence = {
       settings: () => call<EvidenceSettingsStatus>('evidence.settings', {}, undefined, false),
       configure: (settings: Configuration | string, o?: OperationOptions) =>
@@ -2042,13 +2039,14 @@ export class Administration {
             : settings === undefined
               ? 'null'
               : settings) as unknown as Configuration,
-          evidenceWriteOpts(o),
+          o,
           true,
         ),
       detach: (graph: string) =>
         call<EvidenceSettingsStatus>('evidence.detach', { graph }, undefined, true),
-      holds: async (options: { onBranch?: string; after?: string; limit?: number } = {}) =>
-        call<EvidenceHoldsPage>(
+      holds: async (options: { onBranch?: string; after?: string; limit?: number } = {}) => {
+        supportedOptions('evidence.holds', options, ['onBranch', 'after', 'limit']);
+        return call<EvidenceHoldsPage>(
           'evidence.holds',
           {
             onBranch: options.onBranch,
@@ -2057,12 +2055,14 @@ export class Administration {
           },
           undefined,
           false,
-        ),
+        );
+      },
       acquireHold: async (
         commits: { commit: number | bigint; branch?: string; branchId?: string }[],
         options: { id?: string } = {},
-      ) =>
-        call<EvidenceHoldAcquired>(
+      ) => {
+        supportedOptions('evidence.acquireHold', options, ['id']);
+        return call<EvidenceHoldAcquired>(
           'evidence.acquireHold',
           {
             ...(options.id !== undefined ? { id: options.id } : {}),
@@ -2070,7 +2070,8 @@ export class Administration {
           },
           undefined,
           true,
-        ),
+        );
+      },
       releaseHold: (id: string) => call<boolean>('evidence.releaseHold', { id }, undefined, true),
       resolve: async (
         references: Configuration[] | Configuration,
@@ -2084,7 +2085,7 @@ export class Administration {
               Array.isArray(references) ? { references } : references,
             ),
           },
-          evidenceOpts(options),
+          options,
           false,
         ),
       propose: async (proposal: Configuration, options: EvidenceWriteOptions = {}) =>
@@ -2096,7 +2097,7 @@ export class Administration {
             author: options.author,
             request: validateProposeRequest(proposal),
           },
-          evidenceWriteOpts(options),
+          options,
           true,
         ),
       review: async (review: Configuration, options: EvidenceWriteOptions = {}) =>
@@ -2108,7 +2109,7 @@ export class Administration {
             author: options.author,
             request: validateReviewRequest(review),
           },
-          evidenceWriteOpts(options),
+          options,
           true,
         ),
       withdraw: async (withdrawal: Configuration, options: EvidenceWriteOptions = {}) =>
@@ -2120,7 +2121,7 @@ export class Administration {
             author: options.author,
             request: validateWithdrawRequest(withdrawal),
           },
-          evidenceWriteOpts(options),
+          options,
           true,
         ),
       claimStates: async (
@@ -2136,14 +2137,14 @@ export class Administration {
             policy,
             claims,
           },
-          evidenceOpts(options),
+          options,
           false,
         ),
       resolveEntities: (policy: string, entities: string[], options: EvidenceReadOptions = {}) =>
         call<EvidenceEntitiesResult>(
           'evidence.resolveEntities',
           { branch: options.branch, policy, entities },
-          evidenceOpts(options),
+          options,
           false,
         ),
       findDependents: (
@@ -2157,7 +2158,7 @@ export class Administration {
             changed,
             transitive: options.transitive ?? false,
           },
-          evidenceOpts(options),
+          options,
           false,
         ),
     };
