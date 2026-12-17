@@ -969,7 +969,7 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
 
     // 1. Compact group representation + live Ledger credit retention under unbounded meter.
-    let setup_live = scratch(|s| {
+    let (setup_live, setup_peak) = scratch(|s| {
         let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
             .unwrap()
             .unwrap();
@@ -980,7 +980,7 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
             preds.push(kb.intern(Con::Atom(l_id), s).unwrap());
             preds.push(kb.intern(Con::Atom(r_id), s).unwrap());
         }
-        let kb_live = s.meter.live();
+        let kb_usage = (s.meter.live(), s.meter.peak());
         let mut work = WORK;
         let mut search = Search::new(&mut kb, s, &mut work);
         let (told, credit) = search
@@ -1016,13 +1016,15 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
 
         drop(search);
         kb.mem.free(s);
-        kb_live
+        kb_usage
     });
 
     // 3. Tight Meter cap rejects `build_count_told` via `Error::Memory` and restores meter cleanly.
     let limits = Limits::default();
-    let tight_cap = setup_live.saturating_add(512);
-    let admit = |bytes: usize| bytes <= tight_cap;
+    // Reading the KB temporarily holds more than its retained representation.
+    // Admit exactly the measured setup peak, then bound projection scratch.
+    let cap = Cell::new(setup_peak);
+    let admit = |bytes: usize| bytes <= cap.get();
     let meter = Meter::new(Some(&admit));
     let s = Scratch {
         meter: &meter,
@@ -1031,7 +1033,7 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
     };
     let mark = s.meter.mark();
     let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, &s)
-        .expect("KB setup must succeed under tight_cap")
+        .expect("KB setup must fit its measured peak")
         .expect("KB must read");
     let mut preds = Vec::with_capacity(2 * n);
     for i in 0..n {
@@ -1040,6 +1042,8 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
         preds.push(kb.intern(Con::Atom(l_id), &s).unwrap());
         preds.push(kb.intern(Con::Atom(r_id), &s).unwrap());
     }
+    assert_eq!(s.meter.live(), setup_live);
+    cap.set(setup_live.checked_add(512).unwrap());
     let mut work = WORK;
     let mut search = Search::new(&mut kb, &s, &mut work);
     let res = search.build_count_told(&preds);

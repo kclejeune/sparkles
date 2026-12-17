@@ -172,6 +172,13 @@ impl Obl {
         }
     }
 
+    // Obligation order makes (kind, depth, target) a contiguous range.
+    // Test the target once before looking up any source in that range.
+    pub(super) fn group_key(self, rows: &Closure) -> (u8, usize, u32) {
+        let (kind, depth, target, _) = self.key(rows);
+        (kind, depth, target)
+    }
+
     pub(super) fn seeds<'a>(
         self,
         low: &'a Taxonomy,
@@ -186,6 +193,45 @@ impl Obl {
         .into_iter()
         .flatten()
     }
+}
+
+/// Serial retries and parallel workers report the same evidence. A complete
+/// answer settles the requested batch. A partial countermodel settles just
+/// its own class pair, never a descendant, top query or individual type.
+/// The decision vector is already admitted by the worker or batch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_evidence(
+    obls: &[Obl],
+    indices: &[usize],
+    settled: &mut [bool],
+    complete: bool,
+    mut pairs: Vec<(u32, u32)>,
+    proofs: &Proofs<'_>,
+    rows: &Closure,
+    s: &Scratch<'_>,
+) -> Result<usize, ScanStop> {
+    if !complete {
+        sort_unique(&mut pairs, s)?;
+    }
+    let mut count = 0;
+    for &i in indices {
+        s.scan_step()?;
+        if settled[i] {
+            continue;
+        }
+        if complete
+            || match obls[i] {
+                Obl::Sub(x, d) => {
+                    pairs.binary_search(&(x, d)).is_ok() || proofs.answers(x, d, rows, s)?
+                }
+                _ => false,
+            }
+        {
+            settled[i] = true;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 pub(super) fn sort_unique<T: Ord + Copy>(v: &mut Vec<T>, s: &Scratch<'_>) -> Result<(), ScanStop> {
@@ -267,6 +313,57 @@ impl Queries {
 mod tests {
     use super::super::tests::{class, classify, ontology};
     use super::*;
+
+    #[test]
+    fn partial_evidence_distinguishes_proof_inheritance_from_model_refutation() {
+        let input = ontology("SubClassOf(:X :Y) Declaration(Class(:Z))");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let low = classify(&axioms, &Limits::default()).0.taxonomy;
+        let id = |name: &str| low.node_of(&class(name)).unwrap() as u32;
+        let (x, y, z) = (id("X"), id("Y"), id("Z"));
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let rows = closure(&low, false, &s).unwrap().unwrap();
+        let obls = [
+            Obl::Sub(y, z),
+            Obl::Sub(x, z),
+            Obl::Top(z),
+            Obl::Ind(y as usize, z),
+        ];
+        let mut proofs = Proofs::new(&s);
+        let mut settled = [false; 4];
+        let all = [0, 1, 2, 3];
+        assert_eq!(
+            apply_evidence(
+                &obls,
+                &all,
+                &mut settled,
+                false,
+                vec![(y, z); 2],
+                &proofs,
+                &rows,
+                &s
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(settled, [true, false, false, false]);
+        proofs.insert(y, z, &s).unwrap();
+        assert_eq!(
+            apply_evidence(&obls, &all, &mut settled, false, vec![], &proofs, &rows, &s).unwrap(),
+            1
+        );
+        assert_eq!(settled, [true, true, false, false]);
+        assert_eq!(
+            apply_evidence(&obls, &all, &mut settled, true, vec![], &proofs, &rows, &s).unwrap(),
+            2
+        );
+        assert_eq!(settled, [true; 4]);
+    }
 
     #[test]
     fn sibling_attempts_keep_only_the_returned_rows_under_an_exact_cap() {

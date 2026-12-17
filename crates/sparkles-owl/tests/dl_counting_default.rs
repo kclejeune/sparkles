@@ -183,3 +183,61 @@ fn finite_bounds_rebuild_named_types_after_an_edit() {
         }
     }
 }
+
+#[test]
+fn counting_at_the_work_boundary_preserves_proofs_and_partial_answers() {
+    let input = axioms(CLASH);
+    let classify = |threads, dl_work, bounds| {
+        let mut classifier = Classifier::of(&input);
+        let out = classifier
+            .classify(&Limits {
+                threads,
+                dl_work,
+                bounds,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(out.complete, classifier.excluded().is_empty());
+        out
+    };
+    let reference = classify(1, None, false);
+    assert!(reference.complete && reference.consistent);
+    let work = reference.stats.dl_work;
+    assert!(work > 1);
+    // The one open obligation is A ⊑ ⊥. C has the same minimum and lacks
+    // the conflicting maximum, so no proof may transfer from A to C.
+    for threads in [1, 4] {
+        for cap in [1, work - 1, work, work + 1] {
+            for bounds in [false, true] {
+                let out = classify(threads, Some(cap), bounds);
+                assert!(out.consistent);
+                assert!(!out.taxonomy.is_unsatisfiable(&c("C")));
+                if out.complete {
+                    assert_eq!(out.taxonomy, reference.taxonomy);
+                } else {
+                    assert!(out.stats.dl_counting_over);
+                    assert!(!out.taxonomy.is_unsatisfiable(&c("A")));
+                    for sub in out.taxonomy.classes() {
+                        for sup in out.taxonomy.classes() {
+                            if out.taxonomy.is_subclass(sub, sup) {
+                                assert!(reference.taxonomy.is_subclass(sub, sup));
+                            }
+                        }
+                    }
+                }
+                if cap == 1 {
+                    assert_eq!(out.complete, bounds);
+                }
+                eprintln!(
+                    "counting threads={threads} cap={cap} bounds={bounds} complete={} settled={} dl_work={} tableau={} peak={} reference_work={work} reference_peak={}",
+                    out.complete,
+                    out.stats.bounds_settled,
+                    out.stats.dl_work,
+                    out.stats.bounds_tableau,
+                    out.stats.peak_memory,
+                    reference.stats.peak_memory
+                );
+            }
+        }
+    }
+}
