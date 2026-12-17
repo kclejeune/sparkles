@@ -1390,19 +1390,17 @@ impl Store {
         // the spatial index base of the new generation, built now rather than at the
         // switch: it depends on the generation alone, and the switch adds the overlay of
         // the commits carried over
-        let geo = if o.geo_at_switch {
-            None
-        } else {
-            let tg = Instant::now();
+        let prepare_geo = || {
             let base_only = self.base_snapshot(&gen_, base.seq);
             let stop = || cancelled();
-            let pre = match &pool {
+            match &pool {
                 Some(p) => p.install(|| self.prebuild_geo(&base_only, &snap0, &stop)),
                 None => self.prebuild_geo(&base_only, &snap0, &stop),
-            };
-            build += tg.elapsed();
-            pre
+            }
         };
+        let tg = Instant::now();
+        let geo = if o.geo_at_switch { None } else { prepare_geo() };
+        build += tg.elapsed();
         // the vector indexes too: carried over from the old generation's, so searches
         // after the switch use a graph at once
         {
@@ -1419,6 +1417,29 @@ impl Store {
         if cancelled() {
             return Err(Error::Cancelled);
         }
+        // A reconfiguration during the spatial or vector build would otherwise
+        // force a full scan while holding the writer lock. Retry once, releasing
+        // the old base and its lease first. The switch still checks the owner
+        // and epoch under the lock, so another race cannot publish a stale base.
+        #[cfg(feature = "geo")]
+        let geo = if !o.geo_at_switch
+            && self.geo.load().is_some()
+            && geo
+                .as_ref()
+                .is_none_or(|pre| !self.geo_prebuild_current(pre))
+        {
+            drop(geo);
+            let tg = Instant::now();
+            let fresh = prepare_geo();
+            build += tg.elapsed();
+            self.failpoint("compact-geo-restaged");
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            fresh
+        } else {
+            geo
+        };
         // The version of the new log. A keyspace enabled during the build needs a log of
         // version 3, so the compaction is then abandoned and runs again (spec C26 §7).
         let candidate_version =

@@ -953,3 +953,84 @@ fn crash_between_the_fence_and_index_publication() {
         }
     }
 }
+
+/// Reconfigure after staging, then race the bounded retry too. The replacement
+/// spatial owner deliberately reuses epoch one. The text replacement excludes
+/// the old predicate. Both views must also include the intervening commits.
+#[cfg(all(feature = "geo", feature = "text"))]
+#[test]
+fn compaction_rechecks_both_indexes_after_off_lock_restaging() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(dir.path(), options()).unwrap());
+    point(&s, "seed", 0., 0.).unwrap();
+    label(&s, "seed", "original").unwrap();
+    update(&s, "INSERT DATA { <urn:hidden> <urn:other> \"excluded\" }").unwrap();
+    s.enable_text(Default::default()).unwrap();
+    s.enable_geo(Default::default()).unwrap();
+    let old = s.snapshot();
+    assert_eq!(text_hits(old.clone(), "excluded").unwrap().len(), 1);
+    let (first, resume) = pause(&s, "compact-indexed");
+    let (second, finish) = pause(&s, "compact-geo-restaged");
+    let compactor = {
+        let s = s.clone();
+        thread::spawn(move || s.compact_with(&CompactOptions::default()))
+    };
+    first.recv_timeout(Duration::from_secs(30)).unwrap();
+    s.disable_geo().unwrap();
+    s.enable_geo(crate::geo::GeoConfig {
+        wgs84: false,
+        ..Default::default()
+    })
+    .unwrap();
+    s.enable_text(crate::text::TextConfig {
+        predicates: crate::text::PredicateSet::Only(vec![LABEL.into()]),
+        ..Default::default()
+    })
+    .unwrap();
+    label(&s, "later", "visible").unwrap();
+    resume.send(()).unwrap();
+    second.recv_timeout(Duration::from_secs(30)).unwrap();
+    s.rebuild_geo().unwrap();
+    point(&s, "later", 1., 1.).unwrap();
+    let current = s.snapshot();
+    let owner = current.text.as_ref().unwrap().owner;
+    assert_ne!(owner, old.text.as_ref().unwrap().owner);
+    finish.send(()).unwrap();
+    assert!(compactor.join().unwrap().unwrap().abandoned.is_none());
+    let snap = s.snapshot();
+    assert_ne!(snap.generation.uid, old.generation.uid);
+    let spatial = snap.geo.as_ref().unwrap();
+    assert_eq!(spatial.generation, snap.generation.uid);
+    assert_eq!(spatial.commit, snap.commit);
+    assert!(!spatial.config.wgs84);
+    assert_eq!(spatial.epoch, current.geo.as_ref().unwrap().epoch);
+    assert_eq!(snap.text.as_ref().unwrap().owner, owner);
+    assert_eq!(snap.text.as_ref().unwrap().seq, snap.commit);
+    assert_eq!(
+        window(snap.clone(), [-1., -1., 2., 2.]),
+        (
+            BTreeSet::from(["<urn:seed>".into(), "<urn:later>".into()]),
+            false
+        )
+    );
+    assert!(text_hits(snap.clone(), "excluded").unwrap().is_empty());
+    assert_eq!(
+        text_hits(snap.clone(), "visible").unwrap(),
+        BTreeSet::from(["urn:later".into()])
+    );
+    s.text.load_full().unwrap().checkpoint().unwrap();
+    assert_eq!(text_payload_seq(dir.path()), Some(snap.commit));
+    drop((s, current, old, snap));
+    let reopened = Store::open(dir.path(), options()).unwrap();
+    assert_eq!(
+        text_hits(reopened.snapshot(), "visible").unwrap(),
+        BTreeSet::from(["urn:later".into()])
+    );
+    assert!(
+        text_hits(reopened.snapshot(), "excluded")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(reopened.wait_geo().unwrap().state, "ready");
+    assert_eq!(window(reopened.snapshot(), [-1., -1., 2., 2.]).0.len(), 2);
+}
