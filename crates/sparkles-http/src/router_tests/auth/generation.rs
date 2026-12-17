@@ -133,6 +133,123 @@ async fn backup_and_peer_roster_wait_for_both_publication_fences() {
     }
 }
 
+#[cfg(feature = "backup")]
+mod backup_reload {
+    use super::*;
+    use sparkles_runtime::backup::{BackupState, config::ConfigFile};
+    use tokio::time::timeout;
+
+    const BASE: &str = "version = 1\n[repositories.local]\ntype = 'fs'\npath = '/srv/local'\n";
+    const POLICY: &str = "[policies.nightly]\nrepository = 'local'\nschedule = '30 2 * * *'\n";
+    const BODY: &str = r#"{"name":"nightly","repository":"local","schedule":"0 3 * * *"}"#;
+    const PATH: &str = "/$/backup-policies";
+
+    fn server() -> AuthServer {
+        AuthServer::build(Fixture::default(), |dir, config, fixture| {
+            auth_test_support::open_state_with(
+                dir,
+                config,
+                fixture,
+                |d| auth_test_support::default_app_state(d, Default::default()),
+                |state, _| {
+                    let path = dir.join("backup.toml");
+                    std::fs::write(&path, BASE).unwrap();
+                    state.backup = Some(Arc::new(BackupState::new(dir, Some(path), 1).unwrap()));
+                },
+                router,
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_policy_creation_waits_for_staged_registry_without_blocking_reads() {
+        let s = server();
+        let registry = s.state.backup.as_ref().unwrap().registry.clone();
+        let file = ConfigFile::parse(&format!("{BASE}{POLICY}")).unwrap();
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let wait = Duration::from_secs(3);
+        let publish = tokio::task::spawn_blocking(move || {
+            let apply = registry.stage_configured(&file).unwrap();
+            ready.send(()).unwrap();
+            resume.recv_timeout(wait * 3).unwrap();
+            apply();
+        });
+        timeout(wait, staged).await.unwrap().unwrap();
+
+        // A policy writer must wait outside both maps. The old repository
+        // remains readable while the publisher waits for authority.
+        use sparkles_runtime::http::probe::{CURRENT, Gate, Probe};
+        let gate = Arc::new(Gate::default());
+        let probe = Probe {
+            blocking: Some(gate.clone()),
+            ..Default::default()
+        };
+        let app = s.app.clone();
+        let create = tokio::spawn(CURRENT.scope(probe, async move {
+            post_json_user(&app, "alice", PATH, BODY).await
+        }));
+        timeout(wait, gate.entered.notified()).await.unwrap();
+        gate.release();
+        assert!(
+            timeout(Duration::from_millis(100), gate.done.notified())
+                .await
+                .is_err()
+        );
+        let old = timeout(
+            wait,
+            get_as(&s.app, "/$/repositories/local", Some(&b("alice"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old.status, StatusCode::OK, "{}", old.text());
+        assert_eq!(old.json()["policies"], serde_json::json!([]));
+        release.send(()).unwrap();
+        timeout(wait, publish).await.unwrap().unwrap();
+        let result = timeout(wait, create).await.unwrap().unwrap();
+        assert_eq!(result.status, StatusCode::CONFLICT, "{}", result.text());
+        assert_eq!(result.err()["code"], "policy-exists");
+        let new = get_as(&s.app, "/$/repositories/local", Some(&b("alice"))).await;
+        assert_eq!(new.json()["policies"], serde_json::json!(["nightly"]));
+    }
+
+    #[tokio::test]
+    async fn rejected_registry_conflict_preserves_authority_and_open_change_feed() {
+        let s = server();
+        let created = post_json_user(&s.app, "alice", PATH, BODY).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+        let after = head(&s.state, "wiki");
+        let mut feed = open_stream(
+            &s,
+            &format!("/wiki/changes?after={after}"),
+            &[("authorization", &b("bob"))],
+        )
+        .await;
+        let epoch = s.state.access_epoch();
+        s.write_config(&Fixture {
+            bob_wiki: false,
+            ..s.fixture.clone()
+        });
+        let path = s.dir.path().join("backup.toml");
+        std::fs::write(&path, format!("{BASE}{POLICY}")).unwrap();
+        let src = Arc::new(Sources::default());
+        let error = src.clone().reload(s.state.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid backup registry"),
+            "{error}"
+        );
+        assert_eq!(s.state.access_epoch(), epoch);
+        let result = update_as(&s.app, "wiki", &b("alice"), &insert(1)).await;
+        assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+        let (event, data) = next_event(&mut feed, &mut String::new()).await;
+        assert_eq!(event, "commit", "{data}");
+
+        std::fs::write(path, BASE).unwrap();
+        assert_eq!(src.reload(s.state.clone()).await.unwrap(), 1);
+        assert_ne!(s.state.access_epoch(), epoch);
+    }
+}
+
 async fn blocked_reload(
     st: &Arc<AppState>,
     src: Sources,

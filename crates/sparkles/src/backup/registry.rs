@@ -166,6 +166,8 @@ pub struct Registry {
     /// serializes the writes of `repositories.json`, so an older snapshot never
     /// overwrites a newer one
     saving: Mutex<()>,
+    /// Serializes changes to repository and policy names, including persistence
+    /// and rollback. Take this before either map, then repositories before policies.
     pub(crate) mutation: Mutex<()>,
 }
 
@@ -252,6 +254,12 @@ fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> anyhow::Result
 }
 
 impl Registry {
+    /// Serialize an API policy edit with repository changes and staged reloads.
+    /// Hold through persistence and any rollback, without holding a map across I/O.
+    pub fn policy_mutation(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.mutation.lock()
+    }
+
     /// Register a prepared repository after the caller's credential and network checks.
     pub fn insert_repository(
         &self,
@@ -262,6 +270,7 @@ impl Registry {
         let name = entry.config.name.clone();
         let mut repos = self.repos.write();
         if repos.contains_key(&name)
+            || self.policies.read().contains_key(&name)
             || repos.values().any(|e| {
                 e.config.same_location(&entry.config) || entry.id.is_some_and(|id| e.id == Some(id))
             })
@@ -326,8 +335,8 @@ impl Registry {
     /// Unregister an API repository, refusing fixed entries and policy users.
     pub fn remove_repository(&self, dir: Option<&Path>, name: &str) -> Result<bool, BackupError> {
         let _guard = self.mutation.lock();
-        let users = self.policy_users(name);
         let mut repos = self.repos.write();
+        let users = self.policy_users(name);
         let Some(entry) = repos.get(name) else {
             return Ok(false);
         };
@@ -410,7 +419,8 @@ impl Registry {
                 encryption: None,
             })
             .collect();
-        self.replace_entries(config, new_repos)
+        self.stage_entries(config, new_repos)?();
+        Ok(())
     }
 
     /// Load trusted operator references without enabling providers for API entries.
@@ -426,23 +436,37 @@ impl Registry {
     /// Replace trusted TOML entries. Encrypted handles are invalidated on every reload,
     /// even if references are identical, so replaced key material is resolved again.
     pub fn replace_configured(&self, config: &ConfigFile) -> anyhow::Result<()> {
+        self.stage_configured(config)?();
+        Ok(())
+    }
+
+    /// Reserve the validated names until the caller publishes or drops the update.
+    /// Readers can still inspect the serving maps while publication waits on authority.
+    pub fn stage_configured<'a>(
+        &'a self,
+        config: &ConfigFile,
+    ) -> anyhow::Result<impl FnOnce() + use<'a>> {
         let new_repos = config.configured_repositories()?;
         if !cfg!(feature = "backup-encryption") && new_repos.iter().any(|r| r.encryption.is_some())
         {
             bail!("encrypted repository configuration requires the backup-encryption feature");
         }
-        self.replace_entries(config, new_repos)
+        self.stage_entries(config, new_repos)
     }
 
-    fn replace_entries(
-        &self,
+    fn stage_entries<'a>(
+        &'a self,
         config: &ConfigFile,
         new_repos: Vec<ConfiguredRepository>,
-    ) -> anyhow::Result<()> {
-        let _guard = self.mutation.lock();
+    ) -> anyhow::Result<impl FnOnce() + use<'a>> {
         let new_policies = config.policy_configs();
-        let mut repos = self.repos.write();
-        let mut policies = self.policies.write();
+        let rules = ApiRules {
+            credentials: config.credential_sources(),
+            fs_roots: config.api.fs_roots.iter().map(PathBuf::from).collect(),
+        };
+        let mutation = self.mutation.lock();
+        let repos = self.repos.read();
+        let policies = self.policies.read();
         for r in &new_repos {
             if repos
                 .get(&r.name)
@@ -465,6 +489,20 @@ impl Registry {
                 );
             }
         }
+        Ok(move || {
+            let _guard = mutation;
+            self.install_entries(new_repos, new_policies, rules);
+        })
+    }
+
+    fn install_entries(
+        &self,
+        new_repos: Vec<ConfiguredRepository>,
+        new_policies: Vec<PolicyConfig>,
+        rules: ApiRules,
+    ) {
+        let mut repos = self.repos.write();
+        let mut policies = self.policies.write();
         let from_config: Vec<String> = repos
             .iter()
             .filter(|(_, e)| e.source == ConfigSource::Config)
@@ -509,16 +547,9 @@ impl Registry {
                 },
             );
         }
-        let credentials = config.credential_sources();
-        // a changed credential source reopens the repositories that name it
-        let old = std::mem::replace(
-            &mut *self.api.write(),
-            ApiRules {
-                credentials,
-                fs_roots: config.api.fs_roots.iter().map(PathBuf::from).collect(),
-            },
-        );
-        let api = self.api.read();
+        // A changed credential source reopens the repositories that name it.
+        let mut api = self.api.write();
+        let old = std::mem::replace(&mut *api, rules);
         for e in repos.values_mut() {
             if let Credentials::Named { name } = &e.config.credentials
                 && old.credentials.get(name) != api.credentials.get(name)
@@ -528,7 +559,6 @@ impl Registry {
                 e.opening = Arc::new(tokio::sync::Mutex::new(()));
             }
         }
-        Ok(())
     }
 
     /// Write `repositories.json` (the API repositories, with their ids).
@@ -588,6 +618,7 @@ impl Registry {
     /// whole list, so a repository removed meanwhile is either listed or absent and never
     /// fails the call.
     pub fn views(&self) -> Vec<sparkles_backup::types::Repository> {
+        let repos = self.repos.read();
         let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in self.policies.read().values() {
             users
@@ -595,8 +626,7 @@ impl Registry {
                 .or_default()
                 .push(p.config.name.clone());
         }
-        self.repos
-            .read()
+        repos
             .iter()
             .map(|(name, e)| e.view(users.remove(name).unwrap_or_default()))
             .collect()
@@ -604,11 +634,10 @@ impl Registry {
 
     /// The API form of repository `name` (`404 no-such-repository`).
     pub fn view(&self, name: &str) -> Result<sparkles_backup::types::Repository, BackupError> {
-        let users = self.policy_users(name);
         self.repos
             .read()
             .get(name)
-            .map(|e| e.view(users))
+            .map(|e| e.view(self.policy_users(name)))
             .ok_or_else(|| no_such_repository(name))
     }
 }

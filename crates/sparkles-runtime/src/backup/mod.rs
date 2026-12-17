@@ -535,26 +535,22 @@ impl BackupState {
     /// replace the old ones; API entries stay. A file that does not load leaves
     /// everything as it was.
     pub fn reload(&self) -> anyhow::Result<()> {
-        self.prepare_reload()?()
+        if let Some(file) = self.prepare_reload()? {
+            self.registry.replace_configured(&file)?;
+        }
+        Ok(())
     }
 
     /// Read and validate before attempting durable replication changes.
-    /// API name conflicts are checked under the registry lock at publication.
-    pub(crate) fn prepare_reload(
-        &self,
-    ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<()> + '_> {
-        let file = if let Some(p) = &self.config_path {
-            let f = config::load(p)?;
-            validate_file(&f, &self.data_dir)
-                .with_context(|| format!("backup config {}", p.display()))?;
-            Some(f)
-        } else {
-            None
+    /// Check API conflicts under the registry mutation lock just before publication.
+    pub(crate) fn prepare_reload(&self) -> anyhow::Result<Option<config::ConfigFile>> {
+        let Some(p) = &self.config_path else {
+            return Ok(None);
         };
-        Ok(move || match file {
-            Some(f) => self.registry.replace_configured(&f),
-            None => Ok(()),
-        })
+        let f = config::load(p)?;
+        validate_file(&f, &self.data_dir)
+            .with_context(|| format!("backup config {}", p.display()))?;
+        Ok(Some(f))
     }
 
     // ------------------------------------------------------------- claims ------

@@ -197,12 +197,13 @@ impl Sources {
             })
             .transpose()?;
         #[cfg(feature = "backup")]
-        let backup = st
-            .backup
-            .as_ref()
-            .map(|b| b.prepare_reload())
-            .transpose()
-            .map_err(|e| rejected("invalid backup configuration", e))?;
+        let backup = match &st.backup {
+            Some(b) => b
+                .prepare_reload()
+                .map_err(|e| rejected("invalid backup configuration", e))?
+                .map(|file| (&b.registry, file)),
+            None => None,
+        };
         // Model verification can read large files. Keep serving during that I/O.
         let models = settings::server::prepare(st, &self.models).map_err(|cause| {
             let message = format!("model configuration not reloaded due to {cause}");
@@ -228,16 +229,22 @@ impl Sources {
                 a.run_hook(|hooks| &mut hooks.before_reload);
             }
             let declarations = st.settings.declaration_update();
+            // Dropping an authority update advances the epoch even on error.
+            // Reserve the checked names first, leaving both maps readable
+            // until authority is exclusive. Publication can no longer fail.
+            #[cfg(feature = "backup")]
+            let backup = backup
+                .map(|(registry, file)| registry.stage_configured(&file))
+                .transpose()
+                .map_err(|e| rejected("invalid backup registry", e))?;
             #[cfg(feature = "auth")]
             let update = st
                 .auth
                 .as_ref()
                 .map(|a| a.authority_registry().begin_update());
-            // Registry replacement checks for conflicts with API entries before
-            // mutating anything. All subsequent policy swaps are infallible.
             #[cfg(feature = "backup")]
             if let Some(apply) = backup {
-                apply().map_err(|e| rejected("invalid backup registry", e))?;
+                apply();
             }
             previous.retired.get_or_init(|| Policies::read(st));
             st.replication.publish_config(cfg.clone(), &peers);

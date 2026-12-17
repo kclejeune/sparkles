@@ -362,8 +362,10 @@ impl Policies {
     /// policy (a config-file policy that does not validate stops the server).
     pub fn load(dir: &FsPath, registry: &Registry) -> anyhow::Result<Policies> {
         {
+            let _mutation = registry.policy_mutation();
+            let saved = read_api_policies(dir)?;
             let mut map = registry.policies.write();
-            for p in read_api_policies(dir)? {
+            for p in saved {
                 map.entry(p.name.clone()).or_insert(PolicyEntry {
                     config: p,
                     source: ConfigSource::Api,
@@ -1265,16 +1267,35 @@ async fn list_policies(State(st): St) -> Res {
     Ok(Json(PolicyList { policies }).into_response())
 }
 
+// Reload may be waiting for an authorized publication while it reserves
+// names. Wait for that reservation and persist the edit off the executor.
+async fn edit_policy(
+    st: &AppState,
+    edit: impl FnOnce(&BackupState) -> Res + Send + 'static,
+) -> Res {
+    let b = backups(st)?;
+    writable(st)?;
+    crate::http::blocking(move || {
+        let _mutation = b.registry.policy_mutation();
+        Ok(edit(&b))
+    })
+    .await
+    .map_err(|e| ApiErr(Box::new(e.into_response())))?
+}
+
 /// `POST /$/backup-policies` (body `PolicyConfig`) → `201` + `Policy`
 async fn create_policy(State(st): St, bytes: Bytes) -> Res {
-    let b = backups(&st)?;
-    writable(&st)?;
+    edit_policy(&st, move |b| create_policy_entry(b, bytes)).await
+}
+
+fn create_policy_entry(b: &BackupState, bytes: Bytes) -> Res {
     let mut p: PolicyConfig = body(&bytes)?;
-    let (s, tz) = validate(&b, &mut p)?;
+    let (s, tz) = validate(b, &mut p)?;
     let name = p.name.clone();
     {
+        let repos = b.registry.repos.read();
         let mut map = b.registry.policies.write();
-        if map.contains_key(&name) || b.registry.repos.read().contains_key(&name) {
+        if repos.contains_key(&name) || map.contains_key(&name) {
             return Err(fail(BackupError::new(
                 Code::PolicyExists,
                 format!("a policy or repository named {name} exists"),
@@ -1288,13 +1309,13 @@ async fn create_policy(State(st): St, bytes: Bytes) -> Res {
             },
         );
     }
-    if let Err(r) = save(&b) {
+    if let Err(r) = save(b) {
         b.registry.policies.write().remove(&name);
         return Err(r);
     }
     b.policies.reset_schedule(&name, &s, tz);
     audit(&name, "created");
-    let view = b.policies.view(&entry(&b, &name)?);
+    let view = b.policies.view(&entry(b, &name)?);
     let mut r = (StatusCode::CREATED, Json(view)).into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("/$/backup-policies/{name}")) {
         r.headers_mut().insert(header::LOCATION, v);
@@ -1346,9 +1367,11 @@ async fn get_policy(State(st): St, Path(name): Path<String>) -> Res {
 /// `PUT /$/backup-policies/{policy}` (body `PolicyConfig`, the name may be left out) →
 /// `Policy`; `409 read-only-config` for a config-file policy
 async fn put_policy(State(st): St, Path(name): Path<String>, bytes: Bytes) -> Res {
-    let b = backups(&st)?;
-    writable(&st)?;
-    let old = entry(&b, &name)?;
+    edit_policy(&st, move |b| put_policy_entry(b, name, bytes)).await
+}
+
+fn put_policy_entry(b: &BackupState, name: String, bytes: Bytes) -> Res {
+    let old = entry(b, &name)?;
     if old.source == ConfigSource::Config {
         return Err(fail(BackupError::new(
             Code::ReadOnlyConfig,
@@ -1375,7 +1398,7 @@ async fn put_policy(State(st): St, Path(name): Path<String>, bytes: Bytes) -> Re
             format!("invalid request body: {e}"),
         ))
     })?;
-    let (s, tz) = validate(&b, &mut p)?;
+    let (s, tz) = validate(b, &mut p)?;
     let rescheduled = p.schedule != old.config.schedule || p.timezone != old.config.timezone;
     {
         let mut map = b.registry.policies.write();
@@ -1384,7 +1407,7 @@ async fn put_policy(State(st): St, Path(name): Path<String>, bytes: Bytes) -> Re
             None => return Err(fail(no_such_policy(&name))),
         }
     }
-    if let Err(r) = save(&b) {
+    if let Err(r) = save(b) {
         if let Some(e) = b.registry.policies.write().get_mut(&name) {
             e.config = old.config;
         }
@@ -1394,15 +1417,17 @@ async fn put_policy(State(st): St, Path(name): Path<String>, bytes: Bytes) -> Re
         b.policies.reset_schedule(&name, &s, tz);
     }
     audit(&name, "changed");
-    Ok(Json(b.policies.view(&entry(&b, &name)?)).into_response())
+    Ok(Json(b.policies.view(&entry(b, &name)?)).into_response())
 }
 
 /// `DELETE /$/backup-policies/{policy}` → `204` (a running run stops before its next
 /// dataset)
 async fn remove_policy(State(st): St, Path(name): Path<String>) -> Res {
-    let b = backups(&st)?;
-    writable(&st)?;
-    let old = entry(&b, &name)?;
+    edit_policy(&st, move |b| remove_policy_entry(b, name)).await
+}
+
+fn remove_policy_entry(b: &BackupState, name: String) -> Res {
+    let old = entry(b, &name)?;
     if old.source == ConfigSource::Config {
         return Err(fail(BackupError::new(
             Code::ReadOnlyConfig,
@@ -1410,7 +1435,7 @@ async fn remove_policy(State(st): St, Path(name): Path<String>) -> Res {
         )));
     }
     b.registry.policies.write().remove(&name);
-    if let Err(r) = save(&b) {
+    if let Err(r) = save(b) {
         b.registry.policies.write().insert(name, old);
         return Err(r);
     }

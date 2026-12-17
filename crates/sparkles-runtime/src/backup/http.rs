@@ -360,6 +360,19 @@ async fn list_repositories(State(st): St, Extension(p): Extension<Principal>) ->
     Ok(Json(RepositoryList { repositories }).into_response())
 }
 
+// A staged reload can reserve registry names while waiting for authority.
+// Keep the executor available to finish that authorized work.
+async fn edit_repository<T: Send + 'static>(
+    b: &Arc<BackupState>,
+    edit: impl FnOnce(&BackupState) -> Result<T, BackupError> + Send + 'static,
+) -> Result<T, Fail> {
+    let b = b.clone();
+    crate::http::blocking(move || Ok(edit(&b)))
+        .await
+        .map_err(|e| Fail(Box::new(e.into_response())))?
+        .map_err(Fail::from)
+}
+
 /// `POST /$/repositories[?verify=false]` (body `RepoConfig`) → `201` + `Location` +
 /// `Repository` with `test`
 async fn add_repository(
@@ -463,7 +476,7 @@ async fn add_repository(
         }
         (None, _) => e.mark_unreachable(open_err.as_ref().map_or("unreachable", |e| e.message())),
     }
-    b.registry.insert_repository(Some(&b.dir), e)?;
+    edit_repository(&b, move |b| b.registry.insert_repository(Some(&b.dir), e)).await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "repository_added",
@@ -536,7 +549,11 @@ async fn put_repository(
     }
     cfg.validate(&b.forbid)?;
     b.check_api(&cfg)?;
-    b.registry.replace_repository(Some(&b.dir), &name, cfg)?;
+    edit_repository(&b, {
+        let name = name.clone();
+        move |b| b.registry.replace_repository(Some(&b.dir), &name, cfg)
+    })
+    .await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "repository_changed",
@@ -588,7 +605,12 @@ async fn remove_repository(
         .with("task", t)
         .into());
     }
-    if !b.registry.remove_repository(Some(&b.dir), &name)? {
+    let removed = edit_repository(&b, {
+        let name = name.clone();
+        move |b| b.registry.remove_repository(Some(&b.dir), &name)
+    })
+    .await?;
+    if !removed {
         return Err(no_such_repository(&name).into());
     }
     tracing::info!(
