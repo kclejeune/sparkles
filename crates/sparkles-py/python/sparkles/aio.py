@@ -979,8 +979,9 @@ class BatchStream(Generic[_T]):
 
     async def _fetch(self) -> Any:
         def read() -> Any:
-            _remaining(self._deadline)
-            result = self._native._next_batch(self._rows, self._size, self._token)
+            result = self._native._next_batch(
+                self._rows, self._size, self._token, _remaining(self._deadline)
+            )
             _remaining(self._deadline)
             if self._token.cancelled:
                 raise CancelledError("stream cancelled")
@@ -1111,7 +1112,9 @@ class _Cursor(BatchStream[_T]):
 
         self._busy = True
         try:
-            result, self._emitted = await self._worker.call(write, self._token)
+            result, self._emitted = await self._worker.call(
+                write, self._token, write_completion=output is not None
+            )
             self._pending.clear()
             return result
         except BaseException as error:

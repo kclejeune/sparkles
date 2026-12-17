@@ -152,6 +152,9 @@ def _identity(
     return owner
 
 
+_UPLOAD_COUNTS = ("count", "tripleCount", "quadCount")
+
+
 def _commit(body: dict[str, Any]) -> int:
     commit = body["commit"]
     seq = unsigned(commit["seq"])
@@ -168,22 +171,66 @@ def _commit(body: dict[str, Any]) -> int:
         "commit metadata",
     )
     for record in (body, commit):
-        for key in (
-            "inserted",
-            "deleted",
-            "quads",
-            "count",
-            "inputCount",
-            "tripleCount",
-            "quadCount",
-        ):
-            if key in record and record[key] is not None:
+        for key in ("inserted", "deleted", "quads", "inputCount", *_UPLOAD_COUNTS):
+            if key in record:
                 unsigned(record[key])
     return seq
 
 
+def _write_counts(body: dict[str, Any], operation: str, candidate: bool) -> None:
+    # Without a candidate the commit describes the previous head, possibly
+    # from another operation. Its counts say nothing about this request.
+    commit = body["commit"] if candidate else {}
+    if candidate:
+        require(commit["kind"] == operation, "commit kind")
+    if operation == "update":
+        require(
+            not body.keys() & {*_UPLOAD_COUNTS, "inputCount"},
+            "update counts",
+        )
+        # SPARQL totals count each operation, even when a later operation
+        # undoes an earlier one and the head stays unchanged.
+        if not candidate:
+            require(
+                body.get("inserted", 0) == body.get("deleted", 0), "no-change counts"
+            )
+        return
+
+    added = [body[key] for key in (*_UPLOAD_COUNTS, "inserted") if key in body]
+    if "inserted" in commit:
+        added.append(commit["inserted"])
+    require(not body.get("deleted") and not commit.get("deleted"), "upload deletions")
+    if added:
+        require(len(set(added)) == 1 and bool(added[0]) == candidate, "upload counts")
+    if "inputCount" in body:
+        # Duplicate input quads need not produce any insertions.
+        require(
+            body["inputCount"] >= (added[0] if added else int(candidate)),
+            "upload input",
+        )
+
+
+def _successful_write(response: HTTPResponse, body: dict[str, Any]) -> None:
+    status = body.get("validation", {}).get("status")
+    validation = header(response, "Sparkles-Validation")
+    if validation is not None:
+        fields = [
+            part.strip().removeprefix("status=")
+            for part in validation.split(",")
+            if part.strip().startswith("status=")
+        ]
+        require(len(fields) == 1 and status in (None, fields[0]), "validation header")
+        status = fields[0]
+    require(status in (None, "passed", "warned", "skipped", "bypassed"), "validation")
+    require(body.get("precondition", {}).get("status") != "failed", "precondition")
+
+
 def receipt(
-    response: HTTPResponse, body: dict[str, Any], dataset: str, branch: str
+    response: HTTPResponse,
+    body: dict[str, Any],
+    dataset: str,
+    branch: str,
+    operation: str,
 ) -> Receipt:
     require(response.status in (200, 201), "write status")
     owner = _identity(response, body, dataset, branch)
@@ -218,19 +265,10 @@ def receipt(
     )
     require(header(response, "Sparkles-Head") in (None, str(seq)), "head header")
     require(header(response, "Location") is None, "redirect on success")
-    for key in ("inserted", "deleted"):
-        if key in body:
-            unsigned(body[key])
+    _successful_write(response, body)
+    _write_counts(body, operation, committed)
     if "head" in body:
         require(unsigned(body["head"]) == seq, "head")
-    if not committed:
-        require(
-            not any(
-                body.get(key)
-                for key in ("inserted", "deleted", "count", "quadCount", "tripleCount")
-            ),
-            "no-change counts",
-        )
     # A no-op names the previous commit. Its counts belong to that earlier write.
     counts = body["commit"] if committed else {}
     return Receipt(
@@ -247,7 +285,11 @@ def receipt(
 
 
 def preview(
-    response: HTTPResponse, body: dict[str, Any], dataset: str, branch: str
+    response: HTTPResponse,
+    body: dict[str, Any],
+    dataset: str,
+    branch: str,
+    operation: str,
 ) -> Preview:
     owner = _identity(response, body, dataset, branch)
     seq = _commit(body)
@@ -269,15 +311,15 @@ def preview(
     )
     require(header(response, "Sparkles-Head") in (None, str(head)), "head header")
     require(seq == head + int(would), "preview commit")
+    _write_counts(body, operation, would)
     # A refusal can describe a candidate that would have changed the dataset.
     storage = body["storage"]["status"]
     require(storage in ("fits", "refused"), "storage status")
     if response.status == 200:
         require(would == (outcome == "commit") and storage == "fits", "preview outcome")
+        _successful_write(response, body)
         require(
-            not body.keys() & {"error", "errors", "code", "retryable"}
-            and body.get("validation", {}).get("status") != "rejected"
-            and body.get("precondition", {}).get("status") != "failed",
+            not body.keys() & {"error", "errors", "code", "retryable"},
             "successful preview",
         )
     if outcome == "storage-refused":
@@ -288,6 +330,8 @@ def preview(
     for change in body["graphs"]:
         name = change["graph"]
         require(name is None or isinstance(name, str), "graph name")
+        if operation == "upload":
+            require(change["deleted"] == 0, "upload graph deletions")
         graphs.append(
             GraphChange(name, unsigned(change["inserted"]), unsigned(change["deleted"]))
         )
@@ -308,21 +352,26 @@ def refusal(
         and body.get("branch", branch) == branch
         and header(response, "Sparkles-Branch") in (None, branch)
         and body.get("writeOutcome") == "not-committed"
+        and body.get("status", response.status) == response.status
         and body.get("retryable") is True
         and body.get("committed", False) is False
-        and not body.keys()
-        & {
-            "datasetId",
-            "branchId",
-            "preview",
-            "commit",
-            "receipt",
-            "dryRun",
-            "wouldCommit",
-            "outcome",
-            "inserted",
-            "deleted",
-            "count",
+        # Only diagnostic and target fields may authorize another write.
+        # An unfamiliar result field must never silently permit replay.
+        and body.keys()
+        <= {
+            "dataset",
+            "branch",
+            "writeOutcome",
+            "retryable",
+            "committed",
+            "code",
+            "error",
+            "message",
+            "type",
+            "title",
+            "status",
+            "detail",
+            "instance",
         }
         and isinstance(body.get("code", ""), str)
         and body.get("code") not in ("cancelled", "timeout", "query-timeout")
@@ -332,6 +381,8 @@ def refusal(
                 "Sparkles-Dataset-Id",
                 "Sparkles-Branch-Id",
                 "Sparkles-Commit",
+                "Sparkles-Head",
+                "Sparkles-Validation",
                 "Sparkles-Dry-Run",
                 "Sparkles-Dry-Run-Outcome",
                 "Location",

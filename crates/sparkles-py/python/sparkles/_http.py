@@ -141,8 +141,13 @@ class _Response:
         if response is None:
             raise HttpError("closed response")
         data = response.read1(size)
-        if not data and response.length:
-            raise HttpError("incomplete HTTP response")
+        if not data:
+            if self.owner.closed:
+                raise HttpError("dataset closed")
+            if self.abort.cancelled.is_set():
+                raise HttpError("response cancelled")
+            if response.length:
+                raise HttpError("incomplete HTTP response")
         return data
 
     def close(self) -> None:
@@ -180,9 +185,11 @@ class Rows(Generic[_T]):
     def __next__(self) -> _T:
         if self._failed:
             raise HttpError("result stream failed")
-        if self._parser is None or self.closed:
+        if self._parser is None:
             raise StopIteration
         try:
+            if self._wire.owner.closed:
+                raise HttpError("dataset closed")
             return cast(_T, next(self._parser))
         except StopIteration:
             self.close()
@@ -470,7 +477,22 @@ class _Client:
             assert response is not None
             if response.status != 200 or media_type(response) != accept:
                 raise HttpError("unexpected query response", response.status)
+            length = header(response, "Content-Length")
+            transfer = header(response, "Transfer-Encoding")
+            if not (
+                (response.chunked and length is None)
+                or (
+                    transfer is None
+                    and length is not None
+                    and length.isdecimal()
+                    and response.length is not None
+                )
+            ):
+                raise HttpError("invalid query response framing", response.status)
             return Rows(wire, graph)
+        except ValueError as error:
+            wire.close()
+            raise HttpError("invalid query response headers") from error
         except BaseException:
             wire.close()
             raise
@@ -528,7 +550,9 @@ class _Client:
                             "success media type",
                         )
                         decode = preview if dry else receipt
-                        result = decode(response, data, self._dataset, self._branch)
+                        result = decode(
+                            response, data, self._dataset, self._branch, operation
+                        )
                         self._verify_target(response, result)
                         return result
                     require(

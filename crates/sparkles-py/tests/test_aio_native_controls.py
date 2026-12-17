@@ -253,3 +253,37 @@ def test_native_published_result_wins_task_cancel_before_acknowledgement(
             assert reopened.ask("ASK { <urn:published> <urn:p> 1 }")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_published_serialization_wins_task_cancel(tmp_path, partial):
+    async def run():
+        path = tmp_path / "rows.tsv"
+        path.write_bytes(b"previous")
+        async with aio.Dataset() as ds:
+            query = "SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } } ORDER BY ?x"
+            async with await ds.select_cursor(query, batch_rows=2) as rows:
+                if partial:
+                    await anext(rows)
+                barrier = Published(
+                    rows._native, "_serialize_remaining" if partial else "serialize"
+                )
+                rows._native = barrier
+                task = asyncio.create_task(rows.serialize(path, "tsv", partial=partial))
+                try:
+                    await phase(barrier.published)
+                    values = path.read_text().splitlines()
+                    assert values == (
+                        ["?x", "<urn:b>"] if partial else ["?x", "<urn:a>", "<urn:b>"]
+                    )
+                    task.cancel()
+                    await asyncio.sleep(0)
+                finally:
+                    barrier.release.set()
+                    await asyncio.gather(task, return_exceptions=True)
+                assert await task is None
+                assert not getattr(task, "cancelling", lambda: 0)()
+                assert rows.status == "complete"
+                assert (await rows.stats())["emittedRows"] == 2
+
+    asyncio.run(run())

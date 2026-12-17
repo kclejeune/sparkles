@@ -67,6 +67,22 @@ def test_stream_bounds_snapshot_and_input_thread():
     asyncio.run(run())
 
 
+def test_native_scan_checks_deadline_and_composed_token_before_first_match():
+    with Dataset() as ds:
+        ds.add(quad(0))
+        caller = CancelToken()
+        token = CancelToken()._with_cancel(caller)
+        scan = ds._quad_batches(None, None, None, None)
+        with pytest.raises(QueryTimeoutError):
+            scan._next_batch(1, 1024, token, 0.0)
+        scan.close()
+        scan = ds._quad_batches(None, None, None, None)
+        caller.cancel()
+        with pytest.raises(CancelledError):
+            scan._next_batch(1, 1024, token, None)
+        scan.close()
+
+
 def test_stream_failure_cancellation_and_retained_lifetime():
     async def run():
         ds = aio.Dataset()

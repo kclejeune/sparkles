@@ -42,6 +42,14 @@ BODY = {
         "bulk": False,
     },
 }
+UPLOAD = {
+    **BODY,
+    "commit": {**BODY["commit"], "kind": "upload", "inserted": 1, "deleted": 0},
+    "inputCount": 2,
+    "count": 1,
+    "tripleCount": 1,
+    "quadCount": 1,
+}
 REFUSAL = {"writeOutcome": "not-committed", "retryable": True, "code": "writer-busy"}
 RESULTS = {"Content-Type": "application/sparql-results+json"}
 PREFIX = b'{"head":{"vars":["x"]},"results":{"bindings":[{"x":{"type":"literal","value":"a"}},'
@@ -99,6 +107,8 @@ def server():
                 **headers,
             }
             for k, v in headers.items():
+                if v is None:
+                    continue
                 for entry in v if isinstance(v, list) else [v]:
                     self.send_header(k, entry)
             self.end_headers()
@@ -173,6 +183,10 @@ def call(request, wire):
         {"commit": {**BODY["commit"], "parent": 1}},
         {"head": 8},
         {"inserted": -1},
+        {"validation": {"status": "rejected"}},
+        {"precondition": {"status": "failed"}},
+        {"commit": UPLOAD["commit"]},
+        {"committed": False, "inserted": 1, "deleted": 0},
     ],
 )
 def test_contradictory_success_never_replayed(wire, call, change):
@@ -192,12 +206,13 @@ def test_contradictory_success_never_replayed(wire, call, change):
         {"Sparkles-Commit": ["7", "8"]},
         {"Sparkles-Dataset-Id": BRANCH},
         {"Sparkles-Commit": "8"},
+        {"Sparkles-Validation": "status=rejected, mode=reject"},
         {"Content-Type": "text/html"},
         {"Content-Length": "8000"},
     ],
 )
 def test_unverified_upload_headers(wire, call, headers):
-    wire.replies = [(201, {**HEADERS, **headers}, BODY)]
+    wire.replies = [(201, {**HEADERS, **headers}, UPLOAD)]
     with pytest.raises(UnknownWriteOutcome):
         call("upload", b"<urn:s> <urn:p> <urn:o> .")
     assert len(wire.calls) == 1
@@ -233,8 +248,25 @@ def test_no_redirects(wire, call, status, method):
         ({"Content-Type": "text/plain"}, REFUSAL),
         ({"Content-Type": ["text/plain", "application/json"]}, REFUSAL),
         ({"Sparkles-Commit": "7"}, REFUSAL),
+        ({"Sparkles-Head": "7"}, REFUSAL),
+        ({"Sparkles-Validation": "status=passed"}, REFUSAL),
+        ({}, {**REFUSAL, "status": 200}),
         ({"Sparkles-Dataset-Id": BRANCH}, REFUSAL),
         ({}, {**REFUSAL, "branchId": OWNER}),
+        *(
+            ({}, {**REFUSAL, key: 1})
+            for key in (
+                "quadCount",
+                "tripleCount",
+                "count",
+                "inputCount",
+                "inserted",
+                "deleted",
+                "quads",
+                "operations",
+                "head",
+            )
+        ),
     ],
 )
 def test_unverified_refusal_cannot_authorize_replay(wire, call, headers, body):
@@ -246,7 +278,8 @@ def test_unverified_refusal_cannot_authorize_replay(wire, call, headers, body):
 
 @pytest.mark.parametrize("method", ["update", "upload"])
 def test_explicit_refusal_replays_identical_bytes_once(wire, call, method):
-    wire.replies = [(503, {"Retry-After": "0"}, REFUSAL), (200, HEADERS, BODY)]
+    body = UPLOAD if method == "upload" else BODY
+    wire.replies = [(503, {"Retry-After": "0"}, REFUSAL), (200, HEADERS, body)]
     result = call(method, b"data" if method == "upload" else "INSERT DATA {}")
     assert result.committed and result.commit == 7 and result.branch == "work"
     first, second = wire.calls
@@ -408,8 +441,10 @@ def test_quota_mutations_verify_effective_setting(wire, call):
     assert wire.calls[1][2] == b""
 
 
-@pytest.mark.parametrize("marker", ["true", "false"])
-def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker):
+@pytest.mark.parametrize(
+    "marker, kind", [("true", "upload"), ("false", "upload"), ("true", "update")]
+)
+def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker, kind):
     headers = {
         **HEADERS,
         "Sparkles-Commit": "6",
@@ -418,6 +453,7 @@ def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker):
     }
     body = {
         **BODY,
+        "commit": {**UPLOAD["commit"], "kind": kind},
         "branchId": BRANCH,
         "committed": False,
         "dryRun": True,
@@ -428,7 +464,7 @@ def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker):
         "storage": {"status": "fits"},
     }
     wire.replies = [(200, headers, body)]
-    if marker == "true":
+    if marker == "true" and kind == "upload":
         assert call("preview_upload", b"data").head == 6
     else:
         with pytest.raises(HttpError):
@@ -471,3 +507,112 @@ def test_missing_branch_id_cannot_verify_non_main_write(wire, call):
     with pytest.raises(UnknownWriteOutcome):
         call("update", "INSERT DATA {}")
     assert len(wire.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit": BODY["commit"]},
+        {"commit": {**UPLOAD["commit"], "inserted": 2}},
+        {"commit": {**UPLOAD["commit"], "deleted": 1}},
+        {"committed": False},
+        {"count": 0},
+        {"tripleCount": 2},
+        {"quadCount": 2},
+        {"inputCount": 0},
+        {"validation": {"status": "rejected"}},
+    ],
+)
+def test_contradictory_upload_is_unknown(wire, call, change):
+    wire.replies = [(200, HEADERS, {**UPLOAD, **change})]
+    with pytest.raises(UnknownWriteOutcome):
+        call("upload", b"data")
+    assert len(wire.calls) == 1
+
+
+def test_zero_net_update_preserves_operation_counts(wire, call):
+    previous = {**UPLOAD["commit"], "inserted": 12}
+    wire.replies = [
+        (
+            200,
+            HEADERS,
+            {
+                **BODY,
+                "committed": False,
+                "commit": previous,
+                "inserted": 1,
+                "deleted": 1,
+                "operations": 2,
+            },
+        ),
+        (
+            200,
+            HEADERS,
+            {
+                **UPLOAD,
+                "committed": False,
+                "commit": BODY["commit"],
+                "count": 0,
+                "quadCount": 0,
+                "tripleCount": 0,
+            },
+        ),
+    ]
+    quad = "<urn:s> <urn:p> <urn:o> ."
+    result = call("update", f"INSERT DATA {{ {quad} }}; DELETE DATA {{ {quad} }}")
+    assert not result.committed and result.inserted == result.deleted == 1
+    duplicate = call("upload", quad.encode())
+    assert not duplicate.committed and duplicate.count == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_owner_close_between_rows_fails_stream(wire, mode):
+    wire.stall = True
+    wire.replies = [(200, {**RESULTS, "Content-Length": "10000"}, PREFIX)]
+
+    async def run():
+        async with AsyncDataset(wire.url, "demo") as ds:
+            async with await ds.select("SELECT * {}") as rows:
+                assert (await anext(rows))["x"] == Literal("a")
+                await ds.aclose()
+                with pytest.raises(HttpError, match="dataset closed"):
+                    await anext(rows)
+
+    if mode == "sync":
+        with Dataset(wire.url, "demo") as ds, ds.select("SELECT * {}") as rows:
+            assert next(rows)["x"] == Literal("a")
+            ds.close()
+            with pytest.raises(HttpError, match="dataset closed"):
+                next(rows)
+    else:
+        asyncio.run(run())
+    assert wire.disconnected.wait(2)
+
+
+@pytest.mark.parametrize("length", [None, "bogus", ["1", "1"]])
+def test_query_requires_unambiguous_framing(wire, call, length):
+    wire.replies = [
+        (200, {"Content-Type": "application/n-quads", "Content-Length": length}, b"")
+    ]
+    with pytest.raises(HttpError):
+        call("construct", "CONSTRUCT WHERE { ?s ?p ?o }")
+
+
+def test_chunked_graph_and_explicit_rows_close(wire):
+    statement = b'<urn:s> <urn:p> "a" .\n'
+    chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(statement), statement)
+    headers = {
+        "Content-Type": "application/n-quads",
+        "Content-Length": None,
+        "Transfer-Encoding": "chunked",
+    }
+    wire.replies = [(200, headers, chunked), (200, headers, chunked)]
+    with Dataset(wire.url, "demo") as ds:
+        query = "CONSTRUCT WHERE { ?s ?p ?o }"
+        with ds.construct(query) as rows:
+            assert [row.object for row in rows] == [Literal("a")]
+        rows = ds.construct(query)
+        rows.close()
+        ds.close()
+        with pytest.raises(StopIteration):
+            next(rows)
