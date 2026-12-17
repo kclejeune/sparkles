@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { routes } from '$lib/routes';
   import { splitTarget, MAIN } from '$lib/branches';
   import { readScope } from '$lib/explore-scope';
   import { resolve } from '$app/paths';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import * as ex from '$lib/explore';
   import { fmtInt } from '$lib/format';
@@ -93,6 +94,9 @@
     }
     const c = (ctl = new AbortController());
     searching = true;
+    hits = null;
+    labels = new Map();
+    error = null;
     const t0 = performance.now();
     try {
       const found = await textSearch(ds, text, {
@@ -125,11 +129,32 @@
 
   function schedule() {
     clearTimeout(debounce);
+    runs.claim('text');
+    ctl?.abort();
+    hits = null;
+    labels = new Map();
     debounce = setTimeout(run, 350);
   }
 
+  $effect(() => {
+    void ds;
+    void graph;
+    void at;
+    hits = null;
+    labels = new Map();
+    error = null;
+    searching = false;
+    untrack(() => {
+      if (query.trim()) void run();
+    });
+    return () => {
+      clearTimeout(debounce);
+      runs.claim('text');
+      ctl?.abort();
+    };
+  });
+
   onMount(() => {
-    if (query.trim()) void run();
     const recovery = poll((retry) => loadStatus(ds, retry), {
       interval: 2000,
       when: () => !!status && typeof status === 'object' && status.state === 'rebuilding',
@@ -138,7 +163,7 @@
     });
     return () => {
       recovery.stop();
-      runs.claim('text-status');
+      runs.abortAll();
       clearTimeout(debounce);
       ctl?.abort();
     };
@@ -195,6 +220,19 @@
     </select>
     <button class="btn primary sm" type="submit" disabled={!query.trim()}>Search</button>
   </form>
+  <p class="syntax faint">
+    <a
+      href={routes.similar(splitTarget(ds).name, {
+        branch: splitTarget(ds).branch,
+        graph,
+        at,
+        mode: 'hybrid',
+        q: query,
+      })}>Compare with hybrid search</a
+    >
+    {#if status && status !== 'unsupported'}
+      · Live text index {status.state} · commit {status.seq} of {status.storeSeq}{/if}
+  </p>
   <p class="syntax faint">
     Terms match any word (OR); <span class="mono">"phrase"</span> (with
     <span class="mono">~2</span> slop), <span class="mono">AND</span>/<span class="mono">OR</span>,

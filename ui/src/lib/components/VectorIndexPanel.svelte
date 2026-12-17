@@ -107,6 +107,16 @@
 
   $effect(() => {
     void target;
+    loaded = null;
+    error = null;
+    measuring = {};
+    recallError = {};
+    recallK = {};
+    recallEf = {};
+    return () => runs.abortAll();
+  });
+
+  $effect(() => {
     void refreshKey;
     void load();
   });
@@ -135,6 +145,7 @@
     });
     return () => {
       clearInterval(t);
+      runs.abortAll();
       p.stop();
     };
   });
@@ -143,8 +154,8 @@
     s === 'ready' ? 'ok' : s === 'building' ? 'warn' : 'danger';
   const actionsOff = $derived(readOnly || !canAdmin);
   const offTitle = $derived(readOnly ? 'The server is read-only' : undefined);
-  const searchHref = (index: string) => routes.similar(name, { index });
-  const mapHref = (index: string) => routes.similarMap(name, { index });
+  const searchHref = (index: string) => routes.similar(name, { index, branch });
+  const mapHref = (index: string) => routes.similarMap(name, { index, branch });
 
   // --- recall --------------------------------------------------------------------------
   const RECALL_KS = [1, 10, 50, 100];
@@ -154,13 +165,24 @@
   let measuring = $state<Record<string, boolean>>({});
   let recallError = $state<Record<string, string | null>>({});
 
+  const measurementKey = (ix: api.VectorIndexStatus) =>
+    recallKey(
+      target,
+      JSON.stringify([
+        ix.name,
+        ix.generation,
+        ix.predicate,
+        ix.metric,
+        ix.dimension,
+        ix.lastBuild?.at,
+      ]),
+    );
   // the last measurement of each index, kept in this browser
   const recalls = $derived(
     Object.fromEntries(
       indexes.map((i) => [
         i.name,
-        measured[`${name}/${i.name}`] ??
-          loadStored<RememberedRecall | null>(recallKey(name, i.name), null),
+        measured[measurementKey(i)] ?? loadStored<RememberedRecall | null>(measurementKey(i), null),
       ]),
     ) as Record<string, RememberedRecall | null>,
   );
@@ -172,17 +194,21 @@
       recallError[ix.name] = 'ef must be a whole number from 1 to 4096.';
       return;
     }
+    const key = measurementKey(ix);
+    const owns = runs.claim('recall:' + ix.name);
     measuring[ix.name] = true;
     recallError[ix.name] = null;
     try {
       const r = await api.vectorRecall(target, ix.name, { k: recallK[ix.name] ?? 10, ef });
+      if (!owns() || !indexes.some((i) => measurementKey(i) === key)) return;
       const kept: RememberedRecall = { ...r, at: new Date().toISOString() };
-      measured[`${name}/${ix.name}`] = kept;
-      saveStored(recallKey(name, ix.name), kept);
+      measured[key] = kept;
+      saveStored(key, kept);
     } catch (e) {
-      recallError[ix.name] = api.errorMessage(e);
+      if (owns() && indexes.some((i) => measurementKey(i) === key))
+        recallError[ix.name] = api.errorMessage(e);
     } finally {
-      measuring[ix.name] = false;
+      if (owns()) measuring[ix.name] = false;
     }
   }
 
@@ -323,7 +349,7 @@
     detectNote = null;
     try {
       const rows = await api.select(
-        name,
+        target,
         `SELECT ?o WHERE { ?s ${sparqlIri(iri)} ?o . FILTER(DATATYPE(?o) IN (<${VECTOR_DATATYPE}>, <${VECTOR_B64_DATATYPE}>)) } LIMIT 1`,
       );
       if (!owns()) return;
@@ -341,10 +367,15 @@
   }
 
   $effect(() => {
+    void target;
+    detecting = false;
     if (!formOpen || editing || !predicateIri || form.dimension.trim()) return;
     const iri = predicateIri;
     const t = setTimeout(() => void detect(iri), 300);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      detectRuns.abortAll();
+    };
   });
 
   async function save(e: Event) {

@@ -1,6 +1,7 @@
 // Vector literals (`urn:x-sparkles:vector`) and similarity search (`spk:vectorSearch`),
 // docs/API.md "Vector similarity".
 import * as api from './api';
+import { escapeTextQuery, sparqlLiteral } from './textsearch';
 import type { Term } from './api';
 import { fmtBytes } from './format';
 import {
@@ -142,8 +143,9 @@ export async function similar(
   self: string,
   q: SimilarQuery,
   signal?: AbortSignal,
+  scope: api.QueryOptions = {},
 ): Promise<SimilarHit[]> {
-  const rows = await api.select(ds, buildSimilarQuery(q), { signal });
+  const rows = await api.select(ds, buildSimilarQuery(q), { ...scope, signal });
   return similarHits(rows, self, q.k);
 }
 
@@ -190,6 +192,7 @@ export type VectorSearchQuery = {
   exact?: boolean;
   /** Ask for one row more than `k`, for leaving the query's own entity out. */
   skipSelf?: boolean;
+  hybridText?: string;
 };
 
 /** `spk:vectorSearch` with the score and the matched vector, best first. */
@@ -202,6 +205,15 @@ export function buildVectorSearch(q: VectorSearchQuery): string {
   const opts = [`"metric:${q.metric}"`];
   if (q.ef != null && Number.isFinite(q.ef)) opts.push(`"ef:${Math.floor(q.ef)}"`);
   if (q.exact) opts.push('"exact:true"');
+  if (q.hybridText) {
+    const text = sparqlLiteral(escapeTextQuery(q.hybridText));
+    return `PREFIX spk: <${SPK}>
+SELECT ?s ?score ?textRank ?vectorRank WHERE {
+  (?s ?score ?textRank ?vectorRank) spk:hybridSearch (
+    (${text} ${k}) (${sparqlIri(q.predicate)} ${query} ${k} ${opts.join(' ')}) ${k} "rrf:60") .
+}
+ORDER BY DESC(?score)`;
+  }
   const order = metricInfo(q.metric).better === 'lower' ? 'ASC(?score)' : 'DESC(?score)';
   return `PREFIX spk: <${SPK}>
 SELECT ?s ?score ?vector WHERE {
@@ -210,7 +222,14 @@ SELECT ?s ?score ?vector WHERE {
 ORDER BY ${order}`;
 }
 
-export type RankedHit = { term: Term; score: number; vector?: Term };
+export type RankedHit = {
+  term: Term;
+  score: number;
+  vector?: Term;
+  literal?: string;
+  textRank?: number;
+  vectorRank?: number;
+};
 
 /** The rows as hits, best first, without `self` and at most `k` of them. */
 export function rankedHits(
@@ -225,13 +244,24 @@ export function rankedHits(
       term: r.s,
       score: r.score?.type === 'literal' ? Number(r.score.value) : NaN,
       ...(r.vector ? { vector: r.vector } : {}),
+      ...(r.literal?.type === 'literal' ? { literal: r.literal.value } : {}),
+      ...rank('textRank', r.textRank),
+      ...rank('vectorRank', r.vectorRank),
     });
     if (out.length >= k) break;
   }
   return out;
 }
 
+function rank(key: 'textRank' | 'vectorRank', value: Term | undefined) {
+  const n = value?.type === 'literal' ? Number(value.value) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? { [key]: n } : {};
+}
+
 export type VectorSearchResult = {
+  commit?: number;
+  datasetId?: string;
+  graphScope?: string;
   hits: RankedHit[];
   /** How the server ran the search, when its plan says. */
   mode: SearchMode | null;
@@ -245,14 +275,31 @@ export async function vectorSearch(
   q: VectorSearchQuery,
   self: string | null,
   signal?: AbortSignal,
+  scope: api.QueryOptions = {},
 ): Promise<VectorSearchResult> {
-  const r = await api.query(ds, buildVectorSearch(q), { signal });
+  return rankedSearch(ds, buildVectorSearch(q), q.k, self, { ...scope, signal });
+}
+
+export async function rankedSearch(
+  ds: string,
+  query: string,
+  k: number,
+  self: string | null,
+  scope: api.QueryOptions,
+): Promise<VectorSearchResult> {
+  const { result: r, identityConflict } = await api.queryWithReplay(ds, query, scope);
+  if (identityConflict) throw new Error('The server returned a different search scope.');
+  if (r.meta.truncated || r.meta.status === 'stopped' || (r.meta.totalRows ?? 0) > r.meta.sentRows)
+    throw new Error('Incomplete ranking. Reduce the result count and try again.');
   const vars = r.vars ?? [];
   const rows = (r.rows ?? []).map((row) =>
     Object.fromEntries(vars.map((v, i) => [v, row[i] ?? undefined])),
   );
   return {
-    hits: rankedHits(rows, self, q.k),
+    hits: rankedHits(rows, self, k),
+    commit: r.meta.commit,
+    datasetId: r.meta.datasetId,
+    graphScope: r.meta.graphScope,
     mode: searchMode(r.meta?.plan),
     ms: r.meta?.timing?.totalMs,
   };

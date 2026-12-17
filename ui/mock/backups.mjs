@@ -1461,6 +1461,8 @@ function createMock({
         d.deltaDeletes = 0;
         const forkedFrom = keep ? undefined : { id: b.dataset.id, seq: b.commit.seq };
         d.id = keep ? b.dataset.id : randomUUID();
+        // Main has the restored dataset's identity, including when replacing a live dataset.
+        d.branchId = d.id;
         d.commits = [];
         addCommit(d, 'load', d.store.size, 0, { quads: d.store.size, bulk: true });
         d.commits[0].seq = b.commit.seq;

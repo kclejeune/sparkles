@@ -12,7 +12,13 @@
   import * as api from '$lib/api';
   import type { Term } from '$lib/api';
   import { app } from '$lib/app.svelte';
-  import { branchParam, onBranch, exploreQuery } from '$lib/branches';
+  import { auth } from '$lib/auth.svelte';
+  import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
+  import { compareSearch, rememberVector, restoreVector } from '$lib/retrieval';
+  import { buildTextQuery } from '$lib/textsearch';
+  import { recall, type RecallResult } from '$lib/ask-api';
+  import RecallView from '$components/RecallView.svelte';
+  import { branchParam, onBranch } from '$lib/branches';
   import * as ex from '$lib/explore';
   import { fmtBytes, fmtInt, fmtMs } from '$lib/format';
   import { shortLabel } from '$lib/graph';
@@ -32,7 +38,7 @@
     searchModeText,
     VECTOR_DATATYPE,
     vectorErrorHint,
-    vectorSearch,
+    rankedSearch,
     type Metric,
     type VectorSearchQuery,
     type VectorSearchResult,
@@ -47,6 +53,32 @@
   const ds = $derived(family ? onBranch(family, selectedBranch) : null);
   const prefixes = $derived(app.prefixes(family));
   const params = page.url.searchParams;
+  const graph = $derived(page.url.searchParams.get('graph') || undefined);
+  const at = $derived(page.url.searchParams.get('at') || undefined);
+  const actor = $derived(
+    JSON.stringify([auth.who?.principal.kind, auth.who?.principal.name, auth.who?.principal.owner]),
+  );
+  const scope = $derived({ ds, graph, at, actor });
+  type Kind = 'text' | 'vector' | 'hybrid' | 'recall';
+  const initial = params.get('mode');
+  let kind = $state<Kind>(
+    initial === 'text' || initial === 'hybrid' || initial === 'recall' ? initial : 'vector',
+  );
+  const needsVector = $derived(kind === 'vector' || kind === 'hybrid');
+  let words = $state(params.get('q') ?? '');
+  let textStatus = $state<api.TextStatus | null>();
+  let textError = $state('');
+  async function loadText(name: string) {
+    const owns = statusRuns.claim('text');
+    textStatus = undefined;
+    textError = '';
+    try {
+      const status = await api.textStatus(name);
+      if (owns() && ds === name) textStatus = status;
+    } catch (e) {
+      if (owns() && ds === name) textError = api.errorMessage(e);
+    }
+  }
 
   // --- the dataset's indexes ---------------------------------------------------------
   let vstatus = $state<api.VectorStatus | null>(null);
@@ -57,11 +89,11 @@
     const owns = statusRuns.claim('status');
     try {
       const s = await api.vectorStatus(name);
-      if (!owns()) return;
+      if (!owns() || ds !== name) return;
       vstatus = s;
       vstatusError = null;
     } catch (e) {
-      if (!owns()) return;
+      if (!owns() || ds !== name) return;
       // a server without vector indexes still searches predicates
       const none = e instanceof api.ApiError && (e.status === 404 || e.status === 501);
       vstatus = none
@@ -86,30 +118,26 @@
     const urlDs = params.get('ds');
     if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
   }
-  let lastDs: string | null = null;
+  let previousScope: string | undefined;
   $effect(() => {
-    const name = ds;
-    if (!name) return;
-    untrack(() => {
-      if (lastDs != null && lastDs !== name) {
-        ctl?.abort();
-        runs.claim('search');
-        suggestRuns.claim('suggest');
-        entityRuns.claim('entity');
-        clearTimeout(suggestTimer);
-        suggestions = [];
-        entityVectors = null;
-        target = '';
-        result = null;
-        ran = null;
-        labels = new Map();
-        searching = false;
-        error = null;
-      }
-      lastDs = name;
-      vstatus = null;
-      void loadStatus(name);
-    });
+    const { ds: name } = scope;
+    statusRuns.abortAll();
+    suggestRuns.abortAll();
+    clearTimeout(suggestTimer);
+    suggestions = [];
+    vstatusError = null;
+    vstatus = null;
+    if (!auth.loaded || !name) return;
+    const key = JSON.stringify(scope);
+    if (previousScope && previousScope !== key) {
+      target = '';
+      entityText = '';
+      vectorText = '';
+      referenceError = '';
+    }
+    previousScope = key;
+    void loadStatus(name);
+    void loadText(name);
   });
 
   const indexes = $derived(vstatus?.indexes ?? []);
@@ -182,6 +210,19 @@
   );
   let entityText = $state(params.get('iri') ?? '');
   let vectorText = $state('');
+  let referenceError = $state('');
+  const vectorScope = $derived(
+    JSON.stringify([actor, ds, at, graph, target === 'other' ? 'pred:' + predicate : target]),
+  );
+  let restored = false;
+  $effect(() => {
+    const ref = params.get('vector');
+    if (!ref || restored || !auth.loaded || !predicate) return;
+    restored = true;
+    const value = restoreVector(vectorScope, ref);
+    if (value) vectorText = value;
+    else referenceError = 'Vector unavailable in this tab or scope. Paste it again.';
+  });
 
   const entity = $derived(resolvePredicate(entityText, prefixes));
   const parsed = $derived(mode === 'vector' ? parseVectorInput(vectorText) : null);
@@ -192,6 +233,8 @@
   let suggestTimer: ReturnType<typeof setTimeout> | undefined;
   function suggest() {
     clearTimeout(suggestTimer);
+    suggestRuns.abortAll();
+    const selected = scope;
     const text = entityText.trim();
     if (!ds || text.length < 2 || /^<|^https?:/.test(text)) {
       suggestions = [];
@@ -201,8 +244,8 @@
     suggestTimer = setTimeout(async () => {
       const owns = suggestRuns.claim('suggest');
       try {
-        const hits = await ex.search(name, text);
-        if (owns()) suggestions = hits;
+        const hits = await ex.search(name, text, undefined, readScope(selected.graph, selected.at));
+        if (owns() && selected === scope && text === entityText.trim()) suggestions = hits;
       } catch {
         if (owns()) suggestions = [];
       }
@@ -215,7 +258,11 @@
   let vectorChoice = $state(0);
   const entityRuns = new LatestRun();
   $effect(() => {
-    const iri = mode === 'entity' ? entity : null;
+    const iri = needsVector && mode === 'entity' ? entity : null;
+    const selected = scope;
+    entityRuns.abortAll();
+    entityVectors = null;
+    vectorChoice = 0;
     const p = predicate;
     const name = ds;
     if (!iri || !p || !name) {
@@ -228,14 +275,22 @@
         const rows = await api.select(
           name,
           `SELECT ?v WHERE { ${sparqlIri(iri)} ${sparqlIri(p)} ?v . FILTER(DATATYPE(?v) = <${VECTOR_DATATYPE}>) } LIMIT 20`,
+          readScope(selected.graph, selected.at),
         );
-        if (!owns()) return;
+        if (!owns() || selected !== scope) return;
         entityVectors = {
           iri,
           predicate: p,
           values: rows.flatMap((r) => (r.v?.type === 'literal' ? [r.v.value] : [])),
         };
-        vectorChoice = 0;
+        const choice = Number(params.get('choice'));
+        vectorChoice =
+          iri === params.get('iri') &&
+          Number.isInteger(choice) &&
+          choice >= 0 &&
+          choice < entityVectors.values.length
+            ? choice
+            : 0;
       } catch {
         if (owns()) entityVectors = null;
       }
@@ -254,6 +309,8 @@
   /** What is wrong with the query, in words; null when it can run. */
   const problem = $derived.by((): string | null => {
     if (!ds) return 'Pick a dataset.';
+    if (kind !== 'vector' && !words.trim()) return 'Enter search text.';
+    if (!needsVector) return null;
     if (!predicate) return target === 'other' ? 'Type the embedding predicate.' : 'Pick an index.';
     if (!efValue.ok) return `ef is a whole number from 1 to ${MAX_EF}.`;
     if (mode === 'entity') {
@@ -279,6 +336,7 @@
       predicate,
       k,
       metric: usedMetric,
+      hybridText: kind === 'hybrid' ? words.trim() : undefined,
       ...(hnsw && efValue.ef != null ? { ef: efValue.ef } : {}),
       ...(hnsw && exact ? { exact: true } : {}),
     };
@@ -300,6 +358,38 @@
 
   // --- running -----------------------------------------------------------------------
   let result = $state<VectorSearchResult | null>(null);
+  let recalled = $state<RecallResult | null>(null);
+  let comparison = $state<Awaited<ReturnType<typeof compareSearch>> | null>(null);
+  let submitted = $state('');
+  const resultAt = $derived(
+    (result?.commit ?? recalled?.commit) != null
+      ? 'commit:' + (result?.commit ?? recalled?.commit)
+      : at,
+  );
+  const form = $derived(
+    JSON.stringify([
+      scope,
+      kind,
+      words,
+      k,
+      needsVector
+        ? [target, predicate, mode, entityText, vectorText, vectorChoice, usedMetric, efText, exact]
+        : null,
+    ]),
+  );
+  $effect(() => {
+    void form;
+    runs.abortAll();
+    ctl?.abort();
+    searching = false;
+    ran = null;
+    result = null;
+    comparison = null;
+    recalled = null;
+    submitted = '';
+    error = null;
+    labels = new Map();
+  });
   /** The search that produced `result`. */
   let ran = $state<{ q: VectorSearchQuery; self: string | null } | null>(null);
   let labels = $state<Map<string, string>>(new Map());
@@ -313,9 +403,21 @@
     const p = new URLSearchParams();
     if (family) p.set('ds', family);
     if (selectedBranch) p.set('branch', selectedBranch);
+    if (graph) p.set('graph', graph);
+    if (at) p.set('at', at);
+    if (kind !== 'vector') p.set('mode', kind);
+    if (kind !== 'vector') p.set('q', words.trim());
     if (chosenIndex) p.set('index', chosenIndex.name);
     else if (predicate) p.set('predicate', predicate);
-    if (mode === 'entity' && entity) p.set('iri', entity);
+    if (needsVector && mode === 'entity' && entity) {
+      p.set('iri', entity);
+      if (vectorChoice) p.set('choice', String(vectorChoice));
+    }
+    if (needsVector && mode === 'vector') {
+      const ref = rememberVector(vectorScope, vectorText);
+      referenceError = ref ? '' : 'Session storage unavailable. This vector cannot be restored.';
+      if (ref) p.set('vector', ref);
+    }
     if (k !== 10) p.set('k', String(k));
     if (metric) p.set('metric', metric);
     if (efValue.ef != null) p.set('ef', String(efValue.ef));
@@ -323,31 +425,63 @@
     goto(`${resolve('/similar')}?${p}`, { replaceState: true, keepFocus: true, noScroll: true });
   }
 
-  async function run() {
-    const s = search;
+  async function run(compare = false) {
+    const s = needsVector ? search : null;
     const name = ds;
-    if (!s || !name) return;
-    const requestOwns = runs.claim('search');
-    const owns = () => requestOwns() && name === ds;
+    if (!name || problem || (needsVector && !s)) return;
+    const request = runs.claim('search');
+    const key = form;
+    const owns = () => request() && key === form;
     ctl?.abort();
     const c = (ctl = new AbortController());
     searching = true;
     error = null;
+    comparison = null;
+    result = null;
+    recalled = null;
+    submitted = '';
+    labels = new Map();
     syncUrl();
     const t0 = performance.now();
     try {
-      const r = await vectorSearch(name, s.q, s.self, c.signal);
+      if (kind === 'recall') {
+        const answer = await recall(
+          name,
+          {
+            query: words.trim(),
+            graphs: graph ? [graph] : undefined,
+            at,
+            seedLimit: Math.min(k, 50),
+          },
+          c.signal,
+        );
+        if (owns()) recalled = answer;
+        return;
+      }
+      const query = s
+        ? buildVectorSearch({ ...s.q, exact: compare ? false : s.q.exact })
+        : buildTextQuery(words, { limit: k });
+      const pair =
+        compare && s ? await compareSearch(name, s.q, s.self, graph, at, c.signal) : null;
+      const r =
+        pair?.candidate ??
+        (await rankedSearch(name, query, k, s?.self ?? null, {
+          ...readScope(graph, at),
+          signal: c.signal,
+        }));
       if (!owns()) return;
       elapsed = performance.now() - t0;
       result = r;
+      comparison = pair;
+      submitted = query;
       ran = s;
       const iris = r.hits.flatMap((h) => (h.term.type === 'uri' ? [h.term.value] : []));
-      const l = await ex.labels(name, iris).catch(() => new Map<string, string>());
+      const l = await ex
+        .labels(name, iris, { ...readScope(graph, resultAt), signal: c.signal })
+        .catch(() => new Map<string, string>());
       if (owns()) labels = l;
     } catch (e) {
-      if (!owns() || (e instanceof DOMException && e.name === 'AbortError')) return;
-      result = null;
-      error = vectorErrorHint(e);
+      if (owns() && !c.signal.aborted) error = vectorErrorHint(e);
     } finally {
       if (owns()) searching = false;
     }
@@ -356,7 +490,7 @@
   // an entity from the URL searches as soon as the form can run
   let autoRun = $state(!!params.get('iri'));
   $effect(() => {
-    if (!autoRun || !search) return;
+    if (!auth.loaded || !autoRun || !search) return;
     // wait for the entity's vectors, so several of them are told apart
     if (mode === 'entity' && ownVectors == null) return;
     autoRun = false;
@@ -364,6 +498,10 @@
   });
 
   onMount(() => () => {
+    runs.abortAll();
+    statusRuns.abortAll();
+    suggestRuns.abortAll();
+    entityRuns.abortAll();
     ctl?.abort();
     clearTimeout(suggestTimer);
   });
@@ -375,20 +513,29 @@
   }
 
   function openInQuery() {
-    const s = ran ?? search;
-    if (!s) return;
+    if (!submitted) return;
+    const self = ran?.self;
+    const statement =
+      ran && self
+        ? submitted.replace(' WHERE {', () => ` WHERE {\n  FILTER(?s != ${sparqlIri(self)})`) +
+          `\nLIMIT ${ran.q.k}`
+        : submitted;
     app.queryBranch = selectedBranch ?? '';
-    app.queryAt = '';
-    app.pendingQuery = { query: buildVectorSearch(s.q), title: 'Similar' };
+    app.queryAt = resultAt ?? '';
+    app.pendingQuery = { query: scopedStatement(statement, graph), title: 'Similar' };
     goto(resolve('/query'));
   }
 
-  const info = $derived(metricInfo(ran?.q.metric ?? usedMetric));
+  const info = $derived(
+    kind === 'vector'
+      ? metricInfo(ran?.q.metric ?? usedMetric)
+      : { label: kind === 'text' ? 'Text' : 'Hybrid', score: 'score', better: 'higher' },
+  );
   const bars = $derived(
     result
       ? scoreBars(
           result.hits.map((h) => h.score),
-          ran?.q.metric ?? usedMetric,
+          kind === 'vector' ? (ran?.q.metric ?? usedMetric) : 'dot',
         )
       : [],
   );
@@ -397,7 +544,8 @@
       ? `${fmtMs(elapsed)}${result.ms != null ? ` (${fmtMs(result.ms)} on the server)` : ''}`
       : '',
   );
-  const exploreHref = (iri: string) => `${resolve('/explore')}?${exploreQuery(ds ?? '', iri)}`;
+  const exploreHref = (iri: string) =>
+    `${resolve('/explore')}?${resourceParams(ds ?? '', iri, graph, resultAt)}`;
   const datasetHref = $derived(
     ds ? resolve('/datasets/[name]', { name: family ?? ds }) : resolve('/datasets'),
   );
@@ -412,11 +560,11 @@
     <div>
       <h1>Similar</h1>
       <p class="muted">
-        Nearest neighbours by <span class="mono">spk:vectorSearch</span>
+        Search {graph ?? 'the dataset'} · {at ?? 'head'}
         {#if ds}in <span class="mono">{ds}</span>{/if}
       </p>
     </div>
-    {#if ds && chosenIndex}
+    {#if ds && chosenIndex && !at && !graph}
       <PageActions>
         <a
           class="btn"
@@ -440,147 +588,178 @@
           void run();
         }}
       >
-        {#if vstatusError}
-          <div class="error-box small">{vstatusError}</div>
-        {/if}
-        <label class="field">
-          Index
-          <select class="select" bind:value={target} aria-label="Index">
-            {#each indexes as i (i.name)}
-              <option value="index:{i.name}"
-                >{i.name} · {displayIri(i.predicate, prefixes)} · {i.dimension} dims, {i.metric}{i.state !==
-                'ready'
-                  ? ` (${i.state})`
-                  : ''}</option
-              >
-            {/each}
-            {#each packed as p (p.predicate)}
-              <option value="pred:{p.predicate}"
-                >{displayIri(p.predicate, prefixes)} · no index · {p.dimensions
-                  .map((d) => d.dimension)
-                  .join(', ')} dims</option
-              >
-            {/each}
-            <option value="other">Another predicate…</option>
+        <label class="field"
+          >Retrieval
+          <select class="select" bind:value={kind}>
+            <option value="vector">Vector</option>
+            <option value="text">Text</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="recall">Recall</option>
           </select>
         </label>
-        {#if target === 'other'}
-          <label class="field">
-            Predicate
-            <input
-              class="input mono"
-              bind:value={otherPredicate}
-              placeholder="ex:embedding"
-              spellcheck="false"
-              autocomplete="off"
-            />
-          </label>
+        {#if kind !== 'vector'}
+          <label class="field">Search text<input class="input" bind:value={words} /></label>
+          <p class="small faint">
+            Live text index · {textError ||
+              (textStatus === undefined
+                ? 'checking'
+                : textStatus === null
+                  ? 'disabled'
+                  : textStatus.state +
+                    ' · commit ' +
+                    textStatus.seq +
+                    ' of ' +
+                    textStatus.storeSeq)}
+          </p>
         {/if}
-        {#if chosenIndex}
-          <div class="idx">
-            <span class="t-iri mono pred" title={chosenIndex.predicate}
-              >{displayIri(chosenIndex.predicate, prefixes)}</span
-            >
-            <span class="chips">
-              <span class="chip">{chosenIndex.dimension} dims</span>
-              <span class="chip">{chosenIndex.metric}</span>
-              {#if chosenIndex.model}<span class="chip model">{chosenIndex.model}</span>{/if}
-              <span
-                class="badge {chosenIndex.state === 'ready'
-                  ? 'ok'
-                  : chosenIndex.state === 'building'
-                    ? 'warn'
-                    : 'danger'}">{chosenIndex.state}</span
+        {#if needsVector}
+          {#if referenceError}<p role="alert">{referenceError}</p>{/if}
+          {#if vstatusError}
+            <div class="error-box small">{vstatusError}</div>
+          {/if}
+          <label class="field">
+            Index
+            <select class="select" bind:value={target} aria-label="Index">
+              {#each indexes as i (i.name)}
+                <option value="index:{i.name}"
+                  >{i.name} · {displayIri(i.predicate, prefixes)} · {i.dimension} dims, {i.metric}{i.state !==
+                  'ready'
+                    ? ` (${i.state})`
+                    : ''}</option
+                >
+              {/each}
+              {#each packed as p (p.predicate)}
+                <option value="pred:{p.predicate}"
+                  >{displayIri(p.predicate, prefixes)} · no index · {p.dimensions
+                    .map((d) => d.dimension)
+                    .join(', ')} dims</option
+                >
+              {/each}
+              <option value="other">Another predicate…</option>
+            </select>
+          </label>
+          {#if target === 'other'}
+            <label class="field">
+              Predicate
+              <input
+                class="input mono"
+                bind:value={otherPredicate}
+                placeholder="ex:embedding"
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </label>
+          {/if}
+          {#if chosenIndex}
+            <div class="idx">
+              <span class="t-iri mono pred" title={chosenIndex.predicate}
+                >{displayIri(chosenIndex.predicate, prefixes)}</span
               >
-            </span>
-            <span class="faint small"
-              >{fmtInt(chosenIndex.rows)} rows · {chosenIndex.hnsw
-                ? `HNSW M ${chosenIndex.hnsw.m}, efSearch ${chosenIndex.hnsw.efSearch}`
-                : 'no graph, exact'} · {fmtBytes(
-                chosenIndex.memory.segmentBytes + chosenIndex.memory.hnswBytes,
-              )}</span
+              <span class="chips">
+                <span class="chip">{chosenIndex.dimension} dims</span>
+                <span class="chip">{chosenIndex.metric}</span>
+                {#if chosenIndex.model}<span class="chip model">{chosenIndex.model}</span>{/if}
+                <span
+                  class="badge {chosenIndex.state === 'ready'
+                    ? 'ok'
+                    : chosenIndex.state === 'building'
+                      ? 'warn'
+                      : 'danger'}">{chosenIndex.state}</span
+                >
+              </span>
+              <span class="faint small"
+                >Live generation {chosenIndex.generation} · {chosenIndex.generation ===
+                vstatus?.generation
+                  ? 'current'
+                  : 'stale'} · {chosenIndex.overlay.pending ?? 0} pending · {fmtInt(
+                  chosenIndex.rows,
+                )} rows · {chosenIndex.hnsw
+                  ? `HNSW M ${chosenIndex.hnsw.m}, efSearch ${chosenIndex.hnsw.efSearch}`
+                  : 'no graph, exact'} · {fmtBytes(
+                  chosenIndex.memory.segmentBytes + chosenIndex.memory.hnswBytes,
+                )}</span
+              >
+            </div>
+          {:else if packedDims.length}
+            <p class="faint small">
+              No index: searches scan the {packedDims.join(', ')}-dimensional vectors exactly.
+            </p>
+          {:else if vstatus && !indexes.length}
+            <p class="faint small">
+              This dataset has no vector index, so searches scan exactly. <a href={datasetHref}
+                >Create one on the dataset page.</a
+              >
+            </p>
+          {/if}
+
+          <div class="segmented" role="radiogroup" aria-label="Search from">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === 'entity'}
+              onclick={() => (mode = 'entity')}>Entity</button
+            >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === 'vector'}
+              onclick={() => (mode = 'vector')}>Vector</button
             >
           </div>
-        {:else if packedDims.length}
-          <p class="faint small">
-            No index: searches scan the {packedDims.join(', ')}-dimensional vectors exactly.
-          </p>
-        {:else if vstatus && !indexes.length}
-          <p class="faint small">
-            This dataset has no vector index, so searches scan exactly. <a href={datasetHref}
-              >Create one on the dataset page.</a
-            >
-          </p>
-        {/if}
 
-        <div class="segmented" role="radiogroup" aria-label="Search from">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={mode === 'entity'}
-            onclick={() => (mode = 'entity')}>Entity</button
-          >
-          <button
-            type="button"
-            role="radio"
-            aria-checked={mode === 'vector'}
-            onclick={() => (mode = 'vector')}>Vector</button
-          >
-        </div>
-
-        {#if mode === 'entity'}
-          <label class="field">
-            Entity <span class="faint">(an IRI, a prefixed name, or a label to look up)</span>
-            <input
-              class="input mono"
-              bind:value={entityText}
-              oninput={suggest}
-              list="similar-entities"
-              placeholder="ex:alice"
-              spellcheck="false"
-              autocomplete="off"
-            />
-            <datalist id="similar-entities">
-              {#each suggestions as h (h.iri)}<option value={h.iri}
-                  >{h.label ?? displayIri(h.iri, prefixes)}</option
-                >{/each}
-            </datalist>
-          </label>
-          {#if ownVectors && ownVectors.length > 1}
+          {#if mode === 'entity'}
             <label class="field">
-              Vector <span class="faint">(the entity has {ownVectors.length})</span>
-              <select class="select" bind:value={vectorChoice}>
-                {#each ownVectors as v, i (i)}<option value={i}>{abbreviateVector(v, 4)}</option
+              Entity <span class="faint">(an IRI, a prefixed name, or a label to look up)</span>
+              <input
+                class="input mono"
+                bind:value={entityText}
+                oninput={suggest}
+                list="similar-entities"
+                placeholder="ex:alice"
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <datalist id="similar-entities">
+                {#each suggestions as h (h.iri)}<option value={h.iri}
+                    >{h.label ?? displayIri(h.iri, prefixes)}</option
                   >{/each}
-              </select>
+              </datalist>
             </label>
-          {:else if ownVectors?.length === 1}
-            <p class="faint small mono vecline">{abbreviateVector(ownVectors[0], 6)}</p>
-          {/if}
-        {:else}
-          <label class="field">
-            Vector <span class="faint">(a JSON array or a spk:vector literal)</span>
-            <textarea
-              class="textarea"
-              rows="4"
-              bind:value={vectorText}
-              placeholder="[0.12, -0.03, 0.4, …]"
-              spellcheck="false"
-              aria-invalid={!!vectorText.trim() && !parsed?.ok}></textarea>
-          </label>
-          {#if parsed?.ok}
-            <p class="small" class:faint={wantDim == null || parsed.values.length === wantDim}>
-              {parsed.values.length} dimensions{#if wantDim != null && parsed.values.length !== wantDim}<span
-                  class="bad"
-                >
-                  · the index holds {wantDim}</span
-                >{/if}
-            </p>
-          {:else if vectorText.trim() && parsed}
-            <p class="small bad">{parsed.message} At character {parsed.offset + 1}.</p>
+            {#if ownVectors && ownVectors.length > 1}
+              <label class="field">
+                Vector <span class="faint">(the entity has {ownVectors.length})</span>
+                <select class="select" bind:value={vectorChoice}>
+                  {#each ownVectors as v, i (i)}<option value={i}>{abbreviateVector(v, 4)}</option
+                    >{/each}
+                </select>
+              </label>
+            {:else if ownVectors?.length === 1}
+              <p class="faint small mono vecline">{abbreviateVector(ownVectors[0], 6)}</p>
+            {/if}
+          {:else}
+            <label class="field">
+              Vector <span class="faint">(a JSON array or a spk:vector literal)</span>
+              <textarea
+                class="textarea"
+                rows="4"
+                bind:value={vectorText}
+                placeholder="[0.12, -0.03, 0.4, …]"
+                spellcheck="false"
+                aria-invalid={!!vectorText.trim() && !parsed?.ok}></textarea>
+            </label>
+            {#if parsed?.ok}
+              <p class="small" class:faint={wantDim == null || parsed.values.length === wantDim}>
+                {parsed.values.length} dimensions{#if wantDim != null && parsed.values.length !== wantDim}<span
+                    class="bad"
+                  >
+                    · the index holds {wantDim}</span
+                  >{/if}
+              </p>
+            {:else if vectorText.trim() && parsed}
+              <p class="small bad">{parsed.message} At character {parsed.offset + 1}.</p>
+            {/if}
           {/if}
         {/if}
-
         <div class="controls">
           <label class="form-row">
             Results
@@ -588,36 +767,37 @@
               {#each KS as n (n)}<option value={n}>{n}</option>{/each}
             </select>
           </label>
-          <div class="segmented" role="radiogroup" aria-label="Metric">
-            {#each METRICS as m (m)}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={usedMetric === m}
-                title="{metricInfo(m).label}: {metricInfo(m).better} is closer{chosenIndex &&
-                chosenIndex.metric !== m
-                  ? '. Not the index’s metric, so the search is exact.'
-                  : ''}"
-                onclick={() => (metric = m === chosenIndex?.metric ? null : m)}>{m}</button
-              >
-            {/each}
-          </div>
-          {#if hnsw}
-            <label class="form-row" title="HNSW candidates. More raise recall and latency.">
-              ef
-              <input
-                class="input sm ef"
-                inputmode="numeric"
-                bind:value={efText}
-                placeholder={String(hnsw.efSearch)}
-                aria-label="ef"
-                aria-invalid={!efValue.ok}
-                disabled={exact}
-              />
-            </label>
-            <label class="check" title="Search all vectors instead of the graph">
-              <input type="checkbox" bind:checked={exact} /> Exact
-            </label>
+          {#if needsVector}<div class="segmented" role="radiogroup" aria-label="Metric">
+              {#each METRICS as m (m)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={usedMetric === m}
+                  title="{metricInfo(m).label}: {metricInfo(m).better} is closer{chosenIndex &&
+                  chosenIndex.metric !== m
+                    ? '. Not the index’s metric, so the search is exact.'
+                    : ''}"
+                  onclick={() => (metric = m === chosenIndex?.metric ? null : m)}>{m}</button
+                >
+              {/each}
+            </div>
+            {#if hnsw}
+              <label class="form-row" title="HNSW candidates. More raise recall and latency.">
+                ef
+                <input
+                  class="input sm ef"
+                  inputmode="numeric"
+                  bind:value={efText}
+                  placeholder={String(hnsw.efSearch)}
+                  aria-label="ef"
+                  aria-invalid={!efValue.ok}
+                  disabled={exact}
+                />
+              </label>
+              <label class="check" title="Search all vectors instead of the graph">
+                <input type="checkbox" bind:checked={exact} /> Exact
+              </label>
+            {/if}
           {/if}
         </div>
         <div class="row">
@@ -625,7 +805,17 @@
             <span class="faint small">{problem}</span>
           {/if}
           <span class="spacer"></span>
-          <button class="btn primary" type="submit" disabled={!search || searching}>
+          {#if needsVector && hnsw}<button
+              type="button"
+              class="btn"
+              disabled={!search || searching}
+              onclick={() => void run(true)}>Compare exact and approximate</button
+            >{/if}
+          <button
+            class="btn primary"
+            type="submit"
+            disabled={!!problem || (needsVector && !search) || searching}
+          >
             {#if searching}<span class="spinner"></span>{:else}<Icon name="search" size={14} />{/if}
             Search
           </button>
@@ -638,7 +828,7 @@
         <h2>Results</h2>
         {#if result}<span class="count-badge">{result.hits.length}</span>{/if}
         <span class="spacer"></span>
-        {#if result || ran}
+        {#if submitted}
           <button class="btn sm" onclick={openInQuery} title="Open the SPARQL of this search"
             ><Icon name="query" size={13} /> Open in query editor</button
           >
@@ -651,9 +841,42 @@
             {#if error.hint}<div class="muted">{error.hint}</div>{/if}
           </div>
         </div>
+      {:else if recalled}
+        <p class="panel-body">
+          Commit {recalled.commit ?? 'unknown'} · {recalled.entities.length} entities{recalled.truncated
+            ? ' · partial recall'
+            : ''}
+        </p>
+        <RecallView result={recalled} {prefixes} onopen={(iri) => goto(exploreHref(iri))} />
       {:else if result}
+        {#if comparison}
+          <section class="panel-body" aria-label="Ranking comparison">
+            <strong
+              >Overlap {comparison.overlap} of {comparison.total} · Misses {comparison.misses
+                .length}</strong
+            >
+            <p>
+              Candidate · {result.mode ? searchModeText(result.mode) : 'method unreported'} · {result.ms ==
+              null
+                ? 'time unreported'
+                : fmtMs(result.ms)}. Reference · {comparison.exact.mode
+                ? searchModeText(comparison.exact.mode)
+                : 'exact requested'} · {comparison.exact.ms == null
+                ? 'time unreported'
+                : fmtMs(comparison.exact.ms)}.
+            </p>
+            {#if result.mode?.method !== 'hnsw'}<p>
+                Approximation was not confirmed by the server.
+              </p>{/if}
+            {#each comparison.misses as miss (miss)}<p class="mono">{miss}</p>{/each}
+          </section>
+        {/if}
+        <p class="panel-body small">
+          {ds} · {graph ?? 'default view'} · commit {result.commit ?? 'unknown'}. Bars are relative
+          to this result set.
+        </p>
         {#if result.hits.length === 0}
-          <p class="panel-body faint">No other entity has a vector of this dimension.</p>
+          <p class="panel-body faint">No matches in this scope.</p>
         {:else}
           <div class="table-wrap">
             <table class="data hits">
@@ -664,7 +887,13 @@
                   <th class="score" title="{info.label}: {info.better} is closer"
                     >{info.score} {info.better === 'lower' ? '↓' : '↑'}</th
                   >
-                  <th class="vec">Matched vector</th>
+                  <th class="vec"
+                    >{kind === 'hybrid'
+                      ? 'Text rank / vector rank'
+                      : kind === 'text'
+                        ? 'Matched text'
+                        : 'Matched vector'}</th
+                  >
                   <th class="actions"><span class="sr">Actions</span></th>
                 </tr>
               </thead>
@@ -692,7 +921,11 @@
                     <td
                       class="vec mono faint"
                       title={h.vector?.type === 'literal' ? h.vector.value : undefined}
-                      >{vectorLabel(h.vector)}</td
+                      >{kind === 'hybrid'
+                        ? `${h.textRank ?? '—'} / ${h.vectorRank ?? '—'}`
+                        : kind === 'text'
+                          ? h.literal
+                          : vectorLabel(h.vector)}</td
                     >
                     <td class="actions">
                       <div class="cell-actions">
@@ -705,12 +938,13 @@
                             aria-label="Open {shortLabel(iri, prefixes)} in Explore"
                             ><Icon name="explore" size={13} /></a
                           >
-                          <button
-                            class="btn sm ghost icon"
-                            title="Search from here"
-                            aria-label="Search from {shortLabel(iri, prefixes)}"
-                            onclick={() => searchFrom(iri)}><Icon name="target" size={13} /></button
-                          >
+                          {#if needsVector}<button
+                              class="btn sm ghost icon"
+                              title="Search from here"
+                              aria-label="Search from {shortLabel(iri, prefixes)}"
+                              onclick={() => searchFrom(iri)}
+                              ><Icon name="target" size={13} /></button
+                            >{/if}
                         {/if}
                       </div>
                     </td>

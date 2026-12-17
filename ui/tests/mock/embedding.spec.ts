@@ -125,7 +125,10 @@ test('In a sampled view a lasso selects the whole region, and a late answer cann
   const bar = page.getByRole('region', { name: 'Selection' });
   // the drawn points at once, then every entity of the region
   await expect(bar).toContainText('20 selected by the embedding map');
+  await expect(page.getByText(/Checking full region/)).toContainText('20 of 57 drawn');
+  await expect(bar.getByText('Use in query')).toHaveCount(0);
   await expect(bar).toContainText('57 selected by the embedding map');
+  await expect(page.getByText(/Query will include 57 IRIs/)).toContainText('0 omitted');
   // a selection cleared while the region's answer is on its way stays cleared
   await drag();
   await expect(bar).toContainText('20 selected by the embedding map');

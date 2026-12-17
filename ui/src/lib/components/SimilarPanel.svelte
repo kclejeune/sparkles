@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
-  import { exploreQuery, splitTarget } from '$lib/branches';
+  import { readScope, resourceParams } from '$lib/explore-scope';
+  import { splitTarget } from '$lib/branches';
   import type { Term } from '$lib/api';
   import * as ex from '$lib/explore';
   import { shortLabel } from '$lib/graph';
@@ -22,11 +23,15 @@
 
   let {
     ds,
+    at,
+    graph,
     iri,
     props,
     prefixes,
   }: {
     ds: string;
+    at?: string;
+    graph?: string;
     /** The entity whose neighbours are listed. */
     iri: string;
     /** The entity's outgoing properties (its vector literals among them). */
@@ -67,16 +72,25 @@
     m: Metric,
   ) {
     const owns = runs.claim('similar');
+    const scope = { ...readScope(graph, at), signal: runs.signal('similar') };
+    hits = null;
+    labels = new Map();
     loading = true;
     error = null;
     try {
       // an entity with several vectors under the predicate is searched by one of them
       const query = vectors > 1 && current ? { vector: current.vectors[index] } : { entity };
-      const found = await similar(ds, entity, { predicate: pred, query, k: kk, metric: m });
+      const found = await similar(
+        ds,
+        entity,
+        { predicate: pred, query, k: kk, metric: m },
+        scope.signal,
+        scope,
+      );
       if (!owns()) return;
       hits = found;
       const iris = found.flatMap((h) => (h.term.type === 'uri' ? [h.term.value] : []));
-      const l = await ex.labels(ds, iris).catch(() => new Map<string, string>());
+      const l = await ex.labels(ds, iris, scope).catch(() => new Map<string, string>());
       if (owns()) labels = l;
     } catch (e) {
       if (!owns()) return;
@@ -88,8 +102,9 @@
   }
 
   $effect(() => {
-    if (!current) return;
+    if (!current || !current.vectors[vectorIndex]) return;
     void run(iri, current.iri, current.vectors.length, vectorIndex, k, metric);
+    return () => runs.abortAll();
   });
 
   const info = $derived(metricInfo(metric));
@@ -101,13 +116,17 @@
         )
       : [],
   );
-  const href = (target: string) => `${resolve('/explore')}?${exploreQuery(ds, target)}`;
+  const href = (target: string) =>
+    `${resolve('/explore')}?${resourceParams(ds, target, graph, at)}`;
   const similarHref = $derived(
     `${resolve('/similar')}?${new URLSearchParams({
       ds: splitTarget(ds).name,
       ...(splitTarget(ds).branch === 'main' ? {} : { branch: splitTarget(ds).branch }),
       ...(predicate ? { predicate } : {}),
       iri,
+      ...(at ? { at } : {}),
+      ...(graph ? { graph } : {}),
+      ...(vectorIndex ? { choice: String(vectorIndex) } : {}),
       ...(metric !== 'cosine' ? { metric } : {}),
       ...(k !== 10 ? { k: String(k) } : {}),
     })}`,

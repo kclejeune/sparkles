@@ -93,9 +93,11 @@
   let lastDs: string | null = null;
   $effect(() => {
     const name = ds;
+    statusRuns.abortAll();
     if (!name) return;
     untrack(() => {
       if (lastDs != null && lastDs !== name) {
+        selection.clear();
         ctl?.abort();
         runs.claim('load');
         clearTimeout(polling);
@@ -133,6 +135,7 @@
     colourBy === 'predicate' && colourText.trim() ? resolvePredicate(colourText, prefixes) : null,
   );
 
+  const projectionScope = $derived({ ds, indexName, method, colourIri });
   function syncUrl() {
     const p = new URLSearchParams();
     if (family) p.set('ds', family);
@@ -163,7 +166,8 @@
     const ix = indexName;
     if (!name || !ix) return;
     const requestOwns = runs.claim('load');
-    const owns = () => requestOwns() && name === ds;
+    const selected = projectionScope;
+    const owns = () => requestOwns() && selected === projectionScope;
     ctl?.abort();
     const c = (ctl = new AbortController());
     loading = true;
@@ -177,6 +181,21 @@
         signal: c.signal,
       });
       if (!owns()) return;
+      if (p.head.index !== ix || p.head.method !== selected.method)
+        throw new Error('The projection target changed.');
+      if (
+        proj &&
+        (proj.head.commit !== p.head.commit || proj.head.generation !== p.head.generation)
+      ) {
+        selectRun++;
+        selectedAt.clear();
+        regionNote = null;
+        checkingRegion = null;
+        if (selection.source === SOURCE) selection.clear();
+      }
+      hover = null;
+      hoverRuns.abortAll();
+      clearTimeout(hoverTimer);
       proj = p;
       region = opts.bbox ?? null;
       if (!opts.bbox) bounds = p.head.bounds;
@@ -199,7 +218,8 @@
     const ix = indexName;
     if (!name || !ix) return;
     const requestOwns = runs.claim('load');
-    const owns = () => requestOwns() && name === ds;
+    const selected = projectionScope;
+    const owns = () => requestOwns() && selected === projectionScope;
     loading = true;
     error = null;
     try {
@@ -207,7 +227,7 @@
       if (!owns()) return;
       if ('task' in r) {
         task = r.task;
-        follow(r.task.id);
+        follow(r.task.id, owns);
         return;
       }
       await load({ compute: false });
@@ -218,12 +238,13 @@
     }
   }
 
-  function follow(id: string) {
+  function follow(id: string, owns: () => boolean) {
     clearTimeout(polling);
     polling = setTimeout(async () => {
       try {
         const t = await api.getTask(id);
-        if (task?.id !== id) return;
+        if (!owns() || task?.id !== id) return;
+        if (t.id !== id) throw new Error('Projection task mismatch.');
         task = t;
         if (t.state === 'done') {
           task = null;
@@ -232,9 +253,9 @@
           task = null;
           loading = false;
           if (t.state === 'failed') error = { title: t.message ?? 'The projection failed' };
-        } else follow(id);
+        } else follow(id, owns);
       } catch (e) {
-        if (task?.id !== id) return;
+        if (!owns() || task?.id !== id) return;
         task = null;
         loading = false;
         error = failure(e);
@@ -262,6 +283,11 @@
       task = null;
       clearTimeout(polling);
       // positions of another index or layout mean nothing here
+      proj = null;
+      hover = null;
+      hoverRuns.abortAll();
+      checkingRegion = null;
+      regionNote = null;
       selectedAt.clear();
       selectRun++;
       syncUrl();
@@ -273,6 +299,10 @@
   const pageAbort = new AbortController();
 
   onMount(() => () => {
+    runs.abortAll();
+    statusRuns.abortAll();
+    hoverRuns.abortAll();
+    selectRun++;
     pageAbort.abort();
     ctl?.abort();
     clearTimeout(polling);
@@ -376,6 +406,9 @@
   });
   /** Counts the map's selections, so that a region's late answer cannot overwrite a newer one. */
   let selectRun = 0;
+  let checkingRegion = $state.raw<ReadonlySet<string> | null>(null);
+  let regionNote = $state.raw<{ ids: ReadonlySet<string>; text: string } | null>(null);
+  const usable = $derived([...selection.ids].filter((id) => id.startsWith('<')).length);
 
   /**
    * Change the shared selection. A selection above its cap keeps the entities nearest the
@@ -404,6 +437,8 @@
     const p = proj;
     if (!p) return;
     const run = ++selectRun;
+    checkingRegion = null;
+    regionNote = null;
     applySelection(
       found.map((i) => keyOf(p.points.entities[i])),
       how,
@@ -411,6 +446,7 @@
     );
     if (!p.head.region.sampled || !ds || !indexName) return;
     const mine = selection.ids;
+    checkingRegion = mine;
     const context = `${ds}\n${indexName}\n${method}`;
     const pts = shape.kind === 'lasso' ? shape.poly : [shape.a, shape.b];
     const bbox: [number, number, number, number] = [
@@ -432,12 +468,23 @@
         context !== `${ds}\n${indexName}\n${method}`
       )
         return;
+      if (
+        full.head.commit !== p.head.commit ||
+        full.head.generation !== p.head.generation ||
+        full.head.index !== p.head.index ||
+        full.head.method !== p.head.method
+      )
+        throw new Error('The region belongs to another projection.');
       const inside =
         shape.kind === 'lasso'
           ? lassoed(full.points, shape.poly)
           : boxed(full.points, shape.a, shape.b);
       const keys = inside.map((i) => keyOf(full.points.entities[i]));
       applySelection(keys, how, full.points);
+      regionNote = {
+        ids: selection.ids,
+        text: `Region · ${full.head.region.shown} of ${full.head.region.total} checked · ${keys.length} inside${full.head.region.sampled ? ' · sampled' : ''}`,
+      };
       if (full.head.region.sampled)
         toasts.push(
           'info',
@@ -446,7 +493,11 @@
         );
     } catch (e) {
       if (pageAbort.signal.aborted || run !== selectRun) return;
+      if (mine !== selection.ids) return;
+      regionNote = { ids: mine, text: 'Region unavailable · sample only' };
       toasts.error('Could not select the whole region', e);
+    } finally {
+      if (run === selectRun) checkingRegion = null;
     }
   }
 
@@ -464,7 +515,7 @@
         `${fmtInt(ordered.length - VALUES_CAP)} more were left out.`,
       );
     app.queryBranch = selectedBranch ?? '';
-    app.queryAt = '';
+    app.queryAt = 'commit:' + proj.head.commit;
     app.pendingQuery = { query: valuesQuery(kept), title: 'Embedding map' };
     goto(resolve('/query'));
   }
@@ -475,6 +526,7 @@
       ds: family!,
       ...(selectedBranch ? { branch: selectedBranch } : {}),
       selection: '1',
+      ...(proj ? { at: 'commit:' + proj.head.commit } : {}),
     });
     goto(`${resolve('/explore')}?${params}`);
   }
@@ -492,6 +544,7 @@
 
   function onhover(i: number | null, at: { x: number; y: number } | null) {
     clearTimeout(hoverTimer);
+    hoverRuns.abortAll();
     if (i == null || !at || !proj) {
       hover = null;
       return;
@@ -501,20 +554,27 @@
     const name = ds;
     const ix = chosen;
     if (!name || !ix || entity.startsWith('_:')) return;
+    const shown = proj;
+    const revision = 'commit:' + shown.head.commit;
     const owns = hoverRuns.claim('hover');
     hoverTimer = setTimeout(async () => {
       try {
         const [l, r] = await Promise.all([
-          ex.labels(name, [entity]),
+          ex.labels(name, [entity], { at: revision }),
           vectorSearch(
             name,
             { predicate: ix.predicate, query: { entity }, k: 5, metric: ix.metric, skipSelf: true },
             entity,
+            hoverRuns.signal('hover'),
+            { at: revision },
           ).catch(() => null),
         ]);
         const iris = r?.hits.flatMap((h) => (h.term.type === 'uri' ? [h.term.value] : [])) ?? [];
-        const nl = await ex.labels(name, iris).catch(() => new Map<string, string>());
-        if (!owns() || hover?.i !== i) return;
+        if (!owns() || shown !== proj) return;
+        const nl = await ex
+          .labels(name, iris, { at: revision })
+          .catch(() => new Map<string, string>());
+        if (!owns() || hover?.i !== i || shown !== proj || ds !== name) return;
         hover = {
           ...hover,
           label: l.get(entity),
@@ -535,7 +595,9 @@
   }
 
   function exploreHref(entity: string) {
-    return `${resolve('/explore')}?${exploreQuery(ds ?? '', entity)}`;
+    const params = exploreQuery(ds ?? '', entity);
+    if (proj) params.set('at', 'commit:' + proj.head.commit);
+    return `${resolve('/explore')}?${params}`;
   }
 
   function onopen(i: number) {
@@ -738,7 +800,23 @@
       </div>
     {/if}
 
-    <SelectionBar onuse={useSelection} onopengraph={openAsGraph} />
+    {#if selection.active && proj}
+      <p class="small" role="status">
+        Sample · {proj.head.region.shown} of {proj.head.region.total} drawn.
+        {checkingRegion === selection.ids
+          ? 'Checking full region…'
+          : regionNote?.ids === selection.ids
+            ? regionNote.text
+            : ''}
+        Query will include {Math.min(VALUES_CAP, usable)} IRIs · {selection.size +
+          selection.dropped -
+          Math.min(VALUES_CAP, usable)} omitted · commit {proj.head.commit}.
+      </p>
+    {/if}
+    <SelectionBar
+      onuse={proj && checkingRegion !== selection.ids ? useSelection : undefined}
+      onopengraph={openAsGraph}
+    />
 
     <div class="body">
       <div class="canvas" class:busy={loading || !!task}>

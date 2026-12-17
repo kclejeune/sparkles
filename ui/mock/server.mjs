@@ -873,7 +873,7 @@ function sse(query) {
 
 // ---------------------------------------------------------------------------
 // full-text search and vector similarity. oxigraph knows neither property function, so
-// queries using `text:query` or `spk:vectorSearch` are answered here from the call alone
+// text, vector and hybrid searches are answered here from the call alone
 // (the rest of the WHERE clause is ignored); the result has the subject-list variables.
 
 const TEXT_QUERY_IRI = 'http://jena.apache.org/text#query';
@@ -1215,16 +1215,83 @@ function runVectorSearch(ds, call) {
   });
 }
 
-/** Answer a property-function query; false when the query uses neither function. */
-function handleSearchQuery(req, res, ds, p, query) {
+/** The two ranked lists and default reciprocal rank fusion emitted by Similar. */
+function hybridCall(query) {
+  const match =
+    /\((\?s \?score \?textRank \?vectorRank)\)\s*spk:hybridSearch\s*\(\s*\(((?:"(?:[^"\\]|\\.)*"|[^()"])*)\)\s*\(((?:"(?:[^"\\]|\\.)*"|[^()"])*)\)\s*(\d+) "rrf:60"\)/.exec(
+      query,
+    );
+  if (!match) return null;
+  return {
+    subjects: match[1].split(' '),
+    text: tokenizeArgs(match[2]),
+    vector: tokenizeArgs(match[3]),
+    limit: Number(match[4]),
+  };
+}
+
+function runHybridSearch(ds, call) {
+  const subjects = call.subjects.slice(0, 2);
+  const vector = { subjects, args: call.vector };
+  const textRows = runTextQuery(ds, { subjects, args: call.text });
+  const vectorRows = runVectorSearch(ds, vector);
+  call.counters = vector.counters;
+  const hits = new Map();
+  function add(rows, field) {
+    const seen = new Set();
+    let lastScore, rank;
+    for (const [subject, score] of rows) {
+      const id = JSON.stringify(subject);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (score.value !== lastScore) rank = seen.size;
+      lastScore = score.value;
+      const hit = hits.get(id) ?? { subject, score: 0 };
+      hit[field] = { type: 'literal', value: String(rank), datatype: XSD + 'integer' };
+      hit.score += 1 / (60 + rank);
+      hits.set(id, hit);
+    }
+  }
+  add(textRows, 'text');
+  add(vectorRows, 'vector');
+  return [...hits.values()]
+    .sort((a, b) => b.score - a.score || a.subject.value.localeCompare(b.subject.value))
+    .slice(0, call.limit)
+    .map((h) => [
+      h.subject,
+      { type: 'literal', value: String(h.score), datatype: XSD + 'double' },
+      h.text ?? null,
+      h.vector ?? null,
+    ]);
+}
+
+/** Answer a property-function query, returning false for other statements. */
+function handleSearchQuery(req, res, ds, p, query, seq, headers) {
+  const hybrid = hybridCall(query);
   const text = propertyCall(query, 'text:query', TEXT_QUERY_IRI);
   const vector = text ? null : propertyCall(query, 'spk:vectorSearch', VECTOR_SEARCH_IRI);
-  if (!text && !vector) return false;
+  if (!text && !vector && !hybrid) return false;
   const t0 = performance.now();
-  const call = text ?? vector;
+  const call = hybrid ?? text ?? vector;
   let rows;
   try {
-    rows = text ? runTextQuery(ds, call) : runVectorSearch(ds, call);
+    const graph = p.get('default-graph-uri');
+    if (graph) {
+      const store = new ox.Store(
+        ds.store.match(
+          null,
+          null,
+          null,
+          graph === DEFAULT_GRAPH_IRI ? ox.defaultGraph() : ox.namedNode(graph),
+        ),
+      );
+      ds = { ...ds, store };
+    }
+    rows = hybrid
+      ? runHybridSearch(ds, call)
+      : text
+        ? runTextQuery(ds, call)
+        : runVectorSearch(ds, call);
   } catch (e) {
     if (e instanceof QueryError) fail(res, e.status, e.message, e.extra);
     else fail(res, 400, String(e?.message ?? e));
@@ -1259,7 +1326,7 @@ function handleSearchQuery(req, res, ds, p, query) {
         },
         plan: {
           operator: text ? 'TextSearch' : 'VectorSearch',
-          description: text ? 'text:query' : 'spk:vectorSearch',
+          description: hybrid ? 'spk:hybridSearch' : text ? 'text:query' : 'spk:vectorSearch',
           columns: call.subjects,
           sortedOn: [],
           estimatedRows: rows.length,
@@ -1270,12 +1337,12 @@ function handleSearchQuery(req, res, ds, p, query) {
           children: [],
           ...(call.counters ? { counters: call.counters } : {}),
         },
-        commit: headCommit(ds).seq,
+        commit: seq,
         datasetId: ds.branchId ?? ds.id,
       },
     },
     'application/x-sparkles+json',
-    commitHeaders(ds),
+    { ...commitHeaders(ds, seq), ...headers },
   );
   return true;
 }
@@ -1400,7 +1467,7 @@ async function handleQuery(req, res, ds, p) {
   } catch (e) {
     return fail(res, 400, String(e?.message ?? e));
   }
-  if (handleSearchQuery(req, res, ds, p, query)) return;
+  if (handleSearchQuery(req, res, ds, p, query, readSeq, atHeaders)) return;
   if (handlePathSearch(req, res, ds, query, readSeq, atHeaders)) return;
   const near = geoQuery(ds, query, Number(p.get('send') ?? Infinity), headCommit(ds).seq);
   if (near) return send(res, 200, near, 'application/x-sparkles+json', commitHeaders(ds));

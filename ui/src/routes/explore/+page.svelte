@@ -3642,6 +3642,8 @@
                     {prefixes}
                   />
                   <SimilarPanel
+                    {graph}
+                    at={timeActive ? exAt : undefined}
                     ds={resourceTarget ?? ds}
                     iri={n.iri}
                     props={detail.props}
