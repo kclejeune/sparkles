@@ -1409,7 +1409,7 @@ impl<'a> Program for TierProgram<'a> {
                 cx.max_deletion_held_bytes,
             )
         });
-        // Materialize confirmed explicit-edge reachability graphs for any operator
+        // Resolve the explicit-edge traversal modes for any operator
         // predicates in this round before parallel search starts.
         if let Some(ops) = ops.as_mut() {
             let mut preds_held = Held::new(budget);
@@ -1421,14 +1421,7 @@ impl<'a> Program for TierProgram<'a> {
             }
             let mut visit = |n: u64| bound.add(n).map_err(anyhow::Error::from);
             for q in preds {
-                ops.ensure_pred(
-                    q,
-                    &c.graph,
-                    &c.terms,
-                    budget,
-                    limits.cancel.as_deref(),
-                    &mut visit,
-                )?;
+                ops.ensure_pred(q, &c.graph, budget, limits.cancel.as_deref(), &mut visit)?;
             }
             drop(preds_held);
         }
@@ -2641,7 +2634,14 @@ impl Search {
         };
         let bound = cx.bound;
         let mut visit = |n: u64| bound.add(n).map_err(anyhow::Error::from);
-        match ops.proved_by_base(t, &mut self.reach_scratch, cx.cancel, &mut visit) {
+        match ops.proved_by_base(
+            t,
+            &cx.c.graph,
+            &cx.c.terms,
+            &mut self.reach_scratch,
+            cx.cancel,
+            &mut visit,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 self.err.get_or_insert(e);

@@ -889,6 +889,18 @@ impl Staging {
         refuse_staging_error(error)
     }
 
+    fn check(&self) -> sparkles_core::Result<()> {
+        if self
+            .opts
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(sparkles_core::Error::Cancelled);
+        }
+        Ok(())
+    }
+
     fn admit(&self, bytes: u64) -> sparkles_core::Result<()> {
         let mut held = self.held.borrow_mut();
         held.try_grow(bytes as usize).map_err(|error| match error {
@@ -1560,6 +1572,7 @@ fn logged_ids(
     let found_bytes = (found.capacity() * size_of::<([Id; 4], bool)>()) as u64;
     if ids.len() <= 1 {
         for &(q, added) in &found {
+            stage.check()?;
             let out = match (Some(q[3]) == inferred, added) {
                 (true, true) => &mut c.inferred_added,
                 (true, false) => &mut c.inferred_removed,
@@ -1569,8 +1582,8 @@ fn logged_ids(
             push_logged_change(out, [q[0].0, q[1].0, q[2].0], stage)?;
         }
     } else {
-        found.sort_unstable_by_key(|(q, _)| [q[0], q[1], q[2], q[3]]);
-        for group in found.chunk_by(|(a, _), (b, _)| a[..3] == b[..3]) {
+        for group in sparkles_shacl::incremental::graph_changes(&mut found) {
+            stage.check()?;
             let q = group[0].0;
             let t = [q[0].0, q[1].0, q[2].0];
             if let Some((_, added)) = group.iter().find(|(q, _)| Some(q[3]) == inferred) {

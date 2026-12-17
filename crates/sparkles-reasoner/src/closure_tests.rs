@@ -175,7 +175,7 @@ fn deletion_ops_bookkeeping_charges_before_growth_and_releases_on_removal() {
         .unwrap()
         .expect("guarded transitive op");
     let err = ops_short
-        .ensure_pred(q_der, &g_der, &terms, &short, None, &mut noop_visit)
+        .ensure_pred(q_der, &g_der, &short, None, &mut noop_visit)
         .expect_err("budget 1 byte short of first base_graphs table must refuse reservation");
     assert!(
         crate::budget::BudgetFailure::from_anyhow(&err).is_some(),
@@ -191,7 +191,7 @@ fn deletion_ops_bookkeeping_charges_before_growth_and_releases_on_removal() {
         .unwrap()
         .expect("guarded transitive op");
     ops_exact
-        .ensure_pred(q_der, &g_der, &terms, &exact, None, &mut noop_visit)
+        .ensure_pred(q_der, &g_der, &exact, None, &mut noop_visit)
         .expect("exact first base_graphs table fits");
     assert_eq!(ops_exact.base_graphs_held.bytes(), first_bg_bytes);
     drop(ops_exact);
@@ -203,12 +203,13 @@ fn deletion_ops_bookkeeping_charges_before_growth_and_releases_on_removal() {
     let mut ops = DeletionOps::detect(&rules, &g, &terms, &budget, None, &mut noop_visit)
         .unwrap()
         .expect("guarded transitive op");
-    ops.ensure_pred(q, &g, &terms, &budget, None, &mut noop_visit)
+    ops.ensure_pred(q, &g, &budget, None, &mut noop_visit)
         .unwrap();
     let pred = ops.base_graphs.get(&q).expect("entry cached");
     let reaches_vec_bytes = pred.reaches.capacity() * size_of::<BaseReach>();
     assert!(reaches_vec_bytes > 0);
     assert_eq!(pred._held.bytes(), reaches_vec_bytes);
+    let reserved = pred._held.reserved();
     let table_bytes_before = ops.base_graphs_held.bytes();
     assert_eq!(
         table_bytes_before,
@@ -242,10 +243,9 @@ fn deletion_ops_bookkeeping_charges_before_growth_and_releases_on_removal() {
     let expected_tables = table_bytes(ops.dead_guards.capacity(), size_of::<(u64, u64, u64)>())
         + table_bytes(ops.scanned_all.capacity(), size_of::<u64>());
     assert_eq!(ops.held.bytes(), expected_tables);
-    assert!(
-        budget.used() < used_with_cache,
-        "dropping cached BaseReach must release memory: {} >= {used_with_cache}",
-        budget.used()
+    assert_eq!(
+        budget.used(),
+        used_with_cache - reserved + ops.held.reserved() + ops.dirty_held.reserved()
     );
 
     // Moving `dirty` out keeps it charged until dropped while releasing the other tables.
@@ -746,4 +746,46 @@ fn quadratic_symmetric_transitive_closure_respects_memory_cap() {
         .filter(|t| t.predicate.as_str() == "http://ex.org/knows")
         .count();
     assert_eq!(knows_count, 400 * 400 - 399);
+}
+
+/// A bounded miss may cause overdeletion, but it cannot populate a partial
+/// component or certify a self-pair without a cycle.
+#[test]
+fn demanded_reachability_keeps_cutoffs_and_cycles_distinct() {
+    let budget = Budget::new(Some(8 << 20));
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let terms = Terms::new(store.snapshot());
+    let mut g = Graph::default();
+    let n = MAX_PROBE_STEPS as u64 + 2;
+    let q = n + 10;
+    let mut edges: Vec<_> = (1..n).map(|i| [i, q, i + 1]).collect();
+    edges.extend([[n + 1, q, n + 2], [n + 2, q, n + 1]]);
+    g.try_add_batch(edges).unwrap();
+    for row in 0..g.len() {
+        g.set_flag_with(row, true, false).unwrap();
+    }
+    let mode = |reverse| BaseReach {
+        irreflexive: false,
+        reverse,
+        components: parking_lot::Mutex::new((FxHashMap::default(), Held::new(&budget))),
+    };
+    let mut scratch = ReachScratch::new(&budget);
+    let mut proves = |reach: &BaseReach, x, z| {
+        reach
+            .proves([x, q, z], &g, &terms, &mut scratch, None, &mut |_| Ok(()))
+            .unwrap()
+    };
+    let directed = mode(None);
+    assert!(!proves(&directed, 1, n));
+    assert!(proves(&directed, 2, n));
+    assert!(!proves(&directed, n - 1, n - 1));
+    assert!(proves(&directed, n + 1, n + 1));
+    let symmetric = mode(Some(false));
+    assert!(!proves(&symmetric, 1, n));
+    assert!(symmetric.components.lock().0.is_empty());
+    assert!(proves(&symmetric, n, n - 1));
+    assert!(symmetric.components.lock().0.is_empty());
+    assert!(proves(&symmetric, n + 1, n + 2));
+    assert_eq!(symmetric.components.lock().0.len(), 2);
+    assert!(!proves(&symmetric, n + 2, n));
 }

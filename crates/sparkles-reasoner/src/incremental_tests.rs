@@ -68,7 +68,7 @@ fn the_memory_bound_stops_a_pass_of_the_operator() {
     }
 }
 
-/// Directed closure reachability (`BaseReach::Directed`) and shared-tail changed-list
+/// Directed closure reachability and shared-tail changed-list
 /// preparation both respect the deletion memory bound and release all charges on
 /// fallback.
 #[test]
@@ -201,8 +201,7 @@ fn estimate_deletion_visits_charges_and_ignores_unmatched_removed_objects() {
     assert_eq!(tiny.budget.used(), 0);
 }
 
-/// With a nonzero memory allowance, operator candidate scans (`build_undirected`,
-/// `build_directed`, and guarded symmetric `pred_has_explicit_literal_obj`) count
+/// With a nonzero memory allowance, operator neighbourhood scans count
 /// rejected unflagged derived rows against `Bound` and poll cancellation.
 #[test]
 fn operator_candidate_scans_respect_visit_bound_and_cancel() {
@@ -241,7 +240,7 @@ fn operator_candidate_scans_respect_visit_bound_and_cancel() {
     for &p in &[eq_p, sub_p, sym_tr_p] {
         rows.push([100_001, p, 100_002]);
         for i in 0..2_500u64 {
-            rows.push([200_000 + i, p, 300_000 + i]);
+            rows.push([200_000, p, 300_000 + i]);
         }
     }
     g.try_add_batch(rows).unwrap();
@@ -389,7 +388,7 @@ fn operator_candidate_scans_respect_visit_bound_and_cancel() {
     for (label, pred) in [
         ("undirected equivalence", eq_p),
         ("directed transitive", sub_p),
-        ("guarded symmetric literal precheck", sym_tr_p),
+        ("guarded symmetric traversal", sym_tr_p),
     ] {
         // 1. Tight visit bound with generous nonzero memory allowance triggers Fallback.
         let mut ops =
@@ -398,8 +397,31 @@ fn operator_candidate_scans_respect_visit_bound_and_cancel() {
                 .expect("closure ops");
         let bound = Bound::new(&budget, 1_500, 64 << 20);
         let mut visit = |n: u64| bound.add(n).map_err(anyhow::Error::from);
+        ops.ensure_pred(pred, &g, &budget, None, &mut visit)
+            .unwrap();
+        let mut scratch = ReachScratch::new(&budget);
+        // The unconnected fan-out must cost nothing for this short proof.
+        assert!(
+            ops.proved_by_base(
+                &[100_001, pred, 100_002],
+                &g,
+                &terms,
+                &mut scratch,
+                None,
+                &mut visit
+            )
+            .unwrap()
+        );
+        assert!(bound.visits() < 10);
         let err = ops
-            .ensure_pred(pred, &g, &terms, &budget, None, &mut visit)
+            .proved_by_base(
+                &[200_000, pred, 999_999],
+                &g,
+                &terms,
+                &mut scratch,
+                None,
+                &mut visit,
+            )
             .expect_err(&format!(
                 "{label}: large unflagged scan must hit visit bound"
             ));
@@ -430,8 +452,18 @@ fn operator_candidate_scans_respect_visit_bound_and_cancel() {
             }
             Ok(())
         };
+        ops_c
+            .ensure_pred(pred, &g, &budget, None, &mut noop_visit)
+            .unwrap();
         let cerr = ops_c
-            .ensure_pred(pred, &g, &terms, &budget, Some(&cancel), &mut visit_c)
+            .proved_by_base(
+                &[200_000, pred, 999_999],
+                &g,
+                &terms,
+                &mut scratch,
+                Some(&cancel),
+                &mut visit_c,
+            )
             .expect_err(&format!("{label}: cancellation must stop candidate scan"));
         assert!(
             seen_batch.load(Ordering::Relaxed),
@@ -472,7 +504,7 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
         let s = format!("http://ex.org/s{i}");
         let o = format!("http://ex.org/o{i}");
         nq.push_str(&format!("<{s}> <{same_as}> <{o}> <{unselected}> .\n"));
-        nq.push_str(&format!("<{s}> <{sub_class}> <{o}> <{unselected}> .\n"));
+        nq.push_str(&format!("<{cell}> <{sub_class}> <{o}> <{unselected}> .\n"));
         nq.push_str(&format!("<{cell}> <{rdf_first}> <{o}> <{unselected}> .\n"));
         nq.push_str(&format!("<{s}> <{rdf_rest}> <{cell}> <{unselected}> .\n"));
     }
@@ -557,24 +589,34 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     );
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
-    // 2. `DeletionOps::ensure_pred` on `rdfs:subClassOf` scans rejected base rows with 0
+    // 2. `DeletionOps::proved_by_base` on `rdfs:subClassOf` scans rejected base rows with 0
     //    accepted facts and hits Bound + mid-scan cancel.
     let sub_rules = compiled(
         "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#>.\n\
              [sub: (?x rdfs:subClassOf ?y), (?y rdfs:subClassOf ?z) -> (?x rdfs:subClassOf ?z)]",
         &terms,
     );
+    let g_multi = Graph::with_base(Arc::new(Base::new(snap.clone(), &[g1_id, g2_id]).unwrap()));
     let mut noop = |_: u64| Ok(());
-    let mut ops = crate::closure::DeletionOps::detect(
-        &sub_rules, &g_single, &terms, &budget, None, &mut noop,
-    )
-    .unwrap()
-    .expect("sub op");
+    let mut ops =
+        crate::closure::DeletionOps::detect(&sub_rules, &g_multi, &terms, &budget, None, &mut noop)
+            .unwrap()
+            .expect("sub op");
     let b_reach = Bound::new(&budget, 1_500, 64 << 20);
     let mut v_reach = |n: u64| b_reach.add(n).map_err(anyhow::Error::from);
+    ops.ensure_pred(sub_p, &g_multi, &budget, None, &mut noop)
+        .unwrap();
+    let mut scratch = ReachScratch::new(&budget);
     let err = ops
-        .ensure_pred(sub_p, &g_single, &terms, &budget, None, &mut v_reach)
-        .expect_err("ensure_pred over rejected base range must hit visit bound");
+        .proved_by_base(
+            &[cell_id, sub_p, cell_id],
+            &g_multi,
+            &terms,
+            &mut scratch,
+            None,
+            &mut v_reach,
+        )
+        .expect_err("proof over rejected base range must hit visit bound");
     assert!(
         err.downcast_ref::<Fallback>()
             .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
@@ -594,26 +636,25 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
         Ok(())
     };
     let cerr = ops
-        .ensure_pred(
-            sub_p,
-            &g_single,
+        .proved_by_base(
+            &[cell_id, sub_p, cell_id],
+            &g_multi,
             &terms,
-            &budget,
+            &mut scratch,
             Some(&cancel_r),
             &mut vc_r,
         )
-        .expect_err("ensure_pred over rejected base range must cancel mid-scan");
+        .expect_err("proof over rejected base range must cancel mid-scan");
     assert!(seen_r.load(Ordering::Relaxed));
     assert!(
         (1_024..1_056).contains(&total_r),
-        "ensure_pred cancel must stop mid-scan, got {total_r}"
+        "proof cancel must stop mid-scan, got {total_r}"
     );
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
     // 3. Multi-graph ordered list lookup (`changed_lists`) scans rejected base rows
     //    across passes and hits Bound + mid-scan cancel inside the base scan (not on
     //    the 1-row indexing flush).
-    let g_multi = Graph::with_base(Arc::new(Base::new(snap.clone(), &[g1_id, g2_id]).unwrap()));
     let c_multi = Closure::new(g_multi, Terms::new(snap)).unwrap();
     let lim = Limits {
         budget: Budget::new(Some(64 << 20)),
@@ -680,7 +721,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         let s = format!("http://ex.org/ds{i}");
         let o = format!("http://ex.org/do{i}");
         nq.push_str(&format!("<{s}> <{same_as}> <{o}> <{unselected}> .\n"));
-        nq.push_str(&format!("<{s}> <{sub_class}> <{o}> <{unselected}> .\n"));
+        nq.push_str(&format!("<{cell}> <{sub_class}> <{o}> <{unselected}> .\n"));
         nq.push_str(&format!("<{cell}> <{rdf_first}> <{o}> <{unselected}> .\n"));
         nq.push_str(&format!("<{s}> <{rdf_rest}> <{cell}> <{unselected}> .\n"));
     }
@@ -712,7 +753,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         let s = id0(&format!("http://ex.org/ds{i}"));
         let o = id0(&format!("http://ex.org/do{i}"));
         txn.delete([s, p_same, o, g_unsel]).unwrap();
-        txn.delete([s, p_sub, o, g_unsel]).unwrap();
+        txn.delete([cell_id0, p_sub, o, g_unsel]).unwrap();
         txn.delete([cell_id0, p_first, o, g_unsel]).unwrap();
         txn.delete([s, p_rest, cell_id0, g_unsel]).unwrap();
     }
@@ -795,23 +836,33 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
     assert!((1_024..1_056).contains(&total_det), "total_det={total_det}");
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
-    // 2. `DeletionOps::ensure_pred` over delta-deleted `rdfs:subClassOf` range hits Bound & cancel.
+    // 2. `DeletionOps::proved_by_base` over delta-deleted `rdfs:subClassOf` range hits Bound & cancel.
     let sub_rules = compiled(
         "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#>.\n\
              [sub: (?x rdfs:subClassOf ?y), (?y rdfs:subClassOf ?z) -> (?x rdfs:subClassOf ?z)]",
         &terms,
     );
+    let g_multi = Graph::with_base(Arc::new(Base::new(snap.clone(), &[g1_id, g2_id]).unwrap()));
     let mut noop = |_: u64| Ok(());
-    let mut ops = crate::closure::DeletionOps::detect(
-        &sub_rules, &g_single, &terms, &budget, None, &mut noop,
-    )
-    .unwrap()
-    .expect("sub op");
+    let mut ops =
+        crate::closure::DeletionOps::detect(&sub_rules, &g_multi, &terms, &budget, None, &mut noop)
+            .unwrap()
+            .expect("sub op");
     let b_reach = Bound::new(&budget, 1_500, 64 << 20);
     let mut v_reach = |n: u64| b_reach.add(n).map_err(anyhow::Error::from);
+    ops.ensure_pred(sub_p, &g_multi, &budget, None, &mut noop)
+        .unwrap();
+    let mut scratch = ReachScratch::new(&budget);
     let err = ops
-        .ensure_pred(sub_p, &g_single, &terms, &budget, None, &mut v_reach)
-        .expect_err("ensure_pred over delta-deleted range must hit visit bound");
+        .proved_by_base(
+            &[cell_id, sub_p, cell_id],
+            &g_multi,
+            &terms,
+            &mut scratch,
+            None,
+            &mut v_reach,
+        )
+        .expect_err("proof over delta-deleted range must hit visit bound");
     assert!(
         err.downcast_ref::<Fallback>()
             .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
@@ -831,21 +882,20 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         Ok(())
     };
     let cerr = ops
-        .ensure_pred(
-            sub_p,
-            &g_single,
+        .proved_by_base(
+            &[cell_id, sub_p, cell_id],
+            &g_multi,
             &terms,
-            &budget,
+            &mut scratch,
             Some(&cancel_r),
             &mut vc_r,
         )
-        .expect_err("ensure_pred over delta-deleted range must cancel mid-merge");
+        .expect_err("proof over delta-deleted range must cancel mid-merge");
     assert!(seen_r.load(Ordering::Relaxed));
     assert!((1_024..1_056).contains(&total_r), "total_r={total_r}");
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
     // 3. Multi-graph `changed_lists` over delta-deleted `rdf:rest` range hits Bound & cancel.
-    let g_multi = Graph::with_base(Arc::new(Base::new(snap.clone(), &[g1_id, g2_id]).unwrap()));
     let c_multi = Closure::new(g_multi, Terms::new(snap)).unwrap();
     let lim = Limits {
         budget: Budget::new(Some(64 << 20)),

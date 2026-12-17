@@ -116,7 +116,7 @@ fn base(s: &Store) -> Vec<Triple> {
 }
 
 /// The inferred graph, as text.
-fn inferred(s: &Store) -> BTreeSet<String> {
+pub(super) fn inferred(s: &Store) -> BTreeSet<String> {
     let snap = s.snapshot();
     let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
         return BTreeSet::new();

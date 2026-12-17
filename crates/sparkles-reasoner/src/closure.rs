@@ -2762,13 +2762,7 @@ fn guarded_symmetric(r: &CRule) -> Option<(u64, u64, bool)> {
     Some((gp, go, not_lit_y))
 }
 
-/// Maximum number of condensed SCCs for which [`BaseReach::Directed`] precomputes an
-/// O(1) SCC reachability bitset (`2048 * 32 * 8 = 512 KiB`).
-const MAX_BITSET_SCCS: usize = 2048;
-
-/// Maximum explicit-graph edges traversed by a single fallback DFS probe in
-/// [`BaseReach::Directed::proves`]. Exceeding this cap conservatively returns `false` so
-/// saturation re-closes the predicate in one O(|V| + |E|) SCC pass.
+/// A failed fast proof is conservative. Saturation restores surviving facts.
 const MAX_PROBE_STEPS: usize = 4096;
 
 /// Visit batch size for operator reachability probes and scans.
@@ -2777,8 +2771,8 @@ const REACH_VISIT_BATCH: u64 = 1024;
 /// Reusable, budget-charged scratch workspace for directed explicit-edge reachability
 /// probes in [`BaseReach::proves`].
 pub(crate) struct ReachScratch {
-    seen: FxHashSet<u32>,
-    stack: Vec<u32>,
+    seen: FxHashSet<u64>,
+    stack: Vec<u64>,
     held: Held,
 }
 
@@ -2796,416 +2790,170 @@ impl ReachScratch {
         self.stack.clear();
     }
 
-    fn insert_seen(&mut self, v: u32) -> Result<bool, BudgetFailure> {
+    fn insert_seen(&mut self, v: u64) -> Result<bool, BudgetFailure> {
         if self.seen.contains(&v) {
             return Ok(false);
         }
         let (cap, len) = (self.seen.capacity(), self.seen.len());
         let to = table_grown(cap, len, 1);
         if to != cap {
-            self.held.try_grow(table_bytes(to, size_of::<u32>()))?;
+            self.held.try_grow(table_bytes(to, size_of::<u64>()))?;
             self.seen.reserve(1);
-            self.held.shrink(table_bytes(cap, size_of::<u32>()));
+            self.held.shrink(table_bytes(cap, size_of::<u64>()));
         }
         Ok(self.seen.insert(v))
     }
 
-    fn push_stack(&mut self, v: u32) -> Result<(), BudgetFailure> {
+    fn push_stack(&mut self, v: u64) -> Result<(), BudgetFailure> {
         push_moved(&mut self.stack, v, &mut self.held)
     }
 }
 
-/// Reachability over the confirmed explicit edges of one operator-governed predicate `q`
-/// during incremental deletion.
-enum BaseReach {
-    /// Undirected connected components (equivalence operator, or transitive + explicit
-    /// symmetric property with no literal objects).
-    Undirected {
-        /// node id -> (component root, whether the component has >= 2 nodes or a self-loop)
-        comp: FxHashMap<u64, (u32, bool)>,
-        irreflexive: bool,
-        _held: Held,
-    },
-    /// Directed strongly connected components + compressed adjacency over explicit edges,
-    /// with an optional precomputed SCC reachability bitset for O(1) lookups.
-    Directed {
-        at: FxHashMap<u64, u32>,
-        off: Vec<u32>,
-        adj: Vec<u32>,
-        comp: Vec<u32>,
-        cyclic: Vec<bool>,
-        reach_bits: Option<(Vec<u64>, usize)>,
-        irreflexive: bool,
-        _at_held: Held,
-        _graph_held: Held,
-        _extra_held: Held,
-        _bits_held: Option<Held>,
-    },
+/// Each proof reads the explicit neighbourhood
+/// of its source in the post-edit graph. An old derived edge cannot prove itself.
+struct BaseReach {
+    irreflexive: bool,
+    /// A reverse edge may require a non-literal object.
+    reverse: Option<bool>,
+    /// Only completed, reversible components are safe to reuse for other
+    /// sources. A cutoff, directed path or literal guard never populates it.
+    components: parking_lot::Mutex<(FxHashMap<u64, u64>, Held)>,
 }
 
 impl BaseReach {
-    /// Whether `[x, q, z]` follows from the confirmed explicit edges of `q` via the
-    /// closure operator. Counts DFS visits against `visit` and polls `cancel`.
     fn proves(
         &self,
-        x: u64,
-        z: u64,
+        [x, q, z]: Triple,
+        g: &Graph,
+        terms: &Terms,
         scratch: &mut ReachScratch,
         cancel: Option<&AtomicBool>,
         visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        match self {
-            BaseReach::Undirected {
-                comp, irreflexive, ..
-            } => {
-                if *irreflexive && x == z {
-                    return Ok(false);
-                }
-                let (Some(&(cx, cyc)), Some(&(cz, _))) = (comp.get(&x), comp.get(&z)) else {
-                    return Ok(false);
-                };
-                Ok(cx == cz && (x != z || cyc))
+        let mut meter = |n| {
+            visit(n)?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                anyhow::bail!("reasoning cancelled");
             }
-            BaseReach::Directed {
-                at,
-                off,
-                adj,
-                comp,
-                cyclic,
-                reach_bits,
-                irreflexive,
-                ..
-            } => {
-                if *irreflexive && x == z {
-                    return Ok(false);
+            Ok(())
+        };
+        meter(0)?;
+        if self.irreflexive && x == z {
+            return Ok(false);
+        }
+        // Parallel proofs share one deletion bound. Avoid charging the
+        // same component once per worker before any of them can publish it.
+        let components = self.reverse.map(|_| self.components.lock());
+        if let Some(cache) = &components {
+            meter(0)?;
+            if let Some(root) = cache.0.get(&x) {
+                return Ok(cache.0.get(&z) == Some(root));
+            }
+        }
+        // Complete a demanded symmetric component once so the many surviving
+        // pairs of a clique share the traversal. Directed proofs stop on a hit.
+        let mut reversible = self.reverse.is_some();
+        let found = std::cell::Cell::new(false);
+        let mut candidates_held = Held::new(scratch.held.budget());
+        scratch.clear();
+        scratch.insert_seen(x)?;
+        scratch.push_stack(x)?;
+        let remaining = std::cell::Cell::new(MAX_PROBE_STEPS);
+        while let Some(u) = scratch.stack.pop() {
+            meter(1)?;
+            for reverse in [false, true] {
+                if reverse
+                    && self
+                        .reverse
+                        .is_none_or(|guard| guard && terms.kind(u) == Kind::Literal)
+                {
+                    continue;
                 }
-                let (Some(&ix), Some(&iz)) = (at.get(&x), at.get(&z)) else {
-                    return Ok(false);
+                let (subject, object) = if reverse {
+                    (None, Some(u))
+                } else {
+                    (Some(u), None)
                 };
-                let (cx, cz) = (comp[ix as usize], comp[iz as usize]);
-                if cx == cz {
-                    return Ok(x != z || cyclic[cx as usize]);
+                let mut edge = |t: Triple| -> Result<bool, BudgetFailure> {
+                    remaining.set(remaining.get() - 1);
+                    let v = if reverse { t[0] } else { t[2] };
+                    if self.reverse == Some(true) && terms.kind(t[2]) == Kind::Literal {
+                        reversible = false;
+                    }
+                    // Test the destination before deduplication. A self-pair
+                    // requires a positive-length path back to its source.
+                    found.set(found.get() || v == z);
+                    if found.get() && !reversible {
+                        return Ok(true);
+                    }
+                    if scratch.insert_seen(v)? {
+                        scratch.push_stack(v)?;
+                    }
+                    Ok(false)
+                };
+                if let Some(base) = g.base() {
+                    let mut hit = Ok(false);
+                    base.for_each_metered(subject, Some(q), object, &mut meter, |t| {
+                        hit = edge(t);
+                        matches!(hit, Ok(false)) && remaining.get() != 0
+                    })?;
+                    if hit? {
+                        return Ok(true);
+                    }
+                    if remaining.get() == 0 {
+                        return Ok(found.get());
+                    }
                 }
-                // Tarjan numbers SCCs in reverse topological order: a lower SCC id cannot
-                // reach a higher SCC id.
-                if cx < cz {
-                    return Ok(false);
-                }
-                if let Some((bits, words)) = reach_bits {
-                    let hit = (bits[cx as usize * *words + (cz as usize / 64)]
-                        & (1u64 << (cz as usize % 64)))
-                        != 0;
-                    return Ok(hit);
-                }
-                // Bounded, charged, cancellable DFS over the explicit base graph of `q`,
-                // pruned by SCC order and short-circuiting on entering `cz`.
-                scratch.clear();
-                scratch.insert_seen(ix)?;
-                scratch.push_stack(ix)?;
-                let mut poll = Poll::new(cancel);
-                let mut steps: usize = 0;
-                let mut pending: u64 = 0;
-                while let Some(u) = scratch.stack.pop() {
-                    poll.tick(1)?;
-                    let lo = off[u as usize] as usize;
-                    let hi = off[u as usize + 1] as usize;
-                    for &v in &adj[lo..hi] {
-                        poll.tick(1)?;
-                        steps += 1;
-                        pending += 1;
-                        let cv = comp[v as usize];
-                        if cv == cz {
-                            if pending > 0 {
-                                visit(pending)?;
-                            }
+                let mut pending = 0;
+                let (candidates, bytes) = g.try_cands_charged(
+                    subject,
+                    Some(q),
+                    object,
+                    g.offset(),
+                    g.len(),
+                    &mut candidates_held,
+                )?;
+                for r in candidates.iter() {
+                    pending += 1;
+                    if pending == REACH_VISIT_BATCH {
+                        meter(std::mem::take(&mut pending))?;
+                    }
+                    if g.alive(r) && g.flagged(r) {
+                        let t = g.triple(r);
+                        if t[1] == q && t[if reverse { 2 } else { 0 }] == u && edge(t)? {
+                            meter(pending)?;
                             return Ok(true);
                         }
-                        if pending >= REACH_VISIT_BATCH {
-                            visit(std::mem::take(&mut pending))?;
-                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                anyhow::bail!("reasoning cancelled");
-                            }
-                        }
-                        if steps >= MAX_PROBE_STEPS {
-                            if pending > 0 {
-                                visit(pending)?;
-                            }
-                            return Ok(false);
-                        }
-                        if cv > cz && scratch.insert_seen(v)? {
-                            scratch.push_stack(v)?;
+                        if remaining.get() == 0 {
+                            meter(pending)?;
+                            return Ok(found.get());
                         }
                     }
                 }
-                if pending > 0 {
-                    visit(pending)?;
-                }
-                Ok(false)
+                drop(candidates);
+                candidates_held.shrink(bytes);
+                meter(pending)?;
             }
         }
-    }
-
-    fn build_undirected(
-        q: u64,
-        g: &Graph,
-        irreflexive: bool,
-        budget: &Arc<Budget>,
-        cancel: Option<&AtomicBool>,
-        visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
-    ) -> anyhow::Result<BaseReach> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            anyhow::bail!("reasoning cancelled");
-        }
-        let mut poll = Poll::new(cancel);
-        let mut b = Builder::new(budget);
-        let mut loops_held = Held::new(budget);
-        let mut self_loops: Vec<u32> = Vec::new();
-        let mut add = |s: u64, o: u64| -> anyhow::Result<()> {
-            let (a, _) = b.node(s)?;
-            let (c, _) = b.node(o)?;
-            if a == c {
-                push_moved(&mut self_loops, a, &mut loops_held)?;
+        if reversible
+            && scratch.seen.len() > 1
+            && let Some(mut cache) = components
+        {
+            let (roots, held) = &mut *cache;
+            // Admit all labels before inserting any. A failed reservation
+            // must leave no partial component for another proof to consult.
+            let required = roots.len() + scratch.seen.len();
+            if required > roots.capacity() {
+                let bytes = |cap| table_bytes(cap, size_of::<(u64, u64)>());
+                let old = bytes(roots.capacity());
+                held.try_grow(bytes(table_capacity(required)))?;
+                roots.reserve(scratch.seen.len());
+                held.shrink(old);
             }
-            b.room(0)?;
-            b.pairs.push((a, c));
-            Ok(())
-        };
-        if let Some(base) = g.base() {
-            let mut err: Option<anyhow::Error> = None;
-            let mut base_meter = |n: u64| -> anyhow::Result<()> {
-                visit(n)?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-                Ok(())
-            };
-            base.for_each_metered(None, Some(q), None, &mut base_meter, |t| {
-                if let Err(e) = add(t[0], t[2]) {
-                    err = Some(e);
-                    return false;
-                }
-                true
-            })?;
-            if let Some(e) = err {
-                return Err(e);
-            }
+            meter(0)?;
+            roots.extend(scratch.seen.iter().map(|&node| (node, x)));
         }
-        let mut pending: u64 = 0;
-        let c = g.cands(None, Some(q), None, g.offset(), g.len());
-        for r in c.iter() {
-            pending += 1;
-            if pending >= REACH_VISIT_BATCH {
-                visit(std::mem::take(&mut pending))?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-            }
-            poll.tick(1)?;
-            if g.alive(r) && g.flagged(r) {
-                let t = g.triple(r);
-                if t[1] == q {
-                    add(t[0], t[2])?;
-                }
-            }
-        }
-        if pending > 0 {
-            visit(std::mem::take(&mut pending))?;
-        }
-        let n = b.ids.len();
-        let _work = Held::try_new(budget, n * (2 * size_of::<u32>() + size_of::<bool>()))?;
-        let mut parent: Vec<u32> = (0..n as u32).collect();
-        fn find(parent: &mut [u32], mut x: u32) -> u32 {
-            while parent[x as usize] != x {
-                let p = parent[x as usize];
-                parent[x as usize] = parent[p as usize];
-                x = p;
-            }
-            x
-        }
-        for &(a, c) in &b.pairs {
-            poll.tick(1)?;
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, c));
-            if ra != rb {
-                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-                parent[hi as usize] = lo;
-            }
-        }
-        let mut sizes = vec![0u32; n];
-        let mut has_loop = vec![false; n];
-        for i in 0..n as u32 {
-            let r = find(&mut parent, i);
-            sizes[r as usize] += 1;
-        }
-        for a in self_loops {
-            let r = find(&mut parent, a);
-            has_loop[r as usize] = true;
-        }
-        drop(loops_held);
-        let mut comp_held = Held::try_new(
-            budget,
-            table_bytes(table_capacity(n), size_of::<(u64, (u32, bool))>()),
-        )?;
-        let mut comp: FxHashMap<u64, (u32, bool)> =
-            FxHashMap::with_capacity_and_hasher(n, Default::default());
-        for (i, &id) in b.ids.iter().enumerate() {
-            let r = find(&mut parent, i as u32);
-            comp.insert(id, (r, sizes[r as usize] >= 2 || has_loop[r as usize]));
-        }
-        comp_held.try_set(table_bytes(
-            comp.capacity(),
-            size_of::<(u64, (u32, bool))>(),
-        ))?;
-        visit(0)?;
-        Ok(BaseReach::Undirected {
-            comp,
-            irreflexive,
-            _held: comp_held,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_directed(
-        q: u64,
-        g: &Graph,
-        irreflexive: bool,
-        add_non_literal_reverse: bool,
-        terms: &Terms,
-        budget: &Arc<Budget>,
-        cancel: Option<&AtomicBool>,
-        visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
-    ) -> anyhow::Result<BaseReach> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            anyhow::bail!("reasoning cancelled");
-        }
-        let mut poll = Poll::new(cancel);
-        let mut b = Builder::new(budget);
-        let mut add = |s: u64, o: u64| -> anyhow::Result<()> {
-            b.edge(s, o)?;
-            if add_non_literal_reverse && terms.kind(o) != Kind::Literal {
-                b.edge(o, s)?;
-            }
-            Ok(())
-        };
-        if let Some(base) = g.base() {
-            let mut err: Option<anyhow::Error> = None;
-            let mut base_meter = |n: u64| -> anyhow::Result<()> {
-                visit(n)?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-                Ok(())
-            };
-            base.for_each_metered(None, Some(q), None, &mut base_meter, |t| {
-                if let Err(e) = add(t[0], t[2]) {
-                    err = Some(e);
-                    return false;
-                }
-                true
-            })?;
-            if let Some(e) = err {
-                return Err(e);
-            }
-        }
-        let mut pending: u64 = 0;
-        let c = g.cands(None, Some(q), None, g.offset(), g.len());
-        for r in c.iter() {
-            pending += 1;
-            if pending >= REACH_VISIT_BATCH {
-                visit(std::mem::take(&mut pending))?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-            }
-            poll.tick(1)?;
-            if g.alive(r) && g.flagged(r) {
-                let t = g.triple(r);
-                if t[1] == q {
-                    add(t[0], t[2])?;
-                }
-            }
-        }
-        if pending > 0 {
-            visit(std::mem::take(&mut pending))?;
-        }
-        let (local, at, at_held) = b.finish_with_map(Vec::new())?;
-        let (comp, ncomp, mut extra_held) = local.components(budget, &mut poll)?;
-        extra_held.try_grow(ncomp)?;
-        let sizes_held = Held::try_new(budget, ncomp * size_of::<u32>())?;
-        let mut sizes = vec![0u32; ncomp];
-        for &c in &comp {
-            poll.tick(1)?;
-            sizes[c as usize] += 1;
-        }
-        let mut cyclic = vec![false; ncomp];
-        for (u, &c) in comp.iter().enumerate() {
-            poll.tick(1)?;
-            cyclic[c as usize] =
-                sizes[c as usize] > 1 || local.out(u as u32).binary_search(&(u as u32)).is_ok();
-        }
-        drop(sizes);
-        drop(sizes_held);
-        extra_held.try_set(comp.capacity() * size_of::<u32>() + cyclic.capacity())?;
-        visit(0)?;
-        // Precompute O(1) SCC reachability bitset for moderate DAGs when budget allows.
-        let mut reach_bits: Option<(Vec<u64>, usize)> = None;
-        let mut bits_held: Option<Held> = None;
-        if ncomp > 0 && ncomp <= MAX_BITSET_SCCS {
-            let words = ncomp.div_ceil(64);
-            let bits_bytes = ncomp.saturating_mul(words).saturating_mul(size_of::<u64>());
-            let n = local.ids.len();
-            let work_bytes = (n + ncomp + 1) * size_of::<u32>();
-            if let Ok(bh) = Held::try_new(budget, bits_bytes)
-                && let Ok(_wh) = Held::try_new(budget, work_bytes)
-            {
-                visit(0)?;
-                let (moff, members) = component_members(&comp, ncomp, &mut poll)?;
-                let mut bits = vec![0u64; ncomp * words];
-                let mut bit_visits: u64 = 0;
-                for c in 0..ncomp {
-                    bits[c * words + (c / 64)] |= 1u64 << (c % 64);
-                    let mine = &members[moff[c] as usize..moff[c + 1] as usize];
-                    for &u in mine {
-                        let out = local.out(u);
-                        poll.tick(1)?;
-                        for &v in out {
-                            poll.tick(1)?;
-                            let d = comp[v as usize] as usize;
-                            if d != c {
-                                let (lo_s, hi_s) = bits.split_at_mut(c * words);
-                                let src = &lo_s[d * words..(d + 1) * words];
-                                let dst = &mut hi_s[..words];
-                                for (a, &b) in dst.iter_mut().zip(src) {
-                                    poll.tick(1)?;
-                                    *a |= b;
-                                }
-                                bit_visits += 1;
-                                if bit_visits >= REACH_VISIT_BATCH {
-                                    visit(std::mem::take(&mut bit_visits))?;
-                                }
-                            }
-                        }
-                    }
-                }
-                if bit_visits > 0 {
-                    visit(bit_visits)?;
-                }
-                reach_bits = Some((bits, words));
-                bits_held = Some(bh);
-            }
-        }
-        Ok(BaseReach::Directed {
-            at,
-            off: local.off,
-            adj: local.adj,
-            comp,
-            cyclic,
-            reach_bits,
-            irreflexive,
-            _at_held: at_held,
-            _graph_held: local._held,
-            _extra_held: extra_held,
-            _bits_held: bits_held,
-        })
+        Ok(found.get())
     }
 }
 
@@ -3569,7 +3317,6 @@ impl DeletionOps {
         &mut self,
         q: u64,
         g: &Graph,
-        terms: &Terms,
         budget: &Arc<Budget>,
         cancel: Option<&AtomicBool>,
         visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
@@ -3580,140 +3327,51 @@ impl DeletionOps {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             anyhow::bail!("reasoning cancelled");
         }
-        // Determine which explicit-guard reachability modes are needed across all active
-        // covering operators on `q`.
-        let mut undir_unfilt = false;
-        let mut undir_irref = false;
-        let mut dir_rev_unfilt = false;
-        let mut dir_rev_irref = false;
-        let mut dir_unfilt = false;
-        let mut dir_irref = false;
-        let mut checked_sym: Option<Option<bool>> = None;
-        for op in &self.ops {
-            if op.off {
-                continue;
-            }
-            let explicit_guard = match op.over {
-                Over::Fixed(c) => c == q,
-                Over::Guarded(gp, go) => {
-                    !self.dead_guards.contains(&(q, gp, go)) && Self::is_explicit(g, &[q, gp, go])
-                }
-            };
-            if !explicit_guard {
-                continue;
-            }
-            match op.shape {
-                Shape::Equivalence => {
-                    if op.irreflexive {
-                        undir_irref = true;
-                    } else {
-                        undir_unfilt = true;
-                    }
-                }
-                Shape::Transitive => {
-                    // If `q` also has an explicit guarded symmetric declaration (`prp-symp`),
-                    // include 1-hop symmetric reverses of explicit edges.
-                    let sym_mode = match checked_sym {
-                        Some(mode) => mode,
-                        None => {
-                            let mut any_explicit_sym = false;
-                            let mut any_unfiltered_sym = false;
-                            for &(sgp, sgo, not_lit_y) in &self.guarded_sym {
-                                if Self::is_explicit(g, &[q, sgp, sgo]) {
-                                    any_explicit_sym = true;
-                                    if !not_lit_y {
-                                        any_unfiltered_sym = true;
-                                    }
-                                }
-                            }
-                            let mode = if !any_explicit_sym {
-                                None
-                            } else if any_unfiltered_sym
-                                || !Self::pred_has_explicit_literal_obj(g, q, terms, cancel, visit)?
-                            {
-                                Some(false) // full undirected
-                            } else {
-                                Some(true) // directed + non-literal reverse
-                            };
-                            checked_sym = Some(mode);
-                            mode
-                        }
-                    };
-                    match sym_mode {
-                        Some(false) => {
-                            if op.irreflexive {
-                                undir_irref = true;
-                            } else {
-                                undir_unfilt = true;
-                            }
-                        }
-                        Some(true) => {
-                            if op.irreflexive {
-                                dir_rev_irref = true;
-                            } else {
-                                dir_rev_unfilt = true;
-                            }
-                        }
-                        None => {
-                            if op.irreflexive {
-                                dir_irref = true;
-                            } else {
-                                dir_unfilt = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Prune strictly subsumed shapes so overlapping operators build the minimal set.
-        if undir_unfilt {
-            undir_irref = false;
-            dir_rev_unfilt = false;
-            dir_rev_irref = false;
-            dir_unfilt = false;
-            dir_irref = false;
-        }
-        if undir_irref {
-            dir_rev_irref = false;
-            dir_irref = false;
-        }
-        if dir_rev_unfilt {
-            dir_rev_irref = false;
-            dir_unfilt = false;
-            dir_irref = false;
-        }
-        if dir_rev_irref {
-            dir_irref = false;
-        }
-        if dir_unfilt {
-            dir_irref = false;
-        }
-
         let mut reaches_held = Held::new(budget);
-        let mut reaches: Vec<BaseReach> = Vec::new();
-        if undir_unfilt {
-            let r = BaseReach::build_undirected(q, g, false, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
+        let mut reaches = Vec::new();
+        let mut symmetric = None;
+        for &(gp, go, guard) in &self.guarded_sym {
+            if Self::is_explicit(g, &[q, gp, go]) {
+                symmetric = Some(symmetric.unwrap_or(true) && guard);
+            }
         }
-        if undir_irref {
-            let r = BaseReach::build_undirected(q, g, true, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
-        }
-        if dir_rev_unfilt {
-            let r = BaseReach::build_directed(q, g, false, true, terms, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
-        }
-        if dir_rev_irref {
-            let r = BaseReach::build_directed(q, g, true, true, terms, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
-        }
-        if dir_unfilt {
-            let r = BaseReach::build_directed(q, g, false, false, terms, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
-        }
-        if dir_irref {
-            let r = BaseReach::build_directed(q, g, true, false, terms, budget, cancel, visit)?;
-            push_moved(&mut reaches, r, &mut reaches_held)?;
+        // A stronger direction subsumes a weaker one only with the same
+        // self-pair policy. Keep the modes separate when the policies differ.
+        for irreflexive in [false, true] {
+            let mut governed = false;
+            let mut reverse = symmetric;
+            for op in &self.ops {
+                if op.off || op.irreflexive != irreflexive {
+                    continue;
+                }
+                let explicit = match op.over {
+                    Over::Fixed(c) => c == q,
+                    Over::Guarded(gp, go) => {
+                        !self.dead_guards.contains(&(q, gp, go))
+                            && Self::is_explicit(g, &[q, gp, go])
+                    }
+                };
+                if explicit {
+                    governed = true;
+                    if matches!(op.shape, Shape::Equivalence) {
+                        reverse = Some(false);
+                    }
+                }
+            }
+            if governed {
+                push_moved(
+                    &mut reaches,
+                    BaseReach {
+                        irreflexive,
+                        reverse,
+                        components: parking_lot::Mutex::new((
+                            FxHashMap::default(),
+                            Held::new(budget),
+                        )),
+                    },
+                    &mut reaches_held,
+                )?;
+            }
         }
         reserve_map_rehash(&mut self.base_graphs, &q, &mut self.base_graphs_held)?;
         self.base_graphs.insert(
@@ -3727,70 +3385,12 @@ impl DeletionOps {
         Ok(())
     }
 
-    fn pred_has_explicit_literal_obj(
-        g: &Graph,
-        q: u64,
-        terms: &Terms,
-        cancel: Option<&AtomicBool>,
-        visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            anyhow::bail!("reasoning cancelled");
-        }
-        if let Some(base) = g.base() {
-            let mut found = false;
-            let mut base_meter = |n: u64| -> anyhow::Result<()> {
-                visit(n)?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-                Ok(())
-            };
-            base.for_each_metered(None, Some(q), None, &mut base_meter, |t| {
-                if terms.kind(t[2]) == Kind::Literal {
-                    found = true;
-                    return false;
-                }
-                true
-            })?;
-            if found {
-                return Ok(true);
-            }
-        }
-        let mut poll = Poll::new(cancel);
-        let mut pending: u64 = 0;
-        let c = g.cands(None, Some(q), None, g.offset(), g.len());
-        for r in c.iter() {
-            pending += 1;
-            if pending >= REACH_VISIT_BATCH {
-                visit(std::mem::take(&mut pending))?;
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    anyhow::bail!("reasoning cancelled");
-                }
-            }
-            poll.tick(1)?;
-            if g.alive(r) && g.flagged(r) {
-                let t = g.triple(r);
-                if t[1] == q && terms.kind(t[2]) == Kind::Literal {
-                    if pending > 0 {
-                        visit(pending)?;
-                    }
-                    return Ok(true);
-                }
-            }
-        }
-        if pending > 0 {
-            visit(pending)?;
-        }
-        Ok(false)
-    }
-
-    /// Read-only O(1)/bounded check whether `t` is proved by the confirmed explicit edges
-    /// of its operator relation (`Sync` across parallel `prove_all` chunks).
-    #[inline]
+    /// A read-only, bounded search over the explicit post-edit edges.
     pub(crate) fn proved_by_base(
         &self,
         t: &Triple,
+        g: &Graph,
+        terms: &Terms,
         scratch: &mut ReachScratch,
         cancel: Option<&AtomicBool>,
         visit: &mut dyn FnMut(u64) -> anyhow::Result<()>,
@@ -3799,7 +3399,7 @@ impl DeletionOps {
             return Ok(false);
         };
         for r in &pred.reaches {
-            if r.proves(t[0], t[2], scratch, cancel, visit)? {
+            if r.proves(*t, g, terms, scratch, cancel, visit)? {
                 return Ok(true);
             }
         }
@@ -3886,7 +3486,7 @@ impl DeletionOps {
             }
             // Ensure `base_graphs[q]` exists for any explicit-guard operators so we skip
             // surviving pairs immediately.
-            self.ensure_pred(q, g, terms, budget, cancel, visit)?;
+            self.ensure_pred(q, g, budget, cancel, visit)?;
             reserve_map_one(&mut self.dead_counts, &q, &mut self.held)?;
             let total = self.dead_counts.entry(q).or_default();
             *total = total.saturating_add(edges.len());
@@ -3915,7 +3515,7 @@ impl DeletionOps {
                     }
                     let mut v_cb = |n: u64| (visit_cell.borrow_mut())(n);
                     if g.position(&cand).is_some_and(|r| !g.flagged(r))
-                        && !self.proved_by_base(&cand, &mut scratch, cancel, &mut v_cb)?
+                        && !self.proved_by_base(&cand, g, terms, &mut scratch, cancel, &mut v_cb)?
                     {
                         out(cand)?;
                     }
@@ -3940,7 +3540,7 @@ impl DeletionOps {
             } else {
                 // Larger deletion (e.g. a bridge split in a clique): one linear scan of
                 // live non-explicit derived rows of `q`, skipping pairs proved by
-                // `base_graphs[q]`, so total work stays O(|E_derived(q)|).
+                // `base_graphs[q]`, with each proof charged to the deletion bound.
                 insert_set_one(&mut self.scanned_all, q, &mut self.held)?;
                 visit(0)?;
                 let c = g.cands(None, Some(q), None, g.offset(), g.len());
@@ -3955,7 +3555,9 @@ impl DeletionOps {
                     }
                     if g.alive(r) && !g.flagged(r) {
                         let t = g.triple(r);
-                        if t[1] == q && !self.proved_by_base(&t, &mut scratch, cancel, visit)? {
+                        if t[1] == q
+                            && !self.proved_by_base(&t, g, terms, &mut scratch, cancel, visit)?
+                        {
                             out(t)?;
                         }
                     }

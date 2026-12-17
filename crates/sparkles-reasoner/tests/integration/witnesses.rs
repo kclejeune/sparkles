@@ -749,3 +749,88 @@ fn deleted_default_geometries_leave_no_witnesses() {
         );
     }
 }
+
+#[test]
+fn moving_a_blank_premise_updates_provenance_and_splitting_a_cycle_matches_fresh_closure() {
+    use sparkles_core::sparql::{QueryOptions, update::update};
+    let s = Store::in_memory(Default::default());
+    let edit = |text: &str| {
+        update(
+            &s,
+            &format!("PREFIX ex: <{EX}> PREFIX rdfs: <{RDFS}> {text}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    };
+    edit(
+        "INSERT DATA {
+        GRAPH ex:g1 { _:i a ex:A . ex:A rdfs:subClassOf ex:B . ex:C rdfs:subClassOf ex:A }
+        GRAPH ex:g2 { ex:B rdfs:subClassOf ex:C }
+        GRAPH ex:hidden { ex:B rdfs:subClassOf ex:C }
+    }",
+    );
+    let opts = ReasonOptions {
+        witnesses: Some(4),
+        inputs: Inputs {
+            data_graphs: ["g1", "g2"]
+                .map(|g| GraphRef::Named(iri(g).into_string()))
+                .to_vec(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cache = Cache::default();
+    let first = run(&s, None, &cache, &opts);
+    let fresh = || {
+        sparkles_reasoner::infer(s.snapshot(), &Profile::RdfsSimple, &opts)
+            .unwrap()
+            .0
+    };
+    let original = fresh();
+    let target = original
+        .iter()
+        .find(|t| t.subject.is_blank_node() && t.object == Term::NamedNode(iri("C")))
+        .unwrap();
+    let premise = Triple::new(target.subject.clone(), iri(&ty()), iri("A"));
+    let old_key = key(&premise, Some("g1"));
+    assert!(
+        cache
+            .witness_dependents(&old_key)
+            .unwrap()
+            .1
+            .contains(target)
+    );
+    edit(
+        "DELETE { GRAPH ex:g1 { ?i a ex:A } } INSERT { GRAPH ex:g2 { ?i a ex:A } }
+          WHERE { GRAPH ex:g1 { ?i a ex:A } }",
+    );
+    let moved = run(&s, Some(first.receipt.unwrap().commit.seq), &cache, &opts);
+    assert_eq!(moved.method, Method::Incremental, "{:?}", moved.fallback);
+    let delta = moved.changes.unwrap();
+    assert_eq!((delta.base_added, delta.base_removed), (0, 0));
+    assert!(
+        !cache
+            .witness_dependents(&old_key)
+            .unwrap()
+            .1
+            .contains(target)
+    );
+    assert!(
+        cache
+            .witness_dependents(&key(&premise, Some("g2")))
+            .unwrap()
+            .1
+            .contains(target)
+    );
+    assert!(fresh().contains(target));
+    edit("DELETE DATA { GRAPH ex:g2 { ex:B rdfs:subClassOf ex:C } }");
+    let split = run(&s, Some(moved.receipt.unwrap().commit.seq), &cache, &opts);
+    assert!(cache.witnesses(target).is_none());
+    let want = fresh();
+    assert!(!want.contains(target));
+    assert_eq!(split.inferred as usize, want.len());
+    assert_eq!(
+        super::incremental::inferred(&s),
+        want.iter().map(ToString::to_string).collect()
+    );
+}

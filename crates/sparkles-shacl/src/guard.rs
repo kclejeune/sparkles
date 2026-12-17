@@ -783,19 +783,31 @@ impl ShaclEngine {
             // strict: the report must show the results that block every write
             return full(Fallback::Baseline);
         }
-        // the changed triples of the data graph
-        let mut graphs: FxHashMap<u64, bool> = FxHashMap::default();
-        let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
-        let mut changes: Vec<[Id; 3]> = Vec::new();
-        for (_, q) in log.iter() {
+        // Scope before grouping. In particular, the other half of a move
+        // may lie outside the data graph. Never keep a partial change set.
+        let limit = self.tuning.read().max_visit;
+        let mut graph = None;
+        let mut selected = Vec::new();
+        for &(op, q) in log {
             c.opts.check()?;
-            let data = *graphs
-                .entry(q[3].0)
-                .or_insert_with(|| self.cfg.touches(&c.view, q[3].0).0);
-            if data && seen.insert([q[0], q[1], q[2]]) {
-                changes.push([q[0], q[1], q[2]]);
+            if graph.is_none_or(|(id, _)| id != q[3]) {
+                graph = Some((q[3], self.cfg.touches(&c.view, q[3].0).0));
+            }
+            if matches!(graph, Some((_, true))) {
+                if selected.len() == limit {
+                    drop(selected);
+                    return full(Fallback::Budget);
+                }
+                selected.push((q, op == 1));
             }
         }
+        let mut changes = Vec::new();
+        for group in crate::incremental::graph_changes(&mut selected) {
+            c.opts.check()?;
+            let ([s, p, o, _], _) = group[0];
+            changes.push([s, p, o]);
+        }
+        drop(selected);
         match self.incremental(c, loaded, &exact, &changes, t0, deadline)? {
             Ok(checked) => Ok(checked),
             Err(f) => full(f),
@@ -881,15 +893,30 @@ impl GuardEngine for ShaclEngine {
         // relevance: a write that touches neither the data graph nor the shapes cannot
         // change the report
         let (mut data, mut shapes_changed) = (selection_changed, false);
-        match c.changes.graphs() {
-            Some(gs) => {
-                for g in gs {
-                    let (d, s) = self.cfg.touches(&c.view, g);
-                    data |= d;
-                    shapes_changed |= s;
+        // Relevance needs two bits, even for a bulk rebuild. Avoid
+        // collecting and sorting one graph ID per changed quad.
+        let changes = match c.changes {
+            Changes::Log(log) => Some((log, &[][..])),
+            Changes::Rebuilt { log, bulk } => Some((log, bulk)),
+            Changes::Unknown => None,
+        };
+        if let Some((log, bulk)) = changes {
+            let mut previous = None;
+            for q in log.iter().map(|(_, q)| q).chain(bulk) {
+                c.opts.check()?;
+                if previous == Some(q[3]) {
+                    continue;
+                }
+                previous = Some(q[3]);
+                let (d, s) = self.cfg.touches(&c.view, q[3].0);
+                data |= d;
+                shapes_changed |= s;
+                if data && (shapes_changed || self.cfg.shapes_graphs().is_empty()) {
+                    break;
                 }
             }
-            None => (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty()),
+        } else {
+            (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty());
         }
         if !data && !shapes_changed {
             return Ok(CheckAction::Skipped);

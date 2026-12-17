@@ -43,6 +43,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
 use sparkles_core::store::Snapshot;
 
+/// Group an admitted batch of effective changes by triple without discarding
+/// graph identity or direction. Callers select the input graphs before grouping.
+/// Reasoning needs every graph transition for provenance. Validation needs a
+/// single invalidation per group, even for a move between selected graphs.
+#[doc(hidden)]
+pub fn graph_changes(changes: &mut [([Id; 4], bool)]) -> impl Iterator<Item = &[([Id; 4], bool)]> {
+    changes.sort_unstable_by_key(|(quad, _)| *quad);
+    changes.chunk_by(|(a, _), (b, _)| a[..3] == b[..3])
+}
+
 /// Why a write, or a shape, is validated in full (the `reason` label of
 /// `sparkles_validation_fallbacks_total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

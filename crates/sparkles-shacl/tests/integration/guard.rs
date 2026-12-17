@@ -851,3 +851,51 @@ fn dependency_fix_first_named_graph_runs_fixed_targets() {
     assert_eq!(r.summary.strategy, sparkles_core::guard::Strategy::Full);
     assert_eq!(r.summary.blocking, 1);
 }
+
+#[test]
+fn graph_moves_of_blank_focus_nodes_match_full_validation_even_at_the_change_bound() {
+    use sparkles_core::guard::Strategy;
+    let s = Store::in_memory(Default::default());
+    upd(
+        &s,
+        r#"INSERT DATA { GRAPH <urn:a> { _:b a ex:Person ; ex:name "Ada" } }"#,
+    )
+    .unwrap();
+    let mut config = inline(GuardMode::Warn, SHAPES);
+    config.data_graph = DataGraphSel::Graphs(vec!["urn:a".into(), "urn:b".into()]);
+    for (from, to, limit, expected) in [
+        ("a", "b", 100, 0),
+        ("b", "hidden", 100, 1),
+        ("hidden", "a", 100, 0),
+        ("a", "b", 1, 0),
+    ] {
+        let SetOutcome::Installed(guard, _) = guard::set_config(&s, Some(config.clone())).unwrap()
+        else {
+            panic!("install")
+        };
+        guard.set_tuning(sparkles_shacl::incremental::Tuning {
+            max_visit: limit,
+            ..guard.tuning()
+        });
+        let v = summary(
+            upd(
+                &s,
+                &format!(
+                    "DELETE {{ GRAPH <urn:{from}> {{ ?s ex:name ?n }} }}
+             INSERT {{ GRAPH <urn:{to}> {{ ?s ex:name ?n }} }}
+             WHERE {{ GRAPH <urn:{from}> {{ ?s ex:name ?n }} }}"
+                ),
+            )
+            .unwrap(),
+        );
+        let SetOutcome::Installed(_, full) = guard::set_config(&s, Some(config.clone())).unwrap()
+        else {
+            panic!("fresh validation")
+        };
+        assert_eq!((v.blocking, v.total), (full.blocking, full.total));
+        assert_eq!(v.blocking, expected);
+        if limit == 1 {
+            assert_eq!(v.strategy, Strategy::Full);
+        }
+    }
+}
