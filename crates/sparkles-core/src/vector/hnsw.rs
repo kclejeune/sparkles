@@ -446,10 +446,43 @@ impl Workers {
         }
     }
 
-    // An indexed Rayon split cannot produce more concurrently active
-    // partitions than the number of admitted workers.
-    pub(super) fn min_len(&self, len: usize) -> usize {
-        len.div_ceil(self.slots).max(1)
+    /// Each admitted task owns its first item, then pulls from a common
+    /// queue. Splitting an indexed iterator by minimum length can leave
+    /// almost half the worker credit idle when Rayon bisects a range.
+    pub(super) fn try_for_each(
+        &self,
+        len: usize,
+        f: impl Fn(usize, usize) -> Option<()> + Sync,
+    ) -> Option<()> {
+        let slots = self.slots.min(rayon::current_num_threads()).min(len);
+        if slots <= 1 {
+            return (0..len).try_for_each(|i| f(0, i));
+        }
+        let next = AtomicUsize::new(slots);
+        let stopped = AtomicBool::new(false);
+        (0..slots).into_par_iter().try_for_each(|slot| {
+            let mut i = slot;
+            while i < len && !stopped.load(Mem::Relaxed) {
+                if f(slot, i).is_none() {
+                    stopped.store(true, Mem::Relaxed);
+                    return None;
+                }
+                i = next.fetch_add(1, Mem::Relaxed);
+            }
+            Some(())
+        })
+    }
+
+    /// Each row has a single writer. Per-row locks give dynamically
+    /// scheduled tasks safe mutable access without a shared output lock.
+    pub(super) fn try_update<T: Send>(
+        &self,
+        rows: impl ExactSizeIterator<Item = T>,
+        update: impl Fn(usize, &mut T) -> Option<()> + Sync,
+    ) -> Option<Vec<T>> {
+        let rows: Vec<_> = rows.map(Mutex::new).collect();
+        self.try_for_each(rows.len(), |_, i| update(i, &mut rows[i].lock()))?;
+        Some(rows.into_iter().map(Mutex::into_inner).collect())
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -842,7 +875,8 @@ pub(crate) fn select_near(space: &dyn Space, cands: &[Near], m: usize) -> Vec<Ne
         }
         if out.iter().all(|r| space.dist(c.1, r.1) > c.0) {
             out.push(*c);
-        } else {
+        } else if pruned.len() < m {
+            // At most m of the nearest pruned candidates can fill vacancies.
             pruned.push(*c);
         }
     }
@@ -1345,34 +1379,28 @@ impl<'a> Builder<'a> {
 
     pub(super) fn insert_all_with(&self, order: &[u32], ctl: &Ctl<'_>, workers: &Workers) -> bool {
         let done = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
         let one = |&i: &u32| {
-            if stop.load(Mem::Relaxed) {
-                return;
-            }
-            if self.insert_with(i, workers).is_none() {
-                stop.store(true, Mem::Relaxed);
-                return;
-            }
+            self.insert_with(i, workers)?;
             let d = done.fetch_add(1, Mem::Relaxed) + 1;
             if d.is_multiple_of(4096) {
                 (ctl.progress)(d);
             }
             if d.is_multiple_of(64) && (ctl.cancel)() {
-                stop.store(true, Mem::Relaxed);
+                return None;
             }
+            Some(())
         };
         let seq = if self.p.sequential {
             order.len()
         } else {
             order.len().min(512)
         };
-        order[..seq].iter().for_each(one);
-        order[seq..]
-            .par_iter()
-            .with_min_len(workers.min_len(order.len() - seq))
-            .for_each(one);
-        !(stop.load(Mem::Relaxed) || (ctl.cancel)())
+        let (prefix, rest) = order.split_at(seq);
+        prefix.iter().try_for_each(one).is_some()
+            && workers
+                .try_for_each(rest.len(), |_, i| one(&rest[i]))
+                .is_some()
+            && !(ctl.cancel)()
     }
 
     /// The packed graph.
@@ -1529,6 +1557,33 @@ impl Layers for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_r2_all_admitted_tasks_take_work() {
+        let threads = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        let workers = Workers::reserve(&Default::default(), 341, 16, 4, 6, 0).unwrap();
+        for len in [13, 341] {
+            let counts = [const { AtomicUsize::new(0) }; 6];
+            let visits: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            threads.install(|| {
+                workers
+                    .try_for_each(len, |slot, i| {
+                        counts[slot].fetch_add(1, Mem::Relaxed);
+                        visits[i].fetch_add(1, Mem::Relaxed);
+                        Some(())
+                    })
+                    .unwrap();
+            });
+            assert!(visits.iter().all(|n| n.load(Mem::Relaxed) == 1));
+            assert!(
+                counts.iter().all(|n| n.load(Mem::Relaxed) > 0),
+                "{len} items: {counts:?}"
+            );
+        }
+    }
 
     #[test]
     fn construction_frontier_growth_is_admitted_before_reallocation() {

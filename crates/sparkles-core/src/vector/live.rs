@@ -39,7 +39,6 @@ use crate::index::Perm;
 use crate::store::Snapshot;
 use crate::store::keyset::KeySet;
 use parking_lot::{RwLock, RwLockReadGuard};
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -729,58 +728,56 @@ fn choose(
     let entry = view.entry();
     let n = view.len();
     let efc = p.ef_construction.max(p.m);
-    (0..nb)
-        .into_par_iter()
-        .with_min_len(workers.min_len(nb))
-        .map(|j| {
+    workers.try_update((0..nb).map(|_| Vec::new()), |j, per| {
+        if cancel() {
+            return None;
+        }
+        let id = first + j as u32;
+        let lj = levels[j] as usize;
+        let dist = |x: u32| vecs.dist(id, x);
+        // Batch mates are eligible for selection but never seed the
+        // next graph search. Compute their distances just once.
+        let mut mates = Vec::with_capacity(nb - 1);
+        for (k, &level) in levels.iter().enumerate() {
+            if j != k {
+                let x = first + k as u32;
+                mates.push((Near(dist(x), x), level as usize));
+            }
+        }
+        let mut eps = Vec::new();
+        if let Some((ep, top)) = entry {
+            eps.push(Near(dist(ep), ep));
+            for l in (lj + 1..=top).rev() {
+                let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
+                eps = workers.layer(n, &eps, 1, p.m, &dist, &links)?;
+            }
+        }
+        // Keep only the entry beam and a reusable selection buffer.
+        // Retaining a full ef-sized result for every upper layer can
+        // exceed the per-worker reservation even on a tiny graph.
+        let mut candidates = Vec::with_capacity(efc.min(n) + mates.len());
+        per.reserve_exact(lj + 1);
+        for l in (0..=lj).rev() {
             if cancel() {
                 return None;
             }
-            let id = first + j as u32;
-            let lj = levels[j] as usize;
-            let dist = |x: u32| vecs.dist(id, x);
-            let mut per: Vec<Vec<Near>> = vec![Vec::new(); lj + 1];
-            if let Some((ep, top)) = entry {
-                let mut eps = vec![Near(dist(ep), ep)];
-                for l in (lj + 1..=top).rev() {
-                    let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
-                    eps = workers.layer(n, &eps, 1, p.m, &dist, &links)?;
-                }
-                for l in (0..=lj.min(top)).rev() {
-                    let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
-                    let w = workers.layer(n, &eps, efc, p.m, &dist, &links)?;
-                    if !w.is_empty() {
-                        eps.clone_from(&w);
-                    }
-                    per[l] = w;
+            candidates.clear();
+            if entry.is_some_and(|(_, top)| l <= top) {
+                let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
+                let w = workers.layer(n, &eps, efc, p.m, &dist, &links)?;
+                if !w.is_empty() {
+                    eps = w;
+                    candidates.extend_from_slice(&eps);
                 }
             }
-            // the other members, which the graph does not hold yet
-            let mates: Vec<(Near, usize)> = (0..nb)
-                .filter(|&k| k != j)
-                .map(|k| {
-                    (
-                        Near(dist(first + k as u32), first + k as u32),
-                        levels[k] as usize,
-                    )
-                })
-                .collect();
-            if cancel() {
-                return None;
-            }
-            Some(
-                per.iter_mut()
-                    .enumerate()
-                    .map(|(l, c)| {
-                        c.extend(mates.iter().filter(|m| m.1 >= l).map(|m| m.0));
-                        c.sort_unstable();
-                        c.truncate(efc);
-                        hnsw::select(vecs, c, p.cap(l))
-                    })
-                    .collect(),
-            )
-        })
-        .collect()
+            candidates.extend(mates.iter().filter(|m| m.1 >= l).map(|m| m.0));
+            candidates.sort_unstable();
+            candidates.truncate(efc);
+            per.push(hnsw::select(vecs, &candidates, p.cap(l)));
+        }
+        per.reverse();
+        Some(())
+    })
 }
 
 type LinkUpdate = ((u8, u32), Vec<u32>);
@@ -807,37 +804,32 @@ fn reverse(
             }
         }
     }
-    let min_len = workers.min_len(adds.len());
-    adds.into_iter()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .with_min_len(min_len)
-        .enumerate()
-        .map(|(i, ((l, e), new))| {
-            if i.is_multiple_of(64) && cancel() {
-                return None;
+    workers.try_update(adds.into_iter(), |i, row| {
+        let ((l, e), ref mut new) = *row;
+        if i.is_multiple_of(64) && cancel() {
+            return None;
+        }
+        let cap = p.cap(l as usize);
+        let mut cur: Vec<u32> = if e >= first {
+            chosen[(e - first) as usize][l as usize].clone()
+        } else {
+            let mut v = Vec::new();
+            view.links(l as usize, e, &mut v);
+            v
+        };
+        for x in new.drain(..) {
+            if x != e && !cur.contains(&x) {
+                cur.push(x);
             }
-            let cap = p.cap(l as usize);
-            let mut cur: Vec<u32> = if e >= first {
-                chosen[(e - first) as usize][l as usize].clone()
-            } else {
-                let mut v = Vec::new();
-                view.links(l as usize, e, &mut v);
-                v
-            };
-            for x in new {
-                if x != e && !cur.contains(&x) {
-                    cur.push(x);
-                }
-            }
-            if cur.len() > cap {
-                let mut c: Vec<Near> = cur.iter().map(|&x| Near(vecs.dist(e, x), x)).collect();
-                c.sort_unstable();
-                cur = hnsw::select(vecs, &c, cap);
-            }
-            Some(((l, e), cur))
-        })
-        .collect()
+        }
+        if cur.len() > cap {
+            let mut c: Vec<Near> = cur.iter().map(|&x| Near(vecs.dist(e, x), x)).collect();
+            c.sort_unstable();
+            cur = hnsw::select(vecs, &c, cap);
+        }
+        *new = cur;
+        Some(())
+    })
 }
 
 /// The build parameters of `b`'s graph.
@@ -1591,6 +1583,67 @@ mod tests {
                 None,
             )])
             .unwrap();
+    }
+
+    #[test]
+    fn review_r2_live_layers_fit_one_worker() {
+        let store = Store::in_memory(StoreOptions::default());
+        store.pause_vector_catch_up(true);
+        store.sequential_vector_builds(true);
+        review_add(&store, 0, 43);
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 2,
+                ef_construction: 4096,
+                ef_search: 16,
+            }),
+            ..VectorIndexConfig::new("urn:emb", 128)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+        let snap = store.snapshot();
+        let b = snap.generation.vectors.built("emb").unwrap();
+        let p = params_of(&b).unwrap();
+        let graph = b.graph.as_deref().unwrap();
+        assert_eq!(graph.nodes, 43);
+        let live = b.live.read().clone();
+        let view = View { graph, live: &live };
+        let v = [1.; 128];
+        let norms = [norm(&v)];
+        let vecs = Vectors {
+            seg: &b.segment,
+            node_rows: &b.node_rows,
+            live: &live,
+            batch: &v,
+            batch_norms: &norms,
+            first: 43,
+            metric: b.config.metric,
+            len: 44,
+        };
+        let level = hnsw::level_of(43, &p);
+        assert!(level >= 4);
+        let cap = 166_144;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, cap).unwrap();
+        let retained = crate::store::caches::Retained::default();
+        retained.bind(&pool);
+        let workers = hnsw::Workers::reserve(&retained, 44, 4096, 2, 1, 64).unwrap();
+        assert_eq!(workers.bytes(), cap);
+        // One Rayon thread keeps every layer on the allocation observer's thread.
+        let threads = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (chosen, stats) = threads.install(|| {
+            crate::test_alloc::record_alloc_stats(|| {
+                choose(&vecs, &view, &[level as u8], 43, &p, &workers, &|| false)
+            })
+        });
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen[0].len(), level + 1);
+        assert!(!chosen[0][0].is_empty());
+        eprintln!("live worker peak={} credit={cap}", stats.peak_live);
+        assert!(stats.peak_live as u64 <= cap, "{stats:?} exceeded {cap}");
     }
 
     #[test]

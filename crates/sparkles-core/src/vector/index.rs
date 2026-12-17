@@ -1638,7 +1638,6 @@ fn carry_graph(
     ctl: &hnsw::Ctl<'_>,
     workers: &hnsw::Workers,
 ) -> std::result::Result<Graph, ()> {
-    use rayon::prelude::*;
     let n = nodes.len();
     let CarryMap {
         old_of_new,
@@ -1659,13 +1658,15 @@ fn carry_graph(
         live: old.live,
     };
     let map = |y: u32| Some(new_of_old[y as usize]).filter(|&m| m != NONE);
-    (0..n as u32)
-        .into_par_iter()
-        .with_min_len(workers.min_len(n))
-        .for_each(|j| {
-            let x = old_of_new[j as usize];
+    workers
+        .try_for_each(n, |_, i| {
+            if i.is_multiple_of(64) && (ctl.cancel)() {
+                return None;
+            }
+            let j = i as u32;
+            let x = old_of_new[i];
             if x == NONE {
-                return;
+                return Some(());
             }
             let mut links = Vec::new();
             for l in 0..=levels[j as usize] as usize {
@@ -1691,7 +1692,9 @@ fn carry_graph(
                 c.sort_unstable();
                 b.seed(l, j, &hnsw::select(space, &c, params.cap(l)));
             }
-        });
+            Some(())
+        })
+        .ok_or(())?;
     let entry = hnsw::Layers::entry(&view)
         .and_then(|(e, _)| map(e))
         .or_else(|| {
@@ -2200,6 +2203,21 @@ pub(crate) fn build_index(
                     ctl.budget
                         .saturating_sub(used_now.saturating_add(b.bytes())),
                 );
+                // The mapping's separate heap table came from the owned
+                // graph. Transfer its existing credit without releasing it
+                // to competing builds or charging a second copy. The partial
+                // publication continues to own its segment lease.
+                let shared = b
+                    .graph
+                    .as_ref()
+                    .and_then(|g| g.quant.as_deref())
+                    .map_or(0, QuantTable::heap_bytes);
+                if shared != 0
+                    && let Some(src) = built.lease.lock().as_mut()
+                {
+                    *b.lease.lock() =
+                        Some(src.split(shared).expect("admitted heap quantization table"));
+                }
                 if let Err(e) = snap.cache.retained.resize(&mut b.lease.lock(), b.bytes()) {
                     return Ok(Outcome::OverBudget(e.to_string()));
                 }
@@ -2897,6 +2915,78 @@ mod tests {
         assert_eq!(b.graph.as_ref().unwrap().nodes, 2048);
         assert!(b.graph.as_ref().unwrap().check());
         assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+    }
+
+    #[test]
+    fn review_r2_reopened_mapping_reuses_sq8_credit() {
+        let (store, mut cfg) = review_fixture(256, 512, 0);
+        cfg.quantization = Quantization::Sq8;
+        cfg.hnsw.as_mut().unwrap().m = 4;
+        let snap = store.snapshot();
+        let dir = tempfile::tempdir().unwrap();
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 256,
+            terms: 256,
+        };
+        let path = persist::file_of(dir.path(), "emb");
+        // Size the tight pool for both graphs and exactly one shared SQ8 table.
+        let Outcome::Ready(probe) =
+            build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("probe build")
+        };
+        write_file(&path, &ident, &probe).unwrap_or_else(|_| panic!("write probe"));
+        let mapping = read_file(&path, &ident, "emb", &cfg, probe.pred).unwrap();
+        let shared = probe
+            .graph
+            .as_ref()
+            .unwrap()
+            .quant
+            .as_ref()
+            .unwrap()
+            .heap_bytes();
+        assert!(shared > 0);
+        let peak = probe.bytes() + mapping.bytes();
+        let resident = mapping.bytes() + shared;
+        drop(mapping);
+        drop(probe);
+        let cap = 16 << 20;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, cap).unwrap();
+        store.bind_bulk_pool(&pool);
+        let held = Mutex::new(None);
+        let partial = Mutex::new(None);
+        let ctl = BuildCtl {
+            files: Some((dir.path().to_path_buf(), ident)),
+            write: true,
+            ..review_ctl()
+        };
+        let result = build_index(&snap, "emb", &cfg, &ctl, &|b| {
+            let baseline =
+                pool.domain_stats().retained_reserved - b.lease.lock().as_ref().unwrap().bytes();
+            *held.lock() = Some(
+                pool.retained_parent()
+                    .reserve(cap - peak - baseline)
+                    .unwrap(),
+            );
+            *partial.lock() = Some(b);
+        })
+        .unwrap();
+        let Outcome::Ready(b) = result else {
+            panic!("shared SQ8 charged twice")
+        };
+        assert!(b.mapped());
+        assert_eq!(b.bytes(), resident);
+        assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), resident);
+        let pin = partial.into_inner().unwrap();
+        assert_eq!(pin.lease.lock().as_ref().unwrap().bytes(), pin.bytes());
+        let total = pool.domain_stats().retained_reserved;
+        drop(pin);
+        assert!(pool.domain_stats().retained_reserved < total);
+        let total = pool.domain_stats().retained_reserved;
+        drop(b);
+        assert_eq!(pool.domain_stats().retained_reserved, total - resident);
     }
 
     #[test]
