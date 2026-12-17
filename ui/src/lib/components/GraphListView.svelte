@@ -18,6 +18,10 @@
 </script>
 
 <script lang="ts">
+  import { listWindow } from '$lib/list-window';
+  import ListControls from '$components/ListControls.svelte';
+  let listQuery = $state('');
+  let requested = $state(0);
   /**
    * The list view of the WebGL graph (spec U06 §2.4): the drawn nodes as a table, largest
    * first, with their group, class and degree, in sync with the selection. It is the
@@ -55,13 +59,17 @@
   } = $props();
 
   const LIMIT = 500;
-  let all = $state(false);
+
   const sorted = $derived(
     [...rows].sort(
       (a, b) => b.size - a.size || b.degree - a.degree || a.label.localeCompare(b.label),
     ),
   );
-  const shown = $derived(all ? sorted : sorted.slice(0, LIMIT));
+  const result = $derived(
+    listWindow(sorted, listQuery, requested, LIMIT, (r) =>
+      [r.label, r.key, r.title, r.cls, r.kind].join(' '),
+    ),
+  );
   let body: HTMLTableSectionElement | undefined = $state();
 
   $effect(() => {
@@ -72,6 +80,7 @@
 </script>
 
 <div class="list-wrap">
+  <ListControls label="Search drawn nodes" bind:query={listQuery} bind:requested {result} />
   <table class="list" aria-label={label}>
     <thead>
       <tr>
@@ -87,7 +96,7 @@
       </tr>
     </thead>
     <tbody bind:this={body}>
-      {#each shown as r (r.key)}
+      {#each result.rows as r (r.key)}
         <tr
           data-key={r.key}
           class:sel={r.key === selected}
@@ -121,12 +130,6 @@
       {/each}
     </tbody>
   </table>
-  {#if sorted.length > LIMIT && !all}
-    <p class="faint small more">
-      Showing the {fmtInt(LIMIT)} largest of {fmtInt(sorted.length)} nodes.
-      <button class="btn sm ghost" onclick={() => (all = true)}>Show all</button>
-    </p>
-  {/if}
 </div>
 
 <style>
@@ -198,9 +201,7 @@
     text-align: right;
     white-space: nowrap;
   }
-  .more {
-    padding: 8px;
-  }
+
   .sr-only {
     position: absolute;
     width: 1px;

@@ -275,3 +275,56 @@ test.describe('at 390 px', () => {
     await expectNoSidewaysScroll(page, 'the embedding map');
   });
 });
+
+test('WebGL failure opens the list and a keyboard search reaches the last shipment', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = new Proxy(get, {
+      apply(target, self, args) {
+        return String(args[0]).includes('webgl') ? null : Reflect.apply(target, self, args);
+      },
+    });
+  });
+  await page.goto('/ui/similar/map?ds=world&index=shipments');
+  const list = page.getByRole('region', { name: 'Points in view' });
+  await expect(list).toBeVisible();
+  await list.getByRole('button', { name: 'Next page' }).press('Enter');
+  await expect(list).toContainText('201–400');
+  const search = list.getByRole('searchbox');
+  await search.fill('shipment/06000');
+  await expect(list.locator('tbody tr')).toHaveCount(1);
+  await search.press('Tab');
+  await page.keyboard.press('Space');
+  await expect(page.getByRole('region', { name: 'Selection' })).toContainText('1 selected');
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
+  await expect(list.getByRole('checkbox')).toBeFocused();
+  await expect(list.getByRole('checkbox')).toBeChecked();
+});
+
+test('live theme and motion changes keep the camera, list focus and selection', async ({
+  page,
+}) => {
+  await openMap(page, 'foaf', 'embedding');
+  const map = page.locator('.emap');
+  await expect(map).toHaveAttribute('data-transform', /,/);
+  await page.getByRole('button', { name: 'List', exact: true }).click();
+  const checkbox = page
+    .getByRole('region', { name: 'Points in view' })
+    .getByRole('checkbox')
+    .first();
+  await checkbox.press('Space');
+  await expect(map).toHaveAttribute('data-selected', '1');
+  const camera = await map.getAttribute('data-transform');
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'dark';
+  });
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await expect(map).toHaveAttribute('data-transform', camera!);
+  await expect(checkbox).toBeFocused();
+  await expect(checkbox).toBeChecked();
+});

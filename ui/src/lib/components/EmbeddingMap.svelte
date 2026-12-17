@@ -300,7 +300,26 @@
   }
 
   onMount(() => {
-    void mount();
+    const repaint = () => {
+      if (!renderer) return;
+      readColors();
+      fill();
+      renderer.refresh();
+    };
+    const observer = new MutationObserver(repaint);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'class'],
+    });
+    const scheme = matchMedia('(prefers-color-scheme: dark)');
+    scheme.addEventListener('change', repaint);
+    void mount().catch((e) => {
+      if (!destroyed) onfail?.(String(e));
+    });
+    return () => {
+      observer.disconnect();
+      scheme.removeEventListener('change', repaint);
+    };
   });
 
   onDestroy(() => {
@@ -352,16 +371,20 @@
     });
   });
 
+  const duration = (ms: number) =>
+    matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : ms;
   /** Fit the whole projection in view. */
   export function fit() {
-    void renderer?.getCamera().animatedReset({ duration: 200 });
+    void renderer?.getCamera().animatedReset({ duration: duration(200) });
   }
 
   /** Zoom by `factor` (above 1 zooms in). */
   export function zoom(factor: number) {
     const cam = renderer?.getCamera();
     if (!cam) return;
-    void (factor > 1 ? cam.animatedZoom({ duration: 150 }) : cam.animatedUnzoom({ duration: 150 }));
+    void (factor > 1
+      ? cam.animatedZoom({ duration: duration(150) })
+      : cam.animatedUnzoom({ duration: duration(150) }));
   }
 
   // --- drawing a lasso or a box -------------------------------------------------

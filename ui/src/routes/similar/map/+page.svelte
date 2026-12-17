@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { listWindow } from '$lib/list-window';
+  import ListControls from '$components/ListControls.svelte';
+  let listQuery = $state('');
+  let requested = $state(0);
   // The embedding map (docs/specs/U11-linked-views.md, section 2.4): a vector index's
   // entities projected to two dimensions by the server, drawn over a density shading of
   // every entity, coloured by class or by a predicate. A lasso or a box selects points into
@@ -581,7 +585,7 @@
     if (!proj || !showList) return [];
     const out: number[] = [];
     const p = proj.points;
-    for (let i = 0; i < p.x.length && out.length < LIST_ROWS; i++) {
+    for (let i = 0; i < p.x.length; i++) {
       if (
         !view ||
         (p.x[i] >= view[0] && p.x[i] <= view[2] && p.y[i] >= view[1] && p.y[i] <= view[3])
@@ -591,6 +595,12 @@
     return out;
   });
 
+  const result = $derived(
+    listWindow(inView, listQuery, requested, LIST_ROWS, (i) => {
+      const e = proj!.points.entities[i];
+      return [e, displayIri(e, prefixes), className(i)].join(' ');
+    }),
+  );
   const head = $derived(proj?.head ?? null);
   const datasetHref = $derived(
     family ? resolve('/datasets/[name]', { name: family }) : resolve('/datasets'),
@@ -747,7 +757,10 @@
             {onhover}
             {onopen}
             {onview}
-            onfail={(r) => (error = { title: r })}
+            onfail={(r) => {
+              error = { title: r, hint: 'Use the points list below to select entities.' };
+              showList = true;
+            }}
           />
         {:else if loading && !task}
           <div class="empty"><span class="spinner"></span> Loading the projection</div>
@@ -791,15 +804,20 @@
       <section class="panel list" aria-label="Points in view">
         <div class="panel-head">
           <h2>Points in view</h2>
-          <span class="faint">the first {fmtInt(inView.length)}</span>
+          {#if proj.head.region.sampled}<span
+              >Searching the sample of {fmtInt(proj.head.region.shown)} of {fmtInt(
+                proj.head.region.total,
+              )} points</span
+            >{/if}
         </div>
+        <ListControls label="Search points" bind:query={listQuery} bind:requested {result} />
         <table>
           <thead
             ><tr><th>Entity</th><th>Class</th><th class="num">x</th><th class="num">y</th></tr
             ></thead
           >
           <tbody>
-            {#each inView as i (i)}
+            {#each result.rows as i (proj.points.entities[i])}
               {@const e = proj.points.entities[i]}
               <tr class:sel={selectedPoints?.has(i)}>
                 <td

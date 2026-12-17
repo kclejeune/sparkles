@@ -714,7 +714,9 @@
       if (destroyed) return;
       release();
       ready = false;
-      void mount();
+      void mount().catch((e) => {
+        if (!destroyed) onfail?.(String(e));
+      });
     }, 50);
   }
 
@@ -1189,7 +1191,9 @@
     });
     media = matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', readColors);
-    void mount();
+    void mount().catch((e) => {
+      if (!destroyed) onfail?.(String(e));
+    });
   });
 
   onDestroy(() => {

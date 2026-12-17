@@ -388,3 +388,13 @@ test('hiding the type edges does not forget the classes of the nodes', async ({ 
   await expect(counts(page)).toContainText('5 nodes');
   await expect(classes).toContainText('Person');
 });
+
+test('the drawn nodes list searches by IRI and selects with the keyboard', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'List', exact: true }).click();
+  await page.getByRole('searchbox', { name: 'Search drawn nodes' }).fill('example.org/ada');
+  const row = page.getByRole('table', { name: 'Drawn nodes' }).locator('tbody tr');
+  await expect(row).toHaveCount(1);
+  await row.getByRole('button', { name: 'Ada' }).press('Enter');
+  await expect(row).toHaveAttribute('aria-selected', 'true');
+});
