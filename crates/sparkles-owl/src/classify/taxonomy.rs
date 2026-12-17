@@ -23,16 +23,19 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
-/// Heap bytes of the `Arc<TaxonomyData>` wrapper (strong/weak refcounts + `TaxonomyData` struct).
+type LookupPage = std::sync::Arc<Vec<(u32, u32)>>;
+const LOOKUP_HEADER: usize = size_of::<Vec<(u32, u32)>>() + 2 * size_of::<usize>();
+
+/// Heap headers of the immutable snapshot and its shareable IRI lookup page.
 pub(super) const TAXONOMY_ARC_OVERHEAD: usize =
-    std::mem::size_of::<TaxonomyData>() + 2 * std::mem::size_of::<usize>();
+    std::mem::size_of::<TaxonomyData>() + 2 * std::mem::size_of::<usize>() + LOOKUP_HEADER;
 
 #[derive(Debug)]
 pub(super) struct TaxonomyData {
     pub(super) nodes: Vec<Node>,
     /// the node and the place in it of each class of the signature, in the order of
     /// their IRIs, which [`Taxonomy::node_of`] searches by the names the nodes hold
-    pub(super) at: Vec<(u32, u32)>,
+    pub(super) at: LookupPage,
     /// Precomputed estimated retained heap bytes for O(1) access without scanning nodes.
     estimated_bytes: usize,
     /// Shared pool lease backing this immutable `TaxonomyData` storage so zero-change
@@ -83,6 +86,10 @@ impl TaxonomyData {
     }
 
     pub(super) fn new(nodes: Vec<Node>, at: Vec<(u32, u32)>, estimated_bytes: usize) -> Self {
+        Self::with_lookup(nodes, std::sync::Arc::new(at), estimated_bytes)
+    }
+
+    fn with_lookup(nodes: Vec<Node>, at: LookupPage, estimated_bytes: usize) -> Self {
         Self {
             nodes,
             at,

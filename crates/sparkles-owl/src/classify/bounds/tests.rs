@@ -598,6 +598,16 @@ fn wide_open_rows_still_take_their_terminology_module_after_batches_decline() {
         );
         assert!(out.complete && out.consistent && out.stats.bounds_certified);
         assert_eq!(out.stats.bounds_settled, 65);
+        eprintln!(
+            "threads={threads} complete={} settled={} tableau tests={} tests/settled={:.3} peak={} whole DL work={} reference peak={}",
+            out.complete,
+            out.stats.bounds_settled,
+            out.stats.bounds_tableau,
+            out.stats.bounds_tableau as f64 / out.stats.bounds_settled as f64,
+            out.stats.peak_memory,
+            reference.stats.dl_work,
+            reference.stats.peak_memory
+        );
         assert!(out.stats.bounds_tableau > 0);
         assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
         assert_eq!(sat.realization(), whole.realization());

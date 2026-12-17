@@ -245,3 +245,60 @@ fn many_axioms_parallel_threshold() {
         "many axioms parity"
     );
 }
+
+#[test]
+fn shared_lookup_outlives_an_old_readers_lease_after_an_edge_edit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let mut held: Vec<Axiom> = (0..512)
+        .map(|i| {
+            ax(AxiomKind::SubClassOf(
+                c(&format!("C{i}")).into(),
+                c("Root").into(),
+            ))
+        })
+        .collect();
+    let mut kept = Classifier::of(&held);
+    run(&mut kept);
+    let edit = ax(AxiomKind::SubClassOf(c("C0").into(), c("C1").into()));
+    kept.add([&edit]);
+    let old = run(&mut kept).taxonomy;
+    let domain = sparkles_budget::MemoryDomain::new();
+    let live = Arc::new(AtomicU64::new(0));
+    let reserve = Arc::clone(&live);
+    let release = Arc::clone(&live);
+    let parent = domain.parent(
+        move |bytes| {
+            reserve.fetch_add(bytes, Ordering::SeqCst);
+            Ok(())
+        },
+        move |bytes| {
+            release.fetch_sub(bytes, Ordering::SeqCst);
+        },
+    );
+    let bytes = old.estimated_bytes() as u64;
+    old.keep_shared_memory(Arc::new(parent.reserve(bytes).unwrap()));
+    kept.remove([&edit]);
+    let current = run(&mut kept).taxonomy;
+    assert!(std::ptr::eq(old.lookup_entries(), current.lookup_entries()));
+    assert!(old.is_subclass(&c("C0"), &c("C1")));
+    assert!(!current.is_subclass(&c("C0"), &c("C1")));
+    assert_eq!(current, fresh(&held).taxonomy);
+    assert_eq!(live.load(Ordering::SeqCst), bytes);
+    drop(old);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(current, fresh(&held).taxonomy);
+    let shared = size_of_val(current.lookup_entries());
+    eprintln!("reader lease {bytes} -> 0 bytes, lookup payload {shared} bytes");
+    // Force a new partition after the lease is gone. The old lookup must
+    // remain valid even when the current classifier and its cache go away.
+    let back = ax(AxiomKind::SubClassOf(c("C1").into(), c("C0").into()));
+    kept.add([&edit, &back]);
+    held.extend([edit, back]);
+    assert_eq!(run(&mut kept).taxonomy, fresh(&held).taxonomy);
+    drop(kept);
+    assert_ne!(current.node_of(&c("C0")), current.node_of(&c("C1")));
+}

@@ -8185,6 +8185,31 @@ impl<'m> Search<'_, '_, 'm> {
         }
     }
 
+    // Only necessary conditions belong in this key. Incoming multiplicity
+    // and owner IDs can differ between valid blockers. Collisions are always
+    // checked against the complete region and resolved anchors below.
+    fn blocking_key(&self, node: &Node) -> Result<(u64, u64), Stop> {
+        let mut sig = node.sig;
+        if self.kb.counted.active
+            && let Some(edge) = &node.proxy
+        {
+            use std::hash::Hasher;
+            let mut hash = rustc_hash::FxHasher::default();
+            hash.write_u32(edge.comp);
+            for ids in [&edge.region.roles, &edge.region.pos, &edge.region.neg] {
+                hash.write_usize(ids.len());
+                for chunk in ids.chunks(32) {
+                    poll(self.s.limits)?;
+                    for &id in chunk {
+                        hash.write_u32(id);
+                    }
+                }
+            }
+            sig ^= hash.finish();
+        }
+        Ok((sig, node.links_sig))
+    }
+
     /// The same exact blocker must be chosen for a lazy prefix and a full map.
     /// A single signature can have many incompatible parent interfaces.
     fn exact_blocker(
@@ -8218,18 +8243,14 @@ impl<'m> Search<'_, '_, 'm> {
     /// In counted-proxy mode, blocking also matches semantic region/interface obligations
     /// and resolved parent anchor interfaces while omitting incoming multiplicity and
     /// allocation IDs.
-    fn blocking_map(&mut self) -> Result<Vec<BlockState>, Stop> {
+    fn blocking_map(&mut self) -> Result<HeldVec<'m, BlockState>, Stop> {
         let n = self.st.nodes.len();
         let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
-        let bytes = n
-            * (size_of::<BlockState>()
-                + 4 * size_of::<(u64, u64)>()
-                + 2 * size_of::<u64>()
-                + 4 * size_of::<Vec<u32>>());
-        self.mem.room(bytes, self.s)?;
-        let mut blocked = vec![BlockState::Unblocked; n];
-        let mut seen: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
-        let mut by_atoms: HashMap<u64, Vec<u32>> = HashMap::new();
+        self.s
+            .grow(n.checked_mul(size_of::<BlockState>()).ok_or(Stop::Over)?)?;
+        let mut blocked = HeldVec::new(self.s.meter, vec![BlockState::Unblocked; n]);
+        let mut seen = Blockers::new(self.s.meter);
+        let mut by_atoms = Blockers::new(self.s.meter);
         let mut blocker_steps = 0;
         for x in 0..n as u32 {
             if x % 32 == 0 {
@@ -8238,13 +8259,11 @@ impl<'m> Search<'_, '_, 'm> {
             if (x + 1).is_multiple_of(32) {
                 poll(self.s.limits)?;
             }
-            let (is_skip, parent, sig, links_sig, akey, is_proxy, x_len) = {
+            let (is_skip, parent, akey, is_proxy, x_len) = {
                 let node = &self.st.nodes[x as usize];
                 (
                     node.pruned || node.is_nominal || node.parent == u32::MAX,
                     node.parent,
-                    node.sig,
-                    node.links_sig,
                     node.atoms_sig,
                     node.proxy.is_some(),
                     node.label.len(),
@@ -8255,7 +8274,7 @@ impl<'m> Search<'_, '_, 'm> {
             }
             match blocked[parent as usize] {
                 BlockState::Direct(b) | BlockState::Indirect(b) => {
-                    blocked[x as usize] = BlockState::Indirect(b);
+                    blocked.vec[x as usize] = BlockState::Indirect(b);
                     continue;
                 }
                 BlockState::Unblocked => {}
@@ -8263,12 +8282,9 @@ impl<'m> Search<'_, '_, 'm> {
             if self.st.nodes[parent as usize].is_nominal {
                 continue;
             }
-            let key = (sig, links_sig);
-            let mut blocker = self.exact_blocker(
-                seen.get(&key).map_or(&[], Vec::as_slice),
-                x,
-                &mut blocker_steps,
-            )?;
+            let key = self.blocking_key(&self.st.nodes[x as usize])?;
+            let mut blocker =
+                self.exact_blocker(seen.get(&key).unwrap_or_default(), x, &mut blocker_steps)?;
             if blocker.is_none() && use_subset && !is_proxy {
                 let mut cands = [0u32; 8];
                 let mut n_cands = 0usize;
@@ -8298,11 +8314,11 @@ impl<'m> Search<'_, '_, 'm> {
                 }
             }
             if let Some(t) = blocker {
-                blocked[x as usize] = BlockState::Direct(t);
+                blocked.vec[x as usize] = BlockState::Direct(t);
             } else {
-                seen.entry(key).or_default().push(x);
+                seen.push(key, x, self.s)?;
                 if use_subset && !is_proxy {
-                    by_atoms.entry(akey).or_default().push(x);
+                    by_atoms.push(akey, x, self.s)?;
                 }
             }
         }
@@ -8652,7 +8668,7 @@ impl<'m> Search<'_, '_, 'm> {
                 continue;
             }
             let is_proxy = self.kb.counted.active && node.proxy.is_some();
-            let key = (node.sig, node.links_sig);
+            let key = self.blocking_key(node)?;
             let mut found = self
                 .exact_blocker(
                     self.blocked_seen.get(&key).unwrap_or_default(),
@@ -11905,39 +11921,49 @@ impl<'m> Search<'_, '_, 'm> {
         let (len, cap) = (self.st.nom_node.len(), self.st.nom_node.capacity());
         if n_inds > cap {
             let grown = n_inds.max(4);
-            self.mem.room(grown * size_of::<u32>(), self.s)?;
+            self.mem.room(
+                grown.checked_mul(size_of::<u32>()).ok_or(Stop::Over)?,
+                self.s,
+            )?;
             self.mem.other += (grown - cap) * size_of::<u32>();
             self.st.nom_node.reserve_exact(grown - len);
         }
         // Allocate and index all initial nominal roots before adding labels so
         // global axioms naming any individual always find `st.nom_node[i]`.
         for _ in 0..n_inds {
+            self.s.scan_step()?;
             let x = self.alloc_node(u32::MAX, true, 0)?;
             self.st.nom_node.push(x);
         }
         for i in 0..n_inds as u32 {
+            self.s.scan_step()?;
             let x = self.rep(self.st.nom_node[i as usize]);
             let nom_c = self.kb.intern(Con::Nom(i), self.s)?;
             self.add(x, nom_c, 0)?;
         }
         for i in 0..n_inds {
+            self.s.scan_step()?;
             let x = self.st.nom_node[i];
             self.apply_global(x)?;
         }
         for i in 0..n_inds {
+            self.s.scan_step()?;
             for at in 0..self.kb.ind_assertions[i].len() {
+                self.s.scan_step()?;
                 let c = self.kb.ind_assertions[i][at];
                 let x = self.rep(self.st.nom_node[i]);
                 self.add(x, c, 0)?;
             }
         }
         for at in 0..self.kb.obj_assertions.len() {
+            self.s.scan_step()?;
             let (a, b, r) = self.kb.obj_assertions[at];
             let xa = self.rep(self.st.nom_node[a as usize]);
             let xb = self.rep(self.st.nom_node[b as usize]);
             self.add_edge(xa, xb, r, 0)?;
         }
         for at in 0..self.kb.same_ind.len() {
+            self.s.scan_step()?;
             let (a, b) = self.kb.same_ind[at];
             let xa = self.rep(self.st.nom_node[a as usize]);
             let xb = self.rep(self.st.nom_node[b as usize]);
@@ -12774,6 +12800,45 @@ impl ModelCache {
             seen: FxHashSet::default(),
             bytes: base,
         })
+    }
+
+    /// Top occurs in every model. A named subject only has evidence in
+    /// models containing its atom. Keep the distinction even for an empty
+    /// posting, which gives no evidence of satisfiability.
+    fn evidence(&self, subject: Option<u32>) -> impl Iterator<Item = &[u32]> {
+        let ids = subject.map(|a| &self.by_atom[a as usize]);
+        let count = ids.map_or(self.labels.len(), Vec::len);
+        (0..count).map(move |i| self.labels[ids.map_or(i, |v| v[i] as usize)].as_ref())
+    }
+
+    /// A model can refute a candidate but never prove an inclusion.
+    /// An absent upper row needs a first witness to seed its candidates.
+    fn reduce(
+        &self,
+        subject: Option<u32>,
+        open: &mut Vec<u32>,
+        seeded: bool,
+        mut seed: impl FnMut(&[u32], &mut Vec<u32>) -> Result<bool, Error>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<bool>, Error> {
+        let mut seen = false;
+        for label in self.evidence(subject) {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
+            if !seeded && !seen {
+                if !seed(label, open)? {
+                    return Ok(None);
+                }
+            } else if !filter_candidates(open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                return Ok(None);
+            }
+            seen = true;
+            if open.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(seen))
     }
 
     fn take_labels(&mut self) -> Vec<Box<[u32]>> {
@@ -13834,31 +13899,12 @@ fn rows_of_shard(
                 }
             }
             // Refute against already-harvested models (indexed by atom when `me` is named).
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if open.is_empty() {
-                        break;
-                    }
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if open.is_empty() {
-                        break;
-                    }
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                }
+            if cache_guard
+                .cache
+                .reduce(me, &mut open, true, |_, _| unreachable!(), s)?
+                .is_none()
+            {
+                return Ok(None);
             }
             if open.is_empty() {
                 continue;
@@ -13911,53 +13957,14 @@ fn rows_of_shard(
                 }
                 Ok(true)
             };
-            let mut seen_sat = false;
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !seen_sat {
-                        seen_sat = true;
-                        if !seed_from(label, &mut open)? {
-                            return Ok(None);
-                        }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !seen_sat {
-                        seen_sat = true;
-                        if !seed_from(label, &mut open)? {
-                            return Ok(None);
-                        }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            }
+
+            let Some(seen_sat) =
+                cache_guard
+                    .cache
+                    .reduce(me, &mut open, false, &mut seed_from, s)?
+            else {
+                return Ok(None);
+            };
             if !seen_sat {
                 let mut pm_slot = None;
                 let Some(sat) = run_test_ex(
@@ -14597,31 +14604,12 @@ fn full_of(
             }
             #[cfg(test)]
             tests::SCAN_PHASE.set(Some(("cache extras", s.work.get())));
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
+            if cache_guard
+                .cache
+                .reduce(me, &mut open, true, |_, _| unreachable!(), s)?
+                .is_none()
+            {
+                return Ok(None);
             }
             #[cfg(test)]
             tests::SCAN_PHASE.set(None);
@@ -14662,65 +14650,28 @@ fn full_of(
                 }
             }
         } else {
-            let mut seen_sat = false;
             #[cfg(test)]
             tests::SCAN_PHASE.set(Some(("cache seed", s.work.get())));
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !seen_sat {
-                        seen_sat = true;
-                        for &d in label.iter() {
-                            if !s.spend_with_poll_interval(1, 32)? {
-                                return Ok(None);
-                            }
-                            if Some(d) != me && !known(d) {
-                                open.push(d);
-                            }
+            let Some(seen_sat) = cache_guard.cache.reduce(
+                me,
+                &mut open,
+                false,
+                |label, open| {
+                    for &d in label {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            return Ok(false);
                         }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !seen_sat {
-                        seen_sat = true;
-                        for &d in label.iter() {
-                            if !s.spend_with_poll_interval(1, 32)? {
-                                return Ok(None);
-                            }
-                            if Some(d) != me && !known(d) {
-                                open.push(d);
-                            }
+                        if Some(d) != me && !known(d) {
+                            open.push(d);
                         }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
                     }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            }
+                    Ok(true)
+                },
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
             #[cfg(test)]
             tests::SCAN_PHASE.set(None);
             if !seen_sat {
@@ -14968,31 +14919,12 @@ fn full_of_classes(
                     open.push(d);
                 }
             }
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
+            if cache_guard
+                .cache
+                .reduce(me, &mut open, true, |_, _| unreachable!(), s)?
+                .is_none()
+            {
+                return Ok(None);
             }
             if open.is_empty() {
                 continue;
@@ -15031,63 +14963,26 @@ fn full_of_classes(
                 }
             }
         } else {
-            let mut seen_sat = false;
-            if let Some(a) = me {
-                for &li in &cache_guard.cache.by_atom[a as usize] {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    let label = &cache_guard.cache.labels[li as usize];
-                    if !seen_sat {
-                        seen_sat = true;
-                        for &d in label.iter() {
-                            if !s.spend_with_poll_interval(1, 32)? {
-                                return Ok(None);
-                            }
-                            if Some(d) != me && !known(d) {
-                                open.push(d);
-                            }
+            let Some(seen_sat) = cache_guard.cache.reduce(
+                me,
+                &mut open,
+                false,
+                |label, open| {
+                    for &d in label {
+                        if !s.spend_with_poll_interval(1, 32)? {
+                            return Ok(false);
                         }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
-                    }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            } else {
-                for label in &cache_guard.cache.labels {
-                    if !s.spend_with_poll_interval(1, 32)? {
-                        return Ok(None);
-                    }
-                    if !seen_sat {
-                        seen_sat = true;
-                        for &d in label.iter() {
-                            if !s.spend_with_poll_interval(1, 32)? {
-                                return Ok(None);
-                            }
-                            if Some(d) != me && !known(d) {
-                                open.push(d);
-                            }
+                        if Some(d) != me && !known(d) {
+                            open.push(d);
                         }
-                    } else if !filter_candidates(
-                        &mut open,
-                        0,
-                        |d| label.binary_search(&d).is_ok(),
-                        s,
-                    )? {
-                        return Ok(None);
                     }
-                    if open.is_empty() {
-                        break;
-                    }
-                }
-            }
+                    Ok(true)
+                },
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
             if !seen_sat {
                 let mut pm_slot = None;
                 let Some(sat) = run_test_ex(
@@ -15929,55 +15824,102 @@ pub(super) fn settle_batch<'m>(
     work: &mut usize,
     s: &Scratch<'m>,
 ) -> Result<Option<BatchResult<'m>>, Error> {
-    let mark = s.meter.mark();
-    let found = (|| {
-        let pruned = if !queries.is_bottom_module && module.len() >= 64 {
-            prune_pure_polarity(module, queries, low, s)?
-        } else {
-            None
-        };
-        let kb_opt = if let Some((refs, subs, pbytes)) = pruned {
-            let mut combined: Vec<&K> = Vec::new();
-            let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
-                Ok(()) => {
-                    combined.extend(refs.iter().copied().chain(subs.iter()));
-                    #[cfg(test)]
-                    tests::BATCH_STAGE.set("reader");
-                    Kb::read(&combined, s)
-                }
-                Err(e) => Err(e),
-            };
-            let combined_bytes = vec_bytes(&combined);
-            drop(combined);
-            drop(refs);
-            drop(subs);
-            s.meter.free(pbytes.saturating_add(combined_bytes));
-            r?
-        } else {
-            Kb::read(module, s)?
-        };
-        let Some(mut kb) = kb_opt else {
-            debug_assert_eq!(s.meter.mark(), mark);
-            return Ok(None);
-        };
-        if kb.inconsistent {
-            kb.free(s);
-            debug_assert_eq!(s.meter.mark(), mark);
-            return Ok(None);
+    BatchAttempts::new(module, s).settle(queries, low, rows, individuals, work, false)
+}
+
+/// One star module and its optional core retry. Only small modules bypass
+/// query-dependent polarity pruning. A declined search on those modules may
+/// keep the normalized KB and its assertion snapshots. Each attempt starts
+/// with fresh local decisions, model labels and search trails.
+pub(super) struct BatchAttempts<'a, 'm> {
+    module: &'a [&'a K],
+    s: &'a Scratch<'m>,
+    kb: Option<Kb>,
+    held: Held<'m>,
+}
+
+impl<'a, 'm> BatchAttempts<'a, 'm> {
+    pub(super) fn new(module: &'a [&'a K], s: &'a Scratch<'m>) -> Self {
+        Self {
+            module,
+            s,
+            kb: None,
+            held: Held::new(s.meter),
         }
-        let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
-        kb.free(s);
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        queries: &BatchQueries<'_>,
+        low: &Taxonomy,
+        rows: &Closure,
+        individuals: &[&NamedIndividual],
+        work: &mut usize,
+        retry: bool,
+    ) -> Result<Option<BatchResult<'m>>, Error> {
+        let module = self.module;
+        let s = self.s;
+        let mark = s.meter.mark();
+        let previous = std::mem::take(&mut self.held.bytes);
+        let found = (|| {
+            let pruned = if !queries.is_bottom_module && module.len() >= 64 {
+                prune_pure_polarity(module, queries, low, s)?
+            } else {
+                None
+            };
+            let reusable = pruned.is_none() && module.len() < 64;
+            let kb_opt = if let Some(kb) = self.kb.take() {
+                debug_assert!(reusable);
+                Some(kb)
+            } else if let Some((refs, subs, pbytes)) = pruned {
+                let mut combined: Vec<&K> = Vec::new();
+                let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
+                    Ok(()) => {
+                        combined.extend(refs.iter().copied().chain(subs.iter()));
+                        #[cfg(test)]
+                        tests::BATCH_STAGE.set("reader");
+                        Kb::read(&combined, s)
+                    }
+                    Err(e) => Err(e),
+                };
+                let combined_bytes = vec_bytes(&combined);
+                drop(combined);
+                drop(refs);
+                drop(subs);
+                s.meter.free(pbytes.saturating_add(combined_bytes));
+                r?
+            } else {
+                Kb::read(module, s)?
+            };
+            let Some(mut kb) = kb_opt else {
+                debug_assert_eq!(s.meter.mark(), mark);
+                return Ok(None);
+            };
+            if kb.inconsistent {
+                kb.free(s);
+                debug_assert_eq!(s.meter.mark(), mark);
+                return Ok(None);
+            }
+            let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
+            if retry && reusable && matches!(found, Ok(None)) && !kb.inconsistent {
+                self.held.bytes = kb.mem.reserved;
+                self.kb = Some(kb);
+            } else {
+                kb.free(s);
+            }
+            found
+        })();
+        let found = ScanStop::finish(found).map(Option::flatten);
+        let kept = match &found {
+            Ok(Some(res)) => vec_bytes(&res.proved.axioms)
+                .saturating_add(res.proved.heap)
+                .saturating_add(res.decisions.bytes),
+            Ok(None) | Err(_) => 0,
+        };
+        s.meter
+            .settle(mark, previous, kept.saturating_add(self.held.bytes));
         found
-    })();
-    let found = ScanStop::finish(found).map(Option::flatten);
-    let kept = match &found {
-        Ok(Some(res)) => vec_bytes(&res.proved.axioms)
-            .saturating_add(res.proved.heap)
-            .saturating_add(res.decisions.bytes),
-        Ok(None) | Err(_) => 0,
-    };
-    s.meter.settle(mark, 0, kept);
-    found
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16651,50 +16593,34 @@ fn batch_of<'m>(
         let has_missing_target = !missing_target_dns.is_empty();
         settlement::sort_unique(&mut open, s)?;
         let mut seen_subj_sat = false;
-        if let Some(a) = me {
-            for &li in &cache_guard.cache.by_atom[a as usize] {
-                s.scan_step()?;
-                let label = &cache_guard.cache.labels[li as usize];
-                seen_subj_sat = true;
-                if allow_partial && let Some(x) = subj_opt {
-                    for &d in &open {
-                        s.scan_step()?;
-                        if label.binary_search(&d).is_err() {
-                            let dn = node_of[d as usize];
-                            if dn != u32::MAX {
-                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
-                            }
+        for label in cache_guard.cache.evidence(me) {
+            s.scan_step()?;
+            seen_subj_sat = true;
+            // Record exactly the candidates removed by this model in the
+            // same pass. A refutation settles the pair without emitting an axiom.
+            if ScanStop::finish(retain_scanned(
+                &mut open,
+                0,
+                |&d| {
+                    if label.binary_search(&d).is_ok() {
+                        return Ok(true);
+                    }
+                    if allow_partial && let Some(x) = subj_opt {
+                        let dn = node_of[d as usize];
+                        if dn != u32::MAX {
+                            decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                         }
                     }
-                }
-                if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                    return Ok(None);
-                }
-                if open.is_empty() {
-                    break;
-                }
+                    Ok(false)
+                },
+                s,
+            ))?
+            .is_none()
+            {
+                return Ok(None);
             }
-        } else {
-            for label in &cache_guard.cache.labels {
-                s.scan_step()?;
-                seen_subj_sat = true;
-                if allow_partial && let Some(x) = subj_opt {
-                    for &d in &open {
-                        s.scan_step()?;
-                        if label.binary_search(&d).is_err() {
-                            let dn = node_of[d as usize];
-                            if dn != u32::MAX {
-                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
-                            }
-                        }
-                    }
-                }
-                if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
-                    return Ok(None);
-                }
-                if open.is_empty() {
-                    break;
-                }
+            if open.is_empty() {
+                break;
             }
         }
         if seen_subj_sat

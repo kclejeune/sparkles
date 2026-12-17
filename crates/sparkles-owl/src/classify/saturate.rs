@@ -1429,6 +1429,9 @@ const OUTBOX: usize = 4096;
 /// The messages that the runs of an outbox may stand for before it delivers them, those
 /// that several destinations share counted for each
 const OUTBOX_TOTAL: usize = 16 * OUTBOX;
+/// One recipient can receive a large duplicate batch long before the
+/// aggregate of all workers reaches the global congestion threshold.
+const HOT_DESTINATION: usize = OUTBOX / 4;
 /// The clauses of Tier D a context processes between checks of the bounds.
 const DL_CLAUSES: usize = 256;
 /// The contexts a step of [`Run::steps`] activates.
@@ -5996,9 +5999,24 @@ impl<'a> Run<'a> {
         let mut total_dropped = 0usize;
         while at < runs.len() {
             let to = runs[at].to;
-            let end = at + runs[at..].iter().take_while(|d| d.to == to).count();
+            let mut end = at;
+            let mut add = 0usize;
+            while end < runs.len() && runs[end].to == to {
+                add += (runs[end].end - runs[end].start) as usize;
+                end += 1;
+            }
+            // Never call the external cancellation hook under a context
+            // lock. On stop, finish transferring ownership of all pending
+            // rows for partial answers and prepaid-message retirement.
+            if add >= HOT_DESTINATION && !self.stopped() {
+                if self.bounds.deadline.is_some_and(super::deadline_passed) {
+                    self.halt(STOP_TIMEOUT);
+                } else if self.bounds.cancelled.is_some_and(|f| f()) {
+                    self.halt(STOP_CANCEL);
+                }
+            }
             let ctx = self.get(to);
-            let dropped = if filter {
+            let dropped = if filter || (add >= HOT_DESTINATION && !self.stopped()) {
                 self.deliver_new_counted(ctx, &runs[at..end], msgs)
             } else {
                 None
@@ -6017,10 +6035,6 @@ impl<'a> Run<'a> {
             } else {
                 let mut t = ctx.todo.lock();
                 if end - at > 1 {
-                    let add: usize = runs[at..end]
-                        .iter()
-                        .map(|d| (d.end - d.start) as usize)
-                        .sum();
                     t.reserve(add);
                 }
                 for d in &runs[at..end] {
@@ -10257,6 +10271,74 @@ mod horn_accounting_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skewed_shared_delivery_filters_only_the_held_destination_and_preserves_charges() {
+        let f = fixture();
+        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+        let hot = ctx[f.root as usize].get_or_init(Box::default);
+        hot.st.lock().init = true;
+        hot.st.lock().subs.insert(f.targets[1]);
+        let cold = ctx[f.targets[0] as usize].get_or_init(Box::default);
+        cold.st.lock().init = true;
+        let b = Bounds {
+            threads: 4,
+            max_memory: Some(1 << 24),
+            ..bounds(false)
+        };
+        let run = run(&f.ix, &ctx, &b);
+        let mut out = Outbox::default();
+        let (start, end) = out.shared(&vec![Concl::Sub(f.targets[1]); HOT_DESTINATION]);
+        out.to(f.root, start, end);
+        out.to(f.targets[0], start, end);
+        out.push(f.root, Concl::Sub(f.targets[0]));
+        let before = out.total;
+        run.set_queued(before as isize);
+        assert!(!run.congested());
+        run.deliver(&mut out, &mut VecDeque::new());
+        let after = run.queued.load(Ordering::Relaxed) as usize;
+        assert_eq!(hot.todo.lock().as_slice(), &[Concl::Sub(f.targets[0])]);
+        assert_eq!(cold.todo.lock().len(), HOT_DESTINATION);
+        assert_eq!(after, HOT_DESTINATION + 1);
+        assert_eq!(run.admission.lock().queued, after as isize);
+        eprintln!(
+            "skewed shared queue {} -> {} bytes, skipped {} duplicate applications",
+            before * size_of::<Concl>(),
+            after * size_of::<Concl>(),
+            before - after
+        );
+    }
+
+    #[test]
+    fn skewed_delivery_observes_cancellation_before_filtering_the_first_hot_batch() {
+        let f = fixture();
+        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+        let polls = AtomicUsize::new(0);
+        let cancel = || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        let b = Bounds {
+            cancelled: Some(&cancel),
+            ..bounds(true)
+        };
+        let run = run(&f.ix, &ctx, &b);
+        let mut out = Outbox::default();
+        let (start, end) = out.shared(&vec![Concl::Sub(f.targets[1]); HOT_DESTINATION]);
+        out.to(f.root, start, end);
+        run.set_queued(out.total as isize);
+        let now = Instant::now();
+        run.deliver(&mut out, &mut VecDeque::new());
+        eprintln!(
+            "cancel and transfer {} queued rows: {:?}",
+            HOT_DESTINATION,
+            now.elapsed()
+        );
+        assert_eq!(run.stop.load(Ordering::Relaxed), STOP_CANCEL);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        assert_eq!(run.queued.load(Ordering::Relaxed), HOT_DESTINATION as isize);
+        assert_eq!(run.get(f.root).todo.lock().len(), HOT_DESTINATION);
     }
 
     /// A congested delivery drops every kind of conclusion the context holds, the forward

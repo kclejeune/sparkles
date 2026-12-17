@@ -401,11 +401,35 @@ impl RetirementPlan {
                     visit(id, scan, out)?;
                 }
             }
-        } else {
+        } else if body.is_empty() {
             #[cfg(test)]
-            anchor_probe::inserted_empty_head(body.len(), store.clauses.len());
+            anchor_probe::inserted_empty_head(0, store.clauses.len());
             for id in 0..store.clauses.len() {
                 visit(id as u32, scan, out)?;
+            }
+        } else {
+            // Every weaker clause contains every body literal. The shortest
+            // posting is sufficient, but the signature and exact subset tests
+            // above are still required. IDs remain in retirement order.
+            let mut shortest: Option<&[u32]> = None;
+            for l in body {
+                if !scan.read(1, out) {
+                    return None;
+                }
+                let ids = store.by_body.get(l).map_or(&[][..], Vec::as_slice);
+                let ids = Store::published_ids(ids, store.clauses.len());
+                if shortest.is_none_or(|old| ids.len() < old.len()) {
+                    shortest = Some(ids);
+                }
+                if ids.is_empty() {
+                    break;
+                }
+            }
+            let ids = shortest.unwrap_or_default();
+            #[cfg(test)]
+            anchor_probe::inserted_empty_head(body.len(), ids.len());
+            for &id in ids {
+                visit(id, scan, out)?;
             }
         }
         Some(())
@@ -906,7 +930,7 @@ mod tests {
             &mut Scan::new(),
             &mut out
         ));
-        let (partial, n) = store.staged_head.as_ref().unwrap();
+        let (partial, n) = store.staged_postings.as_ref().unwrap();
         assert!((1024..4096).contains(n));
         let first = partial.head()[0];
         assert!(store.equality_ids(shared).is_empty());
@@ -924,6 +948,50 @@ mod tests {
         assert!(store.equality_ids(shared).is_empty());
         assert!(store.by_lit[&first].is_empty());
         assert_eq!(store.by_lit[&Lit::x(99)], [0]);
+        assert_eq!(out.live, store.scan_bytes());
+    }
+
+    #[test]
+    fn stopped_body_postings_are_invisible_and_unwound_before_id_reuse() {
+        let mut store = Store::default();
+        let mut out = Budget::default();
+        let head = Lit::x(9);
+        let first = Lit::x(100);
+        let c = Clause::new((100..4196).map(Lit::x).collect(), vec![head]);
+        let (anchor, bound) = store
+            .index_preflight(c.body(), c.head(), &mut Scan::new(), &mut out)
+            .unwrap();
+        let bound = bound + size_of_val(&*c.lits);
+        assert!(out.admit_dl(bound));
+        out.cadence.set(0);
+        out.checks_left.set(Some(2));
+        let sig = c.sig();
+        assert!(!store.stage_and_publish(
+            c,
+            sig,
+            (false, false, None),
+            &mut RetirementPlan::default(),
+            anchor,
+            bound,
+            &mut Scan::new(),
+            &mut out
+        ));
+        assert!(store.clauses.is_empty());
+        assert!((1024..4096).contains(&store.staged_postings.as_ref().unwrap().1));
+        assert_eq!(store.by_body[&first], [0]);
+        assert!(Store::published_ids(&store.by_body[&first], 0).is_empty());
+        assert_eq!(out.live, store.scan_bytes());
+
+        out.cadence.set(METER_CHECK - 2);
+        let retry = Clause::new(vec![Lit::x(50)], vec![Lit::x(51)]);
+        assert!(!store.add_admitted(retry.clone(), &mut out));
+        assert_eq!(out.live, store.scan_bytes());
+        out.checks_left.set(None);
+        assert!(store.add_admitted(retry, &mut out));
+        assert!(store.staged_postings.is_none());
+        assert!(store.by_lit[&head].is_empty());
+        assert!(store.by_body[&first].is_empty());
+        assert_eq!(store.by_body[&Lit::x(50)], [0]);
         assert_eq!(out.live, store.scan_bytes());
     }
 
@@ -958,6 +1026,42 @@ mod tests {
         assert!(store.is_dead(victim));
         assert!((0..victim).all(|i| !store.is_dead(i)));
         store.check_cands();
+    }
+
+    #[test]
+    fn conditional_backward_search_uses_the_rarest_body_and_preserves_polarity() {
+        let mut store = Store::default();
+        let mut budget = Budget::default();
+        for i in 0..2048 {
+            assert!(store.add_parts_admitted(
+                vec![Lit::x(1), Lit::x(i + 10)],
+                vec![Lit::x(5000 + i)],
+                &mut budget,
+            ));
+        }
+        assert!(store.add_parts_admitted(vec![Lit::x(10)], vec![Lit::x(1)], &mut budget));
+        assert!(store.add_parts_admitted(
+            vec![Lit::x(1), Lit::x(10), Lit::x(3)],
+            vec![],
+            &mut budget
+        ));
+        let before = store.clone();
+        let (ok, seen) = anchor_probe::observe(true, || {
+            store.add_parts_admitted(vec![Lit::x(1), Lit::x(10)], vec![], &mut budget)
+        });
+        assert!(ok);
+        assert_eq!(seen.back, 3);
+        for (id, old) in before.clauses.iter().enumerate() {
+            let expected = old.c.body().contains(&Lit::x(1)) && old.c.body().contains(&Lit::x(10));
+            assert_eq!(store.is_dead(id), expected);
+        }
+        assert_eq!(store.scan_bytes(), budget.live);
+        eprintln!(
+            "conditional backward candidates {} -> {}, retained {} bytes",
+            before.clauses.len(),
+            seen.back,
+            budget.live
+        );
     }
 
     #[test]

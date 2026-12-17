@@ -1112,3 +1112,42 @@ fn recursive_witnesses_keep_chain_inverse_and_late_update_consequences() {
         });
     }
 }
+
+#[test]
+fn skewed_successors_require_one_witness_and_keep_each_owners_conjunction() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "
+        InverseObjectProperties(:r :inv)
+        SubObjectPropertyOf(:s :r)
+        SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:P :Q)) :Both)
+        SubClassOf(ObjectIntersectionOf(:Both :Marked) :Selected)
+        SubClassOf(:PQ :P) SubClassOf(:PQ :Q)
+        SubClassOf(:Positive ObjectSomeValuesFrom(:s :PQ))
+        SubClassOf(:Positive :Marked)
+        SubClassOf(:Other ObjectSomeValuesFrom(:s :PQ))
+        SubClassOf(:Split :Marked)
+        ClassAssertion(:Positive :alice) ClassAssertion(:Split :bob)",
+    );
+    for i in 0..256 {
+        let label = if i % 2 == 0 { "P" } else { "Q" };
+        writeln!(
+            body,
+            "SubClassOf(:F{i} :{label})
+            SubClassOf(:Split ObjectSomeValuesFrom(:r :F{i}))
+            SubClassOf(:Split ObjectSomeValuesFrom(:s :F{i}))"
+        )
+        .unwrap();
+    }
+    let input = doc(&body);
+    let (out, _) = same_answers("skew", &input, &Limits::default());
+    assert!(out.complete);
+    assert!(out.taxonomy.is_subclass(&ex("Positive"), &ex("Selected")));
+    assert!(out.taxonomy.is_subclass(&ex("Other"), &ex("Both")));
+    assert!(!out.taxonomy.is_subclass(&ex("Other"), &ex("Selected")));
+    assert!(!out.taxonomy.is_subclass(&ex("Split"), &ex("Both")));
+    eprintln!(
+        "skewed Horn closure: {} conclusions, peak {} bytes",
+        out.stats.conclusions, out.stats.peak_memory
+    );
+}

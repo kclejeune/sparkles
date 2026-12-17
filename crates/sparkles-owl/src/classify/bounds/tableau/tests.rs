@@ -3707,3 +3707,49 @@ fn worker_local_concept_pool_growth_admits_vec_and_hashmap_rehash() {
         kb.free(s);
     });
 }
+
+#[test]
+fn core_retry_keeps_only_the_same_unpruned_module_and_releases_it() {
+    let axioms = ontology(
+        "SubClassOf(:C0 ObjectUnionOf(:C1 :C2))
+        SubClassOf(:C1 :C3) SubClassOf(:C2 :C3) ClassAssertion(:C0 :i)",
+    );
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let pairs = [(nodes[0], vec![nodes[3]])];
+    let q = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    scratch(|s| {
+        let mut attempts = BatchAttempts::new(&module, s);
+        let mut work = 0;
+        assert!(
+            attempts
+                .settle(&q, &low, &closed, &[], &mut work, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(attempts.kb.is_some());
+        assert_eq!(s.meter.live(), attempts.held.bytes);
+        assert!(s.meter.live() > 0);
+        let mut work = BATCH_WORK;
+        let retried = attempts
+            .settle(&q, &low, &closed, &[], &mut work, false)
+            .unwrap()
+            .unwrap();
+        assert!(attempts.kb.is_none());
+        let mut work = BATCH_WORK;
+        let fresh = settle_batch(&module, &q, &low, &closed, &[], &mut work, s)
+            .unwrap()
+            .unwrap();
+        assert!(retried.complete && fresh.complete);
+        assert_eq!(retried.proved.as_slice(), fresh.proved.as_slice());
+        assert!(!retried.proved.as_slice().is_empty());
+        drop((fresh, retried, attempts));
+        assert_eq!(s.meter.live(), 0);
+    });
+}

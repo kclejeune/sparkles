@@ -2442,6 +2442,46 @@ impl CompIndex {
         tick: &mut impl FnMut(usize) -> Result<(), E>,
         polled_sort: bool,
     ) -> Result<(Self, Vec<bool>, Vec<bool>), E> {
+        // Errors can occur after any allocation, including during a sort
+        // or a projection walk. Release exactly the balance still held after
+        // the partial index and its scratch have gone out of scope.
+        let failure = std::cell::RefCell::new(overflow);
+        let fail = || (failure.borrow_mut())();
+        let mut balance = 0usize;
+        let result = Self::build_inner(
+            sup,
+            binary,
+            &mut |bytes, acquire| {
+                let next = if acquire {
+                    balance.checked_add(bytes)
+                } else {
+                    balance.checked_sub(bytes)
+                }
+                .ok_or_else(fail)?;
+                admit(bytes, acquire)?;
+                balance = next;
+                Ok(())
+            },
+            grow,
+            &mut || fail(),
+            tick,
+            polled_sort,
+        );
+        if result.is_err() && balance > 0 {
+            let _ = admit(balance, false);
+        }
+        result
+    }
+
+    fn build_inner<E>(
+        sup: &[Vec<Role>],
+        binary: &[(Role, Role, Role)],
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+        grow: &mut impl FnMut(usize) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+        polled_sort: bool,
+    ) -> Result<(Self, Vec<bool>, Vec<bool>), E> {
         let n = sup.len();
         let flag_bytes = checked_mul_usize(n, 2 * size_of::<bool>(), overflow)?;
         admit(flag_bytes, true)?;
@@ -10064,16 +10104,29 @@ fn select_chains<E>(
     tick: &mut impl FnMut(usize) -> Result<(), E>,
     polled_sort: bool,
 ) -> Result<Selection, E> {
-    // Pre-pass `told` to compute exact outer + inner bytes of cloned and mirrored chains
-    // before allocating.
+    // Without a seed no chain can be selected, including mirror images.
+    let told = if seeds.is_empty() { &[][..] } else { told };
+    let mirror = |ops: &[Role], t, tick: &mut dyn FnMut(usize) -> Result<(), E>| {
+        let Some(inverse) = roles.inv(t) else {
+            return Ok(None);
+        };
+        for &o in ops {
+            tick(1)?;
+            if roles.inv(o).is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(inverse))
+    };
+    // Admit the outer buffer and every chain copy before allocating either.
     let mut chain_count = 0usize;
     let mut chain_ops_bytes = 0usize;
     for (ops, t) in told {
-        tick(1 + ops.len())?;
+        tick(1)?;
         chain_count = checked_add_usize(chain_count, 1, overflow)?;
         let op_bytes = checked_mul_usize(ops.len(), size_of::<Role>(), overflow)?;
         chain_ops_bytes = checked_add_usize(chain_ops_bytes, op_bytes, overflow)?;
-        if roles.inv(*t).is_some() && ops.iter().all(|&o| roles.inv(o).is_some()) {
+        if mirror(ops, *t, tick)?.is_some() {
             chain_count = checked_add_usize(chain_count, 1, overflow)?;
             chain_ops_bytes = checked_add_usize(chain_ops_bytes, op_bytes, overflow)?;
         }
@@ -10089,29 +10142,48 @@ fn select_chains<E>(
     let mut picked_mask: Vec<u64> = Vec::new();
     let mut seed_mask: Vec<u64> = Vec::new();
     let mut masks_bytes = 0usize;
+    let mut index_bytes = 0usize;
     let mut need: Vec<Role> = Vec::new();
     let mut composed: Vec<Role> = Vec::new();
     let mut selected_binary: Vec<(Role, Role, Role)> = Vec::new();
     let mut sel_bin_bytes = 0usize;
 
     let phase_res = (|| -> Result<(), E> {
+        if told.is_empty() {
+            reserve_vec_with(&mut composed, seeds.len(), admit)?;
+            for &seed in seeds {
+                tick(1)?;
+                composed.push(seed);
+            }
+            return Ok(());
+        }
         for (ops, t) in told {
-            tick(1 + ops.len())?;
+            tick(1)?;
             let mut copy = Vec::with_capacity(ops.len());
-            copy.extend_from_slice(ops);
+            for chunk in ops.chunks(256) {
+                tick(chunk.len())?;
+                copy.extend_from_slice(chunk);
+            }
             chains.push((copy, *t));
-            if let Some(i) = roles.inv(*t)
-                && ops.iter().all(|&o| roles.inv(o).is_some())
-            {
+            if let Some(i) = mirror(ops, *t, tick)? {
                 let mut m = Vec::with_capacity(ops.len());
                 for &o in ops.iter().rev() {
+                    tick(1)?;
                     m.push(roles.inv(o).expect("checked invertible"));
                 }
                 chains.push((m, i));
             }
         }
-        super::dl_rules::sort_polled(&mut chains, tick)?;
-        chains.dedup();
+        super::dl_rules::sort_polled_by(&mut chains, |a, b| (a.1, &a.0) < (b.1, &b.0), tick)?;
+        let mut unique = 0;
+        for read in 0..chains.len() {
+            tick(1)?;
+            if unique == 0 || chains[unique - 1] != chains[read] {
+                chains.swap(unique, read);
+                unique += 1;
+            }
+        }
+        chains.truncate(unique);
 
         let mask_words = chains.len().div_ceil(64);
         let single_mask_bytes = checked_mul_usize(mask_words, size_of::<u64>(), overflow)?;
@@ -10123,68 +10195,127 @@ fn select_chains<E>(
         picked_mask = vec![0u64; mask_words];
         seed_mask = vec![0u64; mask_words];
 
-        let letter_closed = |chains: &[(Vec<Role>, Role)],
-                             s2: Role,
-                             tick: &mut dyn FnMut(usize) -> Result<(), E>|
-         -> Result<bool, E> {
-            for (ops, z) in chains {
-                tick(1)?;
-                if roles.sub(*z, s2) {
-                    for &o in ops {
-                        tick(1)?;
-                        if !roles.sub(o, s2) {
-                            return Ok(false);
-                        }
-                    }
+        // Index each distinct result once per superrole, even if a high
+        // fanout result has many chains. All chains for a result are adjacent.
+        // Keep the chain indices stable until the two masks have been read.
+        let n = roles.sup.len();
+        let mut count = 0;
+        for (k, (_, v)) in chains.iter().enumerate() {
+            tick(1)?;
+            if k == 0 || chains[k - 1].1 != *v {
+                let sup = &roles.sup[*v as usize];
+                count = checked_add_usize(count, sup.len(), overflow)?;
+                if sup.binary_search(v).is_err() {
+                    count = checked_add_usize(count, 1, overflow)?;
                 }
             }
-            Ok(true)
+        }
+        let posting_bytes = checked_mul_usize(count, size_of::<(Role, usize)>(), overflow)?;
+        let role_bytes =
+            checked_mul_usize(n, size_of::<usize>() + size_of::<Option<bool>>(), overflow)?;
+        let total = checked_add_usize(posting_bytes, role_bytes, overflow)?;
+        if total > 0 {
+            admit(total, true)?;
+            index_bytes = total;
+        }
+        let mut by_role = Vec::with_capacity(count);
+        for (k, (_, v)) in chains.iter().enumerate() {
+            tick(1)?;
+            if k == 0 || chains[k - 1].1 != *v {
+                let sup = &roles.sup[*v as usize];
+                for &r in sup {
+                    tick(1)?;
+                    by_role.push((r, k));
+                }
+                if sup.binary_search(v).is_err() {
+                    by_role.push((*v, k));
+                }
+            }
+        }
+        super::dl_rules::sort_polled(&mut by_role, tick)?;
+        let matching = |r: Role| {
+            let start = by_role.partition_point(|&(v, _)| v < r);
+            by_role[start..]
+                .iter()
+                .take_while(move |&&(v, _)| v == r)
+                .flat_map(|&(_, k)| {
+                    let result = chains[k].1;
+                    chains[k..]
+                        .iter()
+                        .take_while(move |(_, v)| *v == result)
+                        .enumerate()
+                        .map(move |(offset, chain)| (k + offset, chain))
+                })
         };
-
-        for &t in seeds {
+        let mut closed = vec![None; n];
+        let mut queued_at = vec![usize::MAX; n];
+        for (generation, &t) in seeds.iter().enumerate() {
             tick(1)?;
             need.clear();
             reserve_vec_with(&mut need, 1, admit)?;
             need.push(t);
-            seed_mask.fill(0);
+            queued_at[t as usize] = generation;
+            for word in &mut seed_mask {
+                tick(1)?;
+                *word = 0;
+            }
             let mut all_binary = true;
-            loop {
-                let mut grew = false;
-                for (k, (ops, v)) in chains.iter().enumerate() {
-                    tick(1 + need.len())?;
+            'closure: while let Some(role) = need.pop() {
+                tick(1)?;
+                for (k, (ops, v)) in matching(role) {
+                    tick(1)?;
                     let bit = 1u64 << (k & 63);
-                    if (seed_mask[k >> 6] & bit) != 0 || !need.iter().any(|&u| roles.sub(*v, u)) {
+                    if seed_mask[k >> 6] & bit != 0 {
                         continue;
                     }
                     let [s1, s2] = ops[..] else {
                         all_binary = false;
-                        break;
+                        break 'closure;
                     };
                     seed_mask[k >> 6] |= bit;
-                    grew = true;
-                    let direct = roles.sub(*v, s1) && letter_closed(&chains, s2, tick)?;
+                    let direct = if !roles.sub(*v, s1) {
+                        false
+                    } else if let Some(answer) = closed[s2 as usize] {
+                        answer
+                    } else {
+                        let mut answer = true;
+                        'check: for (_, (letters, _)) in matching(s2) {
+                            tick(1)?;
+                            for &letter in letters {
+                                tick(1)?;
+                                if !roles.sub(letter, s2) {
+                                    answer = false;
+                                    break 'check;
+                                }
+                            }
+                        }
+                        closed[s2 as usize] = Some(answer);
+                        answer
+                    };
                     for o in [Some(s1), (!direct).then_some(s2)].into_iter().flatten() {
-                        if !need.contains(&o) {
+                        if queued_at[o as usize] != generation {
                             reserve_vec_with(&mut need, 1, admit)?;
                             need.push(o);
+                            queued_at[o as usize] = generation;
                         }
                     }
-                }
-                if !all_binary || !grew {
-                    break;
                 }
             }
             if all_binary {
                 reserve_vec_with(&mut composed, 1, admit)?;
                 composed.push(t);
-                tick(mask_words)?;
                 for (dst, &src) in picked_mask.iter_mut().zip(&seed_mask) {
+                    tick(1)?;
                     *dst |= src;
                 }
             }
         }
 
-        let picked_count: usize = picked_mask.iter().map(|w| w.count_ones() as usize).sum();
+        let mut picked_count = 0;
+        for w in &picked_mask {
+            tick(1)?;
+            picked_count = checked_add_usize(picked_count, w.count_ones() as usize, overflow)?;
+        }
         let bin_bytes = checked_mul_usize(picked_count, size_of::<(Role, Role, Role)>(), overflow)?;
         if bin_bytes > 0 {
             admit(bin_bytes, true)?;
@@ -10207,6 +10338,7 @@ fn select_chains<E>(
 
     let temp_phase_bytes = chains_bytes
         .saturating_add(masks_bytes)
+        .saturating_add(index_bytes)
         .saturating_add(super::vec_bytes(&need));
     drop((chains, picked_mask, seed_mask, need));
     if temp_phase_bytes > 0 {
@@ -15130,6 +15262,9 @@ mod comp_factoring_tests {
             true,
         )
         .unwrap();
+        eprintln!(
+            "Horn chain selection: {total_ticks} charged steps, peak {peak} bytes, retained {live}"
+        );
         assert_eq!(sel.composed.len(), n_seeds);
         assert_eq!(sel.comp.rows().len(), n_chains * 2);
         let retained = sel
@@ -15151,7 +15286,7 @@ mod comp_factoring_tests {
         );
 
         // 2. Tight-budget refusal at every grant point returns Err("oom") and leaks 0 bytes.
-        for fail_at in 1..=grants.min(12) {
+        for fail_at in 1..=grants {
             let mut live = 0usize;
             let mut seen_grants = 0usize;
             let res = select_chains(
@@ -15186,7 +15321,7 @@ mod comp_factoring_tests {
         }
 
         // 3. Cancellation mid-select_chains returns Err("cancel") and releases all buffers.
-        for stop_at in [1, total_ticks / 4, total_ticks / 2] {
+        for stop_at in [1, total_ticks / 4, total_ticks / 2, total_ticks - 1] {
             let mut live = 0usize;
             let mut ticks = 0usize;
             let res = select_chains(

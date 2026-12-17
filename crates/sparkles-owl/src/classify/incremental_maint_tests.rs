@@ -2975,3 +2975,78 @@ fn coverage_build_and_patch_release_the_cache_on_stop_or_denial() {
         }
     }
 }
+
+#[test]
+fn shared_lookup_tracks_edits_equivalence_and_checked_restart() {
+    for threads in [1, 4] {
+        let limits = Limits {
+            el_only: true,
+            threads,
+            ..Default::default()
+        };
+        let mut held: Vec<_> = (0..512)
+            .map(|i| ax(AxiomKind::SubClassOf(ce(&format!("Leaf{i}")), ce("Root"))))
+            .collect();
+        held.push(ax(AxiomKind::ClassAssertion(ce("Leaf0"), ind("alice"))));
+        let mut kept = Classifier::of(&held);
+        let cold = kept.classify(&limits).unwrap();
+        let edge = ax(AxiomKind::SubClassOf(ce("Leaf0"), ce("Leaf1")));
+        let back = ax(AxiomKind::SubClassOf(ce("Leaf1"), ce("Leaf0")));
+        let mut snapshots = vec![cold.taxonomy];
+        for (step, (add, edit)) in [
+            (true, &edge),
+            (false, &edge),
+            (true, &edge),
+            (true, &back),
+            (false, &back),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = Instant::now();
+            if add {
+                add_one(&mut kept, &mut held, edit);
+            } else {
+                remove_one(&mut kept, &mut held, edit);
+            }
+            let current = kept.classify(&limits).unwrap();
+            let elapsed = start.elapsed();
+            let start = Instant::now();
+            let mut fresh = Classifier::of(&held);
+            let rebuilt = fresh.classify(&limits).unwrap();
+            let fresh_elapsed = start.elapsed();
+            assert_exact_classification(&current, &rebuilt, "historical reader");
+            let previous = snapshots.last().unwrap();
+            let shared = std::ptr::eq(previous.lookup_entries(), current.taxonomy.lookup_entries());
+            if step > 0 {
+                assert_eq!(shared, step < 3, "step {step}");
+            }
+            let restarted = Taxonomy::from_parts_checked(
+                current.taxonomy.nodes().to_vec(),
+                current.taxonomy.lookup_entries().to_vec(),
+                || Ok::<_, ()>(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(restarted, rebuilt.taxonomy);
+            let before = kept.realization();
+            for name in ["Leaf0", "Leaf1", "Root"] {
+                assert_eq!(kept.describe(&cls(name)), fresh.describe(&cls(name)));
+            }
+            assert_eq!(before, kept.realization());
+            assert_eq!(kept.realization(), fresh.realization());
+            eprintln!(
+                "edit threads={threads} step={step} kept={elapsed:?} fresh={fresh_elapsed:?} peak={} fresh_peak={} previous_snapshot={} lookup_shared={shared} lookup_bytes={}",
+                current.stats.peak_memory,
+                rebuilt.stats.peak_memory,
+                previous.estimated_bytes(),
+                size_of_val(previous.lookup_entries())
+            );
+            snapshots.push(current.taxonomy);
+        }
+        assert_eq!(snapshots[4].equivalents(&cls("Leaf0")).len(), 2);
+        assert_eq!(snapshots[5].equivalents(&cls("Leaf0")).len(), 1);
+        assert!(!snapshots[0].is_subclass(&cls("Leaf0"), &cls("Leaf1")));
+        assert!(snapshots[1].is_subclass(&cls("Leaf0"), &cls("Leaf1")));
+    }
+}

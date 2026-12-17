@@ -1676,9 +1676,16 @@ impl SimplexTableau {
                 return SimplexLoop::Stopped;
             }
             // Bland's rule: first column with strictly negative reduced cost.
-            let Some(enter) = (0..ncols).find(|&c| obj[c].is_neg()) else {
+            let mut enter = 0;
+            while enter < ncols && !obj[enter].is_neg() {
+                enter += 1;
+                if enter.is_multiple_of(32) && hooks.poll(32) {
+                    return SimplexLoop::Stopped;
+                }
+            }
+            if enter == ncols {
                 return SimplexLoop::Optimal;
-            };
+            }
             if *pivots_left == 0 {
                 return SimplexLoop::Budget;
             }
@@ -1687,6 +1694,11 @@ impl SimplexTableau {
             let mut best: Option<(usize, Rat)> = None;
             let mut best_heap = 0usize;
             for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(32) && hooks.poll((rows.len() - i).min(32)) {
+                    drop(best);
+                    hooks.release(best_heap);
+                    return SimplexLoop::Stopped;
+                }
                 if !row[enter].is_pos() {
                     continue;
                 }
@@ -1776,11 +1788,12 @@ impl SimplexTableau {
         Some(sol)
     }
 
-    /// Runs Phase II minimization of `sum_{(v, c) in objective} c * x_v` starting from a clone
-    /// of this feasible tableau (leaving `self` intact for repeated queries).
+    /// Read a sparse signed unit sum directly. The feasible basis stays
+    /// immutable until a negative reduced cost actually requires a pivot.
     fn minimize(
         &self,
-        objective: &[(usize, i64)],
+        vars: &[usize],
+        coefficient: i64,
         max_pivots: usize,
         hooks: &mut HookTracker<'_>,
     ) -> LpStatus {
@@ -1789,67 +1802,64 @@ impl SimplexTableau {
         }
         if self.rows.is_empty() {
             // Unconstrained non-negative variables: unbounded if any coeff < 0, else 0.
-            if objective.iter().any(|&(_, c)| c < 0) {
+            if coefficient < 0 && !vars.is_empty() {
                 return LpStatus::Unbounded;
             }
             return LpStatus::Optimal(Rat::ZERO);
         }
         let entry_mark = hooks.held();
-        let width = self.real_cols.saturating_add(1);
+        let Some(width) = self.real_cols.checked_add(1) else {
+            return LpStatus::Stopped;
+        };
         let obj_bytes = match width.checked_mul(size_of::<Rat>()) {
             Some(b) => b,
             None => return LpStatus::Stopped,
         };
-        let clone_bytes = self.heap_bytes().saturating_add(obj_bytes);
-        if !hooks.take(clone_bytes) {
+        if !hooks.take(obj_bytes) {
             return LpStatus::Stopped;
         }
-        let mut rows = self.rows.clone();
-        let mut basis = self.basis.clone();
         let mut obj = vec![Rat::ZERO; width];
-        let mut limb_bytes: usize = rows
-            .iter()
-            .flat_map(|r| r.iter())
-            .map(Rat::heap_bytes)
-            .sum();
-        for &(v, c) in objective {
+        let mut limb_bytes = 0usize;
+        for (i, &v) in vars.iter().enumerate() {
+            if i.is_multiple_of(32) && hooks.poll((vars.len() - i).min(32)) {
+                drop(obj);
+                hooks.release_to(entry_mark);
+                return LpStatus::Stopped;
+            }
             debug_assert!(v < self.nvars);
-            let addend = Rat::from_i128(i128::from(c));
+            let addend = Rat::from_i128(i128::from(coefficient));
             let op_scratch = obj[v].binop_scratch(&addend);
             if op_scratch > 0 && !hooks.take(op_scratch) {
                 drop(obj);
-                drop(rows);
-                drop(basis);
                 hooks.release_to(entry_mark);
                 return LpStatus::Stopped;
             }
             let next_val = &obj[v] + &addend;
             if !transfer_rat_cell(&mut obj[v], next_val, op_scratch, &mut limb_bytes, hooks) {
                 drop(obj);
-                drop(rows);
-                drop(basis);
                 hooks.release_to(entry_mark);
                 return LpStatus::Stopped;
             }
         }
         // Eliminate basic variables from the objective row.
-        for (i, &b) in basis.iter().enumerate() {
+        for (i, &b) in self.basis.iter().enumerate() {
+            if i.is_multiple_of(32) && hooks.poll((self.basis.len() - i).min(32)) {
+                drop(obj);
+                hooks.release_to(entry_mark);
+                return LpStatus::Stopped;
+            }
             if !obj[b].is_zero() {
                 let f_heap = obj[b].heap_bytes();
                 if f_heap > 0 && !hooks.take(f_heap) {
                     drop(obj);
-                    drop(rows);
-                    drop(basis);
                     hooks.release_to(entry_mark);
                     return LpStatus::Stopped;
                 }
                 let factor = obj[b].clone();
-                for (ci, (oc, rc)) in obj.iter_mut().zip(rows[i].iter()).enumerate() {
+                for (ci, (oc, rc)) in obj.iter_mut().zip(self.rows[i].iter()).enumerate() {
                     if ci.is_multiple_of(16) && hooks.poll(width.saturating_sub(ci).min(16)) {
                         drop(factor);
                         drop(obj);
-                        drop(rows);
-                        drop(basis);
                         hooks.release_to(entry_mark);
                         return LpStatus::Stopped;
                     }
@@ -1858,8 +1868,6 @@ impl SimplexTableau {
                         if !hooks.take(op_scratch) {
                             drop(factor);
                             drop(obj);
-                            drop(rows);
-                            drop(basis);
                             hooks.release_to(entry_mark);
                             return LpStatus::Stopped;
                         }
@@ -1869,8 +1877,6 @@ impl SimplexTableau {
                         if !transfer_rat_cell(oc, next_val, op_scratch, &mut limb_bytes, hooks) {
                             drop(factor);
                             drop(obj);
-                            drop(rows);
-                            drop(basis);
                             hooks.release_to(entry_mark);
                             return LpStatus::Stopped;
                         }
@@ -1887,16 +1893,20 @@ impl SimplexTableau {
             }
         }
 
-        let mut pivots_left = max_pivots;
-        let status = Self::simplex_loop(
-            &mut rows,
-            &mut basis,
-            &mut obj,
-            self.real_cols,
-            &mut pivots_left,
-            &mut limb_bytes,
-            hooks,
-        );
+        let status = (|| {
+            for chunk in obj[..self.real_cols].chunks(32) {
+                if hooks.poll(chunk.len()) {
+                    return SimplexLoop::Stopped;
+                }
+                if chunk.iter().any(Rat::is_neg) {
+                    if max_pivots == 0 {
+                        return SimplexLoop::Budget;
+                    }
+                    return self.pivot_objective(&mut obj, max_pivots, &mut limb_bytes, hooks);
+                }
+            }
+            SimplexLoop::Optimal
+        })();
         let (result, retained_val_bytes) = match status {
             SimplexLoop::Optimal => {
                 // Move out of `obj` before negating so no limb copy overlaps with `obj`,
@@ -1906,8 +1916,6 @@ impl SimplexTableau {
                 if matches!(moved.num, ExactInt::Small(i128::MIN)) && !hooks.take(16) {
                     drop(moved);
                     drop(obj);
-                    drop(rows);
-                    drop(basis);
                     hooks.release_to(entry_mark);
                     return LpStatus::Stopped;
                 }
@@ -1920,10 +1928,63 @@ impl SimplexTableau {
             SimplexLoop::Stopped => (LpStatus::Stopped, 0),
         };
         drop(obj);
-        drop(rows);
-        drop(basis);
         hooks.release_to(entry_mark.saturating_add(retained_val_bytes));
         result
+    }
+    /// Admit and copy the mutable fallback in bounded chunks. The caller
+    /// releases the entire workspace after these rows go out of scope.
+    fn pivot_objective(
+        &self,
+        obj: &mut [Rat],
+        mut pivots: usize,
+        limb_bytes: &mut usize,
+        hooks: &mut HookTracker<'_>,
+    ) -> SimplexLoop {
+        let Some(headers) = self
+            .rows
+            .len()
+            .checked_mul(size_of::<Vec<Rat>>() + size_of::<usize>())
+        else {
+            return SimplexLoop::Stopped;
+        };
+        if !hooks.take(headers) {
+            return SimplexLoop::Stopped;
+        }
+        let mut basis = Vec::with_capacity(self.rows.len());
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for (row, &basic) in self.rows.iter().zip(&self.basis) {
+            let Some(bytes) = row.len().checked_mul(size_of::<Rat>()) else {
+                return SimplexLoop::Stopped;
+            };
+            if !hooks.take(bytes) {
+                return SimplexLoop::Stopped;
+            }
+            let mut copy = Vec::with_capacity(row.len());
+            for chunk in row.chunks(32) {
+                if hooks.poll(chunk.len()) {
+                    return SimplexLoop::Stopped;
+                }
+                for cell in chunk {
+                    let bytes = cell.heap_bytes();
+                    if !hooks.take(bytes) {
+                        return SimplexLoop::Stopped;
+                    }
+                    *limb_bytes += bytes;
+                    copy.push(cell.clone());
+                }
+            }
+            rows.push(copy);
+            basis.push(basic);
+        }
+        Self::simplex_loop(
+            &mut rows,
+            &mut basis,
+            obj,
+            self.real_cols,
+            &mut pivots,
+            limb_bytes,
+            hooks,
+        )
     }
 }
 
@@ -2456,12 +2517,7 @@ fn lp_min_unit_sum(
         return LpMinResult::Val(0);
     }
     let mark = hooks.held();
-    let obj_bytes = vars.len().saturating_mul(size_of::<(usize, i64)>());
-    if !hooks.take(obj_bytes) {
-        return LpMinResult::Stopped;
-    }
-    let obj: Vec<(usize, i64)> = vars.iter().map(|&v| (v, 1)).collect();
-    let res = match tab.minimize(&obj, max_pivots, hooks) {
+    let res = match tab.minimize(vars, 1, max_pivots, hooks) {
         LpStatus::Optimal(value) => {
             let out = if value.is_neg() {
                 LpMinResult::Val(0)
@@ -2483,7 +2539,6 @@ fn lp_min_unit_sum(
         LpStatus::Budget | LpStatus::Infeasible => LpMinResult::Budget,
         LpStatus::Stopped => LpMinResult::Stopped,
     };
-    drop(obj);
     hooks.release_to(mark);
     res
 }
@@ -2499,12 +2554,7 @@ fn lp_max_unit_sum(
         return LpMaxResult::Finite(0);
     }
     let mark = hooks.held();
-    let obj_bytes = vars.len().saturating_mul(size_of::<(usize, i64)>());
-    if !hooks.take(obj_bytes) {
-        return LpMaxResult::Stopped;
-    }
-    let obj: Vec<(usize, i64)> = vars.iter().map(|&v| (v, -1)).collect();
-    let res = match tab.minimize(&obj, max_pivots, hooks) {
+    let res = match tab.minimize(vars, -1, max_pivots, hooks) {
         LpStatus::Optimal(value) => {
             let need_neg = if matches!(value.num, ExactInt::Small(i128::MIN)) {
                 16
@@ -2530,7 +2580,6 @@ fn lp_max_unit_sum(
         LpStatus::Budget | LpStatus::Infeasible => LpMaxResult::Budget,
         LpStatus::Stopped => LpMaxResult::Stopped,
     };
-    drop(obj);
     hooks.release_to(mark);
     res
 }
@@ -11862,6 +11911,99 @@ mod tests {
         let neg_half = Rat::new(ExactInt::Small(-1), ExactInt::Small(2));
         assert_eq!(neg_half.floor_int(), ExactInt::Small(-1));
         assert_eq!(neg_half.ceil_int(), ExactInt::Small(0));
+    }
+
+    #[test]
+    fn sparse_objectives_reuse_the_basis_and_meter_the_pivot_fallback() {
+        #[derive(Default)]
+        struct Ledger {
+            live: usize,
+            peak: usize,
+            work: usize,
+            cap: Option<usize>,
+            stop: Option<usize>,
+        }
+        impl SolveHooks for Ledger {
+            fn grow(&mut self, n: usize) -> bool {
+                if self.cap.is_some_and(|cap| self.live + n > cap) {
+                    return false;
+                }
+                self.live += n;
+                self.peak = self.peak.max(self.live);
+                true
+            }
+            fn release(&mut self, n: usize) {
+                self.live = self.live.checked_sub(n).unwrap();
+            }
+            fn poll_work(&mut self, n: usize) -> bool {
+                self.work += n;
+                self.stop.is_some_and(|limit| self.work >= limit)
+            }
+        }
+        // x_i + slack_i = i+1. The zero vector minimizes every positive sum.
+        // Maximizing a sum requires one pivot per distinct variable.
+        let n = 32;
+        let tab = SimplexTableau {
+            nvars: n,
+            real_cols: 2 * n,
+            basis: (n..2 * n).collect(),
+            rows: (0..n)
+                .map(|i| {
+                    let mut row = vec![Rat::ZERO; 2 * n + 1];
+                    row[i] = Rat::ONE;
+                    row[i + n] = Rat::ONE;
+                    row[2 * n] = Rat::from_i128((i + 1) as i128);
+                    row
+                })
+                .collect(),
+        };
+        let solve = |sign, pivots, ledger: &mut Ledger| {
+            let status = tab.minimize(&[0, 7, 7, 31], sign, pivots, &mut HookTracker::new(ledger));
+            assert_eq!(ledger.live, 0);
+            status
+        };
+        let mut sparse = Ledger::default();
+        assert_eq!(solve(1, 0, &mut sparse), LpStatus::Optimal(Rat::ZERO));
+        assert_eq!(
+            sparse.peak,
+            65 * size_of::<Rat>() + Rat::ONE.binop_scratch(&Rat::ONE)
+        );
+        assert_eq!(solve(-1, 2, &mut Ledger::default()), LpStatus::Budget);
+        let mut fallback = Ledger::default();
+        assert_eq!(
+            solve(-1, 3, &mut fallback),
+            LpStatus::Optimal(Rat::from_i128(-49))
+        );
+        assert_eq!(
+            solve(
+                -1,
+                3,
+                &mut Ledger {
+                    cap: Some(sparse.peak),
+                    ..Default::default()
+                }
+            ),
+            LpStatus::Stopped
+        );
+        assert_eq!(
+            solve(
+                -1,
+                3,
+                &mut Ledger {
+                    stop: Some(120),
+                    ..Default::default()
+                }
+            ),
+            LpStatus::Stopped
+        );
+        assert_eq!(
+            solve(1, 0, &mut Ledger::default()),
+            LpStatus::Optimal(Rat::ZERO)
+        );
+        eprintln!(
+            "objective scratch: no pivot {} bytes / {} work, pivot fallback {} bytes / {} work",
+            sparse.peak, sparse.work, fallback.peak, fallback.work
+        );
     }
 
     #[test]

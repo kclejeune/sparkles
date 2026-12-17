@@ -897,6 +897,20 @@ impl Saturation {
             return Some(split.realization());
         }
         let _ = self.index.as_ref()?;
+        // Reuse an already admitted description index without forcing its
+        // construction for a single realization. The streaming visitor still
+        // needs only one row of scratch. Ambiguous aliases and bottom contexts
+        // keep the context-based path and its per-name selection semantics.
+        if self.consistent
+            && self.interner.canon.is_none()
+            && !self.reduced
+            && self.type_copies.names.is_empty()
+            && self.query_cache.rev_state.load(Ordering::Acquire) == CACHE_BUILT
+            && let Some(entry) = self.query_cache.reverse.get()
+            && let Some(result) = self.indexed_realization(entry.get())
+        {
+            return Some(result);
+        }
         let keep_name = |s: &str| !self.reduced || !s.starts_with(super::dl_reduce::PREFIX);
         let mut pairs: Vec<(Ex, NamedIndividual)> = self
             .met_individual_pairs()
@@ -953,6 +967,49 @@ impl Saturation {
                 cs
             });
             types.push((ind, classes.clone()));
+        }
+        Some(Realization {
+            consistent: true,
+            types,
+        })
+    }
+
+    fn indexed_realization(&self, rev: &ReverseIndex) -> Option<Realization> {
+        if !rev.bottom_individuals.is_empty() || rev.all_individuals.is_empty() {
+            return None;
+        }
+        let closure = self.query_closure();
+        let mut types = Vec::with_capacity(rev.all_individuals.len());
+        for &r in &rev.all_individuals {
+            let ind = self.ind_ref_owned(r, &rev.alias_names);
+            if super::index::is_anonymous(&ind) {
+                return None;
+            }
+            let mut row = vec![Class::thing()];
+            for &e in &rev.visible_top {
+                if e != TOP {
+                    row.push(self.class_of(e)?);
+                }
+            }
+            types.push((ind, row));
+        }
+        for (id, offsets) in rev.inst_offsets.windows(2).enumerate() {
+            if offsets[0] == offsets[1] {
+                continue;
+            }
+            let ex = self.interner.get(&Node::Class(id as u32))?;
+            if closure.bottom.contains(&ex) || self.is_bottom(ex) {
+                continue;
+            }
+            for &idx in &rev.inst_data[offsets[0]..offsets[1]] {
+                types[idx as usize]
+                    .1
+                    .push(self.interner.classes[id].clone());
+            }
+        }
+        for (_, row) in &mut types {
+            row.sort();
+            row.dedup();
         }
         Some(Realization {
             consistent: true,
@@ -3047,6 +3104,7 @@ mod tests {
         assert_eq!(reverse_state(&sat), ReverseState::Unbuilt);
         assert!(!sat.query_cache.seen_describe.load(Ordering::Acquire));
 
+        let unindexed = sat.realization().unwrap();
         // First valid describe uses the low-cost unindexed path without building ReverseIndex.
         let first = sat.describe(&c("Top")).unwrap();
         assert_eq!(Some(first.clone()), describe_naive_oracle(&sat, &c("Top")));
@@ -3057,6 +3115,11 @@ mod tests {
         let second = sat.describe(&c("Mid")).unwrap();
         assert_eq!(Some(second), describe_naive_oracle(&sat, &c("Mid")));
         assert_eq!(reverse_state(&sat), ReverseState::Built);
+        assert_eq!(
+            sat.indexed_realization(sat.reverse_index().unwrap()),
+            Some(unindexed.clone())
+        );
+        assert_eq!(sat.realization(), Some(unindexed));
         let with_rev_bytes = sat.cached_description_bytes();
         assert!(
             with_rev_bytes > closure_only_bytes,

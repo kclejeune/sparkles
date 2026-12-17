@@ -10270,6 +10270,15 @@ fn classify_inner(
                     Ok(!settled[i])
                 })
             };
+            let apply = |indices: &[usize],
+                         settled: &mut [bool],
+                         complete,
+                         pairs,
+                         proofs: &settlement::Proofs<'_>| {
+                settlement::apply_evidence(
+                    &obls, indices, settled, complete, pairs, proofs, &low_rows, &s,
+                )
+            };
             let mut next_scan = 0usize;
             let mut no_parallel_obl: FxHashSet<usize> = FxHashSet::default();
             while !worklist.is_empty() {
@@ -10434,32 +10443,13 @@ fn classify_inner(
                                     &mut outputs,
                                     &s,
                                 )?;
-                                if res.complete {
-                                    total_settled += task.batch_idxs.len();
-                                    for &idx in task.batch_idxs.iter() {
-                                        s.scan_step()?;
-                                        obl_settled[idx] = true;
-                                    }
-                                    continue;
-                                }
-                                if !res.settled_class_pairs.is_empty() {
-                                    let mut settled_set = FxHashSet::default();
-                                    for pair in res.settled_class_pairs {
-                                        s.scan_step()?;
-                                        wave_buffers.insert_set(&mut settled_set, pair, &s)?;
-                                    }
-                                    for &idx in task.batch_idxs.iter() {
-                                        s.scan_step()?;
-                                        if !obl_settled[idx]
-                                            && let Obl::Sub(x, d) = obls[idx]
-                                            && (proofs.answers(x, d, &low_rows, &s)?
-                                                || settled_set.contains(&(x, d)))
-                                        {
-                                            obl_settled[idx] = true;
-                                            total_settled += 1;
-                                        }
-                                    }
-                                }
+                                total_settled += apply(
+                                    task.batch_idxs,
+                                    &mut obl_settled,
+                                    res.complete,
+                                    res.settled_class_pairs,
+                                    &proofs,
+                                )?;
                                 let before_len = task.batch_idxs.len();
                                 retain(&mut task.batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                                 if task.batch_idxs.is_empty() {
@@ -10546,87 +10536,83 @@ fn classify_inner(
                     s.scan_step()?;
                     next_scan += 1;
                 }
-                let scan_end = (next_scan + REUSE_WINDOW).min(obls.len());
-                for scan_idx in next_scan..scan_end {
+                let scan_end = next_scan.saturating_add(REUSE_WINDOW).min(obls.len());
+                let mut start = next_scan;
+                let mut remaining = REUSE_EXTRA_CAP;
+                while start < scan_end && remaining > 0 {
                     s.scan_step()?;
-                    if combined.len() - batch_idxs.len() >= REUSE_EXTRA_CAP {
-                        break;
-                    }
-                    if obl_settled[scan_idx] || batch_idxs.binary_search(&scan_idx).is_ok() {
-                        continue;
-                    }
-                    let preserved = match obls[scan_idx] {
-                        Obl::Top(d) => low_tax
+                    let group = obls[start].group_key(&low_rows);
+                    let end = start
+                        + obls[start..scan_end]
+                            .partition_point(|o| o.group_key(&low_rows) == group);
+                    let preserved = |d: u32| {
+                        low_tax
                             .node(d as usize)
                             .classes
                             .first()
-                            .is_some_and(|c| m.preserves(&loc, c.as_str())),
-                        Obl::Sub(x, d) => {
-                            !proofs.answers(x, d, &low_rows, &s)?
-                                && low_tax
-                                    .node(x as usize)
-                                    .classes
-                                    .first()
-                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
-                                && low_tax
-                                    .node(d as usize)
-                                    .classes
-                                    .first()
-                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
-                        }
-                        Obl::Ind(i, d) => {
-                            m.preserves(&loc, individuals[i].as_str())
-                                && low_tax
-                                    .node(d as usize)
-                                    .classes
-                                    .first()
-                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
-                        }
+                            .is_some_and(|c| m.preserves(&loc, c.as_str()))
                     };
-                    if preserved {
-                        scratch.push_vec(&mut combined, scan_idx, &s)?;
+                    if preserved(group.2) {
+                        for scan_idx in start..end {
+                            s.scan_step()?;
+                            if obl_settled[scan_idx] || batch_idxs.binary_search(&scan_idx).is_ok()
+                            {
+                                continue;
+                            }
+                            let eligible = match obls[scan_idx] {
+                                Obl::Top(_) => true,
+                                Obl::Sub(x, d) => {
+                                    preserved(x) && !proofs.answers(x, d, &low_rows, &s)?
+                                }
+                                Obl::Ind(i, _) => m.preserves(&loc, individuals[i].as_str()),
+                            };
+                            if eligible {
+                                scratch.push_vec(&mut combined, scan_idx, &s)?;
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                        }
                     }
+                    start = end;
                 }
 
-                let run_query_slice =
-                    |idxs: &[usize],
-                     module_axioms: &[&K],
-                     shared_work: &mut usize|
-                     -> Result<Option<tableau::BatchResult<'_>>, ScanStop> {
-                        if limits.dl_attempt_work.is_some() {
-                            return Ok(None);
-                        }
-                        let mut buffers = Held::new(&meter);
-                        let queries = Queries::group(&obls, idxs, &low_rows, &mut buffers, &s)?;
-                        let bq = queries.as_batch();
-                        let slice_cap = if idxs.len() > 1 {
-                            PER_BATCH_WORK
-                                .max(idxs.len().saturating_mul(250_000))
-                                .min(128_000_000)
-                        } else {
-                            PER_SINGLETON_WORK
-                        };
-                        let mut slice = (*shared_work).min(slice_cap);
-                        let before_slice = slice;
-                        let r = tableau::settle_batch(
-                            module_axioms,
-                            &bq,
-                            &low_tax,
-                            &low_rows,
-                            &individuals,
-                            &mut slice,
-                            &s,
-                        );
-                        *shared_work = (*shared_work).saturating_sub(before_slice - slice);
-                        match r {
-                            Ok(r) => Ok(r),
-                            Err(Error::Memory { .. }) => Ok(None),
-                            Err(e) => Err(e.into()),
-                        }
+                let mut attempts = tableau::BatchAttempts::new(&m.axioms, &s);
+                let mut run_query_slice = |idxs: &[usize],
+                                           retry: bool,
+                                           shared_work: &mut usize|
+                 -> Result<
+                    Option<tableau::BatchResult<'_>>,
+                    ScanStop,
+                > {
+                    if limits.dl_attempt_work.is_some() {
+                        return Ok(None);
+                    }
+                    let mut buffers = Held::new(&meter);
+                    let queries = Queries::group(&obls, idxs, &low_rows, &mut buffers, &s)?;
+                    let bq = queries.as_batch();
+                    let slice_cap = if idxs.len() > 1 {
+                        PER_BATCH_WORK
+                            .max(idxs.len().saturating_mul(250_000))
+                            .min(128_000_000)
+                    } else {
+                        PER_SINGLETON_WORK
                     };
+                    let mut slice = (*shared_work).min(slice_cap);
+                    let before_slice = slice;
+                    let r =
+                        attempts.settle(&bq, &low_tax, &low_rows, &individuals, &mut slice, retry);
+                    *shared_work = (*shared_work).saturating_sub(before_slice - slice);
+                    match r {
+                        Ok(r) => Ok(r),
+                        Err(Error::Memory { .. }) => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
+                };
 
                 let has_extra = combined.len() > batch_idxs.len();
-                let tab_res = match run_query_slice(&combined, &m.axioms, shared_work) {
+                let tab_res = match run_query_slice(&combined, has_extra, shared_work) {
                     Ok(r) => r,
                     Err(e) => {
                         m.free(&meter);
@@ -10641,34 +10627,13 @@ fn classify_inner(
                     }
                     proofs.record(res.proved.as_slice(), &low_tax, &s)?;
                     res.proved.transfer_batch(&mut proved_all, &s)?;
-                    if res.complete {
-                        total_settled += combined.len();
-                        for &idx in &combined {
-                            s.scan_step()?;
-                            obl_settled[idx] = true;
-                        }
-                        m.free(&meter);
-                        continue;
-                    }
-                    if !res.settled_class_pairs.is_empty() {
-                        let mut pairs = Held::new(&meter);
-                        let mut settled_set = FxHashSet::default();
-                        for pair in res.settled_class_pairs {
-                            s.scan_step()?;
-                            pairs.insert_set(&mut settled_set, pair, &s)?;
-                        }
-                        for &idx in &combined {
-                            s.scan_step()?;
-                            if !obl_settled[idx]
-                                && let Obl::Sub(x, d) = obls[idx]
-                                && (proofs.answers(x, d, &low_rows, &s)?
-                                    || settled_set.contains(&(x, d)))
-                            {
-                                obl_settled[idx] = true;
-                                total_settled += 1;
-                            }
-                        }
-                    }
+                    total_settled += apply(
+                        &combined,
+                        &mut obl_settled,
+                        res.complete,
+                        res.settled_class_pairs,
+                        &proofs,
+                    )?;
                     let before_len = batch_idxs.len();
                     retain(&mut batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                     if batch_idxs.is_empty() {
@@ -10688,7 +10653,7 @@ fn classify_inner(
                 drop(scratch);
                 if has_extra {
                     // Retry the core batch without opportunistically pulled obligations.
-                    let retry = match run_query_slice(batch_idxs, &m.axioms, shared_work) {
+                    let retry = match run_query_slice(batch_idxs, false, shared_work) {
                         Ok(r) => r,
                         Err(e) => {
                             m.free(&meter);
@@ -10703,34 +10668,13 @@ fn classify_inner(
                         }
                         proofs.record(res.proved.as_slice(), &low_tax, &s)?;
                         res.proved.transfer_batch(&mut proved_all, &s)?;
-                        if res.complete {
-                            total_settled += batch_idxs.len();
-                            for &idx in batch_idxs.iter() {
-                                s.scan_step()?;
-                                obl_settled[idx] = true;
-                            }
-                            m.free(&meter);
-                            continue;
-                        }
-                        if !res.settled_class_pairs.is_empty() {
-                            let mut pairs = Held::new(&meter);
-                            let mut settled_set = FxHashSet::default();
-                            for pair in res.settled_class_pairs {
-                                s.scan_step()?;
-                                pairs.insert_set(&mut settled_set, pair, &s)?;
-                            }
-                            for &idx in batch_idxs.iter() {
-                                s.scan_step()?;
-                                if !obl_settled[idx]
-                                    && let Obl::Sub(x, d) = obls[idx]
-                                    && (proofs.answers(x, d, &low_rows, &s)?
-                                        || settled_set.contains(&(x, d)))
-                                {
-                                    obl_settled[idx] = true;
-                                    total_settled += 1;
-                                }
-                            }
-                        }
+                        total_settled += apply(
+                            batch_idxs,
+                            &mut obl_settled,
+                            res.complete,
+                            res.settled_class_pairs,
+                            &proofs,
+                        )?;
                         let before_len = batch_idxs.len();
                         retain(&mut batch_idxs, &s, |idx| Ok(!obl_settled[idx]))?;
                         if batch_idxs.is_empty() {
