@@ -46,6 +46,8 @@ test('a CSV upload sends its base IRI, key column and mapping', async ({ page })
   // the default mapping with a base and a key
   await tables.getByRole('textbox', { name: /Base IRI/ }).fill('http://example.org/people/');
   await tables.getByRole('textbox', { name: /Key column/ }).fill('id');
+  await expect(tables).toContainText('http://example.org/people/7');
+  await expect(tables).toContainText('http://example.org/people/name');
   await expect(upload).toBeEnabled();
   const sent = page.waitForRequest((r) => r.url().includes('/scratch/upload'));
   await upload.click();

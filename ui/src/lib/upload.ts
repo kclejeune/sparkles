@@ -286,3 +286,53 @@ export function tableProblem(files: { name: string }[], o: TableOptions): string
   if (!o.mapping && !base) return 'The default mapping for CSV and TSV files needs a base IRI.';
   return null;
 }
+
+/** Preview one complete data record of a bounded UTF-8 sample. Never guess a truncated key. */
+export function mappedSample(
+  text: string,
+  separator: string,
+  base: string,
+  key: string,
+  complete = true,
+) {
+  const records: string[][] = [];
+  let row: string[] = [],
+    cell = '',
+    quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' && separator === ',') {
+      if (quoted && text[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else quoted = !quoted;
+    } else if (!quoted && c === separator) {
+      row.push(cell);
+      cell = '';
+    } else if (!quoted && (c === '\n' || c === '\r')) {
+      records.push([...row, cell]);
+      if (records.length === 2) break;
+      row = [];
+      cell = '';
+      if (c === '\r' && text[i + 1] === '\n') i++;
+    } else cell += c;
+  }
+  if (records.length === 1 && complete && !quoted) records.push([...row, cell]);
+  const [header, values] = records;
+  if (!values || values.length !== header.length || !base.trim()) return null;
+  const encode = (s: string) =>
+    encodeURIComponent(s).replace(
+      /[!'()*]/g,
+      (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase(),
+    );
+  const value = key.trim() ? values[header.indexOf(key.trim())] : null;
+  if (key.trim() && !value) return null;
+  const column =
+    header.find((h, i) => h && values[i] && h !== key.trim()) ??
+    header.find((h, i) => h && values[i]);
+  if (!column) return null;
+  return {
+    subject: base.trim() + (value ? encode(value) : 'row=2'),
+    predicate: base.trim() + encode(column),
+  };
+}

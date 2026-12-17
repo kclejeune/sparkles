@@ -120,8 +120,12 @@ describe('row citations', () => {
 
 describe('failure states', () => {
   it('says what went wrong in words', () => {
-    expect(askFailure('provider-unavailable')).toBe('The model provider is not responding.');
-    expect(askFailure('timeout')).toBe('The model provider is not responding.');
+    expect(askFailure('provider-unavailable')).toBe(
+      'The model provider is not responding. Retry later or open Query to run SPARQL.',
+    );
+    expect(askFailure('timeout')).toBe(
+      'The model provider is not responding. Retry later or open Query to run SPARQL.',
+    );
     expect(askFailure('budget-exceeded')).toBe(
       "This dataset's question budget for today is used up.",
     );

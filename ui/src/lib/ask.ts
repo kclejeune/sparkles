@@ -445,7 +445,7 @@ export function askFailure(code: string, message?: string, resetAt?: string): st
     case 'provider-rejected':
     case 'timeout':
     case 'deadline':
-      return 'The model provider is not responding.';
+      return 'The model provider is not responding. Retry later or open Query to run SPARQL.';
     case 'budget-exceeded': {
       const at = resetAt ? new Date(resetAt) : null;
       const when = at && !isNaN(at.getTime()) ? ` It resets at ${at.toLocaleString()}.` : '';
@@ -457,7 +457,10 @@ export function askFailure(code: string, message?: string, resetAt?: string): st
     case 'unanswerable':
       return 'The data does not seem to describe this.';
     case 'no-assistant':
-      return message ?? 'This dataset has no assistant.';
+      return (
+        (message ?? 'This dataset has no assistant.') +
+        ' Open Query or ask a dataset administrator to configure Ask.'
+      );
     case 'no-later-pair':
       return 'No stronger model is configured for this dataset.';
     case 'cancelled':

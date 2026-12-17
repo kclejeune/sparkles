@@ -66,7 +66,9 @@ describe('a running turn', () => {
     expect(t.id).toBe('a1');
     expect(t.mode).toBe('local');
     feed({ event: 'error', data: { code: 'timeout', message: 'late' } });
-    expect(t.failure).toBe('The model provider is not responding.');
+    expect(t.failure).toBe(
+      'The model provider is not responding. Retry later or open Query to run SPARQL.',
+    );
   });
 
   it('marks a failed check', () => {

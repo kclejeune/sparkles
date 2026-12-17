@@ -54,6 +54,10 @@ test('a create refusal keeps the draft and keyboard focus for retry', async ({ p
   await expect(dialog).toBeHidden();
   await expect(page.getByText('Created dataset recovery')).toBeVisible();
   await expect(page.getByRole('link', { name: 'recovery', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Import data into recovery' })).toHaveAttribute(
+    'href',
+    '/ui/datasets/recovery#upload',
+  );
   expect(bodies).toEqual([
     { dbName: 'recovery', dbType: 'mem', text: true },
     { dbName: 'recovery', dbType: 'mem' },
@@ -262,3 +266,14 @@ for (const status of [201, 400, 401]) {
     }
   });
 }
+
+test('a new dataset leads directly to its import controls', async ({ page }) => {
+  await page.goto('/ui/datasets');
+  const dialog = await openCreate(page);
+  const dataset = `import-next-${crypto.randomUUID()}`;
+  await dialog.getByRole('textbox', { name: 'Name' }).fill(dataset);
+  await dialog.getByRole('button', { name: 'Create dataset' }).click();
+  await page.getByRole('link', { name: `Import data into ${dataset}` }).click();
+  await expect(page.locator('#upload')).toBeFocused();
+  await expect(page.getByRole('textbox', { name: /Target graph/ }).first()).toBeVisible();
+});

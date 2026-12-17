@@ -13,6 +13,7 @@
   import Icon from '$components/Icon.svelte';
   import TaskList from '$components/TaskList.svelte';
 
+  let created = $state<{ name: string; who: typeof auth.who } | null>(null);
   let createOpen = $state(false);
   let deleteTarget = $state<string | null>(null);
   let refreshing = $state(false);
@@ -97,6 +98,13 @@
     </div>
   {/if}
 
+  {#if created && created.who === auth.who}
+    <p>
+      <a class="btn primary" href={resolve('/datasets/[name]', { name: created.name }) + '#upload'}
+        >Import data into {created.name}</a
+      >
+    </p>
+  {/if}
   {#if app.datasetsError}
     <div class="error-box"><strong>Could not load datasets.</strong> {app.datasetsError}</div>
   {/if}
@@ -199,7 +207,14 @@
   </section>
 </div>
 
-<DatasetDialogs bind:createOpen bind:deleteTarget oncreated={() => void app.refreshDatasets()} />
+<DatasetDialogs
+  bind:createOpen
+  bind:deleteTarget
+  oncreated={(name) => {
+    created = { name, who: auth.who };
+    void app.refreshDatasets();
+  }}
+/>
 
 <style>
   .name {

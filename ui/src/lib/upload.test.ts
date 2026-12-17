@@ -5,6 +5,7 @@ import {
   confirmedUpload,
   uploadRevision,
   mappingPart,
+  mappedSample,
   queueFiles,
   selectedForUpload,
   snapshotUpload,
@@ -330,4 +331,14 @@ describe('upload table options', () => {
     expect(tableProblem(csv, { mapping })).toBeNull();
     expect(tableProblem(csv, { mapping, key: 'id' })).toMatch(/only with the default mapping/);
   });
+});
+
+it('previews keyed CSV and numbered TSV without inventing truncated values', () => {
+  expect(mappedSample('id,full name\r\n"a,b",Bob\r\n', ',', 'urn:x:', 'id')).toEqual({
+    subject: 'urn:x:a%2Cb',
+    predicate: 'urn:x:full%20name',
+  });
+  expect(mappedSample('id\tname\n1\tAnn', '\t', 'urn:x:', '')?.subject).toBe('urn:x:row=2');
+  expect(mappedSample('id\n123', ',', 'urn:x:', 'id', false)).toBeNull();
+  expect(mappedSample('id\n123', ',', 'urn:x:', 'missing')).toBeNull();
 });

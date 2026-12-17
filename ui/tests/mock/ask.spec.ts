@@ -167,7 +167,7 @@ test('a follow-up carries the earlier turn, and New thread drops it', async ({ p
 test('failure states say what went wrong', async ({ page }) => {
   await openQuery(page, 'run');
   await ask(page, 'Ask the provider something');
-  await expect(tabAlert(page)).toContainText('The model provider is not responding.');
+  await expect(tabAlert(page)).toContainText('Retry later or open Query to run SPARQL.');
   await expect(drawer(page).getByRole('alert')).toContainText(
     'The model provider is not responding.',
   );

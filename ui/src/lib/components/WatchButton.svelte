@@ -73,6 +73,7 @@
       toasts.push(
         'success',
         scope === 'entity' ? 'Watching this entity' : 'Watching this entity and its subtree',
+        'Open Watches to see changes or stop watching.',
       );
       open = false;
     } catch (e) {

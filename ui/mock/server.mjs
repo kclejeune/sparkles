@@ -1840,7 +1840,7 @@ function tableToNTriples(text, sep, base, key) {
   const out = [];
   lines.forEach((line, i) => {
     const cells = splitRow(line, sep);
-    const subject = iri(key ? cells[header.indexOf(key)] : `row${i + 1}`);
+    const subject = key ? iri(cells[header.indexOf(key)]) : `<${base}row=${i + 2}>`;
     header.forEach((col, j) => {
       if (cells[j] !== undefined && cells[j] !== '')
         out.push(`${subject} ${iri(col)} ${lit(cells[j])} .`);

@@ -41,6 +41,7 @@ test('watches a subtree from the entity frame and lists the commits that change 
   await expect(dialog).toContainText('mailed to bob@example.org');
   await dialog.getByRole('button', { name: 'Watch', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await expect(page.getByText('Open Watches to see changes or stop watching.')).toBeVisible();
   const watching = page.getByRole('button', { name: 'Watching', exact: true });
   await expect(watching).toHaveAttribute('aria-pressed', 'true');
 

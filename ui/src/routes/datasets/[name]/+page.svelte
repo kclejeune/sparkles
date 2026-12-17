@@ -1,4 +1,12 @@
 <script lang="ts">
+  import TableSample from '$components/TableSample.svelte';
+  import { headUrl } from '$lib/skos';
+  function importTarget(el: HTMLElement) {
+    if (location.hash === '#upload') {
+      el.scrollIntoView();
+      el.focus({ preventScroll: true });
+    }
+  }
   import ValidationQueue from '$components/ValidationQueue.svelte';
   import { findingText } from '$lib/validation-queue';
   import ReportHistory from '$components/ReportHistory.svelte';
@@ -1067,7 +1075,7 @@ ex:PersonShape a sh:NodeShape ;
                   ? 'Dumps cover main. Open main to write one.'
                   : "Write a zstd-compressed N-Quads dump (.nq.zst) into the server's backup directory"}
               >
-                <Icon name="download" size={13} /> Dump
+                <Icon name="download" size={13} /> Server dump
               </button>
             {/if}
           </div>
@@ -1430,7 +1438,10 @@ ex:PersonShape a sh:NodeShape ;
             <span class="faint">by triple count</span>
           </div>
           {#if stats.predicates.length === 0}
-            <p class="empty">No triples yet. Upload some data to get started.</p>
+            <p class="empty">
+              No triples yet. {#if canUpload}<a href="#upload">Upload data</a>{:else}Ask a dataset
+                administrator for write access to import data.{/if}
+            </p>
           {:else}
             <table class="data bars">
               <thead>
@@ -1520,7 +1531,7 @@ ex:PersonShape a sh:NodeShape ;
             {@const uploading = draft.stage != null}
             {@const tableIssue = tableProblem(files, draft.tables)}
             {@const outcome = draft.outcome}
-            <section class="panel">
+            <section class="panel" id="upload" tabindex="-1" use:importTarget>
               <div class="panel-head"><h2>Upload data</h2></div>
               <div class="panel-body upload">
                 {#if previousUpload}
@@ -1688,7 +1699,17 @@ ex:PersonShape a sh:NodeShape ;
                         }}
                       />
                     </div>
-                    {#if tableIssue}<p class="faint warn">{tableIssue}</p>{/if}
+                    {#if tableIssue}<p class="faint warn">{tableIssue}</p>
+                    {:else}
+                      {#each files.filter((f) => tableKind(f.name)).slice(0, 1) as file}
+                        <TableSample
+                          {file}
+                          base={draft.base}
+                          key={draft.key}
+                          mapped={!!draft.mapping}
+                        />
+                      {/each}
+                    {/if}
                   </fieldset>
                 {/if}
                 <label class="field">
@@ -1918,7 +1939,7 @@ ex:PersonShape a sh:NodeShape ;
             <span class="faint">{stats.graphs.length}</span>
           </div>
           <table class="data">
-            <thead><tr><th>Graph</th><th class="num">Quads</th></tr></thead>
+            <thead><tr><th>Graph</th><th class="num">Quads</th><th>Download</th></tr></thead>
             <tbody>
               {#each stats.graphs as g (g.name ?? '')}
                 <tr>
@@ -1928,6 +1949,13 @@ ex:PersonShape a sh:NodeShape ;
                       >{/if}
                   </td>
                   <td class="num">{fmtInt(g.quads)}</td>
+                  <td
+                    ><a
+                      download
+                      href={headUrl(target, g.name)}
+                      aria-label={'Download ' + (g.name ?? 'default graph')}>Download graph</a
+                    ></td
+                  >
                 </tr>
               {/each}
             </tbody>
