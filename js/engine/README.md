@@ -38,7 +38,18 @@ try {
 
 SELECT and graph results expose an async iterator, `plan`, `timing`,
 `toArray()`, `toStream()` and `close()`. SELECT also exposes `variables`.
-A retained row remains valid after closing the result.
+A retained row remains valid after closing the result. Each row holds only
+its own term references. Decoding copies term text through a temporary UTF-16
+buffer so a single lexical value cannot keep the batch string alive.
+`row.detach()` resolves the terms into a plain `Bindings`.
+
+`Dataset.memory({ queryDefaults: { batchSize: 128, batchBytes: 65536 } })`
+sets limits for that handle. `Dataset.open` and catalogs accept the same
+[query defaults and DESCRIBE options](../common/README.md#share-a-query).
+The default is 1,024 rows and 1 MiB. The byte limit counts the binary header,
+dictionary, cells and UTF-8 text. A row larger than the limit travels alone.
+The iterator requests at most one batch ahead. Ordinary, prepared and stored
+queries share the execution policy.
 
 - With the default `execution: 'auto'`, an ordinary unbound SELECT reads rows in bounded batches. Initial bindings can cause eager execution.
 - Use `execution: 'streaming'` to request a cursor. A streamed result has no `size`, pins its snapshot and can fail during iteration. Read it to completion or release it with `break` or `await rows.close()`.
@@ -124,9 +135,14 @@ blank-node labels identify new nodes within each write. To refer to an
 existing blank node, reuse a term read from the dataset. Directional literals
 round-trip, as do triple terms in object position.
 
-`ds.has(quad)` checks one quad. `ds.hasAll(quads)` checks an iterable against
-one state and returns booleans in input order. An in-memory batch of up to
-256 quads runs on the calling thread. Larger batches and disk reads use the pool.
+`ds.has(quad)` checks one quad. `ds.hasAll(quads, { signal, timeout })` checks
+a synchronous or asynchronous iterable against one snapshot taken at the call.
+It returns booleans in input order. An in-memory batch of up to 256 quads runs
+on the calling thread. Larger batches and disk reads use the pool.
+Probes and bulk writes yield between batches. The input encoder bounds each
+request by row count and estimated bytes before term reuse. Each probe stream
+owns a separate term cache. Each cache retains up to 65,536 handles and 4,194,304
+UTF-16 code units.
 
 Use `ds.source()` for an RDF/JS Source with native pattern counts for Comunica.
 `ds.store()` adds `import`, `remove`, `removeMatches` and `deleteGraph`. Submit
@@ -139,6 +155,14 @@ ReadableStream or an async iterable of byte chunks. `loadFiles` loads several
 paths atomically. File extensions select syntax and compression. Supply
 `format` for streams. Supported formats include Jena's `trix`, `thrift`,
 `protobuf` and `rdf/json` alongside standard RDF syntaxes.
+
+A whole `Uint8Array` is copied before the first wait. With
+`await ds.load(bytes, { format: 'nt', transfer: true })`, the caller gives up
+the entire private buffer. All its views detach immediately, even if parsing
+later fails. Partial views, shared memory and nontransferable buffers cannot
+transfer. Large whole inputs cross in chunks and the native loader assembles
+them in memory to retain its bulk loading behavior. A stream keeps the input
+queue bounded and avoids the extra whole-document copy.
 
 `dump` returns a Web byte stream and `dumpToFile` writes to a path. If a
 dump fails after emitting bytes, the error reports partial output and
@@ -236,6 +260,12 @@ releases the claim. `catalog.backupFiles()` lists legacy catalog backup-file pat
 reading file contents.
 
 ## Platforms and development
+
+The concurrent streaming test consumes every term in eight concurrent SELECT
+loops and records event-loop delay and sampled process external memory in
+bytes. Set `SPARKLES_NODE_STREAM_MS=10000` for a ten-second sample with
+`mise run node:test`. The sample covers the test fixture and includes garbage
+collection. It does not measure the engine's full memory use.
 
 The package targets Node.js 22.12 or later on Linux with glibc or musl
 on x64 and arm64, macOS on x64 and arm64, and Windows on x64. Bun and Deno

@@ -48,7 +48,7 @@ as well as reads.
 ## Read and close results
 
 `query()` returns a bindings stream, a quad stream or `{ type: 'boolean', value }`.
-Use `select()`, `construct()` or `ask()` to check the expected kind.
+Use `select()`, `construct()`, `describe()` or `ask()` to check the expected kind.
 The client decodes SELECT JSON and N-Quads incrementally, including directional
 literals and RDF 1.2 triple terms. Pass `factory` to build terms with another
 RDF/JS factory.
@@ -63,11 +63,15 @@ up to 2,147,483,647 and the idle timeout must be positive.
 
 ## Query options
 
+`new SparklesClient(url, { queryDefaults: { timeout: 3000 } })` gives each
+query a three-second default. The datasets and branches of this client share
+the [same defaults and DESCRIBE options](../common/README.md#share-a-query).
+
 - Set `baseIri`, `prefixes`, `defaultGraph` and `namedGraphs` to control name resolution and graph selection.
 - On Sparkles, use `at` for a historical read and `noCache` to bypass the cache. The server also accepts `execution`, `describe` and `aggregateErrors`.
 - Queries and `explain()` inherit the current inference policy even at an older commit. Set `inference: { mode: 'demand', profile: 'owl-ql', maxDerived: 1000 }` to override those fields. Query mode `auto` selects how to answer patterns. Profile `auto` selects rules. Mode `off` reads only assertions. A profile or positive derived fact limit requires demand or auto. The legacy `includeInferred` option conflicts with an explicit mode.
 - Limit work with `maxRows`, `maxRowsProduced` and `maxMemoryBytes`. The remote memory limit must be a positive whole number of MiB expressed in bytes, such as `16 * 1024 * 1024`.
-- Remote queries reject `bindings`, `batchSize`, `batchBytes` and `unionDefaultGraph` with `UnsupportedError` before dispatch.
+- Remote queries reject `bindings`, `batchSize`, `batchBytes`, `unionDefaultGraph`, `noWait`, `allowMaterialization` and `onProgress` with `UnsupportedError` before dispatch. Plain endpoints also reject explicit execution modes.
 
 ## Preview a change
 
@@ -120,6 +124,12 @@ Use `books.graphs.get`, `put`, `post` or `delete` with a named or default graph.
 Omitting the graph selects the default graph. Supply the RDF body and
 `contentType` for PUT or POST. To guard a replacement, pass the ETag from a
 prior GET as `ifMatch` on PUT.
+
+On a named Sparkles dataset, `await books.settings.describe.set({ mode: 'scbd' })`
+sets the dataset policy. `await books.settings.aggregateErrors.get()` returns
+the current aggregate error policy. Both settings accept a timeout and abort
+signal. A branch handle or plain endpoint rejects these dataset-wide calls
+with `UnsupportedError`.
 
 Use the typed `client.api` handle to call `/$/` administration endpoints directly.
 

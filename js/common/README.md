@@ -22,6 +22,24 @@ The function resolves to `true` for the book in the embedded example.
 The caller opens the dataset or chooses the server and branch. Pass a handle
 with the right scope before calling the function.
 
+Both packages accept `queryDefaults` at construction. Each client copies the
+values, including nested options, and keeps the supplied RDF/JS factory by
+reference. An option on a query replaces the whole field for that call.
+Initial bindings and abort signals belong to individual calls.
+
+`dataset.describe('DESCRIBE <urn:book>', { describe: { labels: true } })`
+returns a quad stream. The embedded engine and a Sparkles server inherit
+omitted fields from the dataset. A request can select `cbd`, `scbd` or
+`outgoing`, set `labels` and `reifiers`, and lower the dataset's `maxDepth`
+or `maxTriples` limit. `QueryAdministration` describes the shared
+`explain()`, `settings.describe` and `settings.aggregateErrors` methods.
+Each setting has `get()`, `set(value)` and `reset()` methods that return
+the effective setting.
+
+Unsupported controls raise `UnsupportedError`. Malformed values raise
+`InvalidInputError`. A retained SELECT row remains readable after close.
+`row.detach()` resolves its bound terms and returns an independent `Bindings`.
+
 ## Keep integer precision
 
 Construct large integer literals from `bigint` and build directional RDF 1.2 language literals without losing lexical form or precision.
