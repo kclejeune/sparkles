@@ -264,10 +264,15 @@ pub(super) fn run(
     spec: &LateralSpec,
     l: &Table,
     vars: &[VarId],
+    cache: Option<&mut Option<Box<super::lateral_batch::Template>>>,
 ) -> Result<(Table, super::lateral_batch::LateralRunStats)> {
-    if let Some(res) = super::lateral_batch::run_lateral(ctx, spec, l, vars)? {
+    if let Some(res) = super::lateral_batch::run_lateral(ctx, spec, l, vars, cache)? {
         return Ok(res);
     }
+    let mut layout = super::checked_layout::Layout::unchecked(false);
+    layout.slots::<Option<usize>>(spec.keys.len())?;
+    layout.slots::<Id>(spec.keys.len())?;
+    let _scratch = ctx.charge(layout.bytes())?;
     let cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
     let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
     let mut order: Vec<Vec<Id>> = Vec::new();
@@ -275,15 +280,28 @@ pub(super) fn run(
         .extensions
         .as_ref()
         .is_some_and(|r| r.references(&spec.pattern));
+    let per_solution = calls_extensions
+        || !super::exists::pure_pattern(&spec.pattern)
+        || spec
+            .optional
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|e| !super::exists::pure(e));
+    let mut out = Table::new(vars.to_vec());
+    let mut solutions = 0;
     for i in 0..l.len() {
-        let mut key: Vec<Id> = cols
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        let key: Vec<Id> = cols
             .iter()
             .map(|c| c.map_or(Id::UNDEF, |c| l.cols[c][i]))
             .collect();
-        // Callback observations belong to each solution, including duplicate rows.
-        // The private suffix is not substituted into any SPARQL variable.
-        if calls_extensions {
-            key.push(Id(i as u64));
+        // A volatile call observes each solution, including duplicates. No
+        // grouping index is needed when every group is a singleton.
+        if per_solution {
+            solutions += run_group(ctx, spec, l, &key, &[i], vars, &mut out)?;
+            continue;
         }
         groups
             .entry(key)
@@ -293,17 +311,16 @@ pub(super) fn run(
             })
             .push(i);
     }
-    let mut out = Table::new(vars.to_vec());
-    let mut solutions = 0;
+    let count = if per_solution { l.len() } else { order.len() };
     for key in &order {
         solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
     }
     Ok((
         out,
         super::lateral_batch::LateralRunStats {
-            groups: order.len(),
+            groups: count,
             solutions,
-            plans: order.len(),
+            plans: count,
             batched: false,
         },
     ))

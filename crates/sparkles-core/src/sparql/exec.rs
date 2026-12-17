@@ -1236,6 +1236,7 @@ pub(super) fn caches(kind: &Kind) -> bool {
 
 /// The inputs of an operator, from a caller that produces each child's table itself.
 struct Inputs<'scope, 'ctx> {
+    template: Option<&'scope mut Option<Box<super::lateral_batch::Template>>>,
     read: &'scope mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
     /// Output rows already delivered by earlier batches of this operator.
     prior_rows: usize,
@@ -1261,11 +1262,25 @@ pub(super) fn execute_with_inputs<'ctx>(
     prior_rows: usize,
     read: &mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
+    execute_expansion(ctx, n, prior_rows, None, read)
+}
+
+pub(super) fn execute_expansion<'ctx>(
+    ctx: &'ctx Ctx,
+    n: &Node,
+    prior_rows: usize,
+    template: Option<&mut Option<Box<super::lateral_batch::Template>>>,
+    read: &mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
+) -> Result<(Materialized<'ctx>, PlanInfo)> {
     debug_assert!(reads_inputs(n));
     execute_node(
         ctx,
         n,
-        Some(Inputs { read, prior_rows }),
+        Some(Inputs {
+            read,
+            prior_rows,
+            template,
+        }),
         contains_algorithm(n),
         None,
         Header::Eager,
@@ -1504,6 +1519,7 @@ fn run_node<'ctx>(
     };
     let has_inputs = inputs.is_some();
     let prior_rows = inputs.as_ref().map_or(0, |i| i.prior_rows);
+    let template = inputs.as_mut().and_then(|i| i.template.take());
     let mut child = |i: usize, infos: &mut Vec<PlanInfo>| -> Result<Table> {
         let (mut t, info) = match inputs.as_mut() {
             Some(inputs) => (inputs.read)(i)?,
@@ -2299,7 +2315,7 @@ fn run_node<'ctx>(
         }
         Kind::Lateral(spec) => {
             let l = child(0, infos)?;
-            let (t, st) = super::lateral::run(ctx, spec, &l, &n.vars)?;
+            let (t, st) = super::lateral::run(ctx, spec, &l, &n.vars, template)?;
             note = Some(if st.batched {
                 format!(
                     "[{} groups evaluated, batched in {} plan{}]",
@@ -15220,13 +15236,20 @@ fn path_graph(
                 (None, Some(c)) => (c, false),
                 _ => return Err(Error::invalid("path bound variable missing")),
             };
-            let mut s: Vec<u64> = l.cols[col]
-                .iter()
-                .map(|x| x.0)
-                .filter(|x| *x != 0)
-                .collect();
-            s.sort_unstable();
-            s.dedup();
+            // The sorted seed buffer stays live during both SCC admission
+            // and the BFS fallback. Account for it before copying any IDs.
+            let mut s = super::charged::Charged::<Vec<u64>, _>::empty(ctx.charge(0)?)?;
+            s.reserve(l.len())?;
+            for part in l.cols[col].chunks(1024) {
+                ctx.check()?;
+                for &id in part {
+                    if !id.is_undef() {
+                        s.push(id.0)?;
+                    }
+                }
+            }
+            s.sort_dedup();
+            ctx.check()?;
             if super::path_tc::try_eval_var_var(
                 ctx,
                 spec,
@@ -15241,7 +15264,7 @@ fn path_graph(
             #[cfg(test)]
             VAR_VAR_BFS_FALLBACKS.with(|n| n.set(n.get() + 1));
             let out_charge = ctx.charge(super::path_tc::table_cap_bytes(out))?;
-            for x in s {
+            for &x in s.iter() {
                 // variable–variable paths range over graph nodes only: a zero-length
                 // match needs the start term to occur in the graph
                 let in_graph = spec.min > 0 || g.is_node(x)?;

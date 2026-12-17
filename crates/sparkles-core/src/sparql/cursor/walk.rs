@@ -52,6 +52,7 @@ pub(super) fn order(node: &Node) -> Vec<VarId> {
 
 pub(super) struct Walk {
     walk: exec::PathWalk,
+    seeded: Option<super::seeded::Seeds>,
     pending: PendingBuffer,
     finished: bool,
     starts: Option<OwnedCharge>,
@@ -66,6 +67,7 @@ impl Walk {
             unreachable!("a walk is a path")
         };
         Ok(Self {
+            seeded: super::seeded::Seeds::constant(spec),
             walk: exec::PathWalk::new(ctx, spec, &node.vars)?,
             pending: PendingBuffer::default(),
             finished: false,
@@ -87,6 +89,11 @@ impl Walk {
         vars: &[VarId],
         cap: usize,
     ) -> Result<Option<Buffer>> {
+        if let Some(seeds) = &mut self.seeded {
+            let batch = seeds.next(ctx, &self.spec, vars, cap)?;
+            self.finished = batch.is_none();
+            return Ok(batch);
+        }
         if let [child] = children
             && self.edges.is_none()
         {

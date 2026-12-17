@@ -29,7 +29,7 @@ const MAX_TC_WORK_BYTES: u64 = 128 << 20;
 
 /// Minimum bound start-node count before building a full-predicate SCC + bitset DP.
 /// Below this count, per-node BFS touches far fewer index rows.
-const BOUND_TC_MIN_STARTS: usize = 32;
+pub(super) const BOUND_TC_MIN_STARTS: usize = 32;
 
 /// Target bitset stripe memory (16 MiB) for L3 cache residency.
 const TARGET_STRIPE_BYTES: u64 = 16 << 20;
@@ -39,6 +39,11 @@ const MAX_STRIPES: usize = 256;
 
 /// Cancellation poll stride in inner loops (rows, edges, or bitset words).
 const CHECK_STRIDE: usize = 4_096;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 use super::ctx::is_memory_refusal as is_memory_budget_error;
 
@@ -525,6 +530,8 @@ fn try_eval_var_var_with_stripe_cap(
             },
         );
         scan_res?;
+        #[cfg(test)]
+        SCANNED.with(|n| n.set(n.get() + scanned));
         if aborted_budget {
             return Ok(false);
         }

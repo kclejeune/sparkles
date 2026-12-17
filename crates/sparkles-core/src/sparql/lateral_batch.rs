@@ -167,10 +167,12 @@ fn path_zero_length(p: &PropertyPathExpression) -> bool {
     }
 }
 
-fn expr_has_exists(e: &Expression) -> bool {
+fn requires_substitution(e: &Expression) -> bool {
     use Expression as E;
     match e {
-        E::Exists(_) => true,
+        // NOW is stable within a query, but keep time-dependent expressions out
+        // of reusable templates along with nested substitutions.
+        E::Exists(_) | E::FunctionCall(spargebra::algebra::Function::Now, _) => true,
         E::NamedNode(_) | E::Literal(_) | E::Variable(_) | E::Bound(_) => false,
         E::Or(a, b)
         | E::And(a, b)
@@ -183,11 +185,13 @@ fn expr_has_exists(e: &Expression) -> bool {
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expr_has_exists(a) || expr_has_exists(b),
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr_has_exists(a),
-        E::In(a, l) => expr_has_exists(a) || l.iter().any(expr_has_exists),
-        E::If(a, b, c) => expr_has_exists(a) || expr_has_exists(b) || expr_has_exists(c),
-        E::FunctionCall(_, l) | E::Coalesce(l) => l.iter().any(expr_has_exists),
+        | E::Divide(a, b) => requires_substitution(a) || requires_substitution(b),
+        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => requires_substitution(a),
+        E::In(a, l) => requires_substitution(a) || l.iter().any(requires_substitution),
+        E::If(a, b, c) => {
+            requires_substitution(a) || requires_substitution(b) || requires_substitution(c)
+        }
+        E::FunctionCall(_, l) | E::Coalesce(l) => l.iter().any(requires_substitution),
     }
 }
 
@@ -228,7 +232,7 @@ fn simple_graph_inner(ctx: &Ctx, inner: &GraphPattern, gv_name: &str) -> bool {
             }
             GraphPattern::Join { left, right } => plain(ctx, left) && plain(ctx, right),
             GraphPattern::Filter { inner, expr } => {
-                plain(ctx, inner) && super::exists::pure(expr) && !expr_has_exists(expr)
+                plain(ctx, inner) && super::exists::pure(expr) && !requires_substitution(expr)
             }
             _ => false,
         }
@@ -312,7 +316,7 @@ fn check_body(
             }
         }
         GP::Filter { expr, inner } => {
-            if !super::exists::pure(expr) || expr_has_exists(expr) {
+            if !super::exists::pure(expr) || requires_substitution(expr) {
                 return REJECT;
             }
             check_body(
@@ -328,7 +332,7 @@ fn check_body(
             variable,
             expression,
         } => {
-            if !super::exists::pure(expression) || expr_has_exists(expression) {
+            if !super::exists::pure(expression) || requires_substitution(expression) {
                 return REJECT;
             }
             let v = ctx.var(variable.as_str());
@@ -352,7 +356,7 @@ fn check_body(
                 return REJECT;
             }
             if let Some(e) = expression
-                && (!super::exists::pure(e) || expr_has_exists(e))
+                && (!super::exists::pure(e) || requires_substitution(e))
             {
                 return REJECT;
             }
@@ -495,7 +499,7 @@ fn analyze_lateral<'a>(ctx: &Ctx, spec: &'a LateralSpec) -> Option<LateralShape<
             let e = match oe {
                 OrderExpression::Asc(e) | OrderExpression::Desc(e) => e,
             };
-            if !super::exists::pure(e) || expr_has_exists(e) {
+            if !super::exists::pure(e) || requires_substitution(e) {
                 return None;
             }
         }
@@ -580,52 +584,62 @@ impl KeyMap {
     fn build(
         ctx: &Ctx,
         key_vars: &[VarId],
-        keys: &[Vec<Id>],
+        n: usize,
+        key: impl Fn(usize, usize) -> Id,
         charge: &Charge<'_>,
     ) -> Result<(Self, Arc<Table>)> {
-        let n = keys.len();
         let width = key_vars.len();
-        let table_bytes = super::ctx::table_bytes(n, width).saturating_add(128);
-        let map_entry_bytes = if width == 1 {
-            32u64
+        let cells = n
+            .checked_mul(width)
+            .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        layout.slots::<Table>(1)?;
+        layout.add(2 * size_of::<usize>())?;
+        layout.slots::<Vec<Id>>(width)?;
+        layout.slots::<VarId>(width + 1)?;
+        layout.slots::<Id>(cells)?;
+        if width == 1 {
+            layout.map::<Id, usize>(n)?;
         } else {
-            (width as u64).saturating_mul(8).saturating_add(80)
-        };
-        let map_bytes = (n as u64)
-            .saturating_mul(map_entry_bytes)
-            .saturating_add(128);
-        charge.add(table_bytes.saturating_add(map_bytes))?;
-
+            layout.map::<Box<[Id]>, usize>(n)?;
+            layout.slots::<Id>(cells)?;
+        }
+        charge.add(layout.bytes())?;
         let mut table = Table::new(key_vars.to_vec());
         for col in &mut table.cols {
-            col.reserve_exact(n);
+            col.try_reserve_exact(n)
+                .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
         }
+        // Read group keys directly. No allocation of an intermediate Vec<Vec<Id>>
+        // and no second copy when the map owns a composite key.
         let map = if width == 1 {
             let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
-            for (local_idx, k) in keys.iter().enumerate() {
-                if local_idx.is_multiple_of(4096) {
+            for i in 0..n {
+                if i.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                let id = k[0];
+                let id = key(i, 0);
                 table.cols[0].push(id);
-                m.insert(id, local_idx);
+                m.insert(id, i);
             }
-            table.len = n;
             KeyMap::One(m)
         } else {
             let mut m = FxHashMap::with_capacity_and_hasher(n, Default::default());
-            for (local_idx, k) in keys.iter().enumerate() {
-                if local_idx.is_multiple_of(4096) {
+            for i in 0..n {
+                if i.is_multiple_of(64) {
                     ctx.check()?;
                 }
-                for (c, &id) in k.iter().enumerate() {
-                    table.cols[c].push(id);
+                let mut ids = Vec::with_capacity(width);
+                for (c, column) in table.cols.iter_mut().enumerate() {
+                    let id = key(i, c);
+                    column.push(id);
+                    ids.push(id);
                 }
-                m.insert(k.clone().into_boxed_slice(), local_idx);
+                m.insert(ids.into_boxed_slice(), i);
             }
-            table.len = n;
             KeyMap::Many(m)
         };
+        table.len = n;
 
         // Sorting a single-column input table allows the planner to exploit merge/index
         // join orders while `KeyMap` still maps each key back to its exact `local_idx`.
@@ -963,6 +977,44 @@ fn apply_slice_in_place(bucket: &mut Vec<usize>, offset: usize, limit: Option<us
 
 // -------------------------------------------------------- Batched LATERAL kernel ------
 
+/// A single cursor operator owns at most one detached plan, keyed by the
+/// visible binding mask. Its immutable spec fixes the pattern, graph and scope.
+/// The guard removes the previous input even on early return or execution error.
+pub(super) struct Template {
+    mask: u64,
+    node: Node,
+    _held: super::ctx::OwnedCharge,
+}
+
+impl Template {
+    fn retain(ctx: &Ctx, mask: u64, node: Node) -> Result<Option<Box<Self>>> {
+        let Some(shared) = ctx.shared() else {
+            return Ok(None);
+        };
+        let mut layout = super::checked_layout::Layout::unchecked(true);
+        layout.slots::<Self>(1)?;
+        layout.node(&node)?;
+        // SharedValues does not own its input. Include the detached empty table.
+        layout.slots::<Table>(1)?;
+        layout.slots::<Vec<Id>>(mask.count_ones() as usize)?;
+        layout.slots::<VarId>(mask.count_ones() as usize)?;
+        layout.add(2 * size_of::<usize>())?;
+        let bytes = layout.bytes();
+        if bytes > (ctx.memory_room() / 8).min(1 << 20) {
+            return Ok(None);
+        }
+        Ok(
+            super::ctx::OwnedCharge::try_new_optional(&shared, bytes).map(|held| {
+                Box::new(Self {
+                    mask,
+                    node,
+                    _held: held,
+                })
+            }),
+        )
+    }
+}
+
 /// Attempt batched execution for a `LateralSpec`.
 ///
 /// Returns `Ok(Some((table, stats)))` when handled by the batched kernel, or `Ok(None)`
@@ -972,6 +1024,7 @@ pub(super) fn run_lateral(
     spec: &LateralSpec,
     l: &Table,
     vars: &[VarId],
+    mut cache: Option<&mut Option<Box<Template>>>,
 ) -> Result<Option<(Table, LateralRunStats)>> {
     if l.is_empty() {
         return Ok(Some((
@@ -1076,8 +1129,10 @@ pub(super) fn run_lateral(
         )));
     }
 
-    // With at most one distinct outer group, per-key already compiles only one plan.
-    if total_groups <= 1 {
+    // A cursor may deliver just one key per pull. Its next pull can reuse
+    // this template, whereas a singleton eager input has no later consumer.
+    let minimum = if cache.is_some() { 1 } else { 2 };
+    if total_groups < minimum {
         return Ok(None);
     }
 
@@ -1085,6 +1140,9 @@ pub(super) fn run_lateral(
     let mut bucket_order: Vec<(u64, bool)> = Vec::new();
     let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
     for (gid, entry) in groups.iter().enumerate() {
+        if gid.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         let tag = (entry.active_mask, entry.has_special);
         buckets
             .entry(tag)
@@ -1095,10 +1153,10 @@ pub(super) fn run_lateral(
             .push(gid);
     }
 
-    // Require at least one bucket that genuinely benefits from batching (>= 2 plain groups).
-    let has_batchable = bucket_order
-        .iter()
-        .any(|&(mask, special)| !special && mask != 0 && buckets[&(mask, special)].len() >= 2);
+    // Only ordinary, bound keys may share a template.
+    let has_batchable = bucket_order.iter().any(|&(mask, special)| {
+        !special && mask != 0 && buckets[&(mask, special)].len() >= minimum
+    });
     if !has_batchable {
         return Ok(None);
     }
@@ -1110,7 +1168,7 @@ pub(super) fn run_lateral(
 
     for tag @ (mask, has_special) in bucket_order {
         let bucket = &buckets[&tag];
-        let can_batch = !has_special && mask != 0 && bucket.len() >= 2;
+        let can_batch = !has_special && mask != 0 && bucket.len() >= minimum;
         if !can_batch {
             for &gid in bucket {
                 let entry = &groups[gid];
@@ -1141,6 +1199,7 @@ pub(super) fn run_lateral(
         // If `spec.graph` is `ActiveGraph::Var(gv)` and `gv` is unbound in this mask,
         // `g_body` stays `ActiveGraph::Var(gv)` (same as per-key). If `gv` is bound in
         // `mask_vars`, `g_body` ALSO stays `ActiveGraph::Var(gv)` and joins with `K`.
+        let _template_leases = LeaseGuard(ctx, ctx.plan_lease_count());
         let mut planner = Planner::new(ctx);
         planner.subst.extend(spec.outer.iter().copied());
         planner.scoped.extend(spec.outer_scoped.iter().copied());
@@ -1183,6 +1242,10 @@ pub(super) fn run_lateral(
         // executing typical workloads (e.g. 500 keys) in a single chunk and single plan.
         let chunk_size = choose_lateral_chunk_size(ctx, bucket.len(), mask_vars.len(), shape.slice);
         let empty_key_table = Arc::new(Table::empty(mask_vars.clone()));
+        let mut cached = cache
+            .as_deref_mut()
+            .and_then(Option::take)
+            .filter(|t| t.mask == mask);
         let mut compiled_node: Option<Node> = None;
 
         for chunk_gids in bucket.chunks(chunk_size) {
@@ -1190,19 +1253,19 @@ pub(super) fn run_lateral(
             let mut row_budget_fallback = false;
             'chunk: {
                 let chunk_charge = ctx.charge(0)?;
-                let chunk_keys: Vec<Vec<Id>> = chunk_gids
-                    .iter()
-                    .map(|&gid| {
-                        mask_spec_indices
-                            .iter()
-                            .map(|&si| groups[gid].full_key[si])
-                            .collect()
-                    })
-                    .collect();
-                let (key_map, key_table) =
-                    KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge)?;
+                let (key_map, key_table) = KeyMap::build(
+                    ctx,
+                    &mask_vars,
+                    chunk_gids.len(),
+                    |i, c| groups[chunk_gids[i]].full_key[mask_spec_indices[c]],
+                    &chunk_charge,
+                )?;
 
-                let node = match &mut compiled_node {
+                let node = match cached
+                    .as_mut()
+                    .map(|t| &mut t.node)
+                    .or(compiled_node.as_mut())
+                {
                     Some(existing) => {
                         existing.replace_input_table(Arc::clone(&key_table));
                         existing
@@ -1400,6 +1463,12 @@ pub(super) fn run_lateral(
                     total_plans += 1;
                 }
             }
+        }
+        if let Some(slot) = cache.as_deref_mut() {
+            *slot = match compiled_node {
+                Some(node) => Template::retain(ctx, mask, node)?,
+                None => cached,
+            };
         }
     }
 
@@ -1736,6 +1805,9 @@ fn eval_exists_batch<'a>(
     let mut bucket_order: Vec<(u64, bool)> = Vec::new();
     let mut buckets: FxHashMap<(u64, bool), Vec<usize>> = FxHashMap::default();
     for (gid, g) in groups.iter().enumerate() {
+        if gid.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         let tag = (g.mask, g.has_special);
         buckets
             .entry(tag)
@@ -1786,6 +1858,7 @@ fn eval_exists_batch<'a>(
             }
         }
 
+        let _template_leases = LeaseGuard(ctx, ctx.plan_lease_count());
         let mut planner = Planner::for_exists(ctx, spec);
         for &(bv, bid) in &spec.bound {
             planner.subst.insert(bv, bid);
@@ -1809,21 +1882,17 @@ fn eval_exists_batch<'a>(
                 Err(Error::BudgetExceeded(_)) => return Ok(None),
                 Err(err) => return Err(err),
             };
-            let chunk_keys: Vec<Vec<Id>> = chunk_gids
-                .iter()
-                .map(|&gid| {
-                    mask_indices
-                        .iter()
-                        .map(|&idx| groups[gid].key[idx])
-                        .collect()
-                })
-                .collect();
-            let (key_map, key_table) =
-                match KeyMap::build(ctx, &mask_vars, &chunk_keys, &chunk_charge) {
-                    Ok(v) => v,
-                    Err(Error::BudgetExceeded(_)) => return Ok(None),
-                    Err(err) => return Err(err),
-                };
+            let (key_map, key_table) = match KeyMap::build(
+                ctx,
+                &mask_vars,
+                chunk_gids.len(),
+                |i, c| groups[chunk_gids[i]].key[mask_indices[c]],
+                &chunk_charge,
+            ) {
+                Ok(v) => v,
+                Err(Error::BudgetExceeded(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
 
             let node = match &mut compiled_node {
                 Some(existing) => {
@@ -1902,7 +1971,10 @@ fn eval_exists_batch<'a>(
 
             for (local_g, &gid) in chunk_gids.iter().enumerate() {
                 let pass = found_local[local_g] != negated;
-                for &row_idx in &groups[gid].rows {
+                for (i, &row_idx) in groups[gid].rows.iter().enumerate() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
                     answers[row_idx] = Some(pass);
                 }
             }

@@ -5,6 +5,7 @@ use super::*;
 use crate::io::{RdfFormat, Source};
 use crate::sparql::extensions::{ExtensionRegistry, ScalarContext, ScalarDescriptor};
 use crate::sparql::pool::QueryPool;
+use crate::sparql::{CursorOptions, QueryExecution, query_cursor};
 use crate::sparql::{Optimizations, PlanInfo, QueryOptions, QueryResult, query};
 use crate::store::{Store, StoreOptions};
 use oxrdf::Term;
@@ -1019,4 +1020,81 @@ fn lateral_high_fanout_group_honors_cancellation() {
         0,
         "all QueryPool charges must be released cleanly on mid-expansion cancellation"
     );
+}
+
+#[test]
+fn cursor_reuses_one_template_across_skewed_pulls() {
+    let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!("ex:k{i} a ex:Group . ex:k{i} ex:v {i} .\n"));
+    }
+    for i in 1..=256 {
+        ttl.push_str(&format!("ex:k0 ex:v {i} .\n"));
+    }
+    let store = store_ttl(&ttl);
+    let q = "SELECT ?k ?v { ?k a ex:Group . LATERAL { SELECT ?k ?v { ?k ex:v ?v } ORDER BY DESC(?v) LIMIT 1 } }";
+    let (reference, plans, _, _, _) = run_with_mode(store.snapshot(), q, &opts_default(), true);
+    for batch_rows in [1, 8] {
+        reset_counters();
+        let opts = CursorOptions {
+            batch_rows,
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut cur) = query_cursor(
+            store.snapshot(),
+            &format!("{PREFIXES}{q}"),
+            &opts_default(),
+            &opts,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let mut rows = Vec::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                rows.push(
+                    (0..batch.width())
+                        .map(|c| batch.term(i, c).unwrap().unwrap().as_term().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, format_rows(&reference, false));
+        let batches = LATERAL_BATCH_RUNS.get();
+        eprintln!(
+            "skewed lateral per-key plans={plans} cursor batches={batches} templates={}",
+            LATERAL_PLANS.get()
+        );
+        assert_eq!(plans, 128);
+        assert!(batches > 1);
+        assert_eq!(LATERAL_PLANS.get(), 1);
+    }
+}
+
+#[test]
+fn volatile_lateral_evaluates_each_duplicate_and_never_batches() {
+    let store = store_ttl("@prefix ex: <http://ex.org/> . ex:a ex:p 1 . ex:b ex:p 2 .");
+    for func in ["UUID()", "RAND()", "NOW()"] {
+        let q = format!(
+            "SELECT ?k ?x {{ VALUES ?k {{ ex:a ex:a ex:b }} LATERAL {{ SELECT ?k ?x {{ ?k ex:p ?v BIND({func} AS ?x) }} LIMIT 1 }} }}"
+        );
+        let (res, plans, batches, _, _) =
+            run_with_mode(store.snapshot(), &q, &opts_default(), false);
+        assert_eq!(batches, 0, "{func}");
+        assert_eq!(res.len(), 3);
+        let rows = format_rows(&res, false);
+        if func == "NOW()" {
+            assert_eq!(rows[0], rows[1]);
+        } else {
+            assert_eq!(plans, 3);
+            assert_ne!(rows[0], rows[1]);
+        }
+    }
+    // Local SERVICE has no network dependency and must never enter a template.
+    let q = "SELECT ?k ?v { VALUES ?k { ex:a ex:b } LATERAL { SELECT ?k ?v { SERVICE <loop:> { ?k ex:p ?v } } LIMIT 1 } }";
+    let (res, _, batches, _, _) = run_with_mode(store.snapshot(), q, &opts_default(), false);
+    assert_eq!(batches, 0);
+    assert_eq!(res.len(), 2);
 }

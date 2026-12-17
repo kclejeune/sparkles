@@ -107,6 +107,8 @@ pub(super) fn fills(node: &Node) -> Vec<VarId> {
 pub(super) struct Expand {
     node: Node,
     pending: PendingBuffer,
+    seeded: Option<super::seeded::Seeds>,
+    template: Option<Box<crate::sparql::lateral_batch::Template>>,
     /// Output rows per input row in the batches so far, at least one.
     ratio: f64,
     /// A path's edge relation and its charge, once its edge plan has been read.
@@ -219,6 +221,8 @@ impl Expand {
         Self {
             node,
             pending: PendingBuffer::default(),
+            seeded: None,
+            template: None,
             ratio: 1.0,
             edges: None,
             counters: None,
@@ -318,6 +322,7 @@ impl Expand {
     pub(super) fn done(&self, child_done: bool) -> bool {
         child_done
             && self.pending.is_empty()
+            && self.seeded.is_none()
             && self.remote.as_ref().is_none_or(|r| r.held.is_none())
     }
 
@@ -413,6 +418,13 @@ impl Expand {
             if !self.pending.is_empty() {
                 return self.pending.take_batch(ctx, cap);
             }
+            if let (Some(seeds), Kind::Path { spec, .. }) = (&mut self.seeded, &self.node.kind) {
+                if let Some(batch) = seeds.next(ctx, spec, vars, cap)? {
+                    ctx.produced(batch.table.len)?;
+                    return Ok(Some(batch));
+                }
+                self.seeded = None;
+            }
             if child.done && self.remote.as_ref().is_none_or(|r| r.held.is_none()) {
                 return Ok(None);
             }
@@ -433,6 +445,16 @@ impl Expand {
             let Some(input) = child.next(ctx, options, want)? else {
                 return Ok(None);
             };
+            let input = if let Kind::Path { spec, .. } = &self.node.kind {
+                let mut slot = Some(input);
+                if let Some(seeds) = super::seeded::Seeds::bound(spec, &mut slot) {
+                    self.seeded = Some(seeds);
+                    continue;
+                }
+                slot.unwrap()
+            } else {
+                input
+            };
             let rows = input.table.len;
             self.count_calls(ctx, &input.table)?;
             let Buffer { table, charge } = input;
@@ -450,13 +472,18 @@ impl Expand {
                 }
                 _ => {
                     let info = child.info.clone();
-                    let (mut output, ran) =
-                        exec::execute_with_inputs(ctx, &self.node, prior_rows, &mut |_| {
+                    let (mut output, ran) = exec::execute_expansion(
+                        ctx,
+                        &self.node,
+                        prior_rows,
+                        Some(&mut self.template),
+                        &mut |_| {
                             Ok((
                                 input.take().expect("one input table per batch"),
                                 info.clone(),
                             ))
-                        })?;
+                        },
+                    )?;
                     self.add_counters(ran.counters);
                     if output.lease.is_none() {
                         return Err(crate::Error::invalid(

@@ -38,6 +38,7 @@ mod merge;
 mod pathsearch;
 mod propertyfn;
 mod ripple;
+mod seeded;
 mod service;
 mod spatial;
 mod text;
