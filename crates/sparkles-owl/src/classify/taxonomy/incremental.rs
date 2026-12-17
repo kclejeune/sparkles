@@ -244,8 +244,6 @@ pub(in crate::classify) struct RetainedTaxonomy {
     node_parents: Vec<Vec<u32>>,
     /// Strictly sorted child node indices of each node.
     node_children: Vec<Vec<u32>>,
-    /// Sorted IRI lookup table `(node_idx, slot_in_node)` matching `Taxonomy::at`.
-    at: Vec<(u32, u32)>,
     /// Sorted named subsumers of `owl:Thing` (excluding `TOP`), both visible and hidden,
     /// used to verify `TOP` stability in O(|top_subs|).
     top_subs: Vec<Ex>,
@@ -340,11 +338,6 @@ impl RetainedTaxonomy {
                     .saturating_mul(std::mem::size_of::<Vec<u32>>()),
             )
             .saturating_add(
-                self.at
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
-            )
-            .saturating_add(
                 self.top_subs
                     .capacity()
                     .saturating_mul(std::mem::size_of::<Ex>()),
@@ -376,7 +369,6 @@ impl RetainedTaxonomy {
         budget: &dyn Fn(usize) -> bool,
     ) -> Result<Option<Self>, Halt> {
         let nodes = &inner.nodes;
-        let at = &inner.at;
         let n = classes_in.len();
         let num_nodes = nodes.len();
         let mut links = 0usize;
@@ -403,7 +395,6 @@ impl RetainedTaxonomy {
             )
             .saturating_add(member_slots.saturating_mul(std::mem::size_of::<Ex>()))
             .saturating_add(links.saturating_mul(std::mem::size_of::<u32>().saturating_mul(2)))
-            .saturating_add(at.len().saturating_mul(std::mem::size_of::<(u32, u32)>()))
             .saturating_add(
                 top_subs
                     .capacity()
@@ -433,7 +424,7 @@ impl RetainedTaxonomy {
                 _ => return Ok(None),
             };
             classes.push((class_id, ex));
-            let nid = at[i].0;
+            let nid = inner.at[i].0;
             node_of_ex[ex as usize] = nid;
             node_members[nid as usize].push(ex);
         }
@@ -459,15 +450,12 @@ impl RetainedTaxonomy {
             node_parents.push(ps);
             node_children.push(cs);
         }
-        let mut at_copy = Vec::with_capacity(at.len());
-        at_copy.extend_from_slice(at);
         let mut ret = Self {
             classes,
             node_of_ex,
             node_members,
             node_parents,
             node_children,
-            at: at_copy,
             top_subs,
             cached: Some(Arc::clone(inner)),
             cached_bytes,
@@ -630,17 +618,31 @@ impl RetainedTaxonomy {
                     self.cached_bytes,
                 )));
             }
-            return self.materialize(k, threads, stop, &meter).map(Some);
+            return self.materialize(k, threads, stop, &meter, None).map(Some);
         }
         // Release our handle to the previous immutable snapshot before patching tables so
         // callers holding an older `Taxonomy` stay unmutated and peak memory never overlaps
         // two materialized snapshots inside `RetainedTaxonomy`.
+        // Keep just the lookup page until the partition is known. An old
+        // reader may continue to own the entire prior snapshot. Charge the
+        // page independently here even if that reader returns its lease.
+        let mut lookup = None;
+        let mut page_bytes = 0;
         if let Some(old_arc) = self.cached.take() {
             let old_cached = std::mem::take(&mut self.cached_bytes);
             self.bytes = self.bytes.saturating_sub(old_cached);
-            if !old_arc.has_shared_memory() {
-                meter.free(old_cached);
+            page_bytes = old_arc
+                .at
+                .capacity()
+                .checked_mul(size_of::<(u32, u32)>())
+                .and_then(|b| b.checked_add(super::LOOKUP_HEADER))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if old_arc.has_shared_memory() {
+                meter.grow(page_bytes)?;
+            } else {
+                meter.free(old_cached - page_bytes);
             }
+            lookup = Some(Arc::clone(&old_arc.at));
         }
         if self.node_of_ex.len() < exprs {
             meter.resize_vec(&mut self.node_of_ex, exprs, NONE)?;
@@ -1033,14 +1035,20 @@ impl RetainedTaxonomy {
             }
             meter.free_vec(recompute);
             self.bytes = self.compute_bytes();
-            if self.bytes > meter.live.get() {
-                meter.grow(self.bytes - meter.live.get())?;
+            let live = self
+                .bytes
+                .checked_add(page_bytes)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if live > meter.live.get() {
+                meter.grow(live - meter.live.get())?;
             } else {
-                meter.free(meter.live.get() - self.bytes);
+                meter.free(meter.live.get() - live);
             }
-            return self.materialize(k, threads, stop, &meter).map(Some);
+            return self.materialize(k, threads, stop, &meter, lookup).map(Some);
         }
 
+        drop(lookup);
+        meter.free(page_bytes);
         // General Remap Path: nodes were merged, split, added, removed, reordered, or
         // moved to/from BOTTOM_NODE.
         let mut old_children_of_affected: Vec<u32> = Vec::new();
@@ -1260,28 +1268,6 @@ impl RetainedTaxonomy {
         meter.free_vec(removed_classes);
         meter.free_set(removed_set);
 
-        // Rebuild `at` in a single O(N) integer pass.
-        let mut slot_next: Vec<u32> = meter.alloc_filled(self.node_members.len(), 0)?;
-        slot_next[TOP_NODE] = 1;
-        slot_next[BOTTOM_NODE] = 1;
-        self.at.clear();
-        if self.at.capacity() < self.classes.len() {
-            let old_at = std::mem::take(&mut self.at);
-            let new_at = meter.alloc_vec(self.classes.len())?;
-            meter.free_vec(old_at);
-            self.at = new_at;
-        }
-        for (i, &(_, ex)) in self.classes.iter().enumerate() {
-            if i.is_multiple_of(POLL_EVERY) && stop() {
-                return Err(Halt::Stopped);
-            }
-            let nid = self.node_of_ex[ex as usize];
-            let slot = slot_next[nid as usize];
-            slot_next[nid as usize] = slot + 1;
-            self.at.push((nid, slot));
-        }
-        meter.free_vec(slot_next);
-
         // Recompute direct parents strictly for new nodes and surviving old children of
         // affected old nodes.
         let mut recompute = new_node_ids_from_groups;
@@ -1331,7 +1317,7 @@ impl RetainedTaxonomy {
         } else {
             meter.free(meter.live.get() - self.bytes);
         }
-        self.materialize(k, threads, stop, &meter).map(Some)
+        self.materialize(k, threads, stop, &meter, None).map(Some)
     }
 
     /// Materializes an owned [`Taxonomy`] from this retained integer representation,
@@ -1343,16 +1329,53 @@ impl RetainedTaxonomy {
         threads: usize,
         stop: &(dyn Fn() -> bool + Sync),
         meter: &PatchMeter<'_>,
+        lookup: Option<super::LookupPage>,
     ) -> Result<(Taxonomy, usize), Halt> {
         let num_nodes = self.node_members.len();
-        let iris: usize = self
-            .classes
-            .iter()
-            .map(|&(cid, _)| k.interner.classes[cid as usize].as_str().len())
-            .sum::<usize>()
-            .saturating_add(crate::vocab::OWL_THING.len())
-            .saturating_add(crate::vocab::OWL_NOTHING.len());
-        let links: usize = self.node_parents.iter().map(Vec::len).sum();
+        let mut iris = crate::vocab::OWL_THING.len() + crate::vocab::OWL_NOTHING.len();
+        let mut links = 0usize;
+        for (i, &(cid, _)) in self.classes.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            iris = iris
+                .checked_add(k.interner.classes[cid as usize].as_str().len())
+                .ok_or(Halt::Memory(usize::MAX))?;
+        }
+        for (i, row) in self.node_parents.iter().enumerate() {
+            if i.is_multiple_of(POLL_EVERY) && stop() {
+                return Err(Halt::Stopped);
+            }
+            links = links
+                .checked_add(row.len())
+                .ok_or(Halt::Memory(usize::MAX))?;
+        }
+        let at = if let Some(page) = lookup {
+            page
+        } else {
+            // A changed partition or a shed snapshot needs fresh slot numbers.
+            meter.grow(super::LOOKUP_HEADER)?;
+            let mut page = meter.alloc_vec(self.classes.len())?;
+            let mut slots = meter.alloc_filled(num_nodes, 0u32)?;
+            slots[TOP_NODE] = 1;
+            slots[BOTTOM_NODE] = 1;
+            for (i, &(_, ex)) in self.classes.iter().enumerate() {
+                if i.is_multiple_of(POLL_EVERY) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                let nid = self.node_of_ex[ex as usize];
+                let slot = &mut slots[nid as usize];
+                page.push((nid, *slot));
+                *slot = slot.checked_add(1).ok_or(Halt::Memory(usize::MAX))?;
+            }
+            meter.free_vec(slots);
+            Arc::new(page)
+        };
+        let page_bytes = at
+            .capacity()
+            .checked_mul(size_of::<(u32, u32)>())
+            .and_then(|n| n.checked_add(super::LOOKUP_HEADER))
+            .ok_or(Halt::Memory(usize::MAX))?;
         let tax_bytes = std::mem::size_of::<Taxonomy>()
             .saturating_add(TAXONOMY_ARC_OVERHEAD)
             .saturating_add(num_nodes.saturating_mul(std::mem::size_of::<Node>()))
@@ -1363,11 +1386,7 @@ impl RetainedTaxonomy {
                     .saturating_mul(std::mem::size_of::<Class>()),
             )
             .saturating_add(iris)
-            .saturating_add(
-                self.at
-                    .len()
-                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
-            )
+            .saturating_add(page_bytes - super::LOOKUP_HEADER)
             .saturating_add(
                 links
                     .saturating_mul(2)
@@ -1386,9 +1405,12 @@ impl RetainedTaxonomy {
         } else {
             0
         };
+        // The page was admitted before allocation or transferred from the old snapshot.
         let peak_extra = tax_bytes
-            .saturating_add(ids_bytes)
-            .saturating_add(joined_overlap);
+            .checked_sub(page_bytes)
+            .and_then(|n| n.checked_add(ids_bytes))
+            .and_then(|n| n.checked_add(joined_overlap))
+            .ok_or(Halt::Memory(usize::MAX))?;
         meter.grow(peak_extra)?;
 
         let stopped = AtomicBool::new(false);
@@ -1459,10 +1481,8 @@ impl RetainedTaxonomy {
         }
         debug_assert!(parts.len() <= 1 || joined_overlap > 0);
         let nodes = joined(parts);
-        let mut at = Vec::with_capacity(self.at.len());
-        at.extend_from_slice(&self.at);
         meter.free(ids_bytes.saturating_add(joined_overlap));
-        let inner = Arc::new(TaxonomyData::new(nodes, at, tax_bytes));
+        let inner = Arc::new(TaxonomyData::with_lookup(nodes, at, tax_bytes));
         self.cached = Some(Arc::clone(&inner));
         self.cached_bytes = tax_bytes;
         self.bytes = self.bytes.saturating_add(tax_bytes);
