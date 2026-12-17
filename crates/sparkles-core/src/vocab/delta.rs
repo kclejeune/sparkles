@@ -986,9 +986,7 @@ impl DeltaVocab {
         }
         let to = m.end;
         f.forget_direct_block();
-        let zeros = vec![0u8; (f.end - to) as usize];
-        let cut = wal::write_commit(&f.file, to, &mut f.alloc, &zeros, 0)
-            .and_then(|_| f.file.sync_data());
+        let cut = wal::zero_range(&f.file, to, f.end).and_then(|_| f.file.sync_data());
         if let Err(e) = cut {
             f.failed = true;
             return Err(e.into());
@@ -1525,9 +1523,18 @@ mod tests {
         // a term of a transaction that committed nothing, still pending
         v.insert(b"<urn:kept>").unwrap();
         let mark = v.mark();
-        v.insert(b"<urn:dropped>").unwrap();
+        // Cross several zeroing windows and end part-way through the last.
+        v.insert(&vec![b'x'; (256 << 10) + 13]).unwrap();
         v.flush().unwrap();
+        let (end, _, alloc) = v.file_state();
+        assert!(end - mark.end > 256 << 10);
         v.rollback(&mark).unwrap();
+        assert_eq!(v.file_state(), (mark.end, mark.end, alloc));
+        assert!(
+            std::fs::read(&path).unwrap()[mark.end as usize..]
+                .iter()
+                .all(|&b| b == 0)
+        );
         assert_eq!(v.len(), 2);
         assert!(v.needs_sync());
         v.insert(b"<urn:next>").unwrap();

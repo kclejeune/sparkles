@@ -21,6 +21,7 @@
 use super::*;
 use parking_lot::Condvar;
 use std::collections::VecDeque;
+use std::io::IoSlice;
 use std::sync::atomic::AtomicU8;
 use std::time::Duration;
 
@@ -807,22 +808,32 @@ impl Store {
         // would write over or past records that are not this prefix's.
         if io.end != at
             || batch.windows(2).any(|w| w[1].wal_start != w[0].wal_end)
-            || batch.iter().any(|p| !Arc::ptr_eq(&p.tail, tail))
+            || batch.iter().any(|p| {
+                !Arc::ptr_eq(&p.tail, tail)
+                    || p.wal_start.checked_add(p.data.len() as u64) != Some(p.wal_end)
+            })
         {
             return Err(Error::Corrupt(format!(
                 "a group commit fence would write at byte {at} of a log written up to byte {}",
                 io.end
             )));
         }
-        let joined;
-        let data: &[u8] = if batch.len() == 1 {
-            &first.data
+        let len = usize::try_from(last.wal_end - at)
+            .map_err(|_| Error::Corrupt("WAL prefix length overflow".into()))?;
+        let mut single;
+        let mut slots;
+        let frames = if batch.len() == 1 {
+            single = IoSlice::new(&first.data);
+            std::slice::from_mut(&mut single)
         } else {
-            joined = batch
-                .iter()
-                .flat_map(|p| p.data.iter().copied())
-                .collect::<Vec<u8>>();
-            &joined
+            slots = [IoSlice::new(&[]); MAX_COMMITS];
+            let frames = slots
+                .get_mut(..batch.len())
+                .ok_or_else(|| Error::Corrupt("oversized WAL fence".into()))?;
+            for (frame, pending) in frames.iter_mut().zip(batch) {
+                *frame = IoSlice::new(&pending.data);
+            }
+            frames
         };
         let path = generation
             .dir
@@ -857,13 +868,13 @@ impl Store {
         let measures = self.quota.measures();
         let (alloc_before, vocab_before) = (io.alloc, dvocab.allocated());
         let mut log_write = || -> Result<bool> {
-            if wal::DirectLog::fits(at, data.len(), io.alloc)
+            if wal::DirectLog::fits(at, len, io.alloc)
                 && let Some(direct) = io.direct.handle(path.as_deref(), &last.wal)
             {
                 let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
                 let direct_written = !(solo_sync.is_some()
                     && ordinary_sync_probe::skip_direct(self))
-                    && commit_direct(direct, at, data, dvocab, worker, upto)?;
+                    && commit_direct(direct, at, frames, dvocab, worker, upto)?;
                 if direct_written {
                     if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {
                         *slot = Some((SyncPath::Direct, t.elapsed()));
@@ -878,7 +889,7 @@ impl Store {
             if dvocab.needs_sync_to(upto) {
                 dvocab.flush_to(upto)?;
             }
-            wal::write_commit(&last.wal, at, &mut io.alloc, data, prealloc)?;
+            wal::write_prefix(&last.wal, at, &mut io.alloc, frames, prealloc)?;
             let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
             let synced = sync_commit_reused(&last.wal, dvocab, worker, upto);
             if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {
@@ -1114,13 +1125,17 @@ impl WriteTxn<'_> {
         let staged = text.as_ref().map_or(0, PendingText::bytes);
         #[cfg(not(feature = "text"))]
         let staged = 0;
+        let Some(queued_bytes) = bytes.checked_add(staged) else {
+            self.abort_pre_durable(staged_prefixes, fences, armed, true);
+            return Err(Error::invalid("staged commit size overflow"));
+        };
         // The commit record counts the commits before it that may not be durable yet
         // in one byte, which a full queue keeps far below its limit.
         if grouped {
             let full = if self.idle_group {
-                bytes + staged > MAX_BYTES
+                queued_bytes > MAX_BYTES
             } else {
-                group.full(bytes + staged) || self.unfenced(store) >= MAX_UNFENCED
+                group.full(queued_bytes) || self.unfenced(store) >= MAX_UNFENCED
             };
             if full {
                 self.drain_predecessors()?;
@@ -1156,6 +1171,7 @@ impl WriteTxn<'_> {
             self.configuration,
             self.guard.next_bnode,
             wal::Seal::of(&c, annotated, unfenced),
+            || self.opts.check(),
         ) {
             Ok(data) => data,
             Err(e) => {
@@ -1164,6 +1180,10 @@ impl WriteTxn<'_> {
             }
         };
         let data_len = data.len() as u64;
+        let Some(wal_end) = self.guard.wal_len.checked_add(data_len) else {
+            self.abort_pre_durable(staged_prefixes, fences, armed, true);
+            return Err(Error::invalid("WAL offset overflow"));
+        };
         if control_bytes.is_empty() {
             debug_assert_eq!(data_len, bytes, "the queued bytes are the records'");
         } else {
@@ -1232,7 +1252,7 @@ impl WriteTxn<'_> {
         // with the rest of its prefix (X09 item 446). From here on the commit holds its
         // number and its place in the log, and a failure poisons the writer.
         let wal_start = w.wal_len;
-        w.wal_len += data_len;
+        w.wal_len = wal_end;
         let snapshot = Arc::new(snapshot);
         let published_snapshot = snapshot.clone();
         // A compaction that is building carries this commit into its new generation. It
@@ -2619,6 +2639,48 @@ mod tests {
             next.join().unwrap();
             assert_eq!(s.snapshot().commit, 1);
         }
+    }
+
+    #[test]
+    fn failed_sync_after_a_vectored_prefix_recovers_complete_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    wal_direct_writes: false,
+                    ..options()
+                },
+            )
+            .unwrap(),
+        );
+        // Keep the leader in syncing after its own successful sync, so
+        // both waiting transactions must belong to the next fence.
+        let (hit, go) = pause(&s, "group-synced");
+        let start = |name: &'static str| {
+            let s = s.clone();
+            thread::spawn(move || insert(&s, name))
+        };
+        let first = start("prior");
+        hit.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = start("second");
+        queued(&s, 1);
+        let third = start("third");
+        queued(&s, 2);
+        s.snapshot().generation.dvocab.fail_next_sync();
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().commit.seq, 1);
+        assert!(second.join().unwrap().is_err());
+        assert!(third.join().unwrap().is_err());
+        assert_eq!(s.snapshot().commit, 1);
+        assert!(matches!(insert(&s, "refused"), Err(Error::Poisoned)));
+        drop(s);
+        // Both files were written before the injected vocabulary sync
+        // error. A reopen can recover these complete, unacknowledged records.
+        let reopened = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(reopened.snapshot().commit, 3);
+        assert_eq!(reopened.snapshot().len(), 3);
+        assert_eq!(insert(&reopened, "fourth").unwrap().commit.seq, 4);
     }
 
     #[test]
