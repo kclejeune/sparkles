@@ -404,7 +404,7 @@ fn concurrent_reservations_never_pass_the_cap() {
         }
     });
     let g = granted.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(g <= 1_500, "{g}");
+    assert_eq!(g, 1_500 / 7 * 7);
     assert!(a.build_used() <= 1_000 && b.build_used() <= 1_000);
     assert_eq!(day.lock().used, g);
 }
@@ -599,4 +599,49 @@ fn cached_prompts_reserve_and_settle_at_cache_prices() {
     let a = BuildAdmission::new(l.clone(), Tokenizers::default(), &budget(true));
     call(&m, "p", &a).unwrap();
     assert_eq!(l.build_used(), 15);
+}
+
+#[test]
+fn overflow_cannot_authorize_an_unpriced_request_even_with_maximum_caps() {
+    let mock = MockModel::start(ok(Kind::Openai));
+    let m = models(json!({ "p": { "kind": "openai", "endpoint": mock.url() } }));
+    let mut b = budget(false);
+    let bound = ByteBound {
+        multiplier: u64::MAX,
+        ..Default::default()
+    };
+    assert!(checked_byte_bound(&bound, 2, 1).is_none());
+    assert!(checked_byte_bound(&bound, 1, usize::MAX).is_none());
+    b.byte_bound.insert("openai".into(), bound);
+    let a = BuildAdmission::new(ledger(u64::MAX, u64::MAX), Tokenizers::default(), &b);
+    assert!(!a.follows_redirects());
+    assert!(matches!(
+        call(&m, "p", &a).unwrap_err().error,
+        StepError::Budget(_)
+    ));
+    assert!(mock.requests().is_empty());
+    assert_eq!(a.ledger.build_used(), 0);
+    assert!(a.bounds().is_empty());
+}
+
+#[test]
+fn clock_rollback_does_not_reset_the_shared_daily_cap() {
+    let day = Arc::new(Mutex::new(DayLedger { day: 8, used: 100 }));
+    let l = Ledger::new(100, 100, day.clone(), || 7);
+    assert!(l.reserve(1).is_err());
+    assert_eq!(*day.lock(), DayLedger { day: 8, used: 100 });
+    assert_eq!(l.build_used(), 0);
+}
+
+#[test]
+fn an_unaffordable_output_skips_the_counting_endpoint() {
+    let mock = MockModel::start(ok(Kind::Anthropic));
+    let m = models(json!({ "p": { "kind": "anthropic", "endpoint": mock.url() } }));
+    let a = BuildAdmission::new(ledger(1000, 99), Tokenizers::default(), &budget(true));
+    assert!(matches!(
+        call(&m, "p", &a).unwrap_err().error,
+        StepError::Budget(_)
+    ));
+    assert_eq!(a.ledger.build_used(), 0);
+    assert!(mock.requests().is_empty());
 }

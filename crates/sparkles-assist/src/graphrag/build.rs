@@ -14,7 +14,7 @@
 //! compares the facts a leaf's report was written from, as recorded digests, with the
 //! facts it reads now, rather than reading the change feed (§5).
 
-use super::budget::{BuildAdmission, Ledger, Tokenizers, byte_bound};
+use super::budget::{BuildAdmission, Ledger, Tokenizers, checked_byte_bound};
 use super::evidence::{Evidence, EvidenceCheck, Limits, RunPolicy, TripleKey};
 use super::guard::{CaptureInput, Footprint, capture};
 use super::hierarchy;
@@ -3264,7 +3264,10 @@ impl Run<'_> {
                 // each child report at its output limit is counted in tokens below
                 report::render_parent(&[], &n.facts, &prep.info).text.len() + n.children.len() * 128
             };
-            let mut input = byte_bound(&bb, &vec![0u8; fixed + bytes], 2);
+            let mut input = fixed
+                .checked_add(bytes)
+                .and_then(|size| checked_byte_bound(&bb, size, 2))
+                .unwrap_or(u64::MAX);
             if !n.leaf() {
                 input = input.saturating_add(out.saturating_mul(n.children.len() as u64));
             }
