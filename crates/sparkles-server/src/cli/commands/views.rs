@@ -415,6 +415,7 @@ pub fn live(target: crate::cli::target::RemoteTarget, query: &str, fmt: &str) ->
         let read = (|| -> Result<()> {
             let reader = std::io::BufReader::new(resp);
             let (mut event, mut data) = (String::new(), String::new());
+            let mut more_pages = false;
             for line in reader.lines() {
                 let line = line.context("the live query's stream")?;
                 if line.is_empty() {
@@ -426,6 +427,9 @@ pub fn live(target: crate::cli::target::RemoteTarget, query: &str, fmt: &str) ->
                         }
                         print_event(out, &event, &d, fmt)?;
                         emitted = true;
+                        if matches!(event.as_str(), "snapshot" | "reset") {
+                            more_pages = d["more"] == true;
+                        }
                         if event == "error" {
                             bail!("{}", d["error"].as_str().unwrap_or("the live query ended"));
                         }
@@ -445,6 +449,9 @@ pub fn live(target: crate::cli::target::RemoteTarget, query: &str, fmt: &str) ->
             }
             if fmt == "jsonl" && (!event.is_empty() || !data.is_empty()) {
                 bail!("incomplete live event");
+            }
+            if fmt == "jsonl" && more_pages {
+                bail!("incomplete live snapshot");
             }
             Ok(())
         })();

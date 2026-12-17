@@ -13,6 +13,7 @@ pub(super) enum Prompt {
     Secret,
     Basic,
     Confirm,
+    GraphRag,
 }
 
 pub(super) fn prompt(path: &[&str]) -> Option<Prompt> {
@@ -22,6 +23,7 @@ pub(super) fn prompt(path: &[&str]) -> Option<Prompt> {
         ["auth", "hash"] | ["secrets", "set"] => Some(Prompt::Secret),
         ["rsparql" | "rupdate"] => Some(Prompt::Basic),
         ["memory", "forget"] => Some(Prompt::Confirm),
+        ["graphrag", "build" | "refresh"] => Some(Prompt::GraphRag),
         _ => None,
     }
 }
@@ -36,6 +38,7 @@ impl Prompt {
             Self::Secret => "--non-interactive requires redirected standard input.",
             Self::Basic => "--non-interactive refuses --user without a password.",
             Self::Confirm => "--non-interactive requires --yes.",
+            Self::GraphRag => "--non-interactive requires --confirm or --no-wait.",
         }
     }
 
@@ -48,6 +51,7 @@ impl Prompt {
                 .get_one::<String>("user")
                 .is_some_and(|u| !u.contains(':')),
             Self::Confirm => !args.get_flag("yes"),
+            Self::GraphRag => !args.get_flag("confirm") && !args.get_flag("no_wait"),
         }
     }
 }
@@ -172,6 +176,10 @@ mod tests {
             &["rsparql"],
             #[cfg(feature = "memory")]
             &["memory", "forget"],
+            #[cfg(feature = "memory")]
+            &["graphrag", "build"],
+            #[cfg(feature = "memory")]
+            &["graphrag", "refresh"],
         ] {
             let child = path.iter().fold(&cmd, |c, n| c.find_subcommand(n).unwrap());
             assert_eq!(

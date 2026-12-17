@@ -90,8 +90,8 @@ fn print_log(
             }
         })
     };
-    let more = eligible.len() > take;
-    let next = if more && take > 0 {
+    let more = take > 0 && eligible.len() > take;
+    let next = if more {
         Some(if after.is_some() {
             serde_json::json!({"after": eligible[take - 1].seq})
         } else {

@@ -135,9 +135,14 @@ fn redirects_stream_all_rows_and_explicit_formats_win() {
 fn terminal_preview_bounds_rows_and_explicit_output_is_complete() {
     // util-linux script gives the child a real terminal. No shell input comes from the fixture.
     let dir = tempfile::tempdir().unwrap();
-    let q = format!("SELECT ?v {{ VALUES ?v {{ {} }} }}", "1 ".repeat(50));
-    fs::write(dir.path().join("query.rq"), q).unwrap();
-    for (flags, count) in [("", 20), ("--results tsv", 50)] {
+    for (flags, term, rows, truncated) in [
+        ("", "1 ", 50, true),
+        ("--results tsv", "1 ", 50, false),
+        ("", "UNDEF ", 20, false),
+        ("", "UNDEF ", 21, true),
+    ] {
+        let q = format!("SELECT ?v {{ VALUES ?v {{ {} }} }}", term.repeat(rows));
+        fs::write(dir.path().join("query.rq"), q).unwrap();
         let command = format!(r#""$SPARKLES_TEST_BIN" query {flags} --file query.rq 2>diagnostic"#);
         let result = Command::new("script")
             .args(["-qec", &command, "/dev/null"])
@@ -155,16 +160,21 @@ fn terminal_preview_bounds_rows_and_explicit_output_is_complete() {
         let output = result.unwrap();
         expect(&output, 0);
         let text = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(
-            text.lines().filter(|line| !line.is_empty()).count(),
-            count + 1,
-            "{text}"
-        );
+        if term == "UNDEF " {
+            assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), vec![""; 20]);
+        } else {
+            assert_eq!(
+                text.lines().filter(|line| !line.is_empty()).count(),
+                if truncated { 21 } else { rows + 1 },
+                "{text}"
+            );
+        }
         assert_eq!(
             fs::read_to_string(dir.path().join("diagnostic"))
                 .unwrap()
                 .contains("truncated"),
-            flags.is_empty()
+            truncated,
+            "{rows} rows of {term}"
         );
     }
 }
@@ -311,6 +321,14 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
     };
     for i in 1..=4 {
         append(i);
+    }
+    for fmt in ["json", "jsonl"] {
+        let empty = doc(&ok(
+            p,
+            &["log", "--loc", "db", "--format", fmt, "--limit", "0"],
+        ));
+        assert_eq!(empty["more"], false);
+        assert_eq!(empty["next"], Value::Null);
     }
     let page = doc(&ok(
         p,
@@ -468,6 +486,22 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
     let probe = HttpProbe::new(None);
     for args in [
         &["--non-interactive", "settings", "edit", "demo", "index"][..],
+        #[cfg(feature = "memory")]
+        &[
+            "--non-interactive",
+            "graphrag",
+            "--dataset",
+            "demo",
+            "build",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "graphrag",
+            "--dataset",
+            "demo",
+            "refresh",
+            "--non-interactive",
+        ],
         #[cfg(feature = "auth")]
         &["auth", "login", "--non-interactive", "--device"],
         #[cfg(feature = "auth")]
@@ -529,6 +563,45 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
     }
     assert!(probe.finish().is_empty());
     assert!(!p.join("db").exists());
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn noninteractive_graphrag_accepts_explicit_confirmation_or_submission_only() {
+    use super::cli_update_support::HttpProbe;
+    let d = tempfile::tempdir().unwrap();
+    for action in ["build", "refresh"] {
+        for flag in ["--confirm", "--no-wait"] {
+            let probe = HttpProbe::new(Some(("200 OK", r#"{"id":"example","state":"done"}"#)));
+            let out = run(
+                d.path(),
+                Some(&probe.url),
+                &[
+                    "--non-interactive",
+                    "graphrag",
+                    "--dataset",
+                    "demo",
+                    action,
+                    flag,
+                ],
+            );
+            let requests = probe.finish();
+            expect(&out, 0);
+            let submit = requests
+                .iter()
+                .find(|r| r.line.starts_with("POST "))
+                .unwrap();
+            assert!(submit.line.contains(&format!("/$/graphrag/demo/{action} ")));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&submit.body).unwrap()["confirm"],
+                flag == "--confirm"
+            );
+            assert_eq!(
+                requests.iter().any(|r| r.line.contains("/tasks/")),
+                flag == "--confirm"
+            );
+        }
+    }
 }
 
 #[test]
@@ -679,6 +752,29 @@ fn a_guard_refusal_never_emits_a_success_receipt() {
         assert!(out.stdout.is_empty());
         assert_eq!(head(p), before);
     }
+    fs::write(p.join("good.rdfp"), "A <urn:s> <urn:allowed> <urn:v> .\n").unwrap();
+    let out = run(
+        p,
+        None,
+        &[
+            "patch",
+            "--loc",
+            "db",
+            "--receipt",
+            "jsonl",
+            "good.rdfp",
+            "bad.rdfp",
+        ],
+    );
+    let diagnostic = expect(&out, 4);
+    assert!(diagnostic.contains("partial patch"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("MinCountConstraintComponent at urn:s"),
+        "{diagnostic}"
+    );
+    let receipts = lines(&out);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["receipt"]["commit"]["seq"], head(p));
 }
 
 #[test]
@@ -791,6 +887,18 @@ fn live_json_lines_separate_terminal_errors_and_partial_results() {
     for (events, status) in [
         ("event: error\ndata: {\"error\":\"refused\"}\n\n", 1),
         (
+            "event: snapshot\ndata: {\"commit\":1,\"rows\":[],\"more\":true}\n\n",
+            4,
+        ),
+        (
+            "event: reset\ndata: {\"commit\":1,\"rows\":[],\"more\":true}\n\n",
+            4,
+        ),
+        (
+            "event: snapshot\ndata: {\"commit\":1,\"rows\":[],\"more\":true}\n\nevent: snapshot\ndata: {\"commit\":1,\"rows\":[],\"more\":false}\n\n",
+            0,
+        ),
+        (
             "event: snapshot\ndata: {\"commit\":1,\"value\":true}\n\nevent: error\ndata: {\"error\":\"stopped\"}\n\n",
             4,
         ),
@@ -818,11 +926,22 @@ fn live_json_lines_separate_terminal_errors_and_partial_results() {
         if status == 1 {
             assert!(output.stdout.is_empty());
             assert!(diagnostic.contains("refused"));
+        } else if status == 0 {
+            let records = lines(&output);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[1]["data"]["more"], false);
         } else {
             assert!(diagnostic.contains("partial live query"));
             let records = lines(&output);
             assert_eq!(records.len(), 1);
-            assert_eq!(records[0]["event"], "snapshot");
+            assert_eq!(
+                records[0]["event"],
+                if events.starts_with("event: reset") {
+                    "reset"
+                } else {
+                    "snapshot"
+                }
+            );
             assert_eq!(records[0]["data"]["commit"], 1);
         }
     }

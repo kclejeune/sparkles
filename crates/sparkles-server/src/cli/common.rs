@@ -101,14 +101,11 @@ pub(crate) fn store_opts(cli: &Cli) -> StoreOptions {
     }
 }
 
-/// A write rejected by write-time validation exits with status 3, its findings on stderr.
+/// Print validation findings even when earlier commits make the result partial.
 pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
-    if e.is::<super::report::Partial>() {
-        eprintln!("{e:#}");
-        std::process::exit(super::report::PARTIAL);
-    }
+    let partial = e.is::<super::report::Partial>();
     if let Some(sparkles::Error::Rejected(r)) = e.downcast_ref::<sparkles::Error>() {
-        eprintln!("{r}");
+        eprintln!("{e:#}");
         if r.summary.guards.is_empty() {
             print_validation_findings(&r.summary);
         } else {
@@ -120,7 +117,15 @@ pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
                 print_validation_findings(section);
             }
         }
-        std::process::exit(super::report::REFUSED);
+        std::process::exit(if partial {
+            super::report::PARTIAL
+        } else {
+            super::report::REFUSED
+        });
+    }
+    if partial {
+        eprintln!("{e:#}");
+        std::process::exit(super::report::PARTIAL);
     }
     e
 }

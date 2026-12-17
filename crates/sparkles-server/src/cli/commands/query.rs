@@ -373,6 +373,14 @@ pub fn run(
             bounded.out.write_all(&bounded.line)?;
         } else {
             write_answer(&mut cursor, &fmt, table, store, out)?;
+            // Keep the legacy separator outside the preview. A blank TSV line
+            // in the serializer's output can itself be an unbound result.
+            if !table
+                && fmt != "jsonl"
+                && matches!(cursor.kind(), QueryKind::Select | QueryKind::Ask)
+            {
+                writeln!(out)?;
+            }
         }
         if time {
             let t = cursor.stats().timing;
@@ -434,9 +442,6 @@ fn write_answer(
             }
         }
     }
-    if solutions {
-        writeln!(out)?;
-    }
     Ok(())
 }
 
@@ -466,10 +471,6 @@ impl<W: Write> Preview<W> {
 impl<W: Write> Write for Preview<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         for part in buf.split_inclusive(|&b| b == b'\n') {
-            if self.lines == PREVIEW_LINES && part == b"\n" && self.line.is_empty() {
-                // The solutions writer appends one blank line after its final record.
-                continue;
-            }
             if self.lines == PREVIEW_LINES || part.len() > PREVIEW_BYTES - self.bytes {
                 self.truncated = true;
                 return Err(io::Error::other("preview limit"));
@@ -489,16 +490,35 @@ impl<W: Write> Write for Preview<W> {
     }
 }
 
-fn write_lines(cursor: &mut QueryExecution, out: &mut impl Write) -> Result<()> {
-    let mut count = 0u64;
-    let mut emit = |kind: &str, value: serde_json::Value| -> Result<()> {
+struct JsonLines<'a, W> {
+    out: &'a mut W,
+    count: u64,
+}
+
+impl<W: Write> JsonLines<'_, W> {
+    // Only failures producing the next result are partial. Keep delivery
+    // errors on the output path, including the closed-pipe handling.
+    fn produced<T>(&self, result: sparkles::Result<T>) -> Result<T> {
+        if self.count == 0 {
+            return Ok(result?);
+        }
+        result.with_context(|| {
+            report::Partial(format!("partial query after {} record(s)", self.count))
+        })
+    }
+
+    fn emit(&mut self, kind: &str, value: serde_json::Value) -> Result<()> {
         report::line(
-            out,
+            self.out,
             &json!({"version": report::VERSION, "type": kind, "value": value}),
         )?;
-        count += 1;
+        self.count += 1;
         Ok(())
-    };
+    }
+}
+
+fn write_lines(cursor: &mut QueryExecution, out: &mut impl Write) -> Result<()> {
+    let mut lines = JsonLines { out, count: 0 };
     let binding = |vars: &[String], row: &[Option<oxrdf::Term>]| {
         serde_json::Value::Object(
             vars.iter()
@@ -509,43 +529,43 @@ fn write_lines(cursor: &mut QueryExecution, out: &mut impl Write) -> Result<()> 
     };
     match cursor {
         QueryExecution::Select(c) => {
-            while let Some(batch) = c.next_batch()? {
+            while let Some(batch) = lines.produced(c.next_batch())? {
                 for i in 0..batch.len() {
-                    emit(
-                        "binding",
-                        binding(batch.variables(), batch.row(i)?.values()),
-                    )?;
+                    let row = lines.produced(batch.row(i))?;
+                    lines.emit("binding", binding(batch.variables(), row.values()))?;
                 }
             }
         }
         QueryExecution::Graph(c) => {
-            while let Some(batch) = c.next_batch()? {
+            while let Some(batch) = lines.produced(c.next_batch())? {
                 for quad in batch.quads() {
-                    emit("quad", json!(sparkles::annotations::nquads_line(quad)))?;
+                    lines.emit("quad", json!(sparkles::annotations::nquads_line(quad)))?;
                 }
             }
         }
         QueryExecution::Eager(r) | QueryExecution::Ask(r) => {
             let r = r.result();
             match r.kind {
-                QueryKind::Ask => emit("boolean", json!(r.boolean))?,
+                QueryKind::Ask => lines.emit("boolean", json!(r.boolean))?,
                 QueryKind::Select => {
                     for i in 0..r.len() {
-                        emit("binding", binding(r.variables(), r.row(i)?.values()))?;
+                        let row = lines.produced(r.row(i))?;
+                        lines.emit("binding", binding(r.variables(), row.values()))?;
                     }
                 }
                 _ => {
                     for t in r.triples() {
-                        emit("quad", json!(format!("{t} .")))?;
+                        lines.emit("quad", json!(format!("{t} .")))?;
                     }
                     for q in r.quads() {
-                        emit("quad", json!(sparkles::annotations::nquads_line(q)))?;
+                        lines.emit("quad", json!(sparkles::annotations::nquads_line(q)))?;
                     }
                 }
             }
         }
     }
     let partial = cursor.stats().describe_truncated;
+    let count = lines.count;
     report::line(
         out,
         &json!({
@@ -718,6 +738,75 @@ fn query_reasoning_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn one_row_batches() -> QueryExecution {
+        sparkles::sparql::query_execution(
+            Store::in_memory(StoreOptions::default()).snapshot(),
+            "SELECT ?v { VALUES ?v { 1 2 3 } }",
+            &QueryOptions::default(),
+            &sparkles::sparql::cursor::CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+            sparkles::sparql::ExecutionMode::Streaming,
+        )
+        .unwrap()
+    }
+
+    // Cancel the next pull or fail the next write once the first record is complete.
+    #[derive(Default)]
+    struct FirstRecord {
+        bytes: Vec<u8>,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+
+    impl Write for FirstRecord {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.bytes.ends_with(b"\n") {
+                return Err(io::Error::other("delivery failed"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            if self.bytes.ends_with(b"\n")
+                && let Some(cancel) = &self.cancel
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_lines_only_classify_producer_failures_after_output_as_partial() {
+        let mut cursor = one_row_batches();
+        let mut out = FirstRecord {
+            cancel: Some(cursor.cancellation_token()),
+            ..Default::default()
+        };
+        let error = write_lines(&mut cursor, &mut out).unwrap_err();
+        let record: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
+        assert_eq!(record["type"], "binding");
+        assert!(matches!(
+            error.downcast_ref::<sparkles::Error>(),
+            Some(sparkles::Error::Cancelled)
+        ));
+        assert!(error.is::<report::Partial>());
+
+        let mut cursor = one_row_batches();
+        cursor.cancellation_token().store(true, Ordering::Relaxed);
+        let mut empty = Vec::new();
+        let error = write_lines(&mut cursor, &mut empty).unwrap_err();
+        assert!(empty.is_empty());
+        assert!(!error.is::<report::Partial>());
+
+        let error = write_lines(&mut one_row_batches(), &mut FirstRecord::default()).unwrap_err();
+        assert!(error.to_string().contains("delivery failed"));
+        assert!(!error.is::<report::Partial>());
+    }
 
     #[test]
     fn preview_stops_at_complete_lines_even_when_a_scalar_spans_writes() {
