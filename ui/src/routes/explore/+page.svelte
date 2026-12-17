@@ -660,6 +660,7 @@
   $effect(() => {
     void exAt;
     void timeActive;
+    void graph;
     const id = selectedId;
     if (id) untrack(() => void loadDetails(id));
   });
@@ -2373,14 +2374,27 @@
   let schemaDelta = $state<SchemaChanges | null>(null);
   let schemaAnnounce = $state('');
   let schemaReadMs = $state(0);
-  let schemaDrawnKey = 'head';
-  const schemaKey = () =>
-    schemaTimeOpen && (exAt || exCompare)
-      ? `${exAt}|${exCompare ? exFrom : ''}|${exCompare ? exAgainst : ''}`
-      : 'head';
+  const schemaSource = $derived(
+    JSON.stringify([resourceTarget, schemaGraph, hasInferences ? schemaInferences : null]),
+  );
+  const schemaScope = $derived(
+    JSON.stringify([
+      schemaSource,
+      schemaTimeOpen ? exAt : '',
+      schemaTimeOpen && exCompare ? [exFrom, exAgainst] : null,
+    ]),
+  );
+  let schemaAttempt = $state<string | null>(null);
 
-  async function loadSchema(name: string) {
-    const owns = schemaRuns.claim('schema');
+  async function loadSchema() {
+    const name = ds;
+    const target = resourceTarget;
+    if (!name || !target) return;
+    const source = schemaSource;
+    const scope = schemaScope;
+    schemaAttempt = scope;
+    const current = schemaRuns.claim('schema');
+    const owns = () => current() && scope === schemaScope;
     const signal = schemaRuns.signal('schema');
     schemaLoading = true;
     schemaErr = null;
@@ -2388,7 +2402,6 @@
     const from = schemaTimeOpen && exCompare && exFrom && !exAgainst ? exFrom : undefined;
     const other = schemaTimeOpen && exCompare && exAgainst ? exAgainst : undefined;
     const t0 = performance.now();
-    schemaDrawnKey = schemaKey();
     try {
       const o = {
         graph: schemaGraph,
@@ -2396,17 +2409,17 @@
         signal,
       };
       const [s, before] = await Promise.all([
-        ex.loadSchema(onBranch(name, overviewBranch), { ...o, at }),
+        ex.loadSchema(target, { ...o, at }),
         from
-          ? ex.loadSchema(onBranch(name, overviewBranch), { ...o, at: from })
+          ? ex.loadSchema(target, { ...o, at: from })
           : other
             ? ex.loadSchema(`${name}@${other}`, o)
             : Promise.resolve(null),
       ]);
       if (!owns()) return;
-      const first = schemaFor !== resourceTarget;
+      const first = schemaFor !== source;
       schema = s;
-      schemaFor = resourceTarget;
+      schemaFor = source;
       schemaDelta = before ? schemaChanges(before, s) : null;
       schemaAnnounce = schemaDelta ? schemaAnnouncement(schemaDelta) : '';
       schemaReadMs = performance.now() - t0;
@@ -2426,23 +2439,32 @@
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
         schemaSlider?.reject(gone);
-        schemaDrawnKey = schemaKey();
+        schemaAttempt = schemaScope;
       } else {
         schemaSlider?.fail();
         schemaErr = api.errorMessage(e);
       }
     } finally {
-      if (owns()) schemaLoading = false;
+      if (current()) schemaLoading = false;
     }
   }
 
-  // the schema follows its slider
+  // A failed attempt stays visible until Reload or a change of scope.
   $effect(() => {
-    const key = schemaKey();
-    untrack(() => {
-      if (key === schemaDrawnKey || !ds) return;
-      void loadSchema(ds);
-    });
+    if (schemaAttempt === schemaScope) return;
+    schemaRuns.abortAll();
+    schemaLoading = false;
+    schemaErr = null;
+    schemaAttempt = null;
+    if (schemaFor !== schemaSource) {
+      schema = null;
+      schemaDelta = null;
+      schemaFor = null;
+      profileRuns.abortAll();
+      profileFor = null;
+      profile = null;
+    }
+    if (tab === 'schema' && ds) untrack(() => void loadSchema());
   });
 
   function openSchemaTime(from?: string, to?: string) {
@@ -2466,7 +2488,6 @@
     schemaGraph = g;
     syncUrl(focusId ? (nodes[focusId]?.iri ?? null) : null);
     if (focusId) void rereadGraph();
-    if (ds) void loadSchema(ds);
   }
 
   function toggleClass(iri: string) {
@@ -2587,13 +2608,7 @@
         void showCommunity(null);
         syncUrl(null);
       }
-      if (tab === 'schema') void loadSchema(name);
     });
-  });
-
-  $effect(() => {
-    if (tab === 'schema' && ds && schemaFor !== resourceTarget && !schemaLoading)
-      untrack(() => loadSchema(ds!));
   });
 
   // the first vector index of the dataset, for the link to its embedding map; a caller
@@ -3747,11 +3762,7 @@
           </label>
           {#if hasInferences}
             <label class="row small" title="Count materialized inferences (reasoning=)">
-              <input
-                type="checkbox"
-                bind:checked={schemaInferences}
-                onchange={() => ds && loadSchema(ds)}
-              />
+              <input type="checkbox" bind:checked={schemaInferences} />
               <span>include inferences</span>
             </label>
           {/if}
@@ -3821,7 +3832,7 @@
             class="btn sm ghost icon"
             title="Reload schema"
             aria-label="Reload schema"
-            onclick={() => ds && loadSchema(ds)}
+            onclick={() => void loadSchema()}
           >
             <Icon name="refresh" size={13} />
           </button>

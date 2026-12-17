@@ -478,6 +478,7 @@
           const t1 = performance.now();
           canvas = r.canvas;
           listQuads = d.quads ?? [];
+          stepIndex = i;
           await frame();
           frameMs = performance.now() - t1;
           frameMax = Math.max(frameMax, frameMs);
@@ -555,8 +556,8 @@
         grouped = true;
         added = g.added;
         removed = g.removed;
+        stepIndex = i;
       }
-      stepIndex = i;
       const totalAdded = lapseGroups ? (groups?.added ?? 0) : canvas.added;
       const totalRemoved = lapseGroups ? (groups?.removed ?? 0) : canvas.removed;
       const who = commit ? authorOf(commit) : undefined;
@@ -662,6 +663,10 @@
   function selectNode(id: string | null) {
     selected = id;
   }
+  function displayedSeq(removed: boolean) {
+    const step = steps[stepIndex];
+    return removed ? (step?.from ?? fromSeq) : (step?.to ?? toSeq);
+  }
   function expandNode(id: string) {
     const cls = classOfKey(id);
     if (classView && cls) {
@@ -671,12 +676,12 @@
     }
     if (!classView && id.startsWith('<') && onopen) {
       const node = elements.nodes.find((n) => n.id === id);
-      const seq = node?.change === 'removed' ? fromSeq : toSeq;
+      const seq = displayedSeq(node?.change === 'removed');
       if (seq != null) onopen(id.slice(1, -1), 'commit:' + seq);
     }
   }
   function openTerm(term: string, removed: boolean) {
-    const seq = removed ? fromSeq : toSeq;
+    const seq = displayedSeq(removed);
     if (seq != null) onopen?.(term.slice(1, -1), 'commit:' + seq);
   }
   const selectedClass = $derived(selected && classView ? classOfKey(selected) : undefined);

@@ -35,6 +35,10 @@
     if (!ds || !r?.target || !pinned || verifying) return;
     verifying = true;
     warning = '';
+    function invalidateReview() {
+      reviewed = null;
+      warning = 'A branch moved. Review the new revisions before deciding.';
+    }
     try {
       const live = await api.diff(ds, {
         fromBranch: r.target,
@@ -44,12 +48,13 @@
       });
       if (ctrl.open !== r || reviewed !== pinned) return;
       if (!sameReview(pinned, live) || live.to.commit.seq !== r.sourceHead) {
-        reviewed = null;
-        warning = 'A branch moved. Review the new revisions before deciding.';
+        invalidateReview();
         await ctrl.show(r);
         return;
       }
-      await (action === 'approve' ? ctrl.review('approve') : ctrl.merge());
+      await (action === 'approve'
+        ? ctrl.review('approve')
+        : ctrl.merge(pinned.from.commit.seq, invalidateReview));
     } catch (e) {
       if (ctrl.open === r) {
         reviewed = null;

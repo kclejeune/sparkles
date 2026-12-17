@@ -1,6 +1,7 @@
 // Interleaving async tests for the change-requests workbench page controller
 // (Astra r2 P2 #9, P2 #10; Neon r2 P3 #2).
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from './api';
 import type { ChangeRequest, ChangeRequestList, Vocabulary } from './change-requests';
 import { ChangeRequestsPageState } from './change-requests-page.svelte';
 
@@ -56,6 +57,27 @@ const req = (id: string, over: Partial<ChangeRequest> = {}): ChangeRequest => ({
 });
 
 describe('ChangeRequestsPageState', () => {
+  it('a late head-moved refusal cannot invalidate a different review', async () => {
+    const pending = deferred<unknown>();
+    const mergeRequest = vi.fn(() => pending.promise);
+    const invalidate = vi.fn();
+    const ctrl = new ChangeRequestsPageState({
+      mergeRequest,
+      getRequest: async (_, id) => req(id),
+      listVocabularies: async () => ({ vocabularies: [vocab()] }),
+      listRequests: async () => ({ changeRequests: [], next: null, partial: false }),
+    });
+    await ctrl.setContext('ds', 'open');
+    await ctrl.show(req('first'));
+    const merging = ctrl.merge(0, invalidate);
+    expect(mergeRequest).toHaveBeenCalledWith('ds', 'first', { expect: { target: 0 } });
+    await ctrl.show(req('second'));
+    pending.reject(new ApiError(409, 'Moved', { code: 'head-moved' }));
+    await merging;
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(ctrl.open?.id).toBe('second');
+  });
+
   it('resets loadingMore when a full refresh supersedes an in-flight More fetch', async () => {
     const delayedMore = deferred<ChangeRequestList>();
     let listCall = 0;

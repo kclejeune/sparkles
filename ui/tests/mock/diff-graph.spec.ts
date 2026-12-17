@@ -443,3 +443,14 @@ test('removed objects open at the base and keep their revision across Explore an
   await expect(page).toHaveURL(/query\?.*at=commit%3A2/);
   await expect(page.locator('.cm-content')).toContainText('DESCRIBE <http://example.org/bob>');
 });
+
+test('a time-lapse removal opens at the displayed step base', async ({ page }) => {
+  await page.goto(diffUrl(3, 0));
+  await expect.poll(async () => (await drawn(page)).nodes.length).toBeGreaterThan(0);
+  await view(page).getByRole('combobox', { name: 'Steps a second' }).selectOption('10');
+  await view(page).getByRole('button', { name: 'Play the time-lapse' }).click();
+  await expect(view(page).getByText('step 3/3')).toBeVisible();
+  await view(page).getByRole('button', { name: 'List', exact: true }).click();
+  await view(page).getByRole('button', { name: '<http://example.org/bob>', exact: true }).click();
+  await expect(page).toHaveURL(/at=commit%3A2/);
+});

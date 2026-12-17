@@ -2,7 +2,7 @@
 // (ui/src/routes/workbench/change-requests/+page.svelte). Extracted so async
 // interleavings (pagination vs. full refresh, delayed creation across filter or
 // dataset navigation and newer selections) can be tested directly.
-import { errorMessage } from './api';
+import { ApiError, errorMessage } from './api';
 import { toasts } from './app.svelte';
 import {
   createRequest,
@@ -192,7 +192,11 @@ export class ChangeRequestsPageState {
   }
 
   /** Run `f` on the open request, then show it and the list as they are now. */
-  async act(f: (ds: string, r: ChangeRequest) => Promise<unknown>, done: string): Promise<void> {
+  async act(
+    f: (ds: string, r: ChangeRequest) => Promise<unknown>,
+    done: string,
+    onMoved?: () => void,
+  ): Promise<void> {
     if (!this.ds || !this.open) return;
     const currentDs = this.ds;
     const target = this.open;
@@ -209,6 +213,13 @@ export class ChangeRequestsPageState {
       this.reviewBody = '';
       await this.refresh(false);
     } catch (e) {
+      if (onMoved && e instanceof ApiError && e.code === 'head-moved') {
+        if (gen === this.#detailGen && this.#viewGen === viewAtStart && this.open === target) {
+          onMoved();
+          await this.show(target);
+        }
+        return;
+      }
       this.#deps.toastError('The server refused', e);
     } finally {
       if (busyGen === this.#busyGen) {
@@ -233,8 +244,12 @@ export class ChangeRequestsPageState {
     return this.act((d, r) => this.#deps.updateRequest(d, r.id, { status }), done);
   }
 
-  merge(): Promise<void> {
-    return this.act((d, r) => this.#deps.mergeRequest(d, r.id), 'Merged');
+  merge(target: number, onMoved: () => void): Promise<void> {
+    return this.act(
+      (d, r) => this.#deps.mergeRequest(d, r.id, { expect: { target } }),
+      'Merged',
+      onMoved,
+    );
   }
 
   async submit(): Promise<void> {

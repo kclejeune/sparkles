@@ -129,8 +129,11 @@ export const reviewRequest = (
   r: { verdict: Verdict; body?: string; head?: number },
 ) => json<ChangeRequest>(`/$/change-requests/${enc(ds)}/${enc(id)}/reviews`, post(r));
 
-export const mergeRequest = (ds: string, id: string, m: { message?: string } = {}) =>
-  json<unknown>(`/$/change-requests/${enc(ds)}/${enc(id)}/merge`, post(m));
+export const mergeRequest = (
+  ds: string,
+  id: string,
+  m: { message?: string; expect: { target: number } },
+) => json<unknown>(`/$/change-requests/${enc(ds)}/${enc(id)}/merge`, post(m));
 
 /** How a state reads. */
 export function stateLabel(s: RequestState): string {

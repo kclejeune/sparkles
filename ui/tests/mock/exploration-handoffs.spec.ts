@@ -67,3 +67,103 @@ test('server dump and graph download use separate actions', async ({ page }) => 
   await expect(link).toHaveAttribute('href', '/foaf/data?default');
   await expect(link).toHaveAttribute('download', '');
 });
+
+test('a schema failure waits for an explicit reload in the same scope', async ({ page }) => {
+  let calls = 0;
+  await page.route('**/$/schema/foaf?**', (route) =>
+    route.fulfill({ status: 503, json: { error: 'offline ' + ++calls } }),
+  );
+  await page.goto('/ui/explore?ds=foaf&tab=schema');
+  await expect(page.getByText('Could not load the schema.')).toBeVisible();
+  await page.getByRole('tab', { name: 'Text search' }).click();
+  await page.getByRole('tab', { name: 'Schema', exact: true }).click();
+  await expect(page.getByText(/offline 1/)).toBeVisible();
+  expect(calls).toBe(1);
+  await page.getByRole('button', { name: 'Reload schema' }).click();
+  await expect(page.getByText(/offline 2/)).toBeVisible();
+  expect(calls).toBe(2);
+});
+
+test('a text hit supersedes the earlier schema and graph changes reload focused properties', async ({
+  page,
+}) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  const graphs: string[] = [];
+  await page.route('**/$/schema/foaf?**', async (route) => {
+    const graph = new URL(route.request().url()).searchParams.get('graph')!;
+    graphs.push(graph);
+    if (graphs.length === 1) {
+      await pending;
+      return route.fulfill({ status: 503, json: { error: 'stale schema' } });
+    }
+    return route.continue();
+  });
+  await page.route('**/foaf/sparql**', (route) => {
+    const query = route.request().postData() || '';
+    const uri = (value: string) => ({ type: 'uri', value });
+    const graph = new URL(route.request().url()).searchParams.get('default-graph-uri');
+    const row = query.includes('text:query')
+      ? { s: uri('urn:hit'), graph: uri('urn:source') }
+      : query.includes('SELECT ?p ?o WHERE { <urn:hit>')
+        ? {
+            p: uri('urn:prop'),
+            o: { type: 'literal', value: graph ? 'named value' : 'default value' },
+          }
+        : null;
+    if (!row) return route.continue();
+    return route.fulfill({
+      json: { queryType: 'SELECT', vars: Object.keys(row), rows: [Object.values(row)] },
+    });
+  });
+  try {
+    await page.goto('/ui/explore?ds=foaf&tab=schema');
+    await expect.poll(() => graphs).toEqual(['default']);
+    await page.getByRole('tab', { name: 'Text search' }).click();
+    await page.getByRole('checkbox', { name: 'named graphs' }).check();
+    await page.getByRole('textbox', { name: 'Full-text query' }).fill('hit');
+    await page.getByTitle('Open urn:hit in the graph').click();
+    await expect(page.getByText('named value', { exact: false }).first()).toBeVisible();
+    await page.getByRole('tab', { name: 'Schema', exact: true }).click();
+    await expect.poll(() => graphs).toEqual(['default', 'urn:source']);
+    release();
+    await expect(page.getByText('Loading schema…')).toHaveCount(0);
+    await expect(page.getByText(/stale schema/)).toHaveCount(0);
+    await page.getByRole('combobox', { name: 'Graph', exact: true }).selectOption('default');
+    await page.getByRole('tab', { name: 'Graph', exact: true }).click();
+    await expect(page.getByText('default value', { exact: false }).first()).toBeVisible();
+  } finally {
+    release();
+  }
+});
+
+test('switching branches starts a new schema read before the old branch replies', async ({
+  page,
+}) => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => (release = resolve));
+  const reads: string[] = [];
+  await page.route('**/$/schema/*', async (route) => {
+    const target = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
+    reads.push(target);
+    if (target === 'main') await pending;
+    return route.fulfill({ status: 503, json: { error: 'offline for ' + target } });
+  });
+  try {
+    await page.goto('/ui/explore?ds=foaf&tab=schema');
+    await expect.poll(() => reads).toEqual(['main']);
+    // Navigate within the same SvelteKit page, keeping the old request in flight.
+    await page.evaluate(() => {
+      const link = document.createElement('a');
+      link.href = '/ui/explore?ds=foaf&tab=schema&branch=next';
+      document.body.append(link);
+      link.click();
+      link.remove();
+    });
+    await expect.poll(() => reads).toEqual(['main', 'next']);
+    release();
+    await expect(page.getByText('offline for next')).toBeVisible();
+  } finally {
+    release();
+  }
+});

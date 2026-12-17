@@ -141,10 +141,6 @@
         : null,
     );
   });
-  function entityGraph(graphs: (string | null)[]): string | null {
-    return graphs.find((g) => isNamedGraphIri(g)) ?? null;
-  }
-
   function formatGraphLabel(graph: string | null): string {
     const norm = normalizeDiffGraph(graph);
     if (!norm) return 'default graph';
@@ -281,7 +277,7 @@
                 {#each visible as entity (entity.iri)}
                   {@const revision = entityRevision(request, diff!, entity)}
                   {@const br = branchParamForLink(revision.branch)}
-                  {@const gr = entityGraph(entity.graphs)}
+                  {@const gr = revision.graph}
                   <li>
                     <a
                       class="entity-link"

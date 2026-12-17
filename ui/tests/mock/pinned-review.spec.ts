@@ -86,3 +86,67 @@ test('review pages pin both commits, link removals to the base and reject a move
   await expect(page.getByText(/Could not read branch diff/)).toBeVisible();
   await expect(approve).toBeDisabled();
 });
+
+test('a governed merge pins the target and reloads review on head-moved', async ({ page }) => {
+  const request = {
+    id: 'approved',
+    dataset: 'uni',
+    vocabulary: 'demo',
+    source: 'dev',
+    sourceHead: 7,
+    target: 'main',
+    title: 'Merge terms',
+    author: 'alice',
+    status: 'review',
+    state: 'approved',
+    yourRoles: ['approver'],
+    approvals: { required: 1, approvedBy: ['bob'], changesBy: [] },
+    updated: new Date().toISOString(),
+  };
+  let target = 4;
+  const merges: unknown[] = [];
+  await page.route('**/$/vocabularies/uni', (r) => r.fulfill({ json: { vocabularies: [] } }));
+  await page.route('**/$/change-requests/uni**', (r) => {
+    if (r.request().url().endsWith('/merge')) {
+      merges.push(r.request().postDataJSON());
+      target = 5;
+      return r.fulfill({
+        status: 409,
+        json: { code: 'head-moved', error: 'Release branch advanced' },
+      });
+    }
+    return r.fulfill({
+      json: r.request().url().endsWith('/approved') ? request : { changeRequests: [request] },
+    });
+  });
+  await page.route('**/uni/diff?**', (r) =>
+    r.fulfill({
+      json: {
+        datasetId: 'd',
+        from: { commit: { seq: target } },
+        to: { commit: { seq: 7 } },
+        added: 1,
+        removed: 1,
+        quads: ['-', '+'].map((op) => ({
+          subject: '<urn:moved>',
+          predicate: '<urn:p>',
+          object: '"value"',
+          op,
+          graph: op === '-' ? '<urn:a>' : '<urn:b>',
+        })),
+      },
+    }),
+  );
+  await page.goto('/ui/workbench/change-requests?ds=uni');
+  await page.getByRole('button', { name: 'Merge terms' }).click();
+  const href = await page.getByTitle('Open urn:moved in Browse').getAttribute('href');
+  expect(Object.fromEntries(new URL(href!, page.url()).searchParams)).toMatchObject({
+    graph: 'urn:b',
+    branch: 'dev',
+    at: 'commit:7',
+  });
+  await page.getByRole('button', { name: 'Merge', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'A branch moved' })).toBeVisible();
+  expect(merges).toEqual([{ expect: { target: 4 } }]);
+  await expect(page.getByRole('link', { name: 'Schema of main at commit 5' })).toBeVisible();
+});

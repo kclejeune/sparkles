@@ -62,6 +62,8 @@ export type ChangedEntity = {
   iri: string;
   added: number;
   removed: number;
+  /** A graph on the same side as the revision chosen for the link. */
+  linkGraph: string | null;
   /** Distinct normalized graphs in which quads touching this entity changed (`null` means default graph). */
   graphs: (string | null)[];
 };
@@ -171,16 +173,23 @@ export function extractChangedEntities(
 ): ChangedEntity[] {
   const filtered =
     opts.graphs && opts.graphs.length > 0 ? filterDiffQuads(quads, { graphs: opts.graphs }) : quads;
-  const map = new Map<string, { added: number; removed: number; graphs: Set<string | null> }>();
+  const map = new Map<
+    string,
+    { added: number; removed: number; linkGraph: string | null; graphs: Set<string | null> }
+  >();
 
   const touch = (iri: string, op: '+' | '-', graph: string | null) => {
     let entry = map.get(iri);
     if (!entry) {
-      entry = { added: 0, removed: 0, graphs: new Set() };
+      entry = { added: 0, removed: 0, linkGraph: null, graphs: new Set() };
       map.set(iri, entry);
     }
-    if (op === '+') entry.added++;
-    else entry.removed++;
+    // Once an addition exists, links use the after side, even for moves to default.
+    if (op === '+') {
+      if (!entry.added) entry.linkGraph = null;
+      entry.added++;
+    } else entry.removed++;
+    if ((op === '+' || !entry.added) && isNamedGraphIri(graph)) entry.linkGraph ??= graph;
     entry.graphs.add(graph);
   };
 
@@ -204,6 +213,7 @@ export function extractChangedEntities(
       iri,
       added: info.added,
       removed: info.removed,
+      linkGraph: info.linkGraph,
       graphs: [...info.graphs].sort((a, b) =>
         a === null ? -1 : b === null ? 1 : a.localeCompare(b),
       ),
@@ -222,11 +232,15 @@ export function revisionPair(d: import('./api').Diff) {
 export function entityRevision(
   request: ChangeRequest,
   d: import('./api').Diff,
-  entity: ChangedEntity,
+  entity: Pick<ChangedEntity, 'added' | 'linkGraph'>,
 ) {
   const before = entity.added === 0;
   const branch = before || request.status === 'merged' ? request.target : request.source;
-  return { branch, at: before ? revisionPair(d).from : revisionPair(d).to };
+  return {
+    branch,
+    graph: entity.linkGraph,
+    at: before ? revisionPair(d).from : revisionPair(d).to,
+  };
 }
 
 export function sameReview(a: import('./api').Diff, b: import('./api').Diff) {

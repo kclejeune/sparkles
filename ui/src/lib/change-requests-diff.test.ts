@@ -164,24 +164,28 @@ describe('change-requests-diff helpers', () => {
         iri: 'http://ex.org/Researcher',
         added: 2,
         removed: 1,
+        linkGraph: 'http://ex.org/g1',
         graphs: [null, 'http://ex.org/g1'],
       },
       {
         iri: 'http://ex.org/Annotation',
         added: 1,
         removed: 0,
+        linkGraph: 'http://ex.org/g1',
         graphs: ['http://ex.org/g1'],
       },
       {
         iri: 'http://ex.org/Person',
         added: 1,
         removed: 0,
+        linkGraph: 'http://ex.org/g1',
         graphs: ['http://ex.org/g1'],
       },
       {
         iri: 'http://ex.org/Student',
         added: 1,
         removed: 0,
+        linkGraph: null,
         graphs: ['_:bgraph'],
       },
     ]);
@@ -260,12 +264,25 @@ it('opens removals on the base and rejects a changed target or dataset', () => {
     added: 0,
     removed: 1,
   } as import('./api').Diff;
-  const entity = { iri: 'urn:gone', graphs: [null], added: 0, removed: 1 };
-  expect(entityRevision(baseReq(), d, entity)).toEqual({ branch: 'main', at: 'commit:5' });
-  expect(entityRevision(baseReq(), d, { ...entity, added: 1 })).toEqual({
-    branch: baseReq().source,
-    at: 'commit:12',
+  const [entity] = extractChangedEntities([quad('-', '<urn:gone>', '<urn:p>', '"old"', '<urn:a>')]);
+  expect(entityRevision(baseReq(), d, entity)).toEqual({
+    branch: 'main',
+    graph: 'urn:a',
+    at: 'commit:5',
   });
+  for (const graph of ['urn:b', null]) {
+    const move = [
+      quad('-', '<urn:moved>', '<urn:p>', '"old"', '<urn:a>'),
+      quad('+', '<urn:moved>', '<urn:p>', '"new"', graph),
+    ];
+    for (const rows of [move, [...move].reverse()]) {
+      expect(entityRevision(baseReq(), d, extractChangedEntities(rows)[0])).toEqual({
+        branch: baseReq().source,
+        graph,
+        at: 'commit:12',
+      });
+    }
+  }
   expect(sameReview(d, { ...d, datasetId: 'replacement' })).toBe(false);
   expect(sameReview(d, { ...d, from: d.to })).toBe(false);
 });
