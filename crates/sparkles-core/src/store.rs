@@ -11079,14 +11079,15 @@ impl Store {
                 drop(extra_quads);
             }
             let before = builder.input_quads();
-            for s in extra {
-                builder.add_source_classified(s).map_err(|e| match e {
-                    crate::builder::AddSourceError::Source(e) => {
-                        classify_source_error(e, matches!(s.data, crate::io::SourceData::File(_)))
-                    }
+            builder
+                .add_sources_classified(extra)
+                .map_err(|(index, e)| match e {
+                    crate::builder::AddSourceError::Source(e) => classify_source_error(
+                        e,
+                        matches!(extra[index].data, crate::io::SourceData::File(_)),
+                    ),
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
-            }
             parsed = builder.input_quads() - before;
             if let Some((keys, remaining)) = builder.take_tapped(parsed) {
                 sourced = Some(keys);

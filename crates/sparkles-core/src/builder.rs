@@ -609,6 +609,65 @@ impl Builder {
         &self,
         src: &Source,
     ) -> std::result::Result<(), AddSourceError> {
+        self.report(&format!("parsing {}", src.name));
+        self.parse_document(src, 1).map(|p| self.add_prefixes(p))
+    }
+
+    /// Parse independent documents in bounded windows. Each active document
+    /// takes one encoder slot and an equal part of the shared label and
+    /// decoded-buffer allowances. One-shot streams and explicitly buffered
+    /// inputs retain their single-document read and error semantics.
+    pub(crate) fn add_sources_classified(
+        &self,
+        sources: &[Source],
+    ) -> std::result::Result<(), (usize, AddSourceError)> {
+        use crate::io::{ParseMode, SourceData};
+        let mut start = 0;
+        while start < sources.len() {
+            let window = sources[start..]
+                .iter()
+                .take(self.memory.workers)
+                .take_while(|s| {
+                    s.parse_mode != ParseMode::Buffered
+                        && s.format.rdf().is_some()
+                        && match &s.data {
+                            SourceData::Bytes(_) => true,
+                            // Never open a FIFO ahead of its turn.
+                            SourceData::File(path) => path.is_file(),
+                            SourceData::Reader(_) => false,
+                        }
+                })
+                .count();
+            if window < 2 {
+                self.add_source_classified(&sources[start])
+                    .map_err(|e| (start, e))?;
+                start += 1;
+                continue;
+            }
+            let batch = &sources[start..start + window];
+            for s in batch {
+                self.report(&format!("parsing {}", s.name));
+            }
+            // Collect in input order. A parallel Result reduction would
+            // return whichever worker failed first, and prefix collisions
+            // must always be resolved by the last successful document.
+            let results: Vec<_> = batch
+                .par_iter()
+                .map(|s| self.parse_document(s, window))
+                .collect();
+            for (i, result) in results.into_iter().enumerate() {
+                self.add_prefixes(result.map_err(|e| (start + i, e))?);
+            }
+            start += window;
+        }
+        Ok(())
+    }
+
+    fn parse_document(
+        &self,
+        src: &Source,
+        documents: usize,
+    ) -> std::result::Result<BTreeMap<String, String>, AddSourceError> {
         struct TrackedSink<S> {
             inner: S,
             sink_err: Arc<Mutex<Option<Error>>>,
@@ -628,10 +687,12 @@ impl Builder {
                 })
             }
         }
-        let scope = self.new_scope();
+        let scope = Arc::new(LabelScope::new(
+            self.tmp.path(),
+            self.memory.share(512) / documents,
+        ));
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
-        self.report(&format!("parsing {}", src.name));
-        let prefixes = match lines::parse(src, self.memory, || TrackedSink {
+        match lines::parse(src, self.memory, documents, || TrackedSink {
             inner: {
                 // Successful parsers explicitly finish their sinks. On an
                 // error, discard any incomplete batch without retrying I/O.
@@ -641,17 +702,15 @@ impl Builder {
             },
             sink_err: Arc::clone(&sink_err),
         }) {
-            Ok(prefixes) => prefixes,
+            Ok(prefixes) => Ok(prefixes),
             Err(e) => {
                 if let Some(se) = sink_err.lock().take() {
                     return Err(AddSourceError::Sink(se));
                 }
                 self.record_failure(&e);
-                return Err(AddSourceError::Source(e));
+                Err(AddSourceError::Source(e))
             }
-        };
-        self.add_prefixes(prefixes);
-        Ok(())
+        }
     }
 
     // Explicit calls return the original error. Keep a diagnostic for finish

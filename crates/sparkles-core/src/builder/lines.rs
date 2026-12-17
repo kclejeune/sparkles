@@ -3,21 +3,34 @@
 use super::memory::{BuildPlan, MIB, exceeded};
 use crate::codec::Codec;
 use crate::error::Result;
-use crate::io::{QuadSink, RdfFormat, SinkAdapter, Source, SourceData, parse_source};
+use crate::io::{QuadSink, RdfFormat, SinkAdapter, Source, SourceData};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 pub(super) fn parse<S: QuadSink>(
     src: &Source,
     plan: BuildPlan,
+    documents: usize,
     make_sink: impl Fn() -> S + Sync,
 ) -> Result<BTreeMap<String, String>> {
+    let mut input = src.as_io_ref();
+    let workers = if documents == 1 { plan.workers } else { 1 };
+    if documents > 1 {
+        // Do not multiply the default Turtle/TriG probe by the number
+        // of sources. A smaller explicit source allowance still wins.
+        let share = plan.share(128) / documents;
+        let default = match src.format.rdf() {
+            Some(RdfFormat::Turtle | RdfFormat::TriG) => 128 * MIB,
+            _ => 8 * MIB,
+        };
+        input.auto_buffer_bytes = Some(src.auto_buffer_bytes.unwrap_or(default).min(share));
+    }
     let Some(limit) = stream_limit(src, plan)? else {
-        return parse_source(src, plan.workers, make_sink);
+        return sparkles_io::io::parse_source_ref(&input, workers, || SinkAdapter(make_sink()));
     };
     sparkles_io::io::parse_line_stream_ref(
-        &src.as_io_ref(),
-        plan.workers,
+        &input,
+        workers,
         |inner| Box::new(Lines::new(inner, limit, src.lenient)),
         || SinkAdapter(make_sink()),
     )
@@ -504,5 +517,109 @@ mod tests {
         let builder = Builder::with_plan(&dir.path().join("index"), opts, plan).unwrap();
         builder.add_source(&src).unwrap();
         assert_eq!(builder.finish().unwrap().quads, 2);
+    }
+
+    #[test]
+    fn ordered_documents_keep_blank_nodes_local_and_last_prefix_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = (0..49)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.ttl.gz"));
+                let doc = format!(
+                    "@prefix local: <urn:doc{i}:> .\r\n_:a <urn:same> _:a .\n_:a local:p {i} ."
+                );
+                std::fs::write(&path, gzip(doc.as_bytes())).unwrap();
+                Source::from_path(&path, None).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            build: BuildOptions {
+                threads: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(store.load(&sources).unwrap(), 98);
+        assert_eq!(store.prefixes()["local"], "urn:doc48:");
+        let snap = store.snapshot();
+        let mut subjects = std::collections::HashMap::new();
+        snap.for_each_quad(|q| {
+            let seen = subjects.entry(q[0]).or_insert((0, false));
+            seen.0 += 1;
+            seen.1 |= q[0] == q[2];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(subjects.len(), 49);
+        assert!(subjects.values().all(|&pair| pair == (2, true)));
+    }
+
+    #[test]
+    fn concurrent_documents_report_the_first_error_and_publish_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inputs = Vec::new();
+        for i in 0..8 {
+            let path = dir.path().join(format!("part-{i}.nt.gz"));
+            let data = match i {
+                5 => format!("{}broken\n", "<urn:s> <urn:p> <urn:o> .\n".repeat(10000)),
+                6 => "broken right away\n".to_string(),
+                _ => format!("<urn:s{i}> <urn:p> <urn:o> .\n"),
+            };
+            std::fs::write(&path, gzip(data.as_bytes())).unwrap();
+            inputs.push(Source::from_path(&path, None).unwrap());
+        }
+        let store = crate::store::Store::in_memory(crate::store::StoreOptions {
+            build: BuildOptions {
+                threads: 4,
+                batch_quads: 128,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let err = store.load(&inputs).unwrap_err();
+        assert!(
+            matches!(&err, Error::RdfParse(s) if s.contains("part-5.nt.gz")),
+            "{err}"
+        );
+        assert_eq!(store.head_commit().seq, 0);
+        let mut damaged = gzip(&b"<urn:s> <urn:p> <urn:o> .\r\n".repeat(10000));
+        damaged.truncate(damaged.len() - 5);
+        std::fs::write(dir.path().join("part-5.nt.gz"), damaged).unwrap();
+        assert!(store.load(&inputs[..6]).is_err());
+        assert!(store.snapshot().is_empty());
+        assert_eq!(store.load(&inputs[..5]).unwrap(), 5);
+    }
+
+    #[test]
+    fn giant_record_split_before_lf_preserves_the_following_record() {
+        // Put CR exactly at the end of a decoded chunk. Force the second
+        // document through a different number of decompressor reads.
+        let dir = tempfile::tempdir().unwrap();
+        let head = "_:x <urn:p> \"";
+        let tail = "\" .\r";
+        let mut sources = Vec::new();
+        for n in [2, 6] {
+            let literal = "x".repeat(n * MIB - head.len() - tail.len());
+            let text = format!("{head}{literal}{tail}\n_:x <urn:q> _:x .\r");
+            sources.push(Source::from_bytes(
+                gzip(text.as_bytes()),
+                RdfFormat::NTriples,
+                None,
+            ));
+        }
+        let builder = Builder::new(
+            dir.path(),
+            BuildOptions {
+                threads: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        builder
+            .add_sources_classified(&sources)
+            .map_err(|(_, e)| e.into_inner())
+            .unwrap();
+        let meta = builder.finish().unwrap();
+        assert_eq!((meta.quads, meta.next_bnode), (4, 2));
     }
 }
