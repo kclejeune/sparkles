@@ -6,10 +6,17 @@
   import { resolve } from '$app/paths';
   import { app, toasts } from '$lib/app.svelte';
   import { askThread } from '$lib/ask-thread.svelte';
-  import { chipSuggestions, chipText, exploreTarget, type ThreadTurn } from '$lib/ask-thread';
+  import {
+    chipSuggestions,
+    chipText,
+    exploreTarget,
+    turnParams,
+    turnRevision,
+    type ThreadTurn,
+  } from '$lib/ask-thread';
   import { questionTitle, type TabQuestion } from '$lib/ask';
   import type { Feedback } from '$lib/ask-api';
-  import { tick } from 'svelte';
+  import { tick, flushSync } from 'svelte';
   import Icon from '../Icon.svelte';
   import AskTurn from './AskTurn.svelte';
   import AskComposer from './AskComposer.svelte';
@@ -40,6 +47,8 @@
   export function tabQuestion(t: ThreadTurn): TabQuestion {
     return {
       question: t.question,
+      context: t.context,
+      failure: t.failure ?? (t.status === 'stopped' ? 'Incomplete answer. Stopped.' : undefined),
       explanation: t.result?.explanation,
       assumptions: t.result?.assumptions,
       original: t.result?.query ?? '',
@@ -57,21 +66,29 @@
     const query = t.result?.query;
     if (!query) return;
     const question = tabQuestion(t);
-    if (askThread.openInQuery({ query, question, save, result: t.result?.results })) return;
+    const result = t.fallbackRows ? undefined : t.result?.results;
+    if (!save) {
+      // Let a docked editor restore this branch's tabs before adding the turn.
+      flushSync(() => {
+        app.queryBranch = t.branch ?? '';
+        app.queryAt = turnRevision(t) ?? '';
+      });
+    }
+    if (askThread.openInQuery({ query, question, save, result })) return;
     app.pendingQuery = {
       query,
       title: questionTitle(t.question),
+      result,
       question,
       ...(save ? { saveExample: true } : {}),
     };
     if (!compact) askThread.open = false;
-    void goto(resolve('/query'));
+    void goto(`${resolve('/query')}?${turnParams(ds, t)}`);
   }
 
   function openInExplore(t: ThreadTurn) {
     const iri = exploreTarget(t);
-    const q = new URLSearchParams({ ds });
-    if (iri) q.set('iri', iri);
+    const q = turnParams(ds, t, iri ?? undefined);
     void goto(`${resolve('/explore')}?${q}`);
   }
 
@@ -120,7 +137,7 @@
           {/if}
         </div>
       {/if}
-      {#each turns as t (t.key)}
+      {#each turns as t (t)}
         <AskTurn
           turn={t}
           {ds}

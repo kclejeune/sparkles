@@ -526,15 +526,23 @@ export async function askStream(
     body: JSON.stringify(body),
     signal,
   });
+  let complete = false;
+  const checkEnd = () => {
+    if (signal?.aborted) throw new DOMException('Stopped', 'AbortError');
+    if (!complete)
+      throw new Error('Incomplete answer. The stream ended before the final usage event.');
+  };
   const parser = new SseParser();
   const deliver = (text: string) => {
     for (const { event, data } of parser.push(text)) {
+      if (complete) continue;
       let parsed: unknown;
       try {
         parsed = JSON.parse(data);
       } catch {
-        continue;
+        throw new Error('Incomplete answer. The stream contained an invalid event.');
       }
+      if (event === 'usage' && parsed && typeof parsed === 'object') complete = true;
       if (event === 'result') {
         const r = parsed as AskResult;
         if (r.results) {
@@ -555,6 +563,7 @@ export async function askStream(
   const reader = res.body?.getReader();
   if (!reader) {
     deliver((await res.text()) + '\n\n');
+    checkEnd();
     return;
   }
   const dec = new TextDecoder();
@@ -571,6 +580,7 @@ export async function askStream(
       deliver(dec.decode(value, { stream: true }));
     }
     deliver(dec.decode() + '\n\n');
+    checkEnd();
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

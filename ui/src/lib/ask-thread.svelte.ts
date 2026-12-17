@@ -25,6 +25,7 @@ import {
   threadsFromRecords,
   turnFromRecord,
   turnKey,
+  turnRevision,
   type AskContextChip,
   type AskTarget,
   type Thread,
@@ -123,6 +124,17 @@ class AskThreadState {
    * either changed is dropped, so that one person's answers never land in another's.
    */
   #gen = 0;
+  #selection = 0;
+  #historyRequest = 0;
+  #feedback = new WeakMap<ThreadTurn, symbol>();
+  #reruns = new WeakMap<ThreadTurn, symbol>();
+  deleting = $state(false);
+  #failedDeletes = $state<Record<string, string[]>>({});
+  get remaining() {
+    const id = this.thread.id;
+    const ids = id && Object.hasOwn(this.#failedDeletes, id) && this.#failedDeletes[id];
+    return id && ids ? { id, ids } : null;
+  }
   #sink: AskSink | null = null;
   /** Where the focus was before the drawer opened. */
   #returnFocus: (() => void) | null = null;
@@ -149,14 +161,17 @@ class AskThreadState {
   /** Follow the open dataset: its status, its thread of this tab and its history. */
   async setDataset(ds: string | null, principal: string | null) {
     const someoneElse = principal !== this.#principal;
+    if (ds === this.ds && !someoneElse) return;
+    this.stop();
     if (someoneElse) {
       this.#principal = principal;
       this.mode = loadAskPrefs(principal).mode;
     }
-    if (ds === this.ds && !someoneElse) return;
     // another dataset, or another person: nothing of the last one stays on screen
     this.#gen++;
-    this.stop();
+    this.#selection++;
+    this.#failedDeletes = {};
+    this.deleting = false;
     this.ds = ds;
     this.status = null;
     this.history = null;
@@ -251,6 +266,7 @@ class AskThreadState {
   }
 
   newThread() {
+    this.#selection++;
     this.stop();
     this.thread = { turns: [] };
     this.chipRemoved = false;
@@ -260,6 +276,12 @@ class AskThreadState {
   }
 
   stop() {
+    const turn = this.runningTurn;
+    if (turn) {
+      turn.status = 'stopped';
+      turn.step = undefined;
+      this.#persist();
+    }
     this.#controller?.abort();
     this.#controller = null;
   }
@@ -278,23 +300,49 @@ class AskThreadState {
     } = {},
   ) {
     const ds = this.ds;
-    if (!ds || !question.trim()) return;
+    if (
+      !ds ||
+      !question.trim() ||
+      this.deleting ||
+      (o.retry && !this.thread.turns.includes(o.retry))
+    )
+      return;
     // the Query page's state, or the branch and state of the page on screen; a state the
     // Query page cannot read asks nothing
-    const extras: Partial<askApi.AskRequest> | null = this.#sink
-      ? this.#sink.extras()
-      : targetBody(o.retry ? { branch: o.retry.branch, at: o.retry.readAt } : this.pageTarget);
-    if (!extras) return;
-    this.stop();
     const chip = o.retry ? o.retry.chip : (this.chip ?? undefined);
+    const extras: Partial<askApi.AskRequest> | null = o.retry
+      ? {
+          ...targetBody({ branch: o.retry.branch, at: turnRevision(o.retry) }),
+          reasoning: o.retry.reasoning,
+          maxRows: o.retry.maxRows,
+        }
+      : this.#sink
+        ? this.#sink.extras()
+        : targetBody(this.pageTarget);
+    if (!extras) return;
+    if (chip?.kind === 'commit') extras.at = `commit:${chip.commit}`;
+    this.#selection++;
+    this.stop();
     const earlier = o.retry
       ? this.thread.turns.slice(0, this.thread.turns.indexOf(o.retry))
       : this.thread.turns;
-    const context = threadContext(earlier, chip);
-    const run = this.mode === 'run';
+    const context =
+      o.retry?.context ??
+      threadContext(
+        earlier.filter(
+          (t) =>
+            (t.branch ?? '') === (extras.branch ?? '') && (t.readAt ?? '') === (extras.at ?? ''),
+        ),
+        chip,
+      );
+    const run = o.retry?.run ?? this.mode === 'run';
     const summary = !!this.status?.summary;
     const turn: ThreadTurn = {
-      key: o.retry?.key ?? turnKey(),
+      key: turnKey(),
+      run,
+      context,
+      reasoning: extras.reasoning,
+      maxRows: extras.maxRows,
       question,
       chip,
       status: 'running',
@@ -302,7 +350,7 @@ class AskThreadState {
       trail: [],
       at: new Date().toISOString(),
       ...(extras.branch ? { branch: extras.branch } : {}),
-      ...(extras.at && !this.#sink ? { readAt: extras.at } : {}),
+      ...(extras.at ? { readAt: extras.at } : {}),
     };
     if (o.retry) {
       const i = this.thread.turns.indexOf(o.retry);
@@ -310,9 +358,12 @@ class AskThreadState {
     } else this.thread.turns.push(turn);
     // the state proxy of the turn
     const t = this.thread.turns.find((x) => x.key === turn.key)!;
+    this.#persist();
     const controller = new AbortController();
     this.#controller = controller;
-    const sink = this.#sink?.begin({ question, context, run, controller }) ?? null;
+    const sink = o.retry
+      ? null
+      : (this.#sink?.begin({ question, context, run, controller }) ?? null);
     const mode = o.mode ?? (this.source === 'auto' ? undefined : this.source);
     const body: askApi.AskRequest = {
       ...extras,
@@ -333,7 +384,8 @@ class AskThreadState {
         ds,
         body,
         (e) => {
-          if (gen !== this.#gen) return;
+          if (gen !== this.#gen || this.#controller !== controller || controller.signal.aborted)
+            return;
           reduceTurn(t, e, { run, summary });
           if (e.event === 'usage' && e.data.threadId && !this.thread.id)
             this.thread.id = e.data.threadId;
@@ -350,11 +402,12 @@ class AskThreadState {
         t.failure = failureOf(err, e);
       }
     } finally {
-      if (this.#controller === controller) this.#controller = null;
+      const current = gen === this.#gen && this.#controller === controller;
+      if (current) this.#controller = null;
       if (t.status === 'running') t.status = t.failure ? 'failed' : 'done';
       t.step = undefined;
       sink?.end(error);
-      if (gen === this.#gen) {
+      if (current) {
         this.#persist();
         if (this.status?.historyDays) void this.loadHistory();
       }
@@ -363,6 +416,7 @@ class AskThreadState {
 
   /** The history's threads. */
   async loadHistory() {
+    const request = ++this.#historyRequest;
     const ds = this.ds;
     if (!ds || !this.status?.historyDays) {
       this.history = null;
@@ -371,41 +425,85 @@ class AskThreadState {
     const gen = this.#gen;
     try {
       const list = await askApi.askHistory(ds, undefined, { limit: 500 });
-      if (gen === this.#gen) {
+      if (gen === this.#gen && request === this.#historyRequest) {
         this.history = threadsFromRecords(list);
         this.historyError = null;
       }
     } catch (e) {
-      if (gen === this.#gen) this.historyError = api.errorMessage(e);
+      if (gen === this.#gen && request === this.#historyRequest)
+        this.historyError = api.errorMessage(e);
     }
   }
 
   /** Reopen a thread of the history, its turns from their stored answers. */
   async reopen(id: string) {
     const ds = this.ds;
-    if (!ds) return;
+    if (!ds || this.deleting) return;
     this.stop();
-    const gen = this.#gen;
-    const list = await askApi.askHistory(ds, undefined, { thread: id, limit: 1000 });
-    if (gen !== this.#gen) return;
-    this.thread = { id, turns: list.map(turnFromRecord) };
-    this.chipRemoved = true;
-    this.#persist();
+    const selection = ++this.#selection;
+    try {
+      const list = await askApi.askHistory(ds, undefined, { thread: id, limit: 1000 });
+      if (selection !== this.#selection) return;
+      if (list.some((r) => (r.thread ?? r.id) !== id))
+        throw new Error('History returned another thread.');
+      this.thread = { id, turns: list.map(turnFromRecord) };
+      this.chipRemoved = true;
+      this.draft = '';
+      this.#persist();
+    } catch (e) {
+      if (selection === this.#selection) throw e;
+    }
   }
 
-  /** Delete a thread's records from the history. */
+  /** Retry only the IDs left in the confirmed set, never newer turns. */
   async deleteThread(id: string) {
     const ds = this.ds;
-    if (!ds) return;
-    const list = await askApi.askHistory(ds, undefined, { thread: id, limit: 1000 });
-    for (const r of list) await askApi.deleteAsk(ds, r.id);
-    if (this.thread.id === id) this.newThread();
-    await this.loadHistory();
+    if (!ds || this.deleting || this.thread.id !== id || this.running) return;
+    const gen = this.#gen;
+    const selection = ++this.#selection;
+    this.deleting = true;
+    try {
+      let ids = this.remaining?.id === id ? this.remaining.ids : null;
+      if (!ids) {
+        const list = await askApi.askHistory(ds, undefined, { thread: id, limit: 1000 });
+        if (selection !== this.#selection) return;
+        if (list.some((r) => !r.id || (r.thread ?? r.id) !== id))
+          throw new Error('History returned another thread.');
+        ids = [...new Set(list.map((r) => r.id))];
+      }
+      const pending = new Set(ids);
+      for (const record of ids) {
+        if (gen !== this.#gen) return;
+        try {
+          await askApi.deleteAsk(ds, record);
+          pending.delete(record);
+        } catch (e) {
+          if (e instanceof api.ApiError && e.status === 404) pending.delete(record);
+        }
+      }
+      if (gen !== this.#gen) return;
+      if (pending.size) this.#failedDeletes = { ...this.#failedDeletes, [id]: [...pending] };
+      else delete this.#failedDeletes[id];
+      if (this.thread.id === id) {
+        this.thread.turns = this.thread.turns.filter(
+          (t) => !t.id || pending.has(t.id) || !ids.includes(t.id),
+        );
+        if (!this.thread.turns.length && !pending.size && selection === this.#selection)
+          this.newThread();
+        else this.#persist();
+      }
+      await this.loadHistory();
+    } finally {
+      if (gen === this.#gen) this.deleting = false;
+    }
   }
 
   async feedback(t: ThreadTurn, outcome: askApi.Feedback) {
-    if (!this.ds || !t.id) return;
+    if (!this.ds || !t.id || !this.thread.turns.includes(t)) return;
+    const token = Symbol();
+    this.#feedback.set(t, token);
     await askApi.askFeedback(this.ds, t.id, outcome);
+    if (!this.thread.turns.includes(t) || this.#feedback.get(t) !== token) return;
     t.feedback = outcome;
     this.#persist();
   }
@@ -414,9 +512,19 @@ class AskThreadState {
   async rerun(t: ThreadTurn): Promise<string | null> {
     const ds = this.ds && onBranch(this.ds, t.branch);
     const q = t.result?.query;
-    if (!ds || !q) return null;
+    if (!ds || !q || !this.thread.turns.includes(t)) return null;
+    const token = Symbol();
+    this.#reruns.set(t, token);
+    const thread = this.thread;
+    const gen = this.#gen;
+    const current = () =>
+      this.#reruns.get(t) === token &&
+      gen === this.#gen &&
+      this.thread === thread &&
+      thread.turns.includes(t) &&
+      t.result?.query === q;
     t.rerun = 'loading';
-    const commit = t.result?.commit ?? t.commit;
+    const commit = t.result?.commit ?? t.commit ?? t.result?.results?.meta?.commit;
     try {
       let note: string | null = null;
       let res: api.SparklesResult;
@@ -424,20 +532,30 @@ class AskThreadState {
         res = await api.query(ds, q, {
           send: 200,
           preview: { rows: 200, bytes: RESULT_BYTES },
-          ...(commit != null ? { at: `commit:${commit}` } : {}),
+          at: turnRevision(t),
+          reasoning: t.reasoning,
         });
       } catch (e) {
         // only a state the server no longer keeps falls back to the current one
         const gone = e instanceof api.ApiError && (e.status === 410 || e.code === 'history-gone');
+        if (!current()) return null;
         if (commit == null || !gone) throw e;
-        res = await api.query(ds, q, { send: 200, preview: { rows: 200, bytes: RESULT_BYTES } });
+        res = await api.query(ds, q, {
+          reasoning: t.reasoning,
+          send: 200,
+          preview: { rows: 200, bytes: RESULT_BYTES },
+        });
         note = `Commit ${commit} is no longer kept, so these rows are from the current state.`;
       }
+      if (!current()) return null;
+      t.fallbackRows = note != null;
       t.result = { ...(t.result ?? {}), results: res };
       t.rerun = 'done';
       t.rowsDropped = false;
+      this.#persist();
       return note;
     } catch (e) {
+      if (!current()) return null;
       t.rerun = 'failed';
       throw e;
     }

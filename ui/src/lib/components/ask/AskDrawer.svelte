@@ -7,7 +7,7 @@
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
-  import { app } from '$lib/app.svelte';
+  import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { askThread } from '$lib/ask-thread.svelte';
   import { dayGroup, threadLine } from '$lib/ask-thread';
@@ -142,7 +142,9 @@
         >
         {#if historyOpen}
           <div class="dropdown-menu" role="menu" aria-label="Earlier threads">
-            {#if !askThread.history}
+            {#if askThread.historyError}
+              <span class="dropdown-item" role="alert">{askThread.historyError}</span>
+            {:else if !askThread.history}
               <span class="dropdown-item faint">Loading…</span>
             {:else if !askThread.history.length}
               <span class="dropdown-item faint">No earlier threads</span>
@@ -151,10 +153,13 @@
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={askThread.deleting}
                   class="dropdown-item thread-item"
                   onclick={() => {
                     historyOpen = false;
-                    void askThread.reopen(t.id);
+                    void askThread
+                      .reopen(t.id)
+                      .catch((e) => toasts.error('Could not open the thread', e));
                   }}
                   ><span class="tq">{t.title}</span><span class="faint small"
                     >{dayGroup(t.at)}, {threadLine(t)}</span

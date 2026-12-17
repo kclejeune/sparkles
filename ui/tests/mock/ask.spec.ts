@@ -312,3 +312,40 @@ test("the check skips graph names, but not a variable or a prefixed name that en
     expect(dotted.terms.map((t) => t.iri)).toContain('http://example.org/typo');
   }
 });
+
+test('opening a stored turn from the dock restores its branch before mounting its tab', async ({
+  page,
+}) => {
+  await page.route('**/$/asks/org?*', (r) =>
+    r.fulfill({
+      json: {
+        asks: [
+          {
+            id: 'a',
+            thread: 'one',
+            question: 'Read the project state',
+            query: 'ASK { <urn:x> ?p ?o }',
+            at: '2026-01-01T00:00:00Z',
+            result: 'answered',
+            outcome: 'none',
+            branch: 'dev',
+            commit: 4,
+          },
+        ],
+      },
+    }),
+  );
+  await openQuery(page);
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  const d = drawer(page);
+  await d.getByRole('button', { name: 'History' }).click();
+  await d.getByRole('menuitem', { name: /Read the project state/ }).click();
+  await d.getByRole('button', { name: 'Open in Query' }).click();
+  await expect(page.getByRole('tab', { name: 'Read the project state' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.locator('.cm-content')).toContainText('<urn:x>');
+  await expect.poll(() => new URL(page.url()).searchParams.get('at')).toBe('commit:4');
+  await expect.poll(() => new URL(page.url()).searchParams.get('branch')).toBe('dev');
+});

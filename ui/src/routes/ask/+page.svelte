@@ -44,7 +44,14 @@
 
   async function remove() {
     const id = askThread.thread.id;
-    if (!id) return;
+    if (!id || askThread.deleting) return;
+    if (
+      askThread.remaining?.id !== id &&
+      !window.confirm(
+        `Delete the saved questions and answers in “${title}” from ${askThread.ds}? This cannot be undone.`,
+      )
+    )
+      return;
     try {
       await askThread.deleteThread(id);
     } catch (e) {
@@ -73,6 +80,7 @@
             class="item"
             class:on={askThread.thread.id === t.id}
             aria-current={askThread.thread.id === t.id ? 'true' : undefined}
+            disabled={askThread.deleting}
             onclick={() => void reopen(t.id)}
             ><span class="q">{t.title}</span><span class="m">{threadLine(t)}</span></button
           >
@@ -121,7 +129,20 @@
         <h2 class="title">{title}</h2>
         <span class="spacer"></span>
         {#if askThread.thread.id && askThread.status?.historyDays}
-          <button type="button" class="btn ghost sm" onclick={remove}>Delete</button>
+          {#if askThread.remaining?.id === askThread.thread.id}
+            <span role="alert">{askThread.remaining.ids.length} deletion(s) failed.</span>
+          {/if}
+          <button
+            type="button"
+            class="btn ghost sm"
+            disabled={askThread.running || askThread.deleting}
+            onclick={remove}
+            >{askThread.deleting
+              ? 'Deleting…'
+              : askThread.remaining?.id === askThread.thread.id
+                ? 'Retry remaining deletions'
+                : 'Delete'}</button
+          >
         {/if}
         <button
           type="button"

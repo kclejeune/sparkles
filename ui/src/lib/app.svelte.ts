@@ -36,6 +36,7 @@ class AppState {
     query: string;
     title?: string;
     question?: TabQuestion;
+    result?: api.SparklesResult;
     ask?: string;
     /** Open the Save as example dialog for the question and its query. */
     saveExample?: boolean;

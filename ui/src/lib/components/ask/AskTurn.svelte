@@ -6,7 +6,7 @@
   import type { PrefixMap } from '$lib/rdf';
   import type { Feedback } from '$lib/ask-api';
   import { routingLines, summaryParts, graphColumns } from '$lib/ask';
-  import { chipText, foldLines, type ThreadTurn } from '$lib/ask-thread';
+  import { chipText, turnRevision, foldLines, type ThreadTurn } from '$lib/ask-thread';
   import { triplesToGraph } from '$lib/graph';
   import { coverage, coverageLabel, graphRows } from '$lib/query-result';
   import { fmtInt } from '$lib/format';
@@ -102,6 +102,10 @@
   });
 
   function cite(rows: number[]) {
+    if (turn.fallbackRows) {
+      opened.sources = true;
+      return;
+    }
     if (isGlobal) {
       chosenPoint = rows[0];
       return;
@@ -136,6 +140,8 @@
   <div class="q-line">
     <h3 id="{uid}-q">{turn.question}</h3>
     <span class="tags">
+      <span class="tag">{ds} · {turn.branch ?? 'main'} · {turnRevision(turn) ?? 'head'}</span>
+      {#if turn.run != null}<span class="tag">{turn.run ? 'Run requested' : 'Preview'}</span>{/if}
       {#if turn.chip}<span class="tag ctx" title={chipText(turn.chip)}>{chipText(turn.chip)}</span
         >{/if}
       {#if turn.mode === 'global'}<span class="tag">Summaries</span>{/if}
@@ -181,6 +187,12 @@
       This answer was kept before answers were stored. Show rows runs its query again.
     </p>
   {/if}
+  {#if turn.status === 'failed' || turn.status === 'stopped'}<p class="note">
+      Incomplete answer
+    </p>{/if}
+  {#if turn.fallbackRows}<p class="note">
+      These rows are from the current state and cannot verify the original answer.
+    </p>{/if}
   {#if turn.failure}<p class="failure" role="alert">{turn.failure}</p>{/if}
   {#if turn.status === 'stopped'}<p class="note">Stopped.</p>{/if}
 
@@ -302,7 +314,11 @@
                       vars={res.vars}
                       rows={res.rows}
                       {prefixes}
-                      cited={new Set((turn.summary?.citations ?? []).map((n) => n - 1))}
+                      cited={new Set(
+                        (turn.fallbackRows ? [] : (turn.summary?.citations ?? [])).map(
+                          (n) => n - 1,
+                        ),
+                      )}
                       highlight={chosen != null ? { row: chosen - 1 } : null}
                     />
                   </div>

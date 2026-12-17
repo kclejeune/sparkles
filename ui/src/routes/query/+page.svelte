@@ -1338,7 +1338,14 @@
     asking = { tabId, step: FIRST_STEP, controller: o.controller };
     // the state proxy, so that a later ask can tell it is no longer this one
     const mine = asking;
-    const owns = claim(tabId);
+    const claimed = claim(tabId);
+    const submittedAt = app.queryAt;
+    const owns = () =>
+      claimed() &&
+      ds === name &&
+      branch === submittedBranch &&
+      app.queryAt === submittedAt &&
+      tabs.find((x) => x.id === tabId) === tab;
     let diagnosis: askApi.Diagnosis | undefined;
     const started = performance.now();
     const reasoning = reasoningFor(name);
@@ -1352,7 +1359,7 @@
       if (cur.ask) cur.ask.original = text;
     };
     const on = (e: askApi.AskEvent) => {
-      if (asking !== mine) return;
+      if (asking !== mine || !owns() || o.controller.signal.aborted) return;
       const step = nextStep(e, { run, summary });
       if (step) mine.step = step;
       const a = q();
@@ -1438,7 +1445,13 @@
       }
     };
     const end = (e?: unknown) => {
+      if (asking !== mine) return;
+      if (!owns()) {
+        asking = null;
+        return;
+      }
       const a = q();
+      if (a && o.controller.signal.aborted) a.failure = 'Incomplete answer. Stopped.';
       if (e && a && !(e instanceof DOMException && e.name === 'AbortError')) {
         const err = e instanceof api.ApiError ? e : null;
         a.failure = askFailure(
@@ -1540,6 +1553,8 @@
         status: 'done',
         ds: name,
         branch,
+        at: app.queryAt || undefined,
+        query: o.query,
         kind: o.result.queryType,
         result: o.result,
         view: cols ? 'graph' : defaultView(o.result),
@@ -3420,7 +3435,7 @@
   onMount(() => {
     webglOk = hasWebGL2();
     if (app.pendingQuery) {
-      const { query, title, question, ask: text, saveExample: saveFlag } = app.pendingQuery;
+      const { query, title, question, result, ask: text, saveExample: saveFlag } = app.pendingQuery;
       app.pendingQuery = null;
       if (text) {
         askThread.show(text);
@@ -3430,6 +3445,8 @@
           query,
           explanation: question.explanation,
         });
+      } else if (question && result) {
+        openTurn({ query, question, result, save: false });
       } else {
         addTab(query, title);
         if (question) active.ask = question;

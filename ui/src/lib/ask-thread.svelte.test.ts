@@ -114,18 +114,21 @@ describe('the live thread', () => {
     await askThread.setDataset('org', 'alice');
     const q = vi.spyOn(api, 'query');
     q.mockResolvedValueOnce({ results: { vars: [], rows: [] } } as never);
-    const t = turn({ branch: 'dev' });
+    askThread.thread = { turns: [turn({ branch: 'dev' }), turn({ key: 'next' })] };
+    const [t, next] = askThread.thread.turns;
+    await askThread.rerun(turn());
+    expect(q).not.toHaveBeenCalled();
     expect(await askThread.rerun(t)).toBeNull();
     expect(q.mock.calls[0][0]).toBe('org@dev');
     expect(q.mock.calls[0][2]).toMatchObject({ at: 'commit:4' });
 
     q.mockRejectedValueOnce(new api.ApiError(410, 'gone', { code: 'history-gone' }));
     q.mockResolvedValueOnce({ results: { vars: [], rows: [] } } as never);
-    expect(await askThread.rerun(turn())).toMatch(/no longer kept/);
+    expect(await askThread.rerun(next)).toMatch(/no longer kept/);
     expect(q.mock.calls[2][2]).not.toHaveProperty('at');
 
     q.mockRejectedValueOnce(new api.ApiError(504, 'timeout', { code: 'timeout' }));
-    await expect(askThread.rerun(turn())).rejects.toThrow('timeout');
+    await expect(askThread.rerun(next)).rejects.toThrow('timeout');
     expect(q).toHaveBeenCalledTimes(4);
   });
 
@@ -138,5 +141,73 @@ describe('the live thread', () => {
     detach();
     expect(stream).not.toHaveBeenCalled();
     expect(askThread.thread.turns).toEqual([]);
+  });
+});
+
+describe('thread ownership', () => {
+  it('discards a delayed success or failure after a different thread opens', async () => {
+    await askThread.setDataset('org', 'owner');
+    const slow = Promise.withResolvers<askApi.AskRecord[]>();
+    vi.spyOn(askApi, 'askHistory').mockReturnValueOnce(slow.promise).mockResolvedValue([]);
+    const first = askThread.reopen('first');
+    await askThread.reopen('second');
+    slow.reject(new Error('late error'));
+    await first;
+    expect(askThread.thread.id).toBe('second');
+  });
+  it('never attaches a late thread id to a replacement thread', async () => {
+    await askThread.setDataset('org', 'owner');
+    askThread.newThread();
+    const gate = Promise.withResolvers<void>();
+    vi.spyOn(askApi, 'askStream').mockImplementation(async (_, __, on) => {
+      await gate.promise;
+      on({ event: 'usage', data: { threadId: 'old' } });
+    });
+    const pending = askThread.ask('late');
+    askThread.newThread();
+    gate.resolve();
+    await pending;
+    expect(askThread.thread).toEqual({ turns: [] });
+  });
+  it('retries the original branch, revision, run mode and context despite a different editor scope', async () => {
+    await askThread.setDataset('org', 'owner');
+    askThread.thread = {
+      turns: [
+        turn({ branch: 'dev', run: false, context: [{ question: 'original', query: 'ASK {}' }] }),
+      ],
+    };
+    const stream = vi.spyOn(askApi, 'askStream').mockResolvedValue(undefined);
+    const detach = askThread.attach({
+      extras: () => ({ branch: 'other', at: 'commit:9' }),
+      begin: () => null,
+      open: () => {},
+    });
+    try {
+      await askThread.ask('retry', { retry: askThread.thread.turns[0] });
+      expect(stream.mock.calls[0][1]).toMatchObject({
+        branch: 'dev',
+        at: 'commit:4',
+        run: false,
+        context: [{ question: 'original', query: 'ASK {}' }],
+      });
+    } finally {
+      detach();
+    }
+  });
+  it('stops a delete sequence when the principal changes', async () => {
+    await askThread.setDataset('org', 'alice');
+    askThread.thread = { id: 'x', turns: [] };
+    vi.spyOn(askApi, 'askHistory').mockResolvedValue(
+      ['a', 'b'].map((id) => ({ thread: 'x', id }) as askApi.AskRecord),
+    );
+    const gate = Promise.withResolvers<void>();
+    const del = vi.spyOn(askApi, 'deleteAsk').mockReturnValue(gate.promise);
+    const pending = askThread.deleteThread('x');
+    await Promise.resolve();
+    await askThread.setDataset('org', 'bob');
+    gate.resolve();
+    await pending;
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(askThread.thread.turns).toHaveLength(0);
   });
 });

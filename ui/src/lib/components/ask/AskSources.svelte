@@ -7,10 +7,10 @@
   import type { Term } from '$lib/api';
   import type { PrefixMap } from '$lib/rdf';
   import * as askApi from '$lib/ask-api';
-  import { citedIris, type ThreadTurn } from '$lib/ask-thread';
+  import { turnParams, turnRevision, citedIris, type ThreadTurn } from '$lib/ask-thread';
   import { shortLabel } from '$lib/graph';
   import { confidence } from '$lib/memory';
-  import { onMount } from 'svelte';
+  import { onBranch } from '$lib/branches';
 
   let {
     turn,
@@ -36,7 +36,7 @@
   let facts = $state<Fact[] | null>(null);
   let recallError = $state<string | null>(null);
 
-  const rows = $derived(turn.result?.results?.rows ?? []);
+  const rows = $derived(turn.fallbackRows ? [] : (turn.result?.results?.rows ?? []));
   const vars = $derived(turn.result?.results?.vars ?? []);
   const cited = $derived([...new Set(turn.summary?.citations ?? [])].filter((n) => rows[n - 1]));
   const seeds = $derived(
@@ -49,7 +49,7 @@
   );
 
   const explore = (iri: string, memory = false) =>
-    `${resolve('/explore')}?ds=${encodeURIComponent(ds)}&iri=${encodeURIComponent(iri)}${memory ? '&view=memory' : ''}`;
+    `${resolve('/explore')}?${turnParams(ds, turn, iri)}${memory ? '&view=memory' : ''}`;
   const communities = $derived(`${resolve('/datasets/[name]', { name: ds })}?tab=communities`);
   /** A source as N-Triples gives it, `<…>` or a literal, in plain form. */
   const plain = (s: string | undefined) =>
@@ -59,15 +59,22 @@
   const termText = (t: Term | null) =>
     !t ? '' : t.type === 'uri' ? shortLabel(t.value, prefixes) : String(t.value);
 
-  onMount(() => {
+  $effect(() => {
+    facts = null;
+    recallError = null;
     if (!seeds.length) {
       facts = [];
       return;
     }
     const ctl = new AbortController();
     askApi
-      .recall(ds, { seeds, hops: 0, maxTriples: 60 }, ctl.signal)
+      .recall(
+        onBranch(ds, turn.branch),
+        { seeds, hops: 0, maxTriples: 60, at: turnRevision(turn), reasoning: turn.reasoning },
+        ctl.signal,
+      )
       .then((r) => {
+        if (ctl.signal.aborted) return;
         const byId = new Map(r.citations.map((c) => [String(c.id), c]));
         const out: Fact[] = [];
         for (const e of r.entities)
@@ -113,7 +120,9 @@
         </li>
       {/each}
     </ol>
-  {:else if turn.summary?.citations.length && !rows.length && turn.mode !== 'global' && !turn.global}
+  {:else if turn.fallbackRows}<p>
+      Current rows cannot verify the original citations.
+    </p>{:else if turn.summary?.citations.length && !rows.length && turn.mode !== 'global' && !turn.global}
     <p class="faint small">
       The answer cites {turn.summary.citations.length === 1 ? 'a row' : 'rows'} of its result. Rows are
       not kept, so open Rows and choose Show rows to read them.

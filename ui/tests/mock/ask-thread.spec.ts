@@ -301,3 +301,78 @@ test.describe('on a phone', () => {
     await expect(sheet).toHaveCount(0);
   });
 });
+
+test('thread selection wins a reversed response and confirmed deletion retries only failed records', async ({
+  page,
+}) => {
+  const hold = Promise.withResolvers<void>();
+  const records = ['a', 'b', 'c'].map((id, i) => ({
+    id,
+    thread: i ? 'second' : 'first',
+    question: 'Question ' + id,
+    at: '2026-01-01T00:00:0' + i + 'Z',
+    outcome: 'none',
+    result: 'answered',
+    branch: 'dev',
+    commit: 4,
+    query: 'ASK {}',
+  }));
+  const deleted: string[] = [];
+  await page.route('**/$/asks/org?*', async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const id = params.get('id');
+    if (route.request().method() === 'DELETE') {
+      deleted.push(id!);
+      if (id === 'c' && deleted.length === 2)
+        return route.fulfill({ status: 500, json: { message: 'retry' } });
+      records.splice(
+        records.findIndex((r) => r.id === id),
+        1,
+      );
+      return route.fulfill({ json: {} });
+    }
+    const t = params.get('thread');
+    if (t === 'first') await hold.promise;
+    return route.fulfill({
+      json: { asks: t ? records.filter((r) => r.thread === t) : records.slice().reverse() },
+    });
+  });
+  await openAsk(page);
+  const list = page.getByRole('complementary', { name: 'Threads' });
+  const first = page.waitForRequest(/asks\/org\?.*thread=first/);
+  await list.getByRole('button', { name: /Question a/ }).click();
+  await first;
+  await list.getByRole('button', { name: /Question b/ }).click();
+  await expect(thread(page).getByRole('article')).toHaveCount(2);
+  hold.resolve();
+  await expect(thread(page)).toContainText('dev · commit:4');
+  const remove = thread(page).getByRole('button', { name: 'Delete', exact: true });
+  page.once('dialog', (d) => d.dismiss());
+  await remove.click();
+  expect(deleted).toEqual([]);
+  page.once('dialog', (d) => d.accept());
+  await remove.click();
+  await expect(thread(page)).toContainText('1 deletion');
+  await expect(thread(page)).not.toContainText('Question b');
+  await thread(page).getByText('Retry remaining deletions').click();
+  await expect(thread(page).getByRole('article')).toHaveCount(0);
+  expect(deleted).toEqual(['b', 'c', 'c']);
+});
+test('an interrupted stream labels a partial answer and excludes it from follow-up context', async ({
+  page,
+}) => {
+  const requests: Record<string, unknown>[] = [];
+  await page.route('**/org/ask', (route) => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'event: result\ndata: {"query":"ASK {}","explanation":"Partial draft"}\n\n',
+    });
+  });
+  await openAsk(page);
+  await askIn(thread(page), 'interrupted');
+  await expect(turn(thread(page), 'interrupted')).toContainText('Incomplete answer');
+  await askIn(thread(page), 'another');
+  await expect(turn(thread(page), 'another')).toContainText('Incomplete answer');
+  expect(requests[1].context).toBeUndefined();
+});

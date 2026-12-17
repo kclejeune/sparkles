@@ -53,6 +53,12 @@ export type ThreadTurn = {
   branch?: string;
   /** The state a page pinned the turn to (`at`), for asking it again. */
   readAt?: string;
+  context?: Turn[];
+  reasoning?: boolean;
+  maxRows?: number;
+  run?: boolean;
+  /** Head fallback rows cannot substantiate the original answer's citations. */
+  fallbackRows?: boolean;
   status: TurnStatus;
   /** The step the server is on while the turn runs. */
   step?: string;
@@ -81,6 +87,19 @@ export type ThreadTurn = {
   /** The rows were left out when the thread was kept for a reload. */
   rowsDropped?: boolean;
 };
+
+export function turnRevision(t: ThreadTurn) {
+  const commit = t.result?.commit ?? t.commit ?? t.result?.results?.meta?.commit;
+  return commit != null ? `commit:${commit}` : t.readAt;
+}
+export function turnParams(ds: string, t: ThreadTurn, iri?: string) {
+  const params = new URLSearchParams({ ds });
+  if (iri) params.set('iri', iri);
+  if (t.branch) params.set('branch', t.branch);
+  const at = turnRevision(t);
+  if (at) params.set('at', at);
+  return params;
+}
 
 export type Thread = { id?: string; turns: ThreadTurn[] };
 
@@ -132,7 +151,8 @@ export function threadContext(turns: ThreadTurn[], chip?: AskContextChip | null)
     out.push({ question: chip.question || 'The query on screen', query: chip.query });
   for (const t of turns) {
     const q = t.result?.query;
-    if (!q?.trim() || t.status === 'running') continue;
+    if (!q?.trim() || t.failure || t.withheld || (t.status !== 'done' && t.status !== 'stored'))
+      continue;
     // the chip's query may be a turn of the thread opened in a tab
     const same = out.findIndex((x) => x.query === q);
     if (same >= 0) out.splice(same, 1);
@@ -285,15 +305,17 @@ export function foldLines(t: ThreadTurn): {
   return {
     query: q ? (t.check ? checkWords(t.check) : 'the final query') : null,
     rows:
-      nRows != null
-        ? `${plural(nRows, 'row')}${t.result?.commit != null ? ` at commit ${fmtInt(t.result.commit)}` : ''}`
-        : q && (t.status === 'stored' || t.rowsDropped)
-          ? t.commit != null
-            ? `not stored, run again at commit ${fmtInt(t.commit)}`
-            : 'not stored, run again'
-          : q && t.status === 'done'
-            ? 'not run, preview only'
-            : null,
+      t.fallbackRows && nRows != null
+        ? `${plural(nRows, 'row')} from the current state`
+        : nRows != null
+          ? `${plural(nRows, 'row')}${t.result?.commit != null ? ` at commit ${fmtInt(t.result.commit)}` : ''}`
+          : q && (t.status === 'stored' || t.rowsDropped)
+            ? t.commit != null
+              ? `not stored, run again at commit ${fmtInt(t.commit)}`
+              : 'not stored, run again'
+            : q && t.status === 'done'
+              ? 'not run, preview only'
+              : null,
     sources: src.length ? src.join(', ') : null,
     steps: steps.length
       ? `${roles.join(', ')}${ms ? ` in ${(ms / 1000).toFixed(1)} s` : ''}`
@@ -440,7 +462,7 @@ export function threadLine(t: ThreadSummary): string {
 
 /** The IRIs of a result's cited rows (1-based citations), at most `max`. */
 export function citedIris(t: ThreadTurn, max = 10): string[] {
-  const rows = t.result?.results?.rows;
+  const rows = t.fallbackRows ? undefined : t.result?.results?.rows;
   const out: string[] = [];
   if (!rows) return out;
   for (const n of t.summary?.citations ?? []) {
@@ -457,6 +479,7 @@ export function exploreTarget(t: ThreadTurn): string | null {
   const cited = citedIris(t, 1)[0];
   if (cited) return cited;
   if (t.entities?.[0]) return t.entities[0];
+  if (t.fallbackRows) return null;
   for (const row of t.result?.results?.rows ?? [])
     for (const cell of row) if (cell?.type === 'uri') return cell.value;
   return null;
