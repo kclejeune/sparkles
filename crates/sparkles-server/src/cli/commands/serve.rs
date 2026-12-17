@@ -1246,24 +1246,18 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         }
     }
     st.auth = auth;
-    let rep_cfg = replication::config::ReplicationConfig::from_cli(
-        &replication::config::ReplicationCliArgs {
-            replica_of,
-            replicate,
-            token_file: replication_token_file,
-            config_file: replication_config,
-            peer_roster_file: peer_roster_file.clone(),
-            min_commit_wait_secs: min_commit_wait,
-            hold_ttl: replication_hold_ttl,
-            capture_ttl: replication_capture_ttl,
-            max_captures: replication_max_captures,
-        },
-    )?;
-    let peer_roster = if let Some(path) = &peer_roster_file {
-        replication::config::PeerRoster::open(path)?
-    } else {
-        replication::config::PeerRoster::from_peers(rep_cfg.peers.clone(), None)?
+    let replication_args = replication::config::ReplicationCliArgs {
+        replica_of,
+        replicate,
+        token_file: replication_token_file,
+        config_file: replication_config,
+        peer_roster_file: peer_roster_file.clone(),
+        min_commit_wait_secs: min_commit_wait,
+        hold_ttl: replication_hold_ttl,
+        capture_ttl: replication_capture_ttl,
+        max_captures: replication_max_captures,
     };
+    let (rep_cfg, peer_roster) = sparkles_runtime::reload::replication(&replication_args)?;
     let peer_auth_enforced =
         tls_client_ca.is_some() || peer_roster_file.is_some() || !rep_cfg.peers.is_empty();
     let rep_mgr = replication::ReplicationManager::new(rep_cfg, peer_roster);
@@ -1322,6 +1316,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // locks of the settings file
     st.settings.server.sealing = settings::secrets::Sealing::start(secrets_key.as_deref(), &data)?;
     settings::server::start(&mut st, settings.as_deref(), &models)?;
+    if let (Some(local), Some(m)) = (&st.local_models, st.models()) {
+        local.validate_manifests(&m.config)?;
+    }
     #[cfg(feature = "mcp")]
     {
         ingest::set_runtime(&mut st, ingest::Runtime::new(&ingest));
@@ -1634,7 +1631,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     };
     // backup tasks drive the repository engine on this runtime
     #[cfg(feature = "backup")]
-    backup::start(&st, rt.handle());
+    backup::start_managed(&st, rt.handle());
     // GraphRAG refreshes that follow the change feed (C22 §5)
     #[cfg(feature = "mcp")]
     graphrag::refresh::start(&st, rt.handle());
@@ -1753,38 +1750,16 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         // flag and each dataset's own `memory.scratchBranches.ttl`
         #[cfg(feature = "mcp")]
         mcp::branches::spawn_server_expiry(&st);
-        // the SIGHUP listeners register one after another without an await
-        // between them, the settings and models first, so that a reload sent
-        // once the process catches the signal reaches all of them
-        #[cfg(unix)]
-        settings::spawn_reload_on_sighup(st.clone(), models);
-        auth::spawn_reload_on_sighup(&st);
-        #[cfg(unix)]
-        {
-            let st_rep = st.clone();
-            if let Ok(mut hup) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            {
-                tokio::spawn(async move {
-                    while hup.recv().await.is_some() {
-                        st_rep.replication.reload_on_sighup(&st_rep).await;
-                    }
-                });
-            }
+        #[cfg(feature = "auth")]
+        if let Some(a) = &st.auth {
+            auth::maintain(a);
         }
-        st.replication.start_background(st.clone());
+        st.replication.start_workers(st.clone(), false);
         if let Some(rl) = &st.rate_limit {
             ratelimit::spawn_sweeper(rl.clone(), Duration::from_secs(60));
-            #[cfg(unix)]
-            if limit_sources.file.is_some() {
-                ratelimit::spawn_reload_on_sighup(rl.clone(), limit_sources);
-            }
         }
-        // after every SIGHUP listener above, since a SIGHUP that nothing
-        // listens for would end the process
-        if watch_config {
-            config_watch::start(watched)?;
-        }
+        #[cfg(unix)]
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         // the listener is bound: open the datasets, then finish startup and
         // become ready (spec C01 §4.1)
         let notify = fatal_notify.clone();
@@ -1800,6 +1775,51 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             },
         )?;
         let control = opening.control();
+        let sources = Arc::new(sparkles_runtime::reload::Sources {
+            models,
+            limits: limit_sources,
+            replication: replication_args,
+        });
+        let reload = control.clone();
+        let reload_state = st.clone();
+        let _watcher = if watch_config && !watched.is_empty() {
+            let target = control.clone();
+            for path in &watched {
+                tracing::info!(target: "sparkles::config_watch", "watching {} for changes", path.display());
+            }
+            Some(config_watch::spawn(
+                watched,
+                Default::default(),
+                move |changed| {
+                    tracing::info!(target: "sparkles::config_watch", ?changed, "configuration changed");
+                    target.reload()
+                },
+            )?)
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        {
+            let target = control.clone();
+            tokio::spawn(async move {
+                while hup.recv().await.is_some() {
+                    target.reload();
+                }
+            });
+        }
+        tokio::spawn(async move {
+            loop {
+                reload.reload_requested().await;
+                match sources.clone().reload(reload_state.clone()).await {
+                    Ok(generation) => {
+                        tracing::info!(target:"sparkles",generation,"configuration reloaded")
+                    }
+                    Err(error) => {
+                        tracing::error!(target:"sparkles",%error,"configuration not reloaded")
+                    }
+                }
+            }
+        });
         if prewarm {
             *prewarm_slot.lock() = prewarm::start(st.clone(), prewarm_interval);
         }

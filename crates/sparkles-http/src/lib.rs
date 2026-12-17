@@ -694,11 +694,16 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
     // the branch a request chooses, before the routes above see it: the path form
     // `/{ds}@{branch}/…` is routed as `/{ds}/…` (an outer router sends every request
     // through this layer to them)
+    let generation_state = state.clone();
     Router::new()
         .fallback_service(app)
         .layer(axum::middleware::from_fn_with_state(
             state,
             branches::select,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            generation_state,
+            sparkles_runtime::reload::generation,
         ))
         // outermost, so that a request counts as active from its first byte to the end
         // of its response body (see `alloc`)

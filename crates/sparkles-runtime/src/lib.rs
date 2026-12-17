@@ -43,6 +43,7 @@ pub mod projection;
 pub mod ratelimit;
 pub mod rdfs;
 pub mod reasoning;
+pub mod reload;
 #[cfg(feature = "auth")]
 pub mod remote;
 pub mod replication;

@@ -306,26 +306,7 @@ pub fn spawn_reload_on_sighup(st: &Arc<AppState>) {
                 tracing::warn!(target: "sparkles::auth::api", "cannot listen for SIGHUP: auth reload disabled");
                 return;
             };
-            let prune_auth = auth.clone();
-            tokio::spawn(async move {
-                let mut t = tokio::time::interval(std::time::Duration::from_secs(3600));
-                loop {
-                    t.tick().await;
-                    let now = prune_auth.now();
-                    let idle = prune_auth.policy().session_idle;
-                    if let Err(e) = prune_auth.sessions.prune(now, idle) {
-                        tracing::warn!(target: "sparkles::auth::api", "cannot prune sessions: {e:#}");
-                    }
-                }
-            });
-            // discovery at startup: a provider that is down only delays logins
-            if let Some(c) = auth.oidc.client() {
-                tokio::spawn(async move {
-                    if let Err(e) = c.metadata().await {
-                        tracing::warn!(target: "sparkles::auth::api", "OIDC discovery failed (logins retry it): {e:#}");
-                    }
-                });
-            }
+            maintain(&auth);
             while hup.recv().await.is_some() {
                 match auth.reload() {
                     Ok(warnings) => {
@@ -441,6 +422,31 @@ impl crate::ratelimit::ClientKeyer for PrincipalKeyer {
             }
             _ => crate::ratelimit::PeerKeyer.key(class, req, trusted),
         }
+    }
+}
+
+/// Session pruning and provider discovery independent of the reload signal source.
+#[cfg(feature = "auth")]
+pub fn maintain(auth: &Arc<super::Auth>) {
+    let prune_auth = auth.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            t.tick().await;
+            let now = prune_auth.now();
+            let idle = prune_auth.policy().session_idle;
+            if let Err(e) = prune_auth.sessions.prune(now, idle) {
+                tracing::warn!(target: "sparkles::auth::api", "cannot prune sessions: {e:#}");
+            }
+        }
+    });
+    // discovery at startup: a provider that is down only delays logins
+    if let Some(c) = auth.oidc.client() {
+        tokio::spawn(async move {
+            if let Err(e) = c.metadata().await {
+                tracing::warn!(target: "sparkles::auth::api", "OIDC discovery failed (logins retry it): {e:#}");
+            }
+        });
     }
 }
 

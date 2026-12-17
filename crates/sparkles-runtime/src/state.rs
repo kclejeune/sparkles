@@ -560,6 +560,7 @@ pub struct AppState {
     pub metrics: crate::obs::Metrics,
     /// rate and concurrency limits (`None`: no limits, the default)
     pub rate_limit: Option<Arc<crate::ratelimit::RateLimiter>>,
+    pub generation: tokio::sync::RwLock<u64>,
     pub(crate) workers: Arc<crate::lifecycle::Workers>,
     phase: AtomicU8,
     /// whether a server with a dataset that failed to open still reports ready
@@ -1369,6 +1370,7 @@ impl AppState {
             access_log: true,
             metrics: crate::obs::Metrics::new(true, 100),
             rate_limit: None,
+            generation: Default::default(),
             workers: Default::default(),
             phase: AtomicU8::new(crate::obs::Phase::Starting as u8),
             ready_ignore_failed: false,
@@ -1461,6 +1463,7 @@ impl AppState {
             limits: Limits::default(),
             access_log: false,
             metrics: crate::obs::Metrics::new(false, 100),
+            generation: Default::default(),
             workers: Default::default(),
             phase: AtomicU8::new(crate::obs::Phase::Ready as u8),
             ready_ignore_failed: false,

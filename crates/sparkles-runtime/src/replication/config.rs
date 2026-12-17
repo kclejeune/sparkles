@@ -51,7 +51,7 @@ pub enum BootstrapSource {
 
 /// One static peer entry in `--peer-roster-file` or `[[peers]]` (spec F10 §13.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StaticPeer {
     #[serde(alias = "node_id")]
     pub node_id: String,
@@ -90,6 +90,7 @@ impl StaticPeer {
 
 /// Raw TOML/JSON peer roster file (`--peer-roster-file`).
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PeerRosterFile {
     #[serde(default)]
     peers: Vec<StaticPeer>,
@@ -140,6 +141,11 @@ impl PeerRoster {
         self.by_spki.load().is_empty()
     }
 
+    pub(super) fn install(&self, candidate: &Self) {
+        self.by_spki.store(candidate.by_spki.load_full());
+        *self.stamp.lock() = *candidate.stamp.lock();
+    }
+
     pub fn reload(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -179,8 +185,11 @@ fn build_peer_map(peers: Vec<StaticPeer>) -> Result<BTreeMap<String, StaticPeer>
     let mut map = BTreeMap::new();
     for mut p in peers {
         p.validate()?;
-        p.leaf_spki_sha256 = p.leaf_spki_sha256.to_ascii_lowercase();
-        map.insert(p.leaf_spki_sha256.clone(), p);
+        p.leaf_spki_sha256 = p.leaf_spki_sha256.trim().to_ascii_lowercase();
+        anyhow::ensure!(
+            map.insert(p.leaf_spki_sha256.clone(), p).is_none(),
+            "duplicate peer certificate"
+        );
     }
     Ok(map)
 }
@@ -193,18 +202,8 @@ fn load_peer_roster_file(path: &Path) -> Result<Vec<StaticPeer>> {
         serde_json::from_str(&raw)
             .with_context(|| format!("parsing JSON peer roster {}", path.display()))?
     } else {
-        #[cfg(feature = "auth")]
-        {
-            toml::from_str(&raw)
-                .with_context(|| format!("parsing TOML peer roster {}", path.display()))?
-        }
-        #[cfg(not(feature = "auth"))]
-        {
-            bail!(
-                "parsing TOML peer roster {} requires the `auth` feature (use JSON instead)",
-                path.display()
-            );
-        }
+        toml::from_str(&raw)
+            .with_context(|| format!("parsing TOML peer roster {}", path.display()))?
     };
     Ok(parsed.peers)
 }
@@ -368,6 +367,7 @@ pub struct ReplicationCliArgs {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlConfigFile {
     #[serde(default)]
     defaults: TomlDefaults,
@@ -378,6 +378,7 @@ struct TomlConfigFile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlDefaults {
     primary: Option<String>,
     token_file: Option<PathBuf>,
@@ -402,6 +403,7 @@ enum TomlBootstrap {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlReplica {
     dataset: String,
     remote: Option<String>,
@@ -507,11 +509,7 @@ impl ReplicationConfig {
 pub fn load_toml_config(path: &Path) -> Result<(Vec<ReplicaSpec>, Vec<StaticPeer>)> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading replication config {}", path.display()))?;
-    #[cfg(feature = "auth")]
     let parsed: TomlConfigFile = toml::from_str(&raw)
-        .with_context(|| format!("parsing replication config {}", path.display()))?;
-    #[cfg(not(feature = "auth"))]
-    let parsed: TomlConfigFile = serde_json::from_str(&raw)
         .with_context(|| format!("parsing replication config {}", path.display()))?;
 
     let d = &parsed.defaults;

@@ -151,7 +151,6 @@ struct Running {
 /// The local models of the server.
 pub struct LocalModels {
     store: ModelStore,
-    #[cfg(feature = "embed-local")]
     download: Download,
     #[cfg(feature = "embed-local")]
     outbound: OutboundPolicy,
@@ -167,7 +166,6 @@ impl LocalModels {
         let _ = (download, outbound);
         LocalModels {
             store: ModelStore::new(dir),
-            #[cfg(feature = "embed-local")]
             download,
             #[cfg(feature = "embed-local")]
             outbound,
@@ -179,6 +177,60 @@ impl LocalModels {
 
     pub fn dir(&self) -> &Path {
         self.store.root()
+    }
+
+    /// A pinned snapshot must agree with its directory. Never download during
+    /// validation. A missing snapshot is deferred only under explicit download mode.
+    pub fn validate_manifests(&self, cfg: &ModelsConfig) -> anyhow::Result<()> {
+        for (name, p) in &cfg.providers {
+            if p.kind != Kind::Local {
+                continue;
+            }
+            for model in p.models.keys() {
+                match local_spec(cfg, name, model)
+                    .map_err(anyhow::Error::msg)?
+                    .source
+                {
+                    Source::Path(path) => anyhow::ensure!(
+                        path.is_dir(),
+                        "local model directory missing for {name}/{model}"
+                    ),
+                    Source::Store(id) => {
+                        let dir = self.store.dir(&id)?;
+                        if self.download == Download::On && !dir.try_exists()? {
+                            continue;
+                        }
+                        let manifest = sparkles_modelstore::read_manifest(&dir)?;
+                        anyhow::ensure!(
+                            manifest.id == id,
+                            "snapshot identity mismatch for {name}/{model}"
+                        );
+                        anyhow::ensure!(
+                            !manifest.files.is_empty(),
+                            "empty model manifest for {name}/{model}"
+                        );
+                        let mut seen = std::collections::HashSet::new();
+                        for f in manifest.files {
+                            sparkles_modelstore::check_rel_path(&f.path)?;
+                            let path = dir.join(&f.path);
+                            let meta = path.metadata()?;
+                            let digest = sparkles_modelstore::Digest::sha256_hex(&f.sha256)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("invalid model digest for {name}/{model}")
+                                })?;
+                            anyhow::ensure!(
+                                meta.is_file()
+                                    && meta.len() == f.size
+                                    && seen.insert(f.path)
+                                    && digest.of_file(&path)? == digest,
+                                "invalid model file for {name}/{model}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The snapshot directory of `spec`, or why there is none yet. A missing snapshot
@@ -542,6 +594,43 @@ mod tests {
         let p = ServerProviders::new(local);
         p.attach(&st);
         (st, p)
+    }
+
+    #[test]
+    fn pinned_snapshot_requires_matching_manifest_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = setup(tmp.path());
+        let local = st.local_models.as_ref().unwrap();
+        let cfg = &st.models().unwrap().config;
+        let dir = local.dir().join("org/minilm").join(REV);
+        assert!(local.validate_manifests(cfg).is_err());
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |revision: &str| {
+            let manifest = json!({
+                "repo": "org/minilm", "revision": revision,
+                "files": [{"path":"weights", "size":1,
+                    "sha256":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}]
+            });
+            std::fs::write(
+                dir.join(sparkles_modelstore::MANIFEST),
+                manifest.to_string(),
+            )
+            .unwrap()
+        };
+        write(&"a".repeat(40));
+        assert!(
+            local
+                .validate_manifests(cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("identity")
+        );
+        write(REV);
+        assert!(local.validate_manifests(cfg).is_err());
+        std::fs::write(dir.join("weights"), "y").unwrap();
+        assert!(local.validate_manifests(cfg).is_err());
+        std::fs::write(dir.join("weights"), "x").unwrap();
+        local.validate_manifests(cfg).unwrap();
     }
 
     #[test]

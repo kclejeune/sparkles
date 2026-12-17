@@ -1298,6 +1298,14 @@ impl RateLimiter {
     /// concurrency caps (a lower cap admits nothing until they drop below it). Requests
     /// in flight finish under the configuration they started with.
     pub fn reload(&self, cfg: &Config) -> Result<(), String> {
+        self.prepare_reload(cfg)?();
+        Ok(())
+    }
+
+    pub(crate) fn prepare_reload<'a>(
+        &'a self,
+        cfg: &Config,
+    ) -> Result<impl FnOnce() + 'a + use<'a>, String> {
         let prev = self.inner.load_full();
         let next = Inner::new(
             cfg,
@@ -1306,8 +1314,7 @@ impl RateLimiter {
             &self.clock,
             &self.evictions,
         )?;
-        self.inner.store(Arc::new(next));
-        Ok(())
+        Ok(move || self.inner.store(Arc::new(next)))
     }
 
     /// Drop the state of idle clients (bucket full again, nothing in flight) and paid

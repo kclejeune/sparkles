@@ -562,6 +562,15 @@ impl OidcState {
         Ok(())
     }
 
+    pub(super) fn install(&self, next: Self) {
+        let mut key = self.built_from.lock();
+        let new = next.built_from.into_inner();
+        if *key != new {
+            *self.client.write() = next.client.into_inner();
+            *key = new;
+        }
+    }
+
     pub fn client(&self) -> Option<Arc<Oidc>> {
         self.client.read().clone()
     }

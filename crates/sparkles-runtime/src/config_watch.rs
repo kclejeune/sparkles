@@ -10,12 +10,8 @@
 //!
 //! A change is acted on once the files have stayed the same for one more poll and at
 //! least [`SETTLE`], so that several files written one after another, or a file written
-//! in pieces, give one reload. The reload is the one SIGHUP runs: the watcher raises
-//! SIGHUP in its own process, which every reloadable part (the settings file, the model
-//! configuration, auth, backup, rate limits and replication, and the TLS files) already
-//! listens for.
-//! Each part logs whether its file loaded, and a file that does not load leaves that
-//! part's previous configuration in place, exactly as with `kill -HUP`.
+//! in pieces, give one reload. The managed server submits the same coalesced reload
+//! as SIGHUP and keeps the previous generation if a policy fails validation.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -48,12 +44,19 @@ impl Default for Timing {
 
 /// A running watcher; it stops when dropped.
 pub struct Watcher {
+    handle: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -130,13 +133,13 @@ pub fn spawn(
     let flag = stop.clone();
     // the state to compare with is the one when this returns
     let applied = fingerprints(&paths);
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("config-watch".into())
         .spawn(move || {
             let mut pending = Debounce::new(applied, Instant::now());
             loop {
-                std::thread::sleep(timing.interval);
-                if flag.load(Ordering::Relaxed) {
+                std::thread::park_timeout(timing.interval);
+                if flag.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(changed) =
@@ -148,7 +151,10 @@ pub fn spawn(
                 }
             }
         })?;
-    Ok(Watcher { stop })
+    Ok(Watcher {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 /// `serve --watch-config`: watch the configuration files the server was started with

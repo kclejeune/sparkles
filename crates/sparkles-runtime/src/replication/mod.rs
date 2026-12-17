@@ -1195,6 +1195,10 @@ impl ReplicationManager {
     /// Start configured follower tasks, guard unconfigured existing replicas, sweep
     /// abandoned server staging dirs, and start periodic capture TTL & peer-roster tasks.
     pub fn start_background(self: &Arc<Self>, st: Arc<AppState>) {
+        self.start_workers(st, true);
+    }
+
+    pub fn start_workers(self: &Arc<Self>, st: Arc<AppState>, watch_roster: bool) {
         // 0. Clean abandoned `databases/.seed-*` staging directories on startup (P2-6).
         cleanup_server_seed_dirs(&st.data_dir);
 
@@ -1229,7 +1233,7 @@ impl ReplicationManager {
                     let mut map = mgr.captures.lock();
                     map.retain(|_, c| !c.is_expired());
                 }
-                if let Some(res) = mgr.peers.reload_if_changed() {
+                if watch_roster && let Some(res) = mgr.peers.reload_if_changed() {
                     match res {
                         Ok(()) => tracing::info!(
                             target: "sparkles::replication",
@@ -1243,6 +1247,35 @@ impl ReplicationManager {
                 }
             }
         });
+    }
+
+    pub(crate) async fn install(
+        &self,
+        st: &Arc<AppState>,
+        cfg: ReplicationConfig,
+        peers: Arc<PeerRoster>,
+    ) {
+        let previous = self.config.load_full();
+        self.peers.install(&peers);
+        if !self.peers.is_empty() {
+            self.peer_auth_enforced.store(true, Ordering::Release);
+        }
+        for old in &previous.replicas {
+            if !cfg.replicas.iter().any(|s| s.dataset == old.dataset) {
+                let _role = self.role_lock(&old.dataset).lock_owned().await;
+                follower::stop_follower_and_drain(st, &old.dataset).await;
+            }
+        }
+        for spec in &cfg.replicas {
+            let _role = self.role_lock(&spec.dataset).lock_owned().await;
+            if let Some(fh) = self.follower(&spec.dataset) {
+                *fh.spec.write() = spec.clone();
+                fh.wake.notify_one();
+            } else if self.prepare_configured_follower(st, spec) {
+                follower::spawn_or_replace(st.clone(), spec.dataset.clone(), spec.clone());
+            }
+        }
+        self.config.store(Arc::new(cfg));
     }
 
     /// Reload replication config & peer roster on SIGHUP, serializing per-dataset follower

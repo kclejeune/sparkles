@@ -327,8 +327,8 @@ impl ServerLayers {
 }
 
 /// The layers of `models` with the locks of `d`.
-fn resolve_models(st: &AppState, d: &Declared, runtime: Value) -> Resolved {
-    let declared = st.settings.server.declared();
+fn resolve_models(server: &ServerLayers, d: &Declared, runtime: Value) -> Resolved {
+    let declared = server.declared();
     let layers: Vec<&Value> = declared.iter().collect();
     resolve_layers(
         &MODELS,
@@ -355,7 +355,7 @@ fn resolve_other(kind: &'static Kind, d: &Declared, runtime: Value) -> Resolved 
 /// The layers of the server-wide `kind` with the runtime layer `runtime`.
 fn resolve_kind(st: &AppState, kind: &'static Kind, d: &Declared, runtime: Value) -> Resolved {
     if kind.name == MODELS.name {
-        resolve_models(st, d, runtime)
+        resolve_models(&st.settings.server, d, runtime)
     } else {
         resolve_other(kind, d, runtime)
     }
@@ -378,10 +378,9 @@ pub fn resolved_kind(st: &AppState, kind: &'static Kind) -> Resolved {
 /// The secret sources in force: the declared ones, with each runtime value that `d`
 /// does not lock in place of its declared source, and the names of those values.
 fn secret_sources(
-    st: &AppState,
+    layers: &ServerLayers,
     d: &Declared,
 ) -> (BTreeMap<String, SecretSource>, BTreeSet<String>) {
-    let layers = &st.settings.server;
     let mut sources = layers.secret_sources();
     let mut runtime = BTreeSet::new();
     if let Some(dir) = layers.secrets_dir() {
@@ -398,21 +397,29 @@ fn secret_sources(
 /// Build the model configuration of `runtime` with the locks of `d` and serve it. An
 /// effective object that is not valid leaves the configuration in force alone.
 fn build(st: &AppState, d: &Declared, runtime: Value) -> Result<(), String> {
-    if !st.settings.server.configured(&runtime) {
-        st.set_models(None);
-        return Ok(());
+    st.set_models(candidate(st, &st.settings.server, d, runtime)?);
+    Ok(())
+}
+
+fn candidate(
+    st: &AppState,
+    layers: &ServerLayers,
+    d: &Declared,
+    runtime: Value,
+) -> Result<Option<Arc<Models>>, String> {
+    if !layers.configured(&runtime) {
+        return Ok(None);
     }
-    let r = resolve_models(st, d, runtime);
-    r.status.clone()?;
+    let r = resolve_models(layers, d, runtime);
+    r.status?;
     let cfg = ModelsConfig::from_value(&r.effective).map_err(|e| format!("{e:#}"))?;
-    let (sources, runtime_secrets) = secret_sources(st, d);
+    let (sources, runtime_secrets) = secret_sources(layers, d);
     let mut m = Models::new(cfg, sources, st.outbound.clone());
     m.set_runtime_secrets(runtime_secrets, st.settings.server.sealing.clone());
     if let Some(old) = st.models() {
         m.inherit(&old);
     }
-    st.set_models(Some(Arc::new(m)));
-    Ok(())
+    Ok(Some(Arc::new(m)))
 }
 
 /// Serve the effective model configuration with the locks of `d`.
@@ -490,82 +497,68 @@ pub fn start(st: &mut AppState, settings: Option<&Path>, args: &ModelArgs) -> an
     Ok(())
 }
 
-/// What SIGHUP does: read `--model-config` and `--model-secret` again, the runtime
-/// layer of `models` and the settings file, then serve the configuration they give. A
-/// model configuration or a settings file that does not load is logged and the previous
-/// one kept, and so is a settings file whose dataset entries name providers the new
-/// configuration lacks. Requests in flight keep the configuration they started with.
-pub fn reload(st: &AppState, args: &ModelArgs) {
+/// Recheck under the publication lock in case a runtime PATCH raced file I/O.
+pub(crate) fn unchanged_since_now(st: &AppState) -> impl FnOnce() -> bool + '_ {
+    let s = &st.settings;
+    let declared = s.declared();
+    let runtime = s.server.runtime();
+    let others = s.server.others.lock().clone();
+    move || {
+        Arc::ptr_eq(&declared, &s.declared())
+            && runtime == s.server.runtime()
+            && others == *s.server.others.lock()
+    }
+}
+
+/// Stage every layer off to the side. A rejected settings file must leave even
+/// the declared values used by the next runtime PATCH unchanged.
+pub(crate) fn prepare<'a>(
+    st: &'a AppState,
+    args: &ModelArgs,
+) -> anyhow::Result<impl FnOnce() + 'a> {
     let settings = &st.settings;
-    let lock = settings.write_lock("", &MODELS);
-    let _g = lock.lock();
-    let mut outcome: Result<(), String> = Ok(());
-    if let Err(e) = settings.server.load_declared(args) {
-        let msg = format!("{e:#}");
-        tracing::error!(target: "sparkles::settings::server", "model configuration not reloaded, the previous one stays: {msg}");
-        outcome = Err(msg);
-    }
-    if let Err(e) = settings.server.load_runtime() {
-        let msg = format!("{e:#}");
-        tracing::error!(target: "sparkles::settings::server", "runtime model settings not reloaded, the previous ones stay: {msg}");
-        outcome = outcome.and(Err(msg));
-    }
-    if let Err(e) = settings.server.load_others() {
-        tracing::error!(
-            target: "sparkles::settings::server",
-            "runtime notification settings not reloaded, the previous ones stay: {e:#}"
-        );
-    }
-    let previous = settings.declared();
-    let candidate = settings
-        .file
-        .as_ref()
-        .map(|p| read_file(p, Providers::Unchecked));
-    let locks = match &candidate {
-        Some(Ok(d)) => d.clone(),
-        _ => (*previous).clone(),
+    let layers = ServerLayers {
+        dir: settings.server.dir.clone(),
+        ..Default::default()
     };
-    if let Err(e) = apply_or_declared(st, &locks) {
-        outcome = outcome.and(Err(e));
-    }
-    if args.model_config.is_some() || outcome.is_err() {
-        if outcome.is_ok() {
-            tracing::info!(target: "sparkles::settings::server", "model configuration reloaded");
-        }
-        settings.models_reloaded(outcome);
-    }
-    // the settings file, checked against the models it shapes
-    let models = st.models();
-    let checked = match candidate {
-        None => return,
-        Some(Err(e)) => Err(format!("{e:#}")),
-        Some(Ok(d)) => match d.validate(Providers::Checked(models.as_deref())) {
-            Ok(()) => Ok(d),
-            Err(e) => Err(format!(
-                "settings file {}: {e}",
-                settings.file.as_deref().unwrap_or(Path::new("")).display()
-            )),
-        },
+    layers.load_declared(args)?;
+    layers.load_runtime()?;
+    layers.load_others()?;
+    let d = match &settings.file {
+        Some(path) => Arc::new(read_file(path, Providers::Unchecked)?),
+        None => settings.declared(),
     };
-    match checked {
-        Ok(d) => {
-            settings.replace_declared(Arc::new(d));
+    let models = candidate(st, &layers, &d, layers.runtime()).map_err(anyhow::Error::msg)?;
+    d.validate(Providers::Checked(models.as_deref()))
+        .map_err(anyhow::Error::msg)?;
+    if let (Some(local), Some(m)) = (&st.local_models, &models) {
+        local.validate_manifests(&m.config)?;
+    }
+    Ok(move || {
+        *settings.server.declared.lock() = layers.declared.into_inner();
+        *settings.server.sources.lock() = layers.sources.into_inner();
+        *settings.server.runtime.lock() = layers.runtime.into_inner();
+        *settings.server.others.lock() = layers.others.into_inner();
+        st.set_models(models);
+        if settings.file.is_some() {
+            settings.replace_declared(d);
             let mut s = settings.status.lock();
             s.read_at = Some(super::now());
             s.error = None;
             s.error_at = None;
-            tracing::info!(target: "sparkles::settings::server", "settings reloaded");
         }
-        Err(msg) => {
-            tracing::error!(target: "sparkles::settings::server", "settings not reloaded, the previous ones stay: {msg}");
-            {
-                let mut s = settings.status.lock();
-                s.error = Some(msg);
-                s.error_at = Some(super::now());
-            }
-            // the models follow the locks of the file that stays
-            let _ = apply_or_declared(st, &previous);
-        }
+        settings.models_reloaded(Ok(()));
+    })
+}
+
+pub fn reload(st: &AppState, args: &ModelArgs) {
+    let lock = st.settings.write_lock("", &MODELS);
+    let _guard = lock.lock();
+    match prepare(st, args) {
+        Ok(apply) => apply(),
+        Err(_) => st
+            .settings
+            .models_reloaded(Err("invalid model configuration or settings".into())),
     }
 }
 

@@ -915,15 +915,9 @@ pub fn restored_from(root: &Path) -> Option<serde_json::Value> {
 /// `--backup-config` on SIGHUP (like the auth and rate-limit files). A no-op without
 /// [`AppState::backup`].
 pub fn start(st: &Arc<AppState>, h: &Handle) {
+    start_managed(st, h);
+    #[cfg(unix)]
     let Some(b) = &st.backup else { return };
-    let _ = b.handle.set(h.clone());
-    *b.outbound.write() = st.outbound.clone();
-    tracing::debug!(target: "sparkles::backup", max_tasks = b.max_tasks, "backup tasks enabled");
-    let names: Vec<String> = b.registry.repos.read().keys().cloned().collect();
-    for name in names {
-        let b = b.clone();
-        h.spawn(async move { b.refresh(&name).await });
-    }
     #[cfg(unix)]
     if b.config_path.is_some() {
         let _g = h.enter();
@@ -959,6 +953,18 @@ pub fn start(st: &Arc<AppState>, h: &Handle) {
                 "cannot listen for SIGHUP: backup config reload disabled ({e})"
             ),
         }
+    }
+}
+
+pub fn start_managed(st: &Arc<AppState>, h: &Handle) {
+    let Some(b) = &st.backup else { return };
+    let _ = b.handle.set(h.clone());
+    *b.outbound.write() = st.outbound.clone();
+    tracing::debug!(target: "sparkles::backup", max_tasks = b.max_tasks, "backup tasks enabled");
+    let names: Vec<String> = b.registry.repos.read().keys().cloned().collect();
+    for name in names {
+        let b = b.clone();
+        h.spawn(async move { b.refresh(&name).await });
     }
     scheduler::spawn(st.clone(), Arc::new(scheduler::SystemClock));
 }

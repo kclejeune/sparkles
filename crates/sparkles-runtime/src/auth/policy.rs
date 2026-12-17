@@ -906,6 +906,43 @@ impl Auth {
         self.clock_offset.fetch_add(secs, Ordering::Relaxed);
     }
 
+    pub fn check_file(path: &Path) -> Result<()> {
+        let (cfg, _) = FileConfig::load(path)?;
+        let p = Policy::build(&cfg)?;
+        super::oidc::OidcState::new(&p)?;
+        rebuild_cloudflare(&Default::default(), &p)?;
+        crate::ratelimit::RateLimiter::new(&throttle_config(&p)).map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_reload(
+        &self,
+    ) -> Result<impl FnOnce(&crate::replication::ReplicationManager) + '_> {
+        let bytes = std::fs::read(self.path.as_ref().context("no auth file")?)?;
+        let cfg = FileConfig::parse(std::str::from_utf8(&bytes)?)?;
+        let p = Policy::build(&cfg)?;
+        let oidc = super::oidc::OidcState::new(&p)?;
+        let cloudflare = parking_lot::RwLock::new(self.cloudflare.read().clone());
+        rebuild_cloudflare(&cloudflare, &p)?;
+        let throttle = self
+            .throttle
+            .prepare_reload(&throttle_config(&p))
+            .map_err(anyhow::Error::msg)?;
+        Ok(
+            move |replication: &crate::replication::ReplicationManager| {
+                let _update = self.authority.begin_update();
+                self.oidc.install(oidc);
+                *self.cloudflare.write() = cloudflare.into_inner();
+                throttle();
+                self.policy.store(Arc::new(p));
+                self.creds.lock().cache.clear();
+                replication.set_auth_policy_digest(Some(&bytes));
+                self.metrics.reloads[0].fetch_add(1, Ordering::Relaxed);
+                tracing::info!(target: "sparkles::audit", event = "auth_reloaded");
+            },
+        )
+    }
+
     /// Re-read the configuration file. On error the old policy stays.
     pub fn reload(&self) -> Result<Vec<String>> {
         let r = (|| {
