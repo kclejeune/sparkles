@@ -1105,6 +1105,53 @@ impl Session {
             .map_err(|e| session_compile_error(e, "the rules"))?;
         let mut warnings = WorkingWarnings::try_clone_from(&shared.warnings, &budget)
             .map_err(|e| memory_error(e, "the rule warnings"))?;
+        // imports are followed only through the graphs the caller reads (spec F17 §4.5)
+        let (graphs, _graphs_held) = {
+            let mut check = session_check(&req.stop);
+            inputs::resolve_session_inputs_controlled(
+                &snap,
+                &shared.inputs,
+                req.readable.as_ref(),
+                &mut warnings,
+                &budget,
+                &mut check,
+            )
+            .map_err(|e| session_compile_error(e, "input graphs"))?
+        };
+        // Rules in the input are scoped to this snapshot and its readable
+        // graphs. Static-profile table keys cannot identify their program.
+        let mut shared = shared;
+        let mut fallback_held = fallback_held;
+        if shared.profile == Profile::OwlRl
+            && !shared.direct_program
+            && snap.lookup_iri(sparkles_owl::vocab::SWRL_IMP).is_some()
+        {
+            let base = Base::new(snap.clone(), &graphs)
+                .map_err(|e| session_compile_error(e, "SWRL inputs"))?;
+            let (extra, mut held) = crate::swrl::read_rules(&base, &terms, &budget, &|| {
+                (req.stop)().map_err(anyhow::Error::new)
+            })
+            .map_err(|e| session_compile_error(e, "SWRL rules"))?;
+            if !extra.is_empty() {
+                let bytes = crate::rules_bytes(&shared.rules)
+                    .checked_mul(3)
+                    .ok_or_else(|| memory_error(budget.overflow(), "SWRL program"))?;
+                held.try_grow(bytes)
+                    .map_err(|e| memory_error(e, "SWRL program"))?;
+                let session = Arc::make_mut(&mut shared);
+                let mut split = Split::of(&session.rules)
+                    .map_err(|e| session_compile_error(e, "SWRL program"))?;
+                for rule in extra {
+                    (req.stop)()?;
+                    split.jena_index.push(session.sources.len());
+                    split.jena.push(rule);
+                    session.sources.push("swrl".into());
+                }
+                session.split = Some(Arc::new(split));
+                session.direct_program = true;
+                fallback_held = Some(held);
+            }
+        }
         let compiled = match &shared.program {
             None => Compiled::Profile(
                 engine::compile_info_controlled(
@@ -1126,19 +1173,6 @@ impl Session {
             )?,
         };
         let closures = (!shared.closures).then_some(false);
-        // imports are followed only through the graphs the caller reads (spec F17 §4.5)
-        let (graphs, _graphs_held) = {
-            let mut check = session_check(&req.stop);
-            inputs::resolve_session_inputs_controlled(
-                &snap,
-                &shared.inputs,
-                req.readable.as_ref(),
-                &mut warnings,
-                &budget,
-                &mut check,
-            )
-            .map_err(|e| session_compile_error(e, "input graphs"))?
-        };
         tracing::debug!(target: "sparkles_reasoner::demand", "session: rules compiled and inputs resolved in {:?}", t0.elapsed());
         let absent = graphs.contains(&Id::DEFAULT_GRAPH);
         // The view without its commit names the anchor whose tables may answer this

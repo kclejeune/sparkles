@@ -38,7 +38,7 @@ This page consolidates the current technical and operational boundaries across a
 - Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits.
 - Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full classification rebuilds.
 - Editor frames omit retained property and individual entailments and explanation links, and Python and Node.js lack typed kept-result selectors.
-- DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML, and JSON, while materialization, query-time reasoning, and dataset routing omit SWRL.
+- DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML and JSON. The [OWL RL forward program](reasoning/README.md#dl-safe-swrl-rules) reads RDF rules and requires concrete data bindings and assertion heads.
 - Lenient reads skip `owl:AllDisjointClasses` with undeclared members, and large lists can exceed row limits.
 - Sparkles lacks textual OML syntax and closed-world cardinality checks, and Jena `@prefix` IRIs must be enclosed in angle brackets.
 - Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns; failed checks still charge budget, patterns lack automata, and datatype edits force full reclassification.

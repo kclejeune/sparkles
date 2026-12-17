@@ -12930,8 +12930,11 @@ rule) certifies inconsistent and complete in 1.32 to 1.38 s (176 unsatisfiable c
 73 to 81 MiB peak RSS) when its built-in-free rule derives an object-property assertion
 from disjoint department and clinic classes that contradicts `ObjectExactCardinality(0)`.
 `ore_ont_2669.owl` (eight `DLSafeRule` axioms) certifies inconsistent and complete in
-0.23 to 0.24 s (89 unsatisfiable classes). Materialization and query-time execution of
-DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP-DETAILS.md#features).
+0.23 to 0.24 s (89 unsatisfiable classes). Item 971 indexes individual facts by equality representative
+and joins chains and positive-length transitive paths at their shared endpoints.
+A late union updates both endpoints and preserves named aliases of anonymous
+individuals. [F23](../F23-reasoner-core/SPEC.md#dl-safe-swrl-in-the-owl-rl-program)
+uses the same built-in evaluator for the OWL RL forward program.
 
 ### Roadmap follow-ups
 

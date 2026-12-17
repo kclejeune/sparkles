@@ -90,6 +90,35 @@ Status and `reasoning=auto` check every commit between materialization and the r
 
 Materialization follows `owl:imports` through Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)). Dataset status at `GET /$/reason/{ds}` and the `Sparkles-Inferences` response header report freshness, and `GET /$/reason/{ds}/diagnostics` runs 19 inconsistency checks. See [reasoning architecture and optimizations](optimizations.md) for index structures, equality handling, and sampled rule-body planning.
 
+#### DL-safe SWRL rules
+
+The `owl-rl` profile reads RDF rules typed as `swrl:Imp` from the selected input
+graphs and their resolved imports. Automatic profile selection recognizes the
+same rule type. A query reads only rules visible to its caller. The rules join
+the OWL RL program, so a rule can derive an OML forward relation from a named
+relation instance's source and target and another rule can use that relation.
+Inverse properties, transitive properties and property chains participate in
+the same fixpoint.
+
+Individual variables bind to IRIs, including a named alias of a blank node.
+Data properties bind literals. Repeated data variables and literal constants
+match by OWL value, including equal integer and decimal values. Built-ins use
+the DL classifier's comparisons, arithmetic and string operations. A function
+such as `swrlb:add` takes its result first. A data range tests a concrete value.
+
+The forward program accepts named classes and datatypes, object and data
+properties, inverse object properties, same and different individuals, and
+supported `swrlb` calls. It requires a nonempty assertion head and a binding
+for each equality component. It refuses unsafe rules, unsupported expressions,
+undecidable built-ins and rules beyond its limits of 256 head atoms, 256 body
+clauses including guards and 128 arguments per call. The DL classifier handles
+open-world consistency and reports its own completeness.
+
+A refresh rebuilds the closure when the program depends on RDF rules. An
+incremental-only refresh reports a rule blocker. Query sessions compile these
+rules against the current snapshot and bypass shared derived tables. Rule
+parsing, compilation and evaluation count against the run's memory budget.
+
 #### Query-time reasoning and Datalog rules
 
 HTTP `reasoning=false` and Node `includeInferred: false` disable both the inferred graph overlay and RDFS on read. A union default graph then includes only the other visible named graphs. Omission follows the dataset's current mode, including for historical queries. The [server lock](../API.md#automatic-choice) protects the stored mode and profile while allowing individual queries to override the mode.

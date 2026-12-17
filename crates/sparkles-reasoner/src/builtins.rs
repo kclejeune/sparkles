@@ -55,6 +55,10 @@ pub(crate) enum BuiltinKind {
     /// the OWL 2 data value of literal `?l` when that is another term, which is `dt-eq`
     /// with `eq-rep-o` for one value: see [`crate::datavalue::canonical`]
     CanonicalValue,
+    SwrlNamed,
+    SwrlValue,
+    SwrlTest,
+    SwrlFunction,
     /// Item 839: `(?h, key, c1 … cn)` binds or checks the columns of the tail with handle
     /// `?h` of the relation with that key. A lowered relation atom of arity 3 or more.
     RelTail,
@@ -112,6 +116,10 @@ impl BuiltinKind {
             GeoSfType => "geoSfType",
             GeoGmlType => "geoGmlType",
             CanonicalValue => "canonicalValue",
+            SwrlNamed => "swrlNamed",
+            SwrlValue => "swrlValue",
+            SwrlTest => "swrlTest",
+            SwrlFunction => "swrlFunction",
             _ => "builtin",
         }
     }
@@ -157,6 +165,10 @@ impl BuiltinKind {
             "geoSfType" => GeoSfType,
             "geoGmlType" => GeoGmlType,
             "canonicalValue" => CanonicalValue,
+            "swrlNamed" => SwrlNamed,
+            "swrlValue" => SwrlValue,
+            "swrlTest" => SwrlTest,
+            "swrlFunction" => SwrlFunction,
             _ => return None,
         })
     }
@@ -173,6 +185,9 @@ impl BuiltinKind {
             Regex => n >= 2,
             RelTail | RelTuple => n >= 4,
             RelAbsent => n >= 3,
+            SwrlNamed => n == 1,
+            SwrlValue => n == 2,
+            SwrlTest | SwrlFunction => (3..=129).contains(&n),
         }
     }
 
@@ -187,6 +202,7 @@ impl BuiltinKind {
             Regex => vec![0, 1],
             MakeTemp | Now => vec![],
             MakeSkolem => (1..n).collect(),
+            SwrlFunction => (0..n).filter(|&i| i != 1).collect(),
             RelTail => vec![0, 1],
             RelTuple => (1..n).collect(),
             _ => (0..n).collect(),
@@ -203,6 +219,7 @@ impl BuiltinKind {
             Regex => (2..n).collect(),
             MakeTemp => (0..n).collect(),
             MakeSkolem | Now | RelTuple => vec![0],
+            SwrlFunction => vec![1],
             RelTail => (2..n).collect(),
             _ => vec![],
         }
@@ -441,6 +458,58 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
     let t = ev.terms;
     let a = |i: usize| ev.val(bi.args[i], b);
     let pass = match bi.kind {
+        SwrlNamed => {
+            let id = a(0);
+            let mut named = t.kind(id) == Kind::Iri;
+            if !named && let Some(members) = ev.g.equiv().and_then(|e| e.members(id)) {
+                for &member in members {
+                    if let Err(e) = ev.check_swrl() {
+                        ev.fail_swrl(e);
+                        return;
+                    }
+                    if t.kind(member) == Kind::Iri {
+                        named = true;
+                        break;
+                    }
+                }
+            }
+            named
+        }
+        SwrlValue => {
+            let (x, y) = (a(0), a(1));
+            if t.kind(x) != Kind::Literal || t.kind(y) != Kind::Literal {
+                return;
+            }
+            if x == y {
+                true
+            } else {
+                match crate::swrl::same_value(t, x, y) {
+                    Ok(equal) => equal,
+                    Err(e) => {
+                        ev.fail_swrl(e);
+                        return;
+                    }
+                }
+            }
+        }
+        SwrlTest | SwrlFunction => {
+            use crate::swrl::Outcome;
+            match crate::swrl::evaluate(ev, &bi.args, b) {
+                Ok(Outcome::Test(pass)) => pass,
+                Ok(Outcome::Bind(id)) if bi.kind == SwrlFunction => {
+                    ev.bind_term_and_continue(bi.args[1], id, k, b);
+                    return;
+                }
+                Ok(_) => {
+                    ev.fail_swrl(anyhow::anyhow!("invalid SWRL result"));
+                    return;
+                }
+                Err(e) => {
+                    ev.fail_swrl(e);
+                    return;
+                }
+            }
+        }
         Equal => same_value(t, a(0), a(1)),
         NotEqual => {
             let (x, y) = (a(0), a(1));

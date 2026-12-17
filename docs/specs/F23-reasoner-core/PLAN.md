@@ -293,7 +293,7 @@ order starts, with a one-pass option, as [decision 3](#decisions) records. A rou
 ends a run that reaches it with an error that names the order, rather than truncating it. SPIN rules translate
 to `sh:SPARQLRule` textually. N3 rules take the subset of `{ } => { }` without nested
 formulas and with the `log:` and `math:` builtins that have Jena counterparts. SWRL imports
-the DL-safe subset from F21's axiom model once item 71 lands. None of them gets an engine
+the DL-safe subset from F21's axiom model. None of them gets an engine
 of its own.
 
 ## Phases
@@ -436,7 +436,7 @@ compiles to the engine's current rule form, and to the IR after Phase 6, through
 `shConforms` builtin that calls the SHACL validator,
 `sh:SPARQLRule` compiles to a query stratum, SPIN translates to `sh:SPARQLRule`, and the
 Fuseki configuration maps TopBraid's rule settings. N3 rules get a parser for the subset
-above into the same rule form. SWRL waits for item 71. `sh:TripleRule`, the SPIN
+above into the same rule form. Item 971 compiles RDF SWRL rules into the OWL RL program. `sh:TripleRule`, the SPIN
 translation and N3 target the engine's current rule form and need only Phase 1, so they
 run beside Phases 3 and 4. A `sh:SPARQLRule` whose body is not a basic graph pattern needs
 the recompute stratum of Phase 4, so that half follows it.

@@ -1156,6 +1156,8 @@ pub(crate) struct Eval<'a> {
     pub collected: Vec<Vec<u64>>,
     /// stop, as an abort does, once this passes (explanations only)
     deadline: Option<std::time::Instant>,
+    // The OWL value evaluator polls an owned cancellation callback.
+    swrl_cancel: Option<&'a Arc<AtomicBool>>,
     /// the heap of the buffers and caches above, charged to the run's budget
     held: Option<Held>,
     /// the run's budget, which `held` charges once the evaluation charges anything
@@ -1272,6 +1274,7 @@ impl<'a> Eval<'a> {
             collect_at: None,
             collected: Vec::new(),
             deadline: None,
+            swrl_cancel: None,
         }
     }
 
@@ -1374,6 +1377,39 @@ impl<'a> Eval<'a> {
     pub fn fail(&mut self, e: BudgetFailure) {
         let e = e.with_context(format!(" (rule '{}')", self.rule.name));
         self.err.get_or_insert(e.into());
+        self.stop = true;
+        self.abort.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn swrl_limits(&self) -> sparkles_owl::classify::Limits {
+        let mut limits = sparkles_owl::classify::Limits {
+            deadline: self.deadline,
+            ..Default::default()
+        };
+        if let Some(cancel) = self.swrl_cancel {
+            let flag = cancel.clone();
+            limits.cancelled = Some(Arc::new(move || flag.load(Ordering::Relaxed)));
+        }
+        limits
+    }
+
+    pub(crate) fn check_swrl(&self) -> anyhow::Result<()> {
+        if self.abort.load(Ordering::Relaxed)
+            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            anyhow::bail!("reasoning cancelled");
+        }
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            anyhow::bail!("reasoning passed its deadline");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fail_swrl(&mut self, e: anyhow::Error) {
+        self.err.get_or_insert(e);
         self.stop = true;
         self.abort.store(true, Ordering::Relaxed);
     }
@@ -2546,6 +2582,7 @@ fn split_at<'g>(
             &limits.budget,
         );
         ev.set_deadline(limits.deadline);
+        ev.swrl_cancel = limits.cancel.as_ref();
         ev.skip_sym = skip_sym;
         ev.collect_at = Some((d, MAX_SPLIT_BINDINGS));
         let mut b: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
@@ -3661,6 +3698,7 @@ pub(crate) fn run_from_with_dirty(
                         &limits.budget,
                     );
                     ev.set_deadline(limits.deadline);
+                    ev.swrl_cancel = limits.cancel.as_ref();
                     ev.skip_sym = sym_skip.and_then(|m| m.get(&ri)).filter(|s| !s.is_empty());
                     // Facts are immutable until the merge, so this is the same
                     // replay classification used for planning and work splitting.
@@ -4242,7 +4280,7 @@ fn extract_same_as_events(
 
 /// Absorb `batch` into `g`'s Union-Find table, re-canonicalize any newly demoted
 /// representatives, evaluate intercepted unary equivalence rules (`eq-class`/`eq-prop`),
-/// and queue `plural_sensitive` / `dtype_sensitive` rules for refresh.
+/// and queue `plural_sensitive` / `member_sensitive` rules for refresh.
 #[allow(clippy::too_many_arguments)]
 fn apply_same_as_edges(
     g: &mut Graph,
@@ -4375,8 +4413,8 @@ fn apply_same_as_edges(
     if !newly_plural.is_empty() {
         refresh.extend(plan.plural_sensitive.iter().copied());
     }
-    if !newly_demoted.is_empty() && !plan.dtype_sensitive.is_empty() {
-        refresh.extend(plan.dtype_sensitive.iter().copied());
+    if !newly_demoted.is_empty() && !plan.member_sensitive.is_empty() {
+        refresh.extend(plan.member_sensitive.iter().copied());
     }
     drop(newly_demoted);
     drop(newly_plural);
@@ -5082,7 +5120,7 @@ mod index_tests {
             replaced: FxHashSet::default(),
             unary_eq: Vec::new(),
             plural_sensitive: Vec::new(),
-            dtype_sensitive: Vec::new(),
+            member_sensitive: Vec::new(),
             self_mode: vec![crate::equiv::SameAsSelfMode::None],
             rdf1_triple: None,
             pinned: FxHashSet::default(),

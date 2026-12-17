@@ -51,6 +51,7 @@ mod reuse;
 pub mod router;
 pub mod shacl_af;
 mod specialize;
+mod swrl;
 pub mod tables;
 mod terms;
 mod tier;
@@ -642,7 +643,7 @@ fn derive_here(
     opts: &ReasonOptions,
     budget: Arc<Budget>,
 ) -> anyhow::Result<Derivation> {
-    let rules = profile_rules(profile, extras)?;
+    let mut rules = profile_rules(profile, extras)?;
     progress(opts, 0.0, "reading the input graphs");
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let mut g = graph::Graph::with_base_in(base.clone(), &budget)?;
@@ -650,6 +651,14 @@ fn derive_here(
     if let Some(context) = &opts.analysis {
         terms.set_analysis(context.clone())?;
     }
+    let _swrl = if *profile == Profile::OwlRl {
+        let (additional, held) =
+            swrl::read_rules(&base, &terms, &budget, &|| check_run_controls(opts))?;
+        rules.extend(additional);
+        Some(held)
+    } else {
+        None
+    };
     let mut defaults = None;
     if extras.geo_default_geometry {
         let d = default_geometries_for_run(&base, &terms, &budget, opts)?;
@@ -2739,6 +2748,8 @@ pub fn rules_digest(profile: &Profile, extras: &Extras) -> u64 {
     h = fnv(b"\0", h);
     h = match profile {
         Profile::ShaclAf(c) => fnv(c.text().as_bytes(), h),
+        // A pre-SWRL closure cannot certify the extended OWL RL program.
+        Profile::OwlRl => fnv(b"\0swrl-1", fnv(profile.text().as_bytes(), h)),
         _ => fnv(profile.text().as_bytes(), h),
     };
     for v in &extras.vocabularies {
@@ -4144,7 +4155,17 @@ fn build_witnesses(
     budget: &Arc<Budget>,
     opts: &ReasonOptions,
 ) -> anyhow::Result<witness::Witnesses> {
-    let rules = profile_rules(profile, extras)?;
+    let mut rules = profile_rules(profile, extras)?;
+    let _swrl = if *profile == Profile::OwlRl
+        && let Some(base) = c.graph.base()
+    {
+        let (additional, held) =
+            swrl::read_rules(base, &c.terms, budget, &|| check_run_controls(opts))?;
+        rules.extend(additional);
+        Some(held)
+    } else {
+        None
+    };
     let mut warnings = WorkingWarnings::new(budget);
     let compiled = RunRules::new(&rules, &c.terms, &mut warnings)?;
     witness::Witnesses::build(c, &compiled, max, &witness_limits(budget, opts))
@@ -5624,6 +5645,14 @@ fn update_closure(
     let Some(base) = closure.graph.base_arc() else {
         anyhow::bail!("a closure without a base tier");
     };
+    if *profile == Profile::OwlRl
+        && swrl::program_in_update(&base, &closure.terms, &ch.base_removed, opts)?
+    {
+        return Err(Fallback(contract::FallbackReason::RuleBlocker {
+            detail: "the SWRL program depends on the input graphs".into(),
+        })
+        .into());
+    }
     // the default geometries count as explicit facts, so that the update keeps the facts
     // derived from them; those of the changed features change with the explicit ones
     let (touched, _touched_held) = if extras.geo_default_geometry {

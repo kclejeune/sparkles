@@ -611,9 +611,9 @@ pub(crate) struct SameAsPlan {
     /// Remaining rules containing `notEqual` that can newly fire when a term transitions
     /// from a singleton class to a plural class.
     pub plural_sensitive: Vec<usize>,
-    /// Remaining rules containing `isDType` / `notDType` with a variable datatype argument
-    /// that can newly fire whenever any class gains a new member.
-    pub dtype_sensitive: Vec<usize>,
+    /// Rules whose datatype or named-individual guard can newly fire
+    /// whenever an equivalence class gains a member.
+    pub member_sensitive: Vec<usize>,
     /// Per non-replaced rule index: whether emitting `(x, owl:sameAs, x)` is exact,
     /// class-wide, or impossible.
     pub self_mode: Vec<SameAsSelfMode>,
@@ -659,6 +659,10 @@ impl SameAsPlan {
                         | BuiltinKind::ListMember
                         | BuiltinKind::ListForAll
                         | BuiltinKind::CanonicalValue
+                        | BuiltinKind::SwrlNamed
+                        | BuiltinKind::SwrlValue
+                        | BuiltinKind::SwrlTest
+                        | BuiltinKind::SwrlFunction
                         | BuiltinKind::RelTail
                         | BuiltinKind::RelTuple
                 ) {
@@ -723,7 +727,7 @@ impl SameAsPlan {
 
         let mut pinned: FxHashSet<u64> = FxHashSet::default();
         let mut plural_sensitive: Vec<usize> = Vec::new();
-        let mut dtype_sensitive: Vec<usize> = Vec::new();
+        let mut member_sensitive: Vec<usize> = Vec::new();
         let mut self_mode = vec![SameAsSelfMode::None; rules.len()];
         let mut rdf1_triple: Option<Triple> = None;
 
@@ -789,8 +793,8 @@ impl SameAsPlan {
             if is_plural_sensitive(r, same_as) {
                 plural_sensitive.push(i);
             }
-            if is_dtype_sensitive(r) {
-                dtype_sensitive.push(i);
+            if is_member_sensitive(r) {
+                member_sensitive.push(i);
             }
         }
 
@@ -813,7 +817,7 @@ impl SameAsPlan {
                 replaced,
                 unary_eq,
                 plural_sensitive,
-                dtype_sensitive,
+                member_sensitive,
                 self_mode,
                 rdf1_triple,
                 pinned,
@@ -1270,14 +1274,14 @@ fn is_plural_sensitive(r: &CRule, same_as: u64) -> bool {
     true
 }
 
-/// Whether `r` has an `isDType` or `notDType` builtin whose datatype argument is a
-/// variable (and can therefore match newly added members of an equivalence class after any
-/// merge).
-fn is_dtype_sensitive(r: &CRule) -> bool {
+/// A blank representative can acquire its first named alias during a
+/// merge, just as a datatype variable can acquire a matching datatype.
+fn is_member_sensitive(r: &CRule) -> bool {
     r.builtins.iter().any(|b| {
-        matches!(b.kind, BuiltinKind::IsDType | BuiltinKind::NotDType)
-            && b.args.len() >= 2
-            && matches!(b.args[1], Slot::Var(_))
+        b.kind == BuiltinKind::SwrlNamed
+            || (matches!(b.kind, BuiltinKind::IsDType | BuiltinKind::NotDType)
+                && b.args.len() >= 2
+                && matches!(b.args[1], Slot::Var(_)))
     })
 }
 

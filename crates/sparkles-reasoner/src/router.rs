@@ -23,7 +23,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 /// Current version of the automatic profile router table.
-pub const ROUTER_VERSION: u32 = 1;
+pub const ROUTER_VERSION: u32 = 2;
 
 /// Maximum number of diagnostic examples retained per category in [`RouteCoverage`].
 const MAX_SAMPLES: usize = 20;
@@ -898,6 +898,10 @@ fn route_auto(
     }
 
     let rdf_type_id = snap.lookup_iri(owl_vocab::RDF_TYPE);
+    let has_swrl = match (rdf_type_id, snap.lookup_iri(owl_vocab::SWRL_IMP)) {
+        (Some(ty), Some(imp)) => probe_exists(snap, &graph_set, &[ty.0, imp.0], &mut steps, stop)?,
+        _ => false,
+    };
     let mut has_full_rdfs_type = false;
     if let Some(ty) = rdf_type_id {
         for c in EXTRA_FULL_RDFS_TYPES {
@@ -1200,7 +1204,8 @@ fn route_auto(
     drop(dedup_space);
 
     let has_owl_logical_predicate = has_owl_schema_predicate || has_same_as || has_different_from;
-    let has_owl_trigger = has_owl_logical_predicate
+    let has_owl_trigger = has_swrl
+        || has_owl_logical_predicate
         || has_owl_decl_or_char
         || has_owl_structure
         || has_owl_builtin_logical;
@@ -1399,6 +1404,9 @@ fn route_auto(
     let rl_gap_warnings = format_rl_gap_warnings(&rl_gap_specs);
 
     // Emit specific OWL trigger reasons for transparency.
+    if has_swrl {
+        reasons.push("swrl-rules-present".to_string());
+    }
     if has_owl_schema_predicate {
         reasons.push("owl-logical-predicate".to_string());
     }
@@ -1432,6 +1440,7 @@ fn route_auto(
 
     // ------------------------------------------------------------------ Row 1 (owl-ql) --
     let ql_eligible = matches!(intent, RouteIntent::QueryOnly { .. })
+        && !has_swrl
         && !has_unresolved_imports
         && !has_same_as
         && !has_anon_class_assertion

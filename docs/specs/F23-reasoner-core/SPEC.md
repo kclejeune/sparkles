@@ -1170,5 +1170,15 @@ deletion paths on demand (`0e6b722cd`), and reasoning diagnostics reuse authoriz
 hypothesis overlays with batched assertion probes (`80ff2302b`, `8806f64f4`).
 Single-cycle closure inputs recognize one directed cycle before allocating component
 scratch (`019b66b63`). Quiet-`forge` latency confirmation against the baseline remains
-tracked under item 1753, and SWRL equality and property chains remain open under item
-971.
+tracked under item 1753.
+
+### DL-safe SWRL in the OWL RL program
+
+Item 971 reads the asserted rule subgraph through F21's typed axiom model
+and translates each rule into the forward engine's triple patterns and
+built-ins. Materialization and demand evaluation share this translation.
+The automatic router probes for `swrl:Imp` in resolved graphs before choosing
+an RDFS profile or a QL rewrite. A change to an input rule requires a fresh
+program, so query sessions bypass shared tables and maintenance falls back
+to a full run. The [reasoning guide](../../reasoning/README.md#dl-safe-swrl-rules)
+describes the supported atoms, concrete data bindings and work limits.
