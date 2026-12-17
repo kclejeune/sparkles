@@ -1352,6 +1352,7 @@ impl KnnBuild {
             .and_then(|b| b.checked_add(slots::<usize>(n).ok()?.checked_mul(2)?))
             .ok_or_else(|| Error::invalid("nearest-neighbour group size overflow"))?;
         let scratch = ctx.charge(bytes)?;
+        let mut retained = bytes;
         let mut placed = Vec::with_capacity(groups);
         let mut exceptional = Vec::with_capacity(groups);
         let mut error_right_rows = Vec::with_capacity(n);
@@ -1373,6 +1374,12 @@ impl KnnBuild {
                 }
             }
             let Some(geom) = geom else { continue };
+            // The memo may decline or evict this entry while the build still
+            // owns its Arc. Cover each distinct payload for the build's lifetime.
+            retained = retained
+                .checked_add(geom.mem_size() as u64)
+                .ok_or_else(|| Error::invalid("nearest-neighbour geometry size overflow"))?;
+            scratch.resize(retained)?;
             let bbox84 = geom.bbox84().unwrap_or([f64::NAN; 4]);
             let bounded = (spec.left_first || geom.crs.known().is_some_and(|c| c.is_geographic()))
                 && super::column::geom_all_coords_in_wgs84_bounds(&geom);
@@ -1389,7 +1396,7 @@ impl KnnBuild {
         ctx.check()?;
         scratch.add(PackedTree::estimate_bytes(placed.len()))?;
         let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
-        let held = bytes
+        let held = retained
             .checked_sub(slots::<usize>(error_right_rows.len())?)
             .and_then(|n| n.checked_add(tree.as_ref().map_or(0, PackedTree::bytes)))
             .ok_or_else(|| Error::invalid("nearest-neighbour index size overflow"))?;
@@ -1914,6 +1921,78 @@ fn spatial_knn_join_inner(
     c.insert("index".into(), state(ctx).to_string().into());
     c.insert("fallback".into(), false.into());
     Ok((out, c))
+}
+
+#[cfg(test)]
+#[test]
+fn knn_build_owns_unmemoized_geometry_payloads() {
+    use crate::io::{RdfFormat, Source};
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::{Literal, NamedNode, Term};
+    let store = Store::in_memory(StoreOptions::default());
+    let lines: Vec<_> = (1..=24)
+        .map(|i| format!("LINESTRING({}{i} 1)", "0 0,".repeat(1023)))
+        .collect();
+    let data: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            format!(
+                "<urn:s{i}> <urn:p> \"{line}\"^^<{}> .\n",
+                super::WKT_LITERAL
+            )
+        })
+        .collect();
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let mut right = Table::new(vec![1]);
+    for line in lines {
+        let id = snap
+            .lookup_term(&Term::Literal(Literal::new_typed_literal(
+                line,
+                NamedNode::new_unchecked(super::WKT_LITERAL),
+            )))
+            .unwrap();
+        right.push_row(&[id]);
+    }
+    let spec = SpatialKnnJoinSpec {
+        left_geom_var: 0,
+        right_geom_var: 1,
+        left_first: true,
+        metres_per_unit: 1.0,
+        bind_dist_var: None,
+        max_metres: None,
+        max_units: None,
+        drop_errors: true,
+        post_filters: vec![],
+        rest_order: vec![],
+        offset: 0,
+        limit: 1,
+        right_project: None,
+        key: 0,
+    };
+    let mut ctx = Ctx::new(snap);
+    ctx.geo = super::memo::GeoMemo::with_budget(0);
+    ctx.mem_limit = 128 << 10;
+    let result = KnnBuild::new(&ctx, &spec, &right, 0);
+    assert!(matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory));
+    assert_eq!(ctx.live_bytes_for_tests(), 0);
+    let mut ctx = Ctx::new(ctx.snap.clone());
+    ctx.geo = super::memo::GeoMemo::with_budget(0);
+    ctx.mem_limit = 1 << 20;
+    let build = KnnBuild::new(&ctx, &spec, &right, 0).unwrap();
+    assert_eq!(build.items(), 24);
+    let held = ctx.live_bytes_for_tests();
+    eprintln!("24 unindexed geometries, 24,576 vertices, {held} bytes held");
+    assert!(held >= 24 * 1024 * 16);
+    drop(build);
+    assert_eq!(ctx.live_bytes_for_tests(), 0);
 }
 
 #[cfg(test)]

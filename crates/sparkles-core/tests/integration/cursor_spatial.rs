@@ -1011,7 +1011,7 @@ fn streaming_nearest_ignores_oversized_skipped_tail_geometry_outside_graph_filte
 }
 
 #[test]
-fn unindexed_join_replays_a_scan_across_blocks_and_preserves_graph_multiplicity() {
+fn unindexed_join_preserves_graph_multiplicity() {
     let store = Store::in_memory(StoreOptions::default());
     let mut data = String::new();
     for g in 0..2 {
@@ -1042,8 +1042,102 @@ fn unindexed_join_replays_a_scan_across_blocks_and_preserves_graph_multiplicity(
         let (got, plan, _) = drain_strict(&snap, &q, &opts, n);
         assert_eq!(got, expected);
         assert!(plan_contains(&plan, "SpatialJoin"));
-        // The pair counter precedes expansion of repeated literals. The matched
-        // counter includes all four graph combinations and every build block.
+        // The matched counter includes all four graph combinations.
         assert_eq!(find_counter(&plan, "SpatialJoin", "matched"), Some(173 * 4));
     }
+}
+
+#[test]
+fn unindexed_join_replays_only_when_build_growth_is_refused() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    for i in 0..513 {
+        for p in ["a", "b"] {
+            data.push_str(&format!("<urn:{p}:{i}> <urn:{p}> \"POINT({} {})\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n", i % 170, i / 170));
+        }
+    }
+    load(&store, &data, RdfFormat::NTriples);
+    let q = format!(
+        "{P} SELECT ?a ?b {{ ?a <urn:a> ?w . ?b <urn:b> ?v FILTER(geof:sfIntersects(?w,?v)) }}"
+    );
+    let snap = store.snapshot();
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let expected = query(snap.clone(), &q, &opts).unwrap();
+    assert_eq!(expected.len(), 513);
+    let expected = bag(expected
+        .rows()
+        .unwrap()
+        .iter()
+        .map(|r| r.values().to_vec())
+        .collect());
+    for (n, budget, replay) in [
+        (1, Some(4 << 20), false),
+        (4096, None, false),
+        (32, Some(256 << 10), true),
+    ] {
+        let opts = QueryOptions {
+            max_memory_bytes: budget,
+            ..opts.clone()
+        };
+        let (got, plan, _) = drain_strict(&snap, &q, &opts, n);
+        assert_eq!(got, expected);
+        assert_eq!(find_counter(&plan, "SpatialJoin", "matched"), Some(513));
+        fn replayed(plan: &sparkles_core::sparql::CursorPlan) -> Option<bool> {
+            if plan.operator.operator == "SpatialJoin" {
+                return plan.operator.counters.as_ref()?.get("fallback")?.as_bool();
+            }
+            plan.children.iter().find_map(replayed)
+        }
+        // The engine marks fallback when it starts a second build block.
+        assert_eq!(
+            replayed(&plan),
+            Some(replay),
+            "budget={budget:?} batch={n} {plan:#?}"
+        );
+    }
+}
+
+#[test]
+fn nearby_zero_radius_visits_late_colocated_feature_without_index() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n");
+    for i in 0..33 {
+        let x = if i == 32 { 0 } else { 1 };
+        data.push_str(&format!("<urn:f{i:02}> geo:hasGeometry <urn:g{i:02}> . <urn:g{i:02}> geo:asWKT \"POINT({x} 0)\"^^geo:wktLiteral .\n"));
+    }
+    load(&store, &data, RdfFormat::Turtle);
+    let snap = store.snapshot();
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let run = |radius| {
+        let q = format!(
+            "{P} PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> SELECT ?f {{ ?f spatial:nearby (0 0 {radius} uom:metre 5) }}"
+        );
+        query(snap.clone(), &q, &opts).unwrap()
+    };
+    let positive = run(1);
+    assert_eq!(positive.len(), 1);
+    assert_eq!(
+        positive.rows().unwrap().iter().next().unwrap().values()[0]
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "<urn:f32>"
+    );
+    let zero = run(0);
+    // The exact predicate is strict, so even a co-located point fails at zero.
+    // A scan has no ordering proof and must still reach that last candidate.
+    assert_eq!(zero.len(), 0);
+    fn count(p: &sparkles_core::sparql::PlanInfo) -> Option<u64> {
+        if p.operator == "SpatialPf" {
+            return p.counters.as_ref()?.get("candidates")?.as_u64();
+        }
+        p.children.iter().find_map(count)
+    }
+    assert_eq!(count(zero.plan()), Some(33));
 }

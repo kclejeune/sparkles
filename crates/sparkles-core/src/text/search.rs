@@ -70,6 +70,7 @@ struct Prepared<'a> {
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
+    scope_bitsets: usize,
 }
 
 /// Check a call against the snapshot's text view and parse its query, or `None` when
@@ -117,7 +118,8 @@ fn prepare<'a>(
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
     };
-    let Some(query) = scoped(snap, spec, &sh.fields, parsed.query, subjects) else {
+    let Some((query, scope_bitsets)) = scoped(snap, spec, &sh.fields, parsed.query, subjects)
+    else {
         return Ok(None);
     };
     Ok(Some(Prepared {
@@ -126,6 +128,7 @@ fn prepare<'a>(
         field,
         matchers: parsed.matchers,
         query,
+        scope_bitsets,
     }))
 }
 
@@ -147,6 +150,7 @@ struct Adjusted<'a> {
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
+    scope_bitsets: usize,
 }
 
 fn prepare_adjusted<'a>(
@@ -236,7 +240,8 @@ fn prepare_adjusted<'a>(
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
     };
-    let Some(query) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects) else {
+    let Some((query, scope_bitsets)) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects)
+    else {
         return Ok(None);
     };
     Ok(Some(Adjusted {
@@ -247,6 +252,7 @@ fn prepare_adjusted<'a>(
         field,
         matchers: parsed.matchers,
         query,
+        scope_bitsets,
     }))
 }
 
@@ -308,6 +314,7 @@ fn adjusted_hit_bytes(count: usize, bytes: u64) -> Result<u64> {
 
 #[cfg(test)]
 thread_local! {
+    static ADJUSTED_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ADJUSTED_SCORE_GATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ADJUSTED_VISIBILITY_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -391,6 +398,18 @@ struct DistinctHits {
 }
 
 impl DistinctHits {
+    // During deduplication the heap is empty until the final transfer.
+    // Only visible triples contribute to the cutoff, with the same tie order.
+    fn rejects(&self, collector: &AdjustedTopK<'_>, candidate: RankedHit) -> bool {
+        collector.rejects(candidate)
+            || (collector.top.is_some()
+                && self.order.len() == collector.cap
+                && self
+                    .order
+                    .last()
+                    .is_some_and(|(worst, _)| candidate > *worst))
+    }
+
     fn admit(
         &mut self,
         key: [Id; 3],
@@ -467,11 +486,14 @@ impl Adjusted<'_> {
         };
         let _page_charge = ctx.charge(adjusted_hit_bytes(page_len, HIT_BYTES)?)?;
         let mut page = Vec::with_capacity(page_len);
-        let mut flush = |page: &mut Vec<(Score, DocAddress)>,
-                         committed: bool,
-                         collector: &mut AdjustedTopK<'_>|
+        let flush = |page: &mut Vec<(Score, DocAddress)>,
+                     committed: bool,
+                     collector: &mut AdjustedTopK<'_>,
+                     distinct: &mut DistinctHits|
          -> Result<()> {
             ctx.check()?;
+            #[cfg(test)]
+            ADJUSTED_DECODED.with(|n| n.set(n.get() + page.len()));
             let terms = hit_terms(
                 ctx,
                 resolved,
@@ -488,7 +510,7 @@ impl Adjusted<'_> {
             for (i, &(score, address)) in page.iter().enumerate() {
                 ctx.check()?;
                 let candidate = RankedHit(score, address);
-                if collector.rejects(candidate) {
+                if distinct.rejects(collector, candidate) {
                     #[cfg(test)]
                     ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
                     continue;
@@ -533,7 +555,15 @@ impl Adjusted<'_> {
             let weight = self.query.weight(scoring).map_err(text_err)?;
             for reader in searcher.segment_readers() {
                 ctx.check()?;
+                // Tantivy packs documents in 64-bit buckets, including deleted
+                // slots. Keep the charge until the segment scorer is dropped.
+                let words = u64::from(reader.max_doc()).div_ceil(64);
+                let _scorer_charge = ctx.charge(adjusted_hit_bytes(
+                    self.scope_bitsets,
+                    words * size_of::<u64>() as u64,
+                )?)?;
                 let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
+                ctx.check()?;
                 let alive = reader.alive_bitset();
                 let mut doc = scorer.doc();
                 let mut visited = 0u64;
@@ -547,20 +577,20 @@ impl Adjusted<'_> {
                         let address = DocAddress::new(segment, doc);
                         if !check_visibility && !self.dedup {
                             collector.admit(RankedHit(score, address))?;
-                        } else if collector.rejects(RankedHit(score, address)) {
+                        } else if distinct.rejects(&collector, RankedHit(score, address)) {
                             #[cfg(test)]
                             ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
                         } else {
                             page.push((score, address));
                             if page.len() == CHECK_PAGE {
-                                flush(&mut page, committed, &mut collector)?;
+                                flush(&mut page, committed, &mut collector, &mut distinct)?;
                             }
                         }
                     }
                     doc = scorer.advance();
                 }
                 if !page.is_empty() {
-                    flush(&mut page, committed, &mut collector)?;
+                    flush(&mut page, committed, &mut collector, &mut distinct)?;
                 }
                 segment = segment
                     .checked_add(1)
@@ -689,6 +719,7 @@ impl Reader {
                 field: p.field,
                 matchers: p.matchers,
                 query: p.query,
+                scope_bitsets: p.scope_bitsets,
             }
         };
         let limit = spec.limit.filter(|&n| n <= prepared.sh.config.max_hits);
@@ -888,7 +919,7 @@ fn scoped(
     f: &super::imp::Fields,
     text: Box<dyn Query>,
     subjects: Option<&[Id]>,
-) -> Option<Box<dyn Query>> {
+) -> Option<(Box<dyn Query>, usize)> {
     let mut filters: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let str_terms = |field: Field, vals: &mut dyn Iterator<Item = String>| -> Box<dyn Query> {
         Box::new(TermSetQuery::new(
@@ -959,8 +990,14 @@ fn scoped(
         }
     }
     if filters.is_empty() {
-        return Some(text);
+        return Some((text, 0));
     }
+    // Each term set above targets one field. Its automaton scorer builds
+    // one bitset, even if another clause matches no documents.
+    let bitsets = filters
+        .iter()
+        .filter(|(_, q)| q.is::<TermSetQuery>())
+        .count();
     let mut must = vec![(Occur::Must, text)];
     let has_positive = filters.iter().any(|(o, _)| *o == Occur::Must);
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -980,7 +1017,7 @@ fn scoped(
             )),
         ));
     }
-    Some(Box::new(BooleanQuery::new(must)))
+    Some((Box::new(BooleanQuery::new(must)), bitsets))
 }
 
 /// Where a call's outputs go, and which of a hit's terms they need.
@@ -1714,6 +1751,56 @@ mod tests {
     }
 
     #[test]
+    fn term_set_scorer_admits_segment_bitsets_even_without_hits() {
+        use crate::io::{RdfFormat, Source};
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..1025)
+            .map(|i| format!("<urn:s{i}> <urn:label> \"fox\" .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.enable_text(TextConfig::default()).unwrap();
+        let mut ctx = Ctx::new(store.snapshot());
+        let mut spec = text_spec("absent", Some(1));
+        spec.predicates.push("urn:label".into());
+        let ids = [ctx.snap.lookup_iri("urn:s0").unwrap()];
+        let max_doc = prepare(&ctx, &spec, Some(&ids), false)
+            .unwrap()
+            .unwrap()
+            .resolved
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|r| r.max_doc())
+            .max()
+            .unwrap();
+        let one = u64::from(max_doc).div_ceil(64) * 8;
+        // A predicate and a subject filter both build a bitset in this segment.
+        ctx.mem_limit = one;
+        let result = search_in(&ctx, &spec, &[0], Some(&ids), false);
+        let Err(Error::BudgetExceeded(b)) = result else {
+            panic!("the scorer must reserve both bitsets before visiting any hits");
+        };
+        assert_eq!(b.kind, crate::BudgetKind::Memory);
+        assert_eq!(b.requested, 2 * one);
+        eprintln!("max_doc={max_doc} scorer_bitset_bytes={}", b.requested);
+        assert_eq!(ctx.live_bytes(), 0);
+        let mut ctx = Ctx::new(ctx.snap.clone());
+        ctx.mem_limit = 2 * one;
+        assert!(
+            search_in(&ctx, &spec, &[0], Some(&ids), false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ctx.live_bytes(), 0);
+    }
+
+    #[test]
     fn ordinal_eviction_is_page_local_and_byte_bounded() {
         let segment =
             tantivy::index::SegmentId::from_uuid_string("a5c4dfcbdfe645089129e308e26d5523")
@@ -1829,6 +1916,15 @@ mod tests {
             assert_eq!(streamed.row(n - 1), all.row(n - 1));
         }
         assert_eq!(streamed.get(1, 3), streamed.get(2, 3));
+        spec.limit = Some(1);
+        ADJUSTED_DECODED.with(|n| n.set(0));
+        ADJUSTED_SCORE_GATED.with(|n| n.set(0));
+        let best = search(&ctx, &spec, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(best.row(0), all.row(0));
+        assert!(ADJUSTED_SCORE_GATED.with(|n| n.get()) > 128);
+        let decoded = ADJUSTED_DECODED.with(|n| n.get());
+        eprintln!("deduplicated top-1 decoded {decoded} of 512 hits");
+        assert!(decoded < 256);
     }
 
     #[test]

@@ -3517,6 +3517,7 @@ pub(crate) struct JoinSideData {
     items: Vec<JoinItem>,
     rows: Vec<Vec<u32>>,
     rows_vec_bytes: u64,
+    geometry_bytes: u64,
     has_complex: bool,
     by_id: FxHashMap<Id, u32>,
     boxed_idx: Vec<usize>,
@@ -3531,6 +3532,7 @@ impl JoinSideData {
             items: Vec::new(),
             rows: Vec::new(),
             rows_vec_bytes: 0,
+            geometry_bytes: 0,
             has_complex: false,
             by_id: FxHashMap::default(),
             boxed_idx: Vec::new(),
@@ -3557,6 +3559,7 @@ impl JoinSideData {
             .saturating_add(self.items.capacity() as u64 * size_of::<JoinItem>() as u64)
             .saturating_add(self.rows.capacity() as u64 * size_of::<Vec<u32>>() as u64)
             .saturating_add(self.rows_vec_bytes)
+            .saturating_add(self.geometry_bytes)
             .saturating_add(self.by_id.capacity() as u64 * (size_of::<Id>() + 5) as u64)
             .saturating_add(
                 (self.boxed_idx.capacity() + self.unplaced_idx.capacity()) as u64
@@ -3613,16 +3616,20 @@ impl JoinSideData {
                             } else {
                                 0
                             };
-                            if by_id_add > 0 || items_add > 0 || rows_add > 0 {
-                                admit(
-                                    self.retained_bytes()
-                                        .saturating_add(by_id_add)
-                                        .saturating_add(items_add)
-                                        .saturating_add(rows_add),
-                                )?;
-                            }
-                            let idx = self.items.len() as u32;
+                            // The build can outlive memo eviction. Account for the
+                            // geometry once, regardless of row multiplicity.
                             let geom = g.unwrap();
+                            let payload = geom.mem_size() as u64;
+                            let next_bytes = self
+                                .retained_bytes()
+                                .checked_add(by_id_add)
+                                .and_then(|n| n.checked_add(items_add))
+                                .and_then(|n| n.checked_add(rows_add))
+                                .and_then(|n| n.checked_add(payload))
+                                .ok_or_else(|| Error::invalid("spatial join size overflow"))?;
+                            admit(next_bytes)?;
+                            self.geometry_bytes += payload;
+                            let idx = self.items.len() as u32;
                             if geom.vertices >= super::join::PREPARE_MIN_VERTICES {
                                 self.has_complex = true;
                             }
@@ -4199,7 +4206,7 @@ enum JoinMode {
         next_item: usize,
         child_done: bool,
     },
-    /// Two plan children: build side read whole into `JoinSideData`, probe child streamed
+    /// Two plan children: one build block in `JoinSideData`, probe child streamed
     /// either via resumable dual-tree batch join or per-row probe.
     PlanPlan {
         probe_child: usize,

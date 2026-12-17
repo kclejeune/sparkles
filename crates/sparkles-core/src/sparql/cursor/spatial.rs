@@ -273,7 +273,8 @@ impl SpatialJoin {
         // A plain predicate scan is repeatable on the cursor's pinned snapshot.
         // Pack at most one block of its partner, then revisit the scan. Never
         // re-evaluate an arbitrary expression or subquery for another block.
-        const BLOCK: usize = 128;
+        const PROBE_BATCH: usize = 128;
+        const MAX_BUILD_ROWS: usize = 1 << 20;
         let probe = if children.len() == 2 {
             let preferred = usize::from(self.node.children[0].est <= self.node.children[1].est);
             [preferred, 1 - preferred]
@@ -313,9 +314,28 @@ impl SpatialJoin {
                             &right_vars,
                             build_is_left,
                             &mut |child_idx, sink| {
-                                let mut remaining =
-                                    if probe.is_some() { BLOCK } else { usize::MAX };
-                                while remaining != 0 {
+                                let start = ctx.live_bytes();
+                                let mut target = if probe.is_some() { 32 } else { usize::MAX };
+                                let mut remaining = target;
+                                loop {
+                                    ctx.check()?;
+                                    if remaining == 0 {
+                                        if target >= MAX_BUILD_ROWS {
+                                            break;
+                                        }
+                                        // Test the next doubling against the query and pool.
+                                        // Allow one more block of the measured size for
+                                        // packing and probing. The sink charges actual growth.
+                                        let used = ctx.live_bytes().saturating_sub(start);
+                                        let Some(extra) = used.checked_mul(2) else {
+                                            break;
+                                        };
+                                        if ctx.try_charge_optional(extra).is_none() {
+                                            break;
+                                        }
+                                        remaining = target;
+                                        target *= 2;
+                                    }
                                     let Some(batch) = children[child_idx].next(
                                         ctx,
                                         options,
@@ -372,7 +392,7 @@ impl SpatialJoin {
             let mut b = Buffer::new(ctx, &self.node.vars, want.min(64))?;
             let ended = engine.next(ctx, &mut b.table, want, &mut |child_idx| {
                 Ok(children[child_idx]
-                    .next(ctx, options, options.batch_rows.min(BLOCK))?
+                    .next(ctx, options, options.batch_rows.min(PROBE_BATCH))?
                     .map(|buf| buf.table))
             })?;
             self.counters = Some(engine.counters());

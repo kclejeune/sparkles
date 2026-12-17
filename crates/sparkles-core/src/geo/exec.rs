@@ -1048,8 +1048,9 @@ fn knn(
                     }
                 }
             }
-            // no later row is nearer than `bound`
-            if bound >= radius {
+            // An unordered scan reports zero until exhausted. Equality at
+            // zero gives no reason to stop visiting its remaining candidates.
+            if bound > radius {
                 return Ok(false);
             }
             if feats.len() >= k {
