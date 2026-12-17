@@ -13071,8 +13071,12 @@ impl WriteTxn<'_> {
                     self.opts.check()
                 })?
         };
+        // A plain append is invisible to per-quad edits. Even an identical
+        // vector must move those rows into the WAL or an editable dropped graph.
+        let normalize = editable && !already_dropped && prev_bulk_runs.is_some();
         drop(prev_bulk_runs);
-        if diff.added == 0 && diff.removed == 0 {
+        let identical = diff.added == 0 && diff.removed == 0;
+        if identical && !normalize && self.requested.is_none() {
             // A vector replacement restores per-quad edits even when the
             // prior spilled replacement happened to contain exactly these rows.
             if editable && self.has_bulk_runs_for(graph) {
@@ -13097,7 +13101,9 @@ impl WriteTxn<'_> {
             let saved_net_ins = self.net_ins;
             let saved_net_del = self.net_del;
             let saved_requested_len = self.requested.as_ref().map(Vec::len);
-            if wal_edits != 0
+            // Protected transactions must record the request even when
+            // there are no edits. Reuse the rollback checkpoint on read errors.
+            if (wal_edits != 0 || self.requested.is_some())
                 && let Err(e) = self.apply_graph_runs_wal(graph, &runs, diff.old_count)
             {
                 self.delta = saved_delta;
@@ -13116,7 +13122,11 @@ impl WriteTxn<'_> {
                 new_count: diff.new_count,
                 added: diff.added,
                 removed: diff.removed,
-                path: GraphReplacePath::WalDelta,
+                path: if identical {
+                    GraphReplacePath::NoOp
+                } else {
+                    GraphReplacePath::WalDelta
+                },
             });
         }
         // Compute all fallible base lookups before mutating transaction state so a failure
@@ -13238,6 +13248,11 @@ impl WriteTxn<'_> {
                             self.insert(Perm::Gspo.to_quad(&nk))?;
                             next_new = new_iter.next().transpose()?;
                         } else if nk == old_k {
+                            // Inserts and deletes record their own requests.
+                            // Unchanged rows must pass the same commit checks.
+                            if let Some(requested) = &mut self.requested {
+                                requested.push(Perm::Gspo.to_quad(&nk));
+                            }
                             next_new = new_iter.next().transpose()?;
                             matched = true;
                             break;

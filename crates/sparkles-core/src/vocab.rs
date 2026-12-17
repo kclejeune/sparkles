@@ -400,7 +400,10 @@ impl Ahead {
             v.offsets.will_need(IoFile::VocabOff, from, to);
             self.offsets_until = to;
         }
-        let pos = v.block_offset(block);
+        let Some(range) = v.block_range_at::<true>(block) else {
+            return;
+        };
+        let pos = range.start;
         let window = crate::index::read_window();
         if self.until < self.end && pos + window / 2 >= self.until {
             let from = pos.max(self.until);
@@ -434,6 +437,12 @@ trait BlockScratch<E> {
     }
     fn settled(&mut self, _new_cap: usize) -> std::result::Result<(), E> {
         Ok(())
+    }
+    // Some callers expose only an optional result or a caller-defined
+    // allocation error. Those readers skip invalid blocks without emitting
+    // keys. Readers with a storage error channel report corruption.
+    fn bad_block<Output>(&self, missing: Output) -> std::result::Result<Output, E> {
+        Ok(missing)
     }
     fn invalid_err(&self, _msg: &'static str) -> E {
         unreachable!("unchecked vocabulary scratch cannot fail")
@@ -503,6 +512,12 @@ where
         (self.reserve)(new_cap)
     }
 
+    fn bad_block<Output>(&self, _: Output) -> std::result::Result<Output, crate::error::Error> {
+        Err(crate::Error::Corrupt(
+            "invalid vocabulary block offset".into(),
+        ))
+    }
+
     fn invalid_err(&self, msg: &'static str) -> crate::error::Error {
         crate::error::Error::invalid(msg)
     }
@@ -530,6 +545,12 @@ where
     #[inline(always)]
     fn admit_growth(&mut self, _old_cap: usize, new_cap: usize) -> crate::error::Result<()> {
         (self.reserve)(new_cap)
+    }
+
+    fn bad_block<Output>(&self, _: Output) -> std::result::Result<Output, crate::error::Error> {
+        Err(crate::Error::Corrupt(
+            "invalid vocabulary block offset".into(),
+        ))
     }
 
     fn invalid_err(&self, msg: &'static str) -> crate::error::Error {
@@ -578,6 +599,10 @@ where
     #[inline(always)]
     fn settled(&mut self, new_cap: usize) -> std::result::Result<(), E> {
         (self.settled)(new_cap)
+    }
+
+    fn bad_block<Output>(&self, _: Output) -> std::result::Result<Output, E> {
+        Err(crate::Error::Corrupt("invalid vocabulary block offset".into()).into())
     }
 
     fn invalid_err(&self, msg: &'static str) -> E {
@@ -820,18 +845,23 @@ impl Vocab {
                 "vocabulary offsets disagree with its term count".into(),
             ));
         }
-        let mut previous = None;
-        for (i, raw) in off.as_chunks::<8>().0[..blocks].iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                control.check(0)?;
+        // Keep the normal mmap lazy. A cold reader validates the full
+        // directory under its controls, including when the sparse index
+        // cannot fit and lookups must rely on these offsets alone.
+        if C::ACCOUNTS {
+            let mut previous = None;
+            for (i, raw) in off.as_chunks::<8>().0[..blocks].iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    control.check(0)?;
+                }
+                let offset = u64::from_le_bytes(*raw);
+                if previous.map_or(offset != 0, |last| offset <= last)
+                    || offset >= data.as_slice().len() as u64
+                {
+                    return Err(Error::Corrupt("invalid vocabulary block offset".into()));
+                }
+                previous = Some(offset);
             }
-            let offset = u64::from_le_bytes(*raw);
-            if previous.map_or(offset != 0, |last| offset <= last)
-                || offset >= data.as_slice().len() as u64
-            {
-                return Err(Error::Corrupt("invalid vocabulary block offset".into()));
-            }
-            previous = Some(offset);
         }
         let before = control.used();
         let sparse = match Sparse::read_with(
@@ -897,12 +927,14 @@ impl Vocab {
                 Err(error) => return Err(error),
             };
         } else {
-            vocab.first_iri = match vocab.find(b"<") {
-                Ok(i) | Err(i) => i,
+            let boundary = |key: &[u8]| -> crate::error::Result<u64> {
+                Ok(
+                    match vocab.find_exact_controlled(key, |_| Ok::<_, Error>(()))? {
+                        Ok(i) | Err(i) => i,
+                    },
+                )
             };
-            vocab.first_triple = match vocab.find(b"(") {
-                Ok(i) | Err(i) => i,
-            };
+            (vocab.first_iri, vocab.first_triple) = (boundary(b"<")?, boundary(b"(")?);
             vocab.num = numeric::NumColumn::open(dir, vocab.len, vocab.first_triple);
         }
         control.check(0)?;
@@ -1077,31 +1109,48 @@ impl Vocab {
     }
 
     #[inline(always)]
-    fn block_raw_bytes_at<const P: bool>(&self, b: usize) -> &[u8] {
-        let data = self.data.as_slice();
+    fn block_range_at<const P: bool>(&self, b: usize) -> Option<std::ops::Range<usize>> {
         let start = self.block_offset_at::<P>(b);
+        let len = self.data.as_slice().len();
         let end = if b + 1 < self.num_blocks() {
             self.block_offset_at::<P>(b + 1)
         } else {
-            data.len()
+            len
         };
+        let ordered = if b == 0 {
+            start == 0
+        } else {
+            self.block_offset_at::<P>(b - 1) < start
+        };
+        if !ordered || start >= end || end > len || (end == len && b + 1 < self.num_blocks()) {
+            return None;
+        }
+        Some(start..end)
+    }
+
+    #[inline(always)]
+    fn block_raw_bytes_at<const P: bool>(&self, b: usize) -> Option<&[u8]> {
+        let range = self.block_range_at::<P>(b)?;
         if P {
             ioacct::vocab_blocks_scanned(1);
             self.touch_block(b);
         }
-        &data[start..end]
+        Some(&self.data.as_slice()[range])
     }
 
     #[inline(always)]
-    fn block_first_at<const P: bool>(&self, b: usize) -> &[u8] {
+    fn block_first_at<const P: bool>(&self, b: usize) -> Option<&[u8]> {
+        let range = self.block_range_at::<P>(b)?;
         if P {
             self.touch_block(b);
         }
-        let data = self.data.as_slice();
-        let mut pos = self.block_offset_at::<P>(b);
-        let _shared = read_varint(data, &mut pos);
-        let len = read_varint(data, &mut pos) as usize;
-        &data[pos..pos + len]
+        let data = &self.data.as_slice()[range];
+        let mut pos = 0;
+        if crate::index::read_varint_checked(data, &mut pos)? != 0 {
+            return None;
+        }
+        let len = usize::try_from(crate::index::read_varint_checked(data, &mut pos)?).ok()?;
+        data.get(pos..pos.checked_add(len)?)
     }
 
     /// Record the page of block `b`'s offset as read (profile only, out of line so that
@@ -1198,7 +1247,10 @@ impl Vocab {
     ) -> std::result::Result<usize, E> {
         key.clear();
         let data = self.data.as_slice();
-        let mut pos = self.block_offset_at::<P>(b);
+        let Some(range) = self.block_range_at::<P>(b) else {
+            return scratch.bad_block(0);
+        };
+        let mut pos = range.start;
         let start = b * FC_BLOCK;
         let n = FC_BLOCK.min((self.len as usize) - start);
         if P {
@@ -1647,7 +1699,11 @@ impl Vocab {
         mut reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(Option<usize>, &[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
-        if id >= self.len {
+        if id >= self.len
+            || self
+                .block_range_at::<true>(id as usize / FC_BLOCK)
+                .is_none()
+        {
             return Ok(None);
         }
         let capacity = self.scratch_capacity();
@@ -1894,12 +1950,14 @@ impl Vocab {
                 mask |= 1 << (x as usize % FC_BLOCK);
             }
             mask &= (1u32 << n) - 1;
-            if FILTER_BLOCKS
-                && mask.count_ones() >= 3
-                && !block_may_match(b, self.block_raw_bytes_at::<P>(b))?
-            {
-                i = j;
-                continue;
+            if FILTER_BLOCKS && mask.count_ones() >= 3 {
+                let Some(bytes) = self.block_raw_bytes_at::<P>(b) else {
+                    return scratch.bad_block(());
+                };
+                if !block_may_match(b, bytes)? {
+                    i = j;
+                    continue;
+                }
             }
             let mut emit = |at, _, k: &mut Vec<u8>, _: &mut S| {
                 f((b * FC_BLOCK + at) as u64, k)?;
@@ -1945,7 +2003,11 @@ impl Vocab {
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(&[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
-        if id >= self.len {
+        if id >= self.len
+            || self
+                .block_range_at::<true>(id as usize / FC_BLOCK)
+                .is_none()
+        {
             return Ok(None);
         }
         self.decode_key_checked_in::<true, E>(id, key, reserve)?;
@@ -2642,7 +2704,10 @@ impl Vocab {
         }
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if compare_bytes_with::<S, E>(self.block_first_at::<P>(mid), key, scratch)?.is_le() {
+            let Some(first) = self.block_first_at::<P>(mid) else {
+                return scratch.bad_block(None);
+            };
+            if compare_bytes_with::<S, E>(first, key, scratch)?.is_le() {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -2651,7 +2716,13 @@ impl Vocab {
         if lo == 0 && S::POLLS {
             scratch.checkpoint("completed vocabulary search")?;
         }
-        Ok(lo.checked_sub(1))
+        let block = lo.checked_sub(1);
+        if let Some(b) = block
+            && self.block_range_at::<P>(b).is_none()
+        {
+            return scratch.bad_block(None);
+        }
+        Ok(block)
     }
 
     /// Unified binary search over front-coded blocks, generic over [`BlockScratch`].
@@ -3922,7 +3993,7 @@ mod tests {
         // Binary-search probes read a block's first key, but do not traverse a
         // decoder. They still observe its offset and data pages before reading.
         let profile = ioacct::Profile::start();
-        assert_eq!(vocab.block_first_at::<true>(1), keys[FC_BLOCK]);
+        assert_eq!(vocab.block_first_at::<true>(1).unwrap(), keys[FC_BLOCK]);
         assert_vocab_profile(&profile.report(), 0);
         drop(profile);
         let profile = ioacct::Profile::start();
@@ -6350,12 +6421,48 @@ mod tests {
         let mut count = original.clone();
         let end = count.len();
         count[end - 8..].fill(0);
-        let mut middle = original.clone();
-        middle[8..16].fill(0);
-        for bad in [vec![], original[..end - 1].to_vec(), count, middle] {
+        for bad in [vec![], original[..end - 1].to_vec(), count] {
             std::fs::write(&path, bad).unwrap();
             assert!(matches!(
                 Vocab::open(dir.path()),
+                Err(crate::Error::Corrupt(_))
+            ));
+            let options = HistoryOptions::default();
+            let mut budget = ColdBudget::new(ReadLimit {
+                options: &options,
+                memory: Some(65536),
+                held: 0,
+            })
+            .unwrap();
+            assert!(matches!(
+                Vocab::open_controlled(dir.path(), false, &mut budget),
+                Err(crate::Error::Corrupt(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn normal_open_defers_interior_offset_validation_until_lookup() {
+        use crate::{
+            history::{HistoryOptions, ReadLimit},
+            store::cold::ColdBudget,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let keys = write_keys(dir.path(), FC_BLOCK * 128);
+        let path = dir.path().join("vocab.off");
+        let original = std::fs::read(&path).unwrap();
+        let block = 93;
+        let id = block * FC_BLOCK;
+        for offset in [0, u64::MAX] {
+            let mut bad = original.clone();
+            bad[block * 8..block * 8 + 8].copy_from_slice(&offset.to_le_bytes());
+            std::fs::write(&path, bad).unwrap();
+            let normal = Vocab::open(dir.path()).unwrap();
+            assert_eq!(normal.get(0).as_ref(), Some(&keys[0]));
+            assert_eq!(normal.get(id as u64), None);
+            assert_eq!(normal.get((id - 1) as u64), None);
+            assert!(matches!(
+                normal.find_exact_controlled(&keys[id], |_| Ok::<_, crate::Error>(())),
                 Err(crate::Error::Corrupt(_))
             ));
             let options = HistoryOptions::default();

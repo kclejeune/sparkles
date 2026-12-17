@@ -1957,9 +1957,12 @@ fn oversized_publication_tail_drains_unlocked_and_rechecks_the_fence() {
             })),
         );
         let report = s.compact_with(&CompactOptions::default()).unwrap();
-        assert_eq!(report.abandoned.is_some(), sustained);
+        assert_eq!(report.abandoned, None);
         if sustained {
-            assert!(calls.load(Ordering::Relaxed) > 1);
+            let drains = calls.load(Ordering::Relaxed);
+            assert!(drains > 1);
+            assert_eq!(report.caught_up_commits, drains as u64 + 1);
+            assert_eq!(s.snapshot().len(), 30 + 256 * report.caught_up_commits);
         } else {
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             assert_eq!(report.caught_up_commits, 2);

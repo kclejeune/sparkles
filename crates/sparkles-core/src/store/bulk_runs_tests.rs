@@ -1432,3 +1432,87 @@ fn clear_counts_the_union_of_a_dropped_graph_and_overlapping_appends() {
     assert_eq!(assert_all_perms_consistent(&store.snapshot()).len(), 1);
     assert!(store.snapshot().lookup_iri(OTHER_GRAPH).is_some());
 }
+
+#[test]
+fn identical_vector_over_appends_allows_a_subsequent_delete() {
+    for threshold in [1, 5] {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: threshold,
+            ..Default::default()
+        });
+        let mut w = store.write();
+        let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+        let other = w.intern(&iri(OTHER_GRAPH)).unwrap();
+        let rows = make_dataset_quads(&mut w, g, 1..3, false);
+        let mut appends = rows.clone();
+        appends.extend(rows.iter().map(|q| [q[0], q[1], q[2], other]));
+        w.insert_bulk(appends).unwrap();
+        assert_eq!(w.staged_bulk_quads().len(), 8);
+        w.replace_graph_bulk(g, rows.clone()).unwrap();
+        assert!(w.delete(rows[0]).unwrap());
+        assert!(!w.contains(&rows[0]).unwrap());
+        w.commit().unwrap();
+        let snap = store.snapshot();
+        let g = snap.lookup_iri(TARGET_GRAPH).unwrap();
+        let other = snap.lookup_iri(OTHER_GRAPH).unwrap();
+        assert_eq!(snap.count(Perm::Gspo, &[g.0]).unwrap(), 3);
+        assert_eq!(snap.count(Perm::Gspo, &[other.0]).unwrap(), 4);
+        assert_eq!(assert_all_perms_consistent(&snap).len(), 7);
+    }
+}
+
+#[test]
+fn replacement_checks_protected_rows_even_when_unchanged() {
+    use crate::access::{GraphAccess, Graphs, Protection, Rule, TripleRules};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_memory(StoreOptions::default());
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, g, 1..3, false);
+    w.insert(rows[0]).unwrap();
+    w.commit().unwrap();
+    let before = assert_all_perms_consistent(&store.snapshot());
+    let head = store.head_commit();
+    let rules = TripleRules {
+        rules: vec![Rule {
+            protection: Arc::new(Protection {
+                name: "protected".into(),
+                predicates: Some(vec!["http://ex.org/p_int".into()]),
+                classes: None,
+                subclasses: false,
+                graphs: None,
+                pattern: None,
+                prefixes: Default::default(),
+                hide_inferences: false,
+            }),
+            read: Graphs::All,
+            write: Graphs::none(),
+        }],
+        caller: Default::default(),
+        limits: Default::default(),
+    };
+    let graphs = Arc::new(GraphAccess::with_triples(Graphs::All, Graphs::All, rules));
+    for spilled in [false, true] {
+        for count in [1, 2] {
+            let mut w = store.write_with(
+                CommitKind::Update,
+                WriteOptions {
+                    graphs: Some(graphs.clone()),
+                    ..Default::default()
+                },
+            );
+            if spilled {
+                let outcome = w
+                    .replace_graph_runs(g, build_runs(&rows[..count], 1, 2, dir.path()))
+                    .unwrap();
+                assert_eq!(outcome.added, count as u64 - 1);
+                assert_eq!(outcome.path == GraphReplacePath::NoOp, count == 1);
+            } else {
+                w.replace_graph_bulk(g, rows[..count].to_vec()).unwrap();
+            }
+            assert!(matches!(w.commit(), Err(Error::NotPermitted(_))));
+            assert_eq!(store.head_commit(), head);
+            assert_eq!(assert_all_perms_consistent(&store.snapshot()), before);
+        }
+    }
+}

@@ -1507,8 +1507,8 @@ impl Store {
         // re-filtered, and no newly unbound name can slip past the filter at switch time.
         let prefix_eval = self.evaluate_prefix_filter(&meta.prefixes);
         // Recheck the queue after the fence drains. A large commit may have
-        // arrived even after an empty round. Never force an unbounded final
-        // replay just because writers have outpaced every unlocked round.
+        // arrived even after an empty round. After bounded retries, keep
+        // the lock to guarantee progress even if writers continually refill the tap.
         let mut rounds = 0;
         let (mut w, view, tl) = loop {
             // the switch, under the writer lock
@@ -1536,12 +1536,13 @@ impl Store {
             if tap.commits.is_empty() {
                 break (w, self.snapshot(), tl);
             }
-            if rounds == MAX_ROUNDS {
-                return Ok(abandoned("writers outpaced compaction catch-up".into()));
-            }
-            rounds += 1;
             let (rest, bytes) = tap.drain();
             let view = self.snapshot();
+            if rounds == MAX_ROUNDS {
+                cu.apply(&rest, &view, o)?;
+                break (w, view, tl);
+            }
+            rounds += 1;
             let mut done = 0;
             if bytes <= LAST_BYTES {
                 while done < rest.len() && tl.elapsed() < WRITER_REPLAY {
