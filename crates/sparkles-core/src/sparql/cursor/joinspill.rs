@@ -151,6 +151,8 @@ fn chunk_row_bytes(width: usize, composite: bool) -> u64 {
 
 /// Rows buffered for one spill file until they fill a frame.
 struct Part {
+    // The unit input of a leading OPTIONAL has a row but no columns.
+    rows: usize,
     columns: Vec<Vec<Id>>,
     writer: Option<SpillWriter>,
 }
@@ -184,6 +186,7 @@ impl Parts {
             frame_rows,
             parts: (0..count)
                 .map(|_| Part {
+                    rows: 0,
                     columns: vec![Vec::new(); width],
                     writer: None,
                 })
@@ -207,7 +210,8 @@ impl Parts {
         if let Some(extra) = extra {
             target.columns[columns.len()].push(extra);
         }
-        if target.columns[0].len() >= self.frame_rows {
+        target.rows += 1;
+        if target.rows >= self.frame_rows {
             self.flush(part)?;
         }
         Ok(())
@@ -215,7 +219,7 @@ impl Parts {
 
     fn flush(&mut self, part: usize) -> Result<()> {
         let target = &mut self.parts[part];
-        let rows = target.columns.first().map_or(0, Vec::len);
+        let rows = target.rows;
         if rows == 0 {
             return Ok(());
         }
@@ -230,6 +234,7 @@ impl Parts {
             .as_mut()
             .expect("an open spill file")
             .write(&slices, rows)?;
+        target.rows = 0;
         for column in &mut target.columns {
             column.clear();
         }
@@ -1970,6 +1975,67 @@ mod tests {
         out.sort();
         assert_eq!(out, expected);
         assert!(spill.written_bytes() > before, "the join did not spill");
+    }
+
+    #[test]
+    fn leading_optional_spills_a_zero_column_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        // A full frame and the final partial frame both carry cardinality
+        // even when there are no column buffers to flush.
+        let ctx = context(512 << 10, Some(&spill));
+        let mut parts = Parts::new(&ctx, ctx.spill.as_ref().unwrap(), 0, 1, 2).unwrap();
+        for row in 0..5 {
+            parts.push(0, &[], row, None).unwrap();
+        }
+        let (runs, _) = parts.finish().unwrap();
+        let mut reader = runs[0].as_ref().unwrap().reader().unwrap();
+        for count in [2, 2, 1] {
+            let (columns, rows) = reader.next_frame().unwrap().unwrap();
+            assert!(columns.is_empty());
+            assert_eq!(rows, count);
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+        drop(reader);
+        drop(runs);
+
+        for count in [1, 5] {
+            let mut left = Table::unit();
+            left.len = count;
+            let node = binary(
+                Kind::LeftJoin { expr: None },
+                exec::values_leaf(left),
+                values(vec![RIGHT, KEY, SHARED], 16_000, 42, false, false),
+            );
+            let eager = context(u64::MAX, None);
+            let mut expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            assert_eq!(expected.len(), count * 16_000);
+            let ctx = context(512 << 10, Some(&spill));
+            let mut op =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let options = CursorOptions {
+                batch_rows: 128,
+                ..Default::default()
+            };
+            let before = spill.written_bytes();
+            let mut actual = Vec::new();
+            while let Some(batch) = op.next(&ctx, &options, 128).unwrap() {
+                actual.extend(rows(&batch.table));
+            }
+            assert!(spill.written_bytes() > before);
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected);
+            drop(op);
+            assert_eq!(spill.reserved_bytes(), 0);
+        }
     }
 
     #[test]

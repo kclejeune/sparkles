@@ -522,6 +522,10 @@ struct Ledger {
 }
 
 impl Ledger {
+    fn service_slots(&self, limit: usize) -> usize {
+        limit.max(1).saturating_sub(self.active)
+    }
+
     fn used(&self) -> u64 {
         self.spent.saturating_add(self.reserved)
     }
@@ -568,6 +572,12 @@ impl RequestBudget {
             Some((p, _)) => p.root(),
             None => self,
         }
+    }
+
+    /// Slots left for a wave while other responses (including a streamed
+    /// outer SERVICE) are open. Each transfer rechecks admission under the lock.
+    pub(crate) fn service_slots(&self, limit: usize) -> usize {
+        self.root().time.lock().service_slots(limit)
     }
 
     /// The total time of the SPARQL request's outbound requests.
@@ -943,18 +953,7 @@ impl OutboundPolicy {
                 {
                     return Err(SendFailure::Limit(LimitError::Timeout(late)).into());
                 }
-                // redirect errors are the policy's own words (hops, schemes)
-                if e.is_redirect() {
-                    return Err(SendFailure::Failed(chain(&e)).into());
-                }
-                let what = if e.is_connect() && chain(&e).contains("invalid peer certificate") {
-                    "cannot connect: the server's TLS certificate is not trusted"
-                } else if e.is_connect() {
-                    "cannot connect"
-                } else {
-                    "the request failed"
-                };
-                return Err(SendFailure::Failed(hidden(url, what, &e)).into());
+                return Err(SendFailure::Failed(request_failure(url, &e)).into());
             }
         };
         let limit = self.max_response_bytes;
@@ -1264,6 +1263,22 @@ fn out_of_time(total: Duration) -> String {
         "the outbound requests (SERVICE, LOAD) of this request took longer than their total of {}",
         secs(total)
     )
+}
+
+/// Share the same public diagnostics for blocking requests and streamed SERVICE.
+fn request_failure(url: &str, e: &reqwest::Error) -> String {
+    // redirect errors are the policy's own words (hops, schemes)
+    if e.is_redirect() {
+        return chain(e);
+    }
+    let what = if e.is_connect() && chain(e).contains("invalid peer certificate") {
+        "cannot connect: the server's TLS certificate is not trusted"
+    } else if e.is_connect() {
+        "cannot connect"
+    } else {
+        "the request failed"
+    };
+    hidden(url, what, e)
 }
 
 /// A failure message that keeps the error's details (addresses, OS errors) out of what

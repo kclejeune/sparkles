@@ -1198,6 +1198,58 @@ fn parallel_requests_give_the_answer_of_one_at_a_time() {
     ep.take();
 }
 
+#[test]
+fn parallel_loop_uses_slots_left_by_its_streamed_service_input() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let data = store(&departments(10));
+    let outer = Endpoint::start(data.clone(), Duration::ZERO);
+    let inner = Endpoint::start(data.clone(), Duration::from_millis(40));
+    let q = format!(
+        "SELECT ?d ?p {{ SERVICE <{}> {{ ?d a <urn:Department> }}
+                         SERVICE <loop:parallel+4:{}> {{ ?d <urn:hasEmployee> ?p }} }}",
+        outer.url(),
+        inner.url()
+    );
+    let mut o = opts();
+    o.outbound.service_parallel_max = 4;
+    let expected = run(&data, &q, &o).unwrap();
+    assert_eq!(expected.len(), 55);
+    assert_eq!(outer.take().len(), 1);
+    let mut requests = inner.take();
+    assert_eq!(requests.len(), 10);
+    requests.sort();
+    inner.take_peak();
+
+    let options = CursorOptions {
+        batch_rows: 4,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    let mut cursor = select_cursor(data.snapshot(), &q, &o, &options).unwrap();
+    let mut actual = Vec::new();
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        for r in 0..batch.len() {
+            actual.push(
+                batch
+                    .row(r)
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .map(short)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    }
+    actual.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(outer.take().len(), 1);
+    let mut sent = inner.take();
+    sent.sort();
+    assert_eq!(sent, requests);
+    assert!((2..=3).contains(&inner.take_peak()));
+}
+
 /// A query that runs out of time stops sending: the waves after the deadline never go
 /// out, so the endpoint sees fewer requests than inputs.
 #[test]
@@ -1585,9 +1637,9 @@ fn parallel_requests_out_of_time_fail_with_silent() {
             ep.url()
         );
         let r = run(&data, &q, &o);
-        assert!(r.is_err(), "{p}: {r:?}");
+        assert!(matches!(r, Err(Error::Timeout)), "{p}: {r:?}");
     }
-    ep.take();
+    assert!(ep.take().is_empty());
 }
 
 /// `se:cacheRm` in the WHERE clause of an update removes the caller's entries when the

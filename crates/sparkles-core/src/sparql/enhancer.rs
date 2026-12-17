@@ -1249,21 +1249,15 @@ fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Ve
     if queries.len() <= 1 {
         return Ok(queries.iter().map(|q| one(q, None)).collect());
     }
-    let spent = || {
-        Error::Service(format!(
-            "<{}>: the outbound requests of this request have no time left",
-            url.as_str()
-        ))
-    };
     let n = u32::try_from(queries.len()).unwrap_or(u32::MAX);
     let each = ctx.outbound_budget.remaining_time() / n;
     if each.is_zero() {
-        return Err(spent());
+        return Err(Error::Timeout);
     }
     let mut shares = Vec::with_capacity(queries.len());
     for _ in queries {
         ctx.check()?;
-        shares.push(ctx.outbound_budget.share(each).ok_or_else(spent)?);
+        shares.push(ctx.outbound_budget.share(each).ok_or(Error::Timeout)?);
     }
     let span = tracing::Span::current();
     let answers: Vec<(Fetched<'c>, bool)> = std::thread::scope(|scope| {
@@ -1290,7 +1284,7 @@ fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Ve
     let mut out = Vec::with_capacity(answers.len());
     for (answer, spent_share) in answers {
         if spent_share {
-            return Err(answer.err().unwrap_or_else(spent));
+            return Err(answer.err().unwrap_or(Error::Timeout));
         }
         out.push(answer);
     }
@@ -1682,7 +1676,13 @@ impl RemoteRun {
         let width = if super::exec::is_local(ctx, rl.endpoint.as_str()) {
             1
         } else {
-            rl.parallel.max(1)
+            // A cursor may still hold its input SERVICE open. Size the
+            // wave here, after pulling the inputs, when its slot is visible.
+            // With no slot, a single open reports the local admission error.
+            let slots = ctx
+                .outbound_budget
+                .service_slots(ctx.outbound.service_parallel_max);
+            rl.parallel.min(slots).max(1)
         };
         // Up to `width` requests go out at once. Their answers are taken in the order of
         // the inputs, so neither the answer nor the requests that follow depend on

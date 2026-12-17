@@ -39,6 +39,14 @@ enum Seen {
     Many(Held<Rows>),
 }
 
+/// The file keeps its encryption key until the reader closes. Only the
+/// writer buffers can return their credit when the partition is sealed.
+struct Partition {
+    run: Arc<SpillRun>,
+    depth: u64,
+    key_credit: Option<RetainedCharge>,
+}
+
 pub(super) struct Distinct {
     seen: Option<Seen>,
     /// Whether the input is ordered on every output column, so that equal rows are next
@@ -68,11 +76,11 @@ pub(super) struct Distinct {
     /// A SPARQL order can tie different IDs, for instance 1 and 1.0.
     value_segment: bool,
     /// The partitions later passes read, each with its partitioning depth.
-    pending: Vec<(Arc<SpillRun>, u64)>,
+    pending: Vec<Partition>,
     /// How many times the rows of this pass were partitioned.
     depth: u64,
     /// The partition this pass reads.
-    source: Option<SpillReader>,
+    source: Option<(SpillReader, Option<RetainedCharge>)>,
     source_frame_rows: usize,
     /// Whether the last column numbers the input rows and is not part of the key.
     numbered: bool,
@@ -197,7 +205,7 @@ impl Distinct {
         cap: usize,
     ) -> Result<Option<Buffer>> {
         loop {
-            if let Some(reader) = &mut self.source {
+            if let Some((reader, _)) = &mut self.source {
                 // Coalesce small codec frames in the admitted output batch.
                 // A frame never straddles two passes, even when input is sparse.
                 let max_frame = self.source_frame_rows;
@@ -230,10 +238,30 @@ impl Distinct {
             for writer in std::mem::take(&mut self.writers).into_iter().flatten() {
                 let run = writer.finish()?;
                 self.spilled = self.spilled.saturating_add(run.bytes());
-                self.pending.push((Arc::new(run), self.depth + 1));
+                let key_bytes = self
+                    .query
+                    .as_ref()
+                    .expect("a spilling DISTINCT")
+                    .file_key_bytes();
+                let key_credit = match &mut self.writer_credit {
+                    Some(credit) if key_bytes > 0 => credit
+                        .split(ctx, key_bytes, key_bytes)?
+                        .into_retained(key_bytes)?,
+                    _ => None,
+                };
+                self.pending.push(Partition {
+                    run: Arc::new(run),
+                    depth: self.depth + 1,
+                    key_credit,
+                });
             }
             self.writer_credit = None;
-            let Some((run, depth)) = self.pending.pop() else {
+            let Some(Partition {
+                run,
+                depth,
+                key_credit,
+            }) = self.pending.pop()
+            else {
                 return Ok(None);
             };
             // The previous pass's rows went out: free its set and read the next file.
@@ -243,7 +271,7 @@ impl Distinct {
             self.threshold = 0;
             self.depth = depth;
             self.source_frame_rows = run.max_frame_rows().max(1);
-            self.source = Some(run.reader()?);
+            self.source = Some((run.reader()?, key_credit));
             self.passes += 1;
         }
     }
@@ -812,6 +840,68 @@ mod tests {
         for numbered in [false, true] {
             growth(1 << 20, numbered, true, Expect::Freezes);
         }
+    }
+
+    #[test]
+    fn encrypted_distinct_keeps_each_partition_key_charged_through_readback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: true,
+        })
+        .unwrap();
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.var("value");
+        ctx.mem_limit = 1 << 20;
+        ctx.spill = Some(Arc::new(spill.query(None)));
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let baseline = ctx.live_bytes();
+        let key = ctx.spill.as_ref().unwrap().file_key_bytes();
+        assert!(key > 0);
+        let mut distinct = Distinct::new(&ctx, &[0], &[], false, false).unwrap();
+        let base = ctx.live_bytes();
+        // Force a spill, then repartition the first run while its siblings wait.
+        distinct.frozen = true;
+        let mut buffer = Buffer::new(&ctx, &[0], 4096).unwrap();
+        for i in 0..4096 {
+            buffer.table.push_row(&[Id::from_i64(i).unwrap()]);
+        }
+        distinct.apply(&ctx, &mut buffer).unwrap();
+        drop(buffer);
+        let mut rows = 0;
+        let mut nested = false;
+        while let Some(buffer) = distinct.drain(&ctx, &[0], 1).unwrap() {
+            rows += buffer.table.len;
+            drop(buffer);
+            if distinct.passes == 1 {
+                distinct.frozen = true;
+            }
+            let files = distinct.pending.len() + usize::from(distinct.source.is_some());
+            nested |= distinct.depth > 1 && files > PARTITIONS;
+            let Some(Seen::One(ids)) = &distinct.seen else {
+                unreachable!()
+            };
+            assert_eq!(
+                ctx.live_bytes(),
+                base + ids.bytes()
+                    + distinct
+                        .writer_credit
+                        .as_ref()
+                        .map_or(0, RetainedCharge::bytes)
+                    + files as u64 * key
+            );
+        }
+        assert!(nested);
+        assert_eq!(rows, 4096);
+        assert_eq!(spill.reserved_bytes(), 0);
+        drop(distinct);
+        assert_eq!(ctx.live_bytes(), baseline);
     }
 
     /// A one-column set of a query that may spill stops growing once the table it would

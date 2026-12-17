@@ -203,6 +203,45 @@ fn streamed(
 }
 
 #[test]
+fn silent_cannot_hide_a_local_service_admission_timeout() {
+    let endpoint = Endpoint::start(answer(3));
+    let snap = store().snapshot();
+    let q = format!(
+        "SELECT * {{ SERVICE <{}> {{ ?s <urn:p> ?o }} }}",
+        endpoint.url
+    );
+    for (seconds, slots) in [(8, 2), (12, 1)] {
+        let mut o = opts();
+        o.outbound.timeout = Duration::from_secs(8);
+        o.outbound.request_timeout = Duration::from_secs(seconds);
+        o.outbound.service_parallel_max = slots;
+        let budget = sparkles_core::outbound::RequestBudget::new(&o.outbound);
+        o.outbound_budget = Some(budget.clone());
+        // The first response holds either all the time or the only slot.
+        let before = endpoint.calls();
+        let mut first = select_cursor(snap.clone(), &q, &o, &strict(1)).unwrap();
+        assert_eq!(first.next_batch().unwrap().unwrap().len(), 1);
+        let left = Duration::from_secs(seconds - 8);
+        assert_eq!(budget.remaining_time(), left);
+        for second in [&q, &q.replace("SERVICE", "SERVICE SILENT")] {
+            assert!(matches!(eager(&snap, second, &o), Err(Error::Timeout)));
+            assert!(matches!(
+                streamed(&snap, second, &o, &strict(1)),
+                Err(Error::Timeout)
+            ));
+            assert_eq!(budget.remaining_time(), left);
+        }
+        assert_eq!(endpoint.calls(), before + 1);
+        drop(first);
+        assert_eq!(
+            budget.remaining_time() + budget.time(),
+            o.outbound.request_timeout
+        );
+        assert_eq!(eager(&snap, &q, &o).unwrap().len(), 3);
+    }
+}
+
+#[test]
 fn cancellation_interrupts_headers_and_body_and_returns_the_reservation() {
     for cursor in [false, true] {
         for headers in [false, true] {
@@ -253,9 +292,10 @@ fn cancellation_interrupts_headers_and_body_and_returns_the_reservation() {
             });
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(budget.remaining_time() <= Duration::from_secs(4));
-            assert!(
-                matches!(eager(&shared, &second, &other), Err(Error::Service(s)) if s.contains("concurrency"))
-            );
+            assert!(matches!(
+                eager(&shared, &second, &other),
+                Err(Error::Timeout)
+            ));
             assert_eq!(endpoint.calls(), 1);
             assert_eq!(budget.remaining_time(), Duration::from_secs(4));
             if !headers {

@@ -581,10 +581,11 @@ fn explain_shows_decorrelation_and_why_not() {
     assert_eq!(counter(folded.plan(), "existsProbed"), Some(3000));
     assert_eq!(counter(folded.plan(), "existsPerRow"), Some(0));
     // rows that bind a risky variable are left to substitution, and are counted only
-    // when the expression reaches the EXISTS: never here, every one of them here
+    // when evaluation reaches the EXISTS and the memo lacks the substitution.
+    // The 1,000 risky rows bind 700 distinct values of ?y and one value of ?v.
     let skip = "SELECT ?x WHERE { ?x ex:p ?y OPTIONAL { ?x ex:t ?v } FILTER(IF(BOUND(?v), true, EXISTS { ?y ex:q ?z FILTER(!BOUND(?v)) })) }";
     let reach = "SELECT ?x WHERE { ?x ex:p ?y OPTIONAL { ?x ex:t ?v } FILTER(IF(BOUND(?v), EXISTS { ?y ex:q ?z FILTER(!BOUND(?v)) }, true)) }";
-    for (q, per_row) in [(skip, 0), (reach, 1000)] {
+    for (q, per_row) in [(skip, 0), (reach, 700)] {
         let r = explain_of(&s, q, Optimizations::ALL);
         assert_eq!(
             rows(&r, false),
@@ -771,7 +772,15 @@ fn cursor_reports_exists_work_outside_filter() {
     }
     let s =
         store("<urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 . <urn:c> <urn:p> 3 . <urn:a> <urn:q> 1 .");
+    // The repeated bound keys hit the memo and the repeated unbound key
+    // reuses the answer kept separately from it, including across pulls.
+    let repeated = "SELECT ?s { VALUES ?s { <urn:a> <urn:b> UNDEF <urn:a> <urn:b> UNDEF }
+                      FILTER EXISTS { ?s <urn:q> 1 } }";
+    let eager = explain_of(&s, repeated, without());
+    assert_eq!(eager.len(), 4);
+    assert_eq!(counter(eager.plan(), "existsPerRow"), Some(3));
     for query in [
+        repeated,
         "SELECT ?s { ?s <urn:p> ?v FILTER EXISTS { ?s <urn:q> 1 } }",
         "SELECT ?s ?b { ?s <urn:p> ?v BIND(EXISTS { ?s <urn:q> 1 } AS ?b) }",
         "SELECT ?s { ?s <urn:p> ?v } ORDER BY (EXISTS { ?s <urn:q> 1 })",

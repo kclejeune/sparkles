@@ -1771,7 +1771,6 @@ pub(super) fn eval_charged<'c>(
             if let Some(found) = row.exists.and_then(|a| a.get(spec, row.table, row.i)) {
                 return Ok(ChargedVal::uncharged(b(found)));
             }
-            spec.decor.work.substitution();
             let key: Vec<Id> = spec.vars.iter().map(|&v| spec.value(row, v)).collect();
             // nothing to substitute: one answer for every such row
             let unbound = !ctx.calls_extensions && key.iter().all(|id| id.is_undef());
@@ -1784,6 +1783,7 @@ pub(super) fn eval_charged<'c>(
                 return Ok(ChargedVal::uncharged(b(r)));
             }
             let r = super::exists::per_row(|| {
+                spec.decor.work.substitution();
                 super::plan::eval_exists(ctx, spec, &key, &row.table.vars)
             })
             .map_err(|error| {

@@ -1,6 +1,6 @@
 //! Pull-driven SERVICE transport. The future stays pinned across control checks.
 //! Dropping it cancels a stalled send or body read without a detached HTTP worker.
-use super::{Failure, OutboundPolicy, RequestBudget, hidden, timed_out, too_large};
+use super::{Failure, OutboundPolicy, RequestBudget, request_failure, timed_out, too_large};
 use crate::{Error, Result};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -59,10 +59,8 @@ impl Transfer {
                         return result.map_err(|e| {
                             Error::Service(if e.is_timeout() {
                                 timed_out(self.allowance)
-                            } else if e.is_redirect() {
-                                super::chain(&e)
                             } else {
-                                hidden(url, "the request failed", &e)
+                                request_failure(url, &e)
                             })
                         });
                     }
@@ -145,12 +143,14 @@ pub(crate) fn open(
     let start = Instant::now();
     let budget = parent
         .share(timeout.min(policy.timeout))
-        .ok_or_else(|| Error::Service(super::out_of_time(parent.total_time())))?;
+        .ok_or(Error::Timeout)?;
     let allowance = budget.remaining_time();
     {
         let mut ledger = budget.root().time.lock();
-        if ledger.active >= policy.service_parallel_max.max(1) {
-            return Err(Error::Service("SERVICE concurrency limit reached".into()));
+        if ledger.service_slots(policy.service_parallel_max) == 0 {
+            // Admission has no wait time. An outer cursor can own the last
+            // slot until this very pull returns. SILENT must see the refusal.
+            return Err(Error::Timeout);
         }
         ledger.active += 1;
     }
@@ -189,7 +189,12 @@ pub(crate) fn open(
     let request = request.timeout(transfer.check()?);
     let response = transfer
         .wait(async move { request.send().await }, url)
-        .map_err(|e| failed.lock().take().map_or(e, failure))?;
+        .map_err(|e| match e {
+            Error::Service(message) => {
+                failure(failed.lock().take().unwrap_or(Failure::Failed(message)))
+            }
+            local => local,
+        })?;
     let limit = policy.max_response_bytes;
     if let Some(n) = response.content_length() {
         if n > limit {
