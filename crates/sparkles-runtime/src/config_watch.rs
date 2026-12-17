@@ -117,8 +117,13 @@ impl Debounce {
             .enumerate()
             .filter_map(|(i, (seen, applied))| (seen != applied).then_some(i))
             .collect();
-        self.applied.clone_from(&self.seen);
         Some(changed)
+    }
+
+    fn acknowledge(&mut self, success: bool) {
+        if success {
+            self.applied.clone_from(&self.seen);
+        }
     }
 }
 
@@ -129,6 +134,20 @@ pub fn spawn(
     timing: Timing,
     on_change: impl Fn(&[PathBuf]) + Send + 'static,
 ) -> std::io::Result<Watcher> {
+    spawn_acknowledged(paths, timing, move |changed, reply| {
+        on_change(changed);
+        let _ = reply.send(true);
+    })
+}
+
+/// Keep at most one reload outstanding. Preserve the observed contents until
+/// its matching acknowledgment arrives, then compare the latest files again.
+/// A failed or dropped reply retries even if no other file changes.
+pub fn spawn_acknowledged(
+    paths: Vec<PathBuf>,
+    timing: Timing,
+    on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
+) -> std::io::Result<Watcher> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // the state to compare with is the one when this returns
@@ -136,18 +155,29 @@ pub fn spawn(
     let handle = std::thread::Builder::new()
         .name("config-watch".into())
         .spawn(move || {
+            use tokio::sync::oneshot::{self, error::TryRecvError};
             let mut pending = Debounce::new(applied, Instant::now());
+            let mut reply: Option<oneshot::Receiver<bool>> = None;
             loop {
                 std::thread::park_timeout(timing.interval);
                 if flag.load(Ordering::Acquire) {
                     return;
+                }
+                if let Some(rx) = &mut reply {
+                    match rx.try_recv() {
+                        Err(TryRecvError::Empty) => continue,
+                        outcome => pending.acknowledge(outcome.unwrap_or(false)),
+                    }
+                    reply = None;
                 }
                 if let Some(changed) =
                     pending.observe(fingerprints(&paths), Instant::now(), timing.settle)
                 {
                     let changed: Vec<PathBuf> =
                         changed.into_iter().map(|i| paths[i].clone()).collect();
-                    on_change(&changed);
+                    let (tx, rx) = oneshot::channel();
+                    reply = Some(rx);
+                    on_change(&changed, tx);
                 }
             }
         })?;
@@ -340,6 +370,7 @@ mod tests {
             pending.observe(fingerprints(&paths), last + FAST.settle, FAST.settle),
             Some(vec![0, 1])
         );
+        pending.acknowledge(true);
         assert_eq!(
             pending.observe(fingerprints(&paths), last + FAST.settle * 4, FAST.settle),
             None
@@ -354,6 +385,7 @@ mod tests {
             pending.observe(fingerprints(&paths), later + FAST.settle, FAST.settle),
             Some(vec![0])
         );
+        pending.acknowledge(true);
         assert_eq!(
             pending.observe(fingerprints(&paths), later + FAST.settle * 2, FAST.settle),
             None
@@ -395,7 +427,26 @@ mod tests {
             pending.observe(vec![Some(2)], start, Duration::ZERO),
             Some(vec![0])
         );
+        pending.acknowledge(true);
         assert_eq!(pending.observe(vec![Some(2)], start, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn failed_reload_retries_the_same_contents_until_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watch = spawn_acknowledged(vec![path.clone()], FAST, move |_, ack| {
+            tx.send(ack).unwrap();
+        })
+        .unwrap();
+        std::fs::write(path, "changed").unwrap();
+        let wait = Duration::from_secs(3);
+        let first = rx.recv_timeout(wait).unwrap();
+        assert!(rx.recv_timeout(FAST.interval * 3).is_err());
+        first.send(false).unwrap();
+        rx.recv_timeout(wait).unwrap().send(true).unwrap();
+        assert!(rx.recv_timeout(FAST.settle * 2).is_err());
     }
 
     #[test]

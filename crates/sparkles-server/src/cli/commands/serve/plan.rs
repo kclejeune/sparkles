@@ -167,7 +167,13 @@ fn datasets(
                 .entry(name.to_owned())
                 .or_insert_with(|| PlannedDataset::new(Storage::Registered));
             let setting = match spec.split_once('=') {
-                None => Setting::Default,
+                None => {
+                    ensure!(
+                        kind != "guard" || !matches!(ds.storage, Storage::Memory),
+                        "new in-memory dataset /{name} has no existing guard, provide a guard file"
+                    );
+                    Setting::Default
+                }
                 Some((_, file)) => {
                     ensure!(!file.is_empty(), "empty {kind} file");
                     let path = PathBuf::from(file);
@@ -534,6 +540,8 @@ pub(crate) fn compile(
         ("query-admission-wait", a.query_admission_wait),
         ("max-timeout", a.max_timeout),
         ("view-pass-timeout", a.view_pass_timeout),
+        #[cfg(feature = "fmt")]
+        ("format-timeout", a.format_timeout),
     ] {
         let d = Duration::try_from_secs_f64(value).with_context(|| format!("invalid --{name}"))?;
         ensure!(
@@ -580,6 +588,8 @@ pub(crate) fn compile(
     if let Some(url) = &a.map_style_url {
         ui::map_style_origin(url)?;
     }
+    #[cfg(feature = "fmt")]
+    ensure!(a.format_timeout > 0., "--format-timeout must be positive");
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");
     let files = validate_files(a, generated_auth)?;
     let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
@@ -793,6 +803,9 @@ mod tests {
         assert!(plan(&["--rate-limit-config", "missing-policy.json"]).is_err());
         assert!(plan(&["--require-all-datasets", "--ready-ignore-failed"]).is_err());
         assert!(plan(&["--validate", "ds=missing-guard.json"]).is_err());
+        assert!(plan(&["--mem", "ds", "--validate", "ds"]).is_err());
+        #[cfg(feature = "fmt")]
+        assert!(plan(&["--format-timeout", "0"]).is_err());
         assert!(plan(&["--host", "0.0.0.0"]).is_err());
     }
 }

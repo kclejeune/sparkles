@@ -1719,6 +1719,11 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             continue;
         }
         let policy = auth.policy();
+        // Admission already selected the trusted proxies and limits. Never
+        // authenticate under a newer policy with that earlier admission.
+        if !crate::reload::current_request(st) {
+            return authority_changed(auth);
+        }
         let realm = policy.realm.as_str();
         let basic = policy.has_users();
         // at `/$/mcp` as an OAuth protected resource, the resource identifier is an

@@ -103,12 +103,27 @@ mod tests {
     use super::*;
     use sparkles::sparql::pool::QueryPool;
     #[test]
+    fn slow_text_receiver_retains_only_the_formatted_buffer() {
+        let pool = QueryPool::new(16 << 20);
+        let grant = std::sync::Arc::new(pool.try_grant(16 << 20).unwrap());
+        let mut memory = MemoryCharge::new(Some(grant), None);
+        memory.charge(1 << 20).unwrap();
+        let body = String::from("SELECT * WHERE {}");
+        let size = body.capacity() as u64;
+        let bytes = text(body, memory).unwrap();
+        assert_eq!(pool.granted(), size);
+        drop(bytes);
+        assert_eq!(pool.granted(), 0);
+    }
+
+    #[test]
     fn exact_wire_limit_includes_escaping_and_slices_retain_credit() {
         let value = serde_json::json!({"nested":[["é\n\"".repeat(100_000)]]});
         let expected = serde_json::to_vec(&value).unwrap();
         let size = expected.len() as u64;
-        let pool = QueryPool::new(4 << 20);
-        let grant = std::sync::Arc::new(pool.empty_grant());
+        let pool = QueryPool::new(16 << 20);
+        let grant = std::sync::Arc::new(pool.try_grant(16 << 20).unwrap());
+        assert_eq!(pool.granted(), 16 << 20);
         let memory = || MemoryCharge::new(Some(grant.clone()), Some(size));
         let mut with_workspace = MemoryCharge::new(Some(grant.clone()), Some(size + 1024));
         with_workspace.charge(1024).unwrap();
@@ -117,6 +132,7 @@ mod tests {
         let last = bytes.slice(expected.len() - 1..);
         drop(bytes);
         assert_eq!(grant.used(), size);
+        assert_eq!(pool.granted(), size);
         drop(last);
         assert_eq!(grant.used(), 0);
         assert!(

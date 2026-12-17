@@ -983,3 +983,65 @@ async fn startup_enforcement_failure_is_fatal_with_require_all_datasets() {
     assert!(st.catalog.refusal("fast").is_some());
     opening.stop_and_join();
 }
+
+#[tokio::test]
+async fn slow_handler_keeps_its_models_without_blocking_reload_or_probes() {
+    use axum::{extract::State, routing::get};
+    use sparkles_runtime::{reload::Sources, settings};
+    use tokio::sync::Notify;
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("models.json");
+    std::fs::write(&file, r#"{"providers":{"p":{"kind":"openai","endpoint":"http://127.0.0.1:9/v1"}},"roles":{"draft":[{"provider":"p","model":"before"}]}}"#).unwrap();
+    let mut st = AppState::new(root.path(), Default::default(), Duration::from_secs(5)).unwrap();
+    let mut src = Sources::default();
+    src.models.model_config = Some(file.clone());
+    settings::server::start(&mut st, None, &src.models).unwrap();
+    assert!(st.mark_ready());
+    let st = Arc::new(st);
+    let before = st.models().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let slow = {
+        let entered = entered.clone();
+        let release = release.clone();
+        let before = before.clone();
+        get(move |State(st): State<Arc<AppState>>| async move {
+            entered.notify_one();
+            release.notified().await;
+            assert!(Arc::ptr_eq(&before, &st.models().unwrap()));
+        })
+    };
+    let app = crate::router_with_extra(
+        st.clone(),
+        crate::ExtraRoutes::new(Router::new().route("/slow", slow)),
+    );
+    let waiting = tokio::spawn(app.clone().oneshot(req("GET", "/slow", None, "")));
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    std::fs::write(
+        &file,
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("before", "after"),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let reload = tokio::spawn(Arc::new(src).reload(st.clone()));
+        tokio::task::yield_now().await;
+        for path in ["/$/ping", "/$/ready"] {
+            let result = app
+                .clone()
+                .oneshot(req("GET", path, None, ""))
+                .await
+                .unwrap();
+            assert_eq!(result.status(), StatusCode::OK);
+        }
+        assert_eq!(reload.await.unwrap().unwrap(), 1);
+        assert!(!Arc::ptr_eq(&before, &st.models().unwrap()));
+    })
+    .await
+    .expect("reload and probes must finish while the handler is parked");
+    release.notify_one();
+    assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
+}

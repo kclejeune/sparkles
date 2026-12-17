@@ -1790,15 +1790,18 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         });
         let reload = control.clone();
         let reload_state = st.clone();
+        let watch_reply = Arc::new(parking_lot::Mutex::new(None));
         let _watcher = if watch_config && !watched.is_empty() {
             let target = control.clone();
             for path in &watched {
                 tracing::info!(target: "sparkles::config_watch", "watching {} for changes", path.display());
             }
-            Some(config_watch::spawn(
+            let pending = watch_reply.clone();
+            Some(config_watch::spawn_acknowledged(
                 watched,
                 Default::default(),
-                move |changed| {
+                move |changed, reply| {
+                    *pending.lock() = Some(reply);
                     tracing::info!(target: "sparkles::config_watch", ?changed, "configuration changed");
                     target.reload()
                 },
@@ -1818,7 +1821,12 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         tokio::spawn(async move {
             loop {
                 reload.reload_requested().await;
-                match sources.clone().reload(reload_state.clone()).await {
+                let reply = watch_reply.lock().take();
+                let result = sources.clone().reload(reload_state.clone()).await;
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.is_ok());
+                }
+                match result {
                     Ok(generation) => {
                         tracing::info!(target:"sparkles",generation,"configuration reloaded")
                     }
@@ -1922,8 +1930,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     rt.shutdown_timeout(shutdown::CANCEL_WAIT);
     // a shutdown while datasets open waits for those opening now, and leaves
     // the rest registered for the next start
-    if let Some(s) = startup_after.lock().take() {
-        s.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)?;
+    if let Some(s) = startup_after.lock().take()
+        && let Err(error) = s.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)
+    {
+        tracing::warn!(target: "sparkles", %error, "worker shutdown timed out, continuing final cleanup");
     }
     auth::flush(&st_after);
     if prewarm {

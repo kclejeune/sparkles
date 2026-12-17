@@ -1,5 +1,37 @@
 use super::*;
 
+#[tokio::test]
+async fn secret_edits_invalidate_staged_model_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::state::AppState::new(
+        dir.path(),
+        Default::default(),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    crate::settings::server::start(&mut state, None, &Default::default()).unwrap();
+    let st = std::sync::Arc::new(state);
+    let unchanged = crate::settings::server::unchanged_since_now(&st);
+    assert!(
+        put_secret(
+            State(st.clone()),
+            Path("example".into()),
+            None,
+            AdminBody(r#"{"value":"one"}"#.into())
+        )
+        .await
+        .is_ok()
+    );
+    assert!(!unchanged());
+    let unchanged = crate::settings::server::unchanged_since_now(&st);
+    assert!(
+        delete_secret(State(st.clone()), Path("example".into()), None)
+            .await
+            .is_ok()
+    );
+    assert!(!unchanged());
+}
+
 #[cfg(all(feature = "backup", unix))]
 struct SyncProbe(Option<SyncObservation>);
 

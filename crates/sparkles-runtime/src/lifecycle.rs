@@ -188,11 +188,11 @@ impl Managed {
 
     pub fn shutdown(mut self, deadline: Instant) -> anyhow::Result<()> {
         self.control.drain();
-        self.st.workers.join(deadline)?;
+        let result = self.st.workers.join(deadline);
         if let Some(opening) = self.opening.take() {
             opening.stop_and_join();
         }
-        Ok(())
+        result
     }
 }
 
@@ -298,6 +298,69 @@ mod tests {
         assert!(!background_ready(&st));
         drop(request);
         assert!(background_ready(&st));
+    }
+
+    #[tokio::test]
+    async fn drain_releases_parked_followers_even_on_a_single_thread() {
+        use crate::replication::{config::ReplicaSpec, follower};
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        let (st, pending) = AppState::deferred(dir.path(), Default::default(), wait, None).unwrap();
+        let st = Arc::new(st);
+        let managed = Managed::start(
+            st.clone(),
+            pending,
+            Default::default(),
+            |_, _| Ok(()),
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        let spec = ReplicaSpec::from_primary_url("demo".into(), "http://127.0.0.1:9".into());
+        let handle = follower::spawn_or_replace(st.clone(), "demo".into(), spec.clone());
+        *handle.paused.lock() = true;
+        tokio::task::yield_now().await;
+        assert!(!*handle.stopped.lock());
+        managed.shutdown(Instant::now() + wait).unwrap();
+        assert!(*handle.stopped.lock());
+        let late = follower::spawn_or_replace(st.clone(), "demo".into(), spec);
+        assert!(*late.stopped.lock());
+        assert!(st.replication.follower("demo").is_none());
+        assert_eq!(Arc::strong_count(&st), 1);
+        drop(st);
+        AppState::deferred(dir.path(), Default::default(), wait, None).unwrap();
+    }
+
+    #[test]
+    fn worker_timeout_still_joins_opening_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        let (st, pending) = AppState::deferred(dir.path(), Default::default(), wait, None).unwrap();
+        let st = Arc::new(st);
+        let held = st.workers.enter().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (done, joined) = mpsc::channel();
+        let managed = Managed::start(
+            st.clone(),
+            pending,
+            Default::default(),
+            move |_, stop| {
+                tx.send(()).unwrap();
+                while !stop.stopped() {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                done.send(()).unwrap();
+                Ok(())
+            },
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        rx.recv_timeout(wait).unwrap();
+        assert!(managed.shutdown(Instant::now()).is_err());
+        joined
+            .try_recv()
+            .expect("startup must finish even on worker timeout");
+        drop(held);
+        st.workers.join(Instant::now() + wait).unwrap();
     }
 
     #[test]

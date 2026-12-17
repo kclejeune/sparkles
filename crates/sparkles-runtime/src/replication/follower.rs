@@ -445,7 +445,7 @@ pub async fn download_capture_to_dir(
         let expected_id = manifest.dataset.id;
         let expected_seq = manifest.commit.seq;
         let expected_quads = manifest.commit.quads;
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        blocking_work(move || -> Result<()> {
             let store = Store::open(&verify_dir, StoreOptions::default())
                 .map_err(|e| anyhow!("staged capture failed store verification: {e}"))?;
             if store.dataset_id() != expected_id {
@@ -566,7 +566,7 @@ async fn bootstrap_dataset(
     let fh_b = Arc::clone(fh);
     let st_clone = Arc::clone(st);
     let ds_name = local_ds.to_string();
-    let ds = tokio::task::spawn_blocking(move || -> Result<Arc<Dataset>> {
+    let ds = blocking_work(move || -> Result<Arc<Dataset>> {
         let _permit = work_permit;
         if *fh_b.stopped.lock() {
             bail!("follower stopped before bootstrap publication");
@@ -697,7 +697,7 @@ async fn bootstrap_from_f05_backup(
     let lineage_clone = primary_lineage.clone();
     let needs_lineage_adopt = matches!(lineage_match, LineageCheck::AncestorCovered(_));
 
-    let ds = tokio::task::spawn_blocking(move || -> Result<Arc<Dataset>> {
+    let ds = blocking_work(move || -> Result<Arc<Dataset>> {
         let _permit = work_permit;
         if *fh_b.stopped.lock() {
             bail!("follower stopped before F05 backup bootstrap");
@@ -984,7 +984,7 @@ async fn sync_settings_if_changed(
     let fh_b = Arc::clone(fh);
     let ds_clone = Arc::clone(dataset);
     let expected = remote_tag.to_string();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    blocking_work(move || -> Result<()> {
         let _permit = work_permit;
         if *fh_b.stopped.lock() {
             bail!("follower stopped before applying followed settings");
@@ -1031,7 +1031,7 @@ async fn fetch_and_apply_settings(
     };
     let fh_b = fh.cloned();
     let ds_clone = Arc::clone(dataset);
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    blocking_work(move || -> Result<()> {
         let _permit = work_permit;
         if let Some(h) = &fh_b {
             if *h.stopped.lock() {
@@ -1068,7 +1068,7 @@ async fn catch_up_via_capture(
     let work_permit = fh.work_lock.clone().lock_owned().await;
     let fh_b = Arc::clone(fh);
     let ds_handle = Arc::clone(dataset);
-    let head = tokio::task::spawn_blocking(move || -> Result<sparkles::commit::CommitInfo> {
+    let head = blocking_work(move || -> Result<sparkles::commit::CommitInfo> {
         let _permit = work_permit;
         if *fh_b.stopped.lock() || *fh_b.paused.lock() {
             bail!("follower stopped or paused before generation adoption");
@@ -1120,7 +1120,7 @@ pub async fn reseed_dataset(
     let st_clone = Arc::clone(st);
     let ds_name = local_ds.to_string();
     // Move `staging` INTO `spawn_blocking` so it lives for the entire swap duration (P1-1).
-    let swap_res = tokio::task::spawn_blocking(move || {
+    let swap_res = blocking_work(move || {
         let res = if matches!(st_clone.lookup(&ds_name), Lookup::Missing) {
             publish_staged_new(&st_clone, &ds_name, staging.path())
         } else {
@@ -1202,6 +1202,53 @@ pub async fn reseed_dataset(
     Ok(head_seq)
 }
 
+tokio::task_local! {
+    static FOLLOWER: Arc<crate::lifecycle::Permit>;
+}
+
+// Aborting an async task does not stop its spawn_blocking jobs. Share its
+// lifecycle permit until the last store mutation has actually returned.
+fn blocking_work<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let permit = FOLLOWER.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+}
+
+// A synchronous embedded shutdown may run on the only executor thread.
+// Give drain a way to drop a parked future without waiting for another poll.
+// The task owns the slot. The handle only holds a weak reference to it.
+pub(super) type RunSlot = parking_lot::Mutex<Option<Run>>;
+
+pub(super) struct Run {
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    // Drop the future (and its stores) before retiring the worker.
+    _permit: Arc<crate::lifecycle::Permit>,
+}
+
+fn cancel(handle: &FollowerHandle) {
+    *handle.stopped.lock() = true;
+    handle.wake.notify_one();
+    if let Some(jh) = handle.task_handle.lock().take() {
+        jh.abort();
+    }
+    if let Some(slot) = handle.running.lock().upgrade()
+        && let Some(mut parked) = slot.try_lock()
+    {
+        parked.take();
+    }
+}
+
+pub(crate) fn stop_all(st: &AppState) {
+    let handles = std::mem::take(&mut *st.replication.followers.write());
+    for handle in handles.into_values() {
+        cancel(&handle);
+    }
+}
+
 /// Spawn (or replace) the background follower task for dataset `ds`.
 pub fn spawn_or_replace(st: Arc<AppState>, ds: String, spec: ReplicaSpec) -> Arc<FollowerHandle> {
     let initial_state = match st.lookup(&ds) {
@@ -1211,7 +1258,7 @@ pub fn spawn_or_replace(st: Arc<AppState>, ds: String, spec: ReplicaSpec) -> Arc
     spawn_or_replace_with_state(st, ds, spec, initial_state, false, None)
 }
 
-fn spawn_or_replace_with_state(
+pub(crate) fn spawn_or_replace_with_state(
     st: Arc<AppState>,
     ds: String,
     spec: ReplicaSpec,
@@ -1219,44 +1266,58 @@ fn spawn_or_replace_with_state(
     paused: bool,
     initial_contact: Option<(uuid::Uuid, u64, u64)>,
 ) -> Arc<FollowerHandle> {
-    // Stop any previous follower task for this dataset cleanly.
-    if let Some(prev) = st.replication.followers.write().remove(&ds) {
-        *prev.stopped.lock() = true;
-        prev.wake.notify_one();
-        if let Some(jh) = prev.task_handle.lock().take() {
-            jh.abort();
-        }
+    let handle = FollowerHandle::new(ds.clone(), spec, initial_state);
+    // Drain closes admission before taking this same map. A follower is
+    // either fully registered for cancellation or never starts.
+    let mut followers = st.replication.followers.write();
+    let Some(permit) = st
+        .workers
+        .enter()
+        .filter(|_| st.phase() != crate::obs::Phase::Draining)
+    else {
+        *handle.stopped.lock() = true;
+        return handle;
+    };
+    if let Some(prev) = followers.remove(&ds) {
+        cancel(&prev);
     }
-
     if crate::state::valid_name(&ds) {
         let _ = st.metrics.dataset_label(Some(&ds));
     }
-    let handle = FollowerHandle::new(ds.clone(), spec, initial_state);
     *handle.paused.lock() = paused;
     if let Some((dataset_id, applied, primary_head)) = initial_contact {
         handle.note_contact(dataset_id, applied, primary_head);
     }
-    st.replication
-        .followers
-        .write()
-        .insert(ds.clone(), Arc::clone(&handle));
-
-    let fh_task = Arc::clone(&handle);
-    let jh = tokio::spawn(async move {
-        run_follower(st, ds, fh_task).await;
-    });
+    followers.insert(ds.clone(), handle.clone());
+    let permit = Arc::new(permit);
+    let run = Run {
+        future: Box::pin(
+            FOLLOWER.scope(permit.clone(), run_follower(st.clone(), ds, handle.clone())),
+        ),
+        _permit: permit,
+    };
+    let slot = Arc::new(parking_lot::Mutex::new(Some(run)));
+    *handle.running.lock() = Arc::downgrade(&slot);
+    let jh = tokio::spawn(std::future::poll_fn(move |cx| {
+        let mut slot = slot.lock();
+        let Some(run) = slot.as_mut() else {
+            return std::task::Poll::Ready(());
+        };
+        let result = run.future.as_mut().poll(cx);
+        if result.is_ready() {
+            slot.take();
+        }
+        result
+    }));
     *handle.task_handle.lock() = Some(jh);
     handle
 }
 
 /// Stop and remove a follower task cleanly without waiting (for synchronous callers).
 pub fn stop_follower(st: &AppState, ds: &str) {
-    if let Some(prev) = st.replication.followers.write().remove(ds) {
-        *prev.stopped.lock() = true;
-        prev.wake.notify_one();
-        if let Some(jh) = prev.task_handle.lock().take() {
-            jh.abort();
-        }
+    let previous = st.replication.followers.write().remove(ds);
+    if let Some(prev) = previous {
+        cancel(&prev);
     }
 }
 
@@ -1421,7 +1482,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         let work_permit = fh.work_lock.clone().lock_owned().await;
                         let fh_b = Arc::clone(&fh);
                         let d_c = Arc::clone(&d);
-                        let res = tokio::task::spawn_blocking(move || {
+                        let res = blocking_work(move || {
                             let _permit = work_permit;
                             if *fh_b.stopped.lock() || !d_c.store.role().is_replica() {
                                 return Ok(());
@@ -1663,7 +1724,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     let ds_c = Arc::clone(&dataset);
                     let st_save = Arc::clone(&st);
                     let ds_name = ds.clone();
-                    let adopt_res = tokio::task::spawn_blocking(move || {
+                    let adopt_res = blocking_work(move || {
                         let _permit = work_permit;
                         if *fh_b.stopped.lock() {
                             return Ok(false);
@@ -2008,7 +2069,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         }
                         let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
-                        let res = tokio::task::spawn_blocking(move || {
+                        let res = blocking_work(move || {
                             let _permit = work_permit;
                             if *fh_b.stopped.lock() {
                                 return Ok(ds_c.store.head_commit().seq);
@@ -2074,7 +2135,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                         }
                         let fh_b = Arc::clone(&fh);
                         let ds_c = Arc::clone(&dataset);
-                        let res = tokio::task::spawn_blocking(move || {
+                        let res = blocking_work(move || {
                             let _permit = work_permit;
                             if *fh_b.stopped.lock() {
                                 return Ok(ds_c.store.head_commit().seq);
@@ -2137,7 +2198,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
                     let bulk_env = env;
-                    let val_res = tokio::task::spawn_blocking(move || {
+                    let val_res = blocking_work(move || {
                         let _permit = work_permit;
                         if *fh_b.stopped.lock() {
                             return Ok(());
@@ -2191,7 +2252,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
                     }
                     let fh_b = Arc::clone(&fh);
                     let ds_c = Arc::clone(&dataset);
-                    let res = tokio::task::spawn_blocking(move || {
+                    let res = blocking_work(move || {
                         let _permit = work_permit;
                         if *fh_b.stopped.lock() {
                             return Ok(ds_c.store.head_commit().seq);
@@ -2255,7 +2316,7 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
             } else {
                 let fh_b = Arc::clone(&fh);
                 let ds_c = Arc::clone(&dataset);
-                let res = tokio::task::spawn_blocking(move || {
+                let res = blocking_work(move || {
                     let _permit = work_permit;
                     if *fh_b.stopped.lock() {
                         return Ok(ds_c.store.head_commit().seq);

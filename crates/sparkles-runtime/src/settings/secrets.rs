@@ -1226,6 +1226,7 @@ async fn put_secret(
             .write(&dir, &name, value.bytes())
             .map_err(|e| internal(&name, e))?;
         drop(value);
+        st.settings.server.secret_edited();
         if let Err(e) = super::server::apply_with(&st, &d) {
             tracing::error!(target: "sparkles::settings::secrets", "model configuration not rebuilt after storing secret {name}: {e}");
         }
@@ -1262,6 +1263,7 @@ async fn delete_secret(
             Err(e) => return Err(internal(&name, e)),
         };
         if removed {
+            st.settings.server.secret_edited();
             if let Err(e) = super::server::apply(&st) {
                 tracing::error!(
                     target: "sparkles::settings::secrets",

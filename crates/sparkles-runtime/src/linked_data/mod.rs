@@ -826,6 +826,9 @@ impl MemoryCharge {
     /// Release temporary workspace, retaining at most the final buffer's charge.
     pub fn retain(&mut self, bytes: u64) {
         self.release(self.held.saturating_sub(bytes));
+        if let Some(grant) = &self.grant {
+            grant.trim_to_used();
+        }
     }
 
     pub fn set_external(&mut self, bytes: u64) {

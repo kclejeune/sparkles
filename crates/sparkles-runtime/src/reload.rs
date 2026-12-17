@@ -1,5 +1,5 @@
-//! Stage one policy generation. Publication excludes HTTP handlers so no request
-//! authenticates under one policy and enters a different rate or model policy.
+//! Request entry pins one policy generation. Publication never waits for a
+//! handler, and no request has to wait for a publisher or hold a read lock.
 use crate::{
     models, ratelimit,
     replication::config::{PeerRoster, ReplicationCliArgs, ReplicationConfig},
@@ -14,9 +14,105 @@ use axum::{
 };
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(crate) struct Generation {
+    number: u64,
+    // The active generation also sees live settings edits. Before replacing
+    // any policy the publisher freezes the old set for concurrent readers.
+    retired: std::sync::OnceLock<Policies>,
+}
+
+#[derive(Clone)]
+struct Policies {
+    models: Option<Arc<models::Models>>,
+    limits: Option<Arc<ratelimit::Inner>>,
+}
+
+impl Policies {
+    fn read(st: &AppState) -> Self {
+        Self {
+            models: st.models.load_full(),
+            limits: st.rate_limit.as_ref().map(|rl| rl.inner.load_full()),
+        }
+    }
+}
+
+struct Snapshot {
+    owner: std::sync::Weak<AppState>,
+    #[cfg(feature = "auth")]
+    generation: Arc<Generation>,
+    policies: Policies,
+}
+
+tokio::task_local! {
+    static REQUEST: Snapshot;
+}
+
 pub async fn generation(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let _generation = st.generation.read().await;
-    next.run(req).await
+    let generation = st.generation.load_full();
+    // Read live pointers *before* checking retirement. If publication raced
+    // either load, the frozen pair wins, even across multiple reloads.
+    let live = Policies::read(&st);
+    let policies = generation.retired.get().cloned().unwrap_or(live);
+    let snapshot = Snapshot {
+        owner: Arc::downgrade(&st),
+        #[cfg(feature = "auth")]
+        generation,
+        policies,
+    };
+    REQUEST.scope(snapshot, next.run(req)).await
+}
+
+#[cfg(feature = "auth")]
+pub(crate) fn current_request(st: &AppState) -> bool {
+    REQUEST
+        .try_with(|s| !std::ptr::eq(s.owner.as_ptr(), st) || s.generation.retired.get().is_none())
+        .unwrap_or(true)
+}
+
+pub(crate) fn request_models(st: &AppState) -> Option<Option<Arc<models::Models>>> {
+    REQUEST
+        .try_with(|s| std::ptr::eq(s.owner.as_ptr(), st).then(|| s.policies.models.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn request_limits(rl: &ratelimit::RateLimiter) -> Option<Arc<ratelimit::Inner>> {
+    REQUEST
+        .try_with(|s| {
+            let owner = s.owner.upgrade()?;
+            std::ptr::eq(owner.rate_limit.as_deref()?, rl)
+                .then(|| s.policies.limits.clone())
+                .flatten()
+        })
+        .ok()
+        .flatten()
+}
+
+// Parser messages can quote whole lines, URLs or secret references. Report
+// structured locations and I/O causes only, never the input or error chain.
+pub(crate) fn rejected(stage: &str, error: anyhow::Error) -> anyhow::Error {
+    let cause = if let Some(e) = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+    {
+        e.kind().to_string()
+    } else if let Some(e) = error.downcast_ref::<serde_json::Error>() {
+        format!(
+            "JSON {:?} at line {}, column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    } else if let Some(span) = error
+        .downcast_ref::<toml::de::Error>()
+        .and_then(|e| e.span())
+    {
+        format!("invalid TOML at byte {}", span.start)
+    } else {
+        "validation failed".into()
+    };
+    anyhow::anyhow!("{stage}: {cause}")
 }
 
 #[derive(Clone, Default)]
@@ -60,59 +156,65 @@ impl Sources {
     }
 
     fn publish(&self, st: &Arc<AppState>) -> Result<u64> {
-        let rt = tokio::runtime::Handle::current();
-        let previous = *rt.block_on(st.generation.read());
+        let previous = st.generation.load_full();
         let unchanged = settings::server::unchanged_since_now(st);
         let (cfg, peers) = replication(&self.replication)
-            .map_err(|_| anyhow::anyhow!("invalid replication configuration"))?;
+            .map_err(|e| rejected("invalid replication configuration", e))?;
         let limits = self
             .limits
             .load()
-            .map_err(|_| anyhow::anyhow!("invalid rate limits"))?;
-        let rate = match (&st.rate_limit, limits) {
-            (Some(rl), Some(cfg)) => Some(rl.prepare_reload(&cfg).map_err(anyhow::Error::msg)?),
-            (None, None) => None,
-            _ => anyhow::bail!("rate limiter topology changed"),
-        };
+            .map_err(|e| rejected("invalid rate limits", e))?;
+        let rate =
+            match (&st.rate_limit, limits) {
+                (Some(rl), Some(cfg)) => Some(rl.prepare_reload(&cfg).map_err(|_| {
+                    anyhow::anyhow!("invalid rate limits: policy validation failed")
+                })?),
+                (None, None) => None,
+                _ => anyhow::bail!("rate limiter topology changed"),
+            };
         #[cfg(feature = "auth")]
         let auth = st
             .auth
             .as_ref()
-            .map(|a| a.prepare_reload())
+            .map(|a| {
+                a.prepare_reload().map_err(|e| {
+                    a.metrics.reloads[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    rejected("invalid authentication policy", e)
+                })
+            })
+            .transpose()?;
+        #[cfg(feature = "backup")]
+        let backup = st
+            .backup
+            .as_ref()
+            .map(|b| b.prepare_reload())
             .transpose()
-            .map_err(|_| anyhow::anyhow!("invalid authentication policy"))?;
+            .map_err(|e| rejected("invalid backup configuration", e))?;
         // Model verification can read large files. Keep serving during that I/O.
-        let models = settings::server::prepare(st, &self.models).map_err(|_| {
-            st.settings
-                .models_reloaded(Err("invalid settings or model configuration".into()));
-            anyhow::anyhow!(
-                "model configuration not reloaded due to invalid settings or model configuration"
-            )
+        let models = settings::server::prepare(st, &self.models).map_err(|cause| {
+            let message = format!("model configuration not reloaded due to {cause}");
+            st.settings.models_reloaded(Err(message.clone()));
+            anyhow::anyhow!(message)
         })?;
-        // Take the generation fence before the settings lock, as HTTP writers do.
-        let mut generation = rt.block_on(async {
-            tokio::time::timeout(crate::shutdown::CANCEL_WAIT, st.generation.write()).await
-        })?;
-        anyhow::ensure!(st.phase() != crate::obs::Phase::Draining, "server draining");
+        // Serialize publishers and runtime edits, but keep request entry open
+        // during durable replication transitions and registry validation.
         let lock = st.settings.write_lock("", &settings::server::MODELS);
         let _guard = lock.lock();
+        anyhow::ensure!(st.phase() != crate::obs::Phase::Draining, "server draining");
         anyhow::ensure!(
-            *generation == previous && unchanged(),
+            Arc::ptr_eq(&previous, &st.generation.load()) && unchanged(),
             "configuration changed during reload"
         );
-        // Registry replacement checks API name conflicts under the registry's
-        // mutation lock. It is the last fallible step and leaves no changes on error.
-        #[cfg(feature = "backup")]
-        if let Some(b) = &st.backup {
-            b.reload()
-                .map_err(|_| anyhow::anyhow!("invalid backup configuration"))?;
-            if b.config_path.is_some() {
-                let names: Vec<_> = b.registry.repos.read().keys().cloned().collect();
-                for name in names {
-                    b.refresh_later(&name);
-                }
+        st.replication.install(st, cfg, peers, || {
+            #[cfg(feature = "backup")]
+            if let Some(apply) = backup {
+                apply().map_err(|e| rejected("invalid backup registry", e))?;
             }
-        }
+            // All fallible operations are finished. Freeze the old pointers
+            // before installing the new roster and the remaining policies.
+            previous.retired.get_or_init(|| Policies::read(st));
+            Ok(())
+        })?;
         #[cfg(feature = "auth")]
         if let Some(apply) = auth {
             apply(&st.replication);
@@ -121,10 +223,22 @@ impl Sources {
             apply();
         }
         models();
+        let published = previous.number + 1;
+        st.generation.store(Arc::new(Generation {
+            number: published,
+            ..Default::default()
+        }));
         drop(_guard);
-        rt.block_on(st.replication.install(st, cfg, peers));
-        *generation += 1;
-        Ok(*generation)
+        #[cfg(feature = "backup")]
+        if let Some(b) = &st.backup
+            && b.config_path.is_some()
+        {
+            let names: Vec<_> = b.registry.repos.read().keys().cloned().collect();
+            for name in names {
+                b.refresh_later(&name);
+            }
+        }
+        Ok(published)
     }
 }
 
@@ -169,6 +283,104 @@ mod tests {
         fs::write(&backup, "version = 1").unwrap();
         assert_eq!(src.reload(st.clone()).await.unwrap(), 1);
         assert_eq!(policy().realm, "after");
+    }
+
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn auth_errors_report_a_redacted_location_and_count_the_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("auth.toml");
+        fs::write(&path, "version = 1\nrealm = 'before'").unwrap();
+        let mut st =
+            AppState::new(root.path(), Default::default(), Duration::from_secs(1)).unwrap();
+        st.auth = crate::auth::load(Some(&path), root.path(), "127.0.0.1", false).unwrap();
+        let st = Arc::new(st);
+        let auth = st.auth.as_ref().unwrap();
+        fs::write(&path, "version = 1\nrealm = 'never-log-this").unwrap();
+        let err = Arc::new(Sources::default())
+            .reload(st.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TOML at byte"), "{err}");
+        assert!(!err.contains("never-log-this"));
+        assert_eq!(
+            auth.metrics.reloads[1].load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(auth.policy().realm, "before");
+    }
+
+    #[tokio::test]
+    async fn durable_transition_failure_rolls_back_roles_and_rejects_the_generation() {
+        use crate::state::DbType;
+        use sparkles::replication::Role;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        #[allow(unused_mut)]
+        let mut st = AppState::new(&data, Default::default(), Duration::from_secs(1)).unwrap();
+        #[cfg(feature = "auth")]
+        {
+            let path = root.path().join("auth.toml");
+            fs::write(&path, "version = 1\nrealm = 'before'").unwrap();
+            st.auth = crate::auth::load(Some(&path), &data, "127.0.0.1", false).unwrap();
+            fs::write(&path, "version = 1\nrealm = 'after'").unwrap();
+        }
+        let st = Arc::new(st);
+        let first = st.create("first", DbType::Persistent).unwrap();
+        let bad = st.create("bad", DbType::Persistent).unwrap();
+        let path = bad.store.root().unwrap().join("replication.json");
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::create_dir(&path).unwrap();
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["first".into(), "bad".into()];
+        let err = Arc::new(src)
+            .reload(st.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("role persistence failed"), "{err}");
+        for (name, ds) in [("first", first), ("bad", bad)] {
+            assert_eq!(ds.store.role(), Role::Primary);
+            assert!(!st.replication.is_startup_fenced(name));
+            assert!(st.replication.follower(name).is_none());
+        }
+        assert!(st.replication.config.load().replicas.is_empty());
+        assert_eq!(st.generation.load().number, 0);
+        #[cfg(feature = "auth")]
+        assert_eq!(st.auth.as_ref().unwrap().policy().realm, "before");
+    }
+
+    #[tokio::test]
+    async fn changing_upstream_preserves_pause_and_divergence() {
+        use crate::replication::{FollowerState, follower};
+        let root = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(root.path(), Default::default(), Duration::from_secs(1)).unwrap(),
+        );
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["demo".into()];
+        let cfg = ReplicationConfig::from_cli(&src.replication).unwrap();
+        let old = follower::spawn_or_replace_with_state(
+            st.clone(),
+            "demo".into(),
+            cfg.replicas[0].clone(),
+            FollowerState::Diverged("diverged".into()),
+            true,
+            None,
+        );
+        src.replication.replica_of = Some("http://127.0.0.1:8".into());
+        assert_eq!(Arc::new(src).reload(st.clone()).await.unwrap(), 1);
+        let new = st.replication.follower("demo").unwrap();
+        assert!(*old.stopped.lock());
+        assert!(*new.paused.lock());
+        assert_eq!(new.diverged_reason().as_deref(), Some("diverged"));
+        assert_eq!(new.spec.read().primary, "http://127.0.0.1:8");
+        st.stop_tasks();
     }
 
     #[tokio::test]
@@ -218,7 +430,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("never-log-this"));
-        assert_eq!(*st.generation.read().await, 0);
+        assert_eq!(st.generation.load().number, 0);
         assert!(Arc::ptr_eq(&old, &st.models().unwrap()));
         fs::write(&settings_file, "{}").unwrap();
         assert_eq!(sources.reload(st.clone()).await.unwrap(), 1);

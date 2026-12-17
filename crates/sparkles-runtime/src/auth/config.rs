@@ -868,7 +868,7 @@ fn check_grants(
 impl FileConfig {
     /// Parse (errors carry the line and column) and validate.
     pub fn parse(text: &str) -> Result<FileConfig> {
-        let cfg: FileConfig = toml::from_str(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cfg: FileConfig = toml::from_str(text)?;
         cfg.validate()?;
         Ok(cfg)
     }

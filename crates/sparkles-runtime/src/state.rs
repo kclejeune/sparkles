@@ -560,7 +560,7 @@ pub struct AppState {
     pub metrics: crate::obs::Metrics,
     /// rate and concurrency limits (`None`: no limits, the default)
     pub rate_limit: Option<Arc<crate::ratelimit::RateLimiter>>,
-    pub generation: tokio::sync::RwLock<u64>,
+    pub(crate) generation: arc_swap::ArcSwap<crate::reload::Generation>,
     pub(crate) workers: Arc<crate::lifecycle::Workers>,
     phase: AtomicU8,
     /// whether a server with a dataset that failed to open still reports ready
@@ -1517,7 +1517,7 @@ impl AppState {
     /// The model providers of this moment. A request keeps the ones it started with
     /// when a reload replaces them.
     pub fn models(&self) -> Option<Arc<crate::models::Models>> {
-        self.models.load_full()
+        crate::reload::request_models(self).unwrap_or_else(|| self.models.load_full())
     }
 
     pub fn set_models(&self, m: Option<Arc<crate::models::Models>>) {
@@ -2646,6 +2646,7 @@ impl AppState {
             }
             std::mem::take(&mut q.queued)
         };
+        crate::replication::follower::stop_all(self);
         for (id, _, work) in pending {
             drop(work);
             finish(&self.tasks, &id, Err(sparkles::Error::Cancelled.into()));

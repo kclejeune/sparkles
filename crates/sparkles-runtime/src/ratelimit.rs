@@ -1217,7 +1217,7 @@ impl Inner {
 
 /// Rate and concurrency limits of a server; shared by every request.
 pub struct RateLimiter {
-    inner: ArcSwap<Inner>,
+    pub(crate) inner: ArcSwap<Inner>,
     registry: Registry,
     evictions: Arc<AtomicU64>,
     clock: Clock,
@@ -1972,7 +1972,7 @@ pub async fn admit(
         req.extensions_mut().insert(ClientAddr(client));
         return next.run(req).await;
     };
-    let inner = rl.inner.load_full();
+    let inner = crate::reload::request_limits(&rl).unwrap_or_else(|| rl.inner.load_full());
     rl.note_untrusted_forwarding(&req, &inner.trusted);
     // without an address (the Unix socket without a trusted proxy, in-process requests)
     // every such client shares one key: a shared budget still bounds password guessing
@@ -2015,7 +2015,7 @@ where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    let inner = rl.inner.load_full();
+    let inner = crate::reload::request_limits(rl).unwrap_or_else(|| rl.inner.load_full());
     let Some(pi) = inner.policy(class, dataset.as_deref()) else {
         return run(req).await;
     };

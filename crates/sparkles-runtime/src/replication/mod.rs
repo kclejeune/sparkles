@@ -147,6 +147,7 @@ pub struct FollowerHandle {
     pub stopped: Arc<Mutex<bool>>,
     pub wake: Arc<Notify>,
     pub task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    running: Mutex<std::sync::Weak<follower::RunSlot>>,
     /// Held inside every blocking apply / settings / lineage / adoption / bootstrap job
     /// via `lock_owned()` so administrative role transitions wait for in-flight blocking
     /// work to finish even if the async follower task is aborted (P1-1, P1-8).
@@ -180,6 +181,7 @@ impl FollowerHandle {
             stopped: Arc::new(Mutex::new(false)),
             wake: Arc::new(Notify::new()),
             task_handle: Mutex::new(None),
+            running: Default::default(),
             work_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_stream_body_bytes: AtomicU64::new(follower::DEFAULT_MAX_STREAM_BODY_BYTES as u64),
             #[cfg(any(test, feature = "failpoints"))]
@@ -1223,12 +1225,13 @@ impl ReplicationManager {
         }
 
         // 3. Periodic capture sweeper + peer roster mtime reloader (every 30s).
-        let mgr = Arc::clone(self);
+        let mgr = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.tick().await;
             loop {
                 interval.tick().await;
+                let Some(mgr) = mgr.upgrade() else { break };
                 {
                     let mut map = mgr.captures.lock();
                     map.retain(|_, c| !c.is_expired());
@@ -1249,33 +1252,130 @@ impl ReplicationManager {
         });
     }
 
-    pub(crate) async fn install(
+    /// Reload is different from startup. A failed conversion must leave the
+    /// old roster, followers and policies serving, without a new startup fence.
+    pub(crate) fn install(
         &self,
         st: &Arc<AppState>,
         cfg: ReplicationConfig,
         peers: Arc<PeerRoster>,
-    ) {
+        commit_registry: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let previous = self.config.load_full();
+        let names: BTreeSet<_> = previous
+            .replicas
+            .iter()
+            .chain(&cfg.replicas)
+            .map(|s| s.dataset.as_str())
+            .collect();
+        // Never wait for administrative work that may need this blocking pool.
+        let mut locks = Vec::new();
+        let mut replace = BTreeMap::new();
+        for &name in &names {
+            locks.push(
+                self.try_lock_role(name)
+                    .map_err(|_| anyhow::anyhow!("replication role transition in progress"))?,
+            );
+            if let Some(fh) = self.follower(name)
+                && !cfg
+                    .replicas
+                    .iter()
+                    .any(|s| s.dataset == name && *s == *fh.spec.read())
+            {
+                locks.push(
+                    fh.work_lock
+                        .clone()
+                        .try_lock_owned()
+                        .map_err(|_| anyhow::anyhow!("replication store mutation in progress"))?,
+                );
+                replace.insert(name, fh);
+            }
+        }
+        let mut start = Vec::new();
+        let mut undo = Vec::new();
+        let result = (|| {
+            for spec in &cfg.replicas {
+                let name = spec.dataset.as_str();
+                if let crate::state::Lookup::Open(d) = st.lookup(name) {
+                    let role = d.store.role();
+                    if role == Role::Demoted
+                        || (role == Role::Primary
+                            && (d.store.replication_file().last_transition.as_deref()
+                                == Some("promote")
+                                || !d.store.lineage().is_empty()))
+                    {
+                        continue;
+                    }
+                    let desired = Role::Replica {
+                        primary: spec.primary_ref(),
+                    };
+                    if role != desired {
+                        // Preserve administrative history. Record even the failing
+                        // store because its in-memory file may already be staged.
+                        undo.push((name, d.clone(), role));
+                        d.store
+                            .set_role_with_transition(desired, None)
+                            .map_err(|e| {
+                                crate::reload::rejected(
+                                    "replication role persistence failed",
+                                    e.into(),
+                                )
+                            })?;
+                    }
+                }
+                start.push(spec);
+            }
+            commit_registry()
+        })();
+        if let Err(error) = result {
+            for (name, d, old) in undo.into_iter().rev() {
+                if d.store.set_role_with_transition(old.clone(), None).is_err()
+                    && d.store.role() != old
+                {
+                    self.startup_fenced.write().insert(name.to_owned());
+                    tracing::error!(
+                        dataset = name,
+                        "failed to restore replication role, fencing writes"
+                    );
+                }
+            }
+            return Err(error);
+        }
         self.peers.install(&peers);
         if !self.peers.is_empty() {
             self.peer_auth_enforced.store(true, Ordering::Release);
         }
-        for old in &previous.replicas {
-            if !cfg.replicas.iter().any(|s| s.dataset == old.dataset) {
-                let _role = self.role_lock(&old.dataset).lock_owned().await;
-                follower::stop_follower_and_drain(st, &old.dataset).await;
-            }
+        for name in replace.keys() {
+            follower::stop_follower(st, name);
         }
-        for spec in &cfg.replicas {
-            let _role = self.role_lock(&spec.dataset).lock_owned().await;
+        for spec in start {
+            self.clear_startup_fence(&spec.dataset);
             if let Some(fh) = self.follower(&spec.dataset) {
-                *fh.spec.write() = spec.clone();
+                // The contents of a referenced token or certificate may have changed.
                 fh.wake.notify_one();
-            } else if self.prepare_configured_follower(st, spec) {
+            } else if let Some(old) = replace.get(spec.dataset.as_str()) {
+                // Cancellation excludes stale upstream work. Preserve an operator
+                // pause and sticky divergence until explicit resume or reseed.
+                let paused = *old.paused.lock();
+                let state = match old.diverged_reason() {
+                    Some(reason) => FollowerState::Diverged(reason),
+                    None if paused => FollowerState::Paused,
+                    None => FollowerState::CatchingUp,
+                };
+                follower::spawn_or_replace_with_state(
+                    st.clone(),
+                    spec.dataset.clone(),
+                    spec.clone(),
+                    state,
+                    paused,
+                    None,
+                );
+            } else {
                 follower::spawn_or_replace(st.clone(), spec.dataset.clone(), spec.clone());
             }
         }
         self.config.store(Arc::new(cfg));
+        Ok(())
     }
 
     /// Reload replication config & peer roster on SIGHUP, serializing per-dataset follower

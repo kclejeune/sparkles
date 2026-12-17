@@ -167,6 +167,8 @@ pub fn lock_warnings(d: &Declared, cfg: &ModelsConfig) -> Vec<String> {
 /// (`Settings::server`).
 #[derive(Default)]
 pub struct ServerLayers {
+    /// File edits can change effective secret sources without changing either JSON layer.
+    secret_revision: std::sync::atomic::AtomicU64,
     /// the configuration of `--model-config` in its bare form (`None` without one)
     declared: Mutex<Option<Value>>,
     /// the sources of `--model-secret`
@@ -183,6 +185,11 @@ pub struct ServerLayers {
 }
 
 impl ServerLayers {
+    pub(super) fn secret_edited(&self) {
+        self.secret_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// Keep the runtime layer and the secrets in the data directory `dir` (none for an
     /// empty path, as in embedded use).
     pub fn set_dir(&mut self, dir: &Path) {
@@ -537,11 +544,18 @@ pub fn start(st: &mut AppState, settings: Option<&Path>, args: &ModelArgs) -> an
 /// Recheck under the publication lock in case a runtime PATCH raced file I/O.
 pub(crate) fn unchanged_since_now(st: &AppState) -> impl FnOnce() -> bool + '_ {
     let s = &st.settings;
+    let secret_revision = move || {
+        s.server
+            .secret_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let before = secret_revision();
     let declared = s.declared();
     let runtime = s.server.runtime();
     let others = s.server.others.lock().clone();
     move || {
-        Arc::ptr_eq(&declared, &s.declared())
+        before == secret_revision()
+            && Arc::ptr_eq(&declared, &s.declared())
             && runtime == s.server.runtime()
             && others == *s.server.others.lock()
     }
@@ -558,18 +572,31 @@ pub(crate) fn prepare<'a>(
         dir: settings.server.dir.clone(),
         ..Default::default()
     };
-    layers.load_declared(args)?;
-    layers.load_runtime()?;
-    layers.load_others()?;
+    use crate::reload::rejected;
+    layers
+        .load_declared(args)
+        .map_err(|e| rejected("invalid declared models", e))?;
+    layers
+        .load_runtime()
+        .map_err(|e| rejected("invalid runtime models", e))?;
+    layers
+        .load_others()
+        .map_err(|e| rejected("invalid runtime settings", e))?;
     let d = match &settings.file {
-        Some(path) => Arc::new(read_file(path, Providers::Unchecked)?),
+        Some(path) => Arc::new(
+            read_file(path, Providers::Unchecked)
+                .map_err(|e| rejected("invalid settings file", e))?,
+        ),
         None => settings.declared(),
     };
-    let models = candidate(st, &layers, &d, layers.runtime()).map_err(anyhow::Error::msg)?;
+    let models = candidate(st, &layers, &d, layers.runtime())
+        .map_err(|_| anyhow::anyhow!("model provider validation failed"))?;
     d.validate(Providers::Checked(models.as_deref()))
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|_| anyhow::anyhow!("settings provider validation failed"))?;
     if let (Some(local), Some(m)) = (&st.local_models, &models) {
-        local.validate_manifests(&m.config)?;
+        local
+            .validate_manifests(&m.config)
+            .map_err(|e| rejected("model manifest verification failed", e))?;
     }
     Ok(move || {
         *settings.server.declared.lock() = layers.declared.into_inner();
