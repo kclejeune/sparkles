@@ -66,11 +66,23 @@ pub fn spawn(
     then: impl FnOnce(&Arc<AppState>, &StopFlag) -> anyhow::Result<()> + Send + 'static,
     fatal: impl FnOnce(anyhow::Error) + Send + 'static,
 ) -> Startup {
+    try_spawn(st, pending, options, then, fatal).expect("spawning the startup thread")
+}
+
+pub(crate) fn try_spawn(
+    st: Arc<AppState>,
+    pending: Vec<String>,
+    options: Options,
+    then: impl FnOnce(&Arc<AppState>, &StopFlag) -> anyhow::Result<()> + Send + 'static,
+    fatal: impl FnOnce(anyhow::Error) + Send + 'static,
+) -> std::io::Result<Startup> {
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
+    let permit = st.workers.enter();
     let handle = std::thread::Builder::new()
         .name("startup".into())
         .spawn(move || {
+            let _permit = permit;
             let t0 = Instant::now();
             let failed = open_all(&st, pending, &options, &stopping);
             if stopping.load(Ordering::SeqCst) {
@@ -108,12 +120,11 @@ pub fn spawn(
                     t0.elapsed()
                 );
             }
-        })
-        .expect("spawning the startup thread");
-    Startup {
+        })?;
+    Ok(Startup {
         stop,
         handle: Some(handle),
-    }
+    })
 }
 
 /// Tells startup to stop: [`begin_shutdown`] sets it.
@@ -147,11 +158,12 @@ impl StopFlag {
 /// and the built-in worker's runs stop. The datasets opening now finish, and the server waits for them once the
 /// requests have drained ([`Startup::stop_and_join`]).
 pub fn begin_shutdown(st: &AppState, stop: &StopFlag) {
+    stop.0.store(true, Ordering::SeqCst);
     st.set_phase(crate::obs::Phase::Draining);
+    st.stop_tasks();
     st.resources.stop.store(true, Ordering::Relaxed);
     // the built-in worker's runs record a transient failure while requests drain
     st.builtin_stops.stop_all();
-    stop.0.store(true, Ordering::SeqCst);
 }
 
 thread_local! {

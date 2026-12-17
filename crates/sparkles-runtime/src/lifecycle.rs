@@ -1,0 +1,321 @@
+//! Ownership of startup, maintenance and drain for a deferred server.
+use crate::{obs::Phase, startup, state::AppState};
+use parking_lot::{Condvar, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Counts {
+    started: bool,
+    closed: bool,
+    workers: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Workers {
+    counts: Mutex<Counts>,
+    changed: Condvar,
+}
+
+pub(crate) struct Permit(Arc<Workers>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut counts = self.0.counts.lock();
+        counts.workers -= 1;
+        if counts.workers == 0 {
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+impl Workers {
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<Permit> {
+        let mut counts = self.counts.lock();
+        if counts.closed {
+            return None;
+        }
+        counts.workers += 1;
+        Some(Permit(self.clone()))
+    }
+
+    pub(crate) fn stop(&self) {
+        self.counts.lock().closed = true;
+        self.changed.notify_all();
+    }
+
+    fn join(&self, deadline: Instant) -> anyhow::Result<()> {
+        let mut counts = self.counts.lock();
+        while counts.workers != 0 {
+            if self.changed.wait_until(&mut counts, deadline).timed_out() && counts.workers != 0 {
+                anyhow::bail!(
+                    "shutdown deadline elapsed with {} workers active",
+                    counts.workers
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Maintenance yields to requests already waiting for pool admission.
+pub(crate) fn background_ready(st: &AppState) -> bool {
+    st.phase() == Phase::Ready && st.catalog.pool().is_none_or(|p| p.waiting() == 0)
+}
+
+pub(crate) fn supervise(
+    st: Arc<AppState>,
+    name: &str,
+    tick: impl Fn(&Arc<AppState>) + Send + 'static,
+) -> std::io::Result<()> {
+    let Some(permit) = st.workers.enter() else {
+        return Ok(());
+    };
+    let weak = Arc::downgrade(&st);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            loop {
+                let mut counts = permit.0.counts.lock();
+                if !counts.closed {
+                    permit
+                        .0
+                        .changed
+                        .wait_for(&mut counts, Duration::from_secs(1));
+                }
+                if counts.closed {
+                    break;
+                }
+                drop(counts);
+                let Some(st) = weak.upgrade() else { break };
+                if background_ready(&st) && st.task_queue.has_free_slot() {
+                    tick(&st);
+                }
+            }
+            drop(permit);
+        })?;
+    Ok(())
+}
+
+/// A cloneable control for the owner of the HTTP listener.
+#[derive(Clone)]
+pub struct Control {
+    st: std::sync::Weak<AppState>,
+    stop: startup::StopFlag,
+    reload: Arc<tokio::sync::Notify>,
+}
+
+impl Control {
+    pub fn readiness(&self) -> (&'static str, bool) {
+        self.st
+            .upgrade()
+            .map_or(("draining", false), |st| crate::obs::server_status(&st))
+    }
+    pub fn drain(&self) {
+        if let Some(st) = self.st.upgrade() {
+            startup::begin_shutdown(&st, &self.stop);
+        }
+    }
+    /// Several signals before the next reload count as one.
+    pub fn reload(&self) {
+        self.reload.notify_one();
+    }
+    pub async fn reload_requested(&self) {
+        self.reload.notified().await;
+    }
+}
+
+pub struct Managed {
+    st: Arc<AppState>,
+    control: Control,
+    opening: Option<startup::Startup>,
+}
+
+impl Managed {
+    /// Call after binding, with the state and names returned by build_deferred.
+    pub fn start(
+        st: Arc<AppState>,
+        pending: Vec<String>,
+        options: startup::Options,
+        then: impl FnOnce(&Arc<AppState>, &startup::StopFlag) -> anyhow::Result<()> + Send + 'static,
+        fatal: impl FnOnce(anyhow::Error) + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            options.threads > 0,
+            "startup needs at least one opening thread"
+        );
+        anyhow::ensure!(
+            !(options.require_all && st.ready_ignore_failed),
+            "conflicting dataset readiness policies"
+        );
+        {
+            let mut counts = st.workers.counts.lock();
+            anyhow::ensure!(
+                !counts.started && !counts.closed && st.phase() == Phase::Starting,
+                "server already started or draining"
+            );
+            counts.started = true;
+        }
+        let failed = st.clone();
+        let opening = startup::try_spawn(st.clone(), pending, options, then, move |e| {
+            failed.set_phase(Phase::Draining);
+            failed.stop_tasks();
+            fatal(e);
+        })
+        .inspect_err(|_| st.workers.counts.lock().started = false)?;
+        let control = Control {
+            st: Arc::downgrade(&st),
+            stop: opening.stop_flag(),
+            reload: Default::default(),
+        };
+        let managed = Self {
+            st: st.clone(),
+            control,
+            opening: Some(opening),
+        };
+        if !st.read_only {
+            crate::compaction::spawn(st.clone());
+            #[cfg(feature = "reasoning")]
+            crate::reasoning::spawn_auto_reason(st.clone());
+            crate::vector::spawn_embedders(st);
+        }
+        Ok(managed)
+    }
+
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    pub fn shutdown(mut self, deadline: Instant) -> anyhow::Result<()> {
+        self.control.drain();
+        self.st.workers.join(deadline)?;
+        if let Some(opening) = self.opening.take() {
+            opening.stop_and_join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        if self.opening.is_some() {
+            self.control.drain();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn repeated_start_drains_pending_work_and_releases_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        for _ in 0..2 {
+            let (st, pending) =
+                AppState::deferred(dir.path(), Default::default(), wait, None).unwrap();
+            let st = Arc::new(st);
+            let managed = Managed::start(
+                st.clone(),
+                pending,
+                Default::default(),
+                |_, _| Ok(()),
+                |e| panic!("{e}"),
+            )
+            .unwrap();
+            let control = managed.control();
+            assert!(
+                Managed::start(
+                    st.clone(),
+                    vec![],
+                    Default::default(),
+                    |_, _| Ok(()),
+                    |_| {}
+                )
+                .is_err()
+            );
+            control.reload();
+            control.reload();
+            control.reload_requested().await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), control.reload_requested())
+                    .await
+                    .is_err()
+            );
+            st.task_queue.set_max(1);
+            let (tx, rx) = mpsc::channel();
+            let first =
+                st.start_task_opts(st.next_task_id(), "running", "", None, true, move |h| {
+                    tx.send(()).unwrap();
+                    while !h.is_cancelled() {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Err(sparkles::Error::Cancelled.into())
+                });
+            rx.recv_timeout(wait).unwrap();
+            let held = st.clone();
+            let queued = st.start_task("queued", "", move |_| {
+                drop(held);
+                panic!("queued task ran")
+            });
+            control.drain();
+            assert_eq!(control.readiness(), ("draining", false));
+            managed.shutdown(Instant::now() + wait).unwrap();
+            for task in [first, queued] {
+                assert_eq!(
+                    st.tasks
+                        .lock()
+                        .iter()
+                        .find(|t| t.id == task.id)
+                        .unwrap()
+                        .state,
+                    crate::state::task_state::CANCELLED
+                );
+            }
+            assert_eq!(Arc::strong_count(&st), 1);
+            assert!(AppState::deferred(dir.path(), Default::default(), wait, None).is_err());
+            drop(st);
+            assert_eq!(control.readiness(), ("draining", false));
+        }
+    }
+
+    #[test]
+    fn queued_foreground_request_suppresses_background_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = AppState::deferred(
+            dir.path(),
+            Default::default(),
+            Duration::from_secs(1),
+            Some(4096),
+        )
+        .unwrap();
+        st.set_phase(Phase::Ready);
+        let pool = st.catalog.pool().unwrap();
+        let _busy = pool.try_grant(4096).unwrap();
+        let request = pool.enter(4096, None);
+        assert!(!background_ready(&st));
+        drop(request);
+        assert!(background_ready(&st));
+    }
+
+    #[test]
+    fn failed_start_never_becomes_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        let (st, pending) = AppState::deferred(dir.path(), Default::default(), wait, None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let managed = Managed::start(
+            Arc::new(st),
+            pending,
+            Default::default(),
+            |_, _| anyhow::bail!("failed attach"),
+            move |e| tx.send(e).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap().to_string(), "failed attach");
+        assert_eq!(managed.control().readiness(), ("draining", false));
+        managed.shutdown(Instant::now() + wait).unwrap();
+    }
+}

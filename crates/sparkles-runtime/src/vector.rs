@@ -356,21 +356,12 @@ pub fn ensure_worker(st: &Arc<crate::state::AppState>, ds: &Arc<crate::state::Da
 /// Every second, start the embedding workers that datasets need: those opened, restored
 /// or configured since.
 pub fn spawn_embedders(st: Arc<crate::state::AppState>) {
-    let spawned = std::thread::Builder::new()
-        .name("embed-supervisor".into())
-        .spawn(move || {
-            loop {
-                let all: Vec<Arc<crate::state::Dataset>> =
-                    st.datasets().values().cloned().collect();
-                for ds in &all {
-                    ensure_worker(&st, ds);
-                }
-                drop(all);
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-        });
-    if let Err(e) = spawned {
-        tracing::error!(target: "sparkles::vector", "cannot start the embedding supervisor: {e}");
+    if let Err(e) = crate::lifecycle::supervise(st, "embed-supervisor", |st| {
+        for ds in st.datasets().values() {
+            ensure_worker(st, ds);
+        }
+    }) {
+        tracing::error!("cannot start embed-supervisor: {e}");
     }
 }
 

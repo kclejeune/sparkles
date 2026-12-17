@@ -697,15 +697,11 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
 /// Run [`auto_reason_tick`] once per second in a background thread.
 #[cfg(feature = "reasoning")]
 pub fn spawn_auto_reason(st: Arc<AppState>) {
-    std::thread::Builder::new()
-        .name("auto-reason".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                auto_reason_tick(&st, Instant::now());
-            }
-        })
-        .expect("spawning the auto-reason thread");
+    if let Err(e) =
+        crate::lifecycle::supervise(st, "auto-reason", |st| auto_reason_tick(st, Instant::now()))
+    {
+        tracing::error!("cannot start auto-reason: {e}");
+    }
 }
 
 // ------------------------------------------------------------ diagnostics ------

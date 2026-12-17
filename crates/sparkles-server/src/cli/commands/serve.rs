@@ -15,7 +15,7 @@ use crate::{
     THREAD_STACK, alloc, assistant, auth, compaction, compress, config_watch, cpus, exposure,
     fuseki_config, geo, git_sync, governance, http, jobs, model_store, models, notify, obs, otel,
     outbound, prewarm, ratelimit, rdfs, reasoning, replication, resources, server_memory, settings,
-    shutdown, startup, state, ui, vector, warm, watches,
+    shutdown, startup, state, ui, warm, watches,
 };
 #[cfg(feature = "mcp")]
 use crate::{graphrag, ingest, mcp};
@@ -1484,20 +1484,6 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     let st = Arc::new(st);
     providers.attach(&st);
     otel::register_metrics(&st);
-    #[cfg(feature = "reasoning")]
-    if st.read_only {
-        if st.auto_reason.is_some() {
-            tracing::warn!(target: "sparkles", "--auto-reason has no effect on a read-only server");
-        }
-    } else {
-        // the loop also serves datasets that enable automatic runs themselves
-        reasoning::spawn_auto_reason(st.clone());
-    }
-    if !st.read_only {
-        compaction::spawn(st.clone());
-        // the embedding workers of datasets whose vector indexes compute vectors
-        vector::spawn_embedders(st.clone());
-    }
     // Before the listener accepts a request: the datasets of --mem, --loc and
     // --fuseki-config, which startup attaches after the registered ones open, and
     // the datasets that startup configures answer as opening until startup has
@@ -1659,7 +1645,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     let fatal: Arc<parking_lot::Mutex<Option<anyhow::Error>>> = Default::default();
     let fatal_notify = Arc::new(tokio::sync::Notify::new());
     let fatal_after = fatal.clone();
-    let startup_slot: Arc<parking_lot::Mutex<Option<startup::Startup>>> = Default::default();
+    let startup_slot: Arc<parking_lot::Mutex<Option<sparkles_runtime::lifecycle::Managed>>> =
+        Default::default();
     let startup_after = startup_slot.clone();
     let prewarm_slot: Arc<parking_lot::Mutex<Option<prewarm::Worker>>> = Default::default();
     let prewarm_after = prewarm_slot.clone();
@@ -1801,16 +1788,23 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         // the listener is bound: open the datasets, then finish startup and
         // become ready (spec C01 §4.1)
         let notify = fatal_notify.clone();
-        let opening = startup::spawn(st.clone(), pending, open_options, after_open, move |e| {
-            tracing::error!(target: "sparkles", "startup failed, stopping: {e:#}");
-            *fatal.lock() = Some(e);
-            notify.notify_one();
-        });
-        let stop_opening = opening.stop_flag();
+        let opening = sparkles_runtime::lifecycle::Managed::start(
+            st.clone(),
+            pending,
+            open_options,
+            after_open,
+            move |e| {
+                tracing::error!(target: "sparkles", "startup failed, stopping: {e:#}");
+                *fatal.lock() = Some(e);
+                notify.notify_one();
+            },
+        )?;
+        let control = opening.control();
         if prewarm {
             *prewarm_slot.lock() = prewarm::start(st.clone(), prewarm_interval);
         }
         *startup_slot.lock() = Some(opening);
+        #[cfg(feature = "mcp")]
         let st2 = st.clone();
         let app = http::router(st.clone());
         let (draining_tx, draining) = tokio::sync::oneshot::channel();
@@ -1820,7 +1814,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
                 _ = fatal_notify.notified() => {}
             }
             // before the requests drain: startup opens no more datasets
-            startup::begin_shutdown(&st2, &stop_opening);
+            control.drain();
             // open MCP streams would hold the shutdown up
             #[cfg(feature = "mcp")]
             if let Some(m) = mcp::http::conf(&st2) {
@@ -1901,7 +1895,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // a shutdown while datasets open waits for those opening now, and leaves
     // the rest registered for the next start
     if let Some(s) = startup_after.lock().take() {
-        s.stop_and_join();
+        s.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)?;
     }
     auth::flush(&st_after);
     if prewarm {

@@ -302,15 +302,9 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
 
 /// Run [`tick`] once per second in a background thread.
 pub fn spawn(st: Arc<AppState>) {
-    std::thread::Builder::new()
-        .name("auto-compact".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                tick(&st, Instant::now());
-            }
-        })
-        .expect("spawning the auto-compact thread");
+    if let Err(e) = crate::lifecycle::supervise(st, "auto-compact", |st| tick(st, Instant::now())) {
+        tracing::error!("cannot start auto-compact: {e}");
+    }
 }
 
 /// Start a compaction task of `ds`: automatic with the trigger that made it due, manual

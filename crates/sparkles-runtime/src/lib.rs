@@ -29,6 +29,7 @@ pub mod graphql;
 pub mod graphrag;
 pub mod http;
 pub mod jobs;
+pub mod lifecycle;
 pub mod linked_data;
 pub mod model_store;
 pub mod models;

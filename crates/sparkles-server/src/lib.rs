@@ -42,7 +42,7 @@ use sparkles_runtime::{
     THREAD_STACK, alloc, assistant, audit, auth, clone, compaction, compress, config_watch, cpus,
     exposure, fuseki_config, geo, git_sync, governance, jobs, model_store, models, notify, obs,
     otel, outbound, parse_duration_ms, prewarm, ratelimit, rdfs, reasoning, resources,
-    server_memory, settings, shutdown, startup, state, vector, watches, write_validation,
+    server_memory, settings, shutdown, startup, state, watches, write_validation,
 };
 
 mod http {

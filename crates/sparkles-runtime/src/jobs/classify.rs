@@ -738,9 +738,14 @@ pub fn spawn(st: &Arc<AppState>) {
             if !ready(&st) {
                 continue;
             }
+            let Some(permit) = st.workers.enter() else {
+                break;
+            };
             let (auto_st, auto) = (st.clone(), pending.clone());
             if let Err(error) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 auto_tick(&auto_st, &mut auto.lock(), Instant::now());
+                drop(auto_st);
             })
             .await
             {
@@ -750,8 +755,12 @@ pub fn spawn(st: &Arc<AppState>) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as i64);
             let busy: Vec<String> = active.values().map(|(n, _)| n.clone()).collect();
+            let Some(permit) = st.workers.enter() else {
+                break;
+            };
             let scan = st.clone();
             let eligible = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 scan.datasets()
                     .into_iter()
                     .filter(|(name, ds)| !busy.contains(name) && waiting(ds, now_ms))
@@ -760,11 +769,21 @@ pub fn spawn(st: &Arc<AppState>) {
             .await
             .unwrap_or_default();
             for (name, ds) in eligible {
+                if tasks.len() >= DISPATCH_CONCURRENCY || !ready(&st) {
+                    break;
+                }
+                let Some(permit) = st.workers.enter() else {
+                    break;
+                };
                 let st2 = st.clone();
                 // the shutdown sets it as the drain starts, before this loop's next tick
                 let stop = st.builtin_stops.register();
                 let stop2 = stop.clone();
-                let task = tasks.spawn_blocking(move || run_once(&st2, &ds, &stop2));
+                let task = tasks.spawn_blocking(move || {
+                    let _permit = permit;
+                    run_once(&st2, &ds, &stop2);
+                    drop((ds, st2));
+                });
                 active.insert(task.id(), (name, stop));
             }
         }

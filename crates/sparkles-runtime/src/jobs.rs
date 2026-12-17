@@ -389,6 +389,9 @@ async fn claim(
         let Some(definitions) = generic_claim_definitions(&jobs, &r.definitions)? else {
             return Ok(None);
         };
+        if st.phase() == crate::obs::Phase::Draining {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
+        }
         Ok(jobs.claim(&definitions, &c)?)
     })
     .await?;
@@ -934,7 +937,7 @@ fn ticker() -> tokio::time::Interval {
 }
 
 fn ready(st: &AppState) -> bool {
-    st.phase() == crate::obs::Phase::Ready
+    crate::lifecycle::background_ready(st)
 }
 
 fn tick_schedules(st: &AppState) {
@@ -993,7 +996,13 @@ pub fn spawn(st: &Arc<AppState>) {
                 break;
             }
             if ready(&st)
-                && let Err(error) = tokio::task::spawn_blocking(move || tick_schedules(&st)).await
+                && let Some(permit) = st.workers.enter()
+                && let Err(error) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    tick_schedules(&st);
+                    drop(st);
+                })
+                .await
             {
                 tracing::warn!(target: "sparkles::jobs", %error, "recurring jobs task failed");
             }
@@ -1042,7 +1051,14 @@ pub fn spawn(st: &Arc<AppState>) {
                     cursor.clone_from(name);
                     let (st, name) = (st.clone(), name.clone());
                     let active_name = name.clone();
-                    let task = tasks.spawn_blocking(move || dispatch_batch(&st, &name, &jobs));
+                    let Some(permit) = st.workers.enter() else {
+                        break;
+                    };
+                    let task = tasks.spawn_blocking(move || {
+                        let _permit = permit;
+                        dispatch_batch(&st, &name, &jobs);
+                        drop((jobs, st));
+                    });
                     names.insert(task.id(), active_name);
                 }
             }

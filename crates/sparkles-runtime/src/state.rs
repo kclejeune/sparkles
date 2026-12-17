@@ -560,6 +560,7 @@ pub struct AppState {
     pub metrics: crate::obs::Metrics,
     /// rate and concurrency limits (`None`: no limits, the default)
     pub rate_limit: Option<Arc<crate::ratelimit::RateLimiter>>,
+    pub(crate) workers: Arc<crate::lifecycle::Workers>,
     phase: AtomicU8,
     /// whether a server with a dataset that failed to open still reports ready
     /// (`serve --ready-ignore-failed`; spec C01 §4.1)
@@ -1368,6 +1369,7 @@ impl AppState {
             access_log: true,
             metrics: crate::obs::Metrics::new(true, 100),
             rate_limit: None,
+            workers: Default::default(),
             phase: AtomicU8::new(crate::obs::Phase::Starting as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(data_dir),
@@ -1459,6 +1461,7 @@ impl AppState {
             limits: Limits::default(),
             access_log: false,
             metrics: crate::obs::Metrics::new(false, 100),
+            workers: Default::default(),
             phase: AtomicU8::new(crate::obs::Phase::Ready as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(std::path::Path::new("")),
@@ -2507,9 +2510,23 @@ impl AppState {
             task.cancellable,
         );
         let (kind, dataset) = (kind.as_str(), dataset.as_str());
+        let mut q = self.task_queue.inner.lock();
+        let counted = !kind.starts_with("backup-");
+        let permit = self
+            .workers
+            .enter()
+            .filter(|_| !counted || q.queued.len() < MAX_QUEUED_TASKS);
+        let Some(permit) = permit else {
+            drop(q);
+            task.cancellable = false;
+            task.state = task_state::CANCELLED.into();
+            task.finished_at = Some(now());
+            task.message = Some("task admission closed".into());
+            self.push_task(task.clone());
+            return task;
+        };
         let cancel = task.cancel.clone();
         // backup tasks wait for their own slots (`--backup-max-tasks`)
-        let counted = !kind.starts_with("backup-");
         let state = self.clone();
         let span = crate::otel::task_span(kind, &id, dataset);
         let run = {
@@ -2555,6 +2572,7 @@ impl AppState {
                     }
                     drop(state);
                     finish(&tasks, &id, r);
+                    drop(permit);
                     #[cfg(any(test, feature = "failpoints"))]
                     tests::task_retirement_hook(&kind);
                 });
@@ -2562,12 +2580,12 @@ impl AppState {
         };
         if !counted {
             self.push_task(task.clone());
+            drop(q);
             run(false);
             return task;
         }
         // decided and listed under the queue's lock, so the task is listed before a
         // finishing task can start it
-        let mut q = self.task_queue.inner.lock();
         let slot = q.running < self.task_queue.max();
         let kind_slot = self.task_queue.kind_free(&q, kind);
         if slot && kind_slot {
@@ -2611,9 +2629,32 @@ impl AppState {
         }
     }
 
+    pub(crate) fn stop_tasks(&self) {
+        let pending = {
+            let mut q = self.task_queue.inner.lock();
+            self.workers.stop();
+            for t in self
+                .tasks
+                .lock()
+                .iter()
+                .filter(|t| t.active() && t.cancellable)
+            {
+                t.cancel.store(true, Ordering::Relaxed);
+            }
+            std::mem::take(&mut q.queued)
+        };
+        for (id, _, work) in pending {
+            drop(work);
+            finish(&self.tasks, &id, Err(sparkles::Error::Cancelled.into()));
+        }
+    }
+
     /// Whether another task may be queued: `Err` with the message for a `503` once
     /// [`MAX_QUEUED_TASKS`] wait.
     pub fn task_room(&self) -> std::result::Result<(), String> {
+        if self.phase() == crate::obs::Phase::Draining {
+            return Err("server draining".into());
+        }
         let n = self.task_queue.inner.lock().queued.len();
         if n >= MAX_QUEUED_TASKS {
             return Err(format!(
