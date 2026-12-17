@@ -893,13 +893,225 @@ fn pack(
     // Keys, old-node lookup, vocabulary ids, raw and parsed headers,
     // and a temporary parallel parse result for each position.
     let _batch = retained.reserve((batch_rows as u64).checked_mul(192).ok_or_else(overflow)?)?;
-    let mut keys = Vec::with_capacity(batch_rows);
+    // Both passes use identical decoding, carry and rejection rules on
+    // the pinned base. The first retains no decoded rows across batches.
+    type Append<'a> = dyn FnMut([u64; 3], &[f32], f32) -> Result<()> + 'a;
+    let scan = |counting: bool, append: &mut Append<'_>| -> Result<(u64, u64)> {
+        let mut keys = Vec::with_capacity(batch_rows);
+        /// What a literal is to the packing.
+        enum Lit {
+            Vector(Vec<f32>),
+            /// a vector of another dimension than the configured one
+            Wrong,
+            /// of the vector datatype, but not a valid vector
+            Malformed,
+        }
+        let (mut malformed_rows, mut wrong_dim) = (0u64, 0u64);
+        let mut malformed_lits: rustc_hash::FxHashSet<u64> = Default::default();
+        let mut malformed_credit = None;
+        let mut done = 0;
+        let mut flush = |batch: &[[u64; 3]]| -> Result<()> {
+            check()?;
+            // the previous index's node of each row, if it has one
+            let olds: Vec<Option<u32>> = batch
+                .iter()
+                .map(|k| known.and_then(|o| o.find(k[0], k[1])))
+                .collect();
+            let mut objs: Vec<u64> = batch
+                .iter()
+                .zip(&olds)
+                .filter(|(_, old)| old.is_none())
+                .map(|(k, _)| k[1])
+                .filter(|&o| Id(o).tag() == Tag::Vocab)
+                .collect();
+            objs.sort_unstable();
+            objs.dedup();
+            let payloads: Vec<u64> = objs.iter().map(|&o| Id(o).payload()).collect();
+            let mut raw = Vec::with_capacity(objs.len());
+            let mut parsed = Vec::with_capacity(objs.len());
+            let mut decode = None;
+            let mut payload = None;
+            let mut payload_bytes = 0u64;
+            // A wrong dimension or a very long lexical form can defeat the
+            // expected row width. Flush raw literals in byte-limited groups,
+            // retaining only the valid decoded vectors for the PSO merge.
+            let mut parse_group = |group: &mut Vec<(u64, Vec<u8>)>| -> Result<u64> {
+                check()?;
+                let decoded: Vec<_> = group
+                    .par_iter()
+                    .map(|(pl, key)| {
+                        let lit = match from_key(key) {
+                            None => Lit::Malformed,
+                            Some(v) if only.is_some_and(|d| v.len() != d) => Lit::Wrong,
+                            Some(v) => Lit::Vector(v),
+                        };
+                        (Id::vocab(*pl).0, lit)
+                    })
+                    .collect();
+                group.clear();
+                let mut held = 0u64;
+                for row in decoded {
+                    if let Lit::Vector(v) = &row.1 {
+                        held = held
+                            .checked_add((v.capacity() * size_of::<f32>()) as u64)
+                            .ok_or_else(overflow)?;
+                    }
+                    parsed.push(row);
+                }
+                Ok(held)
+            };
+            let mut group_bytes = 0u64;
+            snap.generation.vocab.get_sorted_checked(
+                &payloads,
+                |bytes| retained.resize(&mut decode, bytes as u64),
+                |pl, key| -> Result<()> {
+                    check()?;
+                    if super::is_vector_key(key) {
+                        // Both literal formats reject lexical forms over 1 MiB.
+                        let key = if key.len() > (1 << 20) + 64 {
+                            &[][..]
+                        } else {
+                            key
+                        };
+                        // Include the lexical copy, parse growth and base64 scratch.
+                        let extra = (key.len() as u64).checked_mul(8).ok_or_else(overflow)?;
+                        group_bytes = group_bytes.checked_add(extra).ok_or_else(overflow)?;
+                        retained.resize(
+                            &mut payload,
+                            payload_bytes
+                                .checked_add(group_bytes)
+                                .ok_or_else(overflow)?,
+                        )?;
+                        raw.push((pl, key.to_vec()));
+                        if group_bytes >= 16 << 20 {
+                            payload_bytes = payload_bytes
+                                .checked_add(parse_group(&mut raw)?)
+                                .ok_or_else(overflow)?;
+                            group_bytes = 0;
+                            retained.resize(&mut payload, payload_bytes)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            drop(decode);
+            if !raw.is_empty() {
+                payload_bytes = payload_bytes
+                    .checked_add(parse_group(&mut raw)?)
+                    .ok_or_else(overflow)?;
+                retained.resize(&mut payload, payload_bytes)?;
+            }
+            drop(raw);
+            for (i, (k, old)) in batch.iter().zip(&olds).enumerate() {
+                if i % 256 == 0 {
+                    check()?;
+                }
+                if let (Some(o), Some(x)) = (known, old) {
+                    let (v, n) = o.vector(*x);
+                    append(*k, v, n)?;
+                    continue;
+                }
+                match parsed
+                    .binary_search_by_key(&k[1], |(id, _)| *id)
+                    .ok()
+                    .map(|i| &parsed[i].1)
+                {
+                    Some(Lit::Vector(v)) => {
+                        append(*k, v, if counting { 0.0 } else { norm(v) })?;
+                    }
+                    Some(Lit::Wrong) => wrong_dim += 1,
+                    Some(Lit::Malformed) => {
+                        malformed_rows += 1;
+                        if only.is_none() && !malformed_lits.contains(&k[1]) {
+                            use sparkles_budget::sizes::{table_bytes_for, table_grown};
+                            let cap = malformed_lits.capacity();
+                            let next = table_grown(cap, malformed_lits.len(), 1);
+                            if next != cap {
+                                retained.resize(
+                                    &mut malformed_credit,
+                                    table_bytes_for::<u64>(cap)
+                                        .checked_add(table_bytes_for::<u64>(next))
+                                        .ok_or_else(overflow)?
+                                        as u64,
+                                )?;
+                                malformed_lits.reserve(1);
+                                retained.resize(
+                                    &mut malformed_credit,
+                                    table_bytes_for::<u64>(next) as u64,
+                                )?;
+                            }
+                            malformed_lits.insert(k[1]);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            done += batch.len();
+            let fraction = done as f32 / total.max(1) as f32;
+            progress(if only.is_none() {
+                fraction
+            } else if counting {
+                fraction * 0.5
+            } else {
+                0.5 + fraction * 0.5
+            });
+            Ok(())
+        };
+        base.for_each_range(&snap.cache, &[p], |block, start, end| {
+            for i in start..end {
+                if i % 1024 == 0 {
+                    check()?;
+                }
+                let [_, s, o, g] = block.key(i);
+                keys.push([s, o, g]);
+                if keys.len() == batch_rows {
+                    flush(&keys)?;
+                    keys.clear();
+                }
+            }
+            Ok(())
+        })?;
+        if !keys.is_empty() {
+            flush(&keys)?;
+        }
+        let malformed_lits = malformed_lits.len() as u64;
+        Ok((
+            if only.is_some() {
+                malformed_rows
+            } else {
+                malformed_lits
+            },
+            wrong_dim,
+        ))
+    };
+    let matching = if let Some(dim) = only {
+        let mut count = 0usize;
+        scan(true, &mut |_, _, _| {
+            count = count.checked_add(1).ok_or_else(overflow)?;
+            Ok(())
+        })?;
+        let bytes = (dim as u64)
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(28))
+            .and_then(|n| n.checked_mul(count as u64))
+            .ok_or_else(overflow)?;
+        if bytes > budget {
+            return Err(Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Memory,
+                limit: budget,
+                requested: bytes,
+            }));
+        }
+        Some(count)
+    } else {
+        None
+    };
     let mut need = 0u64;
     let mut mandatory = 0u64;
     let mut lease = retained.reserve(0)?;
     let mut by_dim: FxHashMap<usize, Packing> = FxHashMap::default();
-    // A wrong-dimension row must never cause a full dimension's worth of
-    // allocation. Grow only on valid vectors and charge old and new arrays.
+    // Configured builds know the exact number of accepted rows. Implicit
+    // multi-dimension packing grows each partition as it discovers it.
     let mut append = |k: [u64; 3], v: &[f32], norm: f32| -> Result<()> {
         let dim = v.len();
         mandatory = mandatory
@@ -915,7 +1127,7 @@ fn pack(
         let (ids, norms, data) = by_dim.entry(dim).or_default();
         if ids.len() == ids.capacity() {
             let old = ids.capacity();
-            let next = old.saturating_mul(2).max(4).min(total);
+            let next = matching.unwrap_or_else(|| old.saturating_mul(2).max(4).min(total));
             let row = (dim as u64)
                 .checked_mul(4)
                 .and_then(|n| n.checked_add(36))
@@ -939,175 +1151,7 @@ fn pack(
         data.extend_from_slice(v);
         Ok(())
     };
-    /// What a literal is to the packing.
-    enum Lit {
-        Vector(Vec<f32>),
-        /// a vector of another dimension than the configured one
-        Wrong,
-        /// of the vector datatype, but not a valid vector
-        Malformed,
-    }
-    let (mut malformed_rows, mut wrong_dim) = (0u64, 0u64);
-    let mut malformed_lits: rustc_hash::FxHashSet<u64> = Default::default();
-    let mut malformed_credit = None;
-    let mut done = 0;
-    let mut flush = |batch: &[[u64; 3]]| -> Result<()> {
-        check()?;
-        // the previous index's node of each row, if it has one
-        let olds: Vec<Option<u32>> = batch
-            .iter()
-            .map(|k| known.and_then(|o| o.find(k[0], k[1])))
-            .collect();
-        let mut objs: Vec<u64> = batch
-            .iter()
-            .zip(&olds)
-            .filter(|(_, old)| old.is_none())
-            .map(|(k, _)| k[1])
-            .filter(|&o| Id(o).tag() == Tag::Vocab)
-            .collect();
-        objs.sort_unstable();
-        objs.dedup();
-        let payloads: Vec<u64> = objs.iter().map(|&o| Id(o).payload()).collect();
-        let mut raw = Vec::with_capacity(objs.len());
-        let mut parsed = Vec::with_capacity(objs.len());
-        let mut decode = None;
-        let mut payload = None;
-        let mut payload_bytes = 0u64;
-        // A wrong dimension or a very long lexical form can defeat the
-        // expected row width. Flush raw literals in byte-limited groups,
-        // retaining only the valid decoded vectors for the PSO merge.
-        let mut parse_group = |group: &mut Vec<(u64, Vec<u8>)>| -> Result<u64> {
-            check()?;
-            let decoded: Vec<_> = group
-                .par_iter()
-                .map(|(pl, key)| {
-                    let lit = match from_key(key) {
-                        None => Lit::Malformed,
-                        Some(v) if only.is_some_and(|d| v.len() != d) => Lit::Wrong,
-                        Some(v) => Lit::Vector(v),
-                    };
-                    (Id::vocab(*pl).0, lit)
-                })
-                .collect();
-            group.clear();
-            let mut held = 0u64;
-            for row in decoded {
-                if let Lit::Vector(v) = &row.1 {
-                    held = held
-                        .checked_add((v.capacity() * size_of::<f32>()) as u64)
-                        .ok_or_else(overflow)?;
-                }
-                parsed.push(row);
-            }
-            Ok(held)
-        };
-        let mut group_bytes = 0u64;
-        snap.generation.vocab.get_sorted_checked(
-            &payloads,
-            |bytes| retained.resize(&mut decode, bytes as u64),
-            |pl, key| -> Result<()> {
-                check()?;
-                if super::is_vector_key(key) {
-                    // Both literal formats reject lexical forms over 1 MiB.
-                    let key = if key.len() > (1 << 20) + 64 {
-                        &[][..]
-                    } else {
-                        key
-                    };
-                    // Include the lexical copy, parse growth and base64 scratch.
-                    let extra = (key.len() as u64).checked_mul(8).ok_or_else(overflow)?;
-                    group_bytes = group_bytes.checked_add(extra).ok_or_else(overflow)?;
-                    retained.resize(
-                        &mut payload,
-                        payload_bytes
-                            .checked_add(group_bytes)
-                            .ok_or_else(overflow)?,
-                    )?;
-                    raw.push((pl, key.to_vec()));
-                    if group_bytes >= 16 << 20 {
-                        payload_bytes = payload_bytes
-                            .checked_add(parse_group(&mut raw)?)
-                            .ok_or_else(overflow)?;
-                        group_bytes = 0;
-                        retained.resize(&mut payload, payload_bytes)?;
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        drop(decode);
-        if !raw.is_empty() {
-            payload_bytes = payload_bytes
-                .checked_add(parse_group(&mut raw)?)
-                .ok_or_else(overflow)?;
-            retained.resize(&mut payload, payload_bytes)?;
-        }
-        drop(raw);
-        for (i, (k, old)) in batch.iter().zip(&olds).enumerate() {
-            if i % 256 == 0 {
-                check()?;
-            }
-            if let (Some(o), Some(x)) = (known, old) {
-                let (v, n) = o.vector(*x);
-                append(*k, v, n)?;
-                continue;
-            }
-            match parsed
-                .binary_search_by_key(&k[1], |(id, _)| *id)
-                .ok()
-                .map(|i| &parsed[i].1)
-            {
-                Some(Lit::Vector(v)) => {
-                    append(*k, v, norm(v))?;
-                }
-                Some(Lit::Wrong) => wrong_dim += 1,
-                Some(Lit::Malformed) => {
-                    malformed_rows += 1;
-                    if only.is_none() && !malformed_lits.contains(&k[1]) {
-                        use sparkles_budget::sizes::{table_bytes_for, table_grown};
-                        let cap = malformed_lits.capacity();
-                        let next = table_grown(cap, malformed_lits.len(), 1);
-                        if next != cap {
-                            retained.resize(
-                                &mut malformed_credit,
-                                table_bytes_for::<u64>(cap)
-                                    .checked_add(table_bytes_for::<u64>(next))
-                                    .ok_or_else(overflow)? as u64,
-                            )?;
-                            malformed_lits.reserve(1);
-                            retained.resize(
-                                &mut malformed_credit,
-                                table_bytes_for::<u64>(next) as u64,
-                            )?;
-                        }
-                        malformed_lits.insert(k[1]);
-                    }
-                }
-                None => {}
-            }
-        }
-        done += batch.len();
-        progress(done as f32 / total.max(1) as f32);
-        Ok(())
-    };
-    base.for_each_range(&snap.cache, &[p], |block, start, end| {
-        for i in start..end {
-            if i % 1024 == 0 {
-                check()?;
-            }
-            let [_, s, o, g] = block.key(i);
-            keys.push([s, o, g]);
-            if keys.len() == batch_rows {
-                flush(&keys)?;
-                keys.clear();
-            }
-        }
-        Ok(())
-    })?;
-    if !keys.is_empty() {
-        flush(&keys)?;
-    }
-    let malformed_lits = malformed_lits.len() as u64;
+    let (malformed, wrong_dim) = scan(false, &mut append)?;
     Ok(Packed {
         lease,
         by_dim: by_dim
@@ -1142,11 +1186,7 @@ fn pack(
                 ))
             })
             .collect::<Result<_>>()?,
-        malformed: if only.is_some() {
-            malformed_rows
-        } else {
-            malformed_lits
-        },
+        malformed,
         wrong_dim,
     })
 }
@@ -1406,20 +1446,28 @@ pub(crate) struct Old<'a> {
     /// (new subject id, new object id, old node) of every old node whose terms the new
     /// generation has, sorted
     keys: Vec<(u64, u64, u32)>,
+    retained: crate::store::caches::Retained,
+    translation: Option<sparkles_budget::MemoryLease>,
 }
 
 impl<'a> Old<'a> {
-    /// Map the old nodes' terms to the ids of `new`'s generation (`None`: cancelled).
+    /// Map old node terms to the new generation under retained credit.
     fn new(
         c: &'a Carry,
         live: &'a super::live::LiveState,
         new: &Snapshot,
         cancel: &(dyn Fn() -> bool + Sync),
-    ) -> Option<Old<'a>> {
+    ) -> Result<Old<'a>> {
         use rayon::prelude::*;
-        let graph = c.old.graph.as_deref()?;
+        let graph = c.old.graph.as_deref().ok_or(Error::Cancelled)?;
         let f = graph.nodes;
-        let total = f + live.nodes();
+        let total = f
+            .checked_add(live.nodes())
+            .filter(|&n| n < u32::MAX as usize)
+            .ok_or_else(|| Error::invalid("too many carried HNSW nodes"))?;
+        let retained = new.cache.retained.clone();
+        let translation =
+            retained.reserve(crate::algo::memory::bytes::<(u64, u64, u32)>(total)?)?;
         let tr = |id: u64| -> Option<u64> {
             match Id(id).tag() {
                 Tag::Vocab | Tag::Delta => c
@@ -1430,11 +1478,16 @@ impl<'a> Old<'a> {
                 _ => Some(id),
             }
         };
-        let mut keys: Vec<(u64, u64, u32)> = (0..total as u32)
+        // Indexed collection writes a single admitted array. Filtering
+        // during parallel collection would allocate per-worker chunks.
+        let mut keys = Vec::with_capacity(total);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        (0..total as u32)
             .into_par_iter()
-            .filter_map(|x| {
-                if x.is_multiple_of(4096) && cancel() {
-                    return None;
+            .map(|x| {
+                if stopped.load(Ordering::Relaxed) || (x.is_multiple_of(4096) && cancel()) {
+                    stopped.store(true, Ordering::Relaxed);
+                    return (0, 0, NONE);
                 }
                 let (s, o) = if (x as usize) < f {
                     let [s, o, _] = c.old.segment.ids[c.old.node_rows[x as usize] as usize];
@@ -1442,14 +1495,17 @@ impl<'a> Old<'a> {
                 } else {
                     live.key(x)
                 };
-                Some((tr(s)?, tr(o)?, x))
+                tr(s).zip(tr(o)).map_or((0, 0, NONE), |(s, o)| (s, o, x))
             })
-            .collect();
-        if cancel() {
-            return None;
+            .collect_into_vec(&mut keys);
+        if stopped.load(Ordering::Relaxed) || cancel() {
+            return Err(Error::Cancelled);
         }
+        keys.retain(|k| k.2 != NONE);
         keys.par_sort_unstable();
-        Some(Old {
+        Ok(Old {
+            retained,
+            translation,
             built: &c.old,
             graph,
             live,
@@ -1495,6 +1551,7 @@ struct CarryMap {
     old_of_new: Vec<u32>,
     new_of_old: Vec<u32>,
     fresh: Vec<u32>,
+    _credit: Option<sparkles_budget::MemoryLease>,
 }
 
 /// A node with no counterpart in a [`CarryMap`].
@@ -1502,31 +1559,48 @@ const NONE: u32 = u32::MAX;
 
 /// Map the nodes of the new segment to `old`'s, or `None` when more than
 /// [`CARRY_MAX_CHANGE`] of the nodes differ and the graph is built again instead.
-fn carry_map(seg: &Segment, nodes: &[u32], old: &Old<'_>) -> Option<CarryMap> {
+fn carry_map(
+    seg: &Segment,
+    nodes: &[u32],
+    old: &Old<'_>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<CarryMap>> {
     let n = nodes.len();
+    let slots = n
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(old.nodes()))
+        .ok_or_else(|| Error::invalid("carry map size overflow"))?;
+    let credit = old
+        .retained
+        .reserve(crate::algo::memory::bytes::<u32>(slots)?)?;
+    let mut fresh = Vec::with_capacity(n);
+    let mut dropped = old.nodes();
     let mut old_of_new = vec![NONE; n];
     let mut new_of_old = vec![NONE; old.nodes()];
     for (j, &r) in nodes.iter().enumerate() {
+        if j.is_multiple_of(1024) && cancel() {
+            return Err(Error::Cancelled);
+        }
         let [s, o, _] = seg.ids[r as usize];
         if let Some(x) = old.find(s, o)
             && new_of_old[x as usize] == NONE
         {
             old_of_new[j] = x;
             new_of_old[x as usize] = j as u32;
+            dropped -= 1;
+        } else {
+            fresh.push(j as u32);
         }
     }
-    let fresh: Vec<u32> = (0..n as u32)
-        .filter(|&j| old_of_new[j as usize] == NONE)
-        .collect();
-    let dropped = new_of_old.iter().filter(|&&j| j == NONE).count();
     if n == 0 || (fresh.len() + dropped) as f64 > CARRY_MAX_CHANGE * n as f64 {
-        return None;
+        return Ok(None);
     }
-    Some(CarryMap {
+    Ok(Some(CarryMap {
         old_of_new,
         new_of_old,
         fresh,
-    })
+        _credit: credit,
+    }))
 }
 
 /// Whether the previous generation's delta at `c.snap` changed so many of `c.old`'s
@@ -1562,6 +1636,7 @@ fn carry_graph(
     old: &Old<'_>,
     map: CarryMap,
     ctl: &hnsw::Ctl<'_>,
+    workers: &hnsw::Workers,
 ) -> std::result::Result<Graph, ()> {
     use rayon::prelude::*;
     let n = nodes.len();
@@ -1569,6 +1644,7 @@ fn carry_graph(
         old_of_new,
         new_of_old,
         fresh,
+        _credit,
     } = map;
     let frozen_levels = old.graph.levels();
     let levels: Vec<u8> = (0..n)
@@ -1583,36 +1659,39 @@ fn carry_graph(
         live: old.live,
     };
     let map = |y: u32| Some(new_of_old[y as usize]).filter(|&m| m != NONE);
-    (0..n as u32).into_par_iter().for_each(|j| {
-        let x = old_of_new[j as usize];
-        if x == NONE {
-            return;
-        }
-        let mut links = Vec::new();
-        for l in 0..=levels[j as usize] as usize {
-            links.clear();
-            hnsw::Layers::links(&view, l, x, &mut links);
-            let mapped: Vec<u32> = links.iter().filter_map(|&y| map(y)).collect();
-            if mapped.len() == links.len() {
-                b.seed(l, j, &mapped);
-                continue;
+    (0..n as u32)
+        .into_par_iter()
+        .with_min_len(workers.min_len(n))
+        .for_each(|j| {
+            let x = old_of_new[j as usize];
+            if x == NONE {
+                return;
             }
-            // repair: the survivors and the lost neighbours' neighbours
-            let mut cand: rustc_hash::FxHashSet<u32> = mapped.iter().copied().collect();
-            let mut two = Vec::new();
-            for &y in links.iter().filter(|&&y| map(y).is_none()) {
-                two.clear();
-                hnsw::Layers::links(&view, l, y, &mut two);
-                cand.extend(two.iter().filter_map(|&z| map(z)).filter(|&m| m != j));
+            let mut links = Vec::new();
+            for l in 0..=levels[j as usize] as usize {
+                links.clear();
+                hnsw::Layers::links(&view, l, x, &mut links);
+                let mapped: Vec<u32> = links.iter().filter_map(|&y| map(y)).collect();
+                if mapped.len() == links.len() {
+                    b.seed(l, j, &mapped);
+                    continue;
+                }
+                // repair: the survivors and the lost neighbours' neighbours
+                let mut cand: rustc_hash::FxHashSet<u32> = mapped.iter().copied().collect();
+                let mut two = Vec::new();
+                for &y in links.iter().filter(|&&y| map(y).is_none()) {
+                    two.clear();
+                    hnsw::Layers::links(&view, l, y, &mut two);
+                    cand.extend(two.iter().filter_map(|&z| map(z)).filter(|&m| m != j));
+                }
+                let mut c: Vec<hnsw::Near> = cand
+                    .into_iter()
+                    .map(|m| hnsw::Near(space.dist(j, m), m))
+                    .collect();
+                c.sort_unstable();
+                b.seed(l, j, &hnsw::select(space, &c, params.cap(l)));
             }
-            let mut c: Vec<hnsw::Near> = cand
-                .into_iter()
-                .map(|m| hnsw::Near(space.dist(j, m), m))
-                .collect();
-            c.sort_unstable();
-            b.seed(l, j, &hnsw::select(space, &c, params.cap(l)));
-        }
-    });
+        });
     let entry = hnsw::Layers::entry(&view)
         .and_then(|(e, _)| map(e))
         .or_else(|| {
@@ -1623,7 +1702,7 @@ fn carry_graph(
     if let Some(e) = entry {
         b.set_entry(e);
     }
-    if !b.insert_all(&fresh, ctl) {
+    if !b.insert_all_with(&fresh, ctl, workers) {
         return Err(());
     }
     Ok(b.freeze())
@@ -1673,7 +1752,15 @@ pub(crate) fn build_index(
                         ctl.budget
                     )));
                 }
-                if !attach_quant(&mut b, used, ctl.budget, ctl.cancel) || cancelled() {
+                if let Err(e) =
+                    attach_quant(&mut b, used, ctl.budget, ctl.cancel, &snap.cache.retained)
+                {
+                    return Ok(match e {
+                        Error::Cancelled => Outcome::Cancelled,
+                        e => Outcome::OverBudget(e.to_string()),
+                    });
+                }
+                if cancelled() {
                     return Ok(Outcome::Cancelled);
                 }
                 let used_now = gv.used_bytes_without(name, pred);
@@ -1729,10 +1816,11 @@ pub(crate) fn build_index(
     {
         return Ok(Outcome::Cancelled);
     }
-    let old = match (carry, &old_live) {
+    let mut old = match (carry, &old_live) {
         (Some(c), Some(l)) => match Old::new(c, l, snap, ctl.cancel) {
-            Some(o) => Some(o),
-            None => return Ok(Outcome::Cancelled),
+            Ok(o) => Some(o),
+            Err(Error::Cancelled) => return Ok(Outcome::Cancelled),
+            Err(e) => return Ok(Outcome::OverBudget(e.to_string())),
         },
         _ => None,
     };
@@ -1835,8 +1923,28 @@ pub(crate) fn build_index(
         return Ok(Outcome::Cancelled);
     };
     let graph_rows = Arc::new(counts);
-    let mut built = Built {
+    // A partial publication can outlive a refused or cancelled graph
+    // build. Only its packed segment should keep credit after that exit.
+    struct PartialCredit {
+        lease: Arc<Mutex<Option<sparkles_budget::MemoryLease>>>,
+        bytes: Option<u64>,
+    }
+    impl Drop for PartialCredit {
+        fn drop(&mut self) {
+            if let Some(bytes) = self.bytes
+                && let Some(lease) = self.lease.lock().as_mut()
+            {
+                let excess = lease.bytes().saturating_sub(bytes);
+                lease.shrink(excess).expect("return unused build credit");
+            }
+        }
+    }
+    let mut credit = PartialCredit {
         lease: Arc::new(Mutex::new(lease)),
+        bytes: None,
+    };
+    let mut built = Built {
+        lease: credit.lease.clone(),
         build_id: next_build_id(),
         name: name.to_string(),
         config: cfg.clone(),
@@ -1855,10 +1963,8 @@ pub(crate) fn build_index(
         membership: Default::default(),
     };
     if let Some(h) = cfg.hnsw {
-        partial(Arc::new(Built {
-            node_rows: Arc::new(Slice::Owned(Vec::new())),
-            ..clone_meta(&built)
-        }));
+        credit.bytes = Some(built.bytes());
+        partial(Arc::new(clone_meta(&built)));
         let seg_space = SegSpace {
             seg: &segment,
             nodes: &nodes,
@@ -1868,15 +1974,22 @@ pub(crate) fn build_index(
         // a declined carry on a compaction's thread makes no copy; a carry this
         // generation declined before is not tried again
         let map = match &old {
-            Some(o) if !gv.carry_declined(name) => match carry_map(&segment, &nodes, o) {
-                Some(m) => Some(m),
-                None => {
+            Some(o) if !gv.carry_declined(name) => match carry_map(&segment, &nodes, o, &cancelled)
+            {
+                Err(Error::Cancelled) => return Ok(Outcome::Cancelled),
+                Err(e) => return Ok(Outcome::OverBudget(e.to_string())),
+                Ok(Some(m)) => Some(m),
+                Ok(None) => {
                     gv.decline_carry(name);
                     None
                 }
             },
             _ => None,
         };
+        if let Some(o) = &mut old {
+            o.keys = Vec::new();
+            o.translation = None;
+        }
         if ctl.carry_only && map.is_none() {
             // the background build after the switch builds the graph
             return Ok(Outcome::Cancelled);
@@ -1894,9 +2007,8 @@ pub(crate) fn build_index(
         } else {
             rayon::current_num_threads().min(nodes.len() - 512)
         };
-        let Some(scratch) = hnsw::worker_scratch(nodes.len(), h.ef_construction, h.m)
-            .and_then(|n| n.checked_mul(workers as u64))
-            .and_then(|n| n.checked_add((nodes.len() as u64).checked_mul(16)?))
+        let Some(scratch) = (nodes.len() as u64)
+            .checked_mul(16)
             .and_then(|n| n.checked_add(dist_bytes))
         else {
             return Ok(Outcome::OverBudget("HNSW scratch size overflow".into()));
@@ -1904,6 +2016,21 @@ pub(crate) fn build_index(
         let _builder = match snap.cache.retained.reserve(scratch) {
             Ok(lease) => lease,
             Err(e) => return Ok(Outcome::OverBudget(e.to_string())),
+        };
+        let workers = match hnsw::Workers::reserve(
+            &snap.cache.retained,
+            nodes.len(),
+            h.ef_construction,
+            h.m,
+            workers,
+            0,
+        ) {
+            Ok(w) => w,
+            Err(bytes) => {
+                return Ok(Outcome::OverBudget(format!(
+                    "HNSW needs {bytes} bytes for one construction worker"
+                )));
+            }
         };
         let half_credit = used
             .checked_add(need)
@@ -1931,48 +2058,55 @@ pub(crate) fn build_index(
             progress: &progress,
             cancel: &cancelled,
         };
+        let stopped = || {
+            if workers.refused() > 0 {
+                Outcome::OverBudget(format!(
+                    "HNSW frontier needs {} more bytes",
+                    workers.refused()
+                ))
+            } else {
+                Outcome::Cancelled
+            }
+        };
         let carried = match (&old, map) {
-            (Some(o), Some(map)) => match carry_graph(&nodes, space, &params, o, map, &hctl) {
-                Ok(g) => Some(g),
-                Err(()) => return Ok(Outcome::Cancelled),
-            },
+            (Some(o), Some(map)) => {
+                match carry_graph(&nodes, space, &params, o, map, &hctl, &workers) {
+                    Ok(g) => Some(g),
+                    Err(()) => return Ok(stopped()),
+                }
+            }
             _ => None,
         };
         built.carried = carried.is_some();
-        let mut g = match carried {
+        let g = match carried {
             Some(g) => g,
-            None => match Graph::build(space, &params, &hctl) {
+            None => match Graph::build_with(space, &params, &hctl, &workers) {
                 Some(g) => g,
-                None => return Ok(Outcome::Cancelled),
+                None => return Ok(stopped()),
             },
         };
         drop(half);
         drop(half_credit);
+        drop(workers);
         drop(_builder);
-        let base_bytes = segment
-            .bytes()
-            .saturating_add(g.bytes())
-            .saturating_add((nodes.len() as u64).saturating_mul(4));
-        match QuantTable::build(
-            cfg.quantization,
-            &segment,
-            &nodes,
-            cfg.metric,
-            used.saturating_add(base_bytes),
-            ctl.budget,
-            ctl.cancel,
-        ) {
-            QuantBuild::Ready(table) => g.quant = Some(Arc::new(table)),
-            QuantBuild::None => {}
-            QuantBuild::Cancelled => return Ok(Outcome::Cancelled),
-        }
-        if cancelled() {
-            return Ok(Outcome::Cancelled);
-        }
+        drop(old);
+        drop(old_live);
         built.live = Arc::new(super::live::Live::new(g.nodes, segment.dim));
         built.graph = Some(Arc::new(g));
         built.node_rows = Arc::new(Slice::Owned(nodes));
         built.hnsw_pending = false;
+        if let Err(e) = attach_quant(
+            &mut built,
+            used,
+            ctl.budget,
+            ctl.cancel,
+            &snap.cache.retained,
+        ) {
+            return Ok(match e {
+                Error::Cancelled => Outcome::Cancelled,
+                e => Outcome::OverBudget(e.to_string()),
+            });
+        }
     }
     if cancelled() {
         return Ok(Outcome::Cancelled);
@@ -2110,6 +2244,7 @@ pub(crate) fn build_index(
     {
         return Ok(Outcome::OverBudget(e.to_string()));
     }
+    credit.bytes = None;
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
@@ -2135,18 +2270,28 @@ fn drop_separate_heap_quant(b: &mut Built) {
 }
 
 /// Attach or complete the configured quantization table on `b`'s graph when it fits in
-/// `budget`. Returns `false` if `cancel` tripped while building the table.
+/// `budget`. Fresh and mapped graphs use the same retained lease for the
+/// base, transient build peak and final table.
 fn attach_quant(
     b: &mut Built,
     used_without: u64,
     budget: u64,
     cancel: &(dyn Fn() -> bool + Sync),
-) -> bool {
+    retained: &crate::store::caches::Retained,
+) -> Result<()> {
+    let resident = b.bytes();
+    let admit = |extra: u64| {
+        let total = resident
+            .checked_add(extra)
+            .ok_or_else(|| Error::invalid("quantization size overflow"))?;
+        retained.resize(&mut b.lease.lock(), total)
+    };
+    admit(0)?;
     if cancel() {
-        return false;
+        return Err(Error::Cancelled);
     }
     if b.graph.is_none() {
-        return true;
+        return Ok(());
     }
     // If `.spkv` v2 already mapped a BQ table and `sq8_rescore` is enabled, attach its
     // optional in-memory SQ8 rescore table within budget.
@@ -2156,19 +2301,20 @@ fn attach_quant(
         && let Some(g) = b.graph.as_ref()
         && let Some(QuantTable::Bq(bq)) = g.quant.as_deref()
     {
-        if bq.sq8().is_some() {
-            return true;
+        if bq.sq8().is_some() || b.segment.dim < super::quant::MIN_DIM || b.node_rows.is_empty() {
+            return Ok(());
         }
         let Some(sq8_est) = Sq8Table::estimated_bytes(b.node_rows.len(), b.segment.dim) else {
-            return true;
+            return Ok(());
         };
         if used_without
             .saturating_add(b.bytes())
             .saturating_add(sq8_est)
             > budget
         {
-            return true;
+            return Ok(());
         }
+        admit(sq8_est)?;
         return match Sq8Table::build(&b.segment, &b.node_rows, b.config.metric, cancel) {
             Sq8Build::Ready(table) => {
                 if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut)
@@ -2176,14 +2322,14 @@ fn attach_quant(
                 {
                     bq.set_sq8(Some(Arc::new(table)));
                 }
-                true
+                Ok(())
             }
-            Sq8Build::Ineligible => true,
-            Sq8Build::Cancelled => false,
+            Sq8Build::Ineligible => Ok(()),
+            Sq8Build::Cancelled => Err(Error::Cancelled),
         };
     }
     if b.graph.as_ref().is_some_and(|g| g.quant.is_some()) {
-        return true;
+        return Ok(());
     }
     match QuantTable::build(
         b.config.quantization,
@@ -2193,15 +2339,17 @@ fn attach_quant(
         used_without.saturating_add(b.bytes()),
         budget,
         cancel,
+        &admit,
     ) {
+        QuantBuild::OverBudget(e) => Err(e),
         QuantBuild::Ready(table) => {
             if let Some(g) = b.graph.as_mut().and_then(Arc::get_mut) {
                 g.quant = Some(Arc::new(table));
             }
-            true
+            Ok(())
         }
-        QuantBuild::None => true,
-        QuantBuild::Cancelled => false,
+        QuantBuild::None => Ok(()),
+        QuantBuild::Cancelled => Err(Error::Cancelled),
     }
 }
 
@@ -2653,6 +2801,221 @@ mod tests {
         // with every vector deleted, the base row alone gives no dimension
         run_update(&format!("DELETE DATA {{ <urn:b> <urn:emb> {two} }}"));
         assert_eq!(dim(&store), None);
+    }
+
+    fn review_fixture(n: usize, dim: usize, wrong: usize) -> (Store, VectorIndexConfig) {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut nt = String::new();
+        let value = crate::vector::canonical(&vec![1.0; dim]);
+        for i in 0..n + wrong {
+            let lit = if i < n { &value[..] } else { "[1,2]" };
+            nt.push_str(&format!(
+                "<urn:s:{i}> <urn:emb> \"{lit}\"^^<urn:x-sparkles:vector> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            quantization: Quantization::F32,
+            hnsw: Some(HnswConfig {
+                m: 12,
+                ef_construction: 48,
+                ef_search: 16,
+            }),
+            ..VectorIndexConfig::new("urn:emb", dim)
+        };
+        (store, cfg)
+    }
+
+    fn review_ctl() -> BuildCtl<'static> {
+        BuildCtl {
+            budget: 128 << 20,
+            progress: &|_| {},
+            cancel: &|| false,
+            files: None,
+            load: false,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        }
+    }
+
+    #[test]
+    fn review_configured_pack_fits_one_payload_plus_batch() {
+        let (store, mut cfg) = review_fixture(4097, 512, 5000);
+        cfg.hnsw = None;
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 10 << 20).unwrap();
+        store.bind_bulk_pool(&pool);
+        let snap = store.snapshot();
+        let result = build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap();
+        let Outcome::Ready(b) = result else {
+            panic!("one matching payload and batch should fit")
+        };
+        assert_eq!(b.segment.rows(), 4097);
+        assert_eq!(b.skipped.wrong_dimension, 5000);
+        assert_eq!(b.segment.data.heap_bytes(), 4097 * 512 * 4);
+    }
+
+    #[test]
+    fn review_parallel_build_scales_to_available_credit() {
+        let (store, cfg) = review_fixture(2048, 32, 0);
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 1_050_000).unwrap();
+        store.bind_bulk_pool(&pool);
+        let snap = store.snapshot();
+        let threads = rayon::ThreadPoolBuilder::new()
+            .num_threads(16)
+            .build()
+            .unwrap();
+        let ctl = BuildCtl {
+            sequential: false,
+            ..review_ctl()
+        };
+        let held = Mutex::new(None);
+        let result = threads
+            .install(|| {
+                build_index(&snap, "emb", &cfg, &ctl, &|_| {
+                    // Leave 280 KiB for graph scratch, enough for the fixed
+                    // arrays and one worker but too little for two.
+                    let free = 1_050_000 - pool.domain_stats().retained_reserved;
+                    *held.lock() =
+                        Some(pool.retained_parent().reserve(free - (280 << 10)).unwrap());
+                })
+            })
+            .unwrap();
+        let Outcome::Ready(b) = result else {
+            panic!("the graph and a smaller worker group fit")
+        };
+        assert_eq!(b.graph.as_ref().unwrap().nodes, 2048);
+        assert!(b.graph.as_ref().unwrap().check());
+        assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+    }
+
+    #[test]
+    fn review_sq8_refuses_before_allocating_and_releases_credit() {
+        use super::super::quant::SQ8_ALLOCATIONS;
+        let (store, mut cfg) = review_fixture(1024, 512, 0);
+        cfg.quantization = Quantization::Sq8;
+        cfg.hnsw.as_mut().unwrap().m = 4;
+        let cap = 16 << 20;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, cap).unwrap();
+        store.bind_bulk_pool(&pool);
+        let snap = store.snapshot();
+        let busy = Mutex::new(None);
+        let before = SQ8_ALLOCATIONS.get();
+        let partial = Mutex::new(None);
+        let result = build_index(&snap, "emb", &cfg, &review_ctl(), &|b| {
+            *partial.lock() = Some(b);
+            let free = cap - pool.domain_stats().retained_reserved;
+            *busy.lock() = Some(pool.retained_parent().reserve(free - (256 << 10)).unwrap());
+        })
+        .unwrap();
+        assert!(matches!(result, Outcome::OverBudget(_)));
+        assert_eq!(
+            SQ8_ALLOCATIONS.get(),
+            before,
+            "SQ8 arrays allocated before admission"
+        );
+        let pending = partial.into_inner().unwrap();
+        assert_eq!(
+            pending.lease.lock().as_ref().unwrap().bytes(),
+            pending.bytes()
+        );
+        drop(pending);
+        drop(busy);
+        let baseline = pool.domain_stats().retained_reserved;
+        let Outcome::Ready(b) = build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("retry")
+        };
+        assert_eq!(SQ8_ALLOCATIONS.get(), before + 1);
+        assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 1024,
+            terms: 1024,
+        };
+        let path = persist::file_of(dir.path(), "emb");
+        write_file(&path, &ident, &b).unwrap_or_else(|_| panic!("write SQ8 fixture"));
+        let mapped = read_file(&path, &ident, "emb", &cfg, b.pred).unwrap();
+        let resident = mapped.bytes();
+        drop(mapped);
+        let available = cap - pool.domain_stats().retained_reserved;
+        let held = pool
+            .retained_parent()
+            .reserve(available - resident)
+            .unwrap();
+        let ctl = BuildCtl {
+            files: Some((dir.path().to_path_buf(), ident)),
+            load: true,
+            ..review_ctl()
+        };
+        assert!(matches!(
+            build_index(&snap, "emb", &cfg, &ctl, &|_| {}).unwrap(),
+            Outcome::OverBudget(_)
+        ));
+        assert_eq!(SQ8_ALLOCATIONS.get(), before + 1);
+        assert_eq!(pool.domain_stats().retained_reserved, cap - resident);
+        drop(held);
+        drop(b);
+        assert_eq!(pool.domain_stats().retained_reserved, baseline);
+    }
+
+    #[test]
+    fn review_carry_maps_reserve_before_translation_and_remapping() {
+        let (store, cfg) = review_fixture(128, 16, 0);
+        let snap = store.snapshot();
+        let Outcome::Ready(b) = build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("initial build")
+        };
+        let carry = Carry {
+            old: b.clone(),
+            snap: snap.clone(),
+        };
+        let live = b.live.read().clone();
+        let cap = 64 << 10;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, cap).unwrap();
+        store.bind_bulk_pool(&pool);
+        let held = pool.retained_parent().reserve(cap).unwrap();
+        assert!(
+            matches!(
+                Old::new(&carry, &live, &snap, &|| false),
+                Err(Error::BudgetExceeded(_))
+            ),
+            "translation ignored exhausted pool"
+        );
+        drop(held);
+        let old = Old::new(&carry, &live, &snap, &|| false).unwrap();
+        let translated = pool.domain_stats().retained_reserved;
+        assert!(translated >= 128 * size_of::<(u64, u64, u32)>() as u64);
+        let held = pool.retained_parent().reserve(cap - translated).unwrap();
+        assert!(
+            matches!(
+                carry_map(&b.segment, &b.node_rows, &old, &|| false),
+                Err(Error::BudgetExceeded(_))
+            ),
+            "node maps ignored exhausted pool"
+        );
+        drop(held);
+        let map = carry_map(&b.segment, &b.node_rows, &old, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(pool.domain_stats().retained_reserved >= translated + 2 * 128 * 4);
+        drop(map);
+        assert_eq!(pool.domain_stats().retained_reserved, translated);
+        drop(old);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]

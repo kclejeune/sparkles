@@ -841,6 +841,7 @@ mod tests {
                 0,
                 mid_budget,
                 &|| false,
+                &|_| Ok(()),
             ),
             super::super::quant::QuantBuild::None
         ));
@@ -853,6 +854,7 @@ mod tests {
                 0,
                 peak_est,
                 &|| false,
+                &|_| Ok(()),
             ),
             super::super::quant::QuantBuild::Ready(_)
         ));

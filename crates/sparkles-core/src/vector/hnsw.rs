@@ -356,6 +356,12 @@ fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R 
         let mut v = v.borrow_mut();
         let (marks, stamp) = &mut *v;
         if marks.len() < n {
+            // Construction charges one arena. Discard an undersized one
+            // before allocating the replacement, with no geometric slack.
+            if marks.capacity() < n {
+                *marks = Vec::new();
+                marks.reserve_exact(n);
+            }
             marks.clear();
             marks.resize(n, 0);
             *stamp = 0;
@@ -381,20 +387,114 @@ pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bo
     })
 }
 
-/// A construction worker can visit each node once per layer. The visit
-/// arena and candidate heap may both grow geometrically. Include both old
-/// and new buffers at growth, along with the beam, seeds and link scratch.
-pub(super) fn worker_scratch(nodes: usize, ef: usize, m: usize) -> Option<u64> {
-    let n = nodes as u64;
-    let beam = ef as u64;
-    let marks = n.checked_mul(3 * size_of::<u32>() as u64)?;
-    let candidates = n.checked_mul(3)?.max(beam.checked_mul(2)?);
-    let near = candidates
-        .checked_add(beam.checked_mul(3)?)?
-        .checked_add(2)?
-        .checked_mul(size_of::<Near>() as u64)?;
-    let links = (m.max(32) as u64).checked_mul(64)?;
-    marks.checked_add(near)?.checked_add(links)
+/// A construction pass reserves one visited arena, the initial beam
+/// and link buffers per active worker. A larger frontier is admitted
+/// on demand, without truncating candidates or changing their order.
+pub(super) struct Workers {
+    slots: usize,
+    retained: crate::store::caches::Retained,
+    lease: Option<sparkles_budget::MemoryLease>,
+    refused: AtomicU64,
+}
+
+impl Workers {
+    fn unlimited() -> Self {
+        Self {
+            slots: usize::MAX,
+            retained: Default::default(),
+            lease: None,
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn reserve(
+        retained: &crate::store::caches::Retained,
+        nodes: usize,
+        ef: usize,
+        m: usize,
+        desired: usize,
+        extra: u64,
+    ) -> Result<Self, u64> {
+        let marks = (nodes as u64)
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or(u64::MAX)?;
+        // Two beams of candidates, best hits, entry points and selection.
+        let per = (ef.max(m) as u64)
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_mul(size_of::<Near>() as u64))
+            .and_then(|n| n.checked_add((m.max(32) as u64).checked_mul(64)?))
+            .and_then(|n| n.checked_add(marks))
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(u64::MAX)?;
+        let mut slots = desired;
+        loop {
+            if let Some(bytes) = per.checked_mul(slots as u64)
+                && let Ok(lease) = retained.reserve(bytes)
+            {
+                return Ok(Self {
+                    slots: slots.max(1),
+                    retained: retained.clone(),
+                    lease,
+                    refused: AtomicU64::new(0),
+                });
+            }
+            if slots <= 1 {
+                return Err(per);
+            }
+            slots = slots.div_ceil(2);
+        }
+    }
+
+    // An indexed Rayon split cannot produce more concurrently active
+    // partitions than the number of admitted workers.
+    pub(super) fn min_len(&self, len: usize) -> usize {
+        len.div_ceil(self.slots).max(1)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(0, |l| l.bytes())
+    }
+
+    pub(super) fn refused(&self) -> u64 {
+        self.refused.load(Mem::Relaxed)
+    }
+
+    pub(super) fn layer(
+        &self,
+        n: usize,
+        eps: &[Near],
+        ef: usize,
+        m: usize,
+        dist: &dyn Fn(u32) -> f32,
+        links: &dyn Fn(u32, &mut Vec<u32>),
+    ) -> Option<Vec<Near>> {
+        let mut growth = None;
+        let mut initial = None;
+        with_visited(n, |visit| {
+            search_layer_admitted(
+                eps,
+                ef,
+                dist,
+                &|_| {},
+                links,
+                &|_| Ok(true),
+                visit,
+                m * 2,
+                &|| Ok(()),
+                |bytes| {
+                    let more = bytes - *initial.get_or_insert(bytes);
+                    if more == 0 {
+                        return Ok(());
+                    }
+                    self.retained.resize(&mut growth, more).inspect_err(|_| {
+                        self.refused.fetch_max(more, Mem::Relaxed);
+                    })
+                },
+            )
+            .ok()
+        })
+    }
 }
 
 /// Algorithm 2: the `ef` nearest accepted nodes reachable from `eps` on one layer,
@@ -1167,6 +1267,11 @@ impl<'a> Builder<'a> {
 
     /// Insert node `i` (Algorithm 1). The first node inserted becomes the entry point.
     pub fn insert(&self, i: u32) {
+        self.insert_with(i, &Workers::unlimited())
+            .expect("unlimited insert");
+    }
+
+    fn insert_with(&self, i: u32, workers: &Workers) -> Option<()> {
         let li = self.levels[i as usize] as usize;
         let Some((ep, top)) = self.entry() else {
             let first = (i as u64) << 8 | li as u64;
@@ -1175,28 +1280,25 @@ impl<'a> Builder<'a> {
                 .compare_exchange(NO_ENTRY, first, Mem::AcqRel, Mem::Acquire)
                 .is_ok()
             {
-                return;
+                return Some(());
             }
             // another node came first
-            return self.insert(i);
+            return self.insert_with(i, workers);
         };
         if ep == i {
-            return;
+            return Some(());
         }
         let n = self.levels.len();
         let space = self.space;
         let dist = |x: u32| space.dist(i, x);
-        let accept = |_: u32| true;
         let mut eps = vec![Near(dist(ep), ep)];
         for l in (li + 1..=top).rev() {
             let links = |x: u32, out: &mut Vec<u32>| self.read_ahead(l, x, out);
-            eps = with_visited(n, |v| search_layer(&eps, 1, &dist, &links, &accept, v));
+            eps = workers.layer(n, &eps, 1, self.p.m, &dist, &links)?;
         }
         for l in (0..=li.min(top)).rev() {
             let links = |x: u32, out: &mut Vec<u32>| self.read_ahead(l, x, out);
-            let mut w = with_visited(n, |v| {
-                search_layer(&eps, self.p.ef_construction, &dist, &links, &accept, v)
-            });
+            let mut w = workers.layer(n, &eps, self.p.ef_construction, self.p.m, &dist, &links)?;
             w.retain(|x| x.1 != i);
             let chosen = select_near(space, &w, self.p.cap(l));
             {
@@ -1213,6 +1315,7 @@ impl<'a> Builder<'a> {
         if li > top {
             self.raise_entry(i, li);
         }
+        Some(())
     }
 
     /// Add `i` (with its distance to `e`) to `e`'s links on layer `l`, shrinking them by
@@ -1237,13 +1340,20 @@ impl<'a> Builder<'a> {
     /// from a graph, and all of them in order with `Params::sequential` (`false`:
     /// cancelled).
     pub fn insert_all(&self, order: &[u32], ctl: &Ctl<'_>) -> bool {
+        self.insert_all_with(order, ctl, &Workers::unlimited())
+    }
+
+    pub(super) fn insert_all_with(&self, order: &[u32], ctl: &Ctl<'_>, workers: &Workers) -> bool {
         let done = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let one = |&i: &u32| {
             if stop.load(Mem::Relaxed) {
                 return;
             }
-            self.insert(i);
+            if self.insert_with(i, workers).is_none() {
+                stop.store(true, Mem::Relaxed);
+                return;
+            }
             let d = done.fetch_add(1, Mem::Relaxed) + 1;
             if d.is_multiple_of(4096) {
                 (ctl.progress)(d);
@@ -1258,7 +1368,10 @@ impl<'a> Builder<'a> {
             order.len().min(512)
         };
         order[..seq].iter().for_each(one);
-        order[seq..].par_iter().for_each(one);
+        order[seq..]
+            .par_iter()
+            .with_min_len(workers.min_len(order.len() - seq))
+            .for_each(one);
         !(stop.load(Mem::Relaxed) || (ctl.cancel)())
     }
 
@@ -1298,10 +1411,19 @@ impl<'a> Builder<'a> {
 impl Graph {
     /// Build a graph over every node of `space` (`None`: cancelled).
     pub fn build(space: &dyn Space, p: &Params, ctl: &Ctl<'_>) -> Option<Graph> {
+        Self::build_with(space, p, ctl, &Workers::unlimited())
+    }
+
+    pub(super) fn build_with(
+        space: &dyn Space,
+        p: &Params,
+        ctl: &Ctl<'_>,
+        workers: &Workers,
+    ) -> Option<Graph> {
         let n = space.len();
         let b = Builder::new(space, p, Builder::levels_of(n, p));
         let order: Vec<u32> = (0..n as u32).collect();
-        b.insert_all(&order, ctl).then(|| b.freeze())
+        b.insert_all_with(&order, ctl, workers).then(|| b.freeze())
     }
 
     /// Check that the packed links are consistent (after mapping a file): every count
@@ -1407,6 +1529,35 @@ impl Layers for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn construction_frontier_growth_is_admitted_before_reallocation() {
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 2600).unwrap();
+        let retained = crate::store::caches::Retained::default();
+        retained.bind(&pool);
+        let workers = Workers::reserve(&retained, 64, 1, 4, 16, 0).unwrap();
+        assert_eq!(workers.slots, 1);
+        let held = pool
+            .retained_parent()
+            .reserve(2600 - workers.bytes())
+            .unwrap();
+        let dist = |x: u32| 8.0 - x as f32;
+        let links = |x: u32, out: &mut Vec<u32>| {
+            if x == 0 {
+                out.extend(1..=8)
+            }
+        };
+        let eps = [Near(8., 0)];
+        assert!(workers.layer(64, &eps, 1, 4, &dist, &links).is_none());
+        assert!(workers.refused() > 0);
+        drop(held);
+        drop(workers);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        let workers = Workers::reserve(&retained, 64, 1, 4, 1, 0).unwrap();
+        let got = workers.layer(64, &eps, 1, 4, &dist, &links).unwrap();
+        assert_eq!(got[0].1, 8);
+        assert_eq!(pool.domain_stats().retained_reserved, workers.bytes());
+    }
 
     struct Points(Vec<[f32; 4]>);
 

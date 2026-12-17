@@ -93,12 +93,18 @@ pub struct LiveState {
     /// monotonic revision incremented whenever nodes/skipped keys or the caught-up
     /// watermark change (keyed into the vector result cache)
     revision: u64,
-    /// exact byte cost of the next delta item that catch-up could not fit into the
-    /// generation budget, cleared as soon as any item is inserted or catch-up finishes.
-    budget_blocked_bytes: Option<u64>,
+    /// Resource that stopped the previous batch, cleared on progress.
+    budget_blocked_bytes: Option<Blocked>,
     /// the last snapshot whose rows were all looked at: a search of a snapshot with the
     /// same delta has no row to score exactly
     caught: Option<Caught>,
+}
+
+#[derive(Clone, Copy)]
+enum Blocked {
+    Growth(u64),
+    Retained(u64),
+    Pinned { growth: u64, retained: u64 },
 }
 
 /// A pinned topology is immutable until the last search using it exits.
@@ -123,6 +129,30 @@ struct LiveGraph {
     /// bytes of links in `links` and `side`
     link_bytes: u64,
     retired: std::sync::OnceLock<Arc<super::index::RetiredGraph>>,
+}
+
+impl LiveGraph {
+    /// Allocate each replacement array once at its final capacity. Cloning
+    /// a full Vec and then appending could double its retained payload.
+    fn copy_for_append(&self, rows: usize, floats: usize) -> Self {
+        fn copy<T: Clone>(src: &[T], additional: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(src.len() + additional);
+            out.extend_from_slice(src);
+            out
+        }
+        Self {
+            keys: copy(&self.keys, rows),
+            data: copy(&self.data, floats),
+            norms: copy(&self.norms, rows),
+            levels: copy(&self.levels, rows),
+            links: copy(&self.links, rows),
+            by_key: self.by_key.clone(),
+            side: self.side.clone(),
+            entry: self.entry,
+            link_bytes: self.link_bytes,
+            retired: Default::default(),
+        }
+    }
 }
 
 /// The snapshot a layer last caught up with.
@@ -239,6 +269,7 @@ impl Live {
         b: &Built,
         items: Vec<Item>,
         p: &Params,
+        workers: &hnsw::Workers,
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Option<PreparedInsert> {
         let g = b.graph.as_deref()?;
@@ -285,8 +316,8 @@ impl Live {
             graph: g,
             live: &st,
         };
-        let chosen = choose(&vecs, &view, &levels, first, p, cancel)?;
-        let updates = reverse(&vecs, &view, &chosen, first, p, cancel)?;
+        let chosen = choose(&vecs, &view, &levels, first, p, workers, cancel)?;
+        let updates = reverse(&vecs, &view, &chosen, first, p, workers, cancel)?;
         if cancel() {
             return None;
         }
@@ -321,6 +352,7 @@ impl Live {
         b: &Built,
         prep: PreparedInsert,
         budget: u64,
+        transient: u64,
     ) -> Option<usize> {
         let g = b.graph.as_deref()?;
         let mut state = self.state.write();
@@ -333,6 +365,11 @@ impl Live {
         let apply = |w: &mut LiveGraph| {
             let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
             let mut best: Option<(u32, usize)> = None;
+            w.data.reserve_exact(prep.bdata.len());
+            w.norms.reserve_exact(nb);
+            w.keys.reserve_exact(nb);
+            w.levels.reserve_exact(nb);
+            w.links.reserve_exact(nb);
             w.data.extend_from_slice(&prep.bdata);
             w.norms.extend_from_slice(&prep.bnorms);
             for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
@@ -384,11 +421,20 @@ impl Live {
                         if room >= before { before } else { 0 }
                     },
                 );
+            let blocked = || {
+                self.state.write().budget_blocked_bytes = Some(Blocked::Pinned {
+                    growth: before.saturating_add(exact),
+                    retained: before.saturating_add(transient),
+                });
+                None
+            };
             if reservation.bytes != before {
-                return None;
+                return blocked();
             }
-            let lease = snap.cache.retained.reserve(before).ok()?;
-            let mut next = (*old).clone();
+            let Ok(lease) = snap.cache.retained.reserve(before) else {
+                return blocked();
+            };
+            let mut next = old.copy_for_append(nb, prep.bdata.len());
             apply(&mut next);
             let next = Arc::new(next);
             let retired = Arc::new(reservation.retire(lease));
@@ -566,10 +612,10 @@ impl LiveState {
 
     /// Heap bytes of the layer.
     pub fn bytes(&self) -> u64 {
-        (self.graph.data.len() * 4
-            + self.graph.norms.len() * 4
-            + self.graph.keys.len() * 16
-            + self.graph.levels.len()) as u64
+        (self.graph.data.capacity() * 4
+            + self.graph.norms.capacity() * 4
+            + self.graph.keys.capacity() * 16
+            + self.graph.levels.capacity()) as u64
             + self.graph.link_bytes
             + self.graph.by_key.len() as u64 * 24
     }
@@ -676,15 +722,16 @@ fn choose(
     levels: &[u8],
     first: u32,
     p: &Params,
+    workers: &hnsw::Workers,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<Vec<Vec<u32>>>> {
     let nb = levels.len();
     let entry = view.entry();
     let n = view.len();
     let efc = p.ef_construction.max(p.m);
-    let all = |_: u32| true;
     (0..nb)
         .into_par_iter()
+        .with_min_len(workers.min_len(nb))
         .map(|j| {
             if cancel() {
                 return None;
@@ -697,15 +744,11 @@ fn choose(
                 let mut eps = vec![Near(dist(ep), ep)];
                 for l in (lj + 1..=top).rev() {
                     let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
-                    eps = hnsw::with_visited(n, |v| {
-                        hnsw::search_layer(&eps, 1, &dist, &links, &all, v)
-                    });
+                    eps = workers.layer(n, &eps, 1, p.m, &dist, &links)?;
                 }
                 for l in (0..=lj.min(top)).rev() {
                     let links = |x: u32, out: &mut Vec<u32>| view.links(l, x, out);
-                    let w = hnsw::with_visited(n, |v| {
-                        hnsw::search_layer(&eps, efc, &dist, &links, &all, v)
-                    });
+                    let w = workers.layer(n, &eps, efc, p.m, &dist, &links)?;
                     if !w.is_empty() {
                         eps.clone_from(&w);
                     }
@@ -750,6 +793,7 @@ fn reverse(
     chosen: &[Vec<Vec<u32>>],
     first: u32,
     p: &Params,
+    workers: &hnsw::Workers,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<LinkUpdate>> {
     let mut adds: FxHashMap<(u8, u32), Vec<u32>> = FxHashMap::default();
@@ -763,10 +807,14 @@ fn reverse(
             }
         }
     }
-    let processed = AtomicU64::new(0);
-    adds.into_par_iter()
-        .map(|((l, e), new)| {
-            if processed.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) && cancel() {
+    let min_len = workers.min_len(adds.len());
+    adds.into_iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .with_min_len(min_len)
+        .enumerate()
+        .map(|(i, ((l, e), new))| {
+            if i.is_multiple_of(64) && cancel() {
                 return None;
             }
             let cap = p.cap(l as usize);
@@ -892,6 +940,10 @@ fn insert_batch_budgeted(
     let dim = b.segment.dim;
     let metric = b.config.metric;
 
+    let refused = |added, bytes| {
+        b.live.state.write().budget_blocked_bytes = Some(Blocked::Retained(bytes));
+        (added, true)
+    };
     // Never retain wrong-width payloads across a batch. Include the
     // decoded rows, keys and temporary lookup tables before parsing.
     let Some(batch) = (dim as u64)
@@ -899,10 +951,10 @@ fn insert_batch_budgeted(
         .and_then(|n| n.checked_add(384))
         .and_then(|n| n.checked_mul(keys.len() as u64))
     else {
-        return (0, true);
+        return refused(0, u64::MAX);
     };
     let Ok(_batch) = snap.cache.retained.reserve(batch) else {
-        return (0, true);
+        return refused(0, batch);
     };
     // Filter already-seen and duplicate pairs up front so the sequence of `first + j`
     // node IDs computed for reservation matches `Live::apply_insert` exactly.
@@ -925,22 +977,39 @@ fn insert_batch_budgeted(
         .filter(|(_, v)| is_scorable_vector(v.as_ref(), dim, metric))
         .count();
     let nodes = g.nodes.saturating_add(b.live.read().nodes());
-    if nodes
-        .checked_add(valid)
-        .is_none_or(|n| n >= SKIPPED as usize)
-    {
-        return (0, true);
-    }
-    let workers = rayon::current_num_threads().min(valid);
-    let Some(scratch) = hnsw::worker_scratch(nodes + valid, p.ef_construction.max(p.m), p.m)
-        .and_then(|n| n.checked_add((valid as u64).checked_mul(64)?))
-        .and_then(|n| n.checked_mul(workers as u64))
-    else {
-        return (0, true);
+    let Some(total) = nodes.checked_add(valid).filter(|&n| n < SKIPPED as usize) else {
+        return refused(0, u64::MAX);
     };
-    let Ok(_scratch) = snap.cache.retained.reserve(scratch) else {
-        return (0, true);
+    // Size the worker group after reserving the batch's growth. Otherwise
+    // extra workers can consume the very headroom needed to publish.
+    let prepare = |items: Vec<Item>, transient: u64| {
+        let count = items.len().min(valid);
+        let workers = match hnsw::Workers::reserve(
+            &snap.cache.retained,
+            total,
+            p.ef_construction,
+            p.m,
+            rayon::current_num_threads().min(count),
+            (count as u64).saturating_mul(64),
+        ) {
+            Ok(w) => w,
+            Err(bytes) => {
+                refused(0, transient.saturating_add(bytes));
+                return None;
+            }
+        };
+        let prep = b.live.prepare_insert(b, items, p, &workers, cancel);
+        if workers.refused() != 0 {
+            refused(
+                0,
+                transient
+                    .saturating_add(workers.bytes())
+                    .saturating_add(workers.refused()),
+            );
+        }
+        prep
     };
+    let scratch = batch;
     let mut total_added = 0usize;
     while !remaining.is_empty() {
         if cancel() {
@@ -1003,14 +1072,14 @@ fn insert_batch_budgeted(
         let mut held = b.lease.lock();
         let base = held.as_ref().map_or(0, |l| l.bytes());
         let target = base.saturating_add(reservation.bytes);
+        let transient = scratch.saturating_add(reservation.bytes);
         if snap.cache.retained.resize(&mut held, target).is_err() {
-            return (total_added, true);
+            return refused(total_added, transient);
         }
         let took_any = !items.is_empty();
         let added = if took_any {
-            b.live
-                .prepare_insert(b, items, p, cancel)
-                .and_then(|prep| b.live.apply_insert(snap, b, prep, budget))
+            prepare(items, transient)
+                .and_then(|prep| b.live.apply_insert(snap, b, prep, budget, transient))
         } else {
             Some(0)
         };
@@ -1042,16 +1111,16 @@ fn insert_batch_budgeted(
         // `LiveState` and admit it iff that exact cost fits under `budget_mu`.
         let next_item = deferred.remove(0);
         if !is_scorable_vector(next_item.1.as_ref(), dim, metric) {
-            b.live.state.write().budget_blocked_bytes = Some(SKIPPED_ROW_BYTES);
+            b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(SKIPPED_ROW_BYTES));
             return (total_added, true);
         }
         let next_level = hnsw::level_of(first, p);
         let min_cost = node_min_bytes(dim, next_level);
         if last_room < min_cost {
-            b.live.state.write().budget_blocked_bytes = Some(min_cost);
+            b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(min_cost));
             return (total_added, true);
         }
-        let Some(prep) = b.live.prepare_insert(b, vec![next_item], p, cancel) else {
+        let Some(prep) = prepare(vec![next_item], scratch) else {
             return (total_added, true);
         };
         let exact = prep.exact_bytes;
@@ -1067,10 +1136,11 @@ fn insert_batch_budgeted(
         if admitted {
             let mut held = b.lease.lock();
             let target = held.as_ref().map_or(0, |l| l.bytes()).saturating_add(exact);
+            let transient = scratch.saturating_add(exact);
             if snap.cache.retained.resize(&mut held, target).is_err() {
-                return (total_added, true);
+                return refused(total_added, transient);
             }
-            let Some(added) = b.live.apply_insert(snap, b, prep, budget) else {
+            let Some(added) = b.live.apply_insert(snap, b, prep, budget, transient) else {
                 let _ = snap.cache.retained.resize(&mut held, target - exact);
                 return (total_added, true);
             };
@@ -1081,7 +1151,7 @@ fn insert_batch_budgeted(
             continue;
         }
         exact_res.finish(budget);
-        b.live.state.write().budget_blocked_bytes = Some(exact);
+        b.live.state.write().budget_blocked_bytes = Some(Blocked::Growth(exact));
         return (total_added, true);
     }
     (total_added, false)
@@ -1410,12 +1480,28 @@ pub(crate) fn at_budget(snap: &Snapshot, b: &Built) -> bool {
     let (Some(_), Some(p)) = (b.graph.as_deref(), params_of(b)) else {
         return false;
     };
-    let next_cost = {
+    let (blocked, pinned) = {
         let st = b.live.read();
-        st.budget_blocked_bytes.unwrap_or_else(|| {
+        let blocked = st.budget_blocked_bytes.unwrap_or_else(|| {
             let next_id = st.base + st.graph.keys.len() as u32;
-            node_min_bytes(b.segment.dim, hnsw::level_of(next_id, &p))
-        })
+            Blocked::Growth(node_min_bytes(b.segment.dim, hnsw::level_of(next_id, &p)))
+        });
+        (blocked, Arc::strong_count(&st.graph) > 1)
+    };
+    // Retry a retained refusal against today's free pool credit, including
+    // the scratch that was released when the attempt returned.
+    let next_cost = match blocked {
+        Blocked::Growth(n) => n,
+        Blocked::Retained(n) => return n == u64::MAX || snap.cache.retained.reserve(n).is_err(),
+        Blocked::Pinned { growth, retained } => {
+            if !pinned {
+                return false;
+            }
+            if snap.cache.retained.reserve(retained).is_err() {
+                return true;
+            }
+            growth
+        }
     };
     // A writer can reserve all remaining room temporarily. Reporting
     // that reservation as exhaustion would release waiters before the
@@ -1470,6 +1556,96 @@ mod tests {
     use crate::store::{Store, StoreOptions};
     use crate::vector::{HnswConfig, VectorIndexConfig};
     use oxrdfio::RdfFormat;
+
+    fn review_live_store() -> Store {
+        let store = Store::in_memory(StoreOptions::default());
+        store.pause_vector_catch_up(true);
+        store.sequential_vector_builds(true);
+        review_add(&store, 0, 1);
+        store.compact().unwrap();
+        let cfg = VectorIndexConfig {
+            hnsw: Some(HnswConfig {
+                m: 4,
+                ef_construction: 16,
+                ef_search: 16,
+            }),
+            ..VectorIndexConfig::new("urn:emb", 128)
+        };
+        store.create_vector_index("emb", cfg).unwrap();
+        assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+        store
+    }
+
+    fn review_add(store: &Store, start: usize, n: usize) {
+        let mut data = String::new();
+        let v = crate::vector::canonical(&[1.; 128]);
+        for i in start..start + n {
+            data.push_str(&format!(
+                "<urn:d:{i}> <urn:emb> \"{v}\"^^<urn:x-sparkles:vector> .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+    }
+
+    #[test]
+    fn review_pinned_live_append_accounts_for_capacity() {
+        let store = review_live_store();
+        review_add(&store, 1, 16);
+        let snap = store.snapshot();
+        let gv = &snap.generation.vectors;
+        let b = gv.built("emb").unwrap();
+        assert_eq!(catch_up(&snap, &b, &|| false), 16);
+        let pin = b.live.read().clone();
+        review_add(&store, 17, 1);
+        assert_eq!(catch_up(&store.snapshot(), &b, &|| false), 1);
+        let after = b.live.read().clone();
+        assert_eq!(after.graph.data.capacity(), 17 * 128);
+        assert_eq!(after.graph.norms.capacity(), 17);
+        assert_eq!(gv.index_used_bytes(), b.bytes() + pin.bytes());
+        drop(pin);
+        assert_eq!(gv.index_used_bytes(), b.bytes());
+    }
+
+    #[test]
+    fn review_live_scratch_refusal_is_visible_and_retryable() {
+        let store = review_live_store();
+        review_add(&store, 1, 8);
+        let snap = store.snapshot();
+        let b = snap.generation.vectors.built("emb").unwrap();
+        let cap = 1 << 20;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(cap, cap).unwrap();
+        store.bind_bulk_pool(&pool);
+        let g = b.graph.as_ref().unwrap();
+        let p = params_of(&b).unwrap();
+        let growth: u64 = (0..8)
+            .map(|i| node_max_bytes(g, 128, &p, hnsw::level_of(g.nodes as u32 + i, &p)))
+            .sum();
+        let batch = 8 * (128 * 4 + 384);
+        let held = pool
+            .retained_parent()
+            .reserve(cap - batch - growth - 1024)
+            .unwrap();
+        assert_eq!(catch_up(&snap, &b, &|| false), 0);
+        assert!(b.live.read().budget_blocked_bytes.is_some());
+        assert!(store.vector_index("emb").unwrap().overlay.over_budget);
+        assert_eq!(overlay_split(&snap, &b), (0, 8));
+        drop(held);
+        let held = pool
+            .retained_parent()
+            .reserve(cap - batch - growth - 5000)
+            .unwrap();
+        assert!(!at_budget(&snap, &b));
+        assert_eq!(catch_up(&snap, &b, &|| false), 8);
+        drop(held);
+        assert!(!at_budget(&snap, &b));
+        assert_eq!(overlay_split(&snap, &b), (8, 0));
+    }
 
     #[test]
     fn incremental_catch_up_scans_only_new_rows_and_skips_caught_up_overlay_walk() {
