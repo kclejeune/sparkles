@@ -1,3 +1,4 @@
+import { readScope } from './explore-scope';
 // Group nodes of the Explore graph (ROADMAP item 725). Expanding a resource whose fan-out is
 // large does not draw hundreds of neighbours. It asks for the number of edges of each
 // predicate in each direction, draws the small predicates as before, and draws one "N via
@@ -40,9 +41,10 @@ export async function fanout(
   iri: string,
   at?: string,
   signal?: AbortSignal,
+  graph?: string,
 ): Promise<Fan[]> {
   const node = sparqlIri(iri);
-  const o = { ...opts, ...(at ? { at } : {}), signal };
+  const o = { ...opts, ...readScope(graph, at), signal };
   const [out, inc] = await Promise.all([
     api.select(ds, `SELECT ?p (COUNT(*) AS ?n) WHERE { ${node} ?p ?o } GROUP BY ?p`, o),
     api.select(ds, `SELECT ?p (COUNT(*) AS ?n) WHERE { ?s ?p ${node} } GROUP BY ?p`, o),
@@ -177,8 +179,9 @@ export async function readPage(
   q: GroupQuery,
   at?: string,
   signal?: AbortSignal,
+  graph?: string,
 ): Promise<GroupPage> {
-  const o = { ...opts, ...(at ? { at } : {}), signal };
+  const o = { ...opts, ...readScope(graph, at), signal };
   const [rows, count] = await Promise.all([
     api.select(ds, memberQuery(spec, q), o),
     api.select(ds, countQuery(spec, q), o),
@@ -196,10 +199,11 @@ export async function readClasses(
   filter: string,
   at?: string,
   signal?: AbortSignal,
+  graph?: string,
 ): Promise<{ iri: string; count: number }[]> {
   const rows = await api.select(ds, classQuery(spec, filter), {
     ...opts,
-    ...(at ? { at } : {}),
+    ...readScope(graph, at),
     signal,
   });
   return rows.flatMap((r) => (val(r.c) ? [{ iri: val(r.c)!, count: num(r.n) }] : []));

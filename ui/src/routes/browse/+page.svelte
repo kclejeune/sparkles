@@ -584,7 +584,7 @@
 
   const exploreHref = $derived(
     iri
-      ? `${base}/explore?${new URLSearchParams({ ds: name, iri, ...(branch ? { branch } : {}) })}`
+      ? `${base}/explore?${new URLSearchParams({ ds: name, iri, ...(branch ? { branch } : {}), ...(graph ? { graph } : {}), ...(at ? { at } : {}) })}`
       : '',
   );
   const editLink = $derived.by(() => {

@@ -38,6 +38,7 @@
     type Speed,
   } from '$lib/diff-graph';
   import * as ex from '$lib/explore';
+  import { readScope } from '$lib/explore-scope';
   import { fmtInt } from '$lib/format';
   import { shortLabel } from '$lib/graph';
   import { literalText, type PrefixMap } from '$lib/rdf';
@@ -48,6 +49,7 @@
 
   let {
     ds,
+    graph,
     from = '',
     to,
     group = false,
@@ -58,6 +60,7 @@
   }: {
     /** The dataset on its branch, as the API client takes it (`ds` or `ds@branch`). */
     ds: string;
+    graph?: string;
     /** The earlier state, a selector of `at`; empty for the commit before `to`. */
     from?: string;
     /** The later state. */
@@ -69,7 +72,7 @@
     /** The diff moved or changed its grouping, for the address. */
     onchange?: (c: { from: string; to: string; group: boolean }) => void;
     /** Open a resource in the resource graph. */
-    onopen?: (iri: string) => void;
+    onopen?: (iri: string, at: string) => void;
   } = $props();
 
   // --- what is shown ----------------------------------------------------------------------
@@ -186,7 +189,12 @@
     try {
       if (grouped) {
         try {
-          const g = await api.diffGroups(ds, { from: fromSel || undefined, to: toSel, signal });
+          const g = await api.diffGroups(ds, {
+            graph,
+            from: fromSel || undefined,
+            to: toSel,
+            signal,
+          });
           groups = g;
           range = { from: g.from.commit.seq, to: g.to.commit.seq };
           diff = null;
@@ -214,6 +222,7 @@
         }
       }
       const d = await api.diff(ds, {
+        graph,
         from: fromSel || undefined,
         to: toSel,
         quads: true,
@@ -252,7 +261,7 @@
     const at = seq != null ? `commit:${seq}` : undefined;
     const out = new Map<string, ContextEdge[]>();
     for (const iri of changedResources(quads, 30)) {
-      const r = await ex.neighbours(ds, iri, at, signal);
+      const r = await ex.neighbours(ds, iri, at, signal, {}, graph);
       const me: Term = { type: 'uri', value: iri };
       out.set(iri, [
         ...r.out.map((n) => ({ s: me, p: n.predicate, o: n.term })),
@@ -285,7 +294,7 @@
       // states by a page skips no member of either
       const query = `SELECT DISTINCT ?s WHERE { ?s a <${cls}> } ORDER BY ?s LIMIT ${MEMBER_PAGE} OFFSET ${offset}`;
       const reads = await Promise.all(
-        ends.map((at) => api.select(ds, query, { ...(at ? { at } : {}), signal })),
+        ends.map((at) => api.select(ds, query, { ...readScope(graph, at), signal })),
       );
       const full = reads.some((rows) => rows.length === MEMBER_PAGE);
       const terms = [
@@ -293,8 +302,9 @@
       ];
       const d = terms.length
         ? await api.diff(ds, {
-            from: fromSel || undefined,
-            to: toSel,
+            graph,
+            from: ends[0],
+            to: ends[1],
             quads: true,
             limit: STEP_QUADS,
             terms,
@@ -448,6 +458,7 @@
         note = `Commit ${s.to} has ${fmtInt(s.changes ?? 0)} changes, more than the ${fmtInt(STEP_QUADS)} a step can draw. The time-lapse groups by class from here on.`;
       } else if (!lapseGroups) {
         const d = await api.diff(ds, {
+          graph,
           from: `commit:${s.from}`,
           to: `commit:${s.to}`,
           quads: true,
@@ -496,6 +507,7 @@
         }
         try {
           const before = await api.diffGroups(ds, {
+            graph,
             from: `commit:${steps[0].from}`,
             to: `commit:${s.from}`,
             signal,
@@ -522,6 +534,7 @@
           }
         }
         const g = await api.diffGroups(ds, {
+          graph,
           from: `commit:${s.from}`,
           to: `commit:${s.to}`,
           signal,
@@ -656,7 +669,15 @@
       void openMembers(cls);
       return;
     }
-    if (!classView && id.startsWith('<') && onopen) onopen(id.slice(1, -1));
+    if (!classView && id.startsWith('<') && onopen) {
+      const node = elements.nodes.find((n) => n.id === id);
+      const seq = node?.change === 'removed' ? fromSeq : toSeq;
+      if (seq != null) onopen(id.slice(1, -1), 'commit:' + seq);
+    }
+  }
+  function openTerm(term: string, removed: boolean) {
+    const seq = removed ? fromSeq : toSeq;
+    if (seq != null) onopen?.(term.slice(1, -1), 'commit:' + seq);
   }
   const selectedClass = $derived(selected && classView ? classOfKey(selected) : undefined);
 </script>
@@ -851,9 +872,19 @@
               {#each rows as r, i (i)}
                 <tr class:ins={r.sign === '+'} class:del={r.sign === '−'}>
                   <td class="mono sign">{r.sign}</td>
-                  <td class="mono">{r.s}</td>
+                  <td class="mono"
+                    >{#if onopen && r.s.startsWith('<') && !r.s.startsWith('<<')}<button
+                        class="link"
+                        onclick={() => openTerm(r.s, r.sign === '−')}>{r.s}</button
+                      >{:else}{r.s}{/if}</td
+                  >
                   <td class="mono">{r.p}</td>
-                  <td class="mono">{r.o}</td>
+                  <td class="mono"
+                    >{#if onopen && r.o.startsWith('<') && !r.o.startsWith('<<')}<button
+                        class="link"
+                        onclick={() => openTerm(r.o, r.sign === '−')}>{r.o}</button
+                      >{:else}{r.o}{/if}</td
+                  >
                 </tr>
               {:else}
                 <tr><td colspan="4" class="faint">No changes listed.</td></tr>

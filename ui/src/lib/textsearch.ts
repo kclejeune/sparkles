@@ -123,9 +123,12 @@ export function textHits(rows: Record<string, Term | undefined>[]): TextHit[] {
 export async function textSearch(
   ds: string,
   text: string,
-  opts: TextSearchOptions & { signal?: AbortSignal } = {},
+  opts: TextSearchOptions & { signal?: AbortSignal; scope?: api.QueryOptions } = {},
 ): Promise<TextHit[]> {
-  const rows = await api.select(ds, buildTextQuery(text, opts), { signal: opts.signal });
+  const rows = await api.select(ds, buildTextQuery(text, opts), {
+    ...opts.scope,
+    signal: opts.signal,
+  });
   return textHits(rows);
 }
 

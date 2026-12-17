@@ -1165,7 +1165,10 @@
     const pan = (dx: number, dy: number) => {
       e.preventDefault();
       const s = cam.getState();
-      cam.animate({ x: s.x + dx * s.ratio, y: s.y + dy * s.ratio }, { duration: 120 });
+      cam.animate(
+        { x: s.x + dx * s.ratio, y: s.y + dy * s.ratio },
+        { duration: reduced() ? 0 : 120 },
+      );
     };
     if (e.key === 'ArrowLeft') pan(-step, 0);
     else if (e.key === 'ArrowRight') pan(step, 0);

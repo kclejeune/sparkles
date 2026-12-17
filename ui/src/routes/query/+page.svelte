@@ -5026,13 +5026,17 @@
                         else selection.clear();
                       }}
                       onopen={(k) => (largeSelected = k)}
-                      onfail={(reason) => (webglReason = reason)}
+                      onfail={(reason) => {
+                        webglReason = reason;
+                        graphList = true;
+                      }}
                       lens={lenses.encoding}
                       marked={largeMarked}
                       dimEmpty={selection.active}
                     />
                   {:else}
                     <GraphView
+                      onfail={() => (graphList = true)}
                       lens={lenses.encoding}
                       marked={lensMarked}
                       highlight={selection.active ? selection.ids : null}

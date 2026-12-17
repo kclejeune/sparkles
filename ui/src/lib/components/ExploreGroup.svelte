@@ -22,6 +22,7 @@
 
   let {
     ds,
+    graph,
     at = '',
     spec,
     predicateLabel,
@@ -33,6 +34,7 @@
   }: {
     /** The dataset and branch the members are read from. */
     ds: string;
+    graph?: string;
     at?: string;
     spec: GroupSpec;
     predicateLabel: string;
@@ -62,7 +64,7 @@
     loading = true;
     error = null;
     try {
-      const p = await readPage(ds, spec, q, at || undefined, c.signal);
+      const p = await readPage(ds, spec, q, at || undefined, c.signal, graph);
       if (!c.signal.aborted) page = p;
     } catch (e) {
       if (!isAbort(e) && !c.signal.aborted) error = errorMessage(e);
@@ -74,7 +76,7 @@
     classCtl?.abort();
     const c = (classCtl = new AbortController());
     try {
-      const r = await readClasses(ds, spec, filter, at || undefined, c.signal);
+      const r = await readClasses(ds, spec, filter, at || undefined, c.signal, graph);
       if (!c.signal.aborted) classes = r;
     } catch {
       if (!c.signal.aborted) classes = [];

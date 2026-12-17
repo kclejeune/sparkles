@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { readScope } from '$lib/explore-scope';
   // Explore's Map: the drawn graph on a map (U11 section 2.2). Each drawn entity with a
   // geometry becomes a marker at its point or centroid, each drawn edge between two located
   // entities an arc. Positions come from ordinary queries under the caller's view, at the
@@ -14,6 +15,7 @@
 
   let {
     ds,
+    graph,
     nodes,
     edges,
     at = '',
@@ -22,6 +24,7 @@
     onopen,
   }: {
     ds: string;
+    graph?: string;
     nodes: GNode[];
     edges: GEdge[];
     /** The state the graph is read at (the slider), empty for the head. */
@@ -29,7 +32,7 @@
     /** Compare mode: the earlier state, where the entities the later state removed are read. */
     fromAt?: string;
     fitKey?: string;
-    onopen?: (iri: string) => void;
+    onopen?: (iri: string, at: string) => void;
   } = $props();
 
   /** Where each entity is, by the state it was read at and its IRI; null for none. */
@@ -51,7 +54,7 @@
 
   let runs = 0;
   $effect(() => {
-    const owner = `${ds}\n${at}\n${fromAt}`;
+    const owner = `${graph}\n${ds}\n${at}\n${fromAt}`;
     const wanted = entities;
     const mine = ++runs;
     if (owner !== cacheOwner) {
@@ -77,7 +80,7 @@
       for (const [state, iris] of groups) {
         const res = await locateEntities(iris, {
           run: async (sparql, limit) =>
-            api.select(ds, sparql, { at: state || undefined, send: limit, signal: ctl.signal }),
+            api.select(ds, sparql, { ...readScope(graph, state), send: limit, signal: ctl.signal }),
           convert: async (batch) => (await api.geoConvert(batch, ctl.signal)).results,
           signal: ctl.signal,
         });
@@ -138,7 +141,10 @@
     {notLocated}
     {loading}
     {fitKey}
-    {onopen}
+    onopen={(iri) => {
+      const n = entities.find((e) => e.n.title === iri)?.n;
+      onopen?.(iri, n ? stateOf(n) : at);
+    }}
     label="Graph map"
     emptyText="None of these entities has a geometry"
   />

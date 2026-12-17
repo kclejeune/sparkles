@@ -13,6 +13,7 @@
   import { shortLabel } from '$lib/graph';
   import { displayIri, termKey } from '$lib/rdf';
   import { datasetKindUrl, readKind } from '$lib/settings';
+  import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
   import { splitTarget } from '$lib/branches';
   import * as pf from '$lib/paths';
   import EntityPicker, { type Picked } from './EntityPicker.svelte';
@@ -23,6 +24,7 @@
     prefixes,
     at = '',
     branch = 'main',
+    graph,
     from = $bindable(null),
     to = $bindable(null),
     highlight = $bindable(null),
@@ -39,6 +41,7 @@
     at?: string;
     /** The branch the page reads, for the header. */
     branch?: string;
+    graph?: string;
     from?: Picked | null;
     to?: Picked | null;
     /** The path the graph highlights, null for all. */
@@ -104,7 +107,7 @@
     const c = new AbortController();
     weightCtl?.abort();
     weightCtl = c;
-    pf.weightProperties(ds, { at: at || undefined, signal: c.signal })
+    pf.weightProperties(ds, { graph, at: at || undefined, signal: c.signal })
       .then((w) => {
         if (weightCtl !== c) return;
         weights = w;
@@ -186,6 +189,8 @@
     fromPicker?.focus();
   }
 
+  const search = (text: string, signal: AbortSignal) =>
+    ex.search(ds, text, signal, readScope(graph, at));
   function swap() {
     if (to?.term.type === 'literal') return;
     [from, to] = [to, from];
@@ -198,6 +203,7 @@
     const s = $state.snapshot(settings) as pf.PathSettings;
     // the state and the query of this search, which the slider may move away from
     const runAt = at;
+    const runGraph = graph;
     const runTarget = ds;
     const runPhase1 = phase1;
     const live = () => ctl === c && !c.signal.aborted && ds === runTarget;
@@ -208,6 +214,7 @@
       const r = await pf.findPaths(runTarget, s, {
         at: runAt || undefined,
         phase1: runPhase1,
+        graph: runGraph,
         signal: c.signal,
       });
       if (!live()) return;
@@ -217,13 +224,22 @@
       for (const p of [from, to]) if (p?.term.type === 'uri') iris.add(p.term.value);
       let found = new Map<string, string>();
       try {
-        found = await ex.labels(runTarget, [...iris]);
+        found = await ex.labels(
+          runTarget,
+          [...iris],
+          readScope(runGraph, r.commit != null ? 'commit:' + r.commit : runAt),
+        );
       } catch {
         // labels are a nicety: the paths stand without them
       }
       if (!live()) return;
       labels = found;
-      result = { ...r, at: runAt, settings: s, query: pf.pathQuery(s, runPhase1) };
+      result = {
+        ...r,
+        at: runAt,
+        settings: s,
+        query: scopedStatement(pf.pathQuery(s, runPhase1), runGraph),
+      };
       highlight = null;
       sheetFull = wide || r.paths.length <= 1;
       announce = pf.announcement(r.paths);
@@ -262,10 +278,12 @@
   /** The query page opens with the query that found the paths shown, at its state. */
   function openInEditor() {
     if (!result) return;
-    if (onopenquery) return onopenquery(result.query, result.at);
+    const pinned = result.commit != null ? 'commit:' + result.commit : result.at;
+    if (onopenquery) return onopenquery(result.query, pinned);
     app.pendingQuery = { query: result.query, title: 'Paths' };
-    app.queryAt = result.at;
-    void goto(resolve('/query'));
+    const params = resourceParams(ds, '', graph, pinned);
+    params.delete('iri');
+    void goto(resolve('/query') + '?' + params);
   }
 
   function choose(n: number | null) {
@@ -322,7 +340,7 @@
     if (schemaLoaded || !ds) return;
     schemaLoaded = true;
     try {
-      const s = await ex.loadSchema(ds, { at: at || undefined });
+      const s = await ex.loadSchema(ds, { graph, at: at || undefined });
       schemaPreds = s.properties.map((p) => ({ iri: p.iri, label: p.label }));
     } catch {
       // the picker still takes typed IRIs
@@ -400,6 +418,7 @@
   >
     <div class="ends">
       <EntityPicker
+        {search}
         bind:this={fromPicker}
         id="path-from"
         label="From"
@@ -415,7 +434,7 @@
         disabled={to?.term.type === 'literal'}
         onclick={swap}><Icon name="swap" size={14} /></button
       >
-      <EntityPicker id="path-to" label="To" {ds} {prefixes} bind:value={to} literals />
+      <EntityPicker {search} id="path-to" label="To" {ds} {prefixes} bind:value={to} literals />
     </div>
     <fieldset class="modes">
       <legend>Mode</legend>

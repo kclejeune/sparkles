@@ -424,3 +424,22 @@ test.describe('at 390 px', () => {
     await expectNoSidewaysScroll(page, 'the diff graph');
   });
 });
+
+test('removed objects open at the base and keep their revision across Explore and Query', async ({
+  page,
+}) => {
+  await page.goto(diffUrl(3, 2));
+  await view(page).getByRole('button', { name: 'List', exact: true }).click();
+  await view(page).getByRole('button', { name: '<http://example.org/bob>', exact: true }).click();
+  await expect(page).toHaveURL(/at=commit%3A2/);
+  for (const name of ['Schema', 'Text search', 'Graph']) {
+    await page.getByRole('tab', { name, exact: true }).click();
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get('tab'))
+      .toBe(name === 'Graph' ? null : name === 'Schema' ? 'schema' : 'search');
+    await expect(page).toHaveURL(/at=commit%3A2/);
+  }
+  await page.getByRole('button', { name: 'Describe', exact: true }).click();
+  await expect(page).toHaveURL(/query\?.*at=commit%3A2/);
+  await expect(page.locator('.cm-content')).toContainText('DESCRIBE <http://example.org/bob>');
+});

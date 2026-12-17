@@ -398,3 +398,33 @@ test('the drawn nodes list searches by IRI and selects with the keyboard', async
   await row.getByRole('button', { name: 'Ada' }).press('Enter');
   await expect(row).toHaveAttribute('aria-selected', 'true');
 });
+
+test('a property with hundreds of values can be paged without expanding the graph', async ({
+  page,
+}) => {
+  await open(page);
+  const values = page.getByRole('group', { name: 'Values of ' + EX + 'member' });
+  await expect(values).toContainText('1–20 of 300');
+  await values.getByRole('button', { name: 'Next' }).press('Enter');
+  await expect(values).toContainText('21–40 of 300');
+  await expect(counts(page)).toContainText('5 nodes');
+});
+
+test('canvas setup failure leaves a searchable keyboard graph', async ({ page }) => {
+  await page.addInitScript(() => {
+    HTMLCanvasElement.prototype.getContext = new Proxy(HTMLCanvasElement.prototype.getContext, {
+      apply(target, self, args) {
+        if (args[0] === '2d') throw new Error('canvas unavailable');
+        return Reflect.apply(target, self, args);
+      },
+    });
+  });
+  await open(page);
+  const search = page.getByRole('searchbox', { name: 'Search drawn nodes' });
+  await search.fill('Ada');
+  await search.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(
+    page.getByRole('table', { name: 'Drawn nodes' }).locator('tr[aria-selected=true]'),
+  ).toContainText('Ada');
+});

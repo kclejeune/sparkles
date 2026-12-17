@@ -10,10 +10,11 @@
 </script>
 
 <script lang="ts">
+  import { readScope } from '$lib/explore-scope';
   // "Nearby" on the explorer's map card: the features within a radius of the resource's
   // geometry (`spatial:nearbyGeom`), nearest first.
   import { resolve } from '$app/paths';
-  import { exploreQuery } from '$lib/branches';
+  import { resourceParams } from '$lib/explore-scope';
   import * as api from '$lib/api';
   import { shortLabel } from '$lib/graph';
   import { isGeoLiteral, nearbyQuery, type GeoLiteral } from '$lib/geo';
@@ -24,6 +25,9 @@
 
   let {
     ds,
+    onquery,
+    graph,
+    at,
     iri,
     literal,
     prefixes,
@@ -32,6 +36,9 @@
     onselect,
   }: {
     ds: string;
+    onquery?: (query: string) => void;
+    graph?: string;
+    at?: string;
     iri: string;
     /** The resource's geometry, the centre of the search. */
     literal: GeoLiteral;
@@ -57,6 +64,7 @@
     error = null;
     try {
       const rows = await api.select(ds, nearbyQuery(iri, literal, radius, LIMIT), {
+        ...readScope(graph, at),
         send: LIMIT,
         // the nearest of a feature's geometries, when some have no distance, whatever
         // reading the dataset sets (roadmap item 1064)
@@ -89,7 +97,8 @@
     }
   }
 
-  const href = (target: string) => `${resolve('/explore')}?${exploreQuery(ds, target)}`;
+  const href = (target: string) =>
+    `${resolve('/explore')}?${resourceParams(ds, target, graph, at)}`;
   const km = (d: number) => (d < 10 ? d.toFixed(2) : d < 100 ? d.toFixed(1) : d.toFixed(0));
 </script>
 
@@ -104,6 +113,11 @@
     <button class="btn sm" onclick={search} disabled={loading}>
       {#if loading}<span class="spinner"></span>{:else}<Icon name="target" size={13} />{/if} Nearby
     </button>
+    {#if onquery}<button
+        class="btn sm"
+        onclick={() => onquery?.(nearbyQuery(iri, literal, radius, LIMIT))}
+        >Open spatial query</button
+      >{/if}
   </div>
   {#if error}
     <div class="error-box small">{error}</div>

@@ -88,6 +88,9 @@ test('an explored feature shows its map card and lists nearby features', async (
   await hits.first().click();
   await expect(hits.first()).toHaveClass(/sel/);
   await expect(map).toHaveAttribute('data-selected', '0');
+  await page.getByRole('button', { name: 'Open spatial query' }).click();
+  await expect(page.locator('.cm-content')).toContainText('spatial:nearbyGeom');
+  await expect(page.locator('.cm-content')).toContainText(PLACES + 'paris');
 });
 
 test('the Spatial index panel shows the index and starts its tasks', async ({ page }) => {
@@ -165,4 +168,15 @@ test('enabling the spatial index sends the server default predicates', async ({ 
   );
   expect(body.predicates).toHaveLength(5);
   await expect(page.getByText('Enabling the spatial index')).toBeVisible();
+});
+
+test('a geometry read failure keeps the source resource visible', async ({ page }) => {
+  await page.route('**/places/sparql**', (route) =>
+    route.request().postData()?.includes('SELECT ?geom ?lit')
+      ? route.fulfill({ status: 503, json: { error: 'geometry offline' } })
+      : route.continue(),
+  );
+  await page.goto(exploreUrl('places', PLACES + 'paris'));
+  await expect(page.getByText(/Could not read the location/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Describe', exact: true })).toBeVisible();
 });

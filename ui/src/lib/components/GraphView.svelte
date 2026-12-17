@@ -83,6 +83,7 @@
     edges,
     selected = null,
     onselect,
+    onfail,
     onexpand,
     emptyText = 'Nothing to draw',
     animate = false,
@@ -100,6 +101,7 @@
     nodes: GNode[];
     edges: GEdge[];
     selected?: string | null;
+    onfail?: (reason: string) => void;
     onselect?: (id: string | null) => void;
     onexpand?: (id: string) => void;
     emptyText?: string;
@@ -849,14 +851,20 @@
 
   onMount(() => {
     readLensColours();
-    cy = cytoscape({
-      container: host,
-      style: styles(),
-      minZoom: 0.08,
-      maxZoom: 4,
-      boxSelectionEnabled: false,
-      pixelRatio: pixelRatio(),
-    });
+    try {
+      cy = cytoscape({
+        container: host,
+        style: styles(),
+        minZoom: 0.08,
+        maxZoom: 4,
+        boxSelectionEnabled: false,
+        pixelRatio: pixelRatio(),
+      });
+    } catch (e) {
+      if (!onfail) throw e;
+      onfail(e instanceof Error ? e.message : String(e));
+      return;
+    }
     // tests read the drawn styles through the wrapper
     if (wrap) (wrap as unknown as { __cy?: Core }).__cy = cy;
     // Keep small graphs at a readable scale after fitting.
@@ -890,6 +898,13 @@
     });
     media = matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', restyle);
+    const preference = matchMedia('(prefers-reduced-motion: reduce)');
+    const motionChanged = () => {
+      motionOn = motion();
+      if (preference.matches) cy?.elements().stop(true, true);
+    };
+    preference.addEventListener('change', motionChanged);
+    return () => preference.removeEventListener('change', motionChanged);
   });
 
   onDestroy(() => {

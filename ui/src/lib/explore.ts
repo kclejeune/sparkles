@@ -1,3 +1,4 @@
+import { readScope } from './explore-scope';
 // SPARQL used by the Explore page (resource graph + ontology browser).
 import * as api from './api';
 import type { Term } from './api';
@@ -44,7 +45,12 @@ export function pickLabel(labels: (Term | undefined)[]): string | undefined {
 
 export type SearchHit = { iri: string; label?: string };
 
-export async function search(ds: string, text: string, signal?: AbortSignal): Promise<SearchHit[]> {
+export async function search(
+  ds: string,
+  text: string,
+  signal?: AbortSignal,
+  scope: api.QueryOptions = {},
+): Promise<SearchHit[]> {
   const q = sparqlString(text.toLowerCase());
   const rows = await api.select(
     ds,
@@ -62,7 +68,7 @@ SELECT ?s (SAMPLE(?l) AS ?label) WHERE {
 }
 GROUP BY ?s
 LIMIT 25`,
-    { ...opts, signal },
+    { ...opts, ...scope, signal },
   );
   return rows.map((r) => ({ iri: v(r.s)!, label: v(r.label) })).filter((h) => h.iri);
 }
@@ -142,11 +148,12 @@ export async function neighbours(
   at?: string,
   signal?: AbortSignal,
   skip: { out?: readonly string[]; inc?: readonly string[] } = {},
+  graph?: string,
 ): Promise<{ out: Neighbour[]; inc: Neighbour[]; label?: string }> {
   const node = sparqlIri(iri);
   const not = (ps: readonly string[] | undefined) =>
     ps?.length ? `\n  FILTER(?p NOT IN (${ps.map(sparqlIri).join(', ')}))` : '';
-  const o = { ...opts, ...(at ? { at } : {}), signal };
+  const o = { ...opts, ...readScope(graph, at), signal };
   const [outRows, incRows] = await Promise.all([
     api.select(
       ds,
@@ -190,9 +197,10 @@ export async function presentEdges(
   triples: readonly EdgeTriple[],
   at?: string,
   signal?: AbortSignal,
+  graph?: string,
 ): Promise<Set<string>> {
   const found = new Set<string>();
-  const o = { ...opts, ...(at ? { at } : {}), signal };
+  const o = { ...opts, ...readScope(graph, at), signal };
   const queries: string[] = [];
   for (let i = 0; i < triples.length; i += CANDIDATES_PER_QUERY) {
     const q = candidateQuery(triples.slice(i, i + CANDIDATES_PER_QUERY));
@@ -216,9 +224,10 @@ export async function details(
   iri: string,
   at?: string,
   signal?: AbortSignal,
+  graph?: string,
 ): Promise<Details> {
   const node = sparqlIri(iri);
-  const o = { ...opts, ...(at ? { at } : {}), signal };
+  const o = { ...opts, ...readScope(graph, at), signal };
   const [props, incoming, count] = await Promise.all([
     api.select(ds, `SELECT ?p ?o WHERE { ${node} ?p ?o } LIMIT 1000`, o),
     api.select(ds, `SELECT ?s ?p WHERE { ?s ?p ${node} } LIMIT 200`, o),
@@ -232,7 +241,11 @@ export async function details(
 }
 
 /** Fetch labels for many IRIs at once. */
-export async function labels(ds: string, iris: string[]): Promise<Map<string, string>> {
+export async function labels(
+  ds: string,
+  iris: string[],
+  scope: api.QueryOptions = {},
+): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!iris.length) return out;
   const chunks: string[][] = [];
@@ -245,7 +258,7 @@ SELECT ?s ?l WHERE {
   VALUES ?s { ${chunk.map(sparqlIri).join(' ')} }
   ?s ${LABEL_PATH} ?l .
 }`,
-      opts,
+      { ...opts, ...scope },
     );
     const by = new Map<string, Term[]>();
     for (const r of rows) if (r.s && r.l) by.set(v(r.s)!, [...(by.get(v(r.s)!) ?? []), r.l]);

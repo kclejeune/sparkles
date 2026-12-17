@@ -1,3 +1,4 @@
+import { readScope } from './explore-scope';
 // The path finder of Explore (docs/specs/U09-path-finder.md): the query the panel runs
 // through `SERVICE path:search`, the rows grouped into paths, and the overlay the graph
 // draws from them.
@@ -290,12 +291,12 @@ LIMIT ${limit}
 /** The weight properties of a dataset at a state, for the weight picker. */
 export async function weightProperties(
   ds: string,
-  opts: { at?: string; signal?: AbortSignal } = {},
+  opts: { graph?: string; at?: string; signal?: AbortSignal } = {},
 ): Promise<WeightProperty[]> {
   const r = await api.query(ds, weightQuery(), {
     timeout: TIMEOUT_S,
     send: 100,
-    ...(opts.at ? { at: opts.at } : {}),
+    ...readScope(opts.graph, opts.at),
     signal: opts.signal,
   });
   const vars = r.vars ?? [];
@@ -361,12 +362,12 @@ function counters(p: api.PlanNode | undefined): Record<string, unknown> | undefi
 export async function findPaths(
   ds: string,
   s: PathSettings,
-  opts: { at?: string; phase1?: boolean; signal?: AbortSignal } = {},
+  opts: { graph?: string; at?: string; phase1?: boolean; signal?: AbortSignal } = {},
 ): Promise<PathResult> {
   const r = await api.query(ds, pathQuery(s, opts.phase1 ?? true), {
     timeout: TIMEOUT_S,
     send: 1000,
-    ...(opts.at ? { at: opts.at } : {}),
+    ...readScope(opts.graph, opts.at),
     signal: opts.signal,
   });
   const vars = r.vars ?? [];

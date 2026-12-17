@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { splitTarget, MAIN } from '$lib/branches';
+  import { readScope } from '$lib/explore-scope';
   import { resolve } from '$app/paths';
   import { onMount } from 'svelte';
   import * as api from '$lib/api';
@@ -14,16 +16,20 @@
 
   let {
     ds,
+    graph,
+    at,
     prefixes,
     query = $bindable(''),
     onopen,
   }: {
     ds: string;
+    graph?: string;
+    at?: string;
     prefixes: PrefixMap;
     /** The search text (kept in the page URL). */
     query?: string;
     /** Open a subject in the graph explorer. */
-    onopen: (iri: string, label?: string) => void;
+    onopen: (iri: string, label?: string, sourceGraph?: string) => void;
   } = $props();
 
   const LIMITS = [20, 50, 100, 200];
@@ -93,7 +99,8 @@
         predicates: predicate ? [predicate] : undefined,
         lang: lang.trim() || undefined,
         limit,
-        namedGraphs,
+        namedGraphs: !graph && namedGraphs,
+        scope: readScope(graph, at),
         signal: c.signal,
       });
       if (!owns()) return;
@@ -103,7 +110,9 @@
       const iris = [
         ...new Set(found.flatMap((h) => (h.subject.type === 'uri' ? [h.subject.value] : []))),
       ];
-      const l = await ex.labels(ds, iris).catch(() => new Map<string, string>());
+      const l = await ex
+        .labels(ds, iris, readScope(graph, at))
+        .catch(() => new Map<string, string>());
       if (owns()) labels = l;
     } catch (e) {
       if (!owns() || (e instanceof DOMException && e.name === 'AbortError')) return;
@@ -135,7 +144,13 @@
     };
   });
 
-  const datasetHref = $derived(resolve('/datasets/[name]', { name: ds }));
+  const datasetHref = $derived.by(() => {
+    const { name, branch } = splitTarget(ds);
+    return (
+      resolve('/datasets/[name]', { name }) +
+      (branch === MAIN ? '' : '?branch=' + encodeURIComponent(branch))
+    );
+  });
 </script>
 
 <div class="wrap" bind:this={panel}>
@@ -173,7 +188,7 @@
       aria-label="Language tag"
     />
     <label class="check" title="Search the named graphs too (the default graph only otherwise)">
-      <input type="checkbox" bind:checked={namedGraphs} onchange={run} /> named graphs
+      <input type="checkbox" disabled={!!graph} bind:checked={namedGraphs} onchange={run} /> named graphs
     </label>
     <select class="select sm" bind:value={limit} onchange={run} aria-label="Results">
       {#each LIMITS as n (n)}<option value={n}>top {n}</option>{/each}
@@ -237,7 +252,7 @@
                       <button
                         class="open"
                         title="Open {iri} in the graph"
-                        onclick={() => onopen(iri, labels.get(iri))}
+                        onclick={() => onopen(iri, labels.get(iri), h.graph)}
                         >{labels.get(iri) ?? shortLabel(iri, prefixes)}</button
                       >
                       <span class="iri mono faint">{displayIri(iri, prefixes)}</span>

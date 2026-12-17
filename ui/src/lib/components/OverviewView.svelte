@@ -1050,10 +1050,14 @@
           onselect={(k) => (selected = k)}
           onopen={(k) => open(k)}
           {onlayout}
-          onfail={(r) => (failReason = r)}
+          onfail={(r) => {
+            failReason = r;
+            listView = true;
+          }}
         />
       {:else}
         <GraphView
+          onfail={() => (listView = true)}
           nodes={gnodes}
           edges={gedges}
           {selected}

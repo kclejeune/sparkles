@@ -18,7 +18,7 @@ import { selectDataset } from '../helpers/query';
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
 const EX = 'http://example.org/';
-const SHOTS = '../target/audits/u09-path-finder';
+const SHOTS = 'test-results/.artifacts/u09-path-finder';
 
 const update = (request: APIRequestContext, sparql: string, message: string) =>
   request
@@ -56,7 +56,8 @@ test.beforeEach(async ({ page }) => {
   await selectDataset(page, 'paths9');
 });
 
-const edgeLabels = async (page: Page) => (await drawn(page)).edges.map(([l]) => l);
+const edgeLabels = async (page: Page) =>
+  (await drawn(page)).edges.map(([l]) => (l.startsWith(EX) ? l.slice(EX.length) : l));
 
 type CyLike = {
   elements(sel?: string): {
@@ -292,6 +293,7 @@ test('Open in editor takes the search to the query page', async ({ page }) => {
   await expect(list(page).getByRole('option')).toHaveCount(1);
   await panel(page).getByRole('button', { name: 'Open in editor' }).click();
   await expect(page).toHaveURL(/\/ui\/query/);
+  await expect(page).toHaveURL(/at=commit%3A2/);
   await expect(page.locator('.cm-content')).toContainText('path:search');
 });
 
@@ -332,6 +334,7 @@ test('a search keeps the state it ran at, and Open in editor runs it again', asy
   await choose(page, 'To', 'Lyon', /Lyon/);
   await panel(page).getByRole('button', { name: 'Open in editor' }).click();
   await expect(page).toHaveURL(/\/ui\/query/);
+  await expect(page).toHaveURL(/at=commit%3A1/);
   await expect(page.locator('.cm-content')).toContainText('bob');
   await expect(page.locator('.cm-content')).not.toContainText('lyon');
 });

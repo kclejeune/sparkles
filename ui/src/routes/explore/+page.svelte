@@ -11,7 +11,8 @@
   import * as ex from '$lib/explore';
   import { fmtCompact, fmtInt } from '$lib/format';
   import { shortLabel } from '$lib/graph';
-  import { displayIri, isVectorLiteral, literalText, RDF_TYPE, termKey } from '$lib/rdf';
+  import { readScope, resourceParams, scopedStatement } from '$lib/explore-scope';
+  import { sparqlIri, displayIri, isVectorLiteral, literalText, RDF_TYPE, termKey } from '$lib/rdf';
   import { Generation, isAbort, LatestRun } from '$lib/supersede';
   import { parseCompact } from '$lib/compact';
   import {
@@ -82,6 +83,7 @@
   import DiffGraph from '$components/DiffGraph.svelte';
   import { quadIds, seqOf, stepAnnouncement, STEP_QUADS } from '$lib/diff-graph';
   import TextSearchView from '$components/TextSearchView.svelte';
+  import PagedRows from '$components/PagedRows.svelte';
   import GraphListView, { type ListRow } from '$components/GraphListView.svelte';
   import LensMenu from '$components/LensMenu.svelte';
   import LensLegend from '$components/LensLegend.svelte';
@@ -147,6 +149,11 @@
   // the branch and the state the page reads
   useAskTarget(() => ({ branch: overviewBranch, at: timeActive && exAt ? exAt : null }));
 
+  /** Graph whose triples are counted: `default`, `union` or a graph IRI. */
+  let schemaGraph = $state(page.url.searchParams.get('graph') || 'default');
+  const graph = $derived(
+    schemaGraph === 'default' || schemaGraph === 'union' ? undefined : schemaGraph,
+  );
   type Tab = 'graph' | 'schema' | 'search';
   const urlTab = page.url.searchParams.get('tab');
   let tab = $state<Tab>(urlTab === 'schema' || urlTab === 'search' ? urlTab : 'graph');
@@ -936,8 +943,9 @@
         triples,
         against ? undefined : from,
         c.signal,
+        graph,
       ),
-      ex.presentEdges(onBranch(name, overviewBranch), triples, later || undefined, c.signal),
+      ex.presentEdges(onBranch(name, overviewBranch), triples, later || undefined, c.signal, graph),
     ])
       .then(([before, after]) => {
         if (c.signal.aborted) return;
@@ -1355,13 +1363,20 @@
    * neighbours, and each predicate with many as one group node (ROADMAP item 725).
    */
   async function readNeighbourhood(target: string, iri: string, at?: string, signal?: AbortSignal) {
-    const plan = grp.planFanout(await grp.fanout(target, iri, at, signal));
+    const plan = grp.planFanout(await grp.fanout(target, iri, at, signal, graph));
     // a label is read from the resource's own edges, so those predicates are never grouped
     const keep = (f: grp.Fan) => !f.incoming && ex.LABEL_IRIS.includes(f.predicate);
     const groups = plan.groups.filter((f) => !keep(f));
     const skip = (incoming: boolean) =>
       groups.filter((f) => f.incoming === incoming).map((f) => f.predicate);
-    const r = await ex.neighbours(target, iri, at, signal, { out: skip(false), inc: skip(true) });
+    const r = await ex.neighbours(
+      target,
+      iri,
+      at,
+      signal,
+      { out: skip(false), inc: skip(true) },
+      graph,
+    );
     return { r, groups };
   }
 
@@ -1504,6 +1519,7 @@
         : { from: exFrom }),
       to: exAt || 'head',
       terms: iris,
+      graph,
       quads: true,
       limit: 5000,
       signal,
@@ -1518,12 +1534,13 @@
       const leftDs = exAgainst ? `${name}@${exAgainst}` : onBranch(name, overviewBranch);
       const leftAt = exAgainst ? undefined : exFrom;
       const [before, after] = await Promise.all([
-        ex.presentEdges(leftDs, [...plan.addedTriples.values()], leftAt, signal),
+        ex.presentEdges(leftDs, [...plan.addedTriples.values()], leftAt, signal, graph),
         ex.presentEdges(
           onBranch(name, overviewBranch),
           plan.ghostEdges.map((g) => g.triple),
           exAt || undefined,
           signal,
+          graph,
         ),
       ]);
       if (!owns()) return;
@@ -1589,6 +1606,7 @@
       wanted.map((w) => w.triple),
       at,
       signal,
+      graph,
     );
     const by = new Map<string, { gid: string; owner: string; members: grp.Member[] }>();
     for (const w of wanted) {
@@ -1738,6 +1756,7 @@
         from: fromAt,
         to: toAt,
         terms: iris,
+        graph,
         quads: true,
         limit: STEP_QUADS,
         signal,
@@ -1788,6 +1807,7 @@
             [...candidates.values()],
             `commit:${d.to.commit.seq}`,
             signal,
+            graph,
           )
         : new Set<string>();
       if (!owns()) return;
@@ -1888,6 +1908,7 @@
   });
 
   async function focusOn(iri: string, label?: string, fromUrl = false) {
+    if (tab !== 'graph' && (exAt || exCompare)) graphTimeOpen = true;
     resetGraph();
     // This expansion already reads the destination state. A simultaneous slider
     // change must not replay the empty expansion log over the new focus.
@@ -1906,6 +1927,7 @@
   function syncUrl(iri: string | null) {
     const p = new URLSearchParams();
     if (ds) p.set('ds', ds);
+    if (schemaGraph !== 'default') p.set('graph', schemaGraph);
     if (iri) p.set('iri', iri);
     if (tab !== 'graph') p.set('tab', tab);
     if (canvasMode === 'map' && tab === 'graph') p.set('map', '1');
@@ -1925,9 +1947,10 @@
       if (diffView.group) p.set('group', 'class');
     }
     const timed =
-      tab === 'schema'
+      tab === 'search' ||
+      (tab === 'schema'
         ? schemaTimeOpen
-        : tab === 'graph' && (graphTimeOpen || (!!iri && stripOpen && sideTab === 'props'));
+        : tab === 'graph' && (graphTimeOpen || (!!iri && stripOpen && sideTab === 'props')));
     if (timed) {
       if (exAt) p.set('at', exAt);
       if (exCompare && exFrom) p.set('from', exFrom);
@@ -1987,7 +2010,7 @@
   async function loadDetails(id: string) {
     const n = nodes[id];
     const at = timeActive ? exAt : '';
-    const key = `${id}|${at}`;
+    const key = `${id}|${at}|${graph ?? ''}`;
     if (!n || n.term.type !== 'uri' || !ds || detailCache[key]) return;
     const gen = graphGen.current;
     // a newer read of properties supersedes this one, which stops on the server too
@@ -1995,7 +2018,7 @@
     const signal = detailRuns.signal('entity');
     let d: ex.Details | { error: string };
     try {
-      d = await ex.details(resourceTarget!, n.iri, at || undefined, signal);
+      d = await ex.details(resourceTarget!, n.iri, at || undefined, signal, graph);
       if (timeActive && at === exAt) strip?.accept();
     } catch (e) {
       if (isAbort(e)) return;
@@ -2055,9 +2078,15 @@
     syncUrl(null);
   }
 
+  function openQuery(query: string, title: string) {
+    if (!resourceTarget) return;
+    const params = resourceParams(resourceTarget, '', graph, timeActive ? exAt : undefined);
+    params.delete('iri');
+    app.pendingQuery = { query: scopedStatement(query, graph), title };
+    goto(resolve('/query') + '?' + params);
+  }
   function describeInQuery(iri: string) {
-    app.pendingQuery = { query: `DESCRIBE <${iri}>`, title: shortLabel(iri, prefixes) };
-    goto(resolve('/query'));
+    openQuery(`DESCRIBE ${sparqlIri(iri)}`, shortLabel(iri, prefixes));
   }
 
   async function copy(text: string) {
@@ -2073,7 +2102,7 @@
 
   const selected = $derived(selectedId ? nodes[selectedId] : null);
   const detail = $derived(
-    selectedId ? detailCache[`${selectedId}|${timeActive ? exAt : ''}`] : undefined,
+    selectedId ? detailCache[`${selectedId}|${timeActive ? exAt : ''}|${graph ?? ''}`] : undefined,
   );
   const grouped = $derived.by(() => {
     if (!detail || 'error' in detail) return [];
@@ -2201,16 +2230,14 @@
         `The query names the first ${VALUES_CAP.toLocaleString('en-US')} entities`,
         `${(ids.length - list.length).toLocaleString('en-US')} more were left out.`,
       );
-    app.pendingQuery = { query: selectionQuery(list), title: 'Selection' };
-    goto(resolve('/query'));
+    openQuery(selectionQuery(list), 'Selection');
   }
 
   /** Explore's Apply to query: a query for the set under the brushes, in a new Query tab. */
   function applyFacets(brushes: Brush[]) {
     if (!facetWithin) return;
     const list = Object.entries(prefixes).map(([prefix, iri]) => ({ prefix, iri }));
-    app.pendingQuery = { query: setQuery(facetWithin, brushes, list), title: 'Facets' };
-    goto(resolve('/query'));
+    openQuery(setQuery(facetWithin, brushes, list), 'Facets');
   }
   const comment = $derived(grouped.find(([p]) => p === RDFS_COMMENT)?.[1]);
 
@@ -2253,7 +2280,7 @@
       // a failed label search leaves the Open row, which needs no answer
       let hits: Awaited<ReturnType<typeof ex.search>> = [];
       try {
-        hits = await ex.search(name, q, signal);
+        hits = await ex.search(onBranch(name, overviewBranch), q, signal, readScope(graph, exAt));
       } catch (e) {
         if (signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
       }
@@ -2300,7 +2327,11 @@
   async function sampleOf(cls: string) {
     if (!ds) return;
     try {
-      const rows = await api.select(ds, `SELECT ?s WHERE { ?s a <${cls}> } LIMIT 1`);
+      const rows = await api.select(
+        resourceTarget!,
+        `SELECT ?s WHERE { ?s a ${sparqlIri(cls)} } LIMIT 1`,
+        readScope(graph, exAt),
+      );
       const s = rows[0]?.s;
       if (s?.type === 'uri') void focusOn(s.value);
       else toasts.push('info', 'No IRI instances of that class');
@@ -2320,8 +2351,6 @@
   let classFilter = $state('');
   let propFilter = $state('');
   let schemaView = $state<'classes' | 'properties'>('classes');
-  /** Graph whose triples are counted: `default`, `union` or a graph IRI. */
-  let schemaGraph = $state('default');
   /** Count materialized inferences (only offered when the dataset has them). */
   let schemaInferences = $state(true);
   /** The "Draft shapes" dialog. */
@@ -2367,17 +2396,17 @@
         signal,
       };
       const [s, before] = await Promise.all([
-        ex.loadSchema(name, { ...o, at }),
+        ex.loadSchema(onBranch(name, overviewBranch), { ...o, at }),
         from
-          ? ex.loadSchema(name, { ...o, at: from })
+          ? ex.loadSchema(onBranch(name, overviewBranch), { ...o, at: from })
           : other
             ? ex.loadSchema(`${name}@${other}`, o)
             : Promise.resolve(null),
       ]);
       if (!owns()) return;
-      const first = schemaFor !== name;
+      const first = schemaFor !== resourceTarget;
       schema = s;
-      schemaFor = name;
+      schemaFor = resourceTarget;
       schemaDelta = before ? schemaChanges(before, s) : null;
       schemaAnnounce = schemaDelta ? schemaAnnouncement(schemaDelta) : '';
       schemaReadMs = performance.now() - t0;
@@ -2435,6 +2464,8 @@
 
   function setSchemaGraph(g: string) {
     schemaGraph = g;
+    syncUrl(focusId ? (nodes[focusId]?.iri ?? null) : null);
+    if (focusId) void rereadGraph();
     if (ds) void loadSchema(ds);
   }
 
@@ -2489,7 +2520,7 @@
   // the profile of the selected class, read again when the class or the selection changes
   $effect(() => {
     const iri = selectedClass;
-    const name = ds;
+    const name = resourceTarget;
     // the profile is of the state the schema shows
     const at = schemaTimeOpen && exAt ? exAt : undefined;
     const key = `${name} ${schemaGraph} ${schemaInferences} ${schemaFor} ${iri} ${at ?? ''}`;
@@ -2561,7 +2592,7 @@
   });
 
   $effect(() => {
-    if (tab === 'schema' && ds && schemaFor !== ds && !schemaLoading)
+    if (tab === 'schema' && ds && schemaFor !== resourceTarget && !schemaLoading)
       untrack(() => loadSchema(ds!));
   });
 
@@ -2594,6 +2625,10 @@
   });
 
   function setTab(t: Tab) {
+    if (exAt || exCompare) {
+      if (t === 'schema') schemaTimeOpen = true;
+      if (t === 'graph') graphTimeOpen = true;
+    }
     tab = t;
     syncUrl(focusId && nodes[focusId] ? nodes[focusId].iri : null);
   }
@@ -2731,19 +2766,25 @@
       <a class="btn" href={resolve('/datasets')}>Go to Datasets</a>
     </div>
   {:else if tab === 'search'}
-    {#key ds}
+    {#key JSON.stringify([resourceTarget, graph, exAt])}
       <TextSearchView
-        {ds}
+        ds={resourceTarget ?? ds}
+        {graph}
+        at={exAt}
         {prefixes}
         bind:query={textQuery}
-        onopen={(iri, label) => focusOn(iri, label)}
+        onopen={(iri, label, source) => {
+          if (source) schemaGraph = source;
+          void focusOn(iri, label);
+        }}
       />
     {/key}
   {:else if tab === 'graph' && diffView}
     <div class="diff-host">
       {#key `${ds}|${diffKey}`}
         <DiffGraph
-          ds={diffView.branch ? `${ds}@${diffView.branch}` : ds}
+          {graph}
+          ds={onBranch(ds, diffView.branch || overviewBranch)}
           from={diffView.from}
           to={diffView.to}
           group={diffView.group}
@@ -2754,9 +2795,10 @@
             diffView = { ...diffView, from: c.from, to: c.to, group: c.group };
             syncUrl(focusId && nodes[focusId] ? nodes[focusId].iri : null);
           }}
-          onopen={(iri) => {
-            diffView = null;
-            void focusOn(iri);
+          onopen={(iri, at) => {
+            if (!ds || !diffView) return;
+            const target = onBranch(ds, diffView.branch || overviewBranch);
+            void goto(resolve('/explore') + '?' + resourceParams(target, iri, graph, at));
           }}
         />
       {/key}
@@ -3041,13 +3083,20 @@
           {#if canvasMode === 'map' && ds && !pathsOpen}
             <div class="cy-host">
               <GraphMap
+                {graph}
                 ds={resourceTarget ?? ds}
                 nodes={gNodes}
                 edges={gEdges}
                 at={mapAt}
                 fromAt={mapFromAt}
                 fitKey={focusId ?? ''}
-                onopen={(iri) => focusOn(iri)}
+                onopen={(iri, at) => {
+                  if (at !== mapAt && resourceTarget)
+                    void goto(
+                      resolve('/explore') + '?' + resourceParams(resourceTarget, iri, graph, at),
+                    );
+                  else void focusOn(iri);
+                }}
               />
             </div>
           {:else}
@@ -3088,10 +3137,14 @@
                   marked={largeMarked}
                   dimEmpty={selection.active}
                   pathFocus={pathHighlight}
-                  onfail={(reason) => (webglOff = reason)}
+                  onfail={(reason) => {
+                    webglOff = reason;
+                    listView = true;
+                  }}
                 />
               {:else}
                 <GraphView
+                  onfail={() => (listView = true)}
                   bind:this={graphView}
                   showControls={!nodeCount}
                   animate={graphTimeOpen}
@@ -3222,8 +3275,9 @@
       {/if}
       {#if pathsOpen && ds}
         <aside class="side side-paths" aria-label="Path finder">
-          {#key resourceTarget}
+          {#key JSON.stringify([resourceTarget, graph])}
             <PathPanel
+              {graph}
               bind:this={pathPanel}
               ds={resourceTarget ?? ds}
               {prefixes}
@@ -3255,6 +3309,7 @@
           {:else if selected?.group}
             {@const g = selected.group}
             <ExploreGroup
+              {graph}
               ds={resourceTarget ?? ds}
               at={timeActive && graphTimeOpen ? exAt : ''}
               spec={g}
@@ -3337,6 +3392,7 @@
                       href={routes.browse(ds, {
                         iri: n.iri,
                         branch: overviewBranch,
+                        graph,
                         at: timeActive && exAt ? exAt : null,
                       })}
                       title="This term's page in Browse"><Icon name="book" size={13} /> Open page</a
@@ -3504,6 +3560,9 @@
                 <h3 class="sub">
                   Properties <span class="count-badge">{fmtInt(detail.props.length)}</span>
                 </h3>
+                {#if detail.props.length === 1000}<p class="faint">
+                    Only the first 1,000 outgoing values were loaded.
+                  </p>{/if}
                 {#if grouped.length === 0}
                   <p class="faint">No outgoing triples. This IRI is only used as an object.</p>
                 {/if}
@@ -3513,29 +3572,32 @@
                       <tr>
                         <th title={p}><span class="t-iri">{displayIri(p, prefixes)}</span></th>
                         <td>
-                          {#each values.slice(0, 20) as o (termKey(o))}
-                            {@const eid = valueEdge(n.id, p, o)}
-                            {@const inferred = lenses.encoding.inferred.has(eid)}
-                            <div class="val" data-why-edge={inferred ? eid : undefined}>
-                              <TermView
-                                term={o}
-                                {prefixes}
-                                expandable
-                                onopen={(iri) => addLinked(n.id, p, { type: 'uri', value: iri })}
-                              />
-                              {#if inferred}
-                                <button
-                                  class="why-btn"
-                                  title="Why is this inferred? (W)"
-                                  aria-label="Why is {displayIri(p, prefixes)} inferred?"
-                                  onclick={() => openWhyEdge(eid)}>ⓘ Why?</button
-                                >
-                              {/if}
-                            </div>
-                          {/each}
-                          {#if values.length > 20}<div class="faint">
-                              +{values.length - 20} more
-                            </div>{/if}
+                          {#key detail}
+                            <PagedRows rows={values} size={20} label={'Values of ' + p}>
+                              {#snippet children(visible)}
+                                {#each visible as o (termKey(o))}
+                                  {@const eid = valueEdge(n.id, p, o)}
+                                  {@const inferred = lenses.encoding.inferred.has(eid)}
+                                  <div class="val" data-why-edge={inferred ? eid : undefined}>
+                                    <TermView
+                                      term={o}
+                                      {prefixes}
+                                      expandable
+                                      onopen={(iri) =>
+                                        addLinked(n.id, p, { type: 'uri', value: iri })}
+                                    />
+                                    {#if inferred}
+                                      <button
+                                        class="why-btn"
+                                        title="Why is this inferred? (W)"
+                                        aria-label="Why is {displayIri(p, prefixes)} inferred?"
+                                        onclick={() => openWhyEdge(eid)}>ⓘ Why?</button
+                                      >
+                                    {/if}
+                                  </div>
+                                {/each}
+                              {/snippet}</PagedRows
+                            >{/key}
                         </td>
                       </tr>
                     {/each}
@@ -3544,6 +3606,9 @@
 
                 {#key n.iri}
                   <GeoMapCard
+                    onquery={(query) => openQuery(query, 'Nearby')}
+                    {graph}
+                    at={timeActive ? exAt : undefined}
                     ds={resourceTarget ?? ds}
                     iri={n.iri}
                     props={detail.props}
@@ -3569,26 +3634,35 @@
                 {#if detail.incoming.length === 0}
                   <p class="faint">Nothing points to this resource.</p>
                 {:else}
-                  <table class="props">
-                    <tbody>
-                      {#each detail.incoming.slice(0, 100) as r (termKey(r.s) + r.p)}
-                        <tr>
-                          <td class="inc-s">
-                            <TermView
-                              term={r.s}
-                              {prefixes}
-                              onopen={(iri) =>
-                                addLinked(n.id, r.p, { type: 'uri', value: iri }, true)}
-                            />
-                          </td>
-                          <th title={r.p}><span class="t-iri">{displayIri(r.p, prefixes)}</span></th
-                          >
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                  {#if detail.incomingTotal > 100}<p class="faint more-note">
-                      Showing 100 of {fmtInt(detail.incomingTotal)}.
+                  {#key detail}<PagedRows
+                      rows={detail.incoming}
+                      size={100}
+                      label="Incoming references"
+                    >
+                      {#snippet children(visible)}
+                        <table class="props">
+                          <tbody>
+                            {#each visible as r (termKey(r.s) + r.p)}
+                              <tr>
+                                <td class="inc-s">
+                                  <TermView
+                                    term={r.s}
+                                    {prefixes}
+                                    onopen={(iri) =>
+                                      addLinked(n.id, r.p, { type: 'uri', value: iri }, true)}
+                                  />
+                                </td>
+                                <th title={r.p}
+                                  ><span class="t-iri">{displayIri(r.p, prefixes)}</span></th
+                                >
+                              </tr>
+                            {/each}
+                          </tbody>
+                        </table>
+                      {/snippet}</PagedRows
+                    >{/key}
+                  {#if detail.incomingTotal > detail.incoming.length}<p class="faint more-note">
+                      Loaded {detail.incoming.length} of {fmtInt(detail.incomingTotal)}.
                     </p>{/if}
                 {/if}
               </div>
@@ -3652,7 +3726,9 @@
             <span
               class="faint small"
               title="Exact counts at this snapshot ({fmtInt(schema.totals.triples)} triples)"
-              >{ex.snapshotLine(schema.snapshot)}</span
+              >{ex.snapshotLine(schema.snapshot)} · {fmtInt(schema.totals.classes)} classes, {fmtInt(
+                schema.totals.predicates,
+              )} predicates in the report</span
             >
           {/if}
           <span class="spacer"></span>
@@ -4129,7 +4205,7 @@
   />
   <SchemaDiffDialog
     bind:open={diffOpen}
-    {ds}
+    ds={resourceTarget ?? ds}
     graph={schemaGraph}
     reasoning={hasInferences ? schemaInferences : undefined}
     {prefixes}
