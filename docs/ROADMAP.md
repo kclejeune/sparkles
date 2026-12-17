@@ -16,8 +16,9 @@ collection grows.
 
 The [feature guide](FEATURES.md) explains what works today. Looking for a
 numbered item or an older bookmark? The [engineering index](ROADMAP-DETAILS.md#contents)
-lists the original sections. Existing section links work with
-`ROADMAP-DETAILS.md` in place of `ROADMAP.md`.
+lists the active sections. Active section links work with `ROADMAP-DETAILS.md`
+in place of `ROADMAP.md`, while archived delivery-step sections live in the
+[changelog](../CHANGELOG.md#pre-wave-d-delivery-checks).
 
 [What comes first](#delivery-checks) · [What follows](#delivery-priorities) · [Engineering reference](#engineering-reference)
 
@@ -31,6 +32,9 @@ Completed checks are archived in the
 improvements ship as they are ready.
 
 ### Complete the workflows
+
+Four end-to-end workflows set the baseline across the command line, libraries,
+server and Workbench.
 
 | Who | What a complete workflow looks like |
 |---|---|

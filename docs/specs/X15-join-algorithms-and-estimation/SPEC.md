@@ -292,7 +292,7 @@ change.
 
 ### Pre-Wave D composite keys and charged statistics
 
-Eager joins and bounded counts compute composite probe keys on demand with transitive
-collation tie ordering (`2d6c40e10`, `f211c59af`). Full builds and compaction share
-charged statistics collection, stream incremental hub updates under a hard cap and
-retain incremental statistics credit through serialization (`335cdef9b`, `db2a869e7`).
+Eager joins and bounded counts compute composite probe keys on demand (`2d6c40e10`).
+Full builds and compaction share charged statistics collection, stream incremental hub
+updates under a hard cap and retain incremental statistics credit through serialization
+(`335cdef9b`, `db2a869e7`).

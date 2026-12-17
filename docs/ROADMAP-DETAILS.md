@@ -71,7 +71,9 @@ of failure before the clients implement it. Ship verified improvements in
 small releases throughout this sequence.
 
 A required check passes when its example works against the assembled build.
-For experiments, record the measured outcome. Collect baselines early.
+For experiments, record the measured outcome. Collect baselines early. The
+table below lists the prerequisites that remain before later waves and pursued
+Wave G extensions begin.
 
 | Before starting | Verify first |
 |---|---|
@@ -1591,7 +1593,7 @@ Rows that need backend work name it first.
 | 639 | **Mappings across datasets in the thesaurus editor.** A mapping's target in another dataset is shown by its IRI, and the relations tab lists the mappings a concept states and not those other concepts state about it. Read the target's labels from its dataset and list the inverse mappings beside the stated ones. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor) | S |
 | 640 | **SKOS-XL label relations.** The thesaurus editor edits SKOS-XL labels and their literal forms but not `skosxl:labelRelation` links between labels, such as acronyms and their expansions. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor) | S |
 | 641 | **SKOS rules beside a dataset's own shapes.** Installing the SKOS shapes as a write guard replaces the dataset's guard, so a dataset cannot enforce its own shapes and the SKOS rules together. Let a guard combine several shapes sources, such as stored shapes and the built-in SKOS shapes. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor), [C10](specs/C10-write-time-validation.md) | M |
-| 642 | **Graph scope and commit preconditions for editing forms.** Forms find a resource's shapes through the default graph, read its values from every graph, write where the dataset's `forms` setting says, and check each changed field's stored values rather than a commit. Let a request scope the model, check and save to one graph, nested nodes and list cells included, and carry `If-Match`, so the thesaurus editor's notes and members forms can edit a dataset with several graphs and fail on any commit since the page loaded. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor), [U02](specs/U02-shape-driven-forms/README.md) | M |
+| 642 | **Commit preconditions for general editing forms.** Scoped form requests and the thesaurus editor's notes and members forms now target a single stored graph with branch-and-head checks (`412dbaddc`, `371cddf29`). Extend `If-Match` commit preconditions to unscoped editing forms, and let scoped thesaurus forms work under partial graph grants where authorized. | [U12](specs/U12-ontology-workbench/SPEC.md#thesaurus-editor), [U02](specs/U02-shape-driven-forms/README.md) | S |
 | 662 | **Faster DL queries outside EL.** EL instance queries now reuse item 590's kept classification with assertions, while a query outside OWL 2 EL still copies the ontology into memory for the RL rules each time. Keep the RL copy between queries of one commit. | [U12](specs/U12-ontology-workbench/SPEC.md#dl-query) | S |
 
 | 285 | **Explain intensional query result cells.** Offer a Why? action on a result row when the query's triple pattern was intensional, carrying the row bindings into the existing explanation panel. | [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | S–M |

@@ -1169,6 +1169,6 @@ exclusions (`3fb65ca3c`, `d06c75658`). Graph-scoped reasoning changes probe expl
 deletion paths on demand (`0e6b722cd`), and reasoning diagnostics reuse authorized
 hypothesis overlays with batched assertion probes (`80ff2302b`, `8806f64f4`).
 Single-cycle closure inputs recognize one directed cycle before allocating component
-scratch (`019b66b63`); quiet-`forge` latency confirmation against the baseline remains
+scratch (`019b66b63`). Quiet-`forge` latency confirmation against the baseline remains
 tracked under item 1753, and SWRL equality and property chains remain open under item
 971.

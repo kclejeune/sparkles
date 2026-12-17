@@ -1089,9 +1089,12 @@ readable windows wider than the earlier text named.
 ### Pre-Wave D storage, compaction and resource admission
 
 Point reads remain sparse through repeated cache eviction with checked block-key
-boundaries (`173634c9b`), and both vocabulary openers validate offsets, key lengths and
-numeric ranks while polling sparse comparisons and refusing corrupt base probes before
-delta allocation (`5b9289679`, `6585e6eae`, `b81344c14`). Bulk loading routes parsing,
+boundaries (`173634c9b`). Sparse vocabulary writers check key widths and cumulative
+offsets while numeric column writers fall back to lexical vocabulary keys on `u32` rank
+overflow (`82464e1c8`, `5b9289679`). On the reader side, vocabulary openers validate
+boundary offsets and block counts consistently while normal opens defer interior offset
+checks until lookup (`250ed42d1`), poll sparse key comparisons (`6585e6eae`) and refuse
+corrupt base probes before delta allocation (`b81344c14`). Bulk loading routes parsing,
 vocabulary, sorting and statistics through shared bulk-load grants (`270fc1bab`),
 loads independent documents concurrently under one byte grant (`e7f3a7f8d`,
 `db2a869e7`), and shares exact per-graph replacement staging (`f53caa11c`, `250ed42d1`).
