@@ -2702,6 +2702,208 @@ fn eval_has_key_1(
     Ok(())
 }
 
+/// A subject with several values per column can have exponentially many
+/// tuples. Probe a column's (property, value) postings instead. A bounded
+/// union covers every possible partner, including subjects whose other
+/// columns will use the dense tuple path.
+struct KeyProbe<'g> {
+    values: BaseMemo<'g>,
+    postings: BaseMemo<'g>,
+    check: BaseMemo<'g>,
+    rdf_type: u64,
+    class: u64,
+    de: u32,
+    not_literal: bool,
+}
+
+enum KeyMatch {
+    Dense,
+    Done,
+    Capped,
+}
+
+impl<'g> KeyProbe<'g> {
+    fn new(g: &'g Graph, rdf_type: u64, class: u64, de: u32, not_literal: bool) -> Self {
+        Self {
+            values: BaseMemo::new(g),
+            postings: BaseMemo::new(g),
+            check: BaseMemo::new(g),
+            rdf_type,
+            class,
+            de,
+            not_literal,
+        }
+    }
+
+    /// Process a full scan's subject once. Only dense subjects need to
+    /// revisit this code for each further value of the first property.
+    fn full_subject(
+        &mut self,
+        x: u64,
+        props: &[u64],
+        needs_tuple: &mut FxHashMap<u64, bool>,
+        emitter: &mut Emitter<'_>,
+        poll: &mut Poll<'_>,
+    ) -> anyhow::Result<KeyMatch> {
+        if let Some(&dense) = needs_tuple.get(&x) {
+            return Ok(if dense {
+                KeyMatch::Dense
+            } else {
+                KeyMatch::Done
+            });
+        }
+        let result = if holds_triple(
+            self.values.g,
+            &mut self.check,
+            &[x, self.rdf_type, self.class],
+            self.de,
+        )? {
+            self.subject(x, props, emitter, poll)?
+        } else {
+            KeyMatch::Done
+        };
+        if !matches!(result, KeyMatch::Capped) {
+            map_reserve_one_charged(needs_tuple, emitter.work_held)?;
+            needs_tuple.insert(x, matches!(result, KeyMatch::Dense));
+        }
+        Ok(result)
+    }
+
+    fn subject(
+        &mut self,
+        x: u64,
+        props: &[u64],
+        emitter: &mut Emitter<'_>,
+        poll: &mut Poll<'_>,
+    ) -> anyhow::Result<KeyMatch> {
+        let g = self.values.g;
+        if self.not_literal && emitter.terms.kind(x) == Kind::Literal {
+            return Ok(KeyMatch::Done);
+        }
+        // A single tuple already has a linear, spanning-bucket evaluator.
+        let mut multi = false;
+        for &p in props {
+            poll.tick()?;
+            let mut first = None;
+            scan_triples(
+                g,
+                &mut self.values,
+                Some(x),
+                p,
+                None,
+                0,
+                self.de,
+                emitter.work_held,
+                poll,
+                |t, _, _| {
+                    multi = *first.get_or_insert(t[2]) != t[2];
+                    Ok(!multi)
+                },
+            )?;
+            if first.is_none() {
+                return Ok(KeyMatch::Done);
+            }
+            if multi {
+                break;
+            }
+        }
+        if !multi {
+            return Ok(KeyMatch::Dense);
+        }
+
+        // Keep the probe on the stack. Abandon a dense posting before
+        // emitting anything, so the original bucket evaluator can take over.
+        const MAX_PEERS: usize = 8;
+        for &seed in props {
+            poll.tick()?;
+            let mut peers = [0; MAX_PEERS];
+            let mut count = 0;
+            let mut dense = false;
+            scan_triples(
+                g,
+                &mut self.values,
+                Some(x),
+                seed,
+                None,
+                0,
+                self.de,
+                emitter.work_held,
+                poll,
+                |value, held, poll| {
+                    scan_triples(
+                        g,
+                        &mut self.postings,
+                        None,
+                        seed,
+                        Some(value[2]),
+                        0,
+                        self.de,
+                        held,
+                        poll,
+                        |t, _, _| {
+                            let y = t[0];
+                            if y != x && !peers[..count].contains(&y) {
+                                if count == MAX_PEERS {
+                                    dense = true;
+                                    return Ok(false);
+                                }
+                                peers[count] = y;
+                                count += 1;
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    Ok(!dense)
+                },
+            )?;
+            if dense {
+                continue;
+            }
+            'candidate: for &y in &peers[..count] {
+                poll.tick()?;
+                if (self.not_literal && emitter.terms.kind(y) == Kind::Literal)
+                    || same_value(emitter.terms, x, y)
+                    || !holds_triple(g, &mut self.check, &[y, self.rdf_type, self.class], self.de)?
+                {
+                    continue;
+                }
+                // Join the actual graph terms, including dt-eq facts. Numeric
+                // value equality is not a transitive key for a hash table.
+                for &p in props {
+                    poll.tick()?;
+                    if p == seed {
+                        continue;
+                    }
+                    let mut shared = false;
+                    scan_triples(
+                        g,
+                        &mut self.values,
+                        Some(x),
+                        p,
+                        None,
+                        0,
+                        self.de,
+                        emitter.work_held,
+                        poll,
+                        |t, _, _| {
+                            shared = holds_triple(g, &mut self.check, &[y, p, t[2]], self.de)?;
+                            Ok(!shared)
+                        },
+                    )?;
+                    if !shared {
+                        continue 'candidate;
+                    }
+                }
+                if !emitter.emit_edge(x, y)? {
+                    return Ok(KeyMatch::Capped);
+                }
+            }
+            return Ok(KeyMatch::Done);
+        }
+        Ok(KeyMatch::Dense)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_has_key_2_full(
     g: &Graph,
@@ -2716,9 +2918,9 @@ fn eval_has_key_2_full(
 ) -> anyhow::Result<()> {
     let mut memo0 = BaseMemo::new(g);
     let mut memo1 = BaseMemo::new(g);
-    let mut check_memo = BaseMemo::new(g);
     let mut anchors: FxHashMap<[u64; 2], BucketAnchor> = FxHashMap::default();
-    let mut in_class: FxHashMap<u64, bool> = FxHashMap::default();
+    let mut needs_tuple: FxHashMap<u64, bool> = FxHashMap::default();
+    let mut probe = KeyProbe::new(g, rdf_type, class, de, not_literal);
     scan_triples_emit(
         g,
         &mut memo0,
@@ -2732,20 +2934,10 @@ fn eval_has_key_2_full(
         |t0, emitter, poll| {
             let x = t0[0];
             let z0 = t0[2];
-            if not_literal && emitter.terms.kind(x) == Kind::Literal {
-                return Ok(true);
-            }
-            let ok = match in_class.get(&x) {
-                Some(&yes) => yes,
-                None => {
-                    let yes = holds_triple(g, &mut check_memo, &[x, rdf_type, class], de)?;
-                    map_reserve_one_charged(&mut in_class, emitter.work_held)?;
-                    in_class.insert(x, yes);
-                    yes
-                }
-            };
-            if !ok {
-                return Ok(true);
+            match probe.full_subject(x, &[p0, p1], &mut needs_tuple, emitter, poll)? {
+                KeyMatch::Dense => {}
+                KeyMatch::Done => return Ok(true),
+                KeyMatch::Capped => return Ok(false),
             }
             let mut hit_cap = false;
             scan_triples_emit(
@@ -2785,10 +2977,10 @@ fn eval_has_key_n_full(
     poll: &mut Poll<'_>,
 ) -> anyhow::Result<()> {
     let mut memo0 = BaseMemo::new(g);
-    let mut check_memo = BaseMemo::new(g);
     let mut anchors: FxHashMap<TupleId, BucketAnchor> = FxHashMap::default();
     let mut prefixes = FxHashMap::default();
-    let mut in_class: FxHashMap<u64, bool> = FxHashMap::default();
+    let mut needs_tuple: FxHashMap<u64, bool> = FxHashMap::default();
+    let mut probe = KeyProbe::new(g, rdf_type, class, de, not_literal);
     let mut tuples = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
     scan_triples_emit(
         g,
@@ -2802,20 +2994,10 @@ fn eval_has_key_n_full(
         poll,
         |t0, emitter, poll| {
             let x = t0[0];
-            if not_literal && emitter.terms.kind(x) == Kind::Literal {
-                return Ok(true);
-            }
-            let ok = match in_class.get(&x) {
-                Some(&yes) => yes,
-                None => {
-                    let yes = holds_triple(g, &mut check_memo, &[x, rdf_type, class], de)?;
-                    map_reserve_one_charged(&mut in_class, emitter.work_held)?;
-                    in_class.insert(x, yes);
-                    yes
-                }
-            };
-            if !ok {
-                return Ok(true);
+            match probe.full_subject(x, props, &mut needs_tuple, emitter, poll)? {
+                KeyMatch::Dense => {}
+                KeyMatch::Done => return Ok(true),
+                KeyMatch::Capped => return Ok(false),
             }
             tuples.visit(x, Some(t0[2]), poll, |key, poll| {
                 let id = tuple_id(key, &mut prefixes, emitter.work_held, poll)?;
@@ -3003,8 +3185,14 @@ fn eval_has_key_multi_delta(
     let mut prefixes = FxHashMap::default();
     let mut ordered_tuples: Vec<SmallVec<[u64; 4]>> = Vec::new();
     let mut scan = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
+    let mut probe = KeyProbe::new(g, rdf_type, class, de, not_literal);
     for &x in touched_x {
         poll.tick()?;
+        match probe.subject(x, props, emitter, poll)? {
+            KeyMatch::Dense => {}
+            KeyMatch::Done => continue,
+            KeyMatch::Capped => return Ok(()),
+        }
         scan.visit(x, None, poll, |key, poll| {
             record_subject_tuple(
                 key,

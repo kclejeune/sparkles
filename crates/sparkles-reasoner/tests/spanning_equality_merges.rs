@@ -1151,3 +1151,171 @@ fn conflicting_cardinality_constants_do_not_invent_equality() {
         "unsatisfiable equal(?n,1)&equal(?n,2) must derive nothing (compressed): {with_uf:?}"
     );
 }
+
+#[test]
+fn multivalued_key_edits_match_full_equality_and_explanations() {
+    // Use named list cells so both derivations have identical proof leaves.
+    let schema = "ex:K owl:hasKey ex:l . ex:l rdf:first ex:group ; rdf:rest ex:m .
+        ex:m rdf:first ex:number ; rdf:rest ex:n . ex:n rdf:first ex:ref ; rdf:rest rdf:nil .";
+    let data = r#"
+        ex:a a ex:K ; ex:group ex:g, ex:other ; ex:number "01"^^xsd:integer, 7 ; ex:ref ex:r, ex:s .
+        ex:b a ex:K ; ex:group ex:g ; ex:number 1.0, 8 ; ex:ref ex:t .
+        ex:c a ex:K ; ex:group ex:g ; ex:number "1.0E0"^^xsd:double ; ex:ref ex:r .
+        ex:fp a owl:FunctionalProperty . ex:hub ex:fp ex:r .
+    "#;
+    let s = store(&format!("{schema}{data}"));
+    let cache = Cache::default();
+    let mut since = None;
+    let same_as = Term::NamedNode(NamedNode::new_unchecked(
+        "http://www.w3.org/2002/07/owl#sameAs",
+    ));
+    let proof = |store: &Store| {
+        let snap = store.snapshot();
+        let explanation = explain(
+            &ExplainInput {
+                inferred: snap.lookup_iri(INFERRED_GRAPH),
+                snap,
+                profile: &Profile::OwlRl,
+                extras: &Extras::default(),
+                inputs: &[sparkles_core::id::Id::DEFAULT_GRAPH],
+            },
+            &[ex_term("a"), same_as.clone(), ex_term("b")],
+            &ExplainOptions::default(),
+        )
+        .unwrap();
+        match explanation {
+            Explained::Found { trees, .. } => {
+                assert!(!trees.is_empty());
+                let mut facts = Vec::new();
+                let mut stack = trees.iter().collect::<Vec<_>>();
+                while let Some(node) = stack.pop() {
+                    facts.push((
+                        node.kind,
+                        node.triple.clone(),
+                        node.rule.clone(),
+                        node.premises.len(),
+                    ));
+                    stack.extend(node.premises.iter().rev());
+                }
+                Some(facts)
+            }
+            Explained::NotFound => None,
+            other => panic!("unexpected explanation {other:?}"),
+        }
+    };
+    let late = "ex:hub ex:fp ex:t .";
+    let edited = schema.replace("ex:ref", "ex:replacement");
+    for (step, current, extra, expected) in [
+        (0, schema, "", false),
+        (1, schema, late, true),
+        (2, edited.as_str(), late, false),
+        (3, schema, late, true),
+        (4, schema, "", false),
+    ] {
+        if step != 0 {
+            let mut txn = s.write();
+            let mut labels = Default::default();
+            let mut change = |subject, predicate, object, insert| {
+                let quad = oxrdf::Quad::new(
+                    ex_iri(subject),
+                    predicate,
+                    ex_iri(object),
+                    oxrdf::GraphName::DefaultGraph,
+                );
+                let q = txn.encode_quad(&quad, &mut labels).unwrap();
+                if insert {
+                    txn.insert(q).unwrap();
+                } else {
+                    txn.delete(q).unwrap();
+                }
+            };
+            if step == 1 || step == 4 {
+                change("hub", ex_iri("fp"), "t", step == 1);
+            } else {
+                let first = oxrdf::vocab::rdf::FIRST.into_owned();
+                change("n", first.clone(), "ref", step == 3);
+                change("n", first, "replacement", step == 2);
+            }
+            txn.commit().unwrap();
+        }
+        let run = materialize_incremental(
+            &s,
+            &Profile::OwlRl,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &opts_compressed(),
+        )
+        .unwrap();
+        since = Some(run.receipt.unwrap().commit.seq);
+        let fresh = store(&format!("{current}{data}{extra}"));
+        materialize(&fresh, &Profile::OwlRl, &opts_explicit()).unwrap();
+        let equalities = |store: &Store| {
+            let snap = store.snapshot();
+            let id = snap.lookup_iri(INFERRED_GRAPH).unwrap();
+            snap.scan_keys(Perm::Gspo, &[id.0])
+                .unwrap()
+                .iter()
+                .filter_map(|k| {
+                    let q = snap.quad_to_terms(&Perm::Gspo.to_quad(k)).unwrap();
+                    (Term::NamedNode(q.predicate) == same_as)
+                        .then(|| (q.subject.to_string(), q.object.to_string()))
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(equalities(&s), equalities(&fresh), "step {step}");
+        let actual = proof(&s);
+        assert_eq!(actual.is_some(), expected, "step {step}");
+        assert_eq!(actual, proof(&fresh), "step {step}");
+    }
+}
+
+#[test]
+fn sparse_multivalued_keys_avoid_the_product_and_dense_keys_keep_parity() {
+    // Each individual has 2^24 tuples, but only one possible partner.
+    let mut ttl = String::from("ex:K owl:hasKey (");
+    for i in 0..24 {
+        write!(ttl, " ex:p{i}").unwrap();
+    }
+    ttl.push_str(" ) . ex:a a ex:K . ex:b a ex:K .\n");
+    for i in 0..24 {
+        writeln!(
+            ttl,
+            "ex:a ex:p{i} ex:left, ex:shared . ex:b ex:p{i} ex:right, ex:shared ."
+        )
+        .unwrap();
+    }
+    let sparse = store(&ttl);
+    let closed = infer_compressed(
+        sparse.snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions {
+            max_memory: Some(16 << 20),
+            ..opts_compressed()
+        },
+    )
+    .unwrap();
+    assert!(closed.same_as(&ex_term("a"), &ex_term("b")));
+
+    // Both properties have more partners than the fixed probe can hold.
+    let mut dense = String::from("ex:K owl:hasKey ( ex:p ex:q ) .\n");
+    for i in 0..12 {
+        writeln!(
+            dense,
+            "ex:x{i} a ex:K ; ex:p ex:p0, ex:p1 ; ex:q ex:q0, ex:q1 ."
+        )
+        .unwrap();
+    }
+    let dense = store(&dense);
+    let facts = |opts| {
+        infer(dense.snapshot(), &Profile::OwlRl, &opts)
+            .unwrap()
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(facts(opts_compressed()), facts(opts_explicit()));
+}
