@@ -31,29 +31,11 @@ Completed checks are archived in the
 [extension decision records](specs/EXTENSION-DECISIONS.md). Verified
 improvements ship as they are ready.
 
-### Complete the workflows
-
-Four end-to-end workflows set the baseline across the command line, libraries,
-server and Workbench.
-
-| Who | What a complete workflow looks like |
-|---|---|
-| Ontology curator | Try the identity link on a branch, inspect the new inferences, resolve a validation failure and publish the reviewed change. |
-| Application developer | Run the catalog query locally and against a server. Test which rows changed and subscribe to later corrections. |
-| Developer building AI memory | Retrieve a claim with its source, correct it and replay what the application knew when it answered. |
-| Operator | Restore the collection, verify access and tell which queries are ready while indexes recover. |
-
-The [museum tutorials](examples/museum/README.md) and [feature guide](FEATURES.md)
-document the shipped curator, application, memory and operator workflows. The
-remaining [workflow check](ROADMAP-DETAILS.md#complete-the-workflows) finishes
-SWRL equality and property chains in rule materialization and query-time reasoning.
-
 ### Test the limits
 
 The planned [scale tests](ROADMAP-DETAILS.md#test-the-limits) measure time to
-first useful answer, memory per edit, single-component closure latency on quiet
-hardware, batch query and write screens, and query responsiveness during bulk
-import. Each test checks answers against a reference. The
+first useful answer, memory per edit and query responsiveness during bulk
+import. They also compare batch queries and writes on quiet hardware. Each test checks answers against a reference. The
 [benchmark reports](BENCHMARKS.md) identify comparable workloads and explain how
 to reproduce each measurement.
 

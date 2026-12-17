@@ -76,7 +76,8 @@ When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.m
 includes portraits in a query for paintings without duplicating asserted triples.
 An explanation traces a derived fact to the assertions and rules that support it.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
-during materialization and on demand. OWL 2 QL rewrites queries at evaluation time.
+during materialization and on demand. Rules share equality and property chains
+with the rest of the profile. OWL 2 QL rewrites queries at evaluation time.
 The server can [lock a dataset's query defaults](API.md#automatic-choice) while
 allowing individual queries to request asserted data alone.
 

@@ -1168,15 +1168,22 @@ multivalued OWL 2 RL key candidates while retaining dense fallback and identifia
 exclusions (`3fb65ca3c`, `d06c75658`). Graph-scoped reasoning changes probe explicit
 deletion paths on demand (`0e6b722cd`), and reasoning diagnostics reuse authorized
 hypothesis overlays with batched assertion probes (`80ff2302b`, `8806f64f4`).
-Single-cycle closure inputs recognize one directed cycle before allocating component
-scratch (`019b66b63`). Quiet-`forge` latency confirmation against the baseline remains
-tracked under item 1753.
+
+Item 1753 tested whether recognizing a single cycle before allocating component
+scratch reduced closure latency. In [30 paired runs on quiet forge](../../benchmarks/reasoning/RESULTS.md#directed-closure),
+`019b66b63` took 1.0261 times as long as `12113680c` on 1,024 vertices.
+All answers matched. Commit `200107e5d` restored the general component search.
 
 ### DL-safe SWRL in the OWL RL program
 
 Item 971 reads the asserted rule subgraph through F21's typed axiom model
 and translates each rule into the forward engine's triple patterns and
 built-ins. Materialization and demand evaluation share this translation.
+The tests in `crates/sparkles-reasoner/tests/swrl.rs` exercise late equality
+across an inverse property chain, positive-length cycles, named aliases of
+blank nodes and literal value joins in both modes. The implementation in
+`16f7dee53` through `55cfccef0` also preserves computed RDF terms and bounds
+rule evaluation. Step 4 measures incremental rounds and joins under item 603.
 The automatic router probes for `swrl:Imp` in resolved graphs before choosing
 an RDFS profile or a QL rewrite. A change to an input rule requires a fresh
 program, so query sessions bypass shared tables and maintenance falls back
