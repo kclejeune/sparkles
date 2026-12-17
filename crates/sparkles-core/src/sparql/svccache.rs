@@ -359,7 +359,7 @@ impl Entry {
         self.serve_admitted(want, &|_| Ok(())).ok().flatten()
     }
 
-    /// [`Entry::serve`], admitting the bytes of a copy with `admit` before it is made.
+    /// [`Entry::serve`], admitting copies and the lifetime of shared retained rows.
     pub(crate) fn serve_admitted(
         &self,
         want: Slice,
@@ -369,6 +369,11 @@ impl Entry {
             return Ok(None);
         };
         if start == 0 && stop == self.rows.rows.len() {
+            // A full hit clones only the payload, not the entry. Cover it on
+            // the reader before eviction can release the retained lease.
+            if self.lease.get().is_some() {
+                admit(self.rows.retained_bytes())?;
+            }
             return Ok(Some(self.rows.clone()));
         }
         let vars = self.rows.vars.len() * std::mem::size_of::<String>()
@@ -728,10 +733,9 @@ impl ServiceCache {
         self.get_admitted(key, want, &|_| Ok(())).ok().flatten()
     }
 
-    /// [`ServiceCache::get`], admitting with `admit` what the lookup allocates before it
-    /// allocates it: the bytes of a file read from disk and of its decoded rows, and a
-    /// copy of the part of an entry that a slice asks for. A refusal of `admit` is the
-    /// lookup's error.
+    /// [`ServiceCache::get`] admits disk reads, decoded rows and partial copies
+    /// before allocation. A full retained hit also charges the caller before
+    /// sharing the payload, since the cache can evict it while it is in use.
     pub fn get_admitted(
         &self,
         key: &str,
@@ -1154,6 +1158,27 @@ mod tests {
                 "{shards} shards dropped the entry"
             );
         }
+    }
+
+    #[test]
+    fn retained_service_live_hit_has_reader_credit_after_eviction() {
+        let pool = super::super::pool::QueryPool::with_retained_capacity(1024, 4096).unwrap();
+        let store = Arc::new(ServiceStore::new(64 << 10));
+        store.retained.bind(&pool);
+        let cache = ServiceCache::attach(&store, 1);
+        cache.put("key".into(), Parts::default(), Slice::ALL, rows(2));
+        let credit = std::cell::Cell::new(0);
+        let hit = cache
+            .get_admitted("key", Slice::ALL, &|n| {
+                credit.set(credit.get() + n);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        cache.clear().unwrap();
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        assert_eq!(credit.get(), hit.retained_bytes());
+        assert_eq!(hit.rows.len(), 2);
     }
 
     #[test]

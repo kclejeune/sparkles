@@ -55,7 +55,11 @@ impl Segment {
     }
 
     pub fn bytes(&self) -> u64 {
-        (self.data.len() * 4 + self.norms.len() * 4 + self.ids.len() * 24) as u64
+        if self.ids.is_mapped() {
+            (self.data.len() * 4 + self.norms.len() * 4 + self.ids.len() * 24) as u64
+        } else {
+            self.data.heap_bytes() + self.norms.heap_bytes() + self.ids.heap_bytes()
+        }
     }
 
     /// The end of the run of rows from `start` with its (subject, vector) pair.
@@ -79,7 +83,6 @@ impl Segment {
 
 /// The base-index vectors of one predicate, by dimension (an implicit partition).
 pub struct PredicateVectors {
-    _lease: Option<sparkles_budget::MemoryLease>,
     pub by_dim: FxHashMap<usize, Segment>,
     /// literals of the vector datatype that are not valid vectors
     pub malformed: u64,
@@ -281,7 +284,8 @@ impl Built {
             self.segment
                 .bytes()
                 .saturating_add(self.graph.as_ref().map_or(0, |g| g.bytes()))
-                .saturating_add(self.node_rows.len() as u64 * 4)
+                .saturating_add(self.node_rows.heap_bytes())
+                .saturating_add(self.graph_meta_bytes())
         };
         resident
             .saturating_add(self.live.read().bytes())
@@ -726,7 +730,11 @@ impl GenerationVectors {
             return Ok(v.clone());
         }
         let mut packed = pack(snap, p, None, &|_| {}, &|| false, None)?;
-        let bytes: u64 = packed.by_dim.values().map(Segment::bytes).sum();
+        let bytes: u64 = packed
+            .by_dim
+            .values()
+            .map(|s| s.bytes() + s.graphs.capacity() as u64 * 8)
+            .sum();
         let _guard = self.budget_mu.lock();
         if let Some(v) = self.by_pred.lock().get(&p) {
             return Ok(v.clone());
@@ -742,8 +750,14 @@ impl GenerationVectors {
             }));
         }
         snap.cache.retained.resize(&mut packed.lease, bytes)?;
+        if let Some(lease) = packed.lease.map(Arc::new) {
+            for segment in packed.by_dim.values_mut() {
+                segment.ids.retain(&lease);
+                segment.norms.retain(&lease);
+                segment.data.retain(&lease);
+            }
+        }
         let pv = Arc::new(PredicateVectors {
-            _lease: packed.lease,
             by_dim: packed.by_dim,
             malformed: packed.malformed,
             bytes,
@@ -820,7 +834,7 @@ fn pack(
     // output arrays before allocating them. Implicit dimensions grow as
     // valid rows arrive, before they are copied out of the parse batch.
     let retained = &snap.cache.retained;
-    let row_cost = |d: usize| 28u64.saturating_add((d as u64).saturating_mul(4));
+    let row_cost = |d: usize| 36u64.saturating_add((d as u64).saturating_mul(4));
     let mut need = rows.saturating_mul(24u64.saturating_add(only.map_or(0, row_cost)));
     let mut lease = retained.reserve(need)?;
     let mut admit = |dim: usize| -> Result<()> {
@@ -936,7 +950,12 @@ fn pack(
         lease,
         by_dim: by_dim
             .into_iter()
-            .map(|(d, (ids, norms, data))| {
+            .map(|(d, (mut ids, mut norms, mut data))| {
+                // Configured dimensions preallocate for every source row, including
+                // malformed and wrong-dimension literals. Compact before settlement.
+                ids.shrink_to_fit();
+                norms.shrink_to_fit();
+                data.shrink_to_fit();
                 let mut graphs: Vec<u64> = ids.iter().map(|r| r[2]).collect();
                 graphs.sort_unstable();
                 graphs.dedup();
@@ -1593,7 +1612,10 @@ pub(crate) fn build_index(
     let graph_estimate = cfg.hnsw.map_or(0, |h| {
         nodes.len() as u64 * ((2 * h.m as u64 + 1) * 4 + 4) * 11 / 10
     });
-    let need = segment.bytes() + graph_estimate;
+    let need = segment.bytes()
+        + graph_estimate
+        + (segment.graphs.capacity() as u64 * 8)
+        + (segment.graphs.len() as u64 * 16);
     let used = gv.used_bytes_without(name, pred);
     gv.result_cache()
         .trim_to(ctl.budget.saturating_sub(used.saturating_add(need)));
@@ -2403,6 +2425,70 @@ mod tests {
     }
 
     #[test]
+    fn retained_in_memory_index_compacts_rejected_rows_and_counts_graphs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                vector_files: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut data = String::new();
+        for i in 0..512 {
+            let v = if i < 2 {
+                &[1., 2.][..]
+            } else {
+                &[1., 2., 3.][..]
+            };
+            data.push_str(&format!(
+                r#"<urn:s{i}> <urn:emb> "{}"^^<urn:x-sparkles:vector> <urn:g{i}> .
+"#,
+                crate::vector::canonical(v)
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 1 << 20).unwrap();
+        store.bind_bulk_pool(&pool);
+        let cfg = VectorIndexConfig {
+            hnsw: None,
+            ..VectorIndexConfig::new("urn:emb", 2)
+        };
+        let ctl = BuildCtl {
+            budget: 1 << 20,
+            progress: &|_| {},
+            cancel: &|| false,
+            files: None,
+            load: false,
+            write: false,
+            sequential: true,
+            carry: None,
+            carry_only: false,
+        };
+        let Outcome::Ready(b) = build_index(&snap, "test", &cfg, &ctl, &|_| {}).unwrap() else {
+            panic!("expected an in-memory index")
+        };
+        assert_eq!(b.segment.rows(), 2);
+        assert_eq!(b.graph_rows.len(), 2);
+        let Slice::Owned(data) = &b.segment.data else {
+            panic!("expected owned data")
+        };
+        assert_eq!(data.capacity(), 4);
+        assert_eq!(b.bytes(), 72 + b.graph_meta_bytes());
+        assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+    }
+
+    #[test]
     fn retained_vector_packing_refuses_before_publication_and_can_retry() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
@@ -2433,7 +2519,11 @@ mod tests {
             .vectors
             .predicate(&snap, p, u64::MAX)
             .unwrap();
-        assert_eq!(vectors.by_dim[&2].rows(), 1);
+        let segment = &vectors.by_dim[&2];
+        assert_eq!(segment.rows(), 1);
+        assert!(!segment.data.is_mapped());
+        assert_eq!(segment.data.heap_bytes(), 8);
+        assert_eq!(segment.row(0), &[1., 2.]);
         assert!(pool.domain_stats().retained_reserved >= vectors.bytes);
         drop(snap);
         drop(store);
@@ -3849,8 +3939,8 @@ mod tests {
             _ => panic!("expected Ready for index A"),
         };
         let a_bytes = built_a.bytes();
-        // Implicit predicate B has 24 rows of dim 4 = 24 * (16 + 4 + 24) = 1056 bytes.
-        let b_bytes = 24u64 * (dim as u64 * 4 + 4 + 24);
+        // Predicate B has 24 rows of dimension four and one distinct graph id.
+        let b_bytes = 24u64 * (dim as u64 * 4 + 4 + 24) + size_of::<u64>() as u64;
         let budget = a_bytes.max(b_bytes) + 64;
         assert!(
             a_bytes + b_bytes > budget,

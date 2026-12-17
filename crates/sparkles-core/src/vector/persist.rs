@@ -74,20 +74,26 @@ impl Pod for u64 {}
 impl Pod for f32 {}
 impl Pod for [u64; 3] {}
 
-/// A validated, aligned subslice of a mapped vector index file.
-///
-/// Fields are private so values can only be constructed by [`Mapped::slice`], preserving
-/// the bounds, alignment, and endianness invariants relied on by [`Slice`]'s `Deref`.
-pub struct MappedSlice<T: Pod> {
-    map: Arc<memmap2::Mmap>,
-    off: usize,
-    len: usize,
-    _marker: std::marker::PhantomData<fn() -> T>,
+/// An immutable view into shared storage. Only `Mapped::slice` can create
+/// file-backed views, after validating bounds, alignment and endianness.
+pub struct MappedSlice<T: Pod>(Backing<T>);
+
+enum Backing<T: Pod> {
+    File {
+        map: Arc<memmap2::Mmap>,
+        off: usize,
+        len: usize,
+    },
+    Retained {
+        values: Vec<T>,
+        _lease: Arc<sparkles_budget::MemoryLease>,
+    },
 }
 
 /// A slice of values in memory or in a mapped file.
 pub enum Slice<T: Pod> {
     Owned(Vec<T>),
+    /// A shared view. Use [`Slice::is_mapped`] to check for a file mapping.
     Mapped(MappedSlice<T>),
 }
 
@@ -101,34 +107,42 @@ impl<T: Pod> std::ops::Deref for Slice<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         match self {
-            Slice::Owned(v) => v,
-            // SAFETY: `MappedSlice<T>` has private fields and is constructed only by
+            Slice::Owned(v) | Slice::Mapped(MappedSlice(Backing::Retained { values: v, .. })) => v,
+            // SAFETY: the private `Backing::File` is constructed only by
             // `Mapped::slice::<T>`: `Mapped::open` validated section byte bounds within the
             // non-empty mapping and little-endian support (`SUPPORTED`), and `Mapped::slice`
             // validated `T` alignment and byte-length divisibility by `size_of::<T>()`.
             // `T: Pod` is sealed to plain numeric types/arrays with no invalid bit patterns,
-            // and the mapping lives as long as `mapped.map`; relies on the standard `memmap2`
+            // and the mapping lives as long as `map`; relies on the standard `memmap2`
             // assumption that neither external writers nor other writers in this process
             // modify or truncate the backing file while the mapping is live.
-            Slice::Mapped(mapped) => unsafe {
-                std::slice::from_raw_parts(
-                    mapped.map.as_ptr().add(mapped.off).cast::<T>(),
-                    mapped.len,
-                )
+            Slice::Mapped(MappedSlice(Backing::File { map, off, len })) => unsafe {
+                std::slice::from_raw_parts(map.as_ptr().add(*off).cast::<T>(), *len)
             },
         }
     }
 }
 
 impl<T: Pod> Slice<T> {
+    pub(super) fn retain(&mut self, lease: &Arc<sparkles_budget::MemoryLease>) {
+        if let Slice::Owned(values) = self {
+            *self = Slice::Mapped(MappedSlice(Backing::Retained {
+                values: std::mem::take(values),
+                _lease: lease.clone(),
+            }));
+        }
+    }
+
     pub fn is_mapped(&self) -> bool {
-        matches!(self, Slice::Mapped(_))
+        matches!(self, Slice::Mapped(MappedSlice(Backing::File { .. })))
     }
 
     /// Bytes held in memory (0 when mapped).
     pub fn heap_bytes(&self) -> u64 {
         match self {
-            Slice::Owned(v) => std::mem::size_of_val(v.as_slice()) as u64,
+            Slice::Owned(v) | Slice::Mapped(MappedSlice(Backing::Retained { values: v, .. })) => {
+                (v.capacity() * size_of::<T>()) as u64
+            }
             Slice::Mapped(_) => 0,
         }
     }
@@ -461,12 +475,11 @@ impl Mapped {
         {
             return None;
         }
-        Some(Slice::Mapped(MappedSlice {
+        Some(Slice::Mapped(MappedSlice(Backing::File {
             map: self.map.clone(),
             off,
             len: len / size,
-            _marker: std::marker::PhantomData,
-        }))
+        })))
     }
 }
 

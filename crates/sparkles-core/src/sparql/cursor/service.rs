@@ -381,8 +381,8 @@ impl Service {
                 None
             };
             if let Some(rows) = hit {
-                let charge = OwnedCharge::new(ctx, rows.retained_bytes())?;
-                drop(lookup);
+                let mut lease = Some(lookup.output_lease(rows.retained_bytes())?);
+                let charge = OwnedCharge::adopt(ctx, &mut lease)?;
                 let cols = map_service_columns(&self.names, &rows.vars);
                 self.source = Some(Source::Cached {
                     rows,
