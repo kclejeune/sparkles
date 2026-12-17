@@ -259,7 +259,9 @@ gave. Item 1192 covers the remaining operator migrations.
 
 Item 1193 brought the external sort and deep offset fixtures within the exact
 allowance. The sort charges the column and ID buffers used by vocabulary
-prefetch and releases them before decoding. The serial decoder admits the
+prefetch and releases them before decoding. On a sparse mapped vocabulary,
+both serial and parallel decoders admit the list of block indexes before
+prefetch and reuse its credit for key reconstruction. The serial decoder admits the
 temporary bound for each vocabulary key, then retains the allocated text
 and live vectors. A run reserves sort positions after the decoder releases
 its scratch. Merge heads transfer decode credit to their own frames without
@@ -270,9 +272,9 @@ measured at most 8,915 bytes above the ledger inside a pull and 8,251 bytes
 above it afterward. The ledger never exceeded the heap after a pull. The
 test also stops at the first spill read to check run writing independently.
 The ordered 4,096-row sweep retained every fit from `55cfccef0` without
-slack. These checks qualify memory accounting. Criterion 4 requires separate
-instruction counts and Intel timings. Item 1187 covers the in-memory sort
-and shared expression decoding.
+slack. These checks qualify memory accounting. Item 1193 remains open for
+the instruction counts and Intel timings required by criterion 4. Item 1187
+covers the in-memory sort and shared expression decoding.
 
 Roadmap item 1183 shipped with the move of DISTINCT. A timing run on `forge` compared
 74f229b9, the build before the move, with 62f72e53 at 1.05M quads, with one Rayon thread

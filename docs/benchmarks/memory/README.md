@@ -24,6 +24,12 @@ an offset of 17,000. The audit takes the third run to exclude initial index
 cache fills. An injected checksum failure on the first read isolates the
 peak through run writing and reader setup, before any merge keys decode.
 
+The sparse fixture loads 8,192 names into a mapped, front-coded vocabulary.
+Unselected literals separate the two ranges of names by more than 16 MiB.
+The first run spans more than 4 KiB per selected key, so with I/O hints
+enabled the decoder builds a list of blocks to prefetch. The same heap limits
+apply to this list and to key reconstruction.
+
 Run `AUDIT_PRINT=1 mbx test -p sparkles-core --test heap_audit spilled_sort -- --nocapture`
 with the workspace test profile. Repeat with `AUDIT_REALLOC=exact` to count
 in-place growth at the new allocation size alone. The budget sweep checks

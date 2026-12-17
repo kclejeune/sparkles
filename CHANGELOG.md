@@ -92,6 +92,8 @@ terms and work limits.
 - Item 1753 reverted the single-cycle shortcut from `019b66b63` in `200107e5d`.
   The [quiet forge comparison](docs/benchmarks/reasoning/RESULTS.md#directed-closure)
   found matching answers and a 2.6% slowdown on the 1,024-vertex cycle.
+  Item 1753 remains open to verify the separate report that `d359588bd`
+  took 9.3% longer than `0a5ce3938` on one large cycle.
 
 #### Server runtime, CLI, MCP and deployment
 

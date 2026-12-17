@@ -1782,6 +1782,30 @@ pub(super) fn vocabulary_values(
     sorted_values(ctx, table, var, decode)
 }
 
+/// A scattered mapped read builds a block list before reconstructing keys.
+/// The list is gone by the first key allocation, so the two use one charge.
+/// Allow for both allocations while a key buffer grows.
+fn decode_sorted_keys(
+    ctx: &Ctx,
+    ids: &[u64],
+    visit: impl FnMut(u64, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let scratch = ctx.charge(0)?;
+    // Skip optional hints when their admission could refuse an otherwise
+    // affordable decode. The callback still checks the actual allocation.
+    let ahead =
+        ctx.memory_room() >= (ids.len() as u64).saturating_mul(2 * size_of::<usize>() as u64);
+    ctx.snap.generation.vocab.get_sorted_owned_with_ahead(
+        ids,
+        |need| {
+            ctx.check()?;
+            scratch.resize((need as u64).saturating_mul(2))
+        },
+        visit,
+        ahead,
+    )
+}
+
 /// The one sorted pre-decode of a column: its distinct ids sorted, each base-vocabulary
 /// term decoded once in key order with its storage admitted before it is built, and a
 /// slot per row. Its callers differ only in the parameters of [`SortedDecode`].
@@ -1909,8 +1933,6 @@ fn sorted_values(
                 .prefetch_sorted_checked(&keys, |need| hint.add(need as u64));
         }
     }
-    let scratch = ctx.charge(0)?;
-    let mut reserved = 0;
     let mut bytes = base;
     let mut retained_base = base;
     let step = ctx.reservation_step();
@@ -1975,37 +1997,28 @@ fn sorted_values(
             bytes = retained_base;
         }
         let mut at = 0usize;
-        let decoded = ctx.snap.generation.vocab.get_sorted_checked(
-            &payloads,
-            |need| {
-                let need = need as u64 * 2;
-                scratch.add(need.saturating_sub(reserved))?;
-                reserved = need;
-                ctx.check()
-            },
-            |_, key| {
-                if at.is_multiple_of(1024) {
-                    ctx.check()?;
-                }
-                // The decode bound covers temporary storage for this
-                // key only. Carry its owned text into the next iteration.
-                let bound = key.len() as u64 * 8 + 128;
-                if let Some(charge) = &mut charge {
-                    charge.cover(bytes.saturating_add(bound), step)?;
-                }
-                let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
-                let value = super::value::Value::from_key(key);
-                let kept = if spill_order {
-                    value.text_heap_bytes().unwrap_or(bound)
-                } else {
-                    bound
-                };
-                bytes = bytes.saturating_add(kept);
-                vals[pos] = Some(value);
-                at += 1;
-                Ok::<_, crate::error::Error>(())
-            },
-        );
+        let decoded = decode_sorted_keys(ctx, &payloads, |_, key| {
+            if at.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            // The decode bound covers temporary storage for this
+            // key only. Carry its owned text into the next iteration.
+            let bound = key.len() as u64 * 8 + 128;
+            if let Some(charge) = &mut charge {
+                charge.cover(bytes.saturating_add(bound), step)?;
+            }
+            let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
+            let value = super::value::Value::from_key(key);
+            let kept = if spill_order {
+                value.text_heap_bytes().unwrap_or(bound)
+            } else {
+                bound
+            };
+            bytes = bytes.saturating_add(kept);
+            vals[pos] = Some(value);
+            at += 1;
+            Ok::<_, crate::error::Error>(())
+        });
         match decoded {
             Err(crate::Error::BudgetExceeded(b))
                 if matches!(
@@ -2054,7 +2067,6 @@ fn sorted_values(
     ctx.check()?;
     drop(unique);
     drop(payloads);
-    drop(scratch);
     // The sort keeps the slots, one value per distinct term and the values' payload, and
     // the construction's pairs and distinct ids are gone.
     if let Some(charge) = &mut charge {
@@ -2129,42 +2141,31 @@ fn decode_in_pieces(
                         }
                         None => (piece.into(), None),
                     };
-                let scratch = ctx.charge(0)?;
-                let mut reserved = 0;
                 let mut at = 0usize;
-                ctx.snap.generation.vocab.get_sorted_checked(
-                    &rest,
-                    |need| {
-                        let need = need as u64 * 2;
-                        scratch.add(need.saturating_sub(reserved))?;
-                        reserved = need;
-                        ctx.check()
-                    },
-                    |_, key| {
-                        if at.is_multiple_of(1024) {
-                            ctx.check()?;
-                        }
-                        bytes = bytes.saturating_add(key.len() as u64 * 8 + 128);
-                        if let Some(part) = &part
-                            && bytes > covered
-                        {
-                            let ahead = bytes.saturating_add(step);
-                            match part.add(ahead - covered) {
-                                Ok(()) => covered = ahead,
-                                Err(_) => {
-                                    part.add(bytes - covered).inspect_err(|_| {
-                                        refused.store(true, std::sync::atomic::Ordering::Relaxed)
-                                    })?;
-                                    covered = bytes;
-                                }
+                decode_sorted_keys(ctx, &rest, |_, key| {
+                    if at.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    bytes = bytes.saturating_add(key.len() as u64 * 8 + 128);
+                    if let Some(part) = &part
+                        && bytes > covered
+                    {
+                        let ahead = bytes.saturating_add(step);
+                        match part.add(ahead - covered) {
+                            Ok(()) => covered = ahead,
+                            Err(_) => {
+                                part.add(bytes - covered).inspect_err(|_| {
+                                    refused.store(true, std::sync::atomic::Ordering::Relaxed)
+                                })?;
+                                covered = bytes;
                             }
                         }
-                        let i = rest_at.as_ref().map_or(at, |r| r[at]);
-                        out[i] = Some(super::value::Value::from_key(key));
-                        at += 1;
-                        Ok::<_, crate::error::Error>(())
-                    },
-                )?;
+                    }
+                    let i = rest_at.as_ref().map_or(at, |r| r[at]);
+                    out[i] = Some(super::value::Value::from_key(key));
+                    at += 1;
+                    Ok::<_, crate::error::Error>(())
+                })?;
                 ctx.check()
             };
             let result = decode();

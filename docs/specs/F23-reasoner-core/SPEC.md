@@ -1173,6 +1173,9 @@ Item 1753 tested whether recognizing a single cycle before allocating component
 scratch reduced closure latency. In [30 paired runs on quiet forge](../../benchmarks/reasoning/RESULTS.md#directed-closure),
 `019b66b63` took 1.0261 times as long as `12113680c` on 1,024 vertices.
 All answers matched. Commit `200107e5d` restored the general component search.
+The reported 9.3% slowdown of the component algorithm in `d359588bd`
+against `0a5ce3938` remains unverified. [Item 1753](../../ROADMAP-DETAILS.md#performance-follow-ups)
+keeps that comparison open for a separate run on quiet `forge`.
 
 ### DL-safe SWRL in the OWL RL program
 

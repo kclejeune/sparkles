@@ -36,10 +36,13 @@ quarters of the heap peak.
 | Deep offset | local | 4,096 | 6,280 | 1,800 | 580,431 | 759,907 |
 | Deep offset | granted | 256 | 7,168 | 6,632 | 622,724 | 703,699 |
 | Deep offset | granted | 4,096 | 6,512 | 2,032 | 580,663 | 759,907 |
+| Sparse vocabulary | local | 4,096 | 6,523 | 5,859 | 584,002 | 756,486 |
+| Sparse vocabulary | granted | 4,096 | 6,755 | 6,091 | 584,234 | 756,486 |
 
-On the same fixtures before the change, the largest heap excess during
-a pull was 87,880 bytes and the largest ledger excess afterward was
-258,330 bytes. The 4,096-row full sort peaked at 2,008,486 charged bytes.
+On the full sort and deep offset fixtures before the change, the largest
+heap excess during a pull was 87,880 bytes and the largest ledger excess
+afterward was 258,330 bytes. The 4,096-row full sort peaked at 2,008,486
+charged bytes.
 Both the original sorter at `55cfccef0` and the revised sorter returned
 all 4,096 ordered keys in the separate budget sweep at every 16 KiB step
 from 64 through 512 KiB. Both refused the three lower steps.

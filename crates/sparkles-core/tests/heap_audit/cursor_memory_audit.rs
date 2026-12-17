@@ -596,6 +596,52 @@ fn spilled_sort_holds_its_ledger_and_no_more() {
     audit_spills(true);
 }
 
+/// The first run spans more than 4 KiB per selected key. A mapped vocabulary
+/// therefore builds a block list for prefetch instead of reading ahead.
+#[test]
+fn spilled_sort_admits_sparse_mapped_vocabulary_hints() {
+    use std::fmt::Write;
+
+    let _serial = heap::serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = StoreOptions::default();
+    opts.build.vocab_codec = Some(sparkles_core::builder::VocabCodec::Front);
+    let s = Store::open(dir.path(), opts).unwrap();
+    let mut data = String::new();
+    for i in 0..8192 {
+        let prefix = if i < 1024 { 'a' } else { 'z' };
+        writeln!(data, "<urn:s:{i:04}> <urn:name> \"{prefix}{i:04}\" .").unwrap();
+    }
+    // Unselected terms keep the two ranges more than 16 MiB apart even
+    // after front coding. Each term differs before its long suffix.
+    let padding = "x".repeat(4352);
+    for i in 0..4096 {
+        writeln!(data, "<urn:s:{i:04}> <urn:pad> \"m{i:04}{padding}\" .").unwrap();
+    }
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::NQuads,
+        None,
+    )])
+    .unwrap();
+    assert!(s.snapshot().generation.vocab.disk_bytes() > 16 << 20);
+    let (_tmp, spill) = audit_spill();
+    let q = "SELECT ?s ?n { ?s <urn:name> ?n } ORDER BY DESC(?n)";
+    for granted in [false, true] {
+        let go = || run_under(&s, q, granted, 4096, 2 << 20, Some(spill.clone()));
+        go();
+        go();
+        let a = go();
+        let mode = if granted { "granted" } else { "local" };
+        print("sort sparse", mode, &a);
+        assert_eq!(a.rows, 8192);
+        spilled(&a.plan, "OrderBy").unwrap();
+        assert_eq!(spill.reserved_bytes(), 0);
+        let found = a.check(mode, &Allowance::EXACT);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+}
+
 #[test]
 fn every_other_spilling_operator_holds_its_ledger_and_no_more() {
     audit_spills(false);
