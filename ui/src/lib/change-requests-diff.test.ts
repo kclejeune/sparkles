@@ -4,6 +4,8 @@ import type { DiffQuad } from './api';
 import type { ChangeRequest } from './change-requests';
 import {
   CHANGE_REQUEST_DIFF_LIMIT,
+  entityRevision,
+  sameReview,
   diffQueryForRequest,
   extractChangedEntities,
   filterDiffQuads,
@@ -248,4 +250,22 @@ describe('ChangeRequestDiff rendering', () => {
     expect(body).toContain('source=onto.alice.2026-12-04');
     expect(body).toContain('target=main');
   });
+});
+
+it('opens removals on the base and rejects a changed target or dataset', () => {
+  const d = {
+    datasetId: 'd',
+    from: { commit: { seq: 5 } },
+    to: { commit: { seq: 12 } },
+    added: 0,
+    removed: 1,
+  } as import('./api').Diff;
+  const entity = { iri: 'urn:gone', graphs: [null], added: 0, removed: 1 };
+  expect(entityRevision(baseReq(), d, entity)).toEqual({ branch: 'main', at: 'commit:5' });
+  expect(entityRevision(baseReq(), d, { ...entity, added: 1 })).toEqual({
+    branch: baseReq().source,
+    at: 'commit:12',
+  });
+  expect(sameReview(d, { ...d, datasetId: 'replacement' })).toBe(false);
+  expect(sameReview(d, { ...d, from: d.to })).toBe(false);
 });

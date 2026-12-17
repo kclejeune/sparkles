@@ -8,6 +8,7 @@
   // The page is laid out as a summary, the conflicts, the changes and an actions bar
   // whose options section takes further ways of merging (a squash, a revert) as more
   // controls next to the message.
+  import RevisionLinks from '$components/RevisionLinks.svelte';
   import PageActions from '$components/PageActions.svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -31,7 +32,7 @@
     graphHeading,
     groupConflicts,
     groupKey,
-    keepChoices,
+    reviewCoverage,
     noChoices,
     resolutionsOf,
     resultObjects,
@@ -50,6 +51,10 @@
   const CONFLICT_LIMIT = 1000;
   /** Changes the page lists at most. */
   const CHANGE_LIMIT = 500;
+  let changeLimit = $state(CHANGE_LIMIT);
+  let reviewed = $state(false);
+  let moved = $state(false);
+  let lastPair = '';
 
   const name = $derived(page.params.name ?? '');
   const source = $derived(page.url.searchParams.get('source')?.trim() ?? '');
@@ -125,7 +130,13 @@
       if (!owns()) return;
       preview = p;
       previewError = null;
-      choices = keepChoices(p.cells ?? [], choices);
+      const pair = JSON.stringify([name, source, target, p.source.seq, p.target.seq]);
+      if (lastPair && lastPair !== pair) {
+        choices = noChoices();
+        onConflict = 'fail';
+        moved = true;
+      }
+      lastPair = pair;
     } catch (e) {
       if (!owns()) return;
       preview = null;
@@ -146,6 +157,9 @@
       preview = null;
       dry = null;
       if (key !== comparisonKey) {
+        lastPair = '';
+        moved = false;
+        changeLimit = CHANGE_LIMIT;
         choices = noChoices();
         onConflict = 'fail';
         note = null;
@@ -161,6 +175,7 @@
   const total = $derived(preview ? remainingConflicts(preview) : 0);
   const groups = $derived(groupConflicts(cells));
   const open = $derived(unresolved(cells, total, choices, onConflict));
+  const coverage = $derived(reviewCoverage(cells, total, choices, onConflict));
   const resolutions = $derived(resolutionsOf(cells, choices));
   const expect = $derived(
     preview ? { source: preview.source.seq, target: preview.target.seq } : undefined,
@@ -208,7 +223,7 @@
           // conflicts without a choice keep the target's values in the list
           onConflict: onConflict !== 'fail' ? onConflict : open ? 'ours' : undefined,
           expect,
-          changes: CHANGE_LIMIT,
+          changes: changeLimit,
           entailments: includeReasoning,
           profile: includeReasoning ? analysisProfile || undefined : undefined,
         },
@@ -221,6 +236,10 @@
       if (!owns()) return;
       dry = null;
       dryError = api.errorMessage(e);
+      if (e instanceof api.ApiError && e.code === 'head-moved') {
+        note = 'A branch changed while you were reviewing. Check the new changes and choices.';
+        void load();
+      }
     } finally {
       if (owns()) dryLoading = false;
     }
@@ -230,6 +249,8 @@
   $effect(() => {
     void preview;
     void resolutions;
+    void changeLimit;
+    reviewed = false;
     void onConflict;
     void includeReasoning;
     void analysisProfile;
@@ -250,8 +271,19 @@
   /** The target's validation refused the merge: its report. */
   let refused = $state<api.GuardReport | null>(null);
 
+  const hidden = $derived(
+    dry?.changes ? Math.max(0, dry.changes.total - dry.changes.quads.length) : 0,
+  );
+  const renew = $derived(moved || coverage.unseen > 0 || hidden > 0 || !!dry?.changes?.truncated);
   const ready = $derived(
-    !!preview && !preview.upToDate && open === 0 && !loading && !merging && canMerge,
+    !!preview &&
+      !preview.upToDate &&
+      open === 0 &&
+      !!dry?.changes &&
+      (!renew || reviewed) &&
+      !loading &&
+      !merging &&
+      canMerge,
   );
 
   async function merge() {
@@ -380,15 +412,24 @@
         <dl class="facts">
           <div>
             <dt>Source</dt>
-            <dd class="mono">{p.source.branch}@{p.source.seq}</dd>
+            <dd class="mono">
+              {p.source.branch}@{p.source.seq}
+              <RevisionLinks ds={name} branch={p.source.branch} seq={p.source.seq} />
+            </dd>
           </div>
           <div>
             <dt>Target</dt>
-            <dd class="mono">{p.target.branch}@{p.target.seq}</dd>
+            <dd class="mono">
+              {p.target.branch}@{p.target.seq}
+              <RevisionLinks ds={name} branch={p.target.branch} seq={p.target.seq} />
+            </dd>
           </div>
           <div>
             <dt>Merge base</dt>
-            <dd class="mono">{p.base ? `${p.base.branch}@${p.base.seq}` : 'none'}</dd>
+            <dd class="mono">
+              {#if p.base}{p.base.branch}@{p.base.seq}
+                <RevisionLinks ds={name} branch={p.base.branch} seq={p.base.seq} />{:else}none{/if}
+            </dd>
           </div>
           <div>
             <dt>Changes</dt>
@@ -398,7 +439,9 @@
             <dt>Conflicts</dt>
             <dd>
               {fmtInt(total)}{#if total}<span class="faint"
-                  >, {fmtInt(total - open)} with a choice</span
+                  >, {fmtInt(coverage.visible)} visible, {fmtInt(coverage.unseen)} unseen, {fmtInt(
+                    coverage.decided,
+                  )} decided, {fmtInt(coverage.covered)} covered by the rule</span
                 >{/if}
             </dd>
           </div>
@@ -560,7 +603,10 @@
             >
           {:else}
             <span class="ok-text" role="status"
-              ><Icon name="check" size={13} /> Every conflict has a choice</span
+              ><Icon name="check" size={13} />
+              {coverage.covered
+                ? 'The rule resolves the remaining conflicts'
+                : 'Every conflict has a choice'}</span
             >
           {/if}
         </div>
@@ -603,10 +649,31 @@
                 total={dry.changes.total}
                 label="Changes of the merge"
                 maxHeight={360}
+                at={'commit:' + p.target.seq}
                 ds={onBranch(name, target)}
               />
-            {:else}
+            {:else if !dry.changes}
+              <p role="alert">
+                The server did not supply a change list. Refresh the preview before merging.
+              </p>
+            {:else if !dry.changes.total}
               <p class="faint">The merge changes no quads.</p>
+            {/if}
+            {#if hidden}
+              <p>
+                {fmtInt(hidden)} changes are unseen.
+                {#if changeLimit < 10000}<button
+                    class="btn sm"
+                    onclick={() => (changeLimit = Math.min(10000, changeLimit + CHANGE_LIMIT))}
+                    >Load more changes</button
+                  >{/if}
+              </p>
+            {/if}
+            {#if renew && dry.changes && !open}
+              <label
+                ><input type="checkbox" bind:checked={reviewed} /> I reviewed the current heads and
+                accept {fmtInt(hidden)} unseen changes and {fmtInt(coverage.unseen)} unseen conflicts.</label
+              >
             {/if}
           {:else}
             <p class="faint row"><span class="spinner"></span> Computing the changes…</p>

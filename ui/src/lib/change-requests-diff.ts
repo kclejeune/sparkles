@@ -213,3 +213,28 @@ export function extractChangedEntities(
       return diff !== 0 ? diff : a.iri.localeCompare(b.iri);
     });
 }
+
+export function revisionPair(d: import('./api').Diff) {
+  return { from: 'commit:' + d.from.commit.seq, to: 'commit:' + d.to.commit.seq };
+}
+
+/** A changed subject may only exist before removal. */
+export function entityRevision(
+  request: ChangeRequest,
+  d: import('./api').Diff,
+  entity: ChangedEntity,
+) {
+  const before = entity.added === 0;
+  const branch = before || request.status === 'merged' ? request.target : request.source;
+  return { branch, at: before ? revisionPair(d).from : revisionPair(d).to };
+}
+
+export function sameReview(a: import('./api').Diff, b: import('./api').Diff) {
+  return (
+    a.datasetId === b.datasetId &&
+    a.from.commit.seq === b.from.commit.seq &&
+    a.to.commit.seq === b.to.commit.seq &&
+    a.added === b.added &&
+    a.removed === b.removed
+  );
+}

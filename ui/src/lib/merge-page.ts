@@ -172,3 +172,16 @@ export function guardSummary(v: GuardReport): string {
   const n = v.blocking ?? v.results?.length ?? 0;
   return `${fmtInt(n)} blocking result${n === 1 ? '' : 's'}`;
 }
+
+/** A rule resolves conflicts without implying that their values were shown or chosen. */
+export function reviewCoverage(
+  cells: ConflictCell[],
+  total: number,
+  choices: Choices,
+  rule: MergeRequest['onConflict'],
+) {
+  const decided = cells.filter((c) => choiceOf(c, choices)).length;
+  const unseen = Math.max(0, total - cells.length);
+  const covered = rule && rule !== 'fail' ? total - decided : 0;
+  return { visible: cells.length, unseen, decided, covered };
+}

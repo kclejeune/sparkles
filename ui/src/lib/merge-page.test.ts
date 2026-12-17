@@ -14,6 +14,7 @@ import {
   resolutionsOf,
   resultObjects,
   unresolved,
+  reviewCoverage,
 } from './merge-page';
 
 const int = (n: number) => `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
@@ -121,4 +122,16 @@ describe('guard reports', () => {
     expect(shex[0]).toMatchObject({ node: '<urn:x>', message: 'no name', shape: '<urn:S>' });
     expect(guardSummary({ blocking: 2 })).toBe('2 blocking results');
   });
+});
+
+it('separates unseen conflicts and rule coverage from individual choices', () => {
+  const decisions = noChoices();
+  decisions.cells[cellKey(cells[0])] = 'ours';
+  expect(reviewCoverage(cells, 7, decisions, 'union')).toEqual({
+    visible: 3,
+    unseen: 4,
+    decided: 1,
+    covered: 6,
+  });
+  expect(reviewCoverage(cells, 7, decisions, 'fail').covered).toBe(0);
 });

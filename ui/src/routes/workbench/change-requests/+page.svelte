@@ -24,6 +24,41 @@
   const me = $derived(identityOf(auth.who ?? null));
   const prefixes = $derived(ds ? app.prefixes(ds) : {});
 
+  import * as api from '$lib/api';
+  import { sameReview } from '$lib/change-requests-diff';
+  let reviewed = $state.raw<api.Diff | null>(null);
+  let verifying = $state(false);
+  let warning = $state('');
+  async function decide(action: 'approve' | 'merge') {
+    const r = ctrl.open;
+    const pinned = reviewed;
+    if (!ds || !r?.target || !pinned || verifying) return;
+    verifying = true;
+    warning = '';
+    try {
+      const live = await api.diff(ds, {
+        fromBranch: r.target,
+        toBranch: r.source,
+        from: 'head',
+        to: 'head',
+      });
+      if (ctrl.open !== r || reviewed !== pinned) return;
+      if (!sameReview(pinned, live) || live.to.commit.seq !== r.sourceHead) {
+        reviewed = null;
+        warning = 'A branch moved. Review the new revisions before deciding.';
+        await ctrl.show(r);
+        return;
+      }
+      await (action === 'approve' ? ctrl.review('approve') : ctrl.merge());
+    } catch (e) {
+      if (ctrl.open === r) {
+        reviewed = null;
+        warning = 'Could not verify both revisions. Refresh the diff. ' + api.errorMessage(e);
+      }
+    } finally {
+      verifying = false;
+    }
+  }
   const ctrl = new ChangeRequestsPageState();
   let filter = $state<StateFilter>('open');
 
@@ -208,7 +243,14 @@
             </div>{/if}
           {#if ctrl.open.merging}<p class="muted">A merge of this request is running.</p>{/if}
           {#if ctrl.open.description}<p class="description">{ctrl.open.description}</p>{/if}
-          <ChangeRequestDiff {ds} request={ctrl.open} vocabulary={openVocabulary} {prefixes} />
+          {#if warning}<p role="alert">{warning}</p>{/if}
+          <ChangeRequestDiff
+            onready={(d) => (reviewed = d)}
+            {ds}
+            request={ctrl.open}
+            vocabulary={openVocabulary}
+            {prefixes}
+          />
           <ol class="rows events" aria-label="History">
             {#each ctrl.open.events ?? [] as e, i (i)}
               <li>
@@ -236,8 +278,10 @@
               >
             {/if}
             {#if can.approve}
-              <button class="btn" disabled={ctrl.busy} onclick={() => ctrl.review('approve')}
-                >Approve</button
+              <button
+                class="btn"
+                disabled={ctrl.busy || verifying || !reviewed}
+                onclick={() => decide('approve')}>Approve</button
               >
             {/if}
             {#if can.review}
@@ -246,8 +290,10 @@
               >
             {/if}
             {#if can.merge}
-              <button class="btn primary" disabled={ctrl.busy} onclick={() => ctrl.merge()}
-                >Merge</button
+              <button
+                class="btn primary"
+                disabled={ctrl.busy || verifying || !reviewed}
+                onclick={() => decide('merge')}>Merge</button
               >
             {/if}
             {#if can.author && ctrl.open.status === 'draft'}

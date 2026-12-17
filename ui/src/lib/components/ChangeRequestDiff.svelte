@@ -8,6 +8,9 @@
   import type { ChangeRequest, Vocabulary } from '$lib/change-requests';
   import {
     CHANGE_REQUEST_DIFF_LIMIT,
+    entityRevision,
+    revisionPair,
+    sameReview,
     diffQueryForRequest,
     extractChangedEntities,
     filterDiffQuads,
@@ -15,6 +18,8 @@
     normalizeDiffGraph,
     summarizeDiffGraphs,
   } from '$lib/change-requests-diff';
+  import RevisionLinks from './RevisionLinks.svelte';
+  import PagedRows from './PagedRows.svelte';
   import { MAIN, ntShort } from '$lib/branches';
   import { fmtInt } from '$lib/format';
   import { displayIri, type PrefixMap } from '$lib/rdf';
@@ -25,11 +30,13 @@
     request,
     vocabulary = null,
     prefixes = {},
+    onready,
   }: {
     ds: string;
     request: ChangeRequest;
     vocabulary?: Vocabulary | null;
     prefixes?: PrefixMap;
+    onready?: (d: api.Diff | null) => void;
   } = $props();
 
   let diff = $state<api.Diff | null>(null);
@@ -38,6 +45,28 @@
   let query = $state('');
   let graphFilter = $state<string>('all');
   let vocabGraphsOnly = $state(false);
+  let more = $state(false);
+  let generation = 0;
+  async function loadMore() {
+    if (!diff || !spec || more) return;
+    const mine = generation;
+    more = true;
+    try {
+      const next = await api.diff(ds, {
+        ...spec,
+        ...revisionPair(diff),
+        limit: Math.min(10000, allQuads.length + CHANGE_REQUEST_DIFF_LIMIT),
+      });
+      if (mine !== generation) return;
+      if (!sameReview(diff, next) || !next.quads || next.quads.length <= allQuads.length)
+        throw new Error('The pinned diff could not be extended. Refresh the review.');
+      diff = next;
+    } catch (e) {
+      if (mine === generation) error = api.errorMessage(e);
+    } finally {
+      if (mine === generation) more = false;
+    }
+  }
   let reloadTick = $state(0);
 
   const spec = $derived(diffQueryForRequest(request, CHANGE_REQUEST_DIFF_LIMIT));
@@ -47,6 +76,8 @@
     const currentDs = ds;
     const currentSpec = spec;
     void reloadTick;
+    generation++;
+    more = false;
     diff = null;
     error = null;
     loading = false;
@@ -78,7 +109,10 @@
           if (!ctl.signal.aborted) loading = false;
         });
     });
-    return () => ctl.abort();
+    return () => {
+      generation++;
+      ctl.abort();
+    };
   });
 
   const allQuads = $derived(diff?.quads ?? []);
@@ -100,6 +134,13 @@
   const totalChanges = $derived((diff?.added ?? 0) + (diff?.removed ?? 0));
   const truncated = $derived(diff != null && totalChanges > allQuads.length);
 
+  $effect(() => {
+    onready?.(
+      diff && !error && !loading && !more && !truncated && filteredQuads.length === totalChanges
+        ? diff
+        : null,
+    );
+  });
   function entityGraph(graphs: (string | null)[]): string | null {
     return graphs.find((g) => isNamedGraphIri(g)) ?? null;
   }
@@ -169,13 +210,32 @@
       </span>
     </p>
 
+    {#if spec.fromBranch && spec.toBranch}
+      <div class="diff-head">
+        Base <RevisionLinks {ds} branch={spec.fromBranch} seq={diff.from.commit.seq} />
+        Target <RevisionLinks {ds} branch={spec.toBranch} seq={diff.to.commit.seq} />
+      </div>
+    {/if}
     {#if truncated}
       <p class="muted">
         Showing the first {fmtInt(allQuads.length)} of {fmtInt(totalChanges)} changed quads.
+        {#if allQuads.length < 10000}<button class="btn sm" disabled={more} onclick={loadMore}
+            >Load more changes</button
+          >{/if}
       </p>
     {/if}
 
-    {#if allQuads.length === 0}
+    {#if filteredQuads.length < totalChanges}
+      <p>
+        {fmtInt(filteredQuads.length)} matching, {fmtInt(allQuads.length - filteredQuads.length)} hidden
+        by filters, {fmtInt(totalChanges - allQuads.length)} unseen. Load all changes and clear restrictive
+        filters before approval.
+      </p>
+    {/if}
+    {#if totalChanges > 10000 && truncated}
+      <p>This review exceeds the inline limit of 10,000 changes. Approval is unavailable here.</p>
+    {/if}
+    {#if totalChanges === 0}
       <p class="muted">No triple differences between these revisions.</p>
     {:else}
       <div class="diff-filters">
@@ -215,35 +275,42 @@
         {#if entities.length === 0}
           <p class="muted">No named entities match the current filter.</p>
         {:else}
-          <ul class="entity-list">
-            {#each entities.slice(0, 50) as entity (entity.iri)}
-              {@const br = branchParamForLink(spec.editorBranch)}
-              {@const gr = entityGraph(entity.graphs)}
-              <li>
-                <a
-                  class="entity-link"
-                  href={routes.ontology(ds, { branch: br, graph: gr, iri: entity.iri })}
-                  title="Open {entity.iri} in the Ontology editor"
-                >
-                  {displayIri(entity.iri, prefixes)}
-                </a>
-                <span class="counts">
-                  {#if entity.added > 0}<span class="add">+{entity.added}</span>{/if}
-                  {#if entity.removed > 0}<span class="del">−{entity.removed}</span>{/if}
-                </span>
-                <a
-                  class="browse-link"
-                  href={routes.browse(ds, { branch: br, graph: gr, iri: entity.iri })}
-                  title="Open {entity.iri} in Browse"
-                >
-                  Browse
-                </a>
-              </li>
-            {/each}
-          </ul>
-          {#if entities.length > 50}
-            <p class="muted">Showing the first 50 of {fmtInt(entities.length)} changed entities.</p>
-          {/if}
+          <PagedRows rows={entities} size={50} label="Changed entities pages"
+            >{#snippet children(visible)}
+              <ul class="entity-list">
+                {#each visible as entity (entity.iri)}
+                  {@const revision = entityRevision(request, diff!, entity)}
+                  {@const br = branchParamForLink(revision.branch)}
+                  {@const gr = entityGraph(entity.graphs)}
+                  <li>
+                    <a
+                      class="entity-link"
+                      href={routes.ontology(ds, { branch: br, graph: gr, iri: entity.iri })}
+                      title="Open {entity.iri} in the Ontology editor at the live branch head"
+                    >
+                      {displayIri(entity.iri, prefixes)}
+                    </a>
+                    <span class="counts">
+                      {#if entity.added > 0}<span class="add">+{entity.added}</span>{/if}
+                      {#if entity.removed > 0}<span class="del">−{entity.removed}</span>{/if}
+                    </span>
+                    <a
+                      class="browse-link"
+                      href={routes.browse(ds, {
+                        branch: br,
+                        graph: gr,
+                        iri: entity.iri,
+                        at: revision.at,
+                      })}
+                      title="Open {entity.iri} in Browse"
+                    >
+                      Browse
+                    </a>
+                  </li>
+                {/each}
+              </ul>
+            {/snippet}</PagedRows
+          >
         {/if}
       </div>
 
@@ -252,26 +319,29 @@
         {#if filteredQuads.length === 0}
           <p class="muted">No changed triples match the current filter.</p>
         {:else}
-          <ul class="quad-list">
-            {#each filteredQuads as q, i (`${q.op}:${q.subject}:${q.predicate}:${q.object}:${q.graph ?? ''}:${i}`)}
-              <li class:quad-add={q.op === '+'} class:quad-del={q.op === '-'}>
-                <span class="op" role="img" aria-label={q.op === '+' ? 'Added' : 'Removed'}
-                  >{q.op}</span
-                >
-                <code class="triple">
-                  {ntShort(q.subject, prefixes)}
-                  {ntShort(q.predicate, prefixes)}
-                  {ntShort(q.object, prefixes)}
-                </code>
-                {#if q.graph}
-                  {@const normGraph = normalizeDiffGraph(q.graph)}
-                  <span class="graph-tag" title={normGraph ?? q.graph}
-                    >in {formatGraphLabel(q.graph)}</span
-                  >
-                {/if}
-              </li>
-            {/each}
-          </ul>
+          <PagedRows rows={filteredQuads} size={100} label="Changed triples pages"
+            >{#snippet children(visible)}
+              <ul class="quad-list">
+                {#each visible as q, i (`${q.op}:${q.subject}:${q.predicate}:${q.object}:${q.graph ?? ''}:${i}`)}
+                  <li class:quad-add={q.op === '+'} class:quad-del={q.op === '-'}>
+                    <span class="op" role="img" aria-label={q.op === '+' ? 'Added' : 'Removed'}
+                      >{q.op}</span
+                    >
+                    <code class="triple">
+                      {ntShort(q.subject, prefixes)}
+                      {ntShort(q.predicate, prefixes)}
+                      {ntShort(q.object, prefixes)}
+                    </code>
+                    {#if q.graph}
+                      {@const normGraph = normalizeDiffGraph(q.graph)}
+                      <span class="graph-tag" title={normGraph ?? q.graph}
+                        >in {formatGraphLabel(q.graph)}</span
+                      >
+                    {/if}
+                  </li>
+                {/each}
+              </ul>{/snippet}</PagedRows
+          >
         {/if}
       </details>
     {/if}

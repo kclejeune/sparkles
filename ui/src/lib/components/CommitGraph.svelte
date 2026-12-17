@@ -2,7 +2,6 @@
   // The History panel's graph view: the commits of every branch in time order, one lane
   // per branch, with fork and merge edges (lib/commit-graph.ts lays them out). Only the
   // rows in view are drawn, so thousands of commits stay cheap.
-  import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
@@ -184,13 +183,10 @@
     }
   }
 
-  function queryAt(e: MouseEvent, c: GraphCommit) {
-    e.preventDefault();
-    app.setDataset(name);
-    app.queryBranch = c.branch === MAIN ? '' : c.branch;
-    const head = branches.find((b) => b.id === c.branchId)?.head;
-    app.queryAt = c.seq === head ? '' : c.ref;
-    goto(resolve('/query'));
+  function queryAt(c: GraphCommit) {
+    const params = new URLSearchParams({ ds: name, at: 'commit:' + c.seq });
+    if (c.branch !== MAIN) params.set('branch', c.branch);
+    return resolve('/query') + '?' + params;
   }
 </script>
 
@@ -384,7 +380,7 @@
             >
           {/if}
           {#if readable(c)}
-            <a class="btn ghost sm" href={resolve('/query')} onclick={(e) => queryAt(e, c)}
+            <a class="btn ghost sm" href={queryAt(c)}
               ><Icon name="query" size={12} /> Query at commit {c.seq}</a
             >
           {/if}
@@ -411,6 +407,7 @@
               quads={diff.quads}
               total={diff.added + diff.removed}
               ds={diffTarget}
+              at={'commit:' + diff.to.commit.seq}
             />{/if}
         {/if}
       </section>

@@ -127,13 +127,20 @@ test('a branch that moved makes the page read it again', async ({ page, request 
     .getByRole('radio', { name: 'Ours' })
     .click();
   await expect(conflicts(page)).toContainText('Every conflict has a choice');
+  await expect(page.getByRole('button', { name: 'Merge into main' })).toBeEnabled();
   const before = await mainHead(request, 'grove');
   await update(request, 'grove', 'INSERT DATA { <urn:c> <urn:height> 7 }');
   await page.getByRole('button', { name: 'Merge into main' }).click();
   await expect(page.getByRole('status').first()).toContainText('changed while you were reviewing');
   await expect(page.getByRole('region', { name: 'Summary' })).toContainText(`main@${before + 1}`);
   expect(await mainHead(request, 'grove')).toBe(before + 1);
-  // the choice still holds for the conflict, so the merge goes through now
+  await expect(conflicts(page)).toContainText('1 conflict still open');
+  await page
+    .getByRole('radiogroup', { name: 'Take for <urn:a> <urn:height>' })
+    .getByRole('radio', { name: 'Ours' })
+    .click();
+  await expect(page.getByRole('button', { name: 'Merge into main' })).toBeDisabled();
+  await page.getByRole('checkbox', { name: /I reviewed the current heads/ }).check();
   await page.getByRole('button', { name: 'Merge into main' }).click();
   await expect(page.getByText('Merged dev into main')).toBeVisible();
 });
@@ -208,7 +215,8 @@ test('the History graph draws every branch with its forks and merges', async ({
     '+ <urn:f> <urn:p> "1"^^',
   );
   await detail.getByRole('link', { name: /^Query at commit/ }).click();
-  await expect(page).toHaveURL(/\/ui\/query$/);
+  await expect(page).toHaveURL(/\/ui\/query\?.*at=commit%3A\d+/);
+  expect(new URL(page.url()).searchParams.get('ds')).toBe('forest');
   await page.getByRole('button', { name: /^Options/ }).click();
   await expect(page.getByRole('combobox', { name: 'Branch' })).toHaveValue('fix');
 
@@ -219,4 +227,33 @@ test('the History graph draws every branch with its forks and merges', async ({
     'true',
     { timeout: 30_000 },
   );
+});
+
+test('hidden changes require acknowledgement and a larger preview reads the same heads', async ({
+  page,
+  request,
+}) => {
+  await dataset(request, 'canopy');
+  await update(
+    request,
+    'canopy@dev',
+    'INSERT DATA {' +
+      Array.from({ length: 505 }, (_, i) => '<urn:tree' + i + '> <urn:p> 1 .').join(' ') +
+      '}',
+  );
+  const heads: unknown[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith('/$/merge/canopy') && r.postDataJSON().dryRun)
+      heads.push(r.postDataJSON().expect);
+  });
+  await page.goto('/ui/datasets/canopy/merge?source=dev&target=main');
+  const merge = page.getByRole('button', { name: 'Merge into main' });
+  await expect(page.getByText(/5 changes are unseen/)).toBeVisible();
+  await expect(merge).toBeDisabled();
+  await page.getByRole('checkbox', { name: /I reviewed the current heads/ }).check();
+  await expect(merge).toBeEnabled();
+  await page.getByRole('button', { name: 'Load more changes' }).click();
+  await expect(changes(page)).toContainText('tree504');
+  expect(heads).toHaveLength(2);
+  expect(heads[1]).toEqual(heads[0]);
 });

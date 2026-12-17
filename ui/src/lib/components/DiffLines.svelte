@@ -17,6 +17,7 @@
     label = 'Changes',
     maxHeight = 280,
     ds = null,
+    at,
   }: {
     quads: api.DiffQuad[];
     /** Every change, of which `quads` lists the first. */
@@ -26,6 +27,7 @@
     maxHeight?: number;
     /** The dataset (or `ds@branch`) whose labels name the changes; the open one when absent. */
     ds?: string | null;
+    at?: string;
   } = $props();
 
   let raw = $state(false);
@@ -35,6 +37,7 @@
   let names = $state<Map<string, string>>(new Map());
   const langs = typeof navigator === 'undefined' ? ['en'] : [...(navigator.languages ?? []), 'en'];
   $effect(() => {
+    names = new Map();
     const t = target;
     const iris = changeIris(quads)
       .filter((i) => /^(https?|urn):/.test(i))
@@ -42,7 +45,7 @@
     if (!t || !iris.length || raw) return;
     let live = true;
     api
-      .select(t, changeNamesQuery(iris, null))
+      .select(t, changeNamesQuery(iris, null), { at })
       .then((rows) => {
         if (live) names = parseChangeNames(rows as never, langs);
       })
