@@ -819,5 +819,47 @@ test.describe('Memory', () => {
     await expect(changes.getByText('added').first()).toBeVisible();
     await expect(changes.locator('.change.added')).toHaveCount(2);
     await expect(changes.locator('.change.superseded')).toContainText('platform');
+    await expect(changes.locator('.change.superseded')).toContainText('Uncertain');
+  });
+
+  test('a missing entity and absent withdrawal history stay uncertain', async ({ page }) => {
+    await page.route('**/notes/recall', async (route) => {
+      const earlier = route.request().postDataJSON().at === 'commit:1';
+      const subject = '<' + ANA + '>';
+      await route.fulfill({
+        json: {
+          dataset: 'notes',
+          commit: earlier ? 1 : 2,
+          prefixes: {},
+          truncated: false,
+          conflicts: [],
+          citations: earlier ? [{ id: 1, graph: 'g', reifier: 'r' }] : [],
+          entities: earlier
+            ? [
+                {
+                  iri: subject,
+                  hop: 0,
+                  types: [],
+                  facts: [{ s: subject, p: '<urn:team>', o: '"removed"', citation: 1 }],
+                },
+              ]
+            : [],
+        },
+      });
+    });
+    await page.goto(`/ui/explore?ds=notes&iri=${encodeURIComponent(ANA)}&view=memory`);
+    const memory = page.getByLabel('Memory', { exact: true });
+    await memory.getByRole('button', { name: /^As of/ }).click();
+    const bar = page.getByRole('region', { name: 'Memory time slider' });
+    const handle = bar.getByRole('slider', { name: /^(Commit|Compared to)$/ });
+    await handle.focus();
+    await page.keyboard.press('ArrowLeft');
+    await expect(memory).toContainText('removed');
+    await page.keyboard.press('End');
+    await expect(memory).not.toContainText('removed');
+    await page.keyboard.press('c');
+    const changes = memory.getByRole('region', { name: 'Changed facts' });
+    await expect(changes).toContainText('removed');
+    await expect(changes).toContainText('Uncertain · no longer visible');
   });
 });

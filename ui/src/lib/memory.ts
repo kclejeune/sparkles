@@ -81,10 +81,58 @@ export function factChanges(
 }
 
 /** The filters of the Memory tab: empty sets mean everything. */
-export type MemoryFilter = { graphs: Set<string>; agents: Set<string> };
+export type MemoryFilter = {
+  graphs: Set<string>;
+  agents: Set<string>;
+  source?: string;
+  recorder?: string;
+  scope?: string;
+  status?: string;
+};
+
+export function confidence(value: RecallCitation['confidence']) {
+  const number = Number(value);
+  return value != null && String(value).trim() && Number.isFinite(number)
+    ? number.toFixed(2)
+    : 'unknown';
+}
+
+export function replacements(h: RecallSuperseded): string[] {
+  return Array.isArray(h.replacedBy) ? h.replacedBy : h.replacedBy ? [h.replacedBy] : [];
+}
+
+export function uncertainChange(
+  change: FactChange,
+  subject: string,
+  before: RecallResult,
+  after: RecallResult,
+) {
+  if (before.truncated || after.truncated || before.commit == null || after.commit == null)
+    return true;
+  if (change.kind === 'added') return false;
+  const records = after.superseded?.filter(
+    (h) => h.s === subject && h.p === change.p && h.o === change.o,
+  );
+  // A disappearance alone does not establish a withdrawal or identify its replacement.
+  return !change.citations.every((id) => {
+    const citation = before.citations.find((c) => String(c.id) === String(id));
+    return (
+      citation?.reifier &&
+      records?.some(
+        (h) =>
+          h.reifier === citation.reifier &&
+          h.graph === citation.graph &&
+          h.invalidatedAt &&
+          (change.kind === 'superseded'
+            ? replacements(h).some((ref) => after.citations.some((c) => c.reifier === ref))
+            : !replacements(h).length),
+      )
+    );
+  });
+}
 
 /** The distinct graphs and agents (`by`) of a result's citations, sorted. */
-export function filterChoices(r: Pick<RecallResult, 'citations'>): {
+export function filterChoices(r: { citations: (RecallCitation | RecallSuperseded)[] }): {
   graphs: string[];
   agents: string[];
 } {
@@ -97,8 +145,12 @@ export function filterChoices(r: Pick<RecallResult, 'citations'>): {
   return { graphs: [...graphs].sort(), agents: [...agents].sort() };
 }
 
-const citationPasses = (c: RecallCitation | undefined, f: MemoryFilter) =>
+export const citationPasses = (c: RecallCitation | RecallSuperseded | undefined, f: MemoryFilter) =>
   !!c &&
+  (!f.source || c.source === f.source) &&
+  (!f.recorder || (c.recordedBy ?? c.by) === f.recorder) &&
+  (!f.scope || c.scope === f.scope) &&
+  (!f.status || ('status' in c && c.status === f.status)) &&
   (!f.graphs.size || f.graphs.has(c.graph)) &&
   (!f.agents.size || (!!c.by && f.agents.has(c.by)));
 
@@ -108,7 +160,8 @@ export function filterFacts(
   citations: RecallCitation[],
   f: MemoryFilter,
 ): RecallEntity['facts'] {
-  if (!f.graphs.size && !f.agents.size) return facts;
+  if (!f.graphs.size && !f.agents.size && !f.source && !f.recorder && !f.scope && !f.status)
+    return facts;
   const by = new Map(citations.map((c) => [String(c.id), c]));
   return facts.filter((x) => citationPasses(by.get(String(x.citation)), f));
 }
@@ -120,7 +173,7 @@ export function historyOf(
   f: MemoryFilter,
 ): RecallSuperseded[] {
   return (superseded ?? [])
-    .filter((h) => h.s === subject && (!f.graphs.size || f.graphs.has(h.graph)))
+    .filter((h) => h.s === subject && citationPasses(h, f))
     .sort((a, b) => (b.invalidatedAt ?? '').localeCompare(a.invalidatedAt ?? ''));
 }
 
@@ -130,8 +183,8 @@ export function historyOf(
  */
 export function fateLine(h: RecallSuperseded, replacement?: number | string): string {
   const on = h.invalidatedAt ? ` on ${h.invalidatedAt.slice(0, 10)}` : '';
-  if (!h.replacedBy) return `retracted${on}`;
-  return `superseded${on} by ${replacement != null ? `[${replacement}]` : h.replacedBy}`;
+  if (!replacements(h).length) return `retracted${on}`;
+  return `superseded${on} by ${replacement != null ? `[${replacement}]` : replacements(h).join(', ')}`;
 }
 
 /** Conflicts of a subject. */

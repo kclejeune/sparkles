@@ -9,6 +9,7 @@
   import * as askApi from '$lib/ask-api';
   import { citedIris, type ThreadTurn } from '$lib/ask-thread';
   import { shortLabel } from '$lib/graph';
+  import { confidence } from '$lib/memory';
   import { onMount } from 'svelte';
 
   let {
@@ -147,7 +148,7 @@
               {#if f.citation?.status}<span>{f.citation.status}</span>{/if}
               {#if f.citation?.by}<span>by {agent(f.citation.by)}</span>{/if}
               {#if f.citation?.confidence != null}<span
-                  >confidence {f.citation.confidence.toFixed(2)}</span
+                  >confidence {confidence(f.citation.confidence)}</span
                 >{/if}
             </div>
           </li>

@@ -72,6 +72,7 @@
 
   $effect(() => {
     if (ds) void load();
+    return () => runs.abortAll();
   });
 
   const allFacts = $derived(data?.sessions.flatMap((s) => s.facts) ?? []);
@@ -94,9 +95,11 @@
 
   async function promote() {
     if (!chosen.length) return;
+    const owns = runs.claim('review');
     acting = 'promote';
     try {
       const r = await review.promote(ds, chosen, target.trim() ? { target: target.trim() } : {});
+      if (!owns()) return;
       toasts.push(
         'success',
         `Promoted ${r.promoted} fact${r.promoted === 1 ? '' : 's'} on ${r.branch}`,
@@ -106,25 +109,27 @@
         `${base}/datasets/${encodeURIComponent(ds)}/merge?source=${encodeURIComponent(r.branch)}`,
       );
     } catch (e) {
-      toasts.error('Could not promote the facts', e);
+      if (owns()) toasts.error('Could not promote the facts', e);
     } finally {
-      acting = null;
+      if (owns()) acting = null;
     }
   }
 
   async function reject() {
     if (!chosen.length) return;
+    const owns = runs.claim('review');
     acting = 'reject';
     try {
       const r = await review.reject(ds, chosen, reason.trim() ? { reason: reason.trim() } : {});
+      if (!owns()) return;
       toasts.push('success', `Rejected ${r.rejected} fact${r.rejected === 1 ? '' : 's'}`);
       selected = new Set();
       reason = '';
       await load();
     } catch (e) {
-      toasts.error('Could not reject the facts', e);
+      if (owns()) toasts.error('Could not reject the facts', e);
     } finally {
-      acting = null;
+      if (owns()) acting = null;
     }
   }
 

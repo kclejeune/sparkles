@@ -131,3 +131,123 @@ test.describe('on a phone', () => {
     });
   }
 });
+
+test('disagreement, per-citation confidence and missing withdrawal history stay scoped', async ({
+  page,
+}) => {
+  await page.route('**/org/recall', (r) => {
+    const fact = { s: '<' + ANA + '>', p: '<urn:team>', o: '"red"', citation: 1 };
+    const other = { ...fact, o: '"blue"', citation: 2 };
+    return r.fulfill({
+      json: {
+        dataset: 'org',
+        commit: 42,
+        prefixes: {},
+        truncated: false,
+        entities: [
+          { iri: fact.s, types: [], hop: 0, facts: [fact, other, { ...fact, citation: 3 }] },
+        ],
+        conflicts: [{ s: fact.s, p: fact.p, values: [fact, other] }],
+        citations: [
+          {
+            id: 1,
+            source: '<urn:a>',
+            graph: 'g',
+            recordedBy: 'alice',
+            scope: 'work',
+            confidence: '0.25',
+            validFrom: '2024',
+            observedAt: '2025',
+            reviewedAt: '2026',
+          },
+          {
+            id: 2,
+            source: '<urn:b>',
+            graph: 'g',
+            recordedBy: 'bob',
+            scope: 'home',
+            confidence: 0.65,
+          },
+          {
+            id: 3,
+            source: '<urn:c>',
+            graph: 'g',
+            recordedBy: 'bob',
+            scope: 'work',
+            confidence: 0.95,
+          },
+        ],
+        superseded: [{ ...fact, o: '"withdrawn"', graph: 'g', reifier: 'r' }],
+      },
+    });
+  });
+  await page.goto('/ui/explore?ds=org&iri=' + encodeURIComponent(ANA) + '&view=memory');
+  const m = page.getByLabel('Memory', { exact: true });
+  await expect(m).toContainText('Incomplete history');
+  await expect(m).toContainText('Conflict');
+  await expect(m).toContainText('confidence 0.25');
+  await expect(m).toContainText('confidence 0.95');
+  await m.getByTitle('Show citation 1').first().click();
+  const citation = m.getByRole('definition');
+  for (const text of ['2024', '2025', '42', '2026']) await expect(citation).toContainText(text);
+  await m.getByLabel('Scope', { exact: true }).selectOption('work');
+  await expect(m).not.toContainText('blue');
+  await expect(m).not.toContainText('Conflict');
+  await m.getByLabel('Recorded by', { exact: true }).selectOption('bob');
+  await expect(citation).toHaveCount(0);
+  await expect(m).not.toContainText('confidence 0.25');
+  await m.getByLabel('Source', { exact: true }).selectOption('<urn:c>');
+  await expect(m).toContainText('confidence 0.95');
+  await expect(m).not.toContainText('withdrawn');
+});
+test('the live inbox shows effective memory settings and saved tool parameters', async ({
+  page,
+}) => {
+  await page.route('**/$/queries/org', (r) =>
+    r.fulfill({
+      json: {
+        queries: [
+          {
+            name: 'read_team',
+            mcp: true,
+            version: { version: 2 },
+            parameters: { member: { type: 'iri', required: true } },
+          },
+          { name: 'hidden', mcp: false },
+        ],
+      },
+    }),
+  );
+  await page.goto('/ui/memory?ds=org&tab=inbox');
+  await page.getByText('Effective memory policy and saved tool schemas').click();
+  await expect(page.getByText(/Unreviewed graphs ·/)).toContainText('https://example.org/notes/*');
+  await page.getByText('read_team · v2').click();
+  await expect(page.locator('details pre')).toContainText('member');
+  await expect(page.locator('details')).not.toHaveCount(0);
+  await expect(page.getByText('hidden', { exact: true })).toHaveCount(0);
+});
+
+test('memory provenance listings and recall use the same named graph and revision', async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route('**/org/sparql*', async (route) => {
+    if (route.request().postData()?.includes('GRAPH ?g')) {
+      const params = new URL(route.request().url()).searchParams;
+      requests.push([params.get('named-graph-uri'), params.get('at')].join(' '));
+    }
+    await route.continue();
+  });
+  await page.goto('/ui/memory?ds=org&graph=urn:g&at=commit:1');
+  await expect.poll(() => requests.length).toBe(3);
+  expect(requests).toEqual(Array(3).fill('urn:g commit:1'));
+  const search = page.getByRole('searchbox', { name: 'Search memory' });
+  await search.fill('team');
+  const sent = page.waitForRequest('**/org/recall');
+  await search.press('Enter');
+  expect((await sent).postDataJSON()).toMatchObject({
+    query: 'team',
+    graphs: ['urn:g'],
+    at: 'commit:1',
+  });
+});

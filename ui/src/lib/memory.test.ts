@@ -4,6 +4,8 @@ import {
   ACTIVITY_QUERY,
   AGENTS_QUERY,
   conflictsOf,
+  confidence,
+  uncertainChange,
   factChanges,
   fateLine,
   filterChoices,
@@ -215,5 +217,53 @@ describe('listed', () => {
     expect(listed(LISTING_LIMIT)).toBe(`${LISTING_LIMIT}+`);
     expect(AGENTS_QUERY).toContain(`LIMIT ${LISTING_LIMIT}`);
     expect(SOURCES_QUERY).toContain(`LIMIT ${LISTING_LIMIT}`);
+  });
+});
+
+describe('source-specific review', () => {
+  it('combines source, recording identity, scope and graph on the same citation', () => {
+    const evidence = [
+      { id: 1, graph: 'g', source: 'a', recordedBy: 'bob', scope: 'work' },
+      { id: 2, graph: 'g', source: 'b', by: 'bob', scope: 'home' },
+    ];
+    const f = { ...none, source: 'a', recorder: 'bob', scope: 'work' };
+    expect(filterFacts(facts, evidence, f).map((x) => x.citation)).toEqual([1, 1]);
+    expect(filterFacts(facts, evidence, { ...f, scope: 'home' })).toEqual([]);
+    expect(historyOf([{ ...facts[0], graph: 'g', reifier: 'r' }], 'ex:ana', f)).toEqual([]);
+  });
+  it('requires a dated withdrawal for the same reifier and complete reads', () => {
+    const r = {
+      dataset: 'd',
+      commit: 7,
+      entities: [],
+      prefixes: {},
+      conflicts: [],
+      truncated: false,
+      citations: [{ id: 1, graph: 'g', reifier: 'r' }],
+    };
+    const change = factChanges([facts[0]], [])[0];
+    const after = {
+      ...r,
+      commit: 8,
+      superseded: [{ ...facts[0], graph: 'g', reifier: 'r', invalidatedAt: '2026-01-01' }],
+    };
+    expect(uncertainChange(change, 'ex:ana', r, r)).toBe(true);
+    expect(uncertainChange(change, 'ex:ana', r, after)).toBe(false);
+    expect(uncertainChange(change, 'ex:ana', r, { ...after, truncated: true })).toBe(true);
+    expect(
+      uncertainChange(change, 'ex:ana', r, {
+        ...after,
+        superseded: [{ ...after.superseded[0], reifier: 'other' }],
+      }),
+    ).toBe(true);
+  });
+  it('keeps zero distinct from missing or invalid confidence', () => {
+    expect(['0', 0.72, '', undefined, 'bad'].map(confidence)).toEqual([
+      '0.00',
+      '0.72',
+      'unknown',
+      'unknown',
+      'unknown',
+    ]);
   });
 });

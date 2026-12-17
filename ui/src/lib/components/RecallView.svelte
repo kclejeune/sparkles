@@ -5,6 +5,9 @@
   import { parseCompact } from '$lib/compact';
   import {
     conflictsOf,
+    confidence,
+    citationPasses,
+    replacements,
     filterFacts,
     groupByPredicate,
     principalName,
@@ -43,11 +46,17 @@
     open = open.includes(k) ? open.filter((x) => x !== k) : [...open, k];
   };
   const shown = $derived(entities ?? result.entities);
-  /** The highest confidence among a value's citations, when any gives one. */
-  const confidence = (ids: (number | string)[]): number | null => {
-    const c = ids.map((i) => byId.get(String(i))?.confidence).filter((x): x is number => x != null);
-    return c.length ? Math.max(...c) : null;
-  };
+  const visible = $derived(
+    new Set(
+      shown.flatMap((e) =>
+        filterFacts(e.facts, result.citations, filter).map((f) => String(f.citation)),
+      ),
+    ),
+  );
+  $effect(() => {
+    void result;
+    open = [];
+  });
 </script>
 
 {#snippet marker(id: number | string)}
@@ -82,55 +91,52 @@
       <div class="cards">
         {#each groups as g (g.p)}
           {@const hist = gone.filter((h) => h.p === g.p)}
-          {@const clash = conflictsOf(result.conflicts, e.iri).find((c) => c.p === g.p)}
+          {@const conflict = conflictsOf(result.conflicts, e.iri).find((c) => c.p === g.p)}
+          {@const alternatives =
+            conflict?.values.filter((v) =>
+              facts.some(
+                (f) => f.p === g.p && f.o === v.o && String(f.citation) === String(v.citation),
+              ),
+            ) ?? []}
+          {@const clash = alternatives.length > 1}
           <article class="fact" class:clash={!!clash} aria-label={g.p}>
             <h5 class="pred">
               <span class="mono"><TermView term={term(g.p)} prefixes={all} /></span>
             </h5>
             {#each g.values as v (v.o)}
-              {@const first = byId.get(String(v.citations[0]))}
-              {@const conf = confidence(v.citations)}
               <div class="val" data-status={v.status ?? ''}>
                 <div class="vline">
                   <span class="mono vo"><TermView term={term(v.o)} prefixes={all} {onopen} /></span>
                   <span class="chips">
                     {#if v.status}<span class="badge status {v.status}">{v.status}</span>{/if}
-                    {#if conf != null}
-                      <span class="badge" title="Confidence the agent gave this fact"
-                        >confidence {conf.toFixed(2)}</span
-                      >
-                    {/if}
-                    <span class="cites"
-                      >{#each v.citations as c (c)}{@render marker(c)}{/each}</span
-                    >
                   </span>
                 </div>
-                {#if first && (first.by || first.source || first.quote)}
+                {#each v.citations as id (id)}
+                  {@const c = byId.get(String(id))}
                   <p class="prov">
-                    {#if first.by}<span class="by" title={first.by}>{principalName(first.by)}</span
+                    {@render marker(id)}
+                    <span class="badge">confidence {confidence(c?.confidence)}</span>
+                    {#if c?.by}<span class="by" title={c.by}>{principalName(c.by)}</span>{/if}
+                    {#if c?.source}<span class="src mono"
+                        ><TermView term={term(c.source)} prefixes={all} {onopen} /></span
                       >{/if}
-                    {#if first.source}
-                      <span class="src mono"
-                        ><TermView term={term(first.source)} prefixes={all} {onopen} /></span
-                      >
-                    {/if}
-                    {#if first.quote}<q class="quote">{first.quote}</q>{/if}
+                    {#if c?.quote}<q class="quote">{c.quote}</q>{/if}
                   </p>
-                {/if}
+                {/each}
               </div>
             {/each}
             {#each hist as h (h.reifier)}
               <div class="val gone">
                 <div class="vline">
                   <span class="mono vo"><TermView term={term(h.o)} prefixes={all} /></span>
-                  <span class="badge">superseded</span>
+                  <span class="badge">{replacements(h).length ? 'superseded' : 'retracted'}</span>
                 </div>
               </div>
             {/each}
             {#if clash}
               <p class="conflict small" role="note">
                 <strong>Conflict</strong>
-                {#each clash.values as v, i (v.o)}{#if i}<span class="faint"> · </span>{/if}<span
+                {#each alternatives as v, i (i)}{#if i}<span class="faint"> · </span>{/if}<span
                     class="mono"><TermView term={term(v.o)} prefixes={all} /></span
                   >
                   {@render marker(v.citation)}{/each}
@@ -146,7 +152,7 @@
             <div class="val gone">
               <div class="vline">
                 <span class="mono vo"><TermView term={term(h.o)} prefixes={all} /></span>
-                <span class="badge">{h.replacedBy ? 'superseded' : 'retracted'}</span>
+                <span class="badge">{replacements(h).length ? 'superseded' : 'retracted'}</span>
               </div>
             </div>
           </article>
@@ -159,7 +165,7 @@
     <div class="citations" aria-label="Citations">
       {#each open as id (id)}
         {@const c = byId.get(id)}
-        {#if c}
+        {#if c && visible.has(id) && citationPasses(c, filter)}
           <dl class="citation" aria-label="Citation {id}">
             <dt class="cid">
               <button class="cite on" onclick={() => toggle(id)} aria-label="Hide citation {id}"
@@ -182,9 +188,37 @@
                   <span class="faint">quote</span><q>{c.quote}</q>
                 </div>
               {/if}
-              {#if c.at}
-                <div class="kv"><span class="faint">time</span><span>{c.at}</span></div>
-              {/if}
+              <div class="kv">
+                <span class="faint">Recorded by</span><span
+                  >{principalName(c.recordedBy ?? c.by ?? 'unknown')}</span
+                >
+              </div>
+              <div class="kv">
+                <span class="faint">Validity</span><span
+                  >{c.validFrom ?? 'unknown'} → {c.validTo ?? 'unknown'}</span
+                >
+              </div>
+              <div class="kv">
+                <span class="faint">Observation</span><span>{c.observedAt ?? 'unknown'}</span>
+              </div>
+              <div class="kv">
+                <span class="faint">Recorded</span><span>{c.at ?? 'unknown'}</span>
+              </div>
+              <div class="kv">
+                <span class="faint">Read commit</span><span>{result.commit ?? 'unknown'}</span>
+              </div>
+              <div class="kv">
+                <span class="faint">Review</span><span
+                  >{c.reviewedAt ?? 'time unknown'} · {c.status ?? 'status unknown'}</span
+                >
+              </div>
+              {#if c.scope}<div class="kv"><span>Scope</span><span>{c.scope}</span></div>{/if}
+              {#each result.claims?.occurrences.filter( (x) => c.claims?.includes(x.id) ) ?? [] as occurrence (occurrence.id)}
+                <p>
+                  {occurrence.claim} · {occurrence.state} · {occurrence.decision ?? 'No decision'}
+                  {occurrence.decisionVersion ?? ''}
+                </p>
+              {/each}
               {#if c.by}
                 <div class="kv">
                   <span class="faint">by</span><span title={c.by}>{principalName(c.by)}</span>
@@ -192,7 +226,7 @@
               {/if}
               {#if c.confidence != null}
                 <div class="kv">
-                  <span class="faint">confidence</span><span>{c.confidence.toFixed(2)}</span>
+                  <span class="faint">confidence</span><span>{confidence(c.confidence)}</span>
                 </div>
               {/if}
               {#if c.status}
@@ -312,10 +346,6 @@
   .val.gone {
     text-decoration: line-through;
     color: var(--text-3);
-  }
-  .cites {
-    display: inline-flex;
-    gap: 1px;
   }
   .cite {
     all: unset;

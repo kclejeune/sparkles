@@ -3531,8 +3531,9 @@
               </div>
             {:else if sideTab === 'memory' && ds}
               <div class="side-body scroll">
-                {#key JSON.stringify([resourceTarget, n.iri, timeActive ? exAt : ''])}
+                {#key JSON.stringify([resourceTarget, graph, n.iri, timeActive ? exAt : ''])}
                   <MemoryTab
+                    {graph}
                     ds={resourceTarget ?? ds}
                     at={timeActive ? exAt : ''}
                     iri={n.iri}

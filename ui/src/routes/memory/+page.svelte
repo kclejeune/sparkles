@@ -33,11 +33,23 @@
   import IngestSettings from '$components/IngestSettings.svelte';
   import PageSearch from '$components/PageSearch.svelte';
   import StatChips, { type StatChip } from '$components/StatChips.svelte';
+  import MemoryFilters from '$components/MemoryFilters.svelte';
+  import { branchParam, onBranch } from '$lib/branches';
+  import { resourceParams } from '$lib/explore-scope';
+  import type { MemoryFilter } from '$lib/memory';
   import RecallView from '$components/RecallView.svelte';
   import TermView from '$components/TermView.svelte';
 
   const ds = $derived(app.current);
   const tab = $derived(page.url.searchParams.get('tab') === 'inbox' ? 'inbox' : 'overview');
+  const at = $derived(page.url.searchParams.get('at') || undefined);
+  const graph = $derived(page.url.searchParams.get('graph') || undefined);
+  const target = $derived(ds ? onBranch(ds, branchParam(page.url.searchParams.get('branch'))) : '');
+  const actor = $derived(
+    JSON.stringify([auth.who?.principal.kind, auth.who?.principal.name, auth.who?.principal.owner]),
+  );
+  const scope = $derived({ target, at, graph, actor });
+  let filter = $state<MemoryFilter>({ graphs: new Set(), agents: new Set() });
   let inboxCount = $state<number | null>(null);
 
   function showTab(t: 'overview' | 'inbox') {
@@ -90,6 +102,7 @@
 
   $effect(() => {
     const name = ds;
+    const current = scope;
     searching = false;
     searchError = null;
     found = null;
@@ -97,25 +110,39 @@
       const params = page.url.searchParams;
       return params.get('ds') === name ? (params.get('q') ?? '') : '';
     });
-    if (!name) return;
+    if (!name || !auth.loaded) return;
+    untrack(() => loadOverview(name, current));
+    return () => runs.abortAll();
+  });
+
+  function loadOverview(name: string, current: typeof scope) {
     const owns = runs.claim('overview');
+    // The provenance listings all read GRAPH ?g.
+    const listingScope = {
+      at: current.at,
+      namedGraphUris: current.graph ? [current.graph] : undefined,
+    };
     void section(
       'agents',
       // the last write of an agent whose activities have a time, when some have none,
       // whatever reading the dataset sets (roadmap item 1064)
-      () => api.select(name, AGENTS_QUERY, { aggregateErrors: 'sparkles' }),
+      () =>
+        api.select(current.target, AGENTS_QUERY, {
+          ...listingScope,
+          aggregateErrors: 'sparkles',
+        }),
       (s) => (agents = s),
       name,
     );
     void section(
       'sources',
-      () => api.select(name, SOURCES_QUERY),
+      () => api.select(current.target, SOURCES_QUERY, listingScope),
       (s) => (sources = s),
       name,
     );
     void section(
       'activity',
-      () => api.select(name, ACTIVITY_QUERY),
+      () => api.select(current.target, ACTIVITY_QUERY, listingScope),
       (s) => (activity = s),
       name,
     );
@@ -159,8 +186,7 @@
               : api.errorMessage(e);
       },
     );
-    return () => runs.abortAll();
-  });
+  }
 
   /** Activities once each: the query gives a row per label. */
   const activities = $derived.by(() => {
@@ -220,15 +246,32 @@
   let found = $state<askApi.RecallResult | null>(null);
   let searchError = $state<string | null>(null);
 
+  $effect(() => {
+    void text;
+    void tab;
+    runs.claim('search');
+    found = null;
+    searching = false;
+    searchError = null;
+  });
+
   async function search() {
     const name = ds;
     const q = text.trim();
     if (!name || !q) return;
-    const owns = runs.claim('search');
+    const selected = scope;
+    const latest = runs.claim('search');
+    const owns = () => latest() && selected === scope && q === text.trim() && tab === 'overview';
+    found = null;
+    filter = { graphs: new Set(), agents: new Set() };
     searching = true;
     searchError = null;
     try {
-      const r = await askApi.recall(name, { query: q }, runs.signal('search'));
+      const r = await askApi.recall(
+        selected.target,
+        { query: q, at: selected.at, graphs: selected.graph ? [selected.graph] : undefined },
+        runs.signal('search'),
+      );
       if (owns()) found = r;
     } catch (e) {
       if (owns()) {
@@ -240,10 +283,8 @@
     }
   }
 
-  function openIri(iri: string) {
-    goto(
-      `${resolve('/explore')}?ds=${encodeURIComponent(ds ?? '')}&iri=${encodeURIComponent(iri)}&view=memory`,
-    );
+  function openIri(iri: string, revision = at) {
+    goto(`${resolve('/explore')}?${resourceParams(target, iri, graph, revision)}&view=memory`);
   }
 
   /** The text of a term (empty for none or a triple term). */
@@ -259,7 +300,10 @@
     <div>
       <h1>Memory</h1>
       <p class="muted">
-        Facts, sources and activity that agents recorded in {#if ds}<span class="mono">{ds}</span
+        Facts, sources and activity that agents recorded in {#if ds}<span class="mono"
+            >{target}</span
+          >{#if graph || at}
+            · {graph ?? 'visible graphs'} · {at ?? 'head'}{/if}
           >{:else}this dataset{/if}.
       </p>
     </div>
@@ -289,6 +333,37 @@
     </div>
     {#if tab === 'inbox'}
       {#key ds}
+        <p>Live review queue for {ds} · main</p>
+        <details class="panel panel-body">
+          <summary>Effective memory policy and saved tool schemas</summary>
+          {#if settings}
+            <p>Unreviewed graphs · {settings.agentGraphs.join(', ') || 'none'}</p>
+            <p>Consolidated graph · {settings.consolidatedGraph ?? 'unset'}</p>
+            {#each Object.entries(settings.agents ?? {}) as [agent, rule] (agent)}
+              <p>{agent} · conversation facts · {rule.conversationFacts}</p>
+            {/each}
+          {:else}<p>{settingsError ?? 'Loading policy…'}</p>{/if}
+          <a href={resolve('/datasets/[name]', { name: ds }) + '?tab=settings'}
+            >Review dataset settings</a
+          >
+          {#await api.storedQueries(ds)}
+            <p>Loading saved tools…</p>
+          {:then tools}
+            {#each tools.filter((t) => t.mcp) as tool (tool.name)}
+              <details>
+                <summary>{tool.name} · v{tool.version.version}</summary>
+                <p>
+                  {tool.description ?? tool.kind} · {tool.results ?? 'Result schema unspecified'}
+                </p>
+                <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{JSON.stringify(
+                    tool.parameters ?? {},
+                    null,
+                    2,
+                  )}</pre>
+              </details>
+            {:else}<p>No saved tools are exposed.</p>{/each}
+          {:catch e}<p>Saved tools unavailable. {api.errorMessage(e)}</p>{/await}
+        </details>
         <InboxPanel
           {ds}
           oncount={(n) => {
@@ -316,7 +391,20 @@
             {#if found.entities.length === 0}
               <p class="faint">No matches.</p>
             {:else}
-              <RecallView result={found} {prefixes} onopen={openIri} />
+              <p>
+                {target} · {graph ?? 'Visible graphs'} · commit {found.commit ??
+                  'unknown'}{found.truncated ? ' · partial results' : ''}
+              </p>
+              <div class="row" style="flex-wrap:wrap">
+                <MemoryFilters result={found} bind:filter />
+              </div>
+              <RecallView
+                {filter}
+                result={found}
+                {prefixes}
+                onopen={(iri) =>
+                  openIri(iri, found?.commit != null ? `commit:${found.commit}` : at)}
+              />
             {/if}
           </div>
         </section>

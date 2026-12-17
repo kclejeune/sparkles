@@ -124,7 +124,14 @@ export type RecallCitation = {
   source?: string;
   at?: string;
   by?: string;
-  confidence?: number;
+  confidence?: number | string;
+  recordedBy?: string;
+  scope?: string;
+  validFrom?: string;
+  validTo?: string;
+  observedAt?: string;
+  reviewedAt?: string;
+  claims?: string[];
   quote?: string;
   status?: FactStatus;
 };
@@ -137,7 +144,11 @@ export type RecallSuperseded = {
   reifier: string;
   at?: string;
   invalidatedAt?: string;
-  replacedBy?: string;
+  replacedBy?: string | string[];
+  source?: string;
+  by?: string;
+  recordedBy?: string;
+  scope?: string;
 };
 
 export type RecallConflict = {
@@ -154,11 +165,25 @@ export type RecallResult = {
   citations: RecallCitation[];
   superseded?: RecallSuperseded[];
   conflicts: RecallConflict[];
+  claims?: {
+    policy: { name: string; version: number };
+    occurrences: {
+      id: string;
+      claim: string;
+      state: string;
+      source?: string;
+      by?: string;
+      decision?: string;
+      decisionVersion?: number;
+    }[];
+    truncated: boolean;
+  };
   truncated: boolean;
   prefixes: Record<string, string>;
 };
 
 export type RecallRequest = {
+  reviewPolicy?: string;
   query?: string;
   seeds?: string[];
   types?: string[];

@@ -6,11 +6,23 @@
   import * as api from '$lib/api';
   import * as askApi from '$lib/ask-api';
   import { parseCompact } from '$lib/compact';
-  import { factChanges, fateLine, filterChoices, historyOf, principalName } from '$lib/memory';
+  import {
+    citationPasses,
+    factChanges,
+    fateLine,
+    filterFacts,
+    historyOf,
+    replacements,
+    uncertainChange,
+    type MemoryFilter,
+  } from '$lib/memory';
   import { timeFailure } from '$lib/timeline';
   import type { PrefixMap } from '$lib/rdf';
   import { isAbort, LatestRun } from '$lib/supersede';
   import Icon from './Icon.svelte';
+  import { resolve } from '$app/paths';
+  import { splitTarget } from '$lib/branches';
+  import MemoryFilters from './MemoryFilters.svelte';
   import RecallView from './RecallView.svelte';
   import TermView from './TermView.svelte';
   import TimeSlider from './TimeSlider.svelte';
@@ -20,12 +32,14 @@
     ds,
     iri,
     at = '',
+    graph,
     prefixes,
     onopen,
   }: {
     ds: string;
     iri: string;
     at?: string;
+    graph?: string;
     prefixes: PrefixMap;
     onopen?: (iri: string) => void;
   } = $props();
@@ -33,8 +47,10 @@
   let result = $state<askApi.RecallResult | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
-  let graphs = $state<string[]>([]);
-  let agents = $state<string[]>([]);
+  let filter = $state<MemoryFilter>({ graphs: new Set(), agents: new Set() });
+  let policy = $state('');
+  let appliedPolicy = $state('');
+  let comparisonError = $state('');
   let showSuperseded = $state(false);
   /** The time slider's state: the state to read (empty: the head) and, comparing, the earlier one. */
   let timeOpen = $state(false);
@@ -53,11 +69,14 @@
     const signal = latest.signal('memory');
     loading = true;
     error = null;
+    comparisonError = '';
     const read = (sel: string) =>
       askApi.recall(
         name,
         {
           seeds: [seed],
+          graphs: graph ? [graph] : undefined,
+          reviewPolicy: appliedPolicy || undefined,
           hops: 0,
           includeSuperseded: true,
           maxTriples: 1000,
@@ -66,10 +85,19 @@
         signal,
       );
     try {
-      const [r, b] = await Promise.all([read(at), earlier ? read(earlier) : Promise.resolve(null)]);
+      const [r, b] = await Promise.all([
+        read(at),
+        earlier
+          ? read(earlier).then(
+              (value) => ({ value }),
+              (e) => ({ error: api.errorMessage(e) }),
+            )
+          : Promise.resolve(null),
+      ]);
       if (!owns()) return;
       result = r;
-      before = b;
+      before = b && 'value' in b ? b.value : null;
+      comparisonError = b && 'error' in b ? b.error : '';
       if (timeOpen) slider?.accept();
     } catch (e) {
       if (!owns() || isAbort(e)) return;
@@ -92,34 +120,60 @@
   }
 
   $effect(() => {
+    void ds;
+    void iri;
+    void graph;
+    void at;
+    before = null;
+    result = null;
+    filter = { graphs: new Set(), agents: new Set() };
+    timeOpen = false;
+    compare = false;
+    asOf = '';
+    from = '';
+    appliedPolicy = '';
+    policy = '';
+  });
+  $effect(() => {
     // comparing reads the facts at both handles
     const earlier = timeOpen && compare && from ? from : null;
     void load(ds, iri, timeOpen ? asOf : at, earlier);
   });
 
-  const choices = $derived(result ? filterChoices(result) : { graphs: [], agents: [] });
-  const filter = $derived({ graphs: new Set(graphs), agents: new Set(agents) });
   const all = $derived({ ...prefixes, ...(result?.prefixes ?? {}) });
-  const entity = $derived(
-    result?.entities.find((e) => parseCompact(e.iri, all).value === iri) ?? result?.entities[0],
+  const previous = $derived(
+    before?.entities.find(
+      (e) => parseCompact(e.iri, { ...prefixes, ...before?.prefixes }).value === iri,
+    ),
   );
+  const entity = $derived.by(() => {
+    if (!result) return;
+    const present = result.entities.find((e) => parseCompact(e.iri, all).value === iri);
+    if (present) return present;
+    // A missing entity can itself be the entire difference between the two reads.
+    const subject =
+      result.superseded?.find((h) => parseCompact(h.s, all).value === iri)?.s ?? previous?.iri;
+    if (subject) return { iri: subject, types: [], hop: 0, facts: [] };
+  });
   const history = $derived(
     result && entity ? historyOf(result.superseded, entity.iri, filter) : [],
   );
   /** In compare mode: the facts that differ between the two reads. */
   const changes = $derived.by(() => {
     if (!before || !timeOpen || !compare) return null;
-    const pick = (r: askApi.RecallResult) =>
-      r.entities.find((e) => parseCompact(e.iri, { ...prefixes, ...r.prefixes }).value === iri) ??
-      r.entities[0];
-    return factChanges(pick(before)?.facts, entity?.facts);
+
+    const oldFacts = filterFacts(previous?.facts ?? [], before.citations, filter);
+    const newFacts = filterFacts(entity?.facts ?? [], result?.citations ?? [], filter);
+    return factChanges(oldFacts, newFacts);
   });
   const SIGN = { added: '+', superseded: '−', retracted: '−' } as const;
   const citationOf = (reifier: string | undefined) =>
-    reifier ? result?.citations.find((c) => c.reifier === reifier)?.id : undefined;
+    reifier
+      ? result?.citations.find((c) => c.reifier === reifier && citationPasses(c, filter))?.id
+      : undefined;
   /** The value that replaced a superseded fact, when the result holds the replacing fact. */
   const replacement = (h: askApi.RecallSuperseded): string | undefined => {
-    const id = citationOf(h.replacedBy);
+    const id = citationOf(replacements(h)[0]);
     return id == null
       ? undefined
       : entity?.facts.find((f) => String(f.citation) === String(id) && f.p === h.p)?.o;
@@ -129,30 +183,21 @@
 
 <div class="memory" aria-label="Memory">
   <div class="filters">
-    <label class="row small">
-      <span class="faint">Graphs</span>
-      <select
-        class="select sm"
-        multiple
-        size={Math.min(Math.max(choices.graphs.length, 1), 4)}
-        aria-label="Graphs"
-        bind:value={graphs}
+    {#if result}<MemoryFilters {result} {before} bind:filter />{/if}
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        appliedPolicy = policy.trim();
+      }}
+    >
+      <label class="small"
+        >Review policy <input class="input sm" size="12" bind:value={policy} /></label
       >
-        {#each choices.graphs as g (g)}<option value={g}>{g}</option>{/each}
-      </select>
-    </label>
-    <label class="row small">
-      <span class="faint">Agents</span>
-      <select
-        class="select sm"
-        multiple
-        size={Math.min(Math.max(choices.agents.length, 1), 4)}
-        aria-label="Agents"
-        bind:value={agents}
-      >
-        {#each choices.agents as a (a)}<option value={a}>{principalName(a)}</option>{/each}
-      </select>
-    </label>
+      <button class="btn sm" disabled={loading}>Apply</button>
+    </form>
+    <a href={resolve('/memory') + '?ds=' + encodeURIComponent(splitTarget(ds).name) + '&tab=inbox'}
+      >Open live review queue</a
+    >
     <label class="row small check">
       <input type="checkbox" bind:checked={showSuperseded} /> Show superseded
     </label>
@@ -172,15 +217,6 @@
     >
       <Icon name="clock" size={13} /> As of{asOf ? ` ${asOf.replace('commit:', 'commit ')}` : ''}
     </button>
-    {#if graphs.length || agents.length}
-      <button
-        class="btn ghost sm"
-        onclick={() => {
-          graphs = [];
-          agents = [];
-        }}><Icon name="x" size={11} /> Clear filters</button
-      >
-    {/if}
   </div>
 
   {#if timeOpen}
@@ -207,7 +243,16 @@
     />
   {/if}
 
-  {#if loading && !result}
+  {#if comparisonError}<p role="alert">
+      Uncertain differences. Earlier history is unavailable. {comparisonError}
+    </p>{/if}
+  {#if result?.claims}<p>
+      Review policy {result.claims.policy.name} · v{result.claims.policy.version}{result.claims
+        .truncated
+        ? ' · partial evidence'
+        : ''}
+    </p>{/if}
+  {#if loading}
     <p class="faint row"><span class="spinner"></span> Loading memory…</p>
   {:else if error}
     <div class="error-box">{error}</div>
@@ -222,18 +267,26 @@
         <h4 class="sub">
           Changed since commit {before?.commit ?? ''} <span class="faint">{changes.length}</span>
         </h4>
+        {#if before?.truncated || result.truncated || before?.commit == null || result.commit == null}
+          <p>Uncertain differences. At least one read is incomplete.</p>
+        {/if}
         {#if changes.length === 0}
-          <p class="faint small">No changes between these commits.</p>
+          <p class="faint small">No changes in the returned facts.</p>
         {:else}
           <ul class="history">
-            {#each changes as c (c.kind + c.p + c.o)}
+            {#each changes as c (JSON.stringify([c.kind, c.p, c.o]))}
+              {@const uncertain = before && uncertainChange(c, entity.iri, before, result)}
               <li class="change {c.kind}">
-                <span class="sign" aria-label={c.kind}>{SIGN[c.kind]}</span>
+                <span class="sign" aria-hidden="true">{SIGN[c.kind]}</span>
                 <span class="mono"><TermView term={parseCompact(c.p, all)} prefixes={all} /></span>
                 <span class="mono"
                   ><TermView term={parseCompact(c.o, all)} prefixes={all} {onopen} /></span
                 >
-                <span class="faint small">{c.kind}</span>
+                <span class="faint small"
+                  >{uncertain
+                    ? 'Uncertain · ' + (c.kind === 'added' ? 'newly visible' : 'no longer visible')
+                    : c.kind}</span
+                >
               </li>
             {/each}
           </ul>
@@ -251,20 +304,21 @@
     />
     <h4 class="sub">History <span class="faint">{history.length}</span></h4>
     {#if history.length === 0}
-      <p class="faint small">No superseded or retracted facts.</p>
+      <p class="faint small">No matching history was returned. Withdrawals may be missing.</p>
     {:else}
       <ol class="timeline steps" aria-label="History">
         {#each history as h (h.reifier)}
-          {@const by = citationOf(h.replacedBy)}
+          {@const refs = replacements(h)}
+          {@const by = citationOf(refs[0])}
           {@const now = replacement(h)}
           <li
-            class:retracted={!h.replacedBy}
-            style:--dot={h.replacedBy ? 'var(--warn)' : 'var(--removed)'}
+            class:retracted={!refs.length}
+            style:--dot={refs.length ? 'var(--warn)' : 'var(--removed)'}
           >
             <div class="step-head">
               <span class="when mono small">{day(h.at)} → {day(h.invalidatedAt)}</span>
-              <span class="badge" class:danger={!h.replacedBy}
-                >{h.replacedBy ? 'superseded' : 'retracted'}</span
+              <span class="badge" class:danger={!refs.length}
+                >{refs.length ? 'superseded' : 'retracted'}</span
               >
             </div>
             <div class="pair">
@@ -281,7 +335,11 @@
                 >
               {/if}
             </div>
-            <div class="faint small">{fateLine(h, by)} · {h.graph}</div>
+            <div class="faint small">
+              {fateLine(h, refs.length === 1 ? by : undefined)} · {h.graph}
+              {#if !h.invalidatedAt || !h.at || refs.some((ref) => citationOf(ref) == null)}
+                · Incomplete history{/if}
+            </div>
           </li>
         {/each}
       </ol>
@@ -302,10 +360,6 @@
     flex-wrap: wrap;
     gap: 8px 12px;
     align-items: flex-start;
-  }
-  .filters select[multiple] {
-    height: auto;
-    max-width: 220px;
   }
   .check {
     gap: 5px;
