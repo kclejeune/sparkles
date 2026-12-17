@@ -733,6 +733,7 @@ fn search_with_admit_and_budget(
             match admit(fill_peak) {
                 Ok(()) => {
                     gv.insert_cached_result(
+                        snap,
                         key_ref.to_owned_key(),
                         CachedResult {
                             hits: out.clone(),
@@ -1694,13 +1695,17 @@ fn membership_mask(
                 }
             }
             b.membership.note_build();
-            let m = Arc::new(FrozenMembership {
+            let mut m = Arc::new(FrozenMembership {
+                lease: None,
                 scope: scope.into_boxed_slice(),
                 mask,
                 rows,
             });
             let held = m.bytes();
-            *fill = Some(m.clone());
+            if let Ok(lease) = ctx.snap.cache.retained.reserve(held) {
+                Arc::get_mut(&mut m).expect("new membership").lease = lease;
+                *fill = Some(m.clone());
+            }
             (m, held)
         }
     };

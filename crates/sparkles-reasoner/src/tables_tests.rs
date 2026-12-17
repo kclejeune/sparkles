@@ -14,6 +14,7 @@ fn key(name: &str) -> Key {
 
 fn table(value: u64) -> Arc<Table> {
     Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[value, 2, 3]])],
         keys: Vec::new(),
         overlay: None,
@@ -231,6 +232,7 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let mut demand = String::with_capacity(1024);
                 demand.push_str("Demand(http://example.org/p^bf)");
                 let t = Arc::new(Table {
+                    lease: Default::default(),
                     chunks: Vec::new(),
                     keys: Vec::new(),
                     overlay: None,
@@ -265,6 +267,7 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let mut chunks = Vec::with_capacity(16);
                 chunks.push(Arc::new(facts));
                 let t = Arc::new(Table {
+                    lease: Default::default(),
                     chunks,
                     keys: local_keys,
                     overlay: None,
@@ -294,18 +297,21 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
                 let c2 = Arc::new(vec![[4, 5, 6]; 500]);
                 let c3 = Arc::new(vec![[7, 8, 9]; 250]);
                 let t1 = Arc::new(Table {
+                    lease: Default::default(),
                     chunks: vec![c1.clone()],
                     keys: Vec::new(),
                     overlay: None,
                     exact_count: None,
                 });
                 let t2 = Arc::new(Table {
+                    lease: Default::default(),
                     chunks: vec![c1.clone(), c2.clone()],
                     keys: Vec::new(),
                     overlay: None,
                     exact_count: None,
                 });
                 let t3 = Arc::new(Table {
+                    lease: Default::default(),
                     chunks: vec![c1, c2, c3],
                     keys: Vec::new(),
                     overlay: None,
@@ -323,6 +329,7 @@ fn calibrated_estimator_matches_measured_heap_across_spare_capacity_keys_and_map
             "shared_table_across_multiple_keys",
             Box::new(|cache| {
                 let shared = Arc::new(Table {
+                    lease: Default::default(),
                     chunks: vec![Arc::new(vec![[10, 20, 30]; 500])],
                     keys: vec![(1, b"http://example.org/local".to_vec())],
                     overlay: None,
@@ -374,6 +381,7 @@ fn tombstones_do_not_reduce_the_measured_map_allocation() {
     let before = alloc_probe::live_bytes();
     let cache = Cache::new(1 << 20);
     let shared = Arc::new(Table {
+        lease: Default::default(),
         chunks: Vec::new(),
         keys: Vec::new(),
         overlay: None,
@@ -420,6 +428,7 @@ fn resize_shrinks_a_grown_caller_hold_map_before_evicting_again() {
 
     let empty_table = || {
         Arc::new(Table {
+            lease: Default::default(),
             chunks: Vec::new(),
             keys: Vec::new(),
             overlay: None,
@@ -484,6 +493,7 @@ fn resize_shrinks_a_grown_caller_hold_map_before_evicting_again() {
 
 fn table_with_facts(facts: usize) -> Arc<Table> {
     Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[1, 2, 3]; facts])],
         keys: Vec::new(),
         overlay: None,
@@ -509,6 +519,7 @@ fn rejected_reinsertion_preserves_evicted_table_and_shared_chunk_charges() {
     let mut padded_key = key("same-table");
     padded_key.view.reserve(512);
     let shared = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![evicted.chunks[0].clone()],
         keys: vec![(1, vec![1; 512])],
         overlay: None,
@@ -587,6 +598,7 @@ fn admitting_a_shared_allocation_can_evict_the_previous_unborrowed_alias() {
             let chunks = old.chunks.clone();
             drop(old);
             Arc::new(Table {
+                lease: Default::default(),
                 chunks,
                 keys: Vec::new(),
                 overlay: None,
@@ -674,12 +686,14 @@ fn shared_chunks_deduplicate_and_retain_until_last_owner_evicts() {
     let big_chunk = Arc::new(vec![[1, 2, 3]; 2_000]); // 48,000 B payload
     let small_chunk = Arc::new(vec![[4, 5, 6]; 10]);
     let t1 = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![big_chunk.clone()],
         keys: Vec::new(),
         overlay: None,
         exact_count: None,
     });
     let t2 = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![big_chunk.clone(), small_chunk],
         keys: Vec::new(),
         overlay: None,
@@ -687,6 +701,7 @@ fn shared_chunks_deduplicate_and_retain_until_last_owner_evicts() {
     });
     // Repeated chunk inside one table is also deduplicated.
     let t3 = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![big_chunk.clone(), big_chunk],
         keys: Vec::new(),
         overlay: None,
@@ -756,18 +771,21 @@ fn hash_table_shrinks_after_eviction_instead_of_dropping_fitting_entry() {
 #[test]
 fn eviction_prefers_unborrowed_entries_over_caller_held_tables() {
     let t_a = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[1, 2, 3]; 200])],
         keys: Vec::new(),
         overlay: None,
         exact_count: None,
     });
     let t_b = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[4, 5, 6]; 200])],
         keys: Vec::new(),
         overlay: None,
         exact_count: None,
     });
     let t_c = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[7, 8, 9]; 200])],
         keys: Vec::new(),
         overlay: None,
@@ -800,12 +818,14 @@ fn eviction_prefers_unborrowed_entries_over_caller_held_tables() {
 #[test]
 fn caller_held_evicted_tables_reduce_eviction_allowance_until_dropped() {
     let large = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[1, 2, 3]; 500])], // ~12 KiB
         keys: Vec::new(),
         overlay: None,
         exact_count: None,
     });
     let medium = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[4, 5, 6]; 200])], // ~4.8 KiB
         keys: Vec::new(),
         overlay: None,
@@ -849,6 +869,7 @@ fn caller_held_evicted_tables_reduce_eviction_allowance_until_dropped() {
 fn caller_held_chunk_pin_and_key_replacement_stay_exact() {
     let shared_chunk = Arc::new(vec![[9, 8, 7]; 400]);
     let t = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![shared_chunk.clone()],
         keys: Vec::new(),
         overlay: None,
@@ -898,12 +919,14 @@ fn caller_held_chunk_pin_and_key_replacement_stay_exact() {
 #[test]
 fn reinserted_caller_held_table_is_not_double_counted_and_pinned_cache_is_not_thrashed() {
     let t1 = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[1, 2, 3]; 300])],
         keys: Vec::new(),
         overlay: None,
         exact_count: None,
     });
     let t2 = Arc::new(Table {
+        lease: Default::default(),
         chunks: vec![Arc::new(vec![[4, 5, 6]; 300])],
         keys: Vec::new(),
         overlay: None,
@@ -952,6 +975,7 @@ fn shared_overlay_tables_evict_normally_after_readers_drop() {
         // in addition to the 7 packed KeySets.
         assert!(overlay.delta_bytes() > 7 * 128 * 32 + 512);
         Arc::new(Table {
+            lease: Default::default(),
             chunks: vec![chunk],
             keys: Vec::new(),
             overlay: Some(overlay),
@@ -995,4 +1019,26 @@ fn shared_overlay_tables_evict_normally_after_readers_drop() {
         "new shared table should be admitted"
     );
     assert_eq!(cache.inner.lock().caller_held_evicted_bytes(), 0);
+}
+
+#[test]
+fn retained_table_reservation_survives_eviction_and_does_not_block_retry() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::store::Store;
+    let store = Store::in_memory(Default::default());
+    let pool = QueryPool::with_retained_capacity(4096, 8192).unwrap();
+    store.bind_bulk_pool(&pool);
+    let snap = store.snapshot();
+    let cache = Cache::new(8192);
+    let t = table(1);
+    let busy = pool.retained_parent().reserve(8192).unwrap();
+    cache.put_with_owner(key("a"), t.clone(), Some(&snap.cache));
+    assert!(cache.get(&key("a")).is_none());
+    drop(busy);
+    cache.put_with_owner(key("a"), t.clone(), Some(&snap.cache));
+    assert!(cache.get(&key("a")).is_some());
+    cache.set_capacity(0);
+    assert!(pool.domain_stats().retained_reserved >= standalone_table_bytes(&t));
+    drop(t);
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
 }

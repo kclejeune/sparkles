@@ -46,7 +46,7 @@ deployments reachable by untrusted callers.
 |---|---|---|
 | `--timeout S`, `--update-timeout S`, `--max-timeout S` | `60`, `0`, `1800` | Default query timeout, default update timeout (`0` = none), and per-request `timeout=` ceiling. |
 | `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | The idle timeout and optional total deadline apply to incoming request bodies and streamed responses. |
-| `--query-memory-mb N`, `--total-query-memory-mb N` | `8192` (`small`: `1024`), half available minus caches (`small`: `2048`) | Per-query intermediate budget and shared query/update admission pool (`--query-admission-wait` defaults to `2` s). |
+| `--query-memory-mb N`, `--total-query-memory-mb N` | `8192` (`small`: `1024`), half the memory left after caches, capped at `2048` on `small` | Per-query intermediate budget and shared query/update admission pool (`--query-admission-wait` defaults to `2` s). |
 | `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | Disk spill mode and directory; `--spill-max-mb` caps shared disk (quarter of free space, max `65536` MiB) and `--query-spill-mb` defaults to `16384`. |
 | `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | Response body ceilings for SPARQL queries and Graph Store exports. |
 | `--max-rows N`, `--max-rows-produced N` | `200000000`, `0` | Maximum intermediate rows and optional total operator rows per query. |

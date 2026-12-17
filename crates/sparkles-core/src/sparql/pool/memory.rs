@@ -22,11 +22,20 @@ impl QueryPool {
         work: u64,
         retained: u64,
     ) -> Result<Arc<QueryPool>, ParentRefused> {
+        Self::with_allowances(work, retained, true)
+    }
+
+    pub(super) fn with_allowances(
+        work: u64,
+        retained: u64,
+        track_retained: bool,
+    ) -> Result<Arc<QueryPool>, ParentRefused> {
         work.checked_add(retained).ok_or(ParentRefused::Overflow)?;
         Ok(Arc::new(QueryPool {
             capacity: work,
             domain: MemoryDomain::new(),
             retained_capacity: retained,
+            track_retained,
             retained_reserved: AtomicU64::new(0),
             granted: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),

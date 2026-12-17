@@ -281,7 +281,11 @@ impl Store {
                     tracing::error!(target: "sparkles::store::geo", "spatial index update failed, queries run without it: {m}");
                     idx.note(format!("update failed: {m}; rebuild the index"));
                     v = v.without_rows(ViewState::Failed);
-                } else if v.bytes() > idx.budget {
+                } else if v.bytes() > idx.budget
+                    || ((!Arc::ptr_eq(&v.overlay, &prev.overlay)
+                        || v.overlay_bytes() != prev.overlay_bytes())
+                        && v.admit_overlay(snap).is_err())
+                {
                     idx.note(format!(
                         "the index needs more than its budget of {} bytes; compact the dataset or raise --geo-mb",
                         idx.budget
@@ -478,6 +482,7 @@ pub(super) fn historical_geo_view(config: Arc<GeoConfig>, epoch: u64) -> Arc<Geo
         state: ViewState::Historical,
         lookup,
         base: None,
+        overlay_lease: None,
         overlay: Arc::new(Overlay::empty()),
         tail: crate::store::append_vec::AppendVec::new(),
         skipped: crate::store::append_vec::AppendVec::new(),
@@ -678,7 +683,13 @@ fn base_for(
 ) -> Result<GeoBase> {
     if let (Some((dir, ident)), true) = (files, load) {
         match GeoBase::read_files(dir, ident, snap, cfg, true) {
-            Ok(b) => return Ok(b),
+            Ok(mut b) => {
+                b.lease = snap
+                    .cache
+                    .retained
+                    .reserve(b.bytes().saturating_add(b.files_bytes))?;
+                return Ok(b);
+            }
             Err((_, Problem::Missing)) => {}
             Err((f, p)) => {
                 tracing::warn!(
@@ -692,7 +703,7 @@ fn base_for(
             }
         }
     }
-    let base = build_base(snap, cfg, lookup, ctl, reuse)?;
+    let mut base = build_base(snap, cfg, lookup, ctl, reuse)?;
     let (Some((dir, ident)), true) = (files, write) else {
         return Ok(base);
     };
@@ -713,6 +724,12 @@ fn base_for(
     });
     match written.flatten() {
         Some(Ok(mut b)) => {
+            let bytes = b.bytes().saturating_add(b.files_bytes);
+            if snap.cache.retained.resize(&mut base.lease, bytes).is_err() {
+                // The resident base already fits. Keep it if the mapping does not.
+                return Ok(base);
+            }
+            b.lease = base.lease.take();
             b.opened = false;
             b.built_ms = base.built_ms;
             b.column.parsed = base.column.parsed;
@@ -791,7 +808,7 @@ fn finish_view(
         ms: base.built_ms,
         rows: base.rows.len() as u64,
     };
-    let view = GeoView::ready(
+    let mut view = GeoView::ready(
         idx.config.clone(),
         epoch,
         snap.commit,
@@ -799,7 +816,7 @@ fn finish_view(
         Arc::new(base),
         overlay,
     );
-    if view.bytes() > idx.budget {
+    if view.bytes() > idx.budget || view.admit_overlay(snap).is_err() {
         let m = format!(
             "the index needs more than its budget of {} bytes (--geo-mb); queries run without it",
             idx.budget
@@ -1226,6 +1243,18 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         let (rows, st, _) = window(ds.snapshot(), NEAR, GraphFilter::All);
         assert!(!st.fallback);
         assert_eq!(rows, names(&["gA", "g1", "g5", "g6"]));
+    }
+
+    #[test]
+    fn shared_pool_geo_refusal_keeps_scan_answers() {
+        let ds = fixture(opts());
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 1).unwrap();
+        ds.bind_bulk_pool(&pool);
+        let status = ds.enable_geo(GeoConfig::default()).unwrap();
+        assert_eq!(status.state, "over-budget");
+        let (rows, st, _) = window(ds.snapshot(), WORLD, GraphFilter::All);
+        assert!(st.fallback && rows.len() == 7);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]

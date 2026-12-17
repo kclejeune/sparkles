@@ -29,6 +29,7 @@ pub struct Entry {
     /// how a later commit can reuse the entry, for a subtree with a footprint computed
     /// on a plain snapshot
     reuse: Option<Reuse>,
+    _lease: Option<sparkles_budget::MemoryLease>,
 }
 
 impl Entry {
@@ -48,6 +49,7 @@ impl quick_cache::Weighter<NsKey, Arc<Entry>> for Weighter {
 /// The storage of cached results that stores can share, with the storage of remote
 /// SERVICE results. A server holds one for all its datasets.
 pub struct ResultStore {
+    pub(crate) retained: crate::store::caches::Retained,
     cache: Option<quick_cache::sync::Cache<NsKey, Arc<Entry>, Weighter>>,
     max_entry_bytes: u64,
     service: Arc<ServiceStore>,
@@ -65,6 +67,7 @@ impl ResultStore {
     /// budget always fits its shard.
     fn with_shards(bytes: u64, service_bytes: u64, shards: usize) -> ResultStore {
         ResultStore {
+            retained: Default::default(),
             cache: (bytes > 0).then(|| super::svccache::bounded_cache(bytes, shards, Weighter)),
             max_entry_bytes: bytes / 8,
             service: Arc::new(ServiceStore::new(service_bytes)),
@@ -126,6 +129,11 @@ pub struct ResultCache {
 }
 
 impl ResultCache {
+    pub(crate) fn bind_pool(&self, pool: &Arc<super::pool::QueryPool>) {
+        self.store.retained.bind(pool);
+        self.store.service.retained.bind(pool);
+    }
+
     pub fn new(bytes: u64, min_ms: f64) -> ResultCache {
         ResultCache::with_service(bytes, min_ms, 0)
     }
@@ -375,9 +383,27 @@ impl ResultCache {
             _ => None,
         };
         let store = |v: &VarId| key.canonical(&ctx.var_name(*v));
+        let vars: Vec<_> = t.vars.iter().map(store).collect();
+        let sorted: Vec<_> = t.sorted.iter().map(store).collect();
+        // Include column descriptors and names even for an empty, wide table.
+        let names = vars
+            .iter()
+            .chain(&sorted)
+            .map(|s| size_of::<String>() + s.capacity())
+            .sum::<usize>();
+        let retained = bytes
+            .saturating_add(
+                (size_of::<Entry>() + names + t.width() * size_of::<Vec<Id>>() + key.key.capacity())
+                    as u64,
+            )
+            .saturating_add(reuse.as_ref().map_or(0, Reuse::bytes));
+        let Ok(lease) = self.store.retained.reserve(retained) else {
+            return;
+        };
         let entry = Arc::new(Entry {
-            vars: t.vars.iter().map(store).collect(),
-            sorted: t.sorted.iter().map(store).collect(),
+            _lease: lease,
+            vars,
+            sorted,
             cols: Arc::new(t.cols.clone()),
             len: t.len(),
             reuse,
@@ -2013,6 +2039,35 @@ mod shard_tests {
     /// The public lookup and insertion take a key and a context alone, and answer the
     /// exact key.
     #[test]
+    fn retained_results_charge_empty_columns_and_release_after_clear() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let cache = ResultCache::new(1 << 20, 0.0);
+        let pool = super::super::pool::QueryPool::with_retained_capacity(1024, 4096).unwrap();
+        cache.bind_pool(&pool);
+        let key = || CacheKey {
+            key: "exact".into(),
+            anon: Vec::new(),
+            stable: None,
+        };
+        let table = Table {
+            vars: (0..16).map(|i| ctx.var(&format!("v{i}"))).collect(),
+            cols: vec![vec![]; 16],
+            len: 0,
+            sorted: vec![],
+        };
+        let busy = pool.retained_parent().reserve(4096).unwrap();
+        cache.put(key(), &table, &ctx);
+        assert!(cache.get(&key(), &ctx).unwrap().is_none());
+        drop(busy);
+        cache.put(key(), &table, &ctx);
+        assert!(cache.get(&key(), &ctx).unwrap().is_some());
+        assert!(pool.domain_stats().retained_reserved >= 16 * size_of::<Vec<Id>>() as u64);
+        cache.clear();
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+    }
+
+    #[test]
     fn public_get_and_put_answer_the_exact_key() {
         let store = crate::store::Store::in_memory(Default::default());
         let ctx = Ctx::new(store.snapshot());
@@ -2054,6 +2109,7 @@ mod shard_tests {
             };
             let rows = ((store.max_entry_bytes - 64 - key.key.len() as u64) / 8) as usize;
             let entry = Arc::new(Entry {
+                _lease: None,
                 vars: vec!["x".into()],
                 sorted: vec![],
                 cols: Arc::new(vec![vec![Id(0); rows]]),

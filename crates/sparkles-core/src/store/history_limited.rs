@@ -262,8 +262,12 @@ impl Store {
             }
         }
         limit.check(retained)?;
-        let hold = (bytes > 0).then(|| caches::BudgetHold::new(history.budget.clone(), bytes));
-        if history.budget.over() {
+        let hold = if bytes > 0 {
+            caches::BudgetHold::new(history.budget.clone(), bytes)
+        } else {
+            None
+        };
+        if history.budget.over() || (bytes > 0 && hold.is_none()) {
             // Only the optional new entry is omitted. Existing cache capacity,
             // states and warm pins are not narrowed by this request.
             drop(hold);

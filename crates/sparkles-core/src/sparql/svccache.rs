@@ -278,6 +278,7 @@ pub struct Entry {
     /// the same moment by the wall clock, which the disk tier keeps
     pub stored: SystemTime,
     pub rows: Arc<Rows>,
+    lease: std::sync::OnceLock<sparkles_budget::MemoryLease>,
 }
 
 impl Entry {
@@ -293,6 +294,7 @@ impl Entry {
             key,
             parts,
             id: next_id(),
+            lease: Default::default(),
             slice,
             born: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
             stored,
@@ -503,6 +505,7 @@ pub(crate) fn host_shards() -> usize {
 
 /// The storage of remote SERVICE results that stores can share.
 pub struct ServiceStore {
+    pub(crate) retained: crate::store::caches::Retained,
     cache: Option<Inner>,
     max_entry_bytes: u64,
     keep_gate: std::sync::Mutex<()>,
@@ -516,6 +519,7 @@ impl ServiceStore {
 
     fn with_shards(bytes: u64, shards: usize) -> ServiceStore {
         ServiceStore {
+            retained: Default::default(),
             cache: (bytes > 0).then(|| bounded_cache(bytes, shards, Weighter)),
             max_entry_bytes: bytes / 8,
             keep_gate: std::sync::Mutex::new(()),
@@ -805,6 +809,19 @@ impl ServiceCache {
         let Some(c) = &self.store.cache else { return };
         if e.weight() > self.store.max_entry_bytes {
             return;
+        }
+        if self.store.retained.bound() && e.lease.get().is_none() {
+            let bytes = e
+                .rows
+                .retained_bytes()
+                .saturating_add((e.key.len() + size_of::<Entry>()) as u64);
+            match self.store.retained.reserve(bytes) {
+                Ok(Some(lease)) => {
+                    let _ = e.lease.set(lease);
+                }
+                Err(_) => return,
+                Ok(None) => {}
+            }
         }
         c.insert(
             SvcKey {
@@ -1137,6 +1154,24 @@ mod tests {
                 "{shards} shards dropped the entry"
             );
         }
+    }
+
+    #[test]
+    fn retained_service_refusal_only_skips_the_cache_fill() {
+        let pool = super::super::pool::QueryPool::with_retained_capacity(1024, 4096).unwrap();
+        let store = Arc::new(ServiceStore::new(64 << 10));
+        store.retained.bind(&pool);
+        let cache = ServiceCache::attach(&store, 1);
+        let busy = pool.retained_parent().reserve(4096).unwrap();
+        let fill = || cache.put("key".into(), Parts::default(), Slice::ALL, rows(2));
+        fill();
+        assert!(cache.get("key", Slice::ALL).is_none());
+        drop(busy);
+        fill();
+        assert!(cache.get("key", Slice::ALL).is_some());
+        assert!(pool.domain_stats().retained_reserved > 0);
+        cache.clear().unwrap();
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]

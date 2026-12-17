@@ -12,10 +12,71 @@ use crate::sparql::cache::ResultStore;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+/// Shared by the cache and its views, including read-through snapshots.
+/// The first owner fixes the domain. Work-only pools retain their existing
+/// independent cache policy.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Retained(Arc<std::sync::OnceLock<sparkles_budget::ParentHandle>>);
+
+impl Retained {
+    pub(crate) fn bind(&self, pool: &Arc<crate::sparql::pool::QueryPool>) {
+        if pool.tracks_retained() {
+            self.0.get_or_init(|| pool.retained_parent());
+        }
+    }
+
+    pub(crate) fn bound(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        bytes: u64,
+    ) -> crate::Result<Option<sparkles_budget::MemoryLease>> {
+        self.0
+            .get()
+            .map(|p| p.reserve(bytes))
+            .transpose()
+            .map_err(Self::refused)
+    }
+
+    fn refused(e: sparkles_budget::ParentRefused) -> crate::Error {
+        let (limit, requested) = match e {
+            sparkles_budget::ParentRefused::Limit {
+                limit, requested, ..
+            } => (limit, requested),
+            _ => (0, u64::MAX),
+        };
+        crate::Error::BudgetExceeded(crate::Budget {
+            kind: crate::BudgetKind::ServerMemory,
+            limit,
+            requested,
+        })
+    }
+
+    pub(crate) fn resize(
+        &self,
+        lease: &mut Option<sparkles_budget::MemoryLease>,
+        bytes: u64,
+    ) -> crate::Result<()> {
+        if let Some(l) = lease {
+            if bytes > l.bytes() {
+                l.try_grow(bytes - l.bytes()).map_err(Self::refused)?;
+            } else if bytes < l.bytes() {
+                l.shrink(l.bytes() - bytes).map_err(Self::refused)?;
+            }
+        } else {
+            *lease = self.reserve(bytes)?;
+        }
+        Ok(())
+    }
+}
+
 /// A byte total with a capacity that several owners charge. The budget does not evict
 /// anything. An owner that finds it over capacity gives back its own bytes.
 #[derive(Debug)]
 pub struct ByteBudget {
+    pub(crate) retained: Retained,
     capacity: AtomicU64,
     used: AtomicU64,
 }
@@ -23,6 +84,7 @@ pub struct ByteBudget {
 impl ByteBudget {
     pub fn new(capacity: u64) -> ByteBudget {
         ByteBudget {
+            retained: Default::default(),
             capacity: AtomicU64::new(capacity),
             used: AtomicU64::new(0),
         }
@@ -52,13 +114,19 @@ impl ByteBudget {
 #[derive(Debug)]
 pub(crate) struct BudgetHold {
     budget: Arc<ByteBudget>,
+    _lease: Option<sparkles_budget::MemoryLease>,
     bytes: u64,
 }
 
 impl BudgetHold {
-    pub(crate) fn new(budget: Arc<ByteBudget>, bytes: u64) -> Arc<Self> {
+    pub(crate) fn new(budget: Arc<ByteBudget>, bytes: u64) -> Option<Arc<Self>> {
+        let lease = budget.retained.reserve(bytes).ok()?;
         budget.settle(0, bytes);
-        Arc::new(Self { budget, bytes })
+        Some(Arc::new(Self {
+            budget,
+            bytes,
+            _lease: lease,
+        }))
     }
 }
 
@@ -137,6 +205,14 @@ impl SharedCaches {
         }
     }
 
+    #[doc(hidden)]
+    pub fn bind_pool(&self, pool: &Arc<crate::sparql::pool::QueryPool>) {
+        self.blocks().retained.bind(pool);
+        self.results().retained.bind(pool);
+        self.results().service().retained.bind(pool);
+        self.history().retained.bind(pool);
+    }
+
     pub fn sizes(&self) -> CacheSizes {
         self.inner.sizes
     }
@@ -182,5 +258,31 @@ impl CacheScope {
             self.ns,
             min_ms,
         ))
+    }
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use crate::sparql::pool::QueryPool;
+
+    #[test]
+    fn retained_history_obeys_explicit_zero_and_releases_with_last_pin() {
+        for capacity in [0, 64] {
+            let pool = QueryPool::with_retained_capacity(4096, capacity).unwrap();
+            let caches = SharedCaches::new(CacheSizes::small());
+            caches.bind_pool(&pool);
+            let budget = caches.history();
+            assert!(BudgetHold::new(budget.clone(), capacity + 1).is_none());
+            assert_eq!(budget.used(), 0);
+            let hold = BudgetHold::new(budget.clone(), capacity).unwrap();
+            let pin = hold.clone();
+            drop(hold);
+            assert_eq!(pool.domain_stats().retained_reserved, capacity);
+            assert!(BudgetHold::new(budget.clone(), 1).is_none());
+            drop(pin);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(pool.domain_stats().retained_reserved, 0);
+        }
     }
 }

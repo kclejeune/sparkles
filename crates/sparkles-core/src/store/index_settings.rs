@@ -66,10 +66,16 @@ impl Store {
     /// All branches share the process pool of the owning dataset.
     #[doc(hidden)]
     pub fn bind_bulk_pool(&self, pool: &Arc<crate::sparql::pool::QueryPool>) {
-        self.family
+        let pool = self
+            .family
             .index_settings
             .bulk_pool
             .get_or_init(|| pool.clone());
+        self.cache.retained.bind(pool);
+        self.results.bind_pool(pool);
+        if let Some(history) = &self.history {
+            history.lock().budget.retained.bind(pool);
+        }
     }
 
     pub(super) fn bulk_pool(&self) -> Option<&Arc<crate::sparql::pool::QueryPool>> {

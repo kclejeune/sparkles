@@ -800,6 +800,29 @@ pub struct AppStateBuilder {
     extensions: std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+// Host sizing already deducted these cache allowances from work. Reuse
+// that fixed branch for retained ownership across datasets and generations.
+fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::CatalogOptions> {
+    let mut options: sparkles::CatalogOptions = store.clone().into();
+    if let Some(work) = work {
+        let retained = [
+            store.cache_bytes,
+            store.result_cache_bytes,
+            store.service_cache_bytes,
+            store.history_cache_bytes,
+            #[cfg(feature = "reasoning")]
+            sparkles_reasoner::tables::capacity(),
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| anyhow::anyhow!("combined cache capacity overflows"))?;
+        options.dataset.pool = Some(sparkles::sparql::pool::QueryPool::with_retained_capacity(
+            work, retained,
+        )?);
+    }
+    Ok(options)
+}
+
 impl AppStateBuilder {
     /// Start building a catalog-backed [`AppState`] rooted at `data_dir`.
     pub fn new(
@@ -878,8 +901,7 @@ impl AppStateBuilder {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("AppStateBuilder::build requires a data directory"))?;
         std::fs::create_dir_all(data_dir.join("databases"))?;
-        let mut options: sparkles::CatalogOptions = self.store_opts.clone().into();
-        options.memory.pool_bytes = self.pool_bytes;
+        let options = catalog_options(&self.store_opts, self.pool_bytes)?;
         let catalog = sparkles::Catalog::open(data_dir, options)?;
         let mut st =
             AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
@@ -897,8 +919,7 @@ impl AppStateBuilder {
         let data_dir = self.data_dir.as_deref().ok_or_else(|| {
             anyhow::anyhow!("AppStateBuilder::build_deferred requires a data directory")
         })?;
-        let mut options: sparkles::CatalogOptions = self.store_opts.clone().into();
-        options.memory.pool_bytes = self.pool_bytes;
+        let options = catalog_options(&self.store_opts, self.pool_bytes)?;
         let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
         let mut st =
             AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
@@ -1295,8 +1316,7 @@ impl AppState {
         pool_bytes: Option<u64>,
     ) -> Result<AppState> {
         std::fs::create_dir_all(data_dir.join("databases"))?;
-        let mut options: sparkles::CatalogOptions = store_opts.clone().into();
-        options.memory.pool_bytes = pool_bytes;
+        let options = catalog_options(&store_opts, pool_bytes)?;
         let catalog = sparkles::Catalog::open(data_dir, options)?;
         Ok(AppState::with_catalog(
             data_dir,
@@ -1315,8 +1335,7 @@ impl AppState {
         default_timeout: std::time::Duration,
         pool_bytes: Option<u64>,
     ) -> Result<(AppState, Vec<String>)> {
-        let mut options: sparkles::CatalogOptions = store_opts.clone().into();
-        options.memory.pool_bytes = pool_bytes;
+        let options = catalog_options(&store_opts, pool_bytes)?;
         let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
         Ok((
             AppState::with_catalog(data_dir, catalog, store_opts, default_timeout),

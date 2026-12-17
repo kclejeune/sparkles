@@ -86,7 +86,8 @@ impl BuildPlan {
     }
 }
 
-fn capacity() -> Option<u64> {
+/// Physical memory limited by the tightest visible v1 or v2 ancestor.
+pub fn capacity() -> Option<u64> {
     let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
         s.lines()
             .find_map(|line| line.strip_prefix("MemTotal:"))?
@@ -260,6 +261,24 @@ pub(super) fn refused(e: sparkles_budget::ParentRefused) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_capacity_keeps_raw_names_and_does_not_follow_a_sibling_mount() {
+        let mounts = b"1 2 3 /tenant\\040 /cg rw - cgroup2 none rw\n2 2 3 /../other /wrong rw - cgroup2 none rw";
+        let limit = cgroup_limit(b"0::/tenant /child\r\n", Some(mounts), |path| {
+            match path.as_os_str().as_bytes() {
+                b"/cg/child\r/memory.max" => Some("67108864".into()),
+                b"/cg/memory.high" => Some("134217728".into()),
+                p if p.starts_with(b"/wrong") => panic!("unrelated mount"),
+                _ => None,
+            }
+        });
+        assert_eq!(limit, Some(64 << 20));
+        assert_eq!(
+            cgroup_limit(b"0::/tenant /child\r\n", Some(mounts), |_| None),
+            None
+        );
+    }
 
     #[test]
     fn visible_ancestors_and_pressure_bound_the_plan() {

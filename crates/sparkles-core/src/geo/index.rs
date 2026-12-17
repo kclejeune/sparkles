@@ -309,6 +309,7 @@ impl SlotCert {
 
 /// The base of one generation under one configuration: rows, tree and column.
 pub(crate) struct GeoBase {
+    pub(crate) lease: Option<sparkles_budget::MemoryLease>,
     /// `Generation::uid`
     pub generation: u64,
     pub generation_name: String,
@@ -336,6 +337,7 @@ impl GeoBase {
     /// An empty base (no rows, empty column).
     pub fn empty(snap: &Snapshot, cfg: &GeoConfig) -> GeoBase {
         GeoBase {
+            lease: None,
             generation: snap.generation.uid,
             generation_name: snap.generation.name.clone(),
             rows: Rows::Owned(Vec::new()),
@@ -578,6 +580,7 @@ impl GeoBase {
         }
         column.add_base_pairs(pairs);
         Ok(GeoBase {
+            lease: None,
             generation: snap.generation.uid,
             generation_name: snap.generation.name.clone(),
             rows,
@@ -658,6 +661,11 @@ pub(crate) fn build_base(
     let mut indexed_non_pair = vec![0u64; cfg.predicates.len()];
     let mut max_vertices = vec![0u32; cfg.predicates.len()];
     let mut all_wgs84 = vec![true; cfg.predicates.len()];
+    // Admit the row buffer and object ids before allocating either. Parallel
+    // column builders add their estimates to the same reservation.
+    let retained = &snap.cache.retained;
+    let initial = n.saturating_mul(row_bytes + 8);
+    let lease = parking_lot::Mutex::new(retained.reserve(initial)?);
     let mut rows: Vec<Row> = Vec::with_capacity(n as usize);
     for &(p, slot) in &preds {
         let si = usize::from(slot);
@@ -699,16 +707,29 @@ pub(crate) fn build_base(
         if u > ctl.budget {
             return Err(over_budget(ctl.budget, u));
         }
+        // Workers can report progress in a different order from fetch_add.
+        let mut held = lease.lock();
+        if let Some(l) = held.as_ref() {
+            let need = l.bytes().saturating_add(bytes);
+            retained.resize(&mut held, need)?;
+        }
+        drop(held);
         let d = done.fetch_add(k as u64, Ordering::Relaxed) + k as u64;
         set_progress(ctl.progress, 0.1 + 0.8 * (d as f32 / total));
         Ok(())
     })?;
+    base.lease = lease.into_inner();
+    drop(objs);
     if cfg.wgs84 {
         let (pair_rows, pairs) = base_pairs(snap, cfg, lookup, ctl)?;
         base.pair_rows = pair_rows.len() as u64;
         column.add_base_pairs(pairs);
         rows.extend(pair_rows);
     }
+    let scratch = (rows.capacity() as u64)
+        .saturating_mul(row_bytes + 16)
+        .saturating_add(column.bytes());
+    retained.resize(&mut base.lease, scratch)?;
     let mut boxes: Vec<[f32; 4]> = Vec::with_capacity(rows.len());
     let mut skipped = Vec::new();
     rows.retain(|r| match column.base_entry(r.o) {
@@ -780,6 +801,7 @@ pub(crate) fn build_base(
     if need > ctl.budget {
         return Err(over_budget(ctl.budget, need));
     }
+    retained.resize(&mut base.lease, need)?;
     base.built_ms = t0.elapsed().as_secs_f64() * 1000.0;
     set_progress(ctl.progress, 1.0);
     Ok(base)
@@ -1078,6 +1100,7 @@ pub(crate) enum ViewState {
 /// The spatial index as one snapshot sees it (immutable).
 #[derive(Clone)]
 pub struct GeoView {
+    pub(crate) overlay_lease: Option<Arc<sparkles_budget::MemoryLease>>,
     pub config: Arc<GeoConfig>,
     /// +1 per enable, reconfiguration or rebuild (part of result-cache keys)
     pub epoch: u64,
@@ -1112,6 +1135,7 @@ impl GeoView {
             state,
             lookup,
             base: None,
+            overlay_lease: None,
             overlay: Arc::new(Overlay::empty()),
             tail: crate::store::append_vec::AppendVec::new(),
             skipped: crate::store::append_vec::AppendVec::new(),
@@ -1135,6 +1159,7 @@ impl GeoView {
             state: ViewState::Ready,
             lookup,
             base: Some(base),
+            overlay_lease: None,
             overlay: Arc::new(overlay),
             tail: crate::store::append_vec::AppendVec::new(),
             skipped: crate::store::append_vec::AppendVec::new(),
@@ -1146,6 +1171,7 @@ impl GeoView {
         GeoView {
             state: s,
             base: None,
+            overlay_lease: None,
             overlay: Arc::new(Overlay::empty()),
             tail: crate::store::append_vec::AppendVec::new(),
             skipped: crate::store::append_vec::AppendVec::new(),
@@ -1244,6 +1270,14 @@ impl GeoView {
             state: ViewState::Txn,
             ..self.clone()
         }
+    }
+
+    /// Clones of an unchanged view share its lease. A replacement may
+    /// coexist with readers of the previous snapshot.
+    pub(crate) fn admit_overlay(&mut self, snap: &Snapshot) -> Result<()> {
+        let bytes = self.overlay_bytes();
+        self.overlay_lease = snap.cache.retained.reserve(bytes)?.map(Arc::new);
+        Ok(())
     }
 
     /// Memory of the rows this view adds to its base (overlay and tail).

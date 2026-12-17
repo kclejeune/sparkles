@@ -1678,6 +1678,7 @@ impl Session {
         }
         Some((
             Table {
+                lease: Default::default(),
                 chunks: vec![Arc::new(facts)],
                 keys,
                 overlay: None,
@@ -2415,6 +2416,7 @@ impl Session {
         self.publish(
             key,
             Arc::new(Table {
+                lease: Default::default(),
                 chunks: vec![Arc::new(facts)],
                 keys,
                 overlay: None,
@@ -2437,7 +2439,7 @@ impl Session {
                 return;
             }
         }
-        tables::put(key, table);
+        tables::put(key, table, &self.snap.cache);
     }
 
     /// The facts of a cached table in this session's ids.
@@ -2543,6 +2545,7 @@ impl Session {
             .collect();
         let exact_count = t.exact_count;
         Ok(Arc::new(Table {
+            lease: Default::default(),
             chunks: vec![Arc::new(facts)],
             keys: Vec::new(),
             overlay: None,
@@ -2795,6 +2798,7 @@ impl Session {
         Ok((
             Some(exact_count),
             Some(Arc::new(Table {
+                lease: Default::default(),
                 chunks,
                 keys,
                 overlay,
@@ -3783,6 +3787,7 @@ mod proof_cache_tests {
 
     fn table() -> Arc<Table> {
         Arc::new(Table {
+            lease: Default::default(),
             chunks: vec![Arc::new(vec![[1, 2, 3]])],
             keys: Vec::new(),
             overlay: None,

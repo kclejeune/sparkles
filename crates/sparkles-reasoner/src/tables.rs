@@ -82,6 +82,8 @@ fn chunk_bytes(chunk: &Chunk) -> u64 {
 
 /// What a table holds: the facts, in chunks.
 pub(crate) struct Table {
+    /// A borrower can outlive eviction. Keep the shared credit on the table.
+    pub(crate) lease: std::sync::OnceLock<sparkles_budget::MemoryLease>,
     pub chunks: Vec<Chunk>,
     /// the session's local ids of the facts' terms the store does not have, with keys
     pub keys: Vec<(u64, Vec<u8>)>,
@@ -640,7 +642,17 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     fn put(&self, key: Key, table: Arc<Table>) {
+        self.put_with_owner(key, table, None);
+    }
+
+    fn put_with_owner(
+        &self,
+        key: Key,
+        table: Arc<Table>,
+        owner: Option<&sparkles_core::index::BlockCache>,
+    ) {
         let table_bytes = standalone_table_bytes(&table);
         #[cfg(test)]
         if let Some(before_lock) = &self.before_insert_lock {
@@ -673,6 +685,19 @@ impl Cache {
         } else {
             return;
         };
+        // A table may share chunks with a different entry. Charge its
+        // stand-alone estimate conservatively so either can outlive the other.
+        if let Some(owner) = owner
+            && table.lease.get().is_none()
+        {
+            match owner.reserve_retained(standalone) {
+                Ok(Some(lease)) => {
+                    let _ = table.lease.set(lease);
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
         inner.tick += 1;
         let used = inner.tick;
         if let Some(existing) = inner.map.get_mut(&key) {
@@ -822,8 +847,8 @@ pub(crate) fn get(key: &Key) -> Option<Arc<Table>> {
     }
 }
 
-pub(crate) fn put(key: Key, table: Arc<Table>) {
-    CACHE.put(key, table);
+pub(crate) fn put(key: Key, table: Arc<Table>, owner: &sparkles_core::index::BlockCache) {
+    CACHE.put_with_owner(key, table, Some(owner));
 }
 
 /// Whether the cache holds a table for `key`, without counting a hit or a miss and

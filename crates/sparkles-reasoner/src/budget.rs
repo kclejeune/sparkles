@@ -24,6 +24,7 @@
 //! steps held unused count against the limit and in the peak.
 
 use parking_lot::Mutex;
+pub(crate) use sparkles_budget::sizes::{table_bytes, table_capacity, table_grown};
 use sparkles_budget::{DomainId, MemoryLease, ParentHandle, ParentRefused, Scope};
 use sparkles_core::sparql::pool::{QueryPool, ReleaseWakes};
 use std::sync::Arc;
@@ -245,8 +246,7 @@ impl Budget {
     /// [`crate::ReasonOptions::memory_parent`]. When both are absent, checks
     /// `SPARKLES_REASONER_MAX_MEMORY` (where `0` opts out) and otherwise applies a
     /// cgroup- and host-memory-aware default ceiling estimated as 70% of total process
-    /// memory capacity (`min(cgroup v2 memory.max, MemTotal)` on Linux, not live free
-    /// RAM), falling back to no local limit when capacity cannot be read.
+    /// memory capacity, using a 512 MiB estimate when capacity cannot be read.
     pub fn for_run(limit: Option<usize>, parent: Option<ParentHandle>) -> Arc<Budget> {
         let effective = effective_max_memory(limit, parent.as_ref());
         Self::with_parent(effective, parent)
@@ -853,12 +853,8 @@ impl Drop for Meter<'_> {
 
 // ---------------------------------------------------- default process memory cap ----
 
-/// Fraction of total process memory capacity (the minimum of Linux cgroup v2 `memory.max`
-/// and `/proc/meminfo` `MemTotal`, not live free RAM) used as a total-capacity estimate
-/// for the default reasoner safety ceiling when neither `max_memory` nor `memory_parent`
-/// is configured: 70%, leaving headroom for the store snapshot, block cache, allocator
-/// fragmentation, and OS overhead so runaway materializations return [`MemoryExceeded`]
-/// cleanly before the kernel OOM killer fires.
+/// Leave room for the snapshot, caches, allocator and OS when a standalone
+/// run has neither a parent nor an explicit limit.
 const DEFAULT_CAP_NUM: u64 = 7;
 const DEFAULT_CAP_DEN: u64 = 10;
 
@@ -867,8 +863,7 @@ const DEFAULT_CAP_DEN: u64 = 10;
 /// Precedence when `explicit` and `parent` are both `None`:
 /// 1. `SPARKLES_REASONER_MAX_MEMORY`, when set and parseable as `usize` (`0` disables the
 ///    local ceiling; positive values set the byte cap directly).
-/// 2. 70% of total process memory capacity (Linux cgroup v2 `memory.max` and `MemTotal`).
-/// 3. `None` (no local limit) when capacity cannot be read.
+/// 2. 70% of visible capacity, assuming 512 MiB when capacity is unknown.
 pub(crate) fn effective_max_memory(
     explicit: Option<usize>,
     parent: Option<&ParentHandle>,
@@ -881,206 +876,14 @@ pub(crate) fn effective_max_memory(
     {
         return (bytes > 0).then_some(bytes);
     }
-    default_memory_cap_from(total_memory_capacity())
+    default_memory_cap_from(sparkles_core::builder::memory_capacity())
 }
 
 fn default_memory_cap_from(capacity: Option<u64>) -> Option<usize> {
-    let cap_bytes = capacity?;
+    let cap_bytes = capacity.unwrap_or(512 << 20);
     let cap = (cap_bytes / DEFAULT_CAP_DEN).saturating_mul(DEFAULT_CAP_NUM);
-    (cap > 0).then(|| usize::try_from(cap).unwrap_or(usize::MAX - 1))
+    Some(usize::try_from(cap).unwrap_or(usize::MAX - 1))
 }
-
-/// Total memory capacity visible to the process: the minimum of its cgroup v2 `memory.max`
-/// ceiling (when resolved and finite) and physical `MemTotal`, or `None` when neither is
-/// known. This measures total capacity rather than live free RAM.
-fn total_memory_capacity() -> Option<u64> {
-    let proc_cgroup = std::fs::read("/proc/self/cgroup").ok();
-    let mountinfo = std::fs::read("/proc/self/mountinfo").ok();
-    let limit = proc_cgroup.as_deref().and_then(|cg| {
-        cgroup_memory_limit(cg, mountinfo.as_deref(), |p| {
-            std::fs::read_to_string(p).ok()
-        })
-    });
-    let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-        s.lines()
-            .find_map(|l| l.strip_prefix("MemTotal:"))
-            .and_then(|r| r.split_whitespace().next()?.parse::<u64>().ok())
-            .map(|kb| kb << 10)
-    });
-    match (limit, physical) {
-        (Some(l), Some(p)) => Some(l.min(p)),
-        (l, p) => l.or(p),
-    }
-}
-
-#[cfg(unix)]
-fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-    std::path::PathBuf::from(OsStr::from_bytes(bytes))
-}
-
-#[cfg(not(unix))]
-fn path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
-    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
-}
-
-fn strip_trailing_slashes(mut s: &[u8]) -> &[u8] {
-    while let Some(rest) = s.strip_suffix(b"/") {
-        s = rest;
-    }
-    s
-}
-
-fn has_dotdot_component(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/').any(|c| c == b"..")
-}
-
-/// Depth of a pure parent-traversal cgroup path (`""` -> `Some(0)`, `"/.."` -> `Some(1)`,
-/// `"/../.."` -> `Some(2)`), or `None` when any component is not `".."`.
-fn dotdot_depth(path: &[u8]) -> Option<usize> {
-    if path.is_empty() {
-        return Some(0);
-    }
-    let rest = path.strip_prefix(b"/")?;
-    let mut depth = 0usize;
-    for comp in rest.split(|&b| b == b'/') {
-        if comp == b".." {
-            depth += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(depth)
-}
-
-/// Resolve the process's `cgroup` path (trailing slashes stripped, raw bytes preserved)
-/// relative to a cgroup2 mount's `root` (trailing slashes stripped).
-///
-/// - Normal prefix match: `cgroup` is at or below `root` with no `..` components in the
-///   remaining suffix -> returns `Some(below)`.
-/// - Namespace-relative ancestor mount: `root` consists solely of `/..` components strictly
-///   above `cgroup` (for example `root = "/.."` while `cgroup = ""` or `"/app"`), meaning
-///   `mountpoint` is an ancestor of this process's cgroup -> returns `Some(b"")` so the
-///   ancestor's `memory.max` is still enforced without guessing missing path segments.
-/// - Unrelated mount (sibling such as `"/../other"`, descendant mount, or unresolved
-///   cgroup outside the mount) -> returns `None`.
-fn resolve_mount_subpath<'a>(cgroup: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
-    if let Some(below) = cgroup.strip_prefix(root)
-        && (below.is_empty() || below.starts_with(b"/"))
-        && !has_dotdot_component(below)
-    {
-        return Some(below);
-    }
-    if let Some(root_up) = dotdot_depth(root)
-        && root_up > 0
-    {
-        let cg_up = dotdot_depth(cgroup);
-        if cg_up.is_some_and(|u| root_up > u) || !has_dotdot_component(cgroup) {
-            return Some(b"");
-        }
-    }
-    None
-}
-
-/// The smallest `memory.max` of the cgroup v2 group named by `/proc/self/cgroup` and its
-/// visible ancestors under any matching cgroup2 mount in `/proc/self/mountinfo`.
-///
-/// Preserves cgroup path bytes verbatim (stripping only line-ending `\n`, never
-/// `\r` or spaces) and handles namespace-relative mount roots (`/..`).
-fn cgroup_memory_limit(
-    proc_cgroup: &[u8],
-    mountinfo: Option<&[u8]>,
-    read: impl Fn(&std::path::Path) -> Option<String>,
-) -> Option<u64> {
-    let raw_cg = proc_cgroup
-        .split(|&b| b == b'\n')
-        .find_map(|line| line.strip_prefix(b"0::"))?;
-    // A valid cgroup v2 path starts with `/`. Treat anything else as unresolved.
-    if !raw_cg.starts_with(b"/") {
-        return None;
-    }
-    let cgroup = strip_trailing_slashes(raw_cg);
-    let mounts: Vec<(Vec<u8>, Vec<u8>)> = match mountinfo {
-        None => {
-            if has_dotdot_component(cgroup) {
-                return None;
-            }
-            vec![(b"/sys/fs/cgroup".to_vec(), cgroup.to_vec())]
-        }
-        Some(info) => info
-            .split(|&b| b == b'\n')
-            .filter_map(|line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                cgroup2_mount(line)
-            })
-            .filter_map(|(root, mountpoint)| {
-                let root = strip_trailing_slashes(&root);
-                let below = resolve_mount_subpath(cgroup, root)?;
-                Some((mountpoint, below.to_vec()))
-            })
-            .collect(),
-    };
-    let mut limit = None;
-    for (mountpoint, mut path) in mounts {
-        loop {
-            let mut buf = Vec::with_capacity(mountpoint.len() + path.len() + b"/memory.max".len());
-            buf.extend_from_slice(&mountpoint);
-            buf.extend_from_slice(&path);
-            buf.extend_from_slice(b"/memory.max");
-            let file = path_from_bytes(&buf);
-            if let Some(v) = read(&file)
-                && let Ok(n) = v.trim().parse::<u64>()
-            {
-                limit = Some(limit.map_or(n, |l: u64| l.min(n)));
-            }
-            match path.iter().rposition(|&b| b == b'/') {
-                Some(i) => path.truncate(i),
-                None => break,
-            }
-        }
-    }
-    limit
-}
-
-fn cgroup2_mount(line: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let sep = line.windows(3).position(|w| w == b" - ")?;
-    let head = &line[..sep];
-    let tail = &line[sep + 3..];
-    let fs_type = tail.split(|&b| b == b' ').find(|s| !s.is_empty())?;
-    if fs_type != b"cgroup2" {
-        return None;
-    }
-    let mut fields = head.split(|&b| b == b' ').filter(|s| !s.is_empty()).skip(3);
-    let root = unescape_mountinfo(fields.next()?);
-    let mountpoint = unescape_mountinfo(fields.next()?);
-    let mp = strip_trailing_slashes(&mountpoint).to_vec();
-    Some((root, mp))
-}
-
-fn unescape_mountinfo(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let octal = b
-            .get(i + 1..i + 4)
-            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)) && d[0] <= b'3');
-        if b[i] == b'\\'
-            && let Some(d) = octal
-        {
-            out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-// ------------------------------------------------------------ allocation sizes ----
-
-pub(crate) use sparkles_budget::sizes::{table_bytes, table_capacity, table_grown};
 
 #[cfg(test)]
 mod tests {
@@ -1174,100 +977,14 @@ mod tests {
     }
 
     #[test]
-    fn cgroup_memory_limit_and_default_cap() {
-        let mount = b"30 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
-        let read = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/user.slice/scope/memory.max" => Some("12884901888\n".into()),
-            "/sys/fs/cgroup/user.slice/memory.max" => Some("max\n".into()),
-            "/sys/fs/cgroup/memory.max" => Some("max\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(b"0::/user.slice/scope\n", Some(mount), read),
-            Some(12_884_901_888)
-        );
-        // Tighter ancestor limit wins.
-        let read_ancestor = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/user.slice/scope/memory.max" => Some("12884901888\n".into()),
-            "/sys/fs/cgroup/user.slice/memory.max" => Some("4294967296\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(b"0::/user.slice/scope\n", Some(mount), read_ancestor),
-            Some(4_294_967_296)
-        );
-        // Trailing spaces in cgroup directory names are preserved verbatim (never trimmed).
-        let read_trailing_space = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/tenant /memory.max" => Some("2147483648\n".into()),
-            "/sys/fs/cgroup/tenant/memory.max" => Some("9999999999\n".into()),
-            "/sys/fs/cgroup/memory.max" => Some("max\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(b"0::/tenant \n", Some(mount), read_trailing_space),
-            Some(2_147_483_648)
-        );
-        // Trailing `\r` in cgroup directory names is preserved verbatim (Linux `/proc/self/cgroup`
-        // is `\n`-delimited and `\r` is a valid cgroup name byte).
-        let read_trailing_cr = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/tenant\r/memory.max" => Some("1610612736\n".into()),
-            "/sys/fs/cgroup/tenant/memory.max" => Some("9999999999\n".into()),
-            "/sys/fs/cgroup/memory.max" => Some("max\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(b"0::/tenant\r\n", Some(mount), read_trailing_cr),
-            Some(1_610_612_736)
-        );
-        // Trailing-space mount root escaped as `\040` in mountinfo also matches verbatim.
-        let mount_space_root = b"30 25 0:26 /tenant\\040 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
-        let read_space_root = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/sub/memory.max" => Some("1073741824\n".into()),
-            "/sys/fs/cgroup/memory.max" => Some("max\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(
-                b"0::/tenant /sub\n",
-                Some(mount_space_root),
-                read_space_root
-            ),
-            Some(1_073_741_824)
-        );
-        // Namespace-relative ancestor mount (`root = /..` while `/proc/self/cgroup` is `/`
-        // or `/sub`): enforce the ancestor mountpoint's `memory.max` without guessing
-        // unrelated sibling paths under `mountpoint`.
-        let mount_ns_parent = b"30 25 0:26 /.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
-        let read_ns_parent = |p: &std::path::Path| match p.to_str()? {
-            "/sys/fs/cgroup/memory.max" => Some("3221225472\n".into()),
-            "/sys/fs/cgroup/sub/memory.max" => Some("1048576\n".into()),
-            _ => None,
-        };
-        assert_eq!(
-            cgroup_memory_limit(b"0::/\n", Some(mount_ns_parent), read_ns_parent),
-            Some(3_221_225_472)
-        );
-        assert_eq!(
-            cgroup_memory_limit(b"0::/sub\n", Some(mount_ns_parent), read_ns_parent),
-            Some(3_221_225_472)
-        );
-        // Unrelated sibling mount (`root = /../other`) and unresolved outside-mount cgroup
-        // (`0::/../outside` against `root = /`) are ignored cleanly instead of traversing `..`.
-        let mount_sibling = b"30 25 0:26 /../other /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
-        assert_eq!(
-            cgroup_memory_limit(b"0::/\n", Some(mount_sibling), read_ns_parent),
-            None
-        );
-        assert_eq!(
-            cgroup_memory_limit(b"0::/../outside\n", Some(mount), read_ns_parent),
-            None
-        );
+    fn default_memory_cap_is_finite_even_for_unknown_or_tiny_hosts() {
         // 70% safety ceiling of 12 GiB.
         assert_eq!(
             default_memory_cap_from(Some(12 << 30)),
             Some(((12u64 << 30) / 10 * 7) as usize)
         );
-        assert_eq!(default_memory_cap_from(None), None);
+        assert_eq!(default_memory_cap_from(None), Some((512 << 20) / 10 * 7));
+        assert_eq!(default_memory_cap_from(Some(1)), Some(0));
     }
 }
 

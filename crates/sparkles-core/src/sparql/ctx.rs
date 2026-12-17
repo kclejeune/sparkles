@@ -3589,10 +3589,12 @@ impl Ctx {
     /// How many rows of `width` columns fit in what is left of the memory budget (for
     /// capping up-front reservations; the output is still checked as it grows).
     pub fn rows_within_budget(&self, width: usize) -> usize {
-        if self.mem_limit == u64::MAX {
+        let mut left = self.mem_limit.saturating_sub(self.live_bytes());
+        if let Some(grant) = self.grant() {
+            left = left.min(grant.growth_room());
+        } else if self.mem_limit == u64::MAX {
             return usize::MAX;
         }
-        let left = self.mem_limit.saturating_sub(self.live_bytes());
         usize::try_from(left / table_bytes(1, width)).unwrap_or(usize::MAX)
     }
 
@@ -7922,6 +7924,23 @@ mod charge_tests {
         let mut ctx = Ctx::new(store.snapshot());
         ctx.set_grant(Some(grant.clone()));
         ctx
+    }
+
+    #[test]
+    fn pooled_width_hint_respects_other_work_without_a_local_limit() {
+        let store = Store::in_memory(StoreOptions::default());
+        let pool = super::super::pool::QueryPool::new(16 * MIB);
+        let grant = Arc::new(pool.empty_grant());
+        let ctx = pooled(&store, &grant);
+        let other = Arc::new(pool.empty_grant());
+        let peer = pooled(&store, &other);
+        let _busy = peer.charge(MIB / 2).unwrap();
+        assert!(grant.growth_room() < 16 * MIB);
+        assert_eq!(
+            ctx.rows_within_budget(8),
+            (grant.growth_room() / super::table_bytes(1, 8)) as usize
+        );
+        assert!(ctx.rows_within_budget(8) < ctx.rows_within_budget(1));
     }
 
     #[test]

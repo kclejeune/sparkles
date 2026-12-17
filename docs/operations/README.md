@@ -58,6 +58,17 @@ Inspect startup limits, `GET /$/server/memory`, and `sparkles_query_pool_*`. [Me
 | Query `507` | Named [budget](../API.md#budgets) (rows, bytes, memory, spill) |
 | Write `507` | Free disk space and [storage quota](../API.md#storage-quotas) (`sparkles quota`) |
 
+Within one process, spill, staged uploads, local backup writes, restores and
+storage writers share reservations by filesystem. A new reservation must leave
+room for outstanding writes and the highest active free-space reserve. Separate
+processes and unrelated filesystem users can still consume space. Dataset quotas
+and per-query spill limits apply independently.
+
+Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
+through `DatasetOptions::pool`. The retained allowance covers cache entries and
+index generations separately from query work. An explicit `MemoryOptions::pool_bytes`
+selects a separate work pool for the catalog.
+
 Control temporary query spill files with `--spill on|encrypted|off`, `--spill-dir DIR`, `--query-spill-mb`, and `--spill-max-mb`. `--spill encrypted` encrypts spill files under in-memory keys, while `--spill off` keeps intermediate query state off disk ([memory and caches](../USAGE.md#memory-and-caches)).
 
 ### Observability

@@ -477,7 +477,7 @@ Help omits the tuning flags `--default-execution`, `--request-cpus`,
 | Flag | Default | Meaning |
 |---|---|---|
 | `--query-memory-mb N` | `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
-| `--total-query-memory-mb N` | half the available memory, less the caches (`small`: `2048`) | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
+| `--total-query-memory-mb N` | Half the memory left after caches, up to 2048 MiB on `small` | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
 | `--query-admission-wait S` | `2` | Seconds a request waits for its share of the pool before it answers `503` with `Retry-After: 1`. |
 | `--spill MODE` | `on` | Choose `on`, `encrypted` or `off` for [temporary query files](#memory-and-caches). |
 | `--spill-dir DIR` | `<data>/.spill` | Use local disk owned by the server user. Other users must have no write access. |
@@ -603,7 +603,7 @@ grandfather baseline can retain existing violations.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. The `default` profile scales it down on a small host, as [Memory and caches](#memory-and-caches) describes. |
+| `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. Each profile scales it down on a small host, as [Memory and caches](#memory-and-caches) describes. |
 | `--no-warm-up` | | Skip the [startup query](#memory-and-caches) on a scratch dataset. |
 | `--no-code-prefault` | | Skip the [background mapping](#memory-and-caches) of executable code at startup. |
 | `--prewarm` | off | Record the decoded blocks and file pages each persistent dataset used, and read the recorded ones again in the background after the next start is ready. See [Memory and caches](#memory-and-caches). |
@@ -807,22 +807,25 @@ out this configured cache beside the storage caches.
 
 `--memory-profile small` is for hosts with little memory. It shrinks the caches to 256 MiB
 of blocks, 64 MiB of results, 16 MiB of SERVICE results and 128 MiB of history, lowers the
-budget of one query to 1 GiB, and sets the pool to 2 GiB. The default profile keeps the
+budget of one query to 1 GiB, and caps the automatic pool at 2 GiB. The default profile keeps the
 block cache at 1 GiB. The 10.5M-triple benchmark touched about 378 MiB of blocks and ran
 at the same speed with 256 MiB as with 1 GiB, but data at the scale of DBpedia touches
 more, and a smaller cache costs speed when the working set no longer fits. Use `small`
 when memory matters more than the last bit of speed, and read the resolved values in the
 log line that `serve` writes at start.
 
-The `default` profile sizes its caches for the memory of the host, or of the container
-when a cgroup v2 limit is set. Its five caches take 2,112 MiB together, or 1,856 MiB in a
-build without reasoning, which has no derived table cache. When that is more than a
-quarter of the memory available to the process, each cache that no flag sets shrinks in
-the same proportion, but never below its `small` size. A host with 8.3 GiB or more keeps
-the sizes above, or with 7.3 GiB or more in a build without reasoning. In a 4 GiB
-container the block cache is about 496 MiB, and on a 2 GiB host every cache has its
-`small` size. A cache flag always sets its cache
-exactly, and `--memory-profile small` keeps the `small` sizes on every host.
+Both profiles size automatic caches together within a quarter of physical memory
+or the tightest visible Linux cgroup limit, whichever is smaller. Sparkles checks
+ancestors and includes the v2 pressure threshold `memory.high`. If neither source
+reports capacity, the server assumes 512 MiB. Explicit cache sizes take priority
+and can exceed the automatic allowance. The remaining caches shrink in proportion
+to their profile sizes, rounded down to whole MiB. A cache can shrink to zero.
+
+The server shares the sum of the cache allowances across retained data, including
+vector and spatial indexes. An index that overlaps its predecessor during a
+rebuild needs room for both. A cache can skip an insertion under pressure. A
+spatial index that cannot fit falls back to scans. The individual cache and
+index ceilings still apply.
 
 `--prewarm` lets a restarted server start with the blocks and pages that the last run
 used. A server started with it writes `prewarm.json` into each persistent dataset's
@@ -853,11 +856,10 @@ The query memory pool bounds what all running queries may hold together, so that
 queries that each stay within `--query-memory-mb` cannot add up to more than the host has.
 A request that finds the pool full waits up to `--query-admission-wait` seconds and then
 receives `503` with `Retry-After`. The pool costs a few atomic operations per request and
-nothing per row while a query stays inside its grant. The default pool is half of the
-available memory less the caches, so many large concurrent queries receive `503` rather
-than running until the host runs out of memory. Every request
-reserves 16 MiB when it starts, so on a small host the pool is the 256 MiB floor, and
-concurrent queries beyond the sixteenth wait and then receive `503` with `Retry-After`.
+nothing per row while a query stays inside its grant. The automatic pool takes half the memory left after the configured
+caches. The initial grant is at most 16 MiB and cannot exceed the pool or the
+request limit. When explicit caches exhaust the available memory, the automatic
+pool has zero capacity and refuses positive charges.
 Set `--total-query-memory-mb 0` to turn the pool off.
 A SERVICE call from a query to its own server counts as a request of its own,
 so it can wait while its caller holds memory and then answer `503`. The mechanism is

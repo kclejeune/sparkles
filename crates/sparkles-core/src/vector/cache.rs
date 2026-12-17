@@ -401,6 +401,7 @@ pub struct CacheStats {
 }
 
 struct Node {
+    lease: Option<sparkles_budget::MemoryLease>,
     key: Arc<VectorCacheKey>,
     value: CachedResult,
     payload_bytes: u64,
@@ -729,6 +730,20 @@ impl VectorResultCache {
         value: CachedResult,
         effective_budget: u64,
     ) -> bool {
+        self.insert_retained(key, value, effective_budget, &Default::default())
+    }
+
+    pub(crate) fn insert_retained(
+        &self,
+        key: VectorCacheKey,
+        value: CachedResult,
+        effective_budget: u64,
+        retained: &crate::store::caches::Retained,
+    ) -> bool {
+        let Ok(lease) = retained.reserve(min_entry_bytes(key.heap_bytes(), value.heap_bytes()))
+        else {
+            return false;
+        };
         let mut inner = self.inner.lock();
         let limit = inner.max_bytes.min(effective_budget);
         if limit == 0 {
@@ -755,6 +770,7 @@ impl VectorResultCache {
                 .saturating_sub(old_payload)
                 .saturating_add(new_payload);
             if let Some(n) = inner.nodes[idx].as_mut() {
+                n.lease = lease;
                 n.value = value;
                 n.payload_bytes = new_payload;
             }
@@ -811,6 +827,7 @@ impl VectorResultCache {
         let arc_key = Arc::new(key);
         let idx = if let Some(slot) = reused_slot {
             inner.nodes[slot] = Some(Node {
+                lease,
                 key: arc_key.clone(),
                 value,
                 payload_bytes: p_bytes,
@@ -821,6 +838,7 @@ impl VectorResultCache {
         } else {
             let slot = inner.nodes.len();
             inner.nodes.push(Some(Node {
+                lease,
                 key: arc_key.clone(),
                 value,
                 payload_bytes: p_bytes,

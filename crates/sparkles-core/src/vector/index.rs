@@ -79,6 +79,7 @@ impl Segment {
 
 /// The base-index vectors of one predicate, by dimension (an implicit partition).
 pub struct PredicateVectors {
+    _lease: Option<sparkles_budget::MemoryLease>,
     pub by_dim: FxHashMap<usize, Segment>,
     /// literals of the vector datatype that are not valid vectors
     pub malformed: u64,
@@ -96,6 +97,9 @@ pub struct PackedStatus {
 
 /// A configured index as built for one generation.
 pub struct Built {
+    /// Metadata-only replacements and partially published builds share the
+    /// resident data. Old generations keep credit until their last reader exits.
+    pub(crate) lease: Arc<Mutex<Option<sparkles_budget::MemoryLease>>>,
     /// unique monotonic identifier of this built instance (prevents cache ABA)
     pub(crate) build_id: u64,
     pub name: String,
@@ -138,6 +142,7 @@ pub(crate) const MAX_MEMBERSHIP_GRAPHS: usize = 4096;
 /// generation can reuse it. A search copies the mask and applies its own snapshot's
 /// deletions and live nodes on top.
 pub(crate) struct FrozenMembership {
+    pub(crate) lease: Option<sparkles_budget::MemoryLease>,
     /// the scope: bit `i` is set when the graph of `Built::graph_rows[i]` is accepted
     pub(crate) scope: Box<[u64]>,
     /// bit `x` is set when frozen node `x` has a base row in an accepted graph
@@ -328,7 +333,7 @@ pub struct GenerationVectors {
 /// RAII reservation of generation memory headroom for an in-flight live-layer growth batch.
 pub(crate) struct GrowthReservation<'a> {
     gv: &'a GenerationVectors,
-    bytes: u64,
+    pub(super) bytes: u64,
     released: bool,
 }
 
@@ -359,7 +364,11 @@ impl Drop for GrowthReservation<'_> {
 }
 
 /// Parsed delta vectors by literal id, and their bytes.
-type OverlayCache = (FxHashMap<u64, Option<Arc<[f32]>>>, u64);
+type OverlayCache = (
+    FxHashMap<u64, Option<Arc<[f32]>>>,
+    u64,
+    Option<sparkles_budget::MemoryLease>,
+);
 
 /// Rows of one dimension being packed: ids, norms and values.
 type Packing = (Vec<[u64; 3]>, Vec<f32>, Vec<f32>);
@@ -509,6 +518,7 @@ impl GenerationVectors {
     /// from racing with cache insertion.
     pub(crate) fn insert_cached_result(
         &self,
+        snap: &Snapshot,
         key: VectorCacheKey,
         value: CachedResult,
         budget: u64,
@@ -516,7 +526,7 @@ impl GenerationVectors {
         let _guard = self.budget_mu.lock();
         let effective_budget = budget.saturating_sub(self.index_used_bytes());
         self.result_cache
-            .insert_with_limit(key, value, effective_budget)
+            .insert_retained(key, value, effective_budget, &snap.cache.retained)
     }
 
     /// Bytes in use apart from index `name`, the implicit partition of `pred` (which a
@@ -691,10 +701,18 @@ impl GenerationVectors {
         }
         let v: Option<Arc<[f32]>> = snap.key(Id(o)).and_then(|k| from_key(&k)).map(Arc::from);
         let mut c = self.overlay.lock();
+        if let Some(existing) = c.0.get(&o) {
+            return existing.clone();
+        }
         let add = v.as_ref().map_or(8, |v| v.len() as u64 * 4 + 32);
         if c.1 + add > OVERLAY_CACHE_BYTES {
             c.0.clear();
             c.1 = 0;
+            c.2 = None;
+        }
+        let target = c.1 + add;
+        if snap.cache.retained.resize(&mut c.2, target).is_err() {
+            return v;
         }
         c.1 += add;
         c.0.insert(o, v.clone());
@@ -707,7 +725,7 @@ impl GenerationVectors {
         if let Some(v) = self.by_pred.lock().get(&p) {
             return Ok(v.clone());
         }
-        let packed = pack(snap, p, None, &|_| {}, &|| false, None)?;
+        let mut packed = pack(snap, p, None, &|_| {}, &|| false, None)?;
         let bytes: u64 = packed.by_dim.values().map(Segment::bytes).sum();
         let _guard = self.budget_mu.lock();
         if let Some(v) = self.by_pred.lock().get(&p) {
@@ -723,7 +741,9 @@ impl GenerationVectors {
                 requested: used.saturating_add(bytes),
             }));
         }
+        snap.cache.retained.resize(&mut packed.lease, bytes)?;
         let pv = Arc::new(PredicateVectors {
+            _lease: packed.lease,
             by_dim: packed.by_dim,
             malformed: packed.malformed,
             bytes,
@@ -735,6 +755,7 @@ impl GenerationVectors {
 
 /// What [`pack`] found: segments by dimension and the skipped rows.
 struct Packed {
+    lease: Option<sparkles_budget::MemoryLease>,
     by_dim: FxHashMap<usize, Segment>,
     /// literals (implicit partitions) or rows (configured indexes) of the datatype that
     /// are not valid vectors
@@ -795,6 +816,20 @@ fn pack(
     use rayon::prelude::*;
     let base = snap.perm(Perm::Pso);
     let rows = base.count(&snap.cache, &[p])?;
+    // Charge the source keys and, for a configured dimension, the three
+    // output arrays before allocating them. Implicit dimensions grow as
+    // valid rows arrive, before they are copied out of the parse batch.
+    let retained = &snap.cache.retained;
+    let row_cost = |d: usize| 28u64.saturating_add((d as u64).saturating_mul(4));
+    let mut need = rows.saturating_mul(24u64.saturating_add(only.map_or(0, row_cost)));
+    let mut lease = retained.reserve(need)?;
+    let mut admit = |dim: usize| -> Result<()> {
+        if only.is_none() && lease.is_some() {
+            need = need.saturating_add(row_cost(dim));
+            retained.resize(&mut lease, need)?;
+        }
+        Ok(())
+    };
     let mut keys: Vec<[u64; 3]> = Vec::with_capacity(rows as usize);
     base.for_each_range(&snap.cache, &[p], |b, s, e| {
         for i in s..e {
@@ -871,6 +906,7 @@ fn pack(
         for (k, old) in batch.iter().zip(&olds) {
             if let (Some(o), Some(x)) = (known, old) {
                 let (v, n) = o.vector(*x);
+                admit(v.len())?;
                 let (ids, norms, data) = by_dim.entry(v.len()).or_default();
                 ids.push(*k);
                 norms.push(n);
@@ -879,6 +915,7 @@ fn pack(
             }
             match parsed.get(&k[1]) {
                 Some(Lit::Vector(v)) => {
+                    admit(v.len())?;
                     let (ids, norms, data) = by_dim.entry(v.len()).or_default();
                     ids.push(*k);
                     norms.push(norm(v));
@@ -896,6 +933,7 @@ fn pack(
     }
     let malformed_lits = malformed_lits.len() as u64;
     Ok(Packed {
+        lease,
         by_dim: by_dim
             .into_iter()
             .map(|(d, (ids, norms, data))| {
@@ -1459,6 +1497,9 @@ pub(crate) fn build_index(
                     ctl.budget
                         .saturating_sub(used_now.saturating_add(b.bytes())),
                 );
+                if let Err(e) = snap.cache.retained.resize(&mut b.lease.lock(), b.bytes()) {
+                    return Ok(Outcome::OverBudget(e.to_string()));
+                }
                 return Ok(Outcome::Ready(Arc::new(b)));
             }
             Err(Problem::Missing) => {}
@@ -1503,13 +1544,14 @@ pub(crate) fn build_index(
     if ctl.carry_only && (old.is_none() || cfg.hnsw.is_none()) {
         return Ok(Outcome::Cancelled);
     }
-    let (segment, skipped) = match pred {
+    let (segment, skipped, mut lease) = match pred {
         None => (
             Segment {
                 dim: cfg.dimension,
                 ..Default::default()
             },
             VectorSkipped::default(),
+            None,
         ),
         Some(p) => {
             let mut packed = match pack(
@@ -1522,6 +1564,7 @@ pub(crate) fn build_index(
             ) {
                 Ok(x) => x,
                 Err(Error::Cancelled) => return Ok(Outcome::Cancelled),
+                Err(e @ Error::BudgetExceeded(_)) => return Ok(Outcome::OverBudget(e.to_string())),
                 Err(e) => return Err(e),
             };
             let seg = packed.by_dim.remove(&cfg.dimension).unwrap_or(Segment {
@@ -1536,6 +1579,7 @@ pub(crate) fn build_index(
                     wrong_dimension: packed.wrong_dim,
                     zero_norm: zero,
                 },
+                packed.lease,
             )
         }
     };
@@ -1560,9 +1604,13 @@ pub(crate) fn build_index(
             ctl.budget
         )));
     }
+    if let Err(e) = snap.cache.retained.resize(&mut lease, need) {
+        return Ok(Outcome::OverBudget(e.to_string()));
+    }
     let segment = Arc::new(segment);
     let graph_rows = Arc::new(graph_rows(&segment));
     let mut built = Built {
+        lease: Arc::new(Mutex::new(lease)),
         build_id: next_build_id(),
         name: name.to_string(),
         config: cfg.clone(),
@@ -1765,6 +1813,9 @@ pub(crate) fn build_index(
                     ctl.budget
                         .saturating_sub(used_now.saturating_add(b.bytes())),
                 );
+                if let Err(e) = snap.cache.retained.resize(&mut b.lease.lock(), b.bytes()) {
+                    return Ok(Outcome::OverBudget(e.to_string()));
+                }
                 return Ok(Outcome::Ready(Arc::from(b)));
             }
             Some(WriteStep::Cancelled) => return Ok(Outcome::Cancelled),
@@ -1799,6 +1850,13 @@ pub(crate) fn build_index(
         ctl.budget
             .saturating_sub(used_now.saturating_add(built.bytes())),
     );
+    if let Err(e) = snap
+        .cache
+        .retained
+        .resize(&mut built.lease.lock(), built.bytes())
+    {
+        return Ok(Outcome::OverBudget(e.to_string()));
+    }
     Ok(Outcome::Ready(Arc::new(built)))
 }
 
@@ -1897,6 +1955,7 @@ fn attach_quant(
 /// A copy of `b` sharing its parts.
 fn clone_meta(b: &Built) -> Built {
     Built {
+        lease: b.lease.clone(),
         build_id: b.build_id,
         name: b.name.clone(),
         config: b.config.clone(),
@@ -2246,6 +2305,7 @@ fn read_file(
         dim,
     ));
     Ok(Built {
+        lease: Default::default(),
         build_id: next_build_id(),
         name: name.to_string(),
         config: cfg.clone(),
@@ -2340,6 +2400,46 @@ mod tests {
         // with every vector deleted, the base row alone gives no dimension
         run_update(&format!("DELETE DATA {{ <urn:b> <urn:emb> {two} }}"));
         assert_eq!(dim(&store), None);
+    }
+
+    #[test]
+    fn retained_vector_packing_refuses_before_publication_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        store
+            .load(&[Source::from_bytes(
+                format!(
+                    "<urn:s> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                    crate::vector::canonical(&[1.0, 2.0])
+                )
+                .into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        let snap = store.snapshot();
+        let p = snap.lookup_iri("urn:emb").unwrap().0;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 4096).unwrap();
+        store.bind_bulk_pool(&pool);
+        let busy = pool.retained_parent().reserve(4096).unwrap();
+        assert!(matches!(
+            snap.generation.vectors.predicate(&snap, p, u64::MAX),
+            Err(Error::BudgetExceeded(_))
+        ));
+        drop(busy);
+        let vectors = snap
+            .generation
+            .vectors
+            .predicate(&snap, p, u64::MAX)
+            .unwrap();
+        assert_eq!(vectors.by_dim[&2].rows(), 1);
+        assert!(pool.domain_stats().retained_reserved >= vectors.bytes);
+        drop(snap);
+        drop(store);
+        assert_eq!(pool.domain_stats().retained_reserved, vectors.bytes);
+        drop(vectors);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 
     #[test]

@@ -6217,8 +6217,11 @@ impl Store {
         }
         // Charge the shared history budget before evicting so states still pinned
         // by active controlled views or derived masks stay accounted through eviction.
-        let hold =
-            (bytes > 0 && current_entry).then(|| caches::BudgetHold::new(h.budget.clone(), bytes));
+        let hold = if bytes > 0 && current_entry {
+            caches::BudgetHold::new(h.budget.clone(), bytes)
+        } else {
+            None
+        };
         let warm: Vec<(u32, u64)> = h
             .pins
             .values()
@@ -6240,7 +6243,7 @@ impl Store {
         }
         // Other stores' caches, warm pins, or evicted states still pinned by active
         // views can leave the shared budget over capacity; do not cache the new state.
-        let snap = if current_entry && !h.budget.over() {
+        let snap = if current_entry && (bytes == 0 || hold.is_some()) && !h.budget.over() {
             snap.history_charge = hold;
             let snap = Arc::new(snap);
             h.cache.insert(

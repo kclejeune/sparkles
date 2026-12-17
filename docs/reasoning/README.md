@@ -8,6 +8,19 @@ Sparkles derives facts through materialized rule closures, Fuseki-compatible RDF
 
 ![Reasoning and validation overview spanning RDFS-on-read, demand/QL, materialization, OWL 2 classification, and SHACL/ShEx](../images/reasoning-overview.svg)
 
+## Closure and memory limits
+
+For a directed cycle, the reasoner follows the unique successor of each node
+and checks that the first return to the start visits every node. It then
+emits missing pairs in bounded batches. Other inputs use the general component
+algorithm. Both paths reserve scratch memory and check cancellation.
+
+An explicit memory parent bounds a reasoning run across its workers. Standalone
+runs without a parent or an explicit ceiling default to 70% of visible memory
+capacity. Unknown capacity uses a 512 MiB estimate. The environment variable
+`SPARKLES_REASONER_MAX_MEMORY` sets a standalone limit in bytes. Zero disables
+that automatic limit.
+
 ## Reasoning from the command line
 
 `sparkles reason run --loc db` selects a materialization profile automatically.

@@ -67,8 +67,8 @@ pub enum CatalogCaches {
 pub struct MemoryOptions {
     pub caches: CatalogCaches,
     /// The bytes the estimated memory of all the catalog's queries and updates may
-    /// reach together (the query memory pool, spec X08 §4). `None` has no pool, so only
-    /// each query's own budget applies. A query that the pool cannot cover fails with
+    /// reach together (the query memory pool, spec X08 §4). `None` inherits
+    /// `dataset.pool` when supplied and otherwise leaves pooling off. A query that the pool cannot cover fails with
     /// [`BudgetKind::ServerMemory`](crate::BudgetKind).
     pub pool_bytes: Option<u64>,
 }
@@ -88,6 +88,13 @@ impl From<StoreOptions> for CatalogOptions {
 }
 
 impl CatalogOptions {
+    fn pool(&self) -> Option<Arc<crate::sparql::pool::QueryPool>> {
+        self.memory
+            .pool_bytes
+            .map(crate::sparql::pool::QueryPool::new)
+            .or_else(|| self.dataset.pool.clone())
+    }
+
     /// The caches the catalog's datasets share, if any.
     fn shared_caches(&self) -> Option<SharedCaches> {
         let store = &self.dataset.store;
@@ -104,7 +111,13 @@ impl CatalogOptions {
                 history: store.history_cache_bytes,
             },
         };
-        Some(SharedCaches::new(sizes))
+        let caches = SharedCaches::new(sizes);
+        if self.memory.pool_bytes.is_none()
+            && let Some(pool) = &self.dataset.pool
+        {
+            caches.bind_pool(pool);
+        }
+        Some(caches)
     }
 }
 
@@ -491,10 +504,7 @@ impl Catalog {
                 dir: Some(dir.clone()),
                 databases: Some(databases),
                 caches: options.shared_caches(),
-                pool: options
-                    .memory
-                    .pool_bytes
-                    .map(crate::sparql::pool::QueryPool::new),
+                pool: options.pool(),
                 options: RwLock::new(options),
                 index_settings_sources: Default::default(),
                 entries: Arc::new(RwLock::new(BTreeMap::new())),
@@ -716,10 +726,7 @@ impl Catalog {
                 dir: None,
                 databases: None,
                 caches: options.shared_caches(),
-                pool: options
-                    .memory
-                    .pool_bytes
-                    .map(crate::sparql::pool::QueryPool::new),
+                pool: options.pool(),
                 options: RwLock::new(options),
                 index_settings_sources: Default::default(),
                 entries: Arc::new(RwLock::new(BTreeMap::new())),
@@ -3562,5 +3569,40 @@ mod tests {
             Err(Error::Locked { .. })
         ));
         drop(again);
+    }
+}
+
+#[test]
+fn embedded_catalogs_inherit_the_supplied_shared_pool() {
+    let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 4096).unwrap();
+    let mut opts = CatalogOptions::default();
+    opts.dataset.pool = Some(pool.clone());
+    let dir = tempfile::tempdir().unwrap();
+    for catalog in [
+        Catalog::memory(opts.clone()),
+        Catalog::open(dir.path(), opts).unwrap(),
+    ] {
+        assert!(Arc::ptr_eq(catalog.pool().unwrap(), &pool));
+        let dataset = catalog
+            .create(
+                "embedded",
+                &CreateDataset {
+                    kind: DatasetKind::Memory,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(dataset.pool().unwrap(), &pool));
+        let snap = dataset.store().snapshot();
+        let used = pool.domain_stats().retained_reserved;
+        let space = 4096 - used;
+        let held = snap.cache.reserve_retained(space).unwrap().unwrap();
+        assert!(snap.cache.reserve_retained(1).is_err());
+        drop(held);
+        assert_eq!(pool.domain_stats().retained_reserved, used);
+        assert_eq!(
+            catalog.pool().unwrap().domain_stats().retained_capacity,
+            4096
+        );
     }
 }

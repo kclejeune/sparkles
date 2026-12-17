@@ -12032,18 +12032,22 @@ The budgets above bound one query. [The server-wide pool](specs/X08-disk-spill-a
 that many large queries cannot add up to more memory than the host has. It counts the same
 estimated bytes as `memory`, not the process's resident memory.
 
-`sparkles serve --total-query-memory-mb N` sets the pool. Without it, the pool is half of
-the memory available to the process, less the configured caches, and at least 256 MiB. The
-available memory is the cgroup v2 limit of the server's cgroup when one is set, and the
-physical memory otherwise. `--memory-profile small` sets 2048 MiB, and `0` turns the pool
-off. On a host where the available memory cannot be read, the pool is off until the flag
-sets it.
+`sparkles serve --total-query-memory-mb N` sets the pool. An explicit zero disables it.
+The automatic pool takes half the memory remaining after the configured caches.
+The small profile caps this pool at 2048 MiB. Both profiles use the smaller of
+physical memory and the visible Linux cgroup limits, or 512 MiB if both are
+unknown. An exhausted automatic allowance refuses positive charges.
+
+`GET /$/server/memory` reports detected capacity in `detectedMemoryBytes` and
+the capacity used for sizing in `sizingMemoryBytes`. The pool reports
+`retainedCapacityBytes` and `retainedReservedBytes` separately from work grants.
+These estimates can include data pinned by readers after cache eviction.
 
 Each query and update request is admitted before it parses, after the rate limiter's
 concurrency caps have let it through and after its body has arrived. The server reads up
 to the body limit of the request's class, or 256 MiB when that is higher or unset, before
-it asks the pool, so a client that is still sending holds no pool memory. Admission takes an initial grant of 16 MiB, or the
-request's whole `--query-memory-mb` budget if that is smaller. If the pool cannot give it,
+it asks the pool, so a client that is still sending holds no pool memory. Admission takes up to 16 MiB, bounded by both the pool and the
+request's `--query-memory-mb` budget. If the pool cannot give it,
 the request waits in arrival order. After `--query-admission-wait` seconds (default 2) it
 answers `503` with `Retry-After: 1` and the budget `server-memory`. A waiter behind a
 larger one may be served first when the pool has room for it, at most eight times in a

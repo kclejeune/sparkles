@@ -512,12 +512,28 @@ pub fn bound_cols(lo: &Key, hi: &Key) -> ColMask {
 /// The values live in an allocation of their own, apart from the reference count. A full
 /// column is 256 KiB, and a shared slice with its counts in front would ask for 16 bytes
 /// more, which mimalloc serves from its 320 KiB size class.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Col(Arc<Box<[u64]>>);
+#[derive(Clone, Debug)]
+pub struct Col(Arc<ColumnData>);
+
+#[derive(Debug)]
+struct ColumnData {
+    values: Box<[u64]>,
+    lease: Option<sparkles_budget::MemoryLease>,
+}
+
+impl PartialEq for Col {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.values == other.0.values
+    }
+}
+impl Eq for Col {}
 
 impl Col {
     fn new(values: Box<[u64]>) -> Col {
-        Col(Arc::new(values))
+        Col(Arc::new(ColumnData {
+            values,
+            lease: None,
+        }))
     }
 }
 
@@ -525,7 +541,7 @@ impl std::ops::Deref for Col {
     type Target = [u64];
     #[inline]
     fn deref(&self) -> &[u64] {
-        &self.0
+        &self.0.values
     }
 }
 
@@ -553,7 +569,7 @@ pub struct Block {
 /// that pauses inside a block keeps one between reads, so the block stays only while the
 /// block cache or another reader holds it.
 pub struct WeakBlock {
-    cols: [std::sync::Weak<Box<[u64]>>; 4],
+    cols: [std::sync::Weak<ColumnData>; 4],
     rows: usize,
 }
 
@@ -1855,6 +1871,7 @@ const WHOLE: u32 = 0;
 /// The decoded-column storage that stores can share. A server holds one for all its
 /// datasets, and each store reads through its own [`BlockCache`] view of it.
 pub struct SharedBlocks {
+    pub(crate) retained: crate::store::caches::Retained,
     cache: Arc<ColumnCache>,
 }
 
@@ -1868,6 +1885,7 @@ pub struct NamespaceUsage {
 impl SharedBlocks {
     pub fn new(bytes: u64) -> SharedBlocks {
         SharedBlocks {
+            retained: Default::default(),
             cache: Arc::new(new_column_cache(bytes)),
         }
     }
@@ -1916,6 +1934,7 @@ fn new_column_cache(bytes: u64) -> ColumnCache {
 /// own. A view made by [`BlockCache::new`] owns its storage, and a view made by
 /// [`BlockCache::attach`] shares it with the other views of a [`SharedBlocks`].
 pub struct BlockCache {
+    pub(crate) retained: crate::store::caches::Retained,
     cache: Arc<ColumnCache>,
     /// the namespace in the keys of the entries this view decodes
     ns: u32,
@@ -1989,6 +2008,31 @@ fn empty_col() -> Col {
 }
 
 impl BlockCache {
+    /// Charge a cache payload that a reader of this generation retains.
+    /// Work-only and unpooled stores have no retained parent.
+    #[doc(hidden)]
+    pub fn reserve_retained(
+        &self,
+        bytes: u64,
+    ) -> crate::Result<Option<sparkles_budget::MemoryLease>> {
+        self.retained.reserve(bytes)
+    }
+
+    fn keep(&self, key: ColumnKey, mut col: Col) -> Col {
+        if self.fill
+            && let Ok(lease) = self.retained.reserve((col.len() as u64 * 8).max(1))
+        {
+            if let Some(lease) = lease {
+                let Some(data) = Arc::get_mut(&mut col.0) else {
+                    return col;
+                };
+                data.lease = Some(lease);
+            }
+            self.cache.insert(key, col.clone());
+        }
+        col
+    }
+
     /// The key of column `c` of block `b`, whole (`seg` [`WHOLE`]) or of segment
     /// `seg - 1`.
     #[inline]
@@ -2068,10 +2112,7 @@ impl BlockCache {
                 // cut once and kept, so that later requests find the segment
                 hits += 1;
                 let v = Col::from(whole[r0..r1].to_vec());
-                if self.fill {
-                    self.cache.insert(key, v.clone());
-                }
-                *col = v;
+                *col = self.keep(key, v);
                 continue;
             }
             self.misses
@@ -2094,10 +2135,7 @@ impl BlockCache {
                     return Err(e);
                 }
             };
-            if self.fill {
-                self.cache.insert(key, v.clone());
-            }
-            *col = v;
+            *col = self.keep(key, v);
             decoded = true;
         }
         self.count_hits(hits);
@@ -2123,6 +2161,7 @@ impl BlockCache {
     /// A cache of its own, of at most `bytes`.
     pub fn new(bytes: u64) -> BlockCache {
         BlockCache {
+            retained: Default::default(),
             cache: Arc::new(new_column_cache(bytes)),
             ns: 0,
             shared: false,
@@ -2137,6 +2176,7 @@ impl BlockCache {
     /// A view of `shared` whose entries belong to namespace `ns` (at most 2^24 - 1).
     pub fn attach(shared: &SharedBlocks, ns: u32) -> BlockCache {
         BlockCache {
+            retained: shared.retained.clone(),
             cache: shared.cache.clone(),
             ns: ns & 0xff_ffff,
             shared: true,
@@ -2153,6 +2193,7 @@ impl BlockCache {
     /// Its hit and miss counts are its own.
     pub fn read_through(&self) -> BlockCache {
         BlockCache {
+            retained: self.retained.clone(),
             cache: self.cache.clone(),
             ns: self.ns,
             shared: self.shared,
@@ -2214,10 +2255,7 @@ impl BlockCache {
                             return Err(e);
                         }
                     };
-                    if self.fill {
-                        self.cache.insert(key, v.clone());
-                    }
-                    v
+                    self.keep(key, v)
                 }
             };
         }
@@ -5636,5 +5674,30 @@ mod codec_probe {
             "all: on disk {}, current {}, lz4 restarts {}, pfor {}, zstd3 {}",
             grand[0], grand[1], grand[2], grand[3], grand[4]
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+
+    #[test]
+    fn retained_column_survives_eviction_until_its_last_reader_drops() {
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1024, 16).unwrap();
+        let cache = BlockCache::new(1024);
+        cache.retained.bind(&pool);
+        let key = (1, 2, 3, 4);
+        let pinned = cache.keep(key, Col::from(vec![1, 2]));
+        assert_eq!(pool.domain_stats().retained_reserved, 16);
+        cache.cache.remove(&key);
+        let uncached = cache.keep(key, Col::from(vec![3]));
+        assert_eq!(uncached[0], 3);
+        assert!(cache.cache.get(&key).is_none());
+        drop(pinned);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        drop(cache.keep(key, Col::from(vec![4])));
+        assert_eq!(pool.domain_stats().retained_reserved, 8);
+        drop(cache);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 }

@@ -952,12 +952,27 @@ fn insert_batch_budgeted(
             used_room
         });
 
+        // insert_mu serializes this build's catch-up. Reserve the worst
+        // case first, then return the difference after the mutation.
+        let before = b.live.read().bytes();
+        let mut held = b.lease.lock();
+        let base = held.as_ref().map_or(0, |l| l.bytes());
+        let target = base.saturating_add(reservation.bytes);
+        if snap.cache.retained.resize(&mut held, target).is_err() {
+            return (total_added, true);
+        }
         let took_any = !items.is_empty();
         let added = if took_any {
             b.live.insert(b, items, p)
         } else {
             0
         };
+        let actual = b.live.read().bytes().saturating_sub(before);
+        let _ = snap
+            .cache
+            .retained
+            .resize(&mut held, base.saturating_add(actual));
+        drop(held);
         reservation.finish(budget);
         total_added += added;
 
@@ -1000,6 +1015,12 @@ fn insert_batch_budgeted(
             }
         });
         if admitted {
+            let mut held = b.lease.lock();
+            let target = held.as_ref().map_or(0, |l| l.bytes()).saturating_add(exact);
+            if snap.cache.retained.resize(&mut held, target).is_err() {
+                return (total_added, true);
+            }
+            drop(held);
             total_added += b.live.apply_insert(b, prep);
             exact_res.finish(budget);
             remaining = deferred;

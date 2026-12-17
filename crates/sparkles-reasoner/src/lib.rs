@@ -269,9 +269,8 @@ pub struct ReasonOptions {
     /// the parent budget governs. If both are `None` and `SPARKLES_REASONER_MAX_MEMORY`
     /// parses as a `usize`, a positive value sets that local limit in bytes and `0` opts
     /// out of any local ceiling. Otherwise Sparkles applies an automatic local ceiling
-    /// estimated as 70% of total process memory capacity (the minimum of Linux cgroup v2
-    /// `memory.max` and `/proc/meminfo` `MemTotal`, not live free RAM), and falls back to
-    /// no local limit when capacity cannot be read.
+    /// of 70% of physical capacity or the tightest visible cgroup limit, whichever
+    /// is smaller. Unknown capacity uses an estimate of 512 MiB.
     pub max_memory: Option<usize>,
     /// Parent memory handle that the run's budget reserves from in chunks (`None`: unpooled).
     pub memory_parent: Option<ParentHandle>,

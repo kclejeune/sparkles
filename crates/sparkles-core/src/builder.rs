@@ -29,6 +29,8 @@ mod iostat;
 mod labels;
 mod lines;
 mod memory;
+#[doc(hidden)]
+pub use memory::capacity as memory_capacity;
 pub mod quad_runs;
 mod runs;
 pub(crate) mod stats_collector;

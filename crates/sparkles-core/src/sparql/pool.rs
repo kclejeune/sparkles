@@ -91,6 +91,7 @@ pub struct QueryPool {
     capacity: u64,
     domain: MemoryDomain,
     retained_capacity: u64,
+    track_retained: bool,
     retained_reserved: AtomicU64,
     granted: AtomicU64,
     /// requests waiting for admission, read without the queue's lock
@@ -122,7 +123,11 @@ pub struct PoolStats {
 
 impl QueryPool {
     pub fn new(capacity: u64) -> Arc<QueryPool> {
-        Self::with_retained_capacity(capacity, 0).expect("capacity plus zero cannot overflow")
+        Self::with_allowances(capacity, 0, false).expect("capacity plus zero cannot overflow")
+    }
+
+    pub(crate) fn tracks_retained(&self) -> bool {
+        self.track_retained
     }
 
     pub fn capacity(&self) -> u64 {
