@@ -4661,6 +4661,17 @@ impl Ctx {
     /// decoded bytes onto `credit` so output credit stays alive with its owner.
     /// Vocabulary reconstruction scratch and optional value-cache admission stay separate.
     pub(crate) fn value_checked_into(&self, id: Id, credit: &Charge<'_>) -> Result<Option<Value>> {
+        self.decode_checked_into(id, credit, true)
+    }
+
+    /// A spill head retains its own values. Populating the scalar cache as well
+    /// would keep a second reservation after the head has released its frame.
+    pub(super) fn decode_checked_into(
+        &self,
+        id: Id,
+        credit: &Charge<'_>,
+        cache: bool,
+    ) -> Result<Option<Value>> {
         assert!(
             credit.belongs_to(self),
             "decode credit belongs to its query"
@@ -4685,7 +4696,7 @@ impl Ctx {
                 {
                     return Ok(Some(v));
                 }
-                if let Some(v) = self.values.get(id) {
+                if cache && let Some(v) = self.values.get(id) {
                     return Ok(Some(v));
                 }
                 let v = match id.tag() {
@@ -4738,12 +4749,10 @@ impl Ctx {
                     }
                     _ => unreachable!("dictionary value tag"),
                 };
-                if let Some(v) = v {
-                    self.cache_value(id, &v);
-                    Ok(Some(v))
-                } else {
-                    Ok(None)
+                if cache && let Some(v) = &v {
+                    self.cache_value(id, v);
                 }
+                Ok(v)
             }
         }
     }

@@ -338,6 +338,21 @@ impl Value {
         }
     }
 
+    /// Heap storage of a decoded text value. Each Arc allocation includes
+    /// two reference counts and padding to the alignment of those counts.
+    pub(super) fn text_heap_bytes(&self) -> Option<u64> {
+        fn text(s: &str) -> u64 {
+            let word = size_of::<usize>() as u64;
+            (2 * word + s.len() as u64).next_multiple_of(word)
+        }
+        match self {
+            Self::Iri(s) | Self::BNode(s) | Self::Str(s) => Some(text(s)),
+            Self::Lang(s, tag) | Self::LangDir(s, tag, _) => Some(text(s) + text(tag)),
+            Self::Other { lex, dt } => Some(text(lex) + text(dt)),
+            _ => None,
+        }
+    }
+
     /// Decode a vocabulary key (see [`crate::id::term_key`]) directly into a value,
     /// without building an intermediate `Term`.
     pub fn from_key(key: &[u8]) -> Value {

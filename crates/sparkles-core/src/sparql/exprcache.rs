@@ -1912,6 +1912,7 @@ fn sorted_values(
     let scratch = ctx.charge(0)?;
     let mut reserved = 0;
     let mut bytes = base;
+    let mut retained_base = base;
     let step = ctx.reservation_step();
     let parallel_bytes = (payloads.len() as u64)
         .saturating_mul(std::mem::size_of::<Option<super::value::Value>>() as u64 * 2)
@@ -1958,6 +1959,21 @@ fn sorted_values(
         } else {
             None
         };
+        // While writing a sort run, keep only the vectors still live
+        // after numeric lookup. The located pairs have already dropped.
+        let spill_order = ctx.spill.is_some() && decode.ids == DecodeIds::Every;
+        if spill_order && let Some(charge) = &mut charge {
+            retained_base = (unique.capacity() * size_of::<Id>()
+                + slots.capacity() * size_of::<u32>()
+                + vals.capacity() * size_of::<Option<super::value::Value>>()
+                + payloads.capacity() * size_of::<u64>()
+                + positions
+                    .as_ref()
+                    .map_or(0, |p| p.capacity() * size_of::<usize>()))
+                as u64;
+            charge.resize(retained_base)?;
+            bytes = retained_base;
+        }
         let mut at = 0usize;
         let decoded = ctx.snap.generation.vocab.get_sorted_checked(
             &payloads,
@@ -1971,12 +1987,21 @@ fn sorted_values(
                 if at.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                bytes = bytes.saturating_add(key.len() as u64 * 8 + 128);
+                // The decode bound covers temporary storage for this
+                // key only. Carry its owned text into the next iteration.
+                let bound = key.len() as u64 * 8 + 128;
                 if let Some(charge) = &mut charge {
-                    charge.cover(bytes, step)?;
+                    charge.cover(bytes.saturating_add(bound), step)?;
                 }
                 let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
-                vals[pos] = Some(super::value::Value::from_key(key));
+                let value = super::value::Value::from_key(key);
+                let kept = if spill_order {
+                    value.text_heap_bytes().unwrap_or(bound)
+                } else {
+                    bound
+                };
+                bytes = bytes.saturating_add(kept);
+                vals[pos] = Some(value);
                 at += 1;
                 Ok::<_, crate::error::Error>(())
             },
@@ -2035,7 +2060,7 @@ fn sorted_values(
     if let Some(charge) = &mut charge {
         let kept = slots.capacity() as u64 * 4
             + vals.capacity() as u64 * std::mem::size_of::<Option<super::value::Value>>() as u64
-            + bytes.saturating_sub(base)
+            + bytes.saturating_sub(retained_base)
             + 4096;
         // The steps' slack goes too.
         if kept < charge.bytes() {

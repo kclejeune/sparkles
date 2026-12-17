@@ -41,6 +41,8 @@ returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
 For joins on several variables, [query execution](querying/README.md#planning-and-execution)
 can count matching tuples without storing every pair of rows.
+Large sorts and deep offsets can [spill sorted runs](querying/README.md#disk-spill)
+and merge them within the query’s memory budget.
 
 ## Storage and history
 

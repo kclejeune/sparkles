@@ -107,6 +107,12 @@ multiplying run lengths or looking up multiplicities without storing every pair.
 
 Spill keeps large `ORDER BY`, hash-partitioned `GROUP BY`/`DISTINCT`, hash/merge joins, and over-budget eager operators within memory limits ([spec](../specs/X08-disk-spill-and-server-memory.md)). Enabled by default on `sparkles serve`; `--spill off` disables it, `--spill encrypted` seals CRC-checked frames with AES-256-GCM. Cap via `--query-spill-mb`, `spill-mb=`, and `--spill-max-mb`.
 
+A spilled `ORDER BY` sorts and writes runs before merging them. Each merge
+input holds one frame and its decoded keys. The query budget covers the
+temporary vocabulary hints, the sort positions and the text retained in
+each frame. The [heap audit](../benchmarks/memory/RESULTS.md#external-sort-memory)
+checks these charges during and after each batch, including deep offsets.
+
 ### Explaining queries
 
 Plan nodes keep stable IDs across estimated, eager, and streamed plans, and timeout or budget errors return partial plans in `application/x-sparkles+json` ([USAGE.md](../USAGE.md#explaining-a-query), [API.md](../API.md#explaining-a-query)). `POST /{ds}/sparql/explain` flags slow operators, misestimates, join blowups, late filters, open paths, and budget pressure without an LLM, or rewrites notes with an `explain` model. Streams enforce `--stream-idle-timeout` (default 60 s) and an optional `--stream-transfer-timeout` (unset by default).

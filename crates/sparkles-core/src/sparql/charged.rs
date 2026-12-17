@@ -328,6 +328,15 @@ impl<T, A: Account> Charged<Vec<T>, A> {
         self.value.extend_from_slice(items);
     }
 
+    /// Order and deduplicate a scratch vector without changing its capacity.
+    pub(super) fn sort_dedup(&mut self)
+    where
+        T: Ord,
+    {
+        self.value.sort_unstable();
+        self.value.dedup();
+    }
+
     /// Add an entry, growing the vector first when it is full.
     #[inline]
     #[allow(dead_code, reason = "the operators of item 1192 use it")]
