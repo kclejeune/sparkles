@@ -113,6 +113,8 @@ impl ChaseHead {
 pub(crate) struct WitnessComponent {
     /// Indices into [`ChaseRule::heads`], ordered greedily for backtracking.
     pub atoms: Vec<usize>,
+    /// No atom reads a variable supplied by the trigger.
+    pub independent: bool,
 }
 
 /// A lowered existential rule (TGD), compiled once from its logical [`Rule`] before
@@ -810,11 +812,13 @@ fn plan_witness_components(
     }
 
     // Collect the existential variables of each head atom.
+    let mut independent = Vec::with_capacity(heads.len());
     let mut head_exists: Vec<Vec<usize>> = Vec::with_capacity(heads.len());
     let mut scratch = Vec::new();
     for h in heads {
         scratch.clear();
         h.vars(&mut scratch);
+        independent.push(scratch.iter().all(|&v| is_exist[v]));
         let mut ex: Vec<usize> = scratch
             .iter()
             .copied()
@@ -829,7 +833,10 @@ fn plan_witness_components(
     let mut non_ground = Vec::new();
     for (hi, ex) in head_exists.iter().enumerate() {
         if ex.is_empty() {
-            components.push(WitnessComponent { atoms: vec![hi] });
+            components.push(WitnessComponent {
+                atoms: vec![hi],
+                independent: independent[hi],
+            });
         } else {
             non_ground.push(hi);
         }
@@ -956,7 +963,10 @@ fn plan_witness_components(
             }
             ordered.push(hi);
         }
-        components.push(WitnessComponent { atoms: ordered });
+        components.push(WitnessComponent {
+            independent: ordered.iter().all(|&i| independent[i]),
+            atoms: ordered,
+        });
     }
 
     (components, needs_s, needs_o)

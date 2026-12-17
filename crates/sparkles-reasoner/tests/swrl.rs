@@ -480,3 +480,72 @@ fn swrl_symmetric_transitive_body_joins_both_directions() {
         &["<urn:ex:a>", "<urn:ex:b>", "<urn:ex:c>"],
     );
 }
+
+#[test]
+fn repeated_classification_matches_reconstruction_through_alias_and_builtin_changes() {
+    use sparkles_owl::classify::{Consistency, Limits, Saturation};
+    use sparkles_owl::ofn_read;
+    use std::collections::BTreeSet;
+
+    let classify = |sat: &mut Saturation, axioms: &str| {
+        let doc = ofn_read::parse(&format!(
+            "Prefix(:=<urn:ex:>) Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+             Prefix(swrlb:=<http://www.w3.org/2003/11/swrlb#>) Ontology({axioms})"
+        ))
+        .unwrap();
+        let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let result = sat.classify(&rows, None, &Limits::default()).unwrap();
+        let mut hits = BTreeSet::new();
+        let _ = sat.visit_realization(&mut |id, types| {
+            for ty in types {
+                if ty == "urn:ex:Hit" {
+                    hits.insert(id.to_owned());
+                    break;
+                }
+            }
+            true
+        });
+        (result.consistency, result.complete, hits)
+    };
+    let base = r#"
+        SameIndividual(:a :alias)
+        FunctionalDataProperty(:d)
+        DataPropertyAssertion(:d :alias "1"^^xsd:integer)
+        SubClassOf(:Step :Ready)
+        DLSafeRule(Body(ClassAtom(:Ready Variable(:x))) Head(ClassAtom(:Hit Variable(:x))))"#;
+    let mut reused = Saturation::new();
+    for (test, arg, complete, hit) in [
+        ("lessThan", "2", true, true),
+        ("lessThan", "0", true, false),
+        ("unsupported", "0", false, false),
+        ("lessThan", "2", true, true),
+    ] {
+        let body = format!(
+            r#"{base} DLSafeRule(Body(DataPropertyAtom(:d :a Variable(:v))
+            BuiltInAtom(swrlb:{test} Variable(:v) "{arg}"^^xsd:integer))
+            Head(ClassAtom(:Step :a)))"#
+        );
+        let got = classify(&mut reused, &body);
+        assert_eq!(got, classify(&mut Saturation::new(), &body));
+        assert_eq!(got.1, complete, "{test} {arg}: {got:?}");
+        if complete {
+            assert_eq!(got.0, Consistency::Consistent);
+            let expected = if hit {
+                BTreeSet::from(["urn:ex:a".to_owned(), "urn:ex:alias".to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(got.2, expected);
+        }
+    }
+
+    // Numeric promotion alone does not decide equality of the two
+    // differently typed values. A denial must leave consistency unknown.
+    let unknown = format!(
+        r#"{base} DLSafeRule(Body(DataPropertyAtom(:d :a Variable(:v))
+            BuiltInAtom(swrlb:equal Variable(:v) "1.0"^^xsd:double)) Head())"#
+    );
+    let got = classify(&mut reused, &unknown);
+    assert_eq!(got, classify(&mut Saturation::new(), &unknown));
+    assert_eq!((got.0, got.1), (Consistency::Unknown, false));
+}

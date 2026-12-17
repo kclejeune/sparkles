@@ -43,6 +43,11 @@ type FrontierTuple = SmallVec<[u64; 4]>;
 
 const BASE_BATCH: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    static PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Count work across a whole phase, including the inside of a single comparison.
 fn frontier_poll(limits: &Limits) -> impl Fn() -> anyhow::Result<()> {
     let ticks = Cell::new(0u8);
@@ -146,6 +151,13 @@ pub(super) fn run_chase_stratum(
     lists: Option<(u64, u64)>,
 ) -> anyhow::Result<usize> {
     let mut datalog_start: Option<u32> = None;
+    let _schedule = Held::try_new_exact(
+        &limits.budget,
+        chase
+            .len()
+            .checked_mul(size_of::<Option<u32>>())
+            .ok_or_else(|| limits.budget.overflow())?,
+    )?;
     let mut rule_seen: Vec<Option<u32>> = vec![None; chase.len()];
 
     loop {
@@ -178,6 +190,27 @@ pub(super) fn run_chase_stratum(
                 Some(prev) if prev < de => (false, prev),
                 Some(_) => continue,
             };
+            // Advance past unrelated growth without charging an iteration.
+            // Implicit reads and list cells can wake a rule without an atom delta.
+            rule_seen[ci] = Some(de);
+            if !naive
+                && !implicit_fact_delta(g, &cr.body, ds, de)
+                && !list_delta(g, &cr.body, ds, de, lists)
+            {
+                let mut relevant = false;
+                for atom in &cr.body.atoms {
+                    if limits.stopped() {
+                        return Err(limits.stop_error());
+                    }
+                    if !matches!(atom.p, Slot::Const(p) if g.count_p(p, ds, de) == 0) {
+                        relevant = true;
+                        break;
+                    }
+                }
+                if !relevant {
+                    continue;
+                }
+            }
             if iterations >= limits.max_iterations {
                 anyhow::bail!(
                     "reasoning did not reach a fixpoint within {} iterations ({} triples derived so far)",
@@ -193,9 +226,6 @@ pub(super) fn run_chase_stratum(
                 g, cr, terms, limits, base_len, iterations, naive, ds, de, lists,
             )?;
             iterations += 1;
-            // Record `de` (before this rule's own additions) so any self-feeding TGD sees
-            // its own newly derived facts in the next round.
-            rule_seen[ci] = Some(de);
             if added > 0 {
                 any_added = true;
             }
@@ -237,16 +267,10 @@ fn eval_chase_rule(
     }
 
     let body_slice = std::slice::from_ref(&cr.body);
-    let tasks = plan_iteration_with(
-        g,
-        body_slice,
-        naive,
-        ds,
-        de,
-        None,
-        limits.sampled_planning,
-        lists,
-    );
+    let tasks = plan_iteration_with(g, body_slice, naive, ds, de, None, Some(limits), lists);
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
     if tasks.is_empty() {
         return Ok(0);
     }
@@ -401,7 +425,7 @@ fn collect_frontiers(
         0
     };
 
-    let eval_item = |item: &Item<'_>| -> WorkerResult {
+    let eval_chunk = |items: &[Item<'_>]| -> WorkerResult {
         if abort.load(Ordering::Relaxed)
             || limits.stopped()
             || (empty_frontier && empty_matched.load(Ordering::Relaxed))
@@ -464,42 +488,53 @@ fn collect_frontiers(
             Ok(true)
         };
 
-        let mut ev = Eval::new(
-            g,
-            terms,
-            &cr.body,
-            item.steps,
-            de,
-            &abort,
-            limits.cancel.as_deref(),
-            usize::MAX,
-            Mode::Frontier { sink: &mut sink },
-            &limits.budget,
-        );
-        ev.set_deadline(limits.deadline);
-        if !naive
-            && implicit_fact_delta(g, &cr.body, ds, de)
-            && !list_delta(g, &cr.body, ds, de, lists)
-        {
-            ev.delta_since = Some(ds);
-        }
-        let mut buf: SmallVec<[u64; 16]> = smallvec::smallvec![0u64; cr.body.nvars];
-        if item.b.is_empty() {
-            ev.run(item.k, &mut buf, item.first.clone());
-        }
-        for b in &item.b {
-            if ev.err.is_some()
-                || abort.load(Ordering::Relaxed)
+        let mut err = None;
+        for item in items {
+            if abort.load(Ordering::Relaxed)
+                || limits.stopped()
                 || (empty_frontier && empty_matched.load(Ordering::Relaxed))
             {
                 break;
             }
-            buf.copy_from_slice(b);
-            ev.run(item.k, &mut buf, item.first.clone());
+            let mut ev = Eval::new(
+                g,
+                terms,
+                &cr.body,
+                item.steps,
+                de,
+                &abort,
+                limits.cancel.as_deref(),
+                usize::MAX,
+                Mode::Frontier { sink: &mut sink },
+                &limits.budget,
+            );
+            ev.set_deadline(limits.deadline);
+            if !naive
+                && implicit_fact_delta(g, &cr.body, ds, de)
+                && !list_delta(g, &cr.body, ds, de, lists)
+            {
+                ev.delta_since = Some(ds);
+            }
+            let mut buf: SmallVec<[u64; 16]> = smallvec::smallvec![0u64; cr.body.nvars];
+            if item.b.is_empty() {
+                ev.run(item.k, &mut buf, item.first.clone());
+            }
+            for b in &item.b {
+                if ev.err.is_some()
+                    || abort.load(Ordering::Relaxed)
+                    || (empty_frontier && empty_matched.load(Ordering::Relaxed))
+                {
+                    break;
+                }
+                buf.copy_from_slice(b);
+                ev.run(item.k, &mut buf, item.first.clone());
+            }
+            err = ev.err.take();
+            if err.is_some() {
+                abort.store(true, Ordering::Relaxed);
+                break;
+            }
         }
-        let err = ev.err.take();
-        drop(ev);
-        drop(buf);
         drop(probe_key);
         let scratch_bytes = probe_bytes.saturating_add(buf_bytes);
         if scratch_bytes > 0 {
@@ -538,17 +573,23 @@ fn collect_frontiers(
         (local_out, local_held, None)
     };
 
+    // Keep one set per parallel chunk, independent of how many shares
+    // produce the same frontier. A worker streams matches into that set.
+    let chunk = work.len().div_ceil(rayon::current_num_threads()).max(1);
     let parts_held = Held::try_new_exact(
         &limits.budget,
-        work.len().saturating_mul(size_of::<WorkerResult>()),
+        work.len()
+            .div_ceil(chunk)
+            .checked_mul(size_of::<WorkerResult>())
+            .ok_or_else(|| limits.budget.overflow())?,
     )
     .map_err(memory)?;
     let parts: Vec<WorkerResult> = if work.is_empty() {
         Vec::new()
-    } else if work.len() == 1 {
-        vec![eval_item(&work[0])]
+    } else if work.len() == chunk {
+        vec![eval_chunk(&work)]
     } else {
-        work.par_iter().map(eval_item).collect()
+        work.par_chunks(chunk).map(eval_chunk).collect()
     };
     drop(work);
     drop(work_held);
@@ -582,6 +623,14 @@ fn consolidate_frontiers(
 ) -> anyhow::Result<(Vec<FrontierTuple>, Held)> {
     if limits.stopped() {
         return Err(limits.stop_error());
+    }
+    if parts.len() == 1 {
+        let (mut rows, held, err) = parts.pop().unwrap();
+        if let Some(e) = err {
+            return Err(e);
+        }
+        sort_frontiers(&mut rows, terms, &limits.budget, poll)?;
+        return Ok((rows, held));
     }
     let mut total = 0usize;
     for (rows, _, err) in &mut parts {
@@ -925,6 +974,21 @@ fn filter_unsatisfied_frontiers(
     };
 
     let abort = AtomicBool::new(false);
+    // The snapshot cannot change until emission. Components that share no
+    // variable with the body have the same answer for every frontier.
+    let shared = frontiers.len() > 1 && cr.witness_components.iter().any(|c| c.independent);
+    if shared {
+        let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
+        if probe.check_components(&[], Some(true)).map_err(
+            |e| match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m),
+                None => e,
+            },
+        )? == ProbeOutcome::Unsatisfied
+        {
+            return Ok(frontiers);
+        }
+    }
     // Charge a single compact `Vec<u8>` flag array (1 byte per frontier) + shared error
     // slot so the parallel path allocates zero unmetered `Vec<anyhow::Result<bool>>`.
     let flags_bytes = frontiers.len().saturating_mul(size_of::<u8>());
@@ -951,7 +1015,7 @@ fn filter_unsatisfied_frontiers(
                     return;
                 }
                 let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
-                match probe.has_witness(f) {
+                match probe.check_components(f, shared.then_some(false)) {
                     Ok(ProbeOutcome::Satisfied) => *slot = 1,
                     Ok(ProbeOutcome::Unsatisfied) => *slot = 0,
                     Ok(ProbeOutcome::PeerAborted) => {}
@@ -979,7 +1043,7 @@ fn filter_unsatisfied_frontiers(
             }
             let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
             match probe
-                .has_witness(f)
+                .check_components(f, shared.then_some(false))
                 .map_err(|e| match BudgetFailure::from_anyhow(&e) {
                     Some(m) => memory(m),
                     None => e,
@@ -1297,7 +1361,16 @@ impl<'a> WitnessProbe<'a> {
         }
     }
 
+    #[cfg(test)]
     fn has_witness(&mut self, frontier: &[u64]) -> anyhow::Result<ProbeOutcome> {
+        self.check_components(frontier, None)
+    }
+
+    fn check_components(
+        &mut self,
+        frontier: &[u64],
+        independent: Option<bool>,
+    ) -> anyhow::Result<ProbeOutcome> {
         let b_bytes = if self.cr.body.nvars > 16 {
             self.cr.body.nvars.saturating_mul(size_of::<u64>())
         } else {
@@ -1323,6 +1396,11 @@ impl<'a> WitnessProbe<'a> {
                     Err(self.limits.stop_error())
                 };
             }
+            if independent.is_some_and(|want| want != comp.independent) {
+                continue;
+            }
+            #[cfg(test)]
+            PROBES.with(|p| p.set(p.get() + 1));
             let ok = self.satisfies_component(&comp.atoms, &mut b);
             if let Some(e) = self.err.take() {
                 return Err(e);
@@ -2384,7 +2462,7 @@ fn emit_and_merge(
     }
 
     let before = g.len();
-    g.merge(vec![out], out_held)
+    g.append_admitted([out], out_held, || limits.stopped(), || limits.stop_error())
         .map_err(|e| match BudgetFailure::from_anyhow(&e) {
             Some(m) => memory(m),
             None => e,
@@ -2425,8 +2503,111 @@ mod tests {
     use crate::facts::Base;
     use crate::parser::parse_rules;
     use oxrdf::{NamedNode, Term};
+    use rustc_hash::FxHashSet;
     use sparkles_core::store::{Store, StoreOptions};
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn relevant_growth_matches_full_chase_and_shares_only_snapshot_witnesses() {
+        use sparkles_core::io::{RdfFormat, Source};
+        let store = Store::in_memory(Default::default());
+        let mut data = String::from("@prefix ex: <urn:ch:> . ex:root ex:fixed ex:known .\n");
+        for i in 0..8 {
+            data += &format!("ex:x{i} ex:input ex:a, ex:b, ex:c .\n");
+            if i < 4 {
+                data += &format!("ex:x{i} ex:link ex:known .\n");
+            }
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let parsed = parse_rules(
+            "@prefix ex: <urn:ch:> .
+            (?x ex:link ?w), (ex:root ex:fixed ?u) :- (?x ex:input ?v).
+            (?x ex:derived ?z) :- (?x ex:link ?w).",
+        )
+        .unwrap();
+
+        for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+            let evaluate = |full: bool, cap| -> anyhow::Result<_> {
+                let budget = Budget::new(Some(8 << 20));
+                let mut limits = crate::witness_limits(&budget, &Default::default());
+                limits.chase_mode = mode;
+                limits.max_iterations = cap;
+                let terms = Terms::new_in(store.snapshot(), &budget)?;
+                let mut warnings = WorkingWarnings::new(&budget);
+                let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+                let mut lowered = info.program.lower(&budget).unwrap();
+                let rules = &mut lowered.chase[0];
+                assert_eq!(rules.len(), 2);
+                let base = Arc::new(Base::new(store.snapshot(), &[Id::DEFAULT_GRAPH])?);
+                let mut g = Graph::with_base_in(base, &budget)?;
+                let base_len = g.len();
+                PROBES.set(0);
+                let queued = if full {
+                    for rule in rules.iter_mut() {
+                        for c in &mut rule.witness_components {
+                            c.independent = false;
+                        }
+                    }
+                    let mut count = 0;
+                    loop {
+                        let before = g.len();
+                        for cr in rules.iter() {
+                            let end = g.len();
+                            eval_chase_rule(
+                                &mut g, cr, &terms, &limits, base_len, count, true, 0, end, None,
+                            )?;
+                            count += 1;
+                        }
+                        if g.len() == before {
+                            break;
+                        }
+                        assert!(count < 10);
+                    }
+                    count
+                } else {
+                    run_chase_stratum(&mut g, &[], rules, &terms, &limits, base_len, 0, None)?
+                };
+                // Every head introduces a separate existential. Compare up
+                // to fresh null renaming and check that none were conflated.
+                let mut nulls = FxHashSet::default();
+                let mut pairs = Vec::new();
+                for [s, p, o] in g.facts() {
+                    assert!(matches!(terms.term(o), Some(Term::BlankNode(_))));
+                    assert!(nulls.insert(o));
+                    pairs.push((s, p));
+                }
+                pairs.sort_unstable();
+                Ok((pairs, queued, PROBES.get()))
+            };
+            assert!(
+                evaluate(false, 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixpoint")
+            );
+            let (result, queued, probes) = evaluate(false, 2).unwrap();
+            let (reference, full_queued, full_probes) = evaluate(true, 10).unwrap();
+            assert_eq!(result, reference);
+            assert_eq!((queued, full_queued), (2, 4));
+            if mode == ChaseMode::Restricted {
+                assert_eq!(result.len(), 16);
+                assert_eq!(probes, 17);
+                assert!(probes < full_probes);
+            } else {
+                assert_eq!(result.len(), 24);
+                assert_eq!((probes, full_probes), (0, 0));
+            }
+            eprintln!(
+                "{mode:?} scheduled/full evaluations {queued}/{full_queued}, component probes {probes}/{full_probes}"
+            );
+        }
+    }
 
     static WITNESS_METER_TEST_LOCK: Mutex<()> = Mutex::new(());
 

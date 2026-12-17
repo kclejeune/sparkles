@@ -1199,6 +1199,28 @@ impl Graph {
         Ok(n)
     }
 
+    /// Append a sequence of globally distinct, already probed outputs in
+    /// admission order. Keep their joint reservation through the last append.
+    pub fn append_admitted(
+        &mut self,
+        outputs: impl IntoIterator<Item = Vec<Triple>>,
+        held: Held,
+        cancelled: impl Fn() -> bool,
+        stop_error: impl Fn() -> anyhow::Error,
+    ) -> anyhow::Result<()> {
+        for out in outputs {
+            for chunk in out.chunks(4096) {
+                if cancelled() {
+                    return Err(stop_error());
+                }
+                self.append_unique_unindexed(chunk, Held::new(held.budget()))?;
+            }
+        }
+        drop(held);
+        self.index_pending()?;
+        Ok(())
+    }
+
     /// Fast path of [`merge_unindexed`](Self::merge_unindexed) for a batch whose triples
     /// are already guaranteed distinct from each other and absent from both the base tier
     /// and the derived tier (such as the missing pairs emitted by a closure operator).
@@ -1208,10 +1230,11 @@ impl Graph {
     /// IDs before allocating.
     pub fn append_unique_unindexed(
         &mut self,
-        out: Vec<Triple>,
+        out: impl AsRef<[Triple]>,
         out_held: Held,
     ) -> anyhow::Result<usize> {
-        let new = out.len();
+        let rows = out.as_ref();
+        let new = rows.len();
         if new == 0 {
             drop(out_held);
             return Ok(0);
@@ -1231,7 +1254,7 @@ impl Graph {
         let mut commit_held = Held::new(&budget);
         let mut scratch_held = Held::new(&budget);
         let shard_counts = if new >= PAR_MIN {
-            out.par_chunks(16_384)
+            rows.par_chunks(16_384)
                 .fold(
                     || [0usize; SHARDS],
                     |mut counts, chunk| {
@@ -1252,7 +1275,7 @@ impl Graph {
                 )
         } else {
             let mut counts = [0usize; SHARDS];
-            for t in &out {
+            for t in rows {
                 counts[shard3(t)] += 1;
             }
             counts
@@ -1277,13 +1300,13 @@ impl Graph {
             }
         }
         // Pre-admit any relation-table growth in `self.tier` before mutating graph state.
-        let p0 = out[0][1];
-        let rel_grow = if out.iter().all(|t| t[1] == p0) {
+        let p0 = rows[0][1];
+        let rel_grow = if rows.iter().all(|t| t[1] == p0) {
             self.tier.rel_growth(p0).0
         } else {
             let mut new_preds: FxHashSet<u64> = FxHashSet::default();
             let mut first_new: Option<u64> = None;
-            for t in &out {
+            for t in rows {
                 let p = t[1];
                 if self.tier.rel(p).is_none() && !new_preds.contains(&p) {
                     if new_preds.len() == new_preds.capacity() {
@@ -1351,7 +1374,7 @@ impl Graph {
         if next > cap {
             self.tier.reserve_exact(next - start);
         }
-        for &t in &out {
+        for &t in rows {
             self.tier.push(t);
         }
         drop(out);

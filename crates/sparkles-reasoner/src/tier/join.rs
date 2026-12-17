@@ -111,6 +111,8 @@ impl ValSrc {
 enum Filter {
     NotEqual(ValSrc, ValSrc),
     NotLiteral(ValSrc),
+    Named(ValSrc),
+    Literal(ValSrc),
 }
 
 /// Compiled specification for a 2-atom columnar semi-naive join.
@@ -133,7 +135,7 @@ pub(crate) struct BinaryJoinSpec {
     /// When true, the non-join columns of both atoms bind the same variable and must match.
     other_must_equal: bool,
 
-    filters: smallvec::SmallVec<[Filter; 2]>,
+    filters: smallvec::SmallVec<[Filter; 4]>,
     head: [ValSrc; 3],
     /// Constant predicate of the head, if known (used to fast-path `owl:sameAs` checks).
     head_const_p: Option<u64>,
@@ -152,12 +154,21 @@ pub(crate) struct JoinSlice {
 }
 
 impl BinaryJoinSpec {
+    /// If the inner value reaches neither a filter nor the head, a
+    /// single live match proves the same head as the whole key group.
+    fn semijoin(&self) -> bool {
+        !self.other_must_equal
+            && self.filters.is_empty()
+            && !self.head.iter().any(|v| matches!(v, ValSrc::InnerOther))
+    }
+
     /// Detect whether `(rule, steps)` can be executed by the columnar binary join kernel.
     ///
     /// Requires a 2-atom constant-predicate rule with a single triple head, at least one
     /// atom reading strictly from the derived tier (`!g.reads_base(lo, hi)`), a single
     /// join variable between the two atoms' subject/object positions, and only `notEqual` /
-    /// `notLiteral` builtins.
+    /// `notLiteral` or term-kind guards. Equality classes require the interpreter
+    /// for SWRL namedness because any member can supply the IRI.
     pub(crate) fn detect(
         g: &Graph,
         rule: &CRule,
@@ -273,6 +284,10 @@ impl BinaryJoinSpec {
             }
         };
 
+        // Stay inline, including the three named guards of a SWRL path.
+        if rule.builtins.len() > 4 {
+            return None;
+        }
         let mut filters = smallvec::SmallVec::new();
         let mut ne_vars: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
         let mut head_has_ne = false;
@@ -302,6 +317,12 @@ impl BinaryJoinSpec {
                         head_has_ne = true;
                     }
                     filters.push(Filter::NotEqual(s0, s1));
+                }
+                BuiltinKind::SwrlNamed if b.args.len() == 1 && !g.has_equiv() => {
+                    filters.push(Filter::Named(map_slot(b.args[0])?));
+                }
+                BuiltinKind::IsLiteral if b.args.len() == 1 => {
+                    filters.push(Filter::Literal(map_slot(b.args[0])?));
                 }
                 BuiltinKind::NotLiteral if b.args.len() == 1 => {
                     filters.push(Filter::NotLiteral(map_slot(b.args[0])?));
@@ -618,6 +639,13 @@ impl<'a> JoinExec<'a> {
                         return false;
                     }
                 }
+                Filter::Named(s) if self.terms.kind(s.eval(k, o0, o1)) != Kind::Iri => {
+                    return false;
+                }
+                Filter::Literal(s) if self.terms.kind(s.eval(k, o0, o1)) != Kind::Literal => {
+                    return false;
+                }
+                Filter::Named(_) | Filter::Literal(_) => {}
                 Filter::NotLiteral(s) => {
                     if self.terms.kind(s.eval(k, o0, o1)) == Kind::Literal {
                         return false;
@@ -741,6 +769,7 @@ impl<'a> JoinExec<'a> {
         let oconst = self.spec.outer_const;
         let iconst = self.spec.inner_const;
         let must_eq = self.spec.other_must_equal;
+        let semi = self.spec.semijoin();
 
         for inner_run in icol.order(inner_rel).runs() {
             if self.stop {
@@ -798,6 +827,9 @@ impl<'a> JoinExec<'a> {
                         if self.stop {
                             return;
                         }
+                        if semi {
+                            break;
+                        }
                     }
                 }
                 i0 = e0;
@@ -826,6 +858,7 @@ impl<'a> JoinExec<'a> {
         let oconst = self.spec.outer_const;
         let iconst = self.spec.inner_const;
         let must_eq = self.spec.other_must_equal;
+        let semi = self.spec.semijoin();
         let inner_p = self.spec.inner_p;
         let base = self.g.base();
 
@@ -915,7 +948,7 @@ impl<'a> JoinExec<'a> {
                         err = Some(e.into());
                         return false;
                     }
-                    true
+                    !semi
                 });
                 if stopped_in_base {
                     self.stop = true;
@@ -939,6 +972,9 @@ impl<'a> JoinExec<'a> {
 
             // Advance each monotone derived inner run cursor to `k`.
             for (ids1, pos1, filter1) in &mut inner_cursors {
+                if semi && !rhs.is_empty() {
+                    break;
+                }
                 if self.aborted() {
                     return;
                 }
@@ -963,6 +999,9 @@ impl<'a> JoinExec<'a> {
                         if let Err(e) = push_rhs(&mut rhs, &mut rhs_held, o1) {
                             self.fail(e);
                             return;
+                        }
+                        if semi {
+                            break;
                         }
                     }
                     *pos1 = end1;
@@ -1075,7 +1114,7 @@ mod tests {
         let de = g.len();
 
         // cax-sco: (?x subClassOf ?y), notEqual(?x, ?y), (?a rdf:type ?x) -> (?a rdf:type ?y)
-        let rule = CRule {
+        let mut rule = CRule {
             name: "cax-sco".into(),
             nvars: 3,
             atoms: vec![
@@ -1107,52 +1146,74 @@ mod tests {
 
         // Test both hybrid (atom 0 reads base+derived, atom 1 reads derived) and
         // pure derived (both read [ds, de)).
-        for ranges in [[(0, de), (ds, de)], [(ds, de), (ds, de)]] {
-            let steps = vec![
-                Step::Atom {
-                    atom: 1,
-                    lo: ranges[1].0,
-                    hi: ranges[1].1,
-                },
-                Step::Atom {
-                    atom: 0,
-                    lo: ranges[0].0,
-                    hi: ranges[0].1,
-                },
-                Step::Builtin(0),
-            ];
-            let spec = BinaryJoinSpec::detect(&g, &rule, &steps, None).expect("eligible");
-            let abort = AtomicBool::new(false);
-            let mut got: Vec<Triple> = Vec::new();
-            let (slices, _slices_held) = spec.slices(&g, &budget, &|| false).unwrap();
-            for slice in slices {
-                let (out, _held, err) =
-                    spec.execute_slice(&g, &terms, slice, &abort, None, None, usize::MAX, &budget);
-                assert!(err.is_none(), "{err:?}");
-                got.extend(out);
+        for project in [false, true] {
+            if project {
+                rule.builtins.clear();
+                rule.head = vec![CHead::Triple(
+                    Slot::Var(0),
+                    Slot::Const(rdf_type),
+                    Slot::Const(c3),
+                )];
             }
-            got.sort_unstable();
-            got.dedup();
+            for ranges in [[(0, de), (ds, de)], [(ds, de), (ds, de)]] {
+                let mut steps = vec![
+                    Step::Atom {
+                        atom: 1,
+                        lo: ranges[1].0,
+                        hi: ranges[1].1,
+                    },
+                    Step::Atom {
+                        atom: 0,
+                        lo: ranges[0].0,
+                        hi: ranges[0].1,
+                    },
+                    Step::Builtin(0),
+                ];
+                if project {
+                    steps.pop();
+                }
+                let spec = BinaryJoinSpec::detect(&g, &rule, &steps, None).expect("eligible");
+                assert_eq!(spec.semijoin(), project);
+                let abort = AtomicBool::new(false);
+                let mut got: Vec<Triple> = Vec::new();
+                let (slices, _slices_held) = spec.slices(&g, &budget, &|| false).unwrap();
+                for slice in slices {
+                    let (out, _held, err) = spec.execute_slice(
+                        &g,
+                        &terms,
+                        slice,
+                        &abort,
+                        None,
+                        None,
+                        usize::MAX,
+                        &budget,
+                    );
+                    assert!(err.is_none(), "{err:?}");
+                    got.extend(out);
+                }
+                got.sort_unstable();
+                got.dedup();
 
-            let mut ev = Eval::new(
-                &g,
-                &terms,
-                &rule,
-                &steps,
-                de,
-                &abort,
-                None,
-                usize::MAX,
-                Mode::New,
-                &budget,
-            );
-            ev.run(0, &mut vec![0; rule.nvars], None);
-            let (mut want, _held) = ev.take_out();
-            want.sort_unstable();
-            want.dedup();
+                let mut ev = Eval::new(
+                    &g,
+                    &terms,
+                    &rule,
+                    &steps,
+                    de,
+                    &abort,
+                    None,
+                    usize::MAX,
+                    Mode::New,
+                    &budget,
+                );
+                ev.run(0, &mut vec![0; rule.nvars], None);
+                let (mut want, _held) = ev.take_out();
+                want.sort_unstable();
+                want.dedup();
 
-            assert_eq!(got, want, "ranges={ranges:?}");
-            assert!(!got.is_empty());
+                assert_eq!(got, want, "ranges={ranges:?}");
+                assert!(!got.is_empty());
+            }
         }
     }
 

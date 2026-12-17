@@ -20,6 +20,8 @@ mod equality_merge;
 pub(crate) mod frontend;
 #[cfg(feature = "plan-probe")]
 pub(crate) mod planprobe;
+#[cfg(test)]
+mod round_tests;
 pub(crate) mod sampled;
 
 // ================================================================== compile ====
@@ -2920,16 +2922,19 @@ pub(crate) fn plan_iteration_with(
     ds: u32,
     de: u32,
     candidates: Option<&[usize]>,
-    sampled: bool,
+    limits: Option<&Limits>,
     lists: Option<(u64, u64)>,
 ) -> Vec<(usize, Vec<Step>)> {
     let mut tasks: Vec<(usize, Vec<Step>)> = Vec::new();
     let started = std::time::Instant::now();
     // the plans the sample changed, for the log
+    let sampled = limits.is_some_and(|l| l.sampled_planning);
+    let mut samples = sampled::Samples::new(g, limits);
     let mut changed = 0usize;
     let mut plan = |r: &CRule, ranges: &[(u32, u32)]| -> Option<Vec<Step>> {
         if sampled {
-            let (steps, by_sample) = sampled::plan(g, r, ranges)?;
+            let (steps, by_sample) =
+                sampled::plan_cached(g, r, ranges, &mut samples, sampled::PROBES)?;
             changed += usize::from(by_sample);
             Some(steps)
         } else {
@@ -2955,6 +2960,9 @@ pub(crate) fn plan_iteration_with(
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let count = candidates.map_or(rules.len(), <[usize]>::len);
     for idx in 0..count {
+        if limits.is_some_and(Limits::stopped) {
+            break;
+        }
         let ri = candidates.map_or(idx, |c| c[idx]);
         let r = &rules[ri];
         if naive {
@@ -3186,38 +3194,43 @@ pub(crate) struct Origin<'a> {
     pub compact_sym_trans: Option<CompactSymTrans<'a>>,
 }
 
-/// Whether the candidates of an iteration hold more than `left` facts that `g` does not,
-/// counted before the merge ([`RelationRows::Exact`]). The set of new facts it keeps is
-/// charged to the run's memory and holds `left + 1` facts at most, since the count stops
-/// there.
-fn new_facts_pass(
+/// Compact in first-occurrence order before mutating the graph. A successful
+/// admission is also the insertion batch, so neither tier needs a second probe.
+fn admit_facts(
     g: &Graph,
-    results: &[(usize, Vec<Triple>)],
+    results: &mut [(usize, Vec<Triple>)],
     left: usize,
     limits: &Limits,
+    compact: bool,
 ) -> anyhow::Result<bool> {
     let mut held = Held::new(&limits.budget);
-    let mut fresh: FxHashSet<Triple> = FxHashSet::default();
-    for (k, &t) in results.iter().flat_map(|(_, out)| out).enumerate() {
-        if k % 4096 == 0 && limits.stopped() {
-            return Err(limits.stop_error());
+    let mut fresh = FxHashSet::default();
+    let mut visits = 0usize;
+    for (_, rows) in results {
+        let mut kept = 0;
+        for i in 0..rows.len() {
+            if visits.is_multiple_of(256) && limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            visits += 1;
+            let t = rows[i];
+            if fresh.contains(&t) || g.try_contains(&t)? {
+                continue;
+            }
+            if fresh.len() == left {
+                return Ok(false);
+            }
+            crate::predicate_components::set_insert_charged(&mut fresh, t, &mut held)?;
+            if compact {
+                rows[kept] = t;
+                kept += 1;
+            }
         }
-        if g.contains(&t) || fresh.contains(&t) {
-            continue;
+        if compact {
+            rows.truncate(kept);
         }
-        if fresh.len() == left {
-            return Ok(true);
-        }
-        let (cap, len) = (fresh.capacity(), fresh.len());
-        let to = table_grown(cap, len, 1);
-        if to != cap {
-            held.try_grow(table_bytes(to, size_of::<Triple>()))?;
-            fresh.reserve(1);
-            held.shrink(table_bytes(cap, size_of::<Triple>()));
-        }
-        fresh.insert(t);
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// [`run_observed`] from `origin`.
@@ -3389,7 +3402,7 @@ pub(crate) fn run_from_with_dirty(
                 ds,
                 de,
                 candidates.as_ref().map(|(c, _)| c.as_slice()),
-                limits.sampled_planning,
+                Some(limits),
                 origin.lists,
             ),
             _ => {
@@ -3410,7 +3423,7 @@ pub(crate) fn run_from_with_dirty(
                     ds,
                     de,
                     Some(&list),
-                    limits.sampled_planning,
+                    Some(limits),
                     origin.lists,
                 )
             }
@@ -3423,10 +3436,13 @@ pub(crate) fn run_from_with_dirty(
                 ds,
                 de,
                 Some(&refresh),
-                limits.sampled_planning,
+                Some(limits),
                 origin.lists,
             ));
             refresh.clear();
+        }
+        if cancelled() {
+            return Err(limits.stop_error());
         }
         let (mut ensured_s, mut ensured_o) = (false, false);
         for (ri, p) in &tasks {
@@ -3718,6 +3734,22 @@ pub(crate) fn run_from_with_dirty(
                     {
                         ev.delta_since = Some(ds);
                     }
+                    // Wide rules spill the per-worker binding beyond the inline slots.
+                    let _binding = if r.nvars > 16 {
+                        let bytes = r
+                            .nvars
+                            .checked_mul(size_of::<u64>())
+                            .ok_or_else(|| limits.budget.overflow());
+                        match bytes.and_then(|n| Held::try_new(&limits.budget, n)) {
+                            Ok(held) => Some(held),
+                            Err(e) => {
+                                abort.store(true, Ordering::Relaxed);
+                                return (ri, Vec::new(), Held::new(&limits.budget), Some(e.into()));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut buf: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
                     if item.b.is_empty() {
                         ev.run(item.k, &mut buf, item.first.clone());
@@ -3840,11 +3872,14 @@ pub(crate) fn run_from_with_dirty(
         };
         // a run that must not hold more facts than its limit counts the new facts among
         // the candidates before it merges and indexes them
+        let append_admitted = limits.relations == RelationRows::Exact
+            && same_as_state.is_none()
+            && compact_comps.is_none();
         if limits.relations == RelationRows::Exact {
             let left = limits
                 .max_inferred
                 .saturating_sub(limits.counted_since(g, base_len));
-            if new_facts_pass(g, &results, left, limits).map_err(|e| {
+            if !admit_facts(g, &mut results, left, limits, append_admitted).map_err(|e| {
                 match BudgetFailure::from_anyhow(&e) {
                     Some(m) => memory(m, iteration),
                     None => e,
@@ -3894,12 +3929,18 @@ pub(crate) fn run_from_with_dirty(
                 Held::new(&limits.budget),
             )
         };
-        let outs: Vec<Vec<Triple>> = results.drain(..).map(|(_, out)| out).collect();
-        g.merge(outs, outs_held)
-            .map_err(|e| match BudgetFailure::from_anyhow(&e) {
-                Some(m) => memory(m.with_context(overflow.clone()), iteration),
-                None => e,
-            })?;
+        let outs = results.into_iter().map(|(_, out)| out);
+        // Compression extracts events by rule identity. Its canonicalization
+        // can change the keys after admission, so keep the regular merge there.
+        if append_admitted {
+            g.append_admitted(outs, outs_held, cancelled, || limits.stop_error())
+        } else {
+            g.merge(outs.collect(), outs_held).map(|_| ())
+        }
+        .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+            Some(m) => memory(m.with_context(overflow.clone()), iteration),
+            None => e,
+        })?;
         if let Some(comps) = &compact_comps {
             comps.check_same_as_edges(&same_as_batch.edges)?;
         }
@@ -5103,10 +5144,10 @@ mod index_tests {
                     ds,
                     de,
                     candidates.as_ref().map(|(c, _)| c.as_slice()),
-                    false,
+                    None,
                     None,
                 );
-                let every = plan_iteration_with(&g, &rules, naive, ds, de, None, false, None);
+                let every = plan_iteration_with(&g, &rules, naive, ds, de, None, None, None);
                 planned += every.len();
                 skipped += candidates
                     .as_ref()
