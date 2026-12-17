@@ -325,8 +325,45 @@ pub fn start_reason_request(
     threads: Option<usize>,
     max_inferred: Option<usize>,
 ) -> crate::state::Task {
+    let revision = ds.dataset.query_config_revision();
+    start_checked(
+        st,
+        ds,
+        profile_request,
+        promotion_ceiling,
+        extras,
+        inputs,
+        trigger,
+        incremental,
+        refresh,
+        threads,
+        max_inferred,
+        revision,
+        None,
+    )
+}
+
+#[cfg(feature = "reasoning")]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn start_checked(
+    st: &Arc<AppState>,
+    ds: Arc<Dataset>,
+    profile_request: sparkles_reasoner::ProfileRequest,
+    promotion_ceiling: Option<sparkles_reasoner::Profile>,
+    extras: sparkles_reasoner::Extras,
+    inputs: sparkles_reasoner::Inputs,
+    trigger: Trigger,
+    incremental: bool,
+    refresh: bool,
+    threads: Option<usize>,
+    max_inferred: Option<usize>,
+    revision: u64,
+    principal: Option<crate::auth::Principal>,
+) -> crate::state::Task {
     let st2 = st.clone();
     let name = ds.name.clone();
+    let epoch = st.access_epoch();
     let auto = matches!(trigger, Trigger::Auto { .. });
     let yields = trigger
         == Trigger::Auto {
@@ -369,41 +406,50 @@ pub fn start_reason_request(
             ),
         };
         ds.closure.set_max_triples(st2.reason_cache_triples);
-        let outcome = match ds.dataset.reasoning().run_with(&req, &ctl) {
-            Ok(o) => o,
-            Err(sparkles::Error::Component(c))
-                if c.code == sparkles::reasoning::run::SUPERSEDED =>
-            {
-                return Err(anyhow::Error::new(sparkles::Error::Cancelled)
-                    .context("auto: superseded by a write"));
-            }
-            Err(sparkles::Error::Cancelled) => {
-                return Err(
-                    anyhow::Error::new(sparkles::Error::Cancelled).context("reasoning cancelled")
-                );
-            }
-            Err(e) => {
-                // the limit's code and value, for clients that read the task
-                if let sparkles::Error::Component(c) = &e
-                    && c.code == sparkles::reasoning::run::INFERRED_LIMIT
-                {
-                    h.set_detail(serde_json::json!({
-                        "code": c.code,
-                        "maxInferred": req.max_inferred,
-                    }));
-                }
-                let e = match rejection_text(&e) {
-                    Some(text) => anyhow::anyhow!("{prefix}{text}"),
-                    None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
-                    None => e.into(),
-                };
-                return Err(e);
-            }
+        let current = || {
+            st2.access_epoch() == epoch
+                && principal.as_ref().is_none_or(|p| st2.access_current(p))
+                && !ds.offline.load(std::sync::atomic::Ordering::Acquire)
+                && ds.dataset.query_config_revision() == revision
+                && st2.opening_current(&ds)
         };
+        let before = ds.store.reasoning_writer_ns();
+        let outcome =
+            match sparkles::reasoning::run::run_guarded(&ds.dataset, &req, &ctl, &current) {
+                Ok(o) => o,
+                Err(sparkles::Error::Component(c))
+                    if c.code == sparkles::reasoning::run::SUPERSEDED =>
+                {
+                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
+                        .context("auto: superseded by a write"));
+                }
+                Err(sparkles::Error::Cancelled) => {
+                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
+                        .context("reasoning cancelled"));
+                }
+                Err(e) => {
+                    // the limit's code and value, for clients that read the task
+                    if let sparkles::Error::Component(c) = &e
+                        && c.code == sparkles::reasoning::run::INFERRED_LIMIT
+                    {
+                        h.set_detail(serde_json::json!({
+                            "code": c.code,
+                            "maxInferred": req.max_inferred,
+                        }));
+                    }
+                    let e = match rejection_text(&e) {
+                        Some(text) => anyhow::anyhow!("{prefix}{text}"),
+                        None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
+                        None => e.into(),
+                    };
+                    return Err(e);
+                }
+            };
         st2.save_registry()?;
         let report = &outcome.report;
         let mut detail =
             serde_json::to_value(sparkles::reasoning::run_info(report)).unwrap_or(J::Null);
+        detail["writerHoldNanos"] = ds.store.reasoning_writer_ns().saturating_sub(before).into();
         detail["inferred"] = report.inferred.into();
         detail["millis"] = report.millis.into();
         detail["iterations"] = report.iterations.into();
@@ -477,6 +523,8 @@ pub struct AutoReason {
     /// the server-wide setting; `None` runs only datasets that enable it themselves
     pub server: Option<AutoTiming>,
     pending: Mutex<HashMap<String, Pending>>,
+    #[cfg(feature = "reasoning")]
+    work: Work,
 }
 
 /// When automatic runs start.
@@ -520,7 +568,18 @@ pub fn auto_timing(st: &AppState, info: &ReasoningInfo) -> Option<AutoTiming> {
     })
 }
 
+#[cfg(feature = "reasoning")]
+#[derive(Default)]
+struct Work {
+    dirty: Mutex<std::collections::HashSet<String>>,
+    ready: tokio::sync::Notify,
+    scans: std::sync::atomic::AtomicU64,
+    checks: std::sync::atomic::AtomicU64,
+}
+
 struct Pending {
+    open_id: u64,
+    conflicts: u8,
     head: u64,
     /// when `head` last changed
     changed: Instant,
@@ -533,6 +592,23 @@ struct Pending {
 }
 
 impl AutoReason {
+    #[cfg(feature = "reasoning")]
+    pub fn wake(&self, name: &str) {
+        if self.work.dirty.lock().insert(name.to_owned()) {
+            self.work.ready.notify_one();
+        }
+    }
+
+    /// Full catalog passes and individual dataset freshness checks.
+    #[cfg(feature = "reasoning")]
+    pub fn work_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.work.scans.load(Relaxed),
+            self.work.checks.load(Relaxed),
+        )
+    }
+
     /// The server-wide setting of `--auto-reason`.
     pub fn new(debounce: Duration, max_delay: Option<Duration>) -> AutoReason {
         AutoReason {
@@ -541,6 +617,8 @@ impl AutoReason {
                 max_delay: max_delay.unwrap_or(debounce * 12),
             }),
             pending: Mutex::new(HashMap::new()),
+            #[cfg(feature = "reasoning")]
+            work: Work::default(),
         }
     }
 
@@ -549,13 +627,18 @@ impl AutoReason {
         AutoReason {
             server: None,
             pending: Mutex::new(HashMap::new()),
+            #[cfg(feature = "reasoning")]
+            work: Work::default(),
         }
     }
 
     /// Keep a renamed dataset's stale period, so its planned run is not put off.
     pub fn rename(&self, from: &str, to: &str) {
         let mut p = self.pending.lock();
-        if let Some(pending) = p.remove(from) {
+        #[cfg(feature = "reasoning")]
+        self.wake(to);
+        if let Some(mut pending) = p.remove(from) {
+            pending.open_id = 0;
             p.insert(to.to_string(), pending);
         }
     }
@@ -586,29 +669,55 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
     if st.read_only {
         return;
     }
-    let datasets: Vec<Arc<Dataset>> = st.datasets().values().cloned().collect();
-    let mut pending = auto.pending.lock();
-    pending.retain(|n, _| datasets.iter().any(|d| &d.name == n));
+    auto.work
+        .scans
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let datasets = st.datasets();
+    auto.pending.lock().retain(|n, _| datasets.contains_key(n));
+    refresh(st, auto, now, datasets.into_values());
+}
+
+#[cfg(feature = "reasoning")]
+fn refresh(
+    st: &Arc<AppState>,
+    auto: &AutoReason,
+    now: Instant,
+    datasets: impl Iterator<Item = Arc<Dataset>>,
+) {
     for ds in datasets {
+        auto.work
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let revision = ds.dataset.query_config_revision();
         let info = ds.read_reasoning().clone();
+        let mut pending = auto.pending.lock();
         let Some(timing) = info.as_ref().and_then(|i| auto_timing(st, i)) else {
             pending.remove(&ds.name);
             continue;
         };
-        let head = ds.store.head_commit().seq;
+        let head = ds.store.snapshot().commit;
         let stale = info.as_ref().map(|i| freshness(i, &ds.store, head).stale);
         // never guess: only runs for inferences known to be stale
         if stale != Some(Some(true)) {
             pending.remove(&ds.name);
             continue;
         }
+        if pending
+            .get(&ds.name)
+            .is_some_and(|p| p.open_id != 0 && p.open_id != ds.open_id)
+        {
+            pending.remove(&ds.name);
+        }
         let p = pending.entry(ds.name.clone()).or_insert(Pending {
+            open_id: ds.open_id,
+            conflicts: 0,
             head,
             changed: now,
             since: now,
             task: None,
             failed: None,
         });
+        p.open_id = ds.open_id;
         if p.head != head {
             p.head = head;
             p.changed = now;
@@ -624,9 +733,12 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
                 Some("running" | "queued") => continue,
                 Some("failed") => p.failed = Some(at),
                 // superseded by a write (or cancelled): the stale period goes on
-                Some("cancelled") => {}
+                Some("cancelled") => p.conflicts = p.conflicts.saturating_add(1),
                 // stale again after a run: a new stale period
-                _ => p.since = now,
+                _ => {
+                    p.since = now;
+                    p.conflicts = 0;
+                }
             }
             p.task = None;
         }
@@ -636,7 +748,8 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
         let quiet = now.duration_since(p.changed) >= timing.debounce;
         // a run forced by the maximum delay is not superseded, or it would never finish
         // while writes go on
-        let forced = !quiet && now.duration_since(p.since) >= timing.max_delay;
+        let forced = p.conflicts >= 3
+            || ((!quiet || p.conflicts > 0) && now.duration_since(p.since) >= timing.max_delay);
         if !quiet && !forced {
             continue;
         }
@@ -676,7 +789,7 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
         let trigger = Trigger::Auto {
             superseded_by_writes: !forced,
         };
-        let task = start_reason_request(
+        let task = start_checked(
             st,
             ds.clone(),
             profile_request,
@@ -688,19 +801,96 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
             false,
             None,
             None,
+            revision,
+            None,
         );
         p.task = Some((task.id, head));
-        p.since = now;
     }
 }
 
-/// Run [`auto_reason_tick`] once per second in a background thread.
+/// Subscribe before inspecting each new opening so a racing commit either
+/// appears in that inspection or wakes the next one. Receivers keep no store
+/// handle alive. Reconcile the catalog periodically for restored datasets.
 #[cfg(feature = "reasoning")]
 pub fn spawn_auto_reason(st: Arc<AppState>) {
-    if let Err(e) =
-        crate::lifecycle::supervise(st, "auto-reason", |st| auto_reason_tick(st, Instant::now()))
+    if st.read_only || st.auto_reason.is_none() {
+        return;
+    }
+    let Some(permit) = st.workers.enter() else {
+        return;
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("auto-reason".into())
+        .spawn(move || {
+            let _permit = permit;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("auto-reason timer")
+                .block_on(auto_worker(st))
+        })
     {
         tracing::error!("cannot start auto-reason: {e}");
+    }
+}
+
+#[cfg(feature = "reasoning")]
+async fn auto_worker(st: Arc<AppState>) {
+    use std::collections::HashMap;
+    let auto = st
+        .auto_reason
+        .as_ref()
+        .expect("automatic reasoning enabled");
+    let mut watches: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
+    let mut reconcile = Instant::now();
+    let mut tick = reconcile;
+    while st.phase() != crate::obs::Phase::Draining {
+        let now = Instant::now();
+        let mut names = std::mem::take(&mut *auto.work.dirty.lock());
+        // A busy dataset must not make us inspect every other pending
+        // refresh on each write, or keep pushing back the timer.
+        if now >= tick {
+            names.extend(auto.pending.lock().keys().cloned());
+            tick = now + Duration::from_secs(1);
+        }
+        if now >= reconcile {
+            auto.work
+                .scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            names.extend(st.catalog.list().into_iter().map(|d| d.name));
+            names.extend(watches.keys().cloned());
+            reconcile = now + Duration::from_secs(60);
+        }
+        for name in names {
+            let Some(ds) = st.get(&name) else {
+                if let Some((_, task)) = watches.remove(&name) {
+                    task.abort();
+                }
+                auto.pending.lock().remove(&name);
+                continue;
+            };
+            if watches.get(&name).is_none_or(|(id, _)| *id != ds.open_id) {
+                let mut commits = ds.store.subscribe_commits();
+                let weak = Arc::downgrade(&st);
+                let key = name.clone();
+                let task = tokio::spawn(async move {
+                    while commits.changed().await.is_ok() {
+                        let Some(st) = weak.upgrade() else { break };
+                        if let Some(auto) = &st.auto_reason {
+                            auto.wake(&key);
+                        }
+                    }
+                });
+                if let Some((_, old)) = watches.insert(name, (ds.open_id, task)) {
+                    old.abort();
+                }
+            }
+            refresh(&st, auto, now, std::iter::once(ds));
+        }
+        let _ = tokio::time::timeout_at(tick.into(), auto.work.ready.notified()).await;
+    }
+    for (_, task) in watches.into_values() {
+        task.abort();
     }
 }
 
@@ -747,6 +937,8 @@ mod rename_tests {
         auto.pending.lock().insert(
             "wiki".into(),
             Pending {
+                open_id: 1,
+                conflicts: 0,
                 head: 3,
                 changed: since,
                 since,
@@ -758,5 +950,123 @@ mod rename_tests {
         let p = auto.pending.lock();
         assert!(!p.contains_key("wiki"));
         assert_eq!(p["docs"].since, since);
+    }
+}
+
+#[cfg(all(test, feature = "reasoning"))]
+mod refresh_tests {
+    use super::*;
+    use crate::state::DbType;
+
+    #[test]
+    fn a_dataset_swap_after_admission_prevents_publication_to_the_old_opening() {
+        use sparkles::task::{Control, Progress};
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.attach("wiki", DbType::Mem, None).unwrap();
+        ds.dataset.update("INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . <urn:a> a <urn:C> }").unwrap();
+        let before = ds.store.snapshot().commit;
+        let swapping = st.clone();
+        let ctl = Control {
+            progress: Progress::new(move |_, msg: &str| {
+                if msg == "loading triples" {
+                    drop(swapping.begin_swap("wiki"));
+                }
+            }),
+            ..Control::none()
+        };
+        let result =
+            sparkles::reasoning::run::run_guarded(&ds.dataset, &Default::default(), &ctl, &|| {
+                st.opening_current(&ds)
+            });
+        assert!(
+            matches!(result, Err(sparkles::Error::Component(c)) if c.code == sparkles::reasoning::run::SUPERSEDED)
+        );
+        assert_eq!(before, ds.store.snapshot().commit);
+        assert!(ds.dataset.reasoning().record().is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_wakes_one_dataset_and_a_restart_scans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+        st.auto_reason = Some(AutoReason::new(Duration::ZERO, None));
+        let st = Arc::new(st);
+        let auto = st.auto_reason.as_ref().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            let ds = st.attach(name, DbType::Mem, None).unwrap();
+            ds.dataset.update("INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }").unwrap();
+            ds.dataset.reasoning().run(&Default::default()).unwrap();
+        }
+        let worker = tokio::spawn(auto_worker(st.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while auto.work_counts().1 < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let baseline = auto.work_counts();
+        assert_eq!(baseline.0, 1);
+        let ds = st.get("a").unwrap();
+        ds.dataset
+            .update("INSERT DATA { <urn:a> a <urn:C> }")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while st.tasks.lock().iter().all(|t| t.state != "done") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (scans, checked) = auto.work_counts();
+        assert_eq!(scans, baseline.0);
+        assert!((1..4).contains(&(checked - baseline.1)));
+        assert_eq!(st.tasks.lock().len(), 1);
+        assert!(
+            st.tasks.lock()[0].detail.as_ref().unwrap()["writerHoldNanos"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            ds.dataset
+                .reasoning()
+                .freshness_at(ds.store.snapshot().commit)
+                .unwrap()
+                .stale,
+            Some(false)
+        );
+        eprintln!(
+            "catalog scans {scans}, refreshed checks {}, writer hold {} ns",
+            checked - baseline.1,
+            st.tasks.lock()[0].detail.as_ref().unwrap()["writerHoldNanos"]
+        );
+        st.set_phase(crate::obs::Phase::Draining);
+        auto.wake("a");
+        worker.await.unwrap();
+        // The worker was absent for this commit. Startup reconciliation
+        // must find it without any help from a previous watch or wake.
+        ds.dataset
+            .update("INSERT DATA { <urn:b> a <urn:C> }")
+            .unwrap();
+        auto.work.dirty.lock().clear();
+        auto.pending.lock().clear();
+        st.set_phase(crate::obs::Phase::Ready);
+        let restarted = tokio::spawn(auto_worker(st.clone()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while st.tasks.lock().iter().filter(|t| t.state == "done").count() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(auto.work_counts().0, 2);
+        st.set_phase(crate::obs::Phase::Draining);
+        auto.wake("a");
+        restarted.await.unwrap();
     }
 }

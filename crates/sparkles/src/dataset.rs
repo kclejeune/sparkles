@@ -451,6 +451,28 @@ impl DatasetState {
         })
     }
 
+    /// Change only the schedule, serialized with journal publication. A
+    /// completed refresh or clear must not be overwritten by a stale copy.
+    #[cfg(feature = "reasoning")]
+    #[doc(hidden)]
+    pub fn set_reasoning_schedule(
+        &self,
+        auto: Option<crate::reasoning::AutoSetting>,
+    ) -> Result<bool> {
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let _journal = self.pending_imports.lock();
+            let Some(mut record) = self.read_reasoning().clone() else {
+                return Ok(false);
+            };
+            record.auto = auto;
+            self.write_reasoning(
+                RecordedReasoning::admit(Some(record), self.pool.as_ref())?,
+                Arc::new,
+            )?;
+            Ok(true)
+        })
+    }
+
     #[cfg(feature = "reasoning")]
     pub(crate) fn finish_reasoning_clear(&self, run: u64, cache_generation: u64) -> Result<()> {
         crate::sparql::pool::QueryPool::with_deferred_release_wakes(move || {
@@ -476,7 +498,7 @@ impl DatasetState {
         run: u64,
     ) -> Result<()> {
         crate::sparql::pool::QueryPool::with_deferred_release_wakes(move || {
-            let record = RecordedReasoning {
+            let mut record = RecordedReasoning {
                 value: Some(record),
                 _memory: memory,
                 _imports: Vec::new(),
@@ -494,6 +516,10 @@ impl DatasetState {
                     ),
                 )));
             }
+            // A schedule change can race the interval between RDF commit
+            // and publication of its metadata. Keep the latest setting.
+            record.value.as_mut().expect("prepared run").auto =
+                self.read_reasoning().as_ref().and_then(|r| r.auto.clone());
             let mut retired = Ok(());
             self.write_reasoning(record, |mut record| {
                 // The record is already durable. If the journal rewrite fails,

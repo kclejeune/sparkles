@@ -3818,6 +3818,7 @@ pub struct Store {
     merge_gate: parking_lot::RwLock<Option<Arc<dyn crate::guard::MergeGate>>>,
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
+    reasoning_writer_ns: AtomicU64,
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
     /// the storage quota and the measured size of the directory (a branch store shares
@@ -4507,6 +4508,7 @@ impl Store {
             guard_required: AtomicBool::new(false),
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
+            reasoning_writer_ns: AtomicU64::new(0),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -5276,6 +5278,7 @@ impl Store {
             guard_required: AtomicBool::new(guard_required_by(root)),
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
+            reasoning_writer_ns: AtomicU64::new(0),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -8765,7 +8768,16 @@ impl Store {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(WriterGuard { guard, family }, kind, opts, idle_group)
+        self.begin(
+            WriterGuard {
+                guard,
+                family,
+                timing: None,
+            },
+            kind,
+            opts,
+            idle_group,
+        )
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -8889,7 +8901,11 @@ impl Store {
             self.apply_branch_writer_cleanup(&mut w);
             return Err(crate::branch::no_such_branch(&self.branch_name()));
         }
-        Ok(WriterGuard { guard: w, family })
+        Ok(WriterGuard {
+            guard: w,
+            family,
+            timing: None,
+        })
     }
 
     fn lock_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
@@ -9231,11 +9247,17 @@ impl Store {
 
     fn begin<'a>(
         &'a self,
-        guard: WriterGuard<'a>,
+        mut guard: WriterGuard<'a>,
         kind: CommitKind,
         opts: crate::guard::WriteOptions,
         idle_group: bool,
     ) -> WriteTxn<'a> {
+        if kind == CommitKind::Reason {
+            guard.timing = Some(ReasonWriterTime(
+                &self.reasoning_writer_ns,
+                std::time::Instant::now(),
+            ));
+        }
         let base = guard.staged.clone().unwrap_or_else(|| self.snapshot());
         let mark = base.generation.dvocab.mark();
         let start_bnode = guard.next_bnode;
@@ -11842,10 +11864,27 @@ impl Drop for WriterLockGuard<'_> {
     }
 }
 
+struct ReasonWriterTime<'a>(&'a AtomicU64, std::time::Instant);
+
+impl Drop for ReasonWriterTime<'_> {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.0.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+impl Store {
+    /// Cumulative time inside reasoning transactions, excluding writer admission.
+    pub fn reasoning_writer_ns(&self) -> u64 {
+        self.reasoning_writer_ns.load(Ordering::Relaxed)
+    }
+}
+
 /// Declaration order releases the writer mutex before the last permit, including
 /// on unwind. Pending publication clones this Arc rather than entering again.
 struct WriterGuard<'a> {
     guard: WriterLockGuard<'a>,
+    timing: Option<ReasonWriterTime<'a>>,
     family: Arc<family::FamilyPermit>,
 }
 

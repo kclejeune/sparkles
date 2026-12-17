@@ -111,7 +111,29 @@ pub const INFERRED_LIMIT: &str = "inferred-limit";
 /// Materialize the inferences of `req` into `ds`, then record the run: the data first,
 /// then the record, so a crash in between reads as stale.
 pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<ReasonOutcome> {
+    run_guarded(ds, req, ctl, &|| true)
+}
+
+/// The server repeats its opening, configuration and authority checks
+/// before fetching imports and under the writer immediately before commit.
+#[doc(hidden)]
+pub fn run_guarded(
+    ds: &Dataset,
+    req: &ReasonRequest,
+    ctl: &Control,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<ReasonOutcome> {
     ctl.check()?;
+    let conflict = || {
+        Error::Component(Box::new(ComponentError::new(
+            "reasoner",
+            SUPERSEDED,
+            "reasoning inputs or authority changed",
+        )))
+    };
+    if !current() {
+        return Err(conflict());
+    }
     let state = ds.state();
     let store: &Store = &state.store;
     let cancel = ctl.cancel.flag();
@@ -162,6 +184,7 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
         } else {
             (Fetched::default(), None, state.recorded_reasoning())
         };
+    let pinned = req.yield_to_writers.then(|| store.snapshot());
     ctl.progress.report(0.05, "loading triples");
     // the reasoner reports progress only once it holds the writer lock
     let locked = Arc::new(AtomicBool::new(false));
@@ -177,7 +200,7 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
         limit.saturating_sub(fetch_memory.as_ref().map_or(0, |memory| memory.bytes()))
     });
     let effective_req = req.effective_profile_request();
-    let opts = sparkles_reasoner::ReasonOptions {
+    let mut opts = sparkles_reasoner::ReasonOptions {
         progress: Some(progress),
         cancel: Some(cancel),
         inputs: req.inputs.clone(),
@@ -193,7 +216,52 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
         promotion_ceiling: req.promotion_ceiling.clone(),
         ..Default::default()
     };
+    // A yielding refresh can do the profile and ontology scans without
+    // blocking edits. Consume their results only on that same snapshot.
+    // The forced path resolves directly on its locked base.
+    if let Some(base) = &pinned {
+        if effective_req.is_auto() {
+            use sparkles_reasoner::router::{RouteIntent, RouteOptions, route_request_with_memory};
+            let inputs = sparkles_reasoner::inputs::resolve(base, &req.inputs);
+            let decision = route_request_with_memory(
+                base,
+                &inputs,
+                &inputs.ids(base),
+                &effective_req,
+                RouteIntent::Materialize,
+                &RouteOptions {
+                    promotion_ceiling: req.promotion_ceiling.clone(),
+                },
+                max_memory,
+                opts.memory_parent.clone(),
+                &|| Ok(ctl.check()?),
+            )
+            .map_err(from_anyhow)?;
+            let base = base.clone();
+            opts.resolve_profile = Some(Arc::new(move |snap, _| {
+                anyhow::ensure!(Arc::ptr_eq(snap, &base), "reasoning snapshot changed");
+                Ok(decision.clone())
+            }));
+        }
+        if let Some(inspect) = opts.inspect.take() {
+            let warnings = inspect(base).map_err(from_anyhow)?;
+            let base = base.clone();
+            opts.inspect = Some(Arc::new(move |snap| {
+                anyhow::ensure!(Arc::ptr_eq(snap, &base), "reasoning snapshot changed");
+                Ok(warnings.clone())
+            }));
+        }
+    }
+    let replaced = || {
+        pinned
+            .as_ref()
+            .is_some_and(|base| !Arc::ptr_eq(base, &store.snapshot()))
+    };
+    if !current() || replaced() {
+        return Err(conflict());
+    }
     let superseded = AtomicBool::new(false);
+    let mut changed = false;
     let done = AtomicBool::new(false);
     let mut prepared = None;
     let result = std::thread::scope(|s| {
@@ -234,6 +302,13 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
             inc,
             &opts,
             |resolved, warnings, work| {
+                // A yielding run may have waited behind a write after its
+                // imports and incremental base were selected. A forced run
+                // derives directly from the writer's own current base.
+                if !current() || replaced() {
+                    changed = true;
+                    anyhow::bail!("reasoning inputs or authority changed");
+                }
                 let mut journal = state.pending_imports.lock();
                 let current = state.recorded_reasoning();
                 let recorded = [&initial, &current].map(|owner| {
@@ -259,6 +334,7 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
     });
     let report = match result {
         Ok(r) => r,
+        Err(_) if changed || replaced() => return Err(conflict()),
         Err(_) if superseded.load(Ordering::Relaxed) => {
             return Err(Error::Component(Box::new(ComponentError::new(
                 "reasoner",
@@ -901,6 +977,57 @@ pub(crate) fn diagnose_snapshot_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_profile_scan_rejects_a_racing_edit_before_publication() {
+        let ds = Dataset::memory();
+        ds.update("INSERT DATA { <urn:a> a <urn:C> }").unwrap();
+        let req = ReasonRequest {
+            profile_request: Some(ProfileRequest::Auto),
+            yield_to_writers: true,
+            ..Default::default()
+        };
+        let first = AtomicBool::new(true);
+        let run = run_guarded(&ds, &req, &Control::none(), &|| {
+            if !first.swap(false, Ordering::Relaxed) {
+                ds.update("INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }").unwrap();
+            }
+            true
+        });
+        assert!(matches!(run, Err(Error::Component(c)) if c.code == SUPERSEDED));
+        assert!(ds.reasoning().record().is_none());
+        assert_eq!(ds.store().reasoning_writer_ns(), 0);
+        ds.reasoning().run(&req).unwrap();
+        assert_eq!(
+            ds.reasoning()
+                .freshness_at(ds.snapshot().commit)
+                .unwrap()
+                .stale,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn guarded_run_rejects_revocation_at_publication_and_keeps_previous_record() {
+        let ds = Dataset::memory();
+        ds.update(
+            "INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }",
+        )
+        .unwrap();
+        let previous = ds.reasoning().run(&Default::default()).unwrap().record;
+        ds.update("INSERT DATA { <urn:a> a <urn:C> }").unwrap();
+        let before = ds.snapshot().commit;
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let refused = run_guarded(&ds, &Default::default(), &Control::none(), &|| {
+            checks.fetch_add(1, Ordering::Relaxed) < 2
+        });
+        assert!(matches!(refused, Err(Error::Component(c)) if c.code == SUPERSEDED));
+        assert_eq!(ds.snapshot().commit, before);
+        assert_eq!(ds.reasoning().record().unwrap().commit, previous.commit);
+        assert!(ds.store().reasoning_writer_ns() > 0);
+        ds.reasoning().run(&Default::default()).unwrap();
+        assert!(ds.snapshot().commit > before);
+    }
 
     #[test]
     fn report_timeout_preserves_check_outcomes_and_parent_errors() {

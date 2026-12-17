@@ -6,6 +6,7 @@ use super::*;
 pub(super) async fn reason(
     State(st): St,
     Path(name): Path<String>,
+    Extension(principal): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
     AdminBody(body): AdminBody,
@@ -14,6 +15,7 @@ pub(super) async fn reason(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    let revision = ds.dataset.query_config_revision();
     let query = Params::from_query(&uri);
     let bad = |m: String| err(StatusCode::BAD_REQUEST, m);
     // the input graphs the request names, if any
@@ -197,7 +199,7 @@ pub(super) async fn reason(
             .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string()))?;
     }
     task_start_check(&st, None, &name)?;
-    let task = sparkles_runtime::reasoning::start_reason_request(
+    let task = sparkles_runtime::reasoning::start_checked(
         &st,
         ds,
         profile_request,
@@ -209,6 +211,8 @@ pub(super) async fn reason(
         refresh,
         threads,
         max_inferred,
+        revision,
+        Some(principal),
     );
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
 }
@@ -319,21 +323,25 @@ async fn set_auto(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(st, name)?;
-    let Some(mut info) = ds.read_reasoning().clone() else {
+    let st2 = st.clone();
+    let ds2 = ds.clone();
+    if !blocking(move || {
+        if !ds2.dataset.state().set_reasoning_schedule(auto)? {
+            return Ok(false);
+        }
+        st2.save_registry()?;
+        Ok(true)
+    })
+    .await?
+    {
         return Err(err(
             StatusCode::CONFLICT,
             "no recorded reasoning: materialize inferences first",
         ));
-    };
-    info.auto = auto;
-    let st2 = st.clone();
-    let ds2 = ds.clone();
-    blocking(move || {
-        ds2.set_reasoning(Some(info))?;
-        st2.save_registry()?;
-        Ok(())
-    })
-    .await?;
+    }
+    if let Some(auto) = &st.auto_reason {
+        auto.wake(name);
+    }
     Ok(Json(sparkles_runtime::reasoning::status_json(st, &ds)))
 }
 

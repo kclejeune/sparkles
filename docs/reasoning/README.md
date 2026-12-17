@@ -61,6 +61,15 @@ sparkles infer run --loc db --profile owl-rl --check
 
 Materialization stores only derived triples in `urn:x-sparkles:inferred`, runs in parallel under `--reason-threads`, and enforces derived-triple and memory limits (50 million derived triples by default). Subsequent commits update the closure incrementally when the rule program is monotonic and the commit delta stays within bounds, or refresh automatically under `--auto-reason` and `PUT /$/reason/{ds}/auto`. Non-monotonic rules, blank-node creation, derived RDF lists, multi-graph list edits, input-graph changes, or large deletions trigger a full recomputation.
 
+The automatic refresh worker listens for commits on each open dataset and
+reconciles the catalog at startup and every minute. It revisits pending runs
+until the debounce interval or maximum delay expires. A yielding run selects
+the automatic profile and checks explicit OWL RL inputs on a pinned snapshot.
+A changed snapshot invalidates that work. After three conflicts or sustained
+writes through the maximum delay, the worker selects inputs under the writer.
+Rule evaluation and graph replacement share the writer transaction. The task
+reports writer time in nanoseconds in `writerHoldNanos`.
+
 Status and `reasoning=auto` check every commit between materialization and the requested snapshot. A change to a watched named graph makes the materialization stale even if a later commit reverses it. Changes to unrelated graphs leave it fresh. If the store cannot verify the intervening history, it treats the materialization as stale.
 
 Materialization follows `owl:imports` through Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)). Dataset status at `GET /$/reason/{ds}` and the `Sparkles-Inferences` response header report freshness, and `GET /$/reason/{ds}/diagnostics` runs 19 inconsistency checks. See [reasoning architecture and optimizations](optimizations.md) for index structures, equality handling, and sampled rule-body planning.

@@ -1838,6 +1838,10 @@ impl AppState {
         // library dataset alive after that request finishes.
         if self.catalog.restoring_by(name).is_none() {
             routing.insert(name.to_string(), ds.clone());
+            #[cfg(feature = "reasoning")]
+            if let Some(auto) = &self.auto_reason {
+                auto.wake(name);
+            }
         }
         ds
     }
