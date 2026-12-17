@@ -380,13 +380,7 @@ struct StageEncoder {
 
 impl StageEncoder {
     fn intern_key(&mut self, key: &[u8]) -> Result<Id> {
-        if let Ok(i) = self.generation.vocab.find(key) {
-            return Ok(Id::vocab(i));
-        }
-        if let Some(i) = self.generation.dvocab.find(key) {
-            return Ok(Id::delta(i));
-        }
-        self.generation.intern_delta_key(key)
+        self.generation.intern_key(key)
     }
 
     fn intern(&mut self, t: &Term) -> Result<Id> {

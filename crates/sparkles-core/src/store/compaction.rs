@@ -802,10 +802,7 @@ impl CatchUp {
         let key = view
             .key(id)
             .ok_or_else(|| Error::Corrupt(format!("compaction: dangling id {id:?}")))?;
-        let n = match self.gen_.vocab.find(&key) {
-            Ok(i) => Id::vocab(i),
-            Err(_) => self.gen_.intern_delta_key(&key)?,
-        };
+        let n = self.gen_.intern_key(&key)?;
         self.ids.insert(id.0, n);
         Ok(n)
     }
@@ -2211,10 +2208,7 @@ fn relink_id(generation: &Generation, key: &[u8]) -> Result<Id> {
     {
         return Ok(id);
     }
-    if let Ok(id) = generation.vocab.find(key) {
-        return Ok(Id::vocab(id));
-    }
-    generation.intern_delta_key(key)
+    generation.intern_key(key)
 }
 
 /// Read a dataset's `compaction.json` (`None` without one).

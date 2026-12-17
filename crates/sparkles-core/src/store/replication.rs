@@ -910,10 +910,7 @@ fn intern_term_into_gen(gen_: &Generation, t: &Term) -> Result<Id> {
     if let Term::BlankNode(b) = t {
         return Ok(parse_bnode_label(b.as_str()).expect("checked above"));
     }
-    if let Ok(i) = gen_.vocab.find(&key) {
-        return Ok(Id::vocab(i));
-    }
-    gen_.intern_delta_key(&key)
+    gen_.intern_key(&key)
 }
 
 fn lookup_term_in_gen(gen_: &Generation, t: &Term) -> Result<Option<Id>> {
@@ -937,8 +934,8 @@ fn lookup_term_in_gen(gen_: &Generation, t: &Term) -> Result<Option<Id>> {
     if let Term::BlankNode(b) = t {
         return Ok(Some(parse_bnode_label(b.as_str()).expect("checked above")));
     }
-    if let Ok(i) = gen_.vocab.find(&key) {
-        return Ok(Some(Id::vocab(i)));
+    if let Some(id) = gen_.base_id_for_write(&key)? {
+        return Ok(Some(id));
     }
     Ok(gen_.dvocab.find(&key).map(Id::delta))
 }

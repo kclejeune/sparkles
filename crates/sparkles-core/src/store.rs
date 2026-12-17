@@ -558,8 +558,25 @@ impl Generation {
         }
     }
 
-    #[inline]
-    pub(crate) fn intern_delta_key(&self, key: &[u8]) -> Result<Id> {
+    /// A bad offset during a base probe must never authorize a second id
+    /// for the same term. Only an ordinary insertion point permits a delta write.
+    fn base_id_for_write(&self, key: &[u8]) -> Result<Option<Id>> {
+        Ok(self
+            .vocab
+            .find_exact_controlled(key, |_| Ok::<_, Error>(()))?
+            .ok()
+            .map(Id::vocab))
+    }
+
+    fn intern_key(&self, key: &[u8]) -> Result<Id> {
+        self.intern_key_with(key, || Ok(()))
+    }
+
+    fn intern_key_with(&self, key: &[u8], admit: impl FnOnce() -> Result<()>) -> Result<Id> {
+        if let Some(id) = self.base_id_for_write(key)? {
+            return Ok(id);
+        }
+        admit()?;
         let id = Id::delta(self.dvocab.insert(key)?);
         if key == crate::reifiers::RDF_REIFIES_KEY {
             self.rdf_reifies.store(id.0, Ordering::Release);
@@ -12455,17 +12472,17 @@ impl WriteTxn<'_> {
         if self.guard.poisoned {
             return Err(Error::Poisoned);
         }
-        if let Ok(i) = self.base.generation.vocab.find(key) {
-            return Ok(Id::vocab(i));
-        }
-        if self.store.private_memory.is_some() && self.lookup_key(key).is_none() {
-            self.store.admit_private_storage(
-                self.memory_size()
-                    .saturating_add(key.len() as u64 * 2)
-                    .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES),
-            )?;
-        }
-        self.base.generation.intern_delta_key(key)
+        let generation = &self.base.generation;
+        generation.intern_key_with(key, || {
+            if self.store.private_memory.is_some() && generation.dvocab.find(key).is_none() {
+                self.store.admit_private_storage(
+                    self.memory_size()
+                        .saturating_add(key.len() as u64 * 2)
+                        .saturating_add(simulation::APPEND_VOCAB_ENTRY_BYTES),
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Resolve a term against this writer's vocabulary without retaining a data view.
@@ -15627,6 +15644,56 @@ mod tests {
             assert_eq!(store.replace(ReplaceTarget::All, &[src]).unwrap(), n);
             assert_eq!(store.snapshot().len(), n);
         }
+    }
+
+    #[test]
+    fn corrupt_intermediate_vocab_probe_cannot_allocate_a_duplicate_delta_id() {
+        use crate::vocab::FC_BLOCK;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rows: String = (0..128 * FC_BLOCK)
+            .map(|i| format!("<urn:s{i:05}> <urn:p> <urn:o> .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                rows.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let id = (95 * FC_BLOCK) as u64;
+        let (key, path) = {
+            let snap = store.snapshot();
+            let key = snap.generation.vocab.get(id).unwrap();
+            assert_eq!(snap.lookup_key(&key), Some(Id::vocab(id)));
+            (
+                key,
+                dir.path().join(&snap.generation.name).join("vocab.off"),
+            )
+        };
+        drop(store);
+
+        // Block 95 itself is intact. Searching for it probes block 92,
+        // whose upper bound comes from the damaged offset of block 93.
+        let mut offsets = std::fs::read(&path).unwrap();
+        offsets[93 * 8..94 * 8].fill(0);
+        std::fs::write(path, offsets).unwrap();
+        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let mut w = reopened.write();
+        assert_eq!(w.base.generation.vocab.get(id).as_ref(), Some(&key));
+        let before = w.mutation_mark();
+        assert!(matches!(w.intern_key(&key), Err(Error::Corrupt(_))));
+        assert!(!w.mutated_since(before));
+        assert_eq!(w.base.generation.dvocab.find(&key), None);
+        assert!(!w.commit().unwrap().committed);
     }
 
     #[test]
