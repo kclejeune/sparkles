@@ -1991,6 +1991,9 @@ pub struct Store {
     pub by_ground: FxHashMap<Lit, Vec<u32>>,
     /// every clause by each literal of its head, for the clauses a new one subsumes
     by_lit: FxHashMap<Lit, Vec<u32>>,
+    /// All body occurrences in clause order, including clauses with a nonempty
+    /// head. A conditional contradiction can retire either kind of clause.
+    by_body: FxHashMap<Lit, Vec<u32>>,
     /// every clause by the last literal of its head, which is the most specific, for
     /// whether a new one is subsumed
     by_last: FxHashMap<Lit, Vec<Cand>>,
@@ -1999,7 +2002,7 @@ pub struct Store {
     retired: Vec<u64>,
     /// A stopped insertion can leave its unpublished ID at posting tails. Readers
     /// exclude it, and a later insertion removes those tails before reusing the ID.
-    staged_head: Option<(Clause, usize)>,
+    staged_postings: Option<(Clause, usize)>,
     /// the clauses with an empty head that [`Store::by_anchor`] does not hold: those with
     /// an empty body too, and every clause with an empty head that a store inserted while
     /// [`anchor_contradictions`] was off
@@ -2040,10 +2043,11 @@ impl Clone for Store {
             terms: self.terms.clone(),
             by_ground: self.by_ground.clone(),
             by_lit: self.by_lit.clone(),
+            by_body: self.by_body.clone(),
             by_last: self.by_last.clone(),
             hot: self.hot.clone(),
             retired: self.retired.clone(),
-            staged_head: self.staged_head.clone(),
+            staged_postings: self.staged_postings.clone(),
             empty: self.empty.clone(),
             by_anchor: self.by_anchor.clone(),
             owned_bytes: 0,
@@ -2109,11 +2113,12 @@ impl Store {
             + map_vec_bytes(&self.by_cert)
             + self.retired.capacity() * size_of::<u64>()
             + self
-                .staged_head
+                .staged_postings
                 .as_ref()
                 .map_or(0, |(c, _)| size_of_val(&*c.lits))
             + map_vec_bytes(&self.by_eq)
             + map_vec_bytes(&self.by_lit)
+            + map_vec_bytes(&self.by_body)
             + self.hot.as_deref().map_or(0, HotPosting::bytes)
             + map_vec_bytes(&self.by_last)
             + map_vec_bytes(&self.by_anchor)
@@ -2702,6 +2707,7 @@ impl Store {
     /// Peak allocation for publishing the clause indexes after choosing its anchor.
     fn add_index_growth_bound(
         &self,
+        body: &[Lit],
         head: &[Lit],
         anchor: Option<Lit>,
         read: &mut impl FnMut() -> Option<()>,
@@ -2724,6 +2730,23 @@ impl Store {
         }
         let new_vec =
             next_vec_cap(0, std::mem::size_of::<u32>())?.checked_mul(std::mem::size_of::<u32>())?;
+        let mut new_body_keys = 0usize;
+        for l in body {
+            read()?;
+            let extra = if let Some(ids) = self.by_body.get(l) {
+                vec_grow_bound(ids)?
+            } else {
+                new_body_keys = new_body_keys.checked_add(1)?;
+                new_vec
+            };
+            bound = bound.checked_add(extra)?;
+        }
+        bound = bound.checked_add(hash_table_grow_bound(
+            self.by_body.len(),
+            self.by_body.capacity(),
+            new_body_keys,
+            size_of::<(Lit, Vec<u32>)>(),
+        )?)?;
         let mut new_lit_keys = 0usize;
         let mut new_eq_keys = 0usize;
         for &l in head {
@@ -2779,7 +2802,7 @@ impl Store {
         } else {
             None
         };
-        let bound = self.add_index_growth_bound(head, anchor, &mut read);
+        let bound = self.add_index_growth_bound(body, head, anchor, &mut read);
         if bound.is_none() && !stopped {
             out.speculative_overflow();
         }
@@ -2790,6 +2813,7 @@ impl Store {
     fn add_growth_bound(&self, c: &Clause) -> Option<usize> {
         let anchor = self.anchor(c.body(), &mut || Some(()))?;
         size_of_val(&*c.lits).checked_add(self.add_index_growth_bound(
+            c.body(),
             c.head(),
             anchor,
             &mut || Some(()),
@@ -2864,6 +2888,9 @@ impl Store {
         for &l in c.head() {
             postings += self.stage_literal(l);
         }
+        for &l in c.body() {
+            postings += map_vec_push(&mut self.by_body, l, self.clauses.len() as u32);
+        }
         self.owned_bytes += postings;
         postings + self.insert(c, sig, fact, from_root, weight_heads, anchor)
     }
@@ -2881,8 +2908,8 @@ impl Store {
         delta
     }
 
-    fn discard_staged_head(&mut self, mut read: impl FnMut() -> bool) -> Option<usize> {
-        let Some((c, remaining)) = &mut self.staged_head else {
+    fn discard_staged_postings(&mut self, mut read: impl FnMut() -> bool) -> Option<usize> {
+        let Some((c, remaining)) = &mut self.staged_postings else {
             return Some(0);
         };
         let id = self.clauses.len() as u32;
@@ -2891,6 +2918,12 @@ impl Store {
                 return None;
             }
             *remaining -= 1;
+            if *remaining >= c.head().len() {
+                let l = c.body()[*remaining - c.head().len()];
+                let tail = self.by_body.get_mut(&l).unwrap().pop();
+                debug_assert_eq!(tail, Some(id));
+                continue;
+            }
             let l = c.head()[*remaining];
             let tail = self.by_lit.get_mut(&l).unwrap().pop();
             debug_assert_eq!(tail, Some(id));
@@ -2906,13 +2939,13 @@ impl Store {
             }
         }
         let bytes = size_of_val(&*c.lits);
-        self.staged_head = None;
+        self.staged_postings = None;
         self.owned_bytes -= bytes;
         Some(bytes)
     }
 
-    fn clear_staged_head<S: Sink>(&mut self, scan: &mut Scan, out: &mut S) -> bool {
-        let Some(bytes) = self.discard_staged_head(|| scan.read(1, out)) else {
+    fn clear_staged_postings<S: Sink>(&mut self, scan: &mut Scan, out: &mut S) -> bool {
+        let Some(bytes) = self.discard_staged_postings(|| scan.read(1, out)) else {
             return false;
         };
         if bytes > 0 {
@@ -2986,7 +3019,7 @@ impl Store {
     /// The answer is the exact retained bytes it added, or `None` when it was subsumed.
     #[cfg(test)]
     pub fn add(&mut self, c: Clause) -> Option<usize> {
-        self.discard_staged_head(|| true).unwrap();
+        self.discard_staged_postings(|| true).unwrap();
         let sig = c.sig();
         if self.subsumed(&c, sig) {
             return None;
@@ -3001,7 +3034,7 @@ impl Store {
     }
 
     fn add_scanned<S: Sink>(&mut self, c: Clause, out: &mut S, scan: &mut Scan) -> bool {
-        if !self.clear_staged_head(scan, out) {
+        if !self.clear_staged_postings(scan, out) {
             self.interrupted = true;
             return false;
         }
@@ -3070,14 +3103,25 @@ impl Store {
             postings += self.stage_literal(l);
             staged += 1;
         }
+        // Stage the body after the head so a single prefix length suffices
+        // to unwind either index on interruption, before this ID is reused.
+        if staged == c.head().len() {
+            for &l in c.body() {
+                if !scan.read(1, out) {
+                    break;
+                }
+                postings += map_vec_push(&mut self.by_body, l, self.clauses.len() as u32);
+                staged += 1;
+            }
+        }
         self.owned_bytes += postings;
-        if staged < c.head().len() || !plan.retire(self, scan, out) {
+        if staged < c.lits.len() || !plan.retire(self, scan, out) {
             let mut kept = postings;
             if staged > 0 {
                 let bytes = size_of_val(&*c.lits);
                 self.owned_bytes += bytes;
                 kept += bytes;
-                self.staged_head = Some((c, staged));
+                self.staged_postings = Some((c, staged));
             }
             out.commit_dl(bound, kept);
             return false;
@@ -3184,7 +3228,7 @@ impl Store {
         out: &mut S,
         scan: &mut Scan,
     ) -> (bool, bool) {
-        if !self.clear_staged_head(scan, out) {
+        if !self.clear_staged_postings(scan, out) {
             self.interrupted = true;
             return (false, false);
         }

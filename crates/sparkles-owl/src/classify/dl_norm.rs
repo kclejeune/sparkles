@@ -3817,8 +3817,33 @@ impl Norm<'_, '_> {
             }
             return Ok(ret);
         }
-        norm_mins.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
-        norm_mins.dedup();
+        // Validate all operands first. An exact bound has already contributed
+        // its upper alternative to the head, which must survive even if its
+        // minimum is implied. Only identical roles and qualifiers can merge.
+        if norm_mins.len() > 1 {
+            super::dl_rules::sort_polled_by(
+                &mut norm_mins,
+                |a, b| (a.1, a.2, std::cmp::Reverse(a.0)) < (b.1, b.2, std::cmp::Reverse(b.0)),
+                &mut |_| self.poll(),
+            )?;
+            let mut kept = 1;
+            for read in 1..norm_mins.len() {
+                self.poll()?;
+                let (_, r, b) = norm_mins[read];
+                let (_, prev_r, prev_b) = norm_mins[kept - 1];
+                if (r, b) != (prev_r, prev_b) {
+                    norm_mins[kept] = norm_mins[read];
+                    kept += 1;
+                }
+            }
+            norm_mins.truncate(kept);
+            // Preserve the previous choice of primary guard and witness order.
+            super::dl_rules::sort_polled_by(
+                &mut norm_mins,
+                |a, b| (std::cmp::Reverse(a.0), a.1, a.2) < (std::cmp::Reverse(b.0), b.1, b.2),
+                &mut |_| self.poll(),
+            )?;
+        }
         let base_guard = if body.is_empty() {
             None
         } else {
@@ -8721,6 +8746,35 @@ mod tests {
         assert!(ax.ranges.contains(&(s_role, ran_ex)));
         let forall_s_ran = it.node(Node::Forall(s_role, ran_ex));
         assert!(ax.subs.contains(&(TOP, forall_s_ran)));
+    }
+
+    #[test]
+    fn guarded_minima_keep_the_strongest_per_role_and_filler_after_validation() {
+        let (d, _, mut it) = run_order(
+            "SubClassOf(ObjectIntersectionOf(:A ObjectMinCardinality(2 :r :B)
+             ObjectMinCardinality(5 :r :B) ObjectMinCardinality(3 :s :B)
+             ObjectMinCardinality(4 :r :C)) :Goal)",
+            true,
+        );
+        let r = it.role(RoleName::Object(ObjectProperty::new("http://ex.org/r")));
+        let b = it.class(&Class::new("http://ex.org/B"));
+        assert_eq!(d.lazy.len(), 3);
+        assert_eq!(
+            d.lazy
+                .iter()
+                .filter(|t| t.2 == r && t.3 == b)
+                .map(|t| t.1)
+                .collect::<Vec<_>>(),
+            [4]
+        );
+        let (d, _, _) = run_order(
+            "SubClassOf(ObjectIntersectionOf(:A ObjectExactCardinality(2 :r :B)
+             ObjectMinCardinality(4 :r :B)) :Goal)",
+            true,
+        );
+        assert_eq!(d.lazy.len(), 1);
+        assert_eq!(d.lazy[0].1, 3);
+        assert_eq!(d.lazy[0].4.len(), 2, "the exact upper alternative survives");
     }
 
     #[test]
