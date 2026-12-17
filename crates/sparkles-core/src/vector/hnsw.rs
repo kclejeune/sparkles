@@ -356,6 +356,12 @@ fn with_visit_state<R>(n: usize, f: impl FnOnce(&mut VisitState<'_>) -> R) -> R 
         let mut v = v.borrow_mut();
         let (marks, stamp) = &mut *v;
         if marks.len() < n {
+            // Construction charges one arena. Discard an undersized one
+            // before allocating the replacement, with no geometric slack.
+            if marks.capacity() < n {
+                *marks = Vec::new();
+                marks.reserve_exact(n);
+            }
             marks.clear();
             marks.resize(n, 0);
             *stamp = 0;
@@ -379,6 +385,149 @@ pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bo
         let mut visit = |i: u32| st.mark_scored(i);
         f(&mut visit)
     })
+}
+
+/// A construction pass reserves one visited arena, the initial beam
+/// and link buffers per active worker. A larger frontier is admitted
+/// on demand, without truncating candidates or changing their order.
+pub(super) struct Workers {
+    slots: usize,
+    retained: crate::store::caches::Retained,
+    lease: Option<sparkles_budget::MemoryLease>,
+    refused: AtomicU64,
+}
+
+impl Workers {
+    fn unlimited() -> Self {
+        Self {
+            slots: usize::MAX,
+            retained: Default::default(),
+            lease: None,
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn reserve(
+        retained: &crate::store::caches::Retained,
+        nodes: usize,
+        ef: usize,
+        m: usize,
+        desired: usize,
+        extra: u64,
+    ) -> Result<Self, u64> {
+        let marks = (nodes as u64)
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or(u64::MAX)?;
+        // Two beams of candidates, best hits, entry points and selection.
+        let per = (ef.max(m) as u64)
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_mul(size_of::<Near>() as u64))
+            .and_then(|n| n.checked_add((m.max(32) as u64).checked_mul(64)?))
+            .and_then(|n| n.checked_add(marks))
+            .and_then(|n| n.checked_add(extra))
+            .ok_or(u64::MAX)?;
+        let mut slots = desired;
+        loop {
+            if let Some(bytes) = per.checked_mul(slots as u64)
+                && let Ok(lease) = retained.reserve(bytes)
+            {
+                return Ok(Self {
+                    slots: slots.max(1),
+                    retained: retained.clone(),
+                    lease,
+                    refused: AtomicU64::new(0),
+                });
+            }
+            if slots <= 1 {
+                return Err(per);
+            }
+            slots = slots.div_ceil(2);
+        }
+    }
+
+    /// Each admitted task owns its first item, then pulls from a common
+    /// queue. Splitting an indexed iterator by minimum length can leave
+    /// almost half the worker credit idle when Rayon bisects a range.
+    pub(super) fn try_for_each(
+        &self,
+        len: usize,
+        f: impl Fn(usize, usize) -> Option<()> + Sync,
+    ) -> Option<()> {
+        let slots = self.slots.min(rayon::current_num_threads()).min(len);
+        if slots <= 1 {
+            return (0..len).try_for_each(|i| f(0, i));
+        }
+        let next = AtomicUsize::new(slots);
+        let stopped = AtomicBool::new(false);
+        (0..slots).into_par_iter().try_for_each(|slot| {
+            let mut i = slot;
+            while i < len && !stopped.load(Mem::Relaxed) {
+                if f(slot, i).is_none() {
+                    stopped.store(true, Mem::Relaxed);
+                    return None;
+                }
+                i = next.fetch_add(1, Mem::Relaxed);
+            }
+            Some(())
+        })
+    }
+
+    /// Each row has a single writer. Per-row locks give dynamically
+    /// scheduled tasks safe mutable access without a shared output lock.
+    pub(super) fn try_update<T: Send>(
+        &self,
+        rows: impl ExactSizeIterator<Item = T>,
+        update: impl Fn(usize, &mut T) -> Option<()> + Sync,
+    ) -> Option<Vec<T>> {
+        let rows: Vec<_> = rows.map(Mutex::new).collect();
+        self.try_for_each(rows.len(), |_, i| update(i, &mut rows[i].lock()))?;
+        Some(rows.into_iter().map(Mutex::into_inner).collect())
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(0, |l| l.bytes())
+    }
+
+    pub(super) fn refused(&self) -> u64 {
+        self.refused.load(Mem::Relaxed)
+    }
+
+    pub(super) fn layer(
+        &self,
+        n: usize,
+        eps: &[Near],
+        ef: usize,
+        m: usize,
+        dist: &dyn Fn(u32) -> f32,
+        links: &dyn Fn(u32, &mut Vec<u32>),
+    ) -> Option<Vec<Near>> {
+        let mut growth = None;
+        let mut initial = None;
+        with_visited(n, |visit| {
+            search_layer_admitted(
+                eps,
+                ef,
+                dist,
+                &|_| {},
+                links,
+                &|_| Ok(true),
+                visit,
+                m * 2,
+                &|| Ok(()),
+                |bytes| {
+                    let more = bytes - *initial.get_or_insert(bytes);
+                    if more == 0 {
+                        return Ok(());
+                    }
+                    self.retained.resize(&mut growth, more).inspect_err(|_| {
+                        self.refused.fetch_max(more, Mem::Relaxed);
+                    })
+                },
+            )
+            .ok()
+        })
+    }
 }
 
 /// Algorithm 2: the `ef` nearest accepted nodes reachable from `eps` on one layer,
@@ -457,7 +606,10 @@ fn search_layer_admitted(
         for &n in &buf {
             prefetch(n);
         }
-        for &n in &buf {
+        for (i, &n) in buf.iter().enumerate() {
+            if i % 64 == 63 {
+                check()?;
+            }
             if !visit(n) {
                 continue;
             }
@@ -481,7 +633,15 @@ fn search_layer_admitted(
         }
     }
     let mut v = best.into_vec();
-    v.sort_unstable();
+    let mut steps = 0usize;
+    sparkles_budget::sort_checked(&mut v, || {
+        steps += 1;
+        if steps.is_multiple_of(1024) {
+            check()
+        } else {
+            Ok(())
+        }
+    })?;
     Ok(v)
 }
 
@@ -600,7 +760,10 @@ fn search_layer_filtered_admitted(
                 }
                 buf2.clear();
                 links(r, &mut buf2);
-                for &z in &buf2 {
+                for (i, &z) in buf2.iter().enumerate() {
+                    if i % 64 == 63 {
+                        check()?;
+                    }
                     if mask.get(z) && visit.mark_scored(z) {
                         prefetch(z);
                         to_score.push(z);
@@ -679,7 +842,15 @@ fn search_layer_filtered_admitted(
     }
 
     let mut v = best.into_vec();
-    v.sort_unstable();
+    let mut steps = 0usize;
+    sparkles_budget::sort_checked(&mut v, || {
+        steps += 1;
+        if steps.is_multiple_of(1024) {
+            check()
+        } else {
+            Ok(())
+        }
+    })?;
     Ok(v)
 }
 
@@ -704,7 +875,8 @@ pub(crate) fn select_near(space: &dyn Space, cands: &[Near], m: usize) -> Vec<Ne
         }
         if out.iter().all(|r| space.dist(c.1, r.1) > c.0) {
             out.push(*c);
-        } else {
+        } else if pruned.len() < m {
+            // At most m of the nearest pruned candidates can fill vacancies.
             pruned.push(*c);
         }
     }
@@ -740,7 +912,7 @@ pub fn search(
     }
     let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
     with_visited(n, |v| {
-        search_layer(&eps, ef.max(1), dist, &links, accept, v)
+        search_layer(&eps, ef.max(1).min(n), dist, &links, accept, v)
     })
     .into_iter()
     .map(|x| (x.0, x.1))
@@ -751,6 +923,23 @@ pub fn search(
 /// predicate mask, so spatially correlated predicates always start inside accepted regions.
 const FILTERED_SEEDS: usize = 8;
 
+/// Query-local landing point and filtered seeds. Layer zero must be
+/// revisited for a wider beam, but the greedy descent and seed distances
+/// are independent of ef. Never share these across snapshots or queries.
+#[derive(Default)]
+pub(super) struct Retry {
+    starts: Option<Vec<Near>>,
+}
+
+impl Retry {
+    pub(super) fn bytes(&self) -> u64 {
+        self.starts
+            .as_ref()
+            .map_or(0, |s| (s.capacity() * size_of::<Near>()) as u64)
+    }
+}
+
+#[cfg(test)]
 /// Search with a reservation for the visited marks, layer queues and hit transfer.
 /// When `mask` is `Some`, layer 0 uses ACORN-style 2-hop predicate-aware traversal seeded
 /// with both the upper-layer greedy landing point and strided accepted nodes.
@@ -767,6 +956,38 @@ pub(super) fn search_with_admit(
     check: &dyn Fn() -> crate::error::Result<()>,
     admit: &mut dyn FnMut(u64) -> crate::error::Result<()>,
 ) -> crate::error::Result<Vec<(f32, u32)>> {
+    search_retry(
+        g,
+        dist,
+        prefetch,
+        ef,
+        accept,
+        mask,
+        m,
+        links_cap,
+        check,
+        admit,
+        &mut Retry::default(),
+    )
+}
+
+/// Search with a reservation for the visited marks, layer queues and hit transfer.
+/// When `mask` is `Some`, layer 0 uses ACORN-style 2-hop predicate-aware traversal seeded
+/// with both the upper-layer greedy landing point and strided accepted nodes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_retry(
+    g: &dyn Layers,
+    dist: &dyn Fn(u32) -> f32,
+    prefetch: &dyn Fn(u32),
+    ef: usize,
+    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
+    mask: Option<&NodeMask>,
+    m: usize,
+    links_cap: usize,
+    check: &dyn Fn() -> crate::error::Result<()>,
+    admit: &mut dyn FnMut(u64) -> crate::error::Result<()>,
+    retry: &mut Retry,
+) -> crate::error::Result<Vec<(f32, u32)>> {
     let Some((ep, top)) = g.entry() else {
         return Ok(Vec::new());
     };
@@ -776,6 +997,7 @@ pub(super) fn search_with_admit(
         return Ok(Vec::new());
     }
     let n = g.len();
+    let ef = ef.min(n);
     let (mark_bytes, growth_bytes) = VISITED.with(|v| {
         let v = v.borrow();
         let cap = v.0.capacity();
@@ -795,55 +1017,36 @@ pub(super) fn search_with_admit(
     admit(
         mark_bytes
             .saturating_add(growth_bytes)
-            .saturating_add(near_bytes(1)),
+            .saturating_add(retry.bytes().max(near_bytes(1))),
     )?;
     // Perform any visited-arena growth immediately while `growth_bytes` is reserved, so
     // layer-0-only graphs never drop the old-buffer charge before resizing.
     ensure_visited(n);
-    let mut eps = vec![Near(dist(ep), ep)];
-    let all = |_: u32| Ok(true);
-    for l in (1..=top).rev() {
-        check()?;
-        let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
-        let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
-        eps = with_visited(n, |visit| {
-            search_layer_admitted(
-                &eps,
-                1,
-                dist,
-                prefetch,
-                &links,
-                &all,
-                visit,
-                links_cap,
-                check,
-                |b| admit(base.saturating_add(b)),
-            )
-        })?;
-    }
-    check()?;
-    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
-    eps = if let Some(mask) = mask {
-        if mask.count().saturating_mul(2) >= n {
-            // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
-            // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
-            let mask_accept = |x: u32| Ok(mask.get(x));
+    if retry.starts.is_none() {
+        let mut eps = vec![Near(dist(ep), ep)];
+        let all = |_: u32| Ok(true);
+        for l in (1..=top).rev() {
+            check()?;
+            let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
             let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
-            with_visited(n, |visit| {
+            eps = with_visited(n, |visit| {
                 search_layer_admitted(
                     &eps,
-                    ef.max(1).min(mask.count()),
+                    1,
                     dist,
                     prefetch,
                     &links,
-                    &mask_accept,
+                    &all,
                     visit,
                     links_cap,
                     check,
                     |b| admit(base.saturating_add(b)),
                 )
-            })?
-        } else {
+            })?;
+        }
+        if let Some(mask) = mask
+            && mask.count().saturating_mul(2) < n
+        {
             let seed_budget = 1 + FILTERED_SEEDS;
             admit(
                 mark_bytes
@@ -857,16 +1060,43 @@ pub(super) fn search_with_admit(
             for &s in &seeds {
                 prefetch(s);
             }
-            eps.reserve(seeds.len());
+            eps.reserve_exact(seeds.len());
             for s in seeds {
                 if !eps.iter().any(|e| e.1 == s) {
                     eps.push(Near(dist(s), s));
                 }
             }
-            let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+        }
+        retry.starts = Some(eps);
+    }
+    let eps = retry.starts.as_deref().expect("greedy descent complete");
+    check()?;
+    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
+    let found = if let Some(mask) = mask {
+        if mask.count().saturating_mul(2) >= n {
+            // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
+            // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
+            let mask_accept = |x: u32| Ok(mask.get(x));
+            let base = mark_bytes.saturating_add(retry.bytes());
+            with_visited(n, |visit| {
+                search_layer_admitted(
+                    eps,
+                    ef.max(1).min(mask.count()),
+                    dist,
+                    prefetch,
+                    &links,
+                    &mask_accept,
+                    visit,
+                    links_cap,
+                    check,
+                    |b| admit(base.saturating_add(b)),
+                )
+            })?
+        } else {
+            let base = mark_bytes.saturating_add(retry.bytes());
             with_visit_state(n, |visit| {
                 search_layer_filtered_admitted(
-                    &eps,
+                    eps,
                     ef.max(1),
                     dist,
                     prefetch,
@@ -881,10 +1111,10 @@ pub(super) fn search_with_admit(
             })?
         }
     } else {
-        let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+        let base = mark_bytes.saturating_add(retry.bytes());
         with_visited(n, |visit| {
             search_layer_admitted(
-                &eps,
+                eps,
                 ef.max(1),
                 dist,
                 prefetch,
@@ -899,10 +1129,11 @@ pub(super) fn search_with_admit(
     };
     admit(
         mark_bytes
-            .saturating_add(near_bytes(eps.capacity()))
-            .saturating_add((eps.len() as u64).saturating_mul(size_of::<(f32, u32)>() as u64)),
+            .saturating_add(retry.bytes())
+            .saturating_add(near_bytes(found.capacity()))
+            .saturating_add((found.len() as u64).saturating_mul(size_of::<(f32, u32)>() as u64)),
     )?;
-    Ok(eps.into_iter().map(|x| (x.0, x.1)).collect())
+    Ok(found.into_iter().map(|x| (x.0, x.1)).collect())
 }
 
 /// A graph being built: nodes with fixed levels whose links insertions add, in
@@ -1070,6 +1301,11 @@ impl<'a> Builder<'a> {
 
     /// Insert node `i` (Algorithm 1). The first node inserted becomes the entry point.
     pub fn insert(&self, i: u32) {
+        self.insert_with(i, &Workers::unlimited())
+            .expect("unlimited insert");
+    }
+
+    fn insert_with(&self, i: u32, workers: &Workers) -> Option<()> {
         let li = self.levels[i as usize] as usize;
         let Some((ep, top)) = self.entry() else {
             let first = (i as u64) << 8 | li as u64;
@@ -1078,28 +1314,25 @@ impl<'a> Builder<'a> {
                 .compare_exchange(NO_ENTRY, first, Mem::AcqRel, Mem::Acquire)
                 .is_ok()
             {
-                return;
+                return Some(());
             }
             // another node came first
-            return self.insert(i);
+            return self.insert_with(i, workers);
         };
         if ep == i {
-            return;
+            return Some(());
         }
         let n = self.levels.len();
         let space = self.space;
         let dist = |x: u32| space.dist(i, x);
-        let accept = |_: u32| true;
         let mut eps = vec![Near(dist(ep), ep)];
         for l in (li + 1..=top).rev() {
             let links = |x: u32, out: &mut Vec<u32>| self.read_ahead(l, x, out);
-            eps = with_visited(n, |v| search_layer(&eps, 1, &dist, &links, &accept, v));
+            eps = workers.layer(n, &eps, 1, self.p.m, &dist, &links)?;
         }
         for l in (0..=li.min(top)).rev() {
             let links = |x: u32, out: &mut Vec<u32>| self.read_ahead(l, x, out);
-            let mut w = with_visited(n, |v| {
-                search_layer(&eps, self.p.ef_construction, &dist, &links, &accept, v)
-            });
+            let mut w = workers.layer(n, &eps, self.p.ef_construction, self.p.m, &dist, &links)?;
             w.retain(|x| x.1 != i);
             let chosen = select_near(space, &w, self.p.cap(l));
             {
@@ -1116,6 +1349,7 @@ impl<'a> Builder<'a> {
         if li > top {
             self.raise_entry(i, li);
         }
+        Some(())
     }
 
     /// Add `i` (with its distance to `e`) to `e`'s links on layer `l`, shrinking them by
@@ -1140,29 +1374,33 @@ impl<'a> Builder<'a> {
     /// from a graph, and all of them in order with `Params::sequential` (`false`:
     /// cancelled).
     pub fn insert_all(&self, order: &[u32], ctl: &Ctl<'_>) -> bool {
+        self.insert_all_with(order, ctl, &Workers::unlimited())
+    }
+
+    pub(super) fn insert_all_with(&self, order: &[u32], ctl: &Ctl<'_>, workers: &Workers) -> bool {
         let done = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
         let one = |&i: &u32| {
-            if stop.load(Mem::Relaxed) {
-                return;
-            }
-            self.insert(i);
+            self.insert_with(i, workers)?;
             let d = done.fetch_add(1, Mem::Relaxed) + 1;
             if d.is_multiple_of(4096) {
                 (ctl.progress)(d);
-                if (ctl.cancel)() {
-                    stop.store(true, Mem::Relaxed);
-                }
             }
+            if d.is_multiple_of(64) && (ctl.cancel)() {
+                return None;
+            }
+            Some(())
         };
         let seq = if self.p.sequential {
             order.len()
         } else {
             order.len().min(512)
         };
-        order[..seq].iter().for_each(one);
-        order[seq..].par_iter().for_each(one);
-        !(stop.load(Mem::Relaxed) || (ctl.cancel)())
+        let (prefix, rest) = order.split_at(seq);
+        prefix.iter().try_for_each(one).is_some()
+            && workers
+                .try_for_each(rest.len(), |_, i| one(&rest[i]))
+                .is_some()
+            && !(ctl.cancel)()
     }
 
     /// The packed graph.
@@ -1201,10 +1439,19 @@ impl<'a> Builder<'a> {
 impl Graph {
     /// Build a graph over every node of `space` (`None`: cancelled).
     pub fn build(space: &dyn Space, p: &Params, ctl: &Ctl<'_>) -> Option<Graph> {
+        Self::build_with(space, p, ctl, &Workers::unlimited())
+    }
+
+    pub(super) fn build_with(
+        space: &dyn Space,
+        p: &Params,
+        ctl: &Ctl<'_>,
+        workers: &Workers,
+    ) -> Option<Graph> {
         let n = space.len();
         let b = Builder::new(space, p, Builder::levels_of(n, p));
         let order: Vec<u32> = (0..n as u32).collect();
-        b.insert_all(&order, ctl).then(|| b.freeze())
+        b.insert_all_with(&order, ctl, workers).then(|| b.freeze())
     }
 
     /// Check that the packed links are consistent (after mapping a file): every count
@@ -1310,6 +1557,62 @@ impl Layers for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_r2_all_admitted_tasks_take_work() {
+        let threads = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        let workers = Workers::reserve(&Default::default(), 341, 16, 4, 6, 0).unwrap();
+        for len in [13, 341] {
+            let counts = [const { AtomicUsize::new(0) }; 6];
+            let visits: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            threads.install(|| {
+                workers
+                    .try_for_each(len, |slot, i| {
+                        counts[slot].fetch_add(1, Mem::Relaxed);
+                        visits[i].fetch_add(1, Mem::Relaxed);
+                        Some(())
+                    })
+                    .unwrap();
+            });
+            assert!(visits.iter().all(|n| n.load(Mem::Relaxed) == 1));
+            assert!(
+                counts.iter().all(|n| n.load(Mem::Relaxed) > 0),
+                "{len} items: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn construction_frontier_growth_is_admitted_before_reallocation() {
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 2600).unwrap();
+        let retained = crate::store::caches::Retained::default();
+        retained.bind(&pool);
+        let workers = Workers::reserve(&retained, 64, 1, 4, 16, 0).unwrap();
+        assert_eq!(workers.slots, 1);
+        let held = pool
+            .retained_parent()
+            .reserve(2600 - workers.bytes())
+            .unwrap();
+        let dist = |x: u32| 8.0 - x as f32;
+        let links = |x: u32, out: &mut Vec<u32>| {
+            if x == 0 {
+                out.extend(1..=8)
+            }
+        };
+        let eps = [Near(8., 0)];
+        assert!(workers.layer(64, &eps, 1, 4, &dist, &links).is_none());
+        assert!(workers.refused() > 0);
+        drop(held);
+        drop(workers);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        let workers = Workers::reserve(&retained, 64, 1, 4, 1, 0).unwrap();
+        let got = workers.layer(64, &eps, 1, 4, &dist, &links).unwrap();
+        assert_eq!(got[0].1, 8);
+        assert_eq!(pool.domain_stats().retained_reserved, workers.bytes());
+    }
 
     struct Points(Vec<[f32; 4]>);
 
@@ -1760,5 +2063,57 @@ mod tests {
         });
         assert!(matches!(err, Err(crate::error::Error::Cancelled)));
         assert!(polls.load(Mem::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn retry_reuses_landing_and_filtered_seeds_but_widens_the_beam() {
+        let pts = Points(points(1024, 148));
+        let g = Graph::build(
+            &pts,
+            &Params {
+                m: 8,
+                ef_construction: 32,
+                seed: 13,
+                sequential: true,
+            },
+            &ctl(),
+        )
+        .unwrap();
+        let mut mask = NodeMask::new(1024);
+        for i in (0..1024).step_by(4) {
+            mask.set(i);
+        }
+        for filter in [None, Some(&mask)] {
+            let mut retry = Retry::default();
+            let calls = std::cell::Cell::new(0);
+            let dist = |x: u32| {
+                calls.set(calls.get() + 1);
+                l2(&[0.5; 4], &pts.0[x as usize])
+            };
+            let run = |ef, retry: &mut Retry| {
+                calls.set(0);
+                let result = search_retry(
+                    &g,
+                    &dist,
+                    &|_| {},
+                    ef,
+                    &|_| Ok(true),
+                    filter,
+                    8,
+                    64,
+                    &|| Ok(()),
+                    &mut |_| Ok(()),
+                    retry,
+                )
+                .unwrap();
+                (result, calls.get())
+            };
+            let _ = run(4, &mut retry);
+            let (wide, reused) = run(64, &mut retry);
+            let (cold, fresh) = run(64, &mut Retry::default());
+            assert_eq!(wide, cold);
+            assert!(reused < fresh);
+            assert!(retry.bytes() <= (FILTERED_SEEDS + 1) as u64 * size_of::<Near>() as u64);
+        }
     }
 }

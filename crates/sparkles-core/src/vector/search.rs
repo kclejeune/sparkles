@@ -412,16 +412,16 @@ fn search_with_admit_and_budget(
     }
     let base = match configured.as_ref().and_then(|(n, _)| gv.built(n)) {
         Some(b) if b.segment.dim == dim => Base::Index(b),
-        _ => Base::Implicit(gv.predicate(snap, q.pred, gen_budget)?),
+        _ => Base::Implicit(gv.predicate_checked(snap, q.pred, gen_budget, check)?),
     };
-    // Acquire the live-layer read lock once for configured indexes so `live_revision`,
+    // Pin the live topology under a short read lock so `live_revision`,
     // cache lookup, ANN planning, delta coverage, and HNSW traversal observe one
     // consistent live-layer snapshot.
-    let mut live_guard = match &base {
-        Base::Index(b) => Some(b.live.read()),
+    let mut live_pin = match &base {
+        Base::Index(b) => Some(b.live.read().clone()),
         Base::Implicit(_) => None,
     };
-    let live_revision = live_guard.as_deref().map_or(0, LiveState::revision);
+    let live_revision = live_pin.as_ref().map_or(0, LiveState::revision);
     // the snapshot's changes to this predicate
     let pi = Perm::Pso.index();
     let lo = [q.pred, 0, 0, 0];
@@ -455,7 +455,23 @@ fn search_with_admit_and_budget(
     // The snapshot's deletions of the predicate (unique keys, so `del_count` is the
     // number of deleted quads). An HNSW search that reads only the rows of the nodes it
     // visits probes them in the delta; every other path materializes them once.
-    let deleted = Tombstones::new(&snap.delta.del[pi], q.pred, del_count);
+    let mut deleted = Tombstones::new(&snap.delta.del[pi], q.pred, del_count);
+    // Exact subject probes and narrow graph scopes do not need a hash
+    // table containing every unrelated deletion of this predicate.
+    if del_count > 0 {
+        deleted.probe_only = q.subjects.is_some();
+        if !deleted.probe_only
+            && let Some(seg) = base.segment(dim)
+        {
+            let ctx = Ctx {
+                snap,
+                q,
+                qnorm,
+                deleted: &deleted,
+            };
+            deleted.probe_only = SparseGraphs::plan(&ctx, seg, check)?.is_some();
+        }
+    }
     let ann_ok = match &base {
         Base::Index(b) => ann_eligible(snap, b, q).ok(),
         Base::Implicit(_) => None,
@@ -476,7 +492,7 @@ fn search_with_admit_and_budget(
         deleted: &deleted,
     };
     // Frozen-node membership built by this search for a graph scope the build had not
-    // cached, kept in the build's cache once the live-layer lock is released.
+    // cached, kept in the build's cache once the live topology is released.
     let mut fill: Option<Arc<FrozenMembership>> = None;
     let keep_fill = |fill: &mut Option<Arc<FrozenMembership>>| {
         if let (Some(m), Base::Index(b)) = (fill.take(), &base) {
@@ -503,7 +519,7 @@ fn search_with_admit_and_budget(
     if let (Base::Index(b), Some(seg)) = (&base, seg) {
         match ann_eligible(snap, b, q) {
             Err(reason) => {
-                live_guard = None;
+                live_pin = None;
                 plan = Some(Err(reason));
             }
             Ok(h) => {
@@ -511,9 +527,7 @@ fn search_with_admit_and_budget(
                     &ctx,
                     b,
                     seg,
-                    live_guard
-                        .as_deref()
-                        .expect("live read lock held for index"),
+                    live_pin.as_ref().expect("live topology pinned for index"),
                     h,
                     deleted.bytes(),
                     check,
@@ -521,14 +535,14 @@ fn search_with_admit_and_budget(
                     &mut fill,
                 )?;
                 if planned.is_err() {
-                    live_guard = None;
+                    live_pin = None;
                     keep_fill(&mut fill);
                 }
                 plan = Some(planned);
             }
         }
     } else {
-        live_guard = None;
+        live_pin = None;
     }
     let mask_bytes = plan
         .as_ref()
@@ -539,7 +553,7 @@ fn search_with_admit_and_budget(
         snap,
         q,
         qnorm,
-        live_guard.as_deref(),
+        live_pin.as_ref(),
         &mut ins_dims,
         check,
         deleted.bytes().saturating_add(mask_bytes),
@@ -616,7 +630,7 @@ fn search_with_admit_and_budget(
                 info.ef = ann_plan.ef;
                 let mb = ann_plan.mask_bytes();
                 let ann_res = {
-                    let live = live_guard.as_deref().expect("read with the plan");
+                    let live = live_pin.as_ref().expect("read with the plan");
                     ctx.ann(
                         b,
                         live,
@@ -630,7 +644,7 @@ fn search_with_admit_and_budget(
                     )?
                 };
                 drop(ann_plan);
-                drop(live_guard);
+                drop(live_pin);
                 keep_fill(&mut fill);
                 match ann_res {
                     Some(h) => h,
@@ -667,7 +681,7 @@ fn search_with_admit_and_budget(
                 }
             }
             (_, Some(Err(reason))) => {
-                drop(live_guard);
+                drop(live_pin);
                 info.reason = reason;
                 deleted.materialize(overlay_bytes(&inserted, &ins_dims, 0), check, admit)?;
                 if let Some(subjects) = q.subjects {
@@ -682,7 +696,7 @@ fn search_with_admit_and_budget(
                 }
             }
             (_, _) => {
-                drop(live_guard);
+                drop(live_pin);
                 deleted.materialize(overlay_bytes(&inserted, &ins_dims, 0), check, admit)?;
                 if let Some(subjects) = q.subjects {
                     info.method = "candidates";
@@ -709,7 +723,7 @@ fn search_with_admit_and_budget(
     cand.extend(inserted);
     drop(deleted);
     drop(ins_dims);
-    let mut out = finish(q, cand, admit)?;
+    let mut out = finish(q, cand, check, admit)?;
     if out.len() < out.capacity() {
         admit((out.capacity().saturating_add(out.len())) as u64 * hit_size as u64)?;
         out.shrink_to_fit();
@@ -949,6 +963,98 @@ fn segment_has_accepted(
     Ok(false)
 }
 
+/// Skip whole GSPO prefixes to discover narrow scopes without reading every
+/// inserted row. A bounded discovery pass falls back to PSO on many graphs.
+/// Merge the selected ranges in PSO order so distinct and dedup runs stay intact.
+fn visit_inserted(
+    snap: &Snapshot,
+    q: &Search<'_>,
+    count: usize,
+    check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut([u64; 4]) -> Result<()>,
+) -> Result<()> {
+    let pso = &snap.delta.ins[Perm::Pso.index()];
+    let p = q.pred;
+    let mut inspected = 0usize;
+    let mut row = |key| {
+        if inspected.is_multiple_of(1024) {
+            check()?;
+        }
+        inspected += 1;
+        visit(key)
+    };
+    if let Some(subjects) = q.subjects
+        && subjects.len() <= count / 4
+    {
+        for (i, &sub) in subjects.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                check()?;
+            }
+            if i != 0 && subjects[i - 1] == sub {
+                continue;
+            }
+            for &key in pso.range([p, sub, 0, 0]..=[p, sub, u64::MAX, u64::MAX]) {
+                row(key)?;
+            }
+        }
+        return Ok(());
+    }
+    const RUNS: usize = 8;
+    let gs = &snap.delta.ins[Perm::Gspo.index()];
+    if count >= 64
+        && let Some(first) = gs.first()
+    {
+        let mut runs: [_; RUNS] = std::array::from_fn(|_| gs.range(..).peekable());
+        let mut used = 0;
+        let mut size = 0;
+        let mut graph = first[0];
+        for i in 0..count.div_ceil(16).min(1024) {
+            if i % 128 == 127 {
+                check()?;
+            }
+            if (q.graph)(graph) {
+                let lo = [graph, 0, 0, 0];
+                let hi = [graph, u64::MAX, u64::MAX, u64::MAX];
+                size += gs.count_between(&lo, &hi);
+                if used == RUNS || size > count / 2 {
+                    break;
+                }
+                runs[used] = gs.range(lo..=hi).peekable();
+                used += 1;
+            }
+            if let Some(next) = graph
+                .checked_add(1)
+                .and_then(|g| gs.range([g, 0, 0, 0]..).next())
+            {
+                graph = next[0];
+                continue;
+            }
+            check()?;
+            loop {
+                let Some((i, _)) = runs[..used]
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(i, run)| run.peek().map(|&&[g, s, p, o]| (i, [s, p, o, g])))
+                    .min_by_key(|&(_, key)| key)
+                else {
+                    return Ok(());
+                };
+                let &[g, s, pred, o] = runs[i].next().expect("peeked a row");
+                if pred == p {
+                    row([p, s, o, g])?;
+                } else if size.is_multiple_of(1024) {
+                    check()?;
+                }
+                size -= 1;
+            }
+        }
+    }
+    for &key in pso.range([p, 0, 0, 0]..=[p, u64::MAX, u64::MAX, u64::MAX]) {
+        row(key)?;
+    }
+    Ok(())
+}
+
 /// The snapshot's inserted rows of the predicate in scope, scored exactly into a bounded
 /// top-k heap, together with the number of rows in scope covered by `live` and the total
 /// pending rows scored. When `live` has caught up with a snapshot of the same delta, it
@@ -984,27 +1090,24 @@ fn inserted_rows_charged(
     let mut pending = 0u64;
     let mut prev_so: Option<(u64, u64)> = None;
     let mut run_best: Option<Hit> = None;
-    for (idx, k) in snap.delta.ins[pi].range(lo..=hi).enumerate() {
-        if idx.is_multiple_of(4096) {
-            check()?;
-        }
+    visit_inserted(snap, q, ins_count, check, |k| {
         if q.subjects.is_some_and(|s| s.binary_search(&k[1]).is_err()) {
-            continue;
+            return Ok(());
         }
         if !(q.graph)(k[3]) {
-            continue;
+            return Ok(());
         }
         if let Some(l) = live {
             if l.node_of(k[1], k[2]).is_some() {
                 covered += 1;
-                continue;
+                return Ok(());
             }
             if l.seen(k[1], k[2]) {
-                continue;
+                return Ok(());
             }
         }
         let Some(v) = gv.overlay_vector(snap, k[2]) else {
-            continue;
+            return Ok(());
         };
         if !ins_dims.contains(&v.len()) {
             let next = table_grown(ins_dims.capacity(), ins_dims.len(), 1);
@@ -1019,13 +1122,13 @@ fn inserted_rows_charged(
             ins_dims.insert(v.len());
         }
         if v.len() != q.query.len() {
-            continue;
+            return Ok(());
         }
         if let Some(sc) = score(q.metric, q.query, qnorm, &v, norm(&v)) {
             pending += 1;
             if q.dedup {
                 if prev_so == Some((k[1], k[2])) {
-                    continue;
+                    return Ok(());
                 }
                 prev_so = Some((k[1], k[2]));
             }
@@ -1064,7 +1167,8 @@ fn inserted_rows_charged(
                 })?;
             }
         }
-    }
+        Ok(())
+    })?;
     if let Some(r) = run_best {
         top.push_charged(r, &mut |b| {
             admit(
@@ -1081,27 +1185,57 @@ fn inserted_rows_charged(
 fn finish(
     q: &Search<'_>,
     mut cand: Vec<Hit>,
+    check: &dyn Fn() -> Result<()>,
     admit: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<Vec<Hit>> {
     // Equal sort keys have identical Hit fields.
-    cand.sort_unstable_by(|a, b| better(q.metric, a, b));
+    let mut steps = 0usize;
+    sparkles_budget::sort_checked_by(
+        &mut cand,
+        || -> Result<()> {
+            steps += 1;
+            if steps.is_multiple_of(1024) {
+                check()?;
+            }
+            Ok(())
+        },
+        |a, b| Ok(better(q.metric, a, b)),
+    )?;
     let seen = cand.len().min(q.k);
+    let candidate_bytes = hit_bytes(&cand);
+    let mut retain = |keep: &mut dyn FnMut(&Hit) -> bool| -> Result<()> {
+        let mut write = 0;
+        for read in 0..cand.len() {
+            if write == seen {
+                break;
+            }
+            if read % 1024 == 1023 {
+                check()?;
+            }
+            if keep(&cand[read]) {
+                cand[write] = cand[read];
+                write += 1;
+            }
+        }
+        cand.truncate(write);
+        Ok(())
+    };
     if q.distinct_subject {
         admit(
-            hit_bytes(&cand)
+            candidate_bytes
                 .saturating_add(table_bytes(table_capacity(seen), size_of::<u64>()) as u64),
         )?;
         let mut subjects = FxHashSet::default();
         subjects.reserve(seen);
-        cand.retain(|h| subjects.len() < seen && subjects.insert(h.s));
+        retain(&mut |h| subjects.insert(h.s))?;
     } else if q.dedup {
         admit(
-            hit_bytes(&cand)
+            candidate_bytes
                 .saturating_add(table_bytes(table_capacity(seen), size_of::<(u64, u64)>()) as u64),
         )?;
         let mut pairs = FxHashSet::default();
         pairs.reserve(seen);
-        cand.retain(|h| pairs.len() < seen && pairs.insert((h.s, h.o)));
+        retain(&mut |h| pairs.insert((h.s, h.o)))?;
     }
     cand.truncate(q.k);
     Ok(cand)
@@ -1151,6 +1285,48 @@ fn ann_eligible(
         return Err(Some("few rows"));
     }
     Ok(h)
+}
+
+/// Visit each visible live node once in PSO order. Seeking the current
+/// snapshot also skips nodes added after it and pairs since removed. Multiple
+/// graphs of one pair can be counted without another delta range lookup.
+fn visit_live(
+    ctx: &Ctx<'_>,
+    live: &LiveState,
+    check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut(u64, u32, u64) -> Result<()>,
+) -> Result<()> {
+    if live.nodes() == 0 {
+        return Ok(());
+    }
+    // Poll on entry even if the snapshot predates the entire live layer.
+    check()?;
+    let q = ctx.q;
+    let p = q.pred;
+    let n = ctx.snap.delta.ins[Perm::Pso.index()]
+        .count_between(&[p, 0, 0, 0], &[p, u64::MAX, u64::MAX, u64::MAX]);
+    let mut run: Option<(u64, u32, u64)> = None;
+    visit_inserted(ctx.snap, q, n, check, |[_, s, o, g]| {
+        if q.subjects.is_some_and(|ids| ids.binary_search(&s).is_err()) || !(q.graph)(g) {
+            return Ok(());
+        }
+        let Some(x) = live.node_of(s, o) else {
+            return Ok(());
+        };
+        if let Some((subject, node, rows)) = run {
+            if x == node {
+                run = Some((s, x, rows + u64::from(!q.dedup)));
+                return Ok(());
+            }
+            visit(subject, node, rows)?;
+        }
+        run = Some((s, x, 1));
+        Ok(())
+    })?;
+    if let Some((s, x, rows)) = run {
+        visit(s, x, rows)?;
+    }
+    Ok(())
 }
 
 /// Selectivity-aware HNSW planner: routes medium/high selectivity (`>= 1%` and above
@@ -1219,20 +1395,10 @@ fn plan_ann(
                 }
             }
             if matched <= precheck_limit && live.nodes() > 0 {
-                let base_id = live.base();
-                for j in 0..live.nodes() {
-                    if examined & 4095 == 4095 {
-                        check()?;
-                    }
-                    examined += 1;
-                    let (s, _) = live.key(base_id + j as u32);
-                    if subjects.binary_search(&s).is_ok() {
-                        matched += 1;
-                        if matched > precheck_limit {
-                            break;
-                        }
-                    }
-                }
+                visit_live(ctx, live, check, |_, _, _| {
+                    matched += 1;
+                    Ok(())
+                })?;
             }
             if matched == 0 {
                 return Ok(Err(Some("no candidate subjects")));
@@ -1283,59 +1449,27 @@ fn plan_ann(
                 accepted_subjects += 1;
             }
         }
-        let base_id = live.base();
-        let mut live_subjects: FxHashSet<u64> = FxHashSet::default();
-        for j in 0..live.nodes() {
-            if examined & 4095 == 4095 {
-                check()?;
-            }
-            examined += 1;
-            let x = base_id + j as u32;
-            let (s, _) = live.key(x);
-            if subjects.binary_search(&s).is_err() {
-                continue;
-            }
-            let rows_ok = ctx.count_live_accepted(live, x, q.dedup, &mut examined, check)?;
-            if rows_ok > 0 {
-                mask.set(x);
-                accepted_rows += rows_ok;
-                if q.distinct_subject {
-                    let frozen_has = {
-                        let p = gallop_node_subject(seg, &b.node_rows, 0, s);
-                        let mut found = false;
-                        let mut k = p;
-                        while k < g.nodes && seg.ids[b.node_rows[k] as usize][0] == s {
-                            if examined & 4095 == 4095 {
-                                check()?;
-                            }
-                            examined += 1;
-                            if mask.get(k as u32) {
-                                found = true;
-                                break;
-                            }
-                            k += 1;
-                        }
-                        found
-                    };
-                    if !frozen_has && !live_subjects.contains(&s) {
-                        let next = table_grown(live_subjects.capacity(), live_subjects.len(), 1);
-                        if next != live_subjects.capacity() {
-                            admit(
-                                base_bytes
-                                    .saturating_add(mask_bytes)
-                                    .saturating_add(table_bytes(
-                                        live_subjects.capacity(),
-                                        size_of::<u64>(),
-                                    ) as u64)
-                                    .saturating_add(table_bytes(next, size_of::<u64>()) as u64),
-                            )?;
-                        }
-                        live_subjects.insert(s);
-                        accepted_subjects += 1;
+        let mut previous = None;
+        visit_live(ctx, live, check, |s, x, rows| {
+            mask.set(x);
+            accepted_rows += rows;
+            if q.distinct_subject && previous != Some(s) {
+                previous = Some(s);
+                let mut k = gallop_node_subject(seg, &b.node_rows, 0, s);
+                while k < g.nodes && seg.ids[b.node_rows[k] as usize][0] == s {
+                    if examined & 4095 == 4095 {
+                        check()?;
                     }
+                    examined += 1;
+                    if mask.get(k as u32) {
+                        return Ok(());
+                    }
+                    k += 1;
                 }
+                accepted_subjects += 1;
             }
-        }
+            Ok(())
+        })?;
         let count = mask.count();
         if count == 0 {
             return Ok(Err(Some("no candidate subjects")));
@@ -1444,15 +1578,11 @@ fn plan_ann(
         }
     };
     let mask_bytes = mask_bytes.saturating_add(held_bytes);
-    let base_id = live.base();
-    for j in 0..live.nodes() {
-        let x = base_id + j as u32;
-        let rows_ok = ctx.count_live_accepted(live, x, q.dedup, &mut examined, check)?;
-        if rows_ok > 0 {
-            mask.set(x);
-            accepted_rows += rows_ok;
-        }
-    }
+    visit_live(ctx, live, check, |_, x, rows| {
+        mask.set(x);
+        accepted_rows += rows;
+        Ok(())
+    })?;
     let node_count = mask.count();
     if accepted_rows.saturating_add(inserted) as usize <= min_nodes {
         return Ok(Err(Some("few rows")));
@@ -1488,6 +1618,7 @@ struct Tombstones<'a> {
     /// the predicate's deleted quads (the delta's keys are unique)
     count: usize,
     set: OnceLock<FxHashSet<[u64; 3]>>,
+    probe_only: bool,
 }
 
 impl<'a> Tombstones<'a> {
@@ -1497,6 +1628,7 @@ impl<'a> Tombstones<'a> {
             pred,
             count,
             set: OnceLock::new(),
+            probe_only: false,
         }
     }
 
@@ -1527,8 +1659,7 @@ impl<'a> Tombstones<'a> {
     }
 
     /// Whether an HNSW search of `b` should probe rather than hash the deletions: it
-    /// reads far fewer rows than there are deletions. Subject-bound searches read every
-    /// row of their subjects and always hash.
+    /// reads far fewer rows than there are deletions.
     fn should_probe(&self, b: &Built, q: &Search<'_>, h: super::config::HnswConfig) -> bool {
         if self.count == 0 || q.subjects.is_some() {
             return false;
@@ -1549,7 +1680,7 @@ impl<'a> Tombstones<'a> {
         check: &dyn Fn() -> Result<()>,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<u64> {
-        if self.materialized() {
+        if self.probe_only || self.materialized() {
             return Ok(0);
         }
         let est = table_bytes(table_capacity(self.count), size_of::<[u64; 3]>()) as u64;
@@ -1678,20 +1809,33 @@ fn membership_mask(
             }
             let mut mask = NodeMask::new(frozen_nodes);
             let mut rows = 0u64;
-            for (xi, &r) in b.node_rows.iter().enumerate() {
-                let [s, o, _] = seg.ids[r as usize];
-                let mut i = r as usize;
-                let mut n = 0u64;
-                while i < seg.rows() && seg.ids[i][0] == s && seg.ids[i][1] == o {
-                    poll(examined)?;
-                    if (q.graph)(seg.ids[i][2]) {
-                        n += 1;
-                    }
-                    i += 1;
+            if let Some(plan) = SparseGraphs::plan(ctx, seg, check)? {
+                for &g in &plan.graphs[..plan.len] {
+                    ctx.graph_rows(seg, g, check, |i| {
+                        let [s, o, _] = seg.ids[i];
+                        if let Some(x) = frozen_node_of(seg, &b.node_rows, s, o) {
+                            mask.set(x);
+                            rows += 1;
+                        }
+                        Ok(())
+                    })?;
                 }
-                if n > 0 {
-                    mask.set(xi as u32);
-                    rows += n;
+            } else {
+                for (xi, &r) in b.node_rows.iter().enumerate() {
+                    let [s, o, _] = seg.ids[r as usize];
+                    let mut i = r as usize;
+                    let mut n = 0u64;
+                    while i < seg.rows() && seg.ids[i][0] == s && seg.ids[i][1] == o {
+                        poll(examined)?;
+                        if (q.graph)(seg.ids[i][2]) {
+                            n += 1;
+                        }
+                        i += 1;
+                    }
+                    if n > 0 {
+                        mask.set(xi as u32);
+                        rows += n;
+                    }
                 }
             }
             b.membership.note_build();
@@ -1763,7 +1907,83 @@ struct Ctx<'a> {
     deleted: &'a Tombstones<'a>,
 }
 
+/// The selected GSPO ranges fit on the stack. Count all predicates in
+/// these graphs before choosing the seek path, since unrelated predicates
+/// must also be read. Broad filters retain the contiguous PSO scan.
+#[derive(Default)]
+struct SparseGraphs {
+    graphs: [u64; 8],
+    len: usize,
+    rows: usize,
+}
+
+impl SparseGraphs {
+    fn plan(ctx: &Ctx<'_>, seg: &Segment, check: &dyn Fn() -> Result<()>) -> Result<Option<Self>> {
+        if seg.graphs.len() <= 1 {
+            return Ok(None);
+        }
+        let mut plan = Self::default();
+        for (i, &g) in seg.graphs.iter().enumerate() {
+            if i % 1024 == 1023 {
+                check()?;
+            }
+            if (ctx.q.graph)(g) {
+                if plan.len == plan.graphs.len() {
+                    return Ok(None);
+                }
+                plan.graphs[plan.len] = g;
+                plan.len += 1;
+            }
+        }
+        if plan.len == seg.graphs.len() {
+            return Ok(None);
+        }
+        for &g in &plan.graphs[..plan.len] {
+            let rows = ctx.snap.perm(Perm::Gspo).count(&ctx.snap.cache, &[g])?;
+            if rows > (seg.rows() / 8 - plan.rows) as u64 {
+                return Ok(None);
+            }
+            plan.rows += rows as usize;
+        }
+        Ok(Some(plan))
+    }
+}
+
 impl Ctx<'_> {
+    /// Visit packed rows in one graph, ordered by subject then object.
+    /// The caller decides whether to apply snapshot deletions or build a
+    /// reusable membership mask of the frozen generation.
+    fn graph_rows(
+        &self,
+        seg: &Segment,
+        g: u64,
+        check: &dyn Fn() -> Result<()>,
+        mut visit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut lo = 0;
+        self.snap
+            .perm(Perm::Gspo)
+            .for_each_range(&self.snap.cache, &[g], |block, start, end| {
+                check()?;
+                for j in start..end {
+                    if (j - start) % 1024 == 1023 {
+                        check()?;
+                    }
+                    let [_, s, p, o] = block.key(j);
+                    if p != self.q.pred {
+                        continue;
+                    }
+                    lo = gallop_segment_subject(&seg.ids, lo, s);
+                    let key = [s, o, g];
+                    lo += seg.ids[lo..].partition_point(|id| *id < key);
+                    if seg.ids.get(lo) == Some(&key) {
+                        visit(lo)?;
+                    }
+                }
+                Ok(())
+            })
+    }
+
     fn accepted(&self, seg: &Segment, i: usize) -> bool {
         (self.q.graph)(seg.ids[i][2]) && !self.deleted.contains(&seg.ids[i])
     }
@@ -1884,11 +2104,70 @@ impl Ctx<'_> {
         if q.k == 0 || seg.rows() == 0 {
             return Ok(Vec::new());
         }
-        let keep = q.k + 2;
         let n = seg.rows();
-        let chunk = 8192;
+        if let Some(plan) = SparseGraphs::plan(self, seg, check)? {
+            // A graph's kth distinct winner dominates any discarded row
+            // even after the same key appears in another graph. Keep at most
+            // k local winners and merge with the same total order as PSO.
+            let mut candidates = Vec::new();
+            check()?;
+            for &g in &plan.graphs[..plan.len] {
+                let held = hit_bytes(&candidates);
+                let mut top = BoundedTopK::new(q.metric, q.k.min(plan.rows));
+                let mut run: Option<Hit> = None;
+                let mut push =
+                    |hit| top.push_charged(hit, &mut |bytes| admit(held.saturating_add(bytes)));
+                self.graph_rows(seg, g, check, |i| {
+                    if self.deleted.contains(&seg.ids[i]) {
+                        return Ok(());
+                    }
+                    info.scored += 1;
+                    let Some(hit) = self.hit(seg, i) else {
+                        return Ok(());
+                    };
+                    if q.distinct_subject {
+                        if let Some(prev) = run {
+                            if prev.s != hit.s {
+                                push(prev)?;
+                            } else if !better(q.metric, &hit, &prev).is_lt() {
+                                return Ok(());
+                            }
+                        }
+                        run = Some(hit);
+                    } else {
+                        push(hit)?;
+                    }
+                    Ok(())
+                })?;
+                if let Some(hit) = run {
+                    push(hit)?;
+                }
+                let hits = top.into_hits();
+                if candidates.is_empty() {
+                    candidates = hits;
+                } else if !hits.is_empty() {
+                    let total = candidates
+                        .len()
+                        .checked_add(hits.len())
+                        .ok_or_else(|| Error::invalid("too many vector winners"))?;
+                    admit(
+                        held.saturating_add(hit_bytes(&hits))
+                            .saturating_add(BoundedTopK::bytes_for(total).unwrap_or(u64::MAX)),
+                    )?;
+                    candidates.reserve_exact(hits.len());
+                    candidates.extend(hits);
+                }
+            }
+            return Ok(candidates);
+        }
+        // Bound simultaneous partitions and their merge by worker count,
+        // independent of the number of rows in the segment.
+        let keep = q.k.saturating_add(2).min(n);
+        let chunk = n
+            .div_ceil(rayon::current_num_threads().clamp(2, 16))
+            .max(8192);
         let count = n.div_ceil(chunk);
-        let part_cap = (keep * 2).min(chunk);
+        let part_cap = keep.saturating_mul(2).min(chunk).min(n);
         let parts_bytes = (count as u64).saturating_mul(
             (size_of::<Result<(Vec<Hit>, u64)>>() as u64)
                 .saturating_add((part_cap as u64).saturating_mul(size_of::<Hit>() as u64)),
@@ -1906,7 +2185,7 @@ impl Ctx<'_> {
                 let mut scored = 0u64;
                 let push = |best: &mut Vec<Hit>, h: Hit| {
                     best.push(h);
-                    if best.len() >= keep * 2 {
+                    if best.len() >= keep.saturating_mul(2) {
                         best.select_nth_unstable_by(keep - 1, |a, b| better(q.metric, a, b));
                         best.truncate(keep);
                     }
@@ -2255,7 +2534,10 @@ impl Ctx<'_> {
         'merge: for p in parts {
             let (hits, n) = p?;
             scored_parallel += n;
-            for h in hits {
+            for (i, h) in hits.into_iter().enumerate() {
+                if i % 1024 == 1023 {
+                    check()?;
+                }
                 match merged.push_charged(h, &mut |b| admit(actual_parts_bytes.saturating_add(b))) {
                     Ok(()) => {}
                     Err(Error::BudgetExceeded(_)) => {
@@ -2376,6 +2658,7 @@ impl Ctx<'_> {
             plan.accepted_rows.saturating_add(covered)
         };
         let max_ef = super::config::MAX_EF.max(q.k.saturating_mul(8));
+        let mut retry = hnsw::Retry::default();
         let mut ef = plan.ef;
         loop {
             check()?;
@@ -2383,7 +2666,7 @@ impl Ctx<'_> {
                 Some(qt) => qt.search_ef(ef, q.k, max_ef, b.config.quantization.rerank_k()),
                 None => ef,
             };
-            let mut found = hnsw::search_with_admit(
+            let mut found = hnsw::search_retry(
                 &view,
                 &dist,
                 &prefetch,
@@ -2394,13 +2677,17 @@ impl Ctx<'_> {
                 (2 * g.m).max(64),
                 check,
                 &mut |bytes| admit(quant_q_bytes.saturating_add(bytes)),
+                &mut retry,
             )?;
             // Optional intermediate SQ8 rescoring stage for BQ: narrow the oversampled
             // Hamming candidate pool using fast SQ8 distances before exact f32 scoring.
             if let (Some(sq8), Some(sq8_q)) = (bq_sq8, bq_sq8_query.as_ref()) {
                 let keep = ef.max(q.k.saturating_mul(2));
                 if found.len() > keep {
-                    for (d, x) in &mut found {
+                    for (i, (d, x)) in found.iter_mut().enumerate() {
+                        if i % 256 == 0 {
+                            check()?;
+                        }
                         *d = if *x < base {
                             let sd = sq8.dist(*x, sq8_q);
                             if sd.is_finite() {
@@ -2414,13 +2701,16 @@ impl Ctx<'_> {
                             graph_dist(q.metric, q.query, self.qnorm, v, n)
                         };
                     }
-                    found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    sparkles_budget::sort_checked_by(&mut found, check, |a, b| {
+                        Ok(a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                    })?;
                     found.truncate(keep);
                 }
             }
             let found_bytes = (found.capacity() as u64)
                 .saturating_mul(size_of::<(f32, u32)>() as u64)
-                .saturating_add(quant_q_bytes);
+                .saturating_add(quant_q_bytes)
+                .saturating_add(retry.bytes());
             let mut stage_admit = |bytes: u64| admit(found_bytes.saturating_add(bytes));
 
             let mut matched_rows = 0u64;
@@ -2532,7 +2822,10 @@ impl Ctx<'_> {
                 )?;
                 let mut subjects = FxHashSet::default();
                 subjects.reserve(count);
-                for hit in &hits {
+                for (i, hit) in hits.iter().enumerate() {
+                    if i % 1024 == 1023 {
+                        check()?;
+                    }
                     subjects.insert(hit.s);
                     if subjects.len() == count {
                         break;
@@ -2551,7 +2844,10 @@ impl Ctx<'_> {
                 )?;
                 let mut pairs = FxHashSet::default();
                 pairs.reserve(count);
-                for hit in &hits {
+                for (i, hit) in hits.iter().enumerate() {
+                    if i % 1024 == 1023 {
+                        check()?;
+                    }
                     pairs.insert((hit.s, hit.o));
                     if pairs.len() == count {
                         break;
@@ -2565,7 +2861,7 @@ impl Ctx<'_> {
                 info.ef = ef;
                 return Ok(Some(hits));
             }
-            if ef >= max_ef {
+            if ef >= max_ef || ef >= g.nodes.saturating_add(live.nodes()) {
                 return Ok(None);
             }
             ef = (ef.saturating_mul(4)).min(max_ef);
@@ -4266,11 +4562,9 @@ mod tests {
             .unwrap();
         assert!(store2.wait_vector_catch_up(std::time::Duration::from_secs(30)));
 
-        // Calling `plan_ann` directly on `retained_snap` enters the graph-only mask
-        // builder and scans 200 frozen nodes (< 4,096) followed by 5,000 live nodes whose
-        // delta ranges are empty in `retained_snap`. If empty live ranges stopped
-        // advancing the counter, `plan_ann` would return `Ok` with 0 polls instead of
-        // cancelling inside the live-mask loop.
+        // The graph mask has only 200 frozen nodes. Poll when entering
+        // the live phase, even though the snapshot predates all 5,000
+        // live nodes and its delta seek finds no rows to visit.
         let built2 = retained_snap
             .generation
             .vectors
@@ -7061,5 +7355,324 @@ mod tests {
             recall >= 0.9,
             "recall@10 with probed deletions = {recall:.3}"
         );
+    }
+
+    #[test]
+    fn sparse_seeks_preserve_graph_and_subject_runs_across_updates() {
+        let store = Store::in_memory(StoreOptions::default());
+        let load = |prefix: &str, n: usize| {
+            let mut nq = String::new();
+            for i in 0..n {
+                let s = format!("urn:{prefix}:{i:05}");
+                let lit = if i % 2 == 0 { "[1,0]" } else { "[0,1]" };
+                nq.push_str(&member_quad(
+                    &s,
+                    lit,
+                    if i % 128 == 0 {
+                        "urn:g:rare"
+                    } else {
+                        "urn:g:other"
+                    },
+                ));
+                if i % 256 == 0 {
+                    nq.push_str(&member_quad(&s, lit, "urn:g:second"));
+                    nq.push_str(&member_quad(&s, "[1,1]", "urn:g:rare"));
+                }
+            }
+            store
+                .load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
+                .unwrap();
+        };
+        load("base", 4096);
+        store.compact().unwrap();
+        let old = store.snapshot();
+        load("delta", 4096);
+        let snap = store.snapshot();
+        let pred = snap.lookup_iri("urn:emb").unwrap().0;
+        let rare = snap.lookup_iri("urn:g:rare").unwrap().0;
+        let second = snap.lookup_iri("urn:g:second").unwrap().0;
+        let mut subjects = [
+            "urn:base:00000",
+            "urn:delta:00000",
+            "urn:delta:00000",
+            "urn:delta:00128",
+        ]
+        .map(|s| snap.lookup_iri(s).unwrap().0);
+        subjects.sort_unstable();
+        let count = snap.delta.ins[Perm::Pso.index()].len();
+        let graph_calls = AtomicUsize::new(0);
+        let only_rare = |g| {
+            graph_calls.fetch_add(1, Ordering::Relaxed);
+            g == rare
+        };
+        let both = |g| {
+            graph_calls.fetch_add(1, Ordering::Relaxed);
+            g == rare || g == second
+        };
+        for (graph, filter, expected) in [
+            (&only_rare as &(dyn Fn(u64) -> bool + Sync), None, 48),
+            (&both, None, 64),
+            (&both, Some(subjects.as_slice()), 4),
+        ] {
+            let mut q = member_search(pred, &[1., 0.], graph, false, false, true);
+            q.k = 256;
+            q.subjects = filter;
+            let mut selected = Vec::new();
+            visit_inserted(&snap, &q, count, &|| Ok(()), |k| {
+                selected.push(k);
+                Ok(())
+            })
+            .unwrap();
+            let oracle: Vec<_> = snap.delta.ins[Perm::Pso.index()]
+                .iter()
+                .copied()
+                .filter(|k| graph(k[3]) && filter.is_none_or(|ids| ids.contains(&k[1])))
+                .collect();
+            assert_eq!(selected, oracle);
+            assert_eq!(selected.len(), expected);
+            for distinct in [false, true] {
+                for dedup in [false, true] {
+                    q.dedup = dedup;
+                    q.distinct_subject = distinct;
+                    graph_calls.store(0, Ordering::Relaxed);
+                    let (hits, info) = search(&snap, &q, &|| Ok(())).unwrap();
+                    assert_eq!(info.inserted, expected as u64);
+                    assert!(graph_calls.load(Ordering::Relaxed) < 100);
+                    let mut full = member_search(pred, &[1., 0.], &|_| true, false, false, true);
+                    full.k = 10000;
+                    let (mut exhaustive, _) = search(&snap, &full, &|| Ok(())).unwrap();
+                    exhaustive
+                        .retain(|h| graph(h.g) && filter.is_none_or(|ids| ids.contains(&h.s)));
+                    let mut seen = FxHashSet::default();
+                    exhaustive.retain(|h| {
+                        !distinct && !dedup || seen.insert((h.s, if distinct { 0 } else { h.o }))
+                    });
+                    let key = |h: &Hit| (h.s, h.o, h.g, h.score.to_bits());
+                    assert!(hits.iter().map(key).eq(exhaustive.iter().map(key)));
+                    if !distinct && !dedup && filter.is_none() && expected == 48 {
+                        let (then, _) = search(&old, &q, &|| Ok(())).unwrap();
+                        assert_eq!((then.len(), hits.len()), (48, 96));
+                        let inspected = snap.perm(Perm::Gspo).count(&snap.cache, &[rare]).unwrap();
+                        assert_eq!(inspected, info.scored);
+                        eprintln!(
+                            "graph seek inspected {inspected} base + {} delta rows out of {} + {}",
+                            selected.len(),
+                            info.rows,
+                            count
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_and_full_recall_peak_and_pinned_publication() {
+        use crate::vector::{
+            Quantization,
+            index::{BuildCtl, Outcome, build_index},
+        };
+        use std::time::{Duration, Instant};
+        for dim in [32, 384, 768] {
+            let vectors = clustered_vecs(512, dim, 8, 191);
+            let (store, pred, _) = indexed_clustered_store(&vectors, Metric::Cosine, 12, 64);
+            store.pause_vector_catch_up(true);
+            let pool =
+                crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 128 << 20).unwrap();
+            store.bind_bulk_pool(&pool);
+            let sampled = std::sync::atomic::AtomicU64::new(0);
+            let sample = || {
+                sampled.fetch_max(pool.domain_stats().retained_reserved, Ordering::Relaxed);
+                false
+            };
+            let snap = store.snapshot();
+            let gv = &snap.generation.vectors;
+            let mut cfg = gv.built("emb").unwrap().config.clone();
+            let ctl = BuildCtl {
+                budget: budget(),
+                progress: &|_| {},
+                cancel: &sample,
+                files: None,
+                load: false,
+                write: false,
+                sequential: true,
+                carry: None,
+                carry_only: false,
+            };
+            let mut first_oracle = Vec::new();
+            for mode in [Quantization::F32, Quantization::Sq8] {
+                cfg.quantization = mode;
+                let baseline = pool.domain_stats().retained_reserved;
+                sampled.store(baseline, Ordering::Relaxed);
+                let Outcome::Ready(build) = build_index(&snap, "emb", &cfg, &ctl, &|_| {}).unwrap()
+                else {
+                    panic!("build refused")
+                };
+                sample();
+                let build_peak = sampled.load(Ordering::Relaxed) - baseline;
+                assert!(build_peak >= build.bytes());
+                gv.install(build.clone()).unwrap();
+                let mut recall = 0.;
+                let mut peak = 0;
+                for (i, (_, v)) in vectors.iter().take(16).enumerate() {
+                    let qv: Vec<_> = v.iter().map(|x| *x + 0.01).collect();
+                    let mut q = member_search(pred, &qv, &|_| true, false, false, true);
+                    let (oracle, _) = search(&snap, &q, &|| Ok(())).unwrap();
+                    let exact: Vec<_> = oracle
+                        .iter()
+                        .map(|h| (h.s, h.o, h.g, h.score.to_bits()))
+                        .collect();
+                    if mode == Quantization::F32 {
+                        first_oracle.push(exact);
+                    } else {
+                        assert_eq!(first_oracle[i], exact);
+                    }
+                    q.mode.exact = false;
+                    let (got, info) = search_with_admit(&snap, &q, &|| Ok(()), &mut |b| {
+                        peak = peak.max(b);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(info.method, "hnsw");
+                    recall += hit_recall(&got, &oracle);
+                    for hit in got {
+                        let row = build.segment.subject_rows(hit.s).start;
+                        assert_eq!(
+                            hit.score.to_bits(),
+                            score(
+                                q.metric,
+                                &qv,
+                                norm(&qv),
+                                build.segment.row(row),
+                                build.segment.norms[row]
+                            )
+                            .unwrap()
+                            .to_bits()
+                        );
+                    }
+                }
+                let recall = recall / 16.;
+                assert!(recall >= 0.90, "{dim} {mode:?} {recall}");
+                let bytes = build
+                    .graph
+                    .as_ref()
+                    .unwrap()
+                    .quant
+                    .as_ref()
+                    .map_or(512 * dim * 4, |t| t.bytes() as usize);
+                if mode == Quantization::Sq8 {
+                    assert!(bytes < 512 * dim * 4);
+                }
+                eprintln!(
+                    "dim={dim} mode={mode:?} recall@10={recall:.4} query_peak={peak} sampled_build_peak={build_peak} traversal_bytes={bytes} resident={}",
+                    build.bytes()
+                );
+            }
+            let add = |start: usize| {
+                let mut data = String::new();
+                for (i, (_, v)) in vectors.iter().enumerate().skip(start).take(16) {
+                    data.push_str(&member_quad(
+                        &format!("urn:new:{i}"),
+                        &crate::vector::canonical(v),
+                        "urn:g:0",
+                    ));
+                }
+                store
+                    .load(&[Source::from_bytes(
+                        data.into_bytes(),
+                        RdfFormat::NQuads,
+                        None,
+                    )])
+                    .unwrap();
+            };
+            let b = gv.built("emb").unwrap();
+            add(0);
+            let current = store.snapshot();
+            assert_eq!(crate::vector::live::catch_up(&current, &b, &|| false), 16);
+            let pin = b.live.read().clone();
+            let q = member_search(pred, &vectors[18].1, &|_| true, false, false, false);
+            let (before, _) = search(&current, &q, &|| Ok(())).unwrap();
+            gv.clear_result_cache();
+            std::thread::scope(|scope| {
+                let (entered, ready) = std::sync::mpsc::sync_channel(0);
+                let (resume, wait) = std::sync::mpsc::sync_channel(0);
+                let wait = std::sync::Mutex::new(wait);
+                let paused = std::sync::atomic::AtomicBool::new(false);
+                let (q, current) = (&q, &current);
+                let reader = scope.spawn(move || {
+                    search(current, q, &|| {
+                        if !paused.swap(true, Ordering::Relaxed) {
+                            entered.send(()).unwrap();
+                            wait.lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(30))
+                                .unwrap();
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                    .0
+                });
+                ready.recv_timeout(Duration::from_secs(10)).unwrap();
+                add(16);
+                let latest = store.snapshot();
+                let query = &vectors[18].1;
+                let exact = member_search(pred, query, &|_| true, false, false, true);
+                let (visible, _) = search(&latest, &exact, &|| Ok(())).unwrap();
+                let (mixed, info) = search(&latest, q, &|| Ok(())).unwrap();
+                assert_eq!(info.pending, 16);
+                let mixed_recall = hit_recall(&mixed, &visible);
+                let start = Instant::now();
+                let pending = crate::vector::live::overlay_split(&latest, &b);
+                assert_eq!(pending, (16, 16));
+                assert_eq!(crate::vector::live::catch_up(&latest, &b, &|| false), 16);
+                let lag = start.elapsed();
+                assert_eq!(crate::vector::live::overlay_split(&latest, &b), (32, 0));
+                assert_eq!((pin.nodes(), b.live.read().nodes()), (16, 32));
+                assert_eq!(gv.index_used_bytes(), b.bytes() + pin.bytes());
+                let (updated, info) = search(&latest, q, &|| Ok(())).unwrap();
+                assert_eq!(info.pending, 0);
+                let updated_recall = hit_recall(&updated, &visible);
+                assert!(
+                    mixed_recall >= 0.9 && updated_recall >= 0.9,
+                    "{mixed_recall} {updated_recall}"
+                );
+                sampled.store(0, Ordering::Relaxed);
+                let rebuild = Instant::now();
+                let Outcome::Ready(replacement) =
+                    build_index(&latest, "emb", &cfg, &ctl, &|_| {}).unwrap()
+                else {
+                    panic!("rebuild refused")
+                };
+                sample();
+                let rebuild_peak = sampled.load(Ordering::Relaxed);
+                let publish = Instant::now();
+                gv.install(replacement).unwrap();
+                let delay = publish.elapsed();
+                assert_ne!(b.build_id, gv.built("emb").unwrap().build_id);
+                let (after, _) = search(&latest, &exact, &|| Ok(())).unwrap();
+                let key = |h: &Hit| (h.s, h.o, h.g, h.score.to_bits());
+                assert!(visible.iter().map(key).eq(after.iter().map(key)));
+                eprintln!(
+                    "dim={dim} mixed_recall={mixed_recall} updated_recall={updated_recall} sampled_rebuild_peak={rebuild_peak} update_lag_us={} rebuild_us={} publication_us={} pinned_bytes={}",
+                    lag.as_micros(),
+                    publish.duration_since(rebuild).as_micros(),
+                    delay.as_micros(),
+                    pin.bytes()
+                );
+                resume.send(()).unwrap();
+                let got = reader.join().unwrap();
+                assert!(
+                    before
+                        .iter()
+                        .zip(&got)
+                        .all(|(a, b)| (a.s, a.o, a.g, a.score.to_bits())
+                            == (b.s, b.o, b.g, b.score.to_bits()))
+                );
+                assert_eq!(got.len(), before.len());
+            });
+            drop(pin);
+            assert_eq!(gv.index_used_bytes(), gv.built("emb").unwrap().bytes());
+        }
     }
 }

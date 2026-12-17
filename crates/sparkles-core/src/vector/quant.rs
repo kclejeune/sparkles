@@ -81,6 +81,11 @@ pub(crate) enum Sq8Query<'a> {
     Euclidean { raw: &'a [f32] },
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SQ8_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Sq8Table {
     /// Resident heap bytes an `Arc<Sq8Table>` for `nodes` vectors of dimension `dim`
     /// occupies, or `None` on overflow.
@@ -130,6 +135,8 @@ impl Sq8Table {
         let Some(total) = n.checked_mul(dim) else {
             return Sq8Build::Ineligible;
         };
+        #[cfg(test)]
+        SQ8_ALLOCATIONS.with(|n| n.set(n.get() + 1));
         let mut codes = vec![0u8; total];
         let mut params = vec![[0f64; 3]; n];
         let cancelled = AtomicBool::new(false);
@@ -833,6 +840,7 @@ impl F16Table {
 /// Outcome of building any [`QuantTable`] variant.
 pub(crate) enum QuantBuild {
     Ready(QuantTable),
+    OverBudget(crate::Error),
     None,
     Cancelled,
 }
@@ -885,6 +893,7 @@ impl QuantTable {
         used_bytes: u64,
         budget: u64,
         cancel: &(dyn Fn() -> bool + Sync),
+        admit: &dyn Fn(u64) -> crate::Result<()>,
     ) -> QuantBuild {
         if cancel() {
             return QuantBuild::Cancelled;
@@ -892,11 +901,17 @@ impl QuantTable {
         match mode {
             Quantization::F32 => QuantBuild::None,
             Quantization::Sq8 => {
+                if seg.dim < MIN_DIM || node_rows.is_empty() {
+                    return QuantBuild::None;
+                }
                 let Some(est) = Sq8Table::estimated_bytes(node_rows.len(), seg.dim) else {
                     return QuantBuild::None;
                 };
                 if used_bytes.saturating_add(est) > budget {
                     return QuantBuild::None;
+                }
+                if let Err(e) = admit(est) {
+                    return QuantBuild::OverBudget(e);
                 }
                 match Sq8Table::build(seg, node_rows, metric, cancel) {
                     Sq8Build::Ready(t) => QuantBuild::Ready(QuantTable::Sq8(t)),
@@ -910,6 +925,9 @@ impl QuantTable {
                 };
                 if used_bytes.saturating_add(est) > budget {
                     return QuantBuild::None;
+                }
+                if let Err(e) = admit(est) {
+                    return QuantBuild::OverBudget(e);
                 }
                 match F16Table::build(seg, node_rows, metric, cancel) {
                     F16Build::Ready(t) => QuantBuild::Ready(QuantTable::F16(t)),
@@ -926,18 +944,26 @@ impl QuantTable {
                 if used_bytes.checked_add(bq_peak).is_none_or(|t| t > budget) {
                     return QuantBuild::None;
                 }
+                if let Err(e) = admit(bq_peak) {
+                    return QuantBuild::OverBudget(e);
+                }
                 let mut table = match BqTable::build(seg, node_rows, metric, cancel) {
                     BqBuild::Ready(t) => t,
                     BqBuild::Ineligible => return QuantBuild::None,
                     BqBuild::Cancelled => return QuantBuild::Cancelled,
                 };
                 if sq8_rescore
+                    && seg.dim >= MIN_DIM
+                    && !node_rows.is_empty()
                     && let Some(sq8_est) = Sq8Table::estimated_bytes(node_rows.len(), seg.dim)
                     && used_bytes
                         .saturating_add(table.bytes())
                         .saturating_add(sq8_est)
                         <= budget
                 {
+                    if let Err(e) = admit(table.bytes().saturating_add(sq8_est)) {
+                        return QuantBuild::OverBudget(e);
+                    }
                     match Sq8Table::build(seg, node_rows, metric, cancel) {
                         Sq8Build::Ready(sq8) => table.set_sq8(Some(Arc::new(sq8))),
                         Sq8Build::Ineligible => {}
@@ -957,6 +983,9 @@ impl QuantTable {
                 };
                 if used_bytes.checked_add(peak).is_none_or(|t| t > budget) {
                     return QuantBuild::None;
+                }
+                if let Err(e) = admit(peak) {
+                    return QuantBuild::OverBudget(e);
                 }
                 match PqTable::build(seg, node_rows, metric, subspaces, bits, cancel) {
                     PqBuild::Ready(t) => QuantBuild::Ready(QuantTable::Pq(t)),
