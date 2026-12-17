@@ -211,6 +211,8 @@ pub struct Receipt {
     /// effect.
     pub commit_seq: Option<u64>,
     pub dataset_id: Option<String>,
+    /// Verified branch identity, when supplied for a load or patch.
+    pub branch_id: Option<uuid::Uuid>,
     /// Whether a commit was made: false for a write with no net effect and for a dry run.
     pub committed: Option<bool>,
     pub commit: Option<Commit>,

@@ -3,7 +3,7 @@
 
 use crate::body::RdfBody;
 use crate::client::{
-    CallOptions, Client, ClientBuilder, Req, ReqBody, Resp, call_options, read_bytes,
+    CallOptions, Client, ClientBuilder, Req, ReqBody, Resp, call_options, read_limited,
 };
 use crate::error::{Error, Result};
 use crate::results::{Quads, QueryResults, ResponseMeta, Solutions, Triples};
@@ -337,6 +337,13 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
+    /// Stage one-shot readers to disk before sending. The total byte limit
+    /// covers all such inputs. Only the normal write retry rules permit replay.
+    pub fn stage_for_replay(mut self, max_bytes: u64) -> Self {
+        self.call.replay_limit = Some(max_bytes);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -768,7 +775,8 @@ impl Endpoint {
             r.header("If-None-Match", t.clone());
         }
         if let Some(b) = body {
-            r.body(b.into());
+            // A Graph Store may support additional RDF media types.
+            r.body = b.into();
         }
         r.accept = Some("application/json, */*;q=0.5");
         r.call = opts.call.clone();
@@ -842,7 +850,7 @@ impl Endpoint {
     /// into the dataset. The syntax and compression come from the file name.
     pub async fn load(&self, path: impl AsRef<Path>) -> Result<Receipt> {
         let body = RdfBody::file(path)?;
-        if body.format.supports_datasets() {
+        if body.dataset {
             self.post_dataset(body, &WriteOptions::default()).await
         } else {
             self.post_graph(Graph::Default, body).await
@@ -907,7 +915,16 @@ pub(crate) fn message_header(m: &str) -> String {
 
 /// A successful load may already have committed. Reject ambiguous receipts
 /// after the send loop so a malformed reply never triggers a second write.
-pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
+async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Result<Receipt> {
+    checked_receipt(resp, target, preview, false).await
+}
+
+pub(crate) async fn checked_receipt(
+    resp: Resp,
+    target: &str,
+    preview: bool,
+    compact: bool,
+) -> Result<Receipt> {
     let headers = resp.response.headers().clone();
     let request_id = ResponseMeta::of(&resp.response).request_id;
     let unknown = |reason: &str| Error::UnknownReceipt {
@@ -916,7 +933,7 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
         request_id: request_id.clone(),
         source: None,
     };
-    let mut result = decode_receipt(resp)
+    let mut result = decode_receipt(resp, compact && !preview)
         .await
         .map_err(|error| Error::UnknownReceipt {
             target: target.to_owned(),
@@ -935,15 +952,18 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
     }
     let (dataset, branch) = target.split_once('@').unwrap_or((target, "main"));
     let body = &result.body;
-    let commit = result
-        .commit
-        .as_ref()
+    let seq = body["commit"]["seq"]
+        .as_u64()
         .ok_or_else(|| unknown("invalid commit"))?;
+    let legacy = compact && !preview && body.get("dataset").is_none() && result.committed.is_some();
+    if !legacy && result.commit.is_none() {
+        return Err(unknown("invalid commit"));
+    }
     let owner = body["datasetId"]
         .as_str()
         .filter(|s| uuid::Uuid::parse_str(s).is_ok())
         .ok_or_else(|| unknown("invalid dataset id"))?;
-    if !(body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
+    if !(legacy || body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
         || body.get("branch").is_some_and(|v| v != branch)
         || (preview
             && branch != "main"
@@ -951,7 +971,9 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
             && body.get("branch").is_none()
             && !headers.contains_key("sparkles-branch"))
         || body.get("dryRun").is_some_and(|v| v != preview)
-        || commit.reference != format!("commit:{}", commit.seq)
+        || body["commit"]
+            .get("ref")
+            .is_some_and(|v| v != &format!("commit:{seq}"))
         || ["count", "inputCount"]
             .iter()
             .any(|key| body.get(key).is_some_and(|v| !v.is_null() && !v.is_u64()))
@@ -959,10 +981,17 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
         return Err(unknown("inconsistent load receipt"));
     }
     let head = if preview {
-        preview_head(&result, commit, &headers)
-            .ok_or_else(|| unknown("inconsistent load preview"))?
+        preview_head(
+            &result,
+            result
+                .commit
+                .as_ref()
+                .ok_or_else(|| unknown("invalid preview commit"))?,
+            &headers,
+        )
+        .ok_or_else(|| unknown("inconsistent load preview"))?
     } else {
-        commit.seq
+        seq
     };
     for (key, expected) in [
         ("sparkles-commit", head.to_string()),
@@ -973,9 +1002,28 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
             return Err(unknown(key));
         }
     }
+    result.branch_id =
+        branch_identity(body, &headers).ok_or_else(|| unknown("inconsistent branch id"))?;
     result.commit_seq = Some(head);
     result.dataset_id = Some(owner.to_string());
     Ok(result)
+}
+
+fn branch_identity(
+    body: &serde_json::Value,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<Option<uuid::Uuid>> {
+    let mut branch_id = match body.get("branchId") {
+        Some(id) => Some(uuid::Uuid::parse_str(id.as_str()?).ok()?),
+        None => None,
+    };
+    for value in headers.get_all("sparkles-branch-id") {
+        let id = uuid::Uuid::parse_str(value.to_str().ok()?).ok()?;
+        if *branch_id.get_or_insert(id) != id {
+            return None;
+        }
+    }
+    Some(branch_id)
 }
 
 /// C15 names the unchanged head in the headers and the candidate commit
@@ -1013,16 +1061,6 @@ fn preview_head(
         graph["inserted"].as_u64()?;
         graph["deleted"].as_u64()?;
     }
-    let mut branch_id = match body.get("branchId") {
-        Some(id) => Some(uuid::Uuid::parse_str(id.as_str()?).ok()?),
-        None => None,
-    };
-    for value in headers.get_all("sparkles-branch-id") {
-        let id = uuid::Uuid::parse_str(value.to_str().ok()?).ok()?;
-        if *branch_id.get_or_insert(id) != id {
-            return None;
-        }
-    }
     Some(head)
 }
 
@@ -1030,7 +1068,7 @@ fn preview_head(
 pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
     let target = resp.response.url().path().to_owned();
     let request_id = ResponseMeta::of(&resp.response).request_id;
-    decode_receipt(resp)
+    decode_receipt(resp, false)
         .await
         .map_err(|source| Error::UnknownReceipt {
             target,
@@ -1040,7 +1078,7 @@ pub(crate) async fn receipt(resp: Resp) -> Result<Receipt> {
         })
 }
 
-async fn decode_receipt(resp: Resp) -> Result<Receipt> {
+async fn decode_receipt(resp: Resp, compact: bool) -> Result<Receipt> {
     let meta = ResponseMeta::of(&resp.response);
     let dry_run = resp
         .response
@@ -1051,7 +1089,7 @@ async fn decode_receipt(resp: Resp) -> Result<Receipt> {
         .content_type
         .as_deref()
         .is_some_and(|c| c.ends_with("json"));
-    let bytes = read_bytes(resp).await?;
+    let bytes = read_limited(resp, 16 << 20).await?;
     let body: serde_json::Value = if is_json && !bytes.iter().all(u8::is_ascii_whitespace) {
         let body: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| Error::parse("JSON", e))?;
@@ -1062,8 +1100,15 @@ async fn decode_receipt(resp: Resp) -> Result<Receipt> {
     } else {
         serde_json::Value::Null
     };
+    let legacy = compact
+        && body.get("dataset").is_none()
+        && body["committed"].is_boolean()
+        && body["commit"]
+            .as_object()
+            .is_some_and(|c| c.keys().all(|k| matches!(k.as_str(), "seq" | "ref")));
     let parsed: Option<ReceiptBody> =
-        if !dry_run && (body.get("committed").is_some() || body.get("commit").is_some()) {
+        if !legacy && !dry_run && (body.get("committed").is_some() || body.get("commit").is_some())
+        {
             Some(serde_json::from_slice(&bytes).map_err(|e| Error::parse("receipt", e))?)
         } else {
             None
@@ -1079,10 +1124,12 @@ async fn decode_receipt(resp: Resp) -> Result<Receipt> {
         request_id: meta.request_id,
         commit_seq: meta.commit,
         dataset_id: meta.dataset_id,
+        branch_id: None,
         committed: parsed
             .as_ref()
             .map(|p| p.committed)
-            .or(dry_run.then_some(false)),
+            .or(dry_run.then_some(false))
+            .or_else(|| body["committed"].as_bool()),
         commit: parsed.map(|p| p.commit).or(dry_commit),
         dry_run,
         body,

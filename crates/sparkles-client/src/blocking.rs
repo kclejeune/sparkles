@@ -326,6 +326,12 @@ impl Dataset {
         }
     }
 
+    pub fn load_with(&self, input: crate::Load, opts: &UploadOptions) -> Result<Receipt> {
+        self.wait(self.ds().load_with(input, opts))
+    }
+    pub fn supports_upload(&self) -> Result<bool> {
+        self.wait(self.ds().supports_upload())
+    }
     pub fn upload(&self, parts: Vec<UploadPart>, opts: &UploadOptions) -> Result<Receipt> {
         self.wait(self.ds().upload(parts, opts))
     }

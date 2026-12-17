@@ -170,6 +170,16 @@ op!(
     GSP_WRITE_HEADERS,
     &[]
 );
+op!(OPENAPI, "openapiJson", GET, "/$/openapi.json");
+op!(
+    PATCH,
+    "patchPost",
+    POST,
+    "/{ds}/patch",
+    &["timeout", "receipt", "dryRun"],
+    WRITE_HEADERS,
+    &["application/rdf-patch", "application/rdf-patch+thrift"]
+);
 op!(
     UPLOAD,
     "upload",
@@ -367,6 +377,8 @@ pub const ALL: &[&Op] = &[
     &GSP_POST,
     &GSP_DELETE,
     &UPLOAD,
+    &PATCH,
+    &OPENAPI,
     &RUN_STORED,
     &LIST_STORED,
     &GET_STORED,

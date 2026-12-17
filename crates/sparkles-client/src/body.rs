@@ -1,58 +1,20 @@
 //! Request bodies: RDF for the Graph Store Protocol, and the parts of an upload.
 
 use crate::error::{Error, Result};
+use crate::input::{self, Source};
 use bytes::Bytes;
 use oxrdf::{Quad, Triple};
 use oxrdfio::RdfFormat;
-use std::path::{Path, PathBuf};
-
-/// Where a body's bytes come from. Files are opened again for each attempt, so a file
-/// body can be retried.
-#[derive(Clone, Debug)]
-pub(crate) enum Source {
-    Bytes(Bytes),
-    File(PathBuf),
-}
-
-impl Source {
-    pub(crate) async fn into_body(self) -> Result<(reqwest::Body, u64)> {
-        match self {
-            Source::Bytes(b) => {
-                let len = b.len() as u64;
-                Ok((reqwest::Body::from(b), len))
-            }
-            Source::File(p) => {
-                let io = |source| Error::Io {
-                    path: p.display().to_string(),
-                    source,
-                };
-                // Opening a FIFO for reading can block indefinitely.
-                let regular = || Error::config(format!("{}: expected a regular file", p.display()));
-                if !tokio::fs::metadata(&p).await.map_err(io)?.is_file() {
-                    return Err(regular());
-                }
-                let f = tokio::fs::File::open(&p).await.map_err(io)?;
-                // Use the opened file for both the length and the stream. In
-                // particular, opening a directory can succeed on Unix.
-                let meta = f.metadata().await.map_err(io)?;
-                if !meta.is_file() {
-                    return Err(regular());
-                }
-                Ok((
-                    reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f)),
-                    meta.len(),
-                ))
-            }
-        }
-    }
-}
+use std::path::Path;
+use tokio::io::AsyncRead;
 
 /// An RDF document to send: its bytes or a file, its syntax, and a content coding when
 /// the bytes are compressed.
 #[derive(Clone, Debug)]
 pub struct RdfBody {
     pub(crate) source: Source,
-    pub(crate) format: RdfFormat,
+    pub(crate) media: &'static str,
+    pub(crate) dataset: bool,
     pub(crate) encoding: Option<&'static str>,
 }
 
@@ -82,7 +44,8 @@ impl RdfBody {
     pub fn bytes(data: impl Into<Bytes>, format: RdfFormat) -> RdfBody {
         RdfBody {
             source: Source::Bytes(data.into()),
-            format,
+            media: format.media_type(),
+            dataset: format.supports_datasets(),
             encoding: None,
         }
     }
@@ -100,7 +63,8 @@ impl RdfBody {
         })?;
         Ok(RdfBody {
             source: Source::File(path.to_path_buf()),
-            format,
+            media: format.media_type(),
+            dataset: format.supports_datasets(),
             encoding,
         })
     }
@@ -109,34 +73,127 @@ impl RdfBody {
     pub fn file_with_format(path: impl AsRef<Path>, format: RdfFormat) -> RdfBody {
         RdfBody {
             source: Source::File(path.as_ref().to_path_buf()),
-            format,
+            media: format.media_type(),
+            dataset: format.supports_datasets(),
             encoding: None,
         }
     }
 
-    /// Triples, written as N-Triples.
-    pub fn triples<'a>(triples: impl IntoIterator<Item = &'a Triple>) -> RdfBody {
-        let mut s = String::new();
-        for t in triples {
-            s.push_str(&t.to_string());
-            s.push_str(" .\n");
+    /// A file in an additional server-supported syntax such as TriX.
+    pub fn file_with_media_type(
+        path: impl AsRef<Path>,
+        media: &'static str,
+        dataset: bool,
+    ) -> Self {
+        Self {
+            source: Source::File(path.as_ref().to_owned()),
+            media,
+            dataset,
+            encoding: None,
         }
-        RdfBody::bytes(s, RdfFormat::NTriples)
     }
 
-    /// Quads, written as N-Quads.
-    pub fn quads<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> RdfBody {
-        let mut s = String::new();
-        for q in quads {
-            s.push_str(&q.to_string());
-            s.push_str(" .\n");
+    /// A one-shot byte stream. Clones share the same reader.
+    pub fn reader(reader: impl AsyncRead + Send + 'static, format: RdfFormat) -> Self {
+        Self::from_source(Source::reader(reader), format)
+    }
+
+    /// A one-shot stream in an additional server-supported syntax.
+    pub fn reader_with_media_type(
+        reader: impl AsyncRead + Send + 'static,
+        media: &'static str,
+        dataset: bool,
+    ) -> Self {
+        Self {
+            source: Source::reader(reader),
+            media,
+            dataset,
+            encoding: None,
         }
-        RdfBody::bytes(s, RdfFormat::NQuads)
+    }
+
+    /// The HTTP content coding of an already compressed document.
+    pub fn content_encoding(mut self, encoding: &'static str) -> Result<Self> {
+        if !matches!(encoding, "gzip" | "zstd" | "br") {
+            return Err(Error::config("expected gzip, zstd or br"));
+        }
+        self.encoding = Some(encoding);
+        Ok(self)
+    }
+
+    fn from_source(source: Source, format: RdfFormat) -> Self {
+        Self {
+            source,
+            media: format.media_type(),
+            dataset: format.supports_datasets(),
+            encoding: None,
+        }
+    }
+
+    /// Borrowed triples encoded now, spilling past 64 KiB to a temporary file.
+    /// Use a term stream for documents over 8 GiB.
+    pub fn triples<'a>(triples: impl IntoIterator<Item = &'a Triple>) -> Self {
+        Self::from_source(input::borrowed(triples), RdfFormat::NTriples)
+    }
+
+    /// Borrowed quads encoded now, spilling past 64 KiB to a temporary file.
+    /// Use a term stream for documents over 8 GiB.
+    pub fn quads<'a>(quads: impl IntoIterator<Item = &'a Quad>) -> Self {
+        Self::from_source(input::borrowed(quads), RdfFormat::NQuads)
+    }
+
+    /// A one-shot stream of triples, encoded on demand as N-Triples.
+    pub fn triple_stream(
+        stream: impl futures_util::Stream<Item = std::io::Result<Triple>> + Send + 'static,
+    ) -> Self {
+        Self::from_source(input::terms(stream), RdfFormat::NTriples)
+    }
+
+    /// A one-shot stream of quads, encoded on demand as N-Quads.
+    pub fn quad_stream(
+        stream: impl futures_util::Stream<Item = std::io::Result<Quad>> + Send + 'static,
+    ) -> Self {
+        Self::from_source(input::terms(stream), RdfFormat::NQuads)
     }
 
     /// The media type the body is sent as.
     pub fn media_type(&self) -> &'static str {
-        self.format.media_type()
+        self.media
+    }
+}
+
+/// The wire representation of one RDF Patch transaction.
+#[derive(Clone, Copy, Debug)]
+pub enum PatchFormat {
+    Text,
+    Binary,
+}
+
+/// One atomic patch. Each call produces one receipt.
+#[derive(Clone, Debug)]
+pub struct PatchBody {
+    pub(crate) source: Source,
+    pub(crate) format: PatchFormat,
+}
+
+impl PatchBody {
+    pub fn file(path: impl AsRef<Path>, format: PatchFormat) -> Self {
+        Self {
+            source: Source::File(path.as_ref().to_owned()),
+            format,
+        }
+    }
+    pub fn bytes(data: impl Into<Bytes>, format: PatchFormat) -> Self {
+        Self {
+            source: Source::Bytes(data.into()),
+            format,
+        }
+    }
+    pub fn reader(reader: impl AsyncRead + Send + 'static, format: PatchFormat) -> Self {
+        Self {
+            source: Source::reader(reader),
+            format,
+        }
     }
 }
 
@@ -144,6 +201,8 @@ impl RdfBody {
 /// The server reads the syntax from the file name.
 #[derive(Clone, Debug)]
 pub struct UploadPart {
+    media: Option<&'static str>,
+    pub(crate) location: Option<reqwest::Url>,
     pub(crate) field: String,
     pub(crate) file_name: String,
     pub(crate) source: Source,
@@ -158,6 +217,8 @@ impl UploadPart {
             .and_then(|n| n.to_str())
             .ok_or_else(|| Error::config(format!("{}: no file name", path.display())))?;
         Ok(UploadPart {
+            media: None,
+            location: None,
             field: "file".into(),
             file_name: name.to_string(),
             source: Source::File(path.to_path_buf()),
@@ -167,6 +228,8 @@ impl UploadPart {
     /// Bytes under a file name, such as `people.csv` or `data.ttl`.
     pub fn bytes(file_name: impl Into<String>, data: impl Into<Bytes>) -> UploadPart {
         UploadPart {
+            media: None,
+            location: None,
             field: "file".into(),
             file_name: file_name.into(),
             source: Source::Bytes(data.into()),
@@ -176,6 +239,8 @@ impl UploadPart {
     /// A CSVW metadata document that maps every table of the upload.
     pub fn csvw_mapping(json: impl Into<Bytes>) -> UploadPart {
         UploadPart {
+            media: None,
+            location: None,
             field: "mapping".into(),
             file_name: "mapping.json".into(),
             source: Source::Bytes(json.into()),
@@ -185,15 +250,56 @@ impl UploadPart {
     /// A SPARQL CONSTRUCT template that maps every table of the upload.
     pub fn template(construct: impl Into<String>) -> UploadPart {
         UploadPart {
+            media: None,
+            location: None,
             field: "template".into(),
             file_name: "template.rq".into(),
             source: Source::Bytes(Bytes::from(construct.into())),
         }
     }
 
+    /// An RDF document with a wire filename for decoding and a stable
+    /// original basename for relative IRIs, including converted tables.
+    pub fn document(file_name: impl Into<String>, original: &str, body: RdfBody) -> Result<Self> {
+        let mut location = reqwest::Url::parse("file:///").expect("file URL");
+        if original.is_empty() || matches!(original, "." | "..") || original.contains(['/', '\\']) {
+            return Err(Error::config("expected an original basename"));
+        }
+        location
+            .path_segments_mut()
+            .expect("file URL")
+            .push(original);
+        Ok(Self {
+            field: "file".into(),
+            file_name: file_name.into(),
+            source: body.source,
+            media: Some(body.media),
+            location: Some(location),
+        })
+    }
+
     pub(crate) async fn into_part(self) -> Result<reqwest::multipart::Part> {
         let (body, len) = self.source.into_body().await?;
-        let part = reqwest::multipart::Part::stream_with_length(body, len);
+        let mut part = match len {
+            Some(n) => reqwest::multipart::Part::stream_with_length(body, n),
+            None => reqwest::multipart::Part::stream(body),
+        };
+        if let Some(media) = self.media {
+            part = part
+                .mime_str(media)
+                .map_err(|_| Error::config("invalid RDF media type"))?;
+        }
+        if let Some(location) = self.location {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::CONTENT_LOCATION,
+                location
+                    .as_str()
+                    .parse()
+                    .map_err(|_| Error::config("invalid document location"))?,
+            );
+            part = part.headers(headers);
+        }
         Ok(part.file_name(self.file_name))
     }
 }

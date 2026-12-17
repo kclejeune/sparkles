@@ -31,6 +31,15 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # Streaming writes
+//!
+//! [`Dataset::load_with`] takes a [`Load`] and returns a checked [`Receipt`].
+//! [`RdfBody::reader`], [`RdfBody::triple_stream`], [`RdfBody::quad_stream`]
+//! and [`PatchBody::reader`] are single-use across clones. Any such input
+//! disables retries for the entire request. [`UploadOptions::stage_for_replay`]
+//! and [`WriteOptions::stage_for_replay`] opt into temporary storage with a
+//! shared byte limit before sending. The normal write retry rules still apply.
+//!
 //! # Retries
 //!
 //! The default client returns redirects as HTTP errors. For custom HTTP
@@ -62,6 +71,7 @@ mod dataset;
 mod endpoint;
 mod error;
 mod history;
+mod input;
 mod results;
 mod retry;
 mod routes;
@@ -74,9 +84,9 @@ pub mod blocking;
 /// Open objects use JSON maps and string enums remain extensible strings.
 pub use types::generated as admin_types;
 
-pub use body::{RdfBody, UploadPart};
+pub use body::{PatchBody, PatchFormat, RdfBody, UploadPart};
 pub use client::{CallOptions, Client, ClientBuilder, TokenSource};
-pub use dataset::{CommitsOptions, Dataset, UpdateBatch, UploadOptions};
+pub use dataset::{CommitsOptions, Dataset, Load, UpdateBatch, UploadOptions};
 pub use endpoint::{
     AggregateErrors, Endpoint, Execution, Explanation, InferenceMode, InferenceOverrides,
     InferenceProfile, QueryLimits, QueryMethod, QueryOptions, ReadOptions, UpdateOptions,

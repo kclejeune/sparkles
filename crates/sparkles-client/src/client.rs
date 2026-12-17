@@ -1,9 +1,10 @@
 //! `Client`: the HTTP client, authentication, retries, deadlines and cancellation that
 //! every call goes through.
 
-use crate::body::{RdfBody, Source, UploadPart};
+use crate::body::{RdfBody, UploadPart};
 use crate::credentials::{self, Credentials};
 use crate::error::{Error, Result, StatusCause, StatusError};
+use crate::input::Source;
 use crate::retry::{self, RetryPolicy};
 use crate::routes::Op;
 use bytes::Bytes;
@@ -52,6 +53,7 @@ pub struct CallOptions {
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) no_retry: bool,
+    pub(crate) replay_limit: Option<u64>,
 }
 
 /// Adds the [`CallOptions`] builder methods to an options type with a `call` field.
@@ -106,7 +108,7 @@ pub(crate) enum ReqBody {
 impl From<RdfBody> for ReqBody {
     fn from(b: RdfBody) -> ReqBody {
         ReqBody::Data {
-            content_type: b.format.media_type().to_string(),
+            content_type: b.media.to_string(),
             source: b.source,
             encoding: b.encoding,
         }
@@ -519,9 +521,13 @@ impl Client {
                 content_type,
                 encoding,
             } => {
+                let (body, len) = source.clone().into_body().await?;
                 let mut b = b
                     .header(reqwest::header::CONTENT_TYPE, content_type.as_str())
-                    .body(source.clone().into_body().await?.0);
+                    .body(body);
+                if let Some(len) = len {
+                    b = b.header(reqwest::header::CONTENT_LENGTH, len);
+                }
                 if let Some(e) = encoding {
                     b = b.header(reqwest::header::CONTENT_ENCODING, *e);
                 }
@@ -557,7 +563,7 @@ impl Client {
 
     /// Send a request, retrying as the policy and the response allow. Returns the
     /// response when its status is 2xx or 304.
-    pub(crate) async fn send(&self, r: Req) -> Result<Resp> {
+    pub(crate) async fn send(&self, mut r: Req) -> Result<Resp> {
         let deadline = r.call.deadline.or(self.inner.timeout);
         let cancel = r.call.cancel.clone();
         let start = Instant::now();
@@ -577,7 +583,7 @@ impl Client {
             ));
         }
         let fut = async {
-            let send = self.send_inner(&r, deadline, end);
+            let send = self.send_inner(&mut r, deadline, end);
             if let (Some(end), Some(limit)) = (end, deadline) {
                 if limit.is_zero() {
                     return Err(Error::Deadline(limit));
@@ -608,7 +614,7 @@ impl Client {
 
     async fn send_inner(
         &self,
-        r: &Req,
+        r: &mut Req,
         deadline: Option<Duration>,
         end: Option<Instant>,
     ) -> Result<reqwest::Response> {
@@ -616,6 +622,18 @@ impl Client {
             return Err(Error::config(
                 "a prebuilt HTTP client may follow write redirects. Use http_client_builder for writes",
             ));
+        }
+        // Stage once under the same deadline and cancellation as the send.
+        // A single one-shot part makes the whole multipart request one-shot.
+        let mut budget = r.call.replay_limit;
+        match &mut r.body {
+            ReqBody::Data { source, .. } => r.call.no_retry |= !source.prepare(&mut budget).await?,
+            ReqBody::Multipart(parts) => {
+                for part in parts {
+                    r.call.no_retry |= !part.source.prepare(&mut budget).await?;
+                }
+            }
+            _ => {}
         }
         let policy = &self.inner.retry;
         let max = if r.call.no_retry {
@@ -628,6 +646,13 @@ impl Client {
         let mut auth = self.auth_header(false).await?;
         loop {
             let req = self.build(r, auth.as_deref(), end).await?;
+            if r.call
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(Error::Cancelled);
+            }
             if let (Some(d), Some(end)) = (deadline, end)
                 && Instant::now() >= end
             {
@@ -747,20 +772,32 @@ pub(crate) async fn read_typed<T: serde::de::DeserializeOwned>(resp: Resp) -> Re
 
 /// The whole body, under the call's cancellation token.
 pub(crate) async fn read_bytes(resp: Resp) -> Result<Bytes> {
+    read_limited(resp, usize::MAX).await
+}
+
+pub(crate) async fn read_limited(resp: Resp, limit: usize) -> Result<Bytes> {
     let url = resp.response.url().to_string();
     let deadline = resp.deadline;
     let fut = async move {
-        let Some(idle) = resp.idle else {
+        if limit == usize::MAX && resp.idle.is_none() {
             return Ok::<_, Error>(resp.response.bytes().await);
-        };
+        }
         let mut response = resp.response;
         let mut bytes = bytes::BytesMut::new();
         loop {
-            match tokio::time::timeout(idle, response.chunk())
-                .await
-                .map_err(|_| Error::TransferIdle(idle))?
-            {
-                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            let chunk = match resp.idle {
+                Some(idle) => tokio::time::timeout(idle, response.chunk())
+                    .await
+                    .map_err(|_| Error::TransferIdle(idle))?,
+                None => response.chunk().await,
+            };
+            match chunk {
+                Ok(Some(chunk)) => {
+                    if chunk.len() > limit - bytes.len() {
+                        return Err(Error::parse("JSON", format!("reply exceeds {limit} bytes")));
+                    }
+                    bytes.extend_from_slice(&chunk)
+                }
                 Ok(None) => return Ok(Ok(bytes.freeze())),
                 Err(e) => return Ok(Err(e)),
             }

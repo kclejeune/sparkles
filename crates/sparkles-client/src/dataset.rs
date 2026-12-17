@@ -3,9 +3,9 @@
 //! report and backups.
 
 use crate::admin_types::{BackupList, DatasetStats, SchemaSummary, StoredQuery, StoredQueryList};
-use crate::body::UploadPart;
+use crate::body::{PatchBody, PatchFormat, RdfBody, UploadPart};
 use crate::client::{CallOptions, Client, ReqBody, call_options, read_json, read_typed};
-use crate::endpoint::{Endpoint, QueryOptions, UpdateOptions, WriteCommon, load_receipt};
+use crate::endpoint::{Endpoint, QueryOptions, UpdateOptions, WriteCommon, checked_receipt};
 use crate::error::{Error, Result};
 use crate::results::QueryResults;
 use crate::routes;
@@ -55,17 +55,42 @@ impl Client {
     }
 }
 
+/// One request and one transaction. A multipart upload never falls back
+/// to separate writes if the request fails.
+#[derive(Clone, Debug)]
+pub enum Load {
+    Rdf(RdfBody),
+    Multipart(Vec<UploadPart>),
+    Patch(PatchBody),
+}
+
 /// Options of an upload.
 #[derive(Clone, Debug, Default)]
 pub struct UploadOptions {
     graph: Option<String>,
     base: Option<String>,
     key: Option<String>,
+    compact: bool,
     write: WriteCommon,
     call: CallOptions,
 }
 
 impl UploadOptions {
+    /// Accept legacy load receipts that give only the dataset UUID,
+    /// committed flag and commit sequence. The full commit is then absent.
+    /// Patches and previews always require the complete receipt.
+    pub fn accept_compact_receipts(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// Stage one-shot readers to disk before sending. The total byte limit
+    /// covers all such inputs. Only the normal write retry rules permit replay.
+    pub fn stage_for_replay(mut self, max_bytes: u64) -> Self {
+        self.call.replay_limit = Some(max_bytes);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -258,17 +283,84 @@ impl Dataset {
 
     /// Upload RDF files and CSV or TSV tables in one commit (`POST /{ds}/upload`).
     pub async fn upload(&self, parts: Vec<UploadPart>, opts: &UploadOptions) -> Result<Receipt> {
-        let mut r = self.client.op_req(&routes::UPLOAD, &self.params())?;
+        self.load_with(Load::Multipart(parts), opts).await
+    }
+
+    /// Whether the server advertises an atomic multipart upload. A failed
+    /// discovery other than an absent endpoint is an error.
+    pub async fn supports_upload(&self) -> Result<bool> {
+        let r = self.client.op_req(&routes::OPENAPI, &[])?;
+        let resp = match self.client.send(r).await {
+            Err(e) if matches!(e.status(), Some(404 | 405)) => return Ok(false),
+            other => other?,
+        };
+        let bytes = crate::client::read_limited(resp, 16 << 20).await?;
+        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| Error::parse("OpenAPI", e))?;
+        if !doc["paths"].is_object() {
+            return Err(Error::parse("OpenAPI", "expected paths"));
+        }
+        Ok(doc["paths"][routes::UPLOAD.path]["post"]["requestBody"]["content"]["multipart/form-data"].is_object())
+    }
+
+    /// Load a typed input, selecting the default graph for triples and the
+    /// dataset for quads unless a graph was specified.
+    pub async fn load_with(&self, input: Load, opts: &UploadOptions) -> Result<Receipt> {
+        let op = match &input {
+            Load::Rdf(_) => &routes::GSP_POST,
+            Load::Patch(_) => &routes::PATCH,
+            Load::Multipart(_) => &routes::UPLOAD,
+        };
+        if !matches!(input, Load::Multipart(_)) && (opts.base.is_some() || opts.key.is_some()) {
+            return Err(Error::config("table mapping requires a multipart upload"));
+        }
+        let mut r = self.client.op_req(op, &self.params())?;
+        r.param("receipt", "true");
         if let Some(g) = &opts.graph {
+            if matches!(input, Load::Patch(_)) {
+                return Err(Error::config("patch rows select their own graphs"));
+            }
             r.param("graph", g.clone());
         }
-        if let Some(b) = &opts.base {
-            r.param("base", b.clone());
+        let patch = matches!(input, Load::Patch(_));
+        match input {
+            Load::Rdf(body) => {
+                if opts.graph.is_none() && !body.dataset {
+                    r.param("default", "");
+                }
+                r.body = body.into();
+            }
+            Load::Patch(body) => {
+                let media = match body.format {
+                    PatchFormat::Text => "application/rdf-patch",
+                    PatchFormat::Binary => "application/rdf-patch+thrift",
+                };
+                r.body(ReqBody::Data {
+                    source: body.source,
+                    content_type: media.into(),
+                    encoding: None,
+                });
+            }
+            Load::Multipart(parts) => {
+                if parts.is_empty() {
+                    return Err(Error::config("no upload parts"));
+                }
+                let mut bases = std::collections::HashSet::new();
+                for location in parts.iter().filter_map(|p| p.location.as_ref()) {
+                    if !bases.insert(location) {
+                        return Err(Error::config(format!(
+                            "duplicate multipart document base for {location}. Use distinct filenames"
+                        )));
+                    }
+                }
+                if let Some(b) = &opts.base {
+                    r.param("base", b.clone());
+                }
+                if let Some(k) = &opts.key {
+                    r.param("key", k.clone());
+                }
+                r.body = ReqBody::Multipart(parts);
+            }
         }
-        if let Some(k) = &opts.key {
-            r.param("key", k.clone());
-        }
-        r.param("receipt", "true");
         if let Some(t) = opts.write.server_timeout {
             r.param("timeout", crate::endpoint::secs(t)?);
         }
@@ -281,10 +373,27 @@ impl Dataset {
                 crate::endpoint::message_header(m),
             );
         }
-        r.body = ReqBody::Multipart(parts);
         r.accept = Some("application/json");
         r.call = opts.call.clone();
-        load_receipt(self.client.send(r).await?, &self.name, opts.write.dry_run).await
+        let resp = self.client.send(r).await?;
+        let receipt =
+            checked_receipt(resp, &self.name, opts.write.dry_run, opts.compact && !patch).await?;
+        if patch && !receipt.dry_run {
+            let body = &receipt.body;
+            if !body["inserted"].is_u64()
+                || !body["deleted"].is_u64()
+                || !body["aborted"].is_boolean()
+                || (body["aborted"] == true && receipt.committed == Some(true))
+            {
+                return Err(Error::UnknownReceipt {
+                    target: self.name.clone(),
+                    reason: "inconsistent patch receipt".into(),
+                    request_id: receipt.request_id,
+                    source: None,
+                });
+            }
+        }
+        Ok(receipt)
     }
 
     // ---------------------------------------------------------- stored queries ----
