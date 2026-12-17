@@ -728,7 +728,7 @@ impl Budget<'_> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(Error::Cancelled);
         }
-        if self.deadline.is_some_and(|d| Instant::now() > d) {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Error::Timeout);
         }
         Ok(())
@@ -747,8 +747,31 @@ fn in_phase<T>(
     })
 }
 
-/// Visit every key with a prefix, checking the budget after each base block and every
-/// 1024 delta rows.
+/// Stop at the sample boundary even in the middle of a block. Rows excluded
+/// by the graph selection still count towards the cancellation interval.
+fn visit_rows(
+    c: Chunk<'_>,
+    budget: &Budget,
+    mut visit: impl FnMut(&Key) -> bool,
+) -> sparkles_core::Result<bool> {
+    budget.check()?;
+    match c {
+        Chunk::Row(key) => Ok(visit(&key)),
+        Chunk::Block(block, start, end) => {
+            for i in start..end {
+                if i != start && (i - start).is_multiple_of(1024) {
+                    budget.check()?;
+                }
+                if !visit(&block.key(i)) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Check before reads and during delta merges, then within each decoded block.
 fn for_each_key(
     snap: &Snapshot,
     perm: Perm,
@@ -757,25 +780,18 @@ fn for_each_key(
     mut f: impl FnMut(&Key),
 ) -> sparkles_core::Result<()> {
     budget.check()?;
-    let mut rows = 0u32;
-    snap.scan(perm, prefix, |c| {
-        match c {
-            Chunk::Block(b, s, e) => {
-                budget.check()?;
-                for i in s..e {
-                    f(&b.key(i));
-                }
-            }
-            Chunk::Row(k) => {
-                rows = rows.wrapping_add(1);
-                if rows.is_multiple_of(1024) {
-                    budget.check()?;
-                }
-                f(&k);
-            }
-        }
-        Ok(true)
-    })
+    snap.scan_checked(
+        perm,
+        prefix,
+        || budget.check(),
+        |c| {
+            visit_rows(c, budget, |k| {
+                f(k);
+                true
+            })
+        },
+    )?;
+    budget.check()
 }
 
 /// Kind of a stored term, from its id (and vocabulary key when needed).
