@@ -165,6 +165,20 @@ pub fn parse_adjusted(
     overlay: Option<&Searcher>,
     check: Option<&dyn Fn() -> Res<()>>,
 ) -> Res<Parsed> {
+    parse_with_bitsets(src, searcher, field, analyzer, overlay, check).map(|(parsed, _)| parsed)
+}
+
+/// Parse a single-field query and count the document bitsets its scorers need
+/// per segment. Count the emitted leaves, including excluded and boosted ones,
+/// since analysis can turn a phrase prefix into a single regex query.
+pub fn parse_with_bitsets(
+    src: &str,
+    searcher: &Searcher,
+    field: Field,
+    analyzer: Option<super::Analyzer>,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+) -> Res<(Parsed, usize)> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -191,6 +205,7 @@ pub fn parse_adjusted(
         field,
         analyzer: field_analyzer,
         matchers: Default::default(),
+        bitsets: Default::default(),
         positive: std::cell::Cell::new(true),
         analyzer_of_field: analyzer,
         zh_smartcn,
@@ -199,10 +214,13 @@ pub fn parse_adjusted(
         return Err("the query needs a word that is not excluded".into());
     }
     match b.clauses(&ast)? {
-        Some(query) => Ok(Parsed {
-            query,
-            matchers: b.matchers.into_inner(),
-        }),
+        Some(query) => Ok((
+            Parsed {
+                query,
+                matchers: b.matchers.into_inner(),
+            },
+            b.bitsets.get(),
+        )),
         None => Err("the query has no word to search for".into()),
     }
 }
@@ -864,6 +882,7 @@ struct Builder<'a> {
     field: Field,
     analyzer: TextAnalyzer,
     matchers: std::cell::RefCell<Matchers>,
+    bitsets: std::cell::Cell<usize>,
     /// whether the clause being built is not excluded (its words are highlighted)
     positive: std::cell::Cell<bool>,
     /// the language analyzer of the field (`None`: the standard text)
@@ -1062,15 +1081,28 @@ impl Builder<'_> {
                 let term = |b: &Bound<String>| b.as_ref().map(|s| self.term(s));
                 let q = RangeQuery::new(term(&lo), term(&hi));
                 self.mark(|m| m.ranges.push((lo, hi)));
-                Some(Box::new(q))
+                Some(self.bitset_query(q)?)
             }
         })
     }
 
     fn regex(&self, re: &str) -> Res<Box<dyn Query>> {
-        Ok(Box::new(RegexQuery::from_pattern(re, self.field).map_err(
-            |e| format!("invalid regular expression /{re}/: {e}"),
-        )?))
+        self.bitset_query(
+            RegexQuery::from_pattern(re, self.field)
+                .map_err(|e| format!("invalid regular expression /{re}/: {e}"))?,
+        )
+    }
+
+    /// Regex automata and inverted-index ranges each materialize one
+    /// segment bitset. Fuzzy expansions here use ordinary term postings.
+    fn bitset_query(&self, query: impl Query + 'static) -> Res<Box<dyn Query>> {
+        let count = self
+            .bitsets
+            .get()
+            .checked_add(1)
+            .ok_or("scorer bitset count overflow")?;
+        self.bitsets.set(count);
+        Ok(Box::new(query))
     }
 
     /// Lucene's `FuzzyQuery`: the terms of the index within the edit distance (with

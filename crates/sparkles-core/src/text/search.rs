@@ -70,7 +70,7 @@ struct Prepared<'a> {
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
-    scope_bitsets: usize,
+    scorer_bitsets: usize,
 }
 
 /// Check a call against the snapshot's text view and parse its query, or `None` when
@@ -113,7 +113,14 @@ fn prepare<'a>(
     // a language with an analyzer searches its stemmed text; fuzzy terms expand against
     // the searcher's terms of that field
     let (field, analyzer) = sh.fields.text_for(spec.lang.as_deref());
-    let parsed = match super::lucene::parse(&spec.query, &resolved.searcher, field, analyzer) {
+    let (parsed, parsed_bitsets) = match super::lucene::parse_with_bitsets(
+        &spec.query,
+        &resolved.searcher,
+        field,
+        analyzer,
+        None,
+        None,
+    ) {
         Ok(p) => p,
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
@@ -128,7 +135,9 @@ fn prepare<'a>(
         field,
         matchers: parsed.matchers,
         query,
-        scope_bitsets,
+        scorer_bitsets: parsed_bitsets
+            .checked_add(scope_bitsets)
+            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
     }))
 }
 
@@ -150,7 +159,7 @@ struct Adjusted<'a> {
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
-    scope_bitsets: usize,
+    scorer_bitsets: usize,
 }
 
 fn prepare_adjusted<'a>(
@@ -224,7 +233,7 @@ fn prepare_adjusted<'a>(
             message
         })
     };
-    let parsed = super::lucene::parse_adjusted(
+    let parsed = super::lucene::parse_with_bitsets(
         &spec.query,
         &resolved.searcher,
         field,
@@ -235,7 +244,7 @@ fn prepare_adjusted<'a>(
     if let Some(error) = stopped.into_inner() {
         return Err(error);
     }
-    let parsed = match parsed {
+    let (parsed, parsed_bitsets) = match parsed {
         Ok(p) => p,
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
@@ -252,7 +261,9 @@ fn prepare_adjusted<'a>(
         field,
         matchers: parsed.matchers,
         query,
-        scope_bitsets,
+        scorer_bitsets: parsed_bitsets
+            .checked_add(scope_bitsets)
+            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
     }))
 }
 
@@ -559,7 +570,7 @@ impl Adjusted<'_> {
                 // slots. Keep the charge until the segment scorer is dropped.
                 let words = u64::from(reader.max_doc()).div_ceil(64);
                 let _scorer_charge = ctx.charge(adjusted_hit_bytes(
-                    self.scope_bitsets,
+                    self.scorer_bitsets,
                     words * size_of::<u64>() as u64,
                 )?)?;
                 let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
@@ -719,7 +730,7 @@ impl Reader {
                 field: p.field,
                 matchers: p.matchers,
                 query: p.query,
-                scope_bitsets: p.scope_bitsets,
+                scorer_bitsets: p.scorer_bitsets,
             }
         };
         let limit = spec.limit.filter(|&n| n <= prepared.sh.config.max_hits);
@@ -1751,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn term_set_scorer_admits_segment_bitsets_even_without_hits() {
+    fn scorer_admits_parsed_and_scoped_segment_bitsets_even_without_hits() {
         use crate::io::{RdfFormat, Source};
         let store = Store::in_memory(StoreOptions::default());
         let data: String = (0..1025)
@@ -1765,11 +1776,10 @@ mod tests {
             )])
             .unwrap();
         store.enable_text(TextConfig::default()).unwrap();
-        let mut ctx = Ctx::new(store.snapshot());
-        let mut spec = text_spec("absent", Some(1));
-        spec.predicates.push("urn:label".into());
-        let ids = [ctx.snap.lookup_iri("urn:s0").unwrap()];
-        let max_doc = prepare(&ctx, &spec, Some(&ids), false)
+        let snap = store.snapshot();
+        let ids = [snap.lookup_iri("urn:s0").unwrap()];
+        let ctx = Ctx::new(snap.clone());
+        let max_doc = prepare(&ctx, &text_spec("absent", Some(1)), None, false)
             .unwrap()
             .unwrap()
             .resolved
@@ -1780,24 +1790,48 @@ mod tests {
             .max()
             .unwrap();
         let one = u64::from(max_doc).div_ceil(64) * 8;
-        // A predicate and a subject filter both build a bitset in this segment.
-        ctx.mem_limit = one;
-        let result = search_in(&ctx, &spec, &[0], Some(&ids), false);
-        let Err(Error::BudgetExceeded(b)) = result else {
-            panic!("the scorer must reserve both bitsets before visiting any hits");
-        };
-        assert_eq!(b.kind, crate::BudgetKind::Memory);
-        assert_eq!(b.requested, 2 * one);
-        eprintln!("max_doc={max_doc} scorer_bitset_bytes={}", b.requested);
-        assert_eq!(ctx.live_bytes(), 0);
-        let mut ctx = Ctx::new(ctx.snap.clone());
-        ctx.mem_limit = 2 * one;
-        assert!(
-            search_in(&ctx, &spec, &[0], Some(&ids), false)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(ctx.live_bytes(), 0);
+        eprintln!("max_doc={max_doc} bytes_per_scorer_bitset={one}");
+        for (query, scoped, bitsets) in [
+            ("absent*", false, 1),
+            ("ab?ent", false, 1),
+            ("/absent.*/", false, 1),
+            ("[x TO z]", false, 1),
+            ("[x TO *]", false, 1),
+            (r#""absent"*"#, false, 1),
+            ("(absent* OR /missing.*/)^2 -[x TO z]", false, 3),
+            ("absent", true, 2),
+            ("absent* OR [x TO z]", true, 4),
+            ("absent", false, 0),
+            ("absent AND [* TO *]", false, 0),
+            (r#""absent word"*"#, false, 0),
+        ] {
+            let mut spec = text_spec(query, Some(1));
+            let subjects = scoped.then_some(ids.as_slice());
+            if scoped {
+                spec.predicates.push("urn:label".into());
+            }
+            let bytes = one * bitsets;
+            if bytes > 0 {
+                let mut ctx = Ctx::new(snap.clone());
+                ctx.mem_limit = bytes - 1;
+                let result = search_in(&ctx, &spec, &[0], subjects, false);
+                let Err(Error::BudgetExceeded(b)) = result else {
+                    panic!("{query} must reserve {bytes} bytes before visiting any hits");
+                };
+                assert_eq!(b.kind, crate::BudgetKind::Memory);
+                assert_eq!(b.requested, bytes, "{query}");
+                assert_eq!(ctx.live_bytes(), 0);
+            }
+            let mut ctx = Ctx::new(snap.clone());
+            ctx.mem_limit = bytes.max(1);
+            assert!(
+                search_in(&ctx, &spec, &[0], subjects, false)
+                    .unwrap()
+                    .is_empty(),
+                "{query}"
+            );
+            assert_eq!(ctx.live_bytes(), 0);
+        }
     }
 
     #[test]
@@ -2075,6 +2109,18 @@ mod tests {
         let prepared = prepare_adjusted(&ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
             .unwrap()
             .unwrap();
+        let mut wildcard = text_spec("quok*", Some(5));
+        wildcard.predicates.push("urn:label".into());
+        let scoped = prepare_adjusted(&ctx, &wildcard, None, false, &base_snap, &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.scorer_bitsets, 2);
+        assert_eq!(
+            scoped
+                .hits(&ctx, &base_snap, Some(5), &mut |_| Ok(()))
+                .unwrap(),
+            scoped.hits_exhaustive(&ctx, &base_snap, Some(5)).unwrap(),
+        );
         let reused = prepare_adjusted(&ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
             .unwrap()
             .unwrap();
