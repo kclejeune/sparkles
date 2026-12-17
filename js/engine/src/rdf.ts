@@ -39,8 +39,7 @@ const STOPPED: Stopped = { stopped: true };
 /** Every wait, including arbitrary user iterators, races the stream lifetime. */
 class Lifetime {
   readonly token = new native.Cancellation();
-  readonly stopped: Promise<Stopped>;
-  private resolve!: (v: Stopped) => void;
+  private waiters = new Set<(v: Stopped) => void>();
   private timer?: ReturnType<typeof setTimeout>;
   private abort?: () => void;
   ended = false;
@@ -56,9 +55,6 @@ class Lifetime {
       throw new InvalidInputError(
         'Timeout must be an integer from 1 to 2,147,483,647 milliseconds',
       );
-    this.stopped = new Promise((resolve) => {
-      this.resolve = resolve;
-    });
     this.abort = () => this.stop(options.signal?.reason ?? new CancelledError());
     options.signal?.addEventListener('abort', this.abort, { once: true });
     if (options.signal?.aborted) this.abort();
@@ -73,10 +69,26 @@ class Lifetime {
     if (this.timer) clearTimeout(this.timer);
     if (this.abort) this.options.signal?.removeEventListener('abort', this.abort);
     this.cleanup();
-    this.resolve(STOPPED);
+    for (const resolve of this.waiters) resolve(STOPPED);
+    this.waiters.clear();
   }
   async wait<T>(request: PromiseLike<T>): Promise<T | Stopped> {
-    const result = await Promise.race([Promise.resolve(request), this.stopped]);
+    // Only the in-flight producer and consumer need to hear a stop. Racing
+    // every chunk against one pending promise would retain all prior reactions.
+    const result = await new Promise<T | Stopped>((resolve, reject) => {
+      this.waiters.add(resolve);
+      request.then(
+        (value) => {
+          this.waiters.delete(resolve);
+          resolve(value);
+        },
+        (error) => {
+          this.waiters.delete(resolve);
+          reject(error);
+        },
+      );
+      if (this.ended) resolve(STOPPED);
+    });
     if (this.ended) {
       if (this.reason !== undefined) throw this.reason;
       return STOPPED;
@@ -96,7 +108,30 @@ function quietReturn(iterator: AsyncIterator<unknown> | Iterator<unknown>) {
     /* cleanup best effort */
   }
 }
-function inputIterator(
+/** Split large strings before encoding them. A boundary never separates a
+ * surrogate pair. A byte view must stay attached until its last slice. */
+export function* inputBytes(value: string | Uint8Array): Generator<Uint8Array> {
+  if (typeof value === 'string') {
+    for (let i = 0; i < value.length;) {
+      let end = Math.min(value.length, i + (CHUNK >> 2));
+      if (end < value.length && (value.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
+      yield encoder.encode(value.slice(i, end));
+      i = end;
+    }
+  } else {
+    if (!(value instanceof Uint8Array))
+      throw new InvalidInputError('RDF input chunks must be strings or Uint8Array');
+    if ('detached' in value.buffer && value.buffer.detached)
+      throw new InvalidInputError('RDF input is detached');
+    const length = value.byteLength;
+    for (let i = 0; i < length; i += CHUNK) {
+      if (value.byteLength !== length) throw new InvalidInputError('RDF input buffer changed size');
+      yield value.subarray(i, i + CHUNK);
+    }
+  }
+}
+
+export function inputIterator(
   input: RdfInput,
 ): AsyncIterator<string | Uint8Array> | Iterator<string | Uint8Array> {
   if (typeof input === 'string' || input instanceof Uint8Array) return [input][Symbol.iterator]();
@@ -167,17 +202,12 @@ export function parse(
           while (!owner.ended) {
             const item = await owner.wait(Promise.resolve(source.next()));
             if (isStopped(item) || item.done) break;
-            if (typeof item.value !== 'string' && !(item.value instanceof Uint8Array))
-              throw new InvalidInputError('RDF input chunks must be strings or Uint8Array');
-            const bytes = typeof item.value === 'string' ? encoder.encode(item.value) : item.value;
-            if (!bytes.length) {
-              // Empty synchronous chunks still yield the event loop so abort
-              // listeners and timeout callbacks cannot be starved indefinitely.
-              await owner.wait(new Promise<void>((resolve) => setImmediate(resolve)));
-            }
-            for (let i = 0; i < bytes.length && !owner.ended; i += CHUNK) {
+            let empty = true;
+            for (const bytes of inputBytes(item.value)) {
+              if (owner.ended) break;
+              empty = false;
               try {
-                await owner.wait(parser.push(Buffer.from(bytes.subarray(i, i + CHUNK))));
+                await owner.wait(parser.push(Buffer.from(bytes)));
               } catch (e) {
                 // Native parser errors arrive on its output channel. A closed
                 // input channel must not replace a syntax error with a push error.
@@ -185,6 +215,7 @@ export function parse(
                 throw e;
               }
             }
+            if (empty) await owner.wait(new Promise<void>((resolve) => setImmediate(resolve)));
           }
           if (!owner.ended) parser.end();
         } catch (e) {

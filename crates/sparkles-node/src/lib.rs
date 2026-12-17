@@ -317,10 +317,6 @@ fn query_options(
         max_spill_bytes: None,
     }
     .apply(&mut o);
-    if !v["describe"].is_null() {
-        o.describe = serde_json::from_value(v["describe"].clone())
-            .map_err(|e| EngineError::invalid(e.to_string()))?;
-    }
     if let Some(m) = v["aggregateErrors"].as_str() {
         o.aggregate_errors = Some(m.parse()?);
     } else if !v["aggregateErrors"].is_null() {
@@ -401,18 +397,41 @@ fn resolved_read_options(
         None => Default::default(),
     };
     policy.inherit_materialized = true;
-    if write_view {
+    let effective = if write_view {
         if !v["at"].is_null() {
             return Err(EngineError::invalid(
                 "a transaction cannot read a historical snapshot",
             ));
         }
         policy.apply_write(ds, include, &mut opts)?;
-        Ok((opts, None))
+        None
     } else {
-        let effective = policy.apply(ds, include, &mut opts)?;
-        Ok((opts, Some(effective)))
+        Some(policy.apply(ds, include, &mut opts)?)
+    };
+    // Inference resolution sampled the dataset defaults. Overlay only the fields
+    // supplied by this read, even when an explicit value equals a built-in default.
+    if let Some(value) = v.get("describe") {
+        use sparkles::sparql::describe::{DescribeMode, DescribeOptions};
+        if let Some(mode) = value.as_str() {
+            opts.describe.mode = DescribeMode::parse(mode)?;
+        } else {
+            let request: DescribeOptions = serde_json::from_value(value.clone())
+                .map_err(|e| EngineError::invalid(e.to_string()))?;
+            if value.get("mode").is_some() {
+                opts.describe.mode = request.mode;
+            }
+            if value.get("labels").is_some() {
+                opts.describe.labels = request.labels;
+            }
+            if value.get("reifiers").is_some() {
+                opts.describe.reifiers = request.reifiers;
+            }
+            opts.describe = opts
+                .describe
+                .lowered(request.max_triples, request.max_depth);
+        }
     }
+    Ok((opts, effective))
 }
 
 fn query_snapshot(
@@ -1015,40 +1034,15 @@ impl NativeDataset {
                 .map_err(err),
         }
     }
-    /// Whether each quad of a request is in the dataset, all read from one snapshot,
-    /// as a bit array in the order of the request: bit `r % 32` of word `r / 32` is set
-    /// when quad `r` is there. The quads come in the binary form of `input.rs`, which
-    /// is read before the call returns.
-    ///
-    /// A request of up to `CONTAINS_ALL_INLINE` quads on a dataset in memory is answered
-    /// on the calling thread, as `contains_terms` answers one quad, since its lookups
-    /// take less time than a round trip through the pool. A longer request, and any
-    /// request on a dataset on disk, whose reads can wait for the device, is answered
-    /// on the pool through a promise.
-    #[napi(ts_return_type = "Uint32Array | Promise<Uint32Array>")]
-    pub fn contains_all_terms<'env>(
-        &self,
-        env: &'env napi::Env,
-        text: String,
-        data: Uint32ArraySlice<'_>,
-    ) -> napi::Result<Either<wire::Words, PromiseRaw<'env, wire::Words>>> {
+    /// Pin the snapshot before JavaScript begins pulling the input iterator.
+    #[napi]
+    pub fn probes(&self) -> napi::Result<NativeProbes> {
         let shared = self.get(false)?;
-        let request = input::read(&self.handles, &text, &data).map_err(err)?;
-        let epoch = self.handles.epoch();
-        // the state of the dataset at the call, also for an answer that the pool gives
-        let snap = shared.ds.snapshot();
-        if request.rows <= CONTAINS_ALL_INLINE && shared.ds.store().root().is_none() {
-            return request
-                .contains_all(&snap, epoch)
-                .map(|found| Either::A(found.into()))
-                .map_err(err);
-        }
-        env.spawn_future(async move {
-            blocking(move || request.contains_all(&snap, epoch))
-                .await
-                .map(wire::Words::from)
+        Ok(NativeProbes {
+            snapshot: Some(shared.ds.snapshot()),
+            handles: Default::default(),
+            memory: shared.ds.store().root().is_none(),
         })
-        .map(Either::B)
     }
     /// The names of the non-empty named graphs, one string each: `I` and an IRI, or `B`
     /// and the label of a blank node. The tag, and not the name, gives the kind, since a
@@ -1157,6 +1151,52 @@ impl NativeDataset {
             .with_first(first)
         })
         .await
+    }
+}
+
+/// A probe stream owns its handle namespace. Concurrent writes and resets of
+/// the dataset cache cannot replace an id in an older snapshot.
+#[napi]
+pub struct NativeProbes {
+    snapshot: Option<Arc<sparkles::store::Snapshot>>,
+    handles: input::Handles,
+    memory: bool,
+}
+
+#[napi]
+impl NativeProbes {
+    #[napi]
+    pub fn close(&mut self) {
+        self.snapshot = None;
+        self.handles = Default::default();
+    }
+
+    /// Read the reusable input buffer synchronously. Only owned terms, cells
+    /// and the pinned snapshot cross the worker boundary.
+    #[napi(ts_return_type = "Uint32Array | Promise<Uint32Array>")]
+    pub fn contains_all_terms<'env>(
+        &self,
+        env: &'env napi::Env,
+        text: String,
+        data: Uint32ArraySlice<'_>,
+    ) -> napi::Result<Either<wire::Words, PromiseRaw<'env, wire::Words>>> {
+        let snap = self
+            .snapshot
+            .clone()
+            .ok_or_else(|| invalid("probe closed"))?;
+        let request = input::read(&self.handles, &text, &data).map_err(err)?;
+        if request.rows <= CONTAINS_ALL_INLINE && self.memory {
+            return request
+                .contains_all(&snap, 0)
+                .map(|bits| Either::A(bits.into()))
+                .map_err(err);
+        }
+        env.spawn_future(async move {
+            blocking(move || request.contains_all(&snap, 0))
+                .await
+                .map(wire::Words::from)
+        })
+        .map(Either::B)
     }
 }
 
@@ -1346,17 +1386,43 @@ fn pull(
     let mut rows = 0usize;
     let mut width = 0usize;
     let mut drained = false;
-    let max_bytes = max_bytes.clamp(1024, 16 << 20) as usize;
-    while rows < max_rows && table.text_bytes() + 4 * (cells.len() + 4 * table.len()) < max_bytes {
+    let max_bytes = max_bytes.clamp(1, 16 << 20) as usize;
+    let mut mark = table.mark();
+    let mut scanned = None;
+    loop {
+        // A row is indivisible. Allow one oversized row for progress, otherwise
+        // retry the last row against a fresh dictionary on the next pull.
+        let bytes = table.bytes(cells.len());
+        if rows > 1 && bytes > max_bytes {
+            table.trim_last(mark);
+            cells.truncate(cells.len() - width);
+            rows -= 1;
+            match &mut c.rows {
+                Rows::Scan(_, pending) => *pending = scanned,
+                Rows::Streaming(state) => state.row -= 1,
+                Rows::Graph(state) => state.row -= 1,
+                _ => {} // eager reads use c.pos + rows
+            }
+            break;
+        }
+        if rows == max_rows || (rows != 0 && bytes >= max_bytes) {
+            break;
+        }
+        mark = table.mark();
         if cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
             return Err(EngineError::Cancelled);
         }
-        if let Rows::Scan(scan) = &mut c.rows {
+        if let Rows::Scan(scan, pending) = &mut c.rows {
             // a scan's quads are decoded id by id, each distinct id once per batch
-            let Some(q) = scan.next_ids().transpose()? else {
+            scanned = pending
+                .take()
+                .map(Ok)
+                .or_else(|| scan.next_ids())
+                .transpose()?;
+            let Some(q) = scanned else {
                 drained = true;
                 break;
             };
@@ -1501,7 +1567,7 @@ fn pull(
                 debug_assert_eq!(result.result().kind, QueryKind::Ask);
                 None
             }
-            Rows::Scan(_) => unreachable!("scans are read above"),
+            Rows::Scan(..) => unreachable!("scans are read above"),
             Rows::Query(r) => query_result_row(r, c.pos + rows)?,
             Rows::Collected(r) => query_result_row(r.result(), c.pos + rows)?,
         };
@@ -1545,7 +1611,7 @@ fn pull(
             _ => false,
         };
     }
-    let eager = matches!(c.rows, Rows::Query(_) | Rows::Collected(_) | Rows::Scan(_));
+    let eager = matches!(c.rows, Rows::Query(_) | Rows::Collected(_) | Rows::Scan(..));
     let done = drained && eager;
     let batch = table.finish(cells, rows, width, done);
     if done {
@@ -1642,7 +1708,7 @@ enum Rows {
     Ask(Box<sparkles::sparql::AskResult>),
     Query(Box<QueryResult>),
     Collected(Box<sparkles::sparql::MaterializedResult>),
-    Scan(Box<sparkles::QuadIter>),
+    Scan(Box<sparkles::QuadIter>, Option<[sparkles::id::Id; 4]>),
 }
 struct Cursor {
     rows: Rows,
@@ -1818,7 +1884,7 @@ impl NativeResult {
     fn scan(scan: sparkles::QuadIter) -> Self {
         Self {
             cursor: Arc::new(Mutex::new(Some(Cursor {
-                rows: Rows::Scan(Box::new(scan)),
+                rows: Rows::Scan(Box::new(scan), None),
                 pos: 0,
                 returned: None,
             }))),
@@ -1845,6 +1911,7 @@ impl NativeResult {
     }
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
+        self.first.lock().take();
         self.close_requested.store(true, Ordering::Release);
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Release);

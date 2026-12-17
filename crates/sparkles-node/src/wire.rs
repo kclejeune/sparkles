@@ -208,7 +208,7 @@ pub struct TermTable {
 }
 
 #[derive(Clone, Copy)]
-struct TableMark {
+pub(crate) struct TableMark {
     text_len: usize,
     units: u32,
     ascii: bool,
@@ -236,7 +236,7 @@ impl TermTable {
         }
     }
 
-    fn mark(&self) -> TableMark {
+    pub(crate) fn mark(&self) -> TableMark {
         TableMark {
             text_len: self.text.len(),
             units: self.units,
@@ -262,9 +262,17 @@ impl TermTable {
         self.entries.len() / 4
     }
 
-    /// The bytes of term text so far, for the batch's byte limit.
-    pub fn text_bytes(&self) -> usize {
-        self.text.len()
+    /// Wire size includes the header, the unbound entry, the dictionary and every cell.
+    pub fn bytes(&self, cells: usize) -> usize {
+        self.text.len() + size_of::<u32>() * (HEADER + self.entries.len() + cells)
+    }
+
+    /// Discard the speculative last row immediately before finish. The lookup maps
+    /// are never used again, so only the transmitted fields need to be truncated.
+    pub fn trim_last(&mut self, mark: TableMark) {
+        self.text.truncate(mark.text_len);
+        self.ascii = mark.ascii;
+        self.entries.truncate(mark.entries_len);
     }
 
     fn push_text(&mut self, s: &str) -> sparkles::Result<(u32, u32)> {

@@ -1102,3 +1102,124 @@ test('a JSON reviver without source context cannot erase a budget field', async 
     JSON.parse = parse;
   }
 });
+
+test('Fetch defaults are private, copied at construction and replaced per query', async () => {
+  const requests = [];
+  const fetch = async (request) => {
+    requests.push({ p: new URL(request.url).searchParams, body: await request.text() });
+    return ask();
+  };
+  const defaults = {
+    prefixes: { ex: 'urn:a:' },
+    describe: { mode: 'scbd', labels: true },
+    noCache: true,
+  };
+  const make = () =>
+    new SparklesClient('http://example.test', { fetch, queryDefaults: defaults }).dataset('kb');
+  const a = make();
+  defaults.prefixes.ex = 'urn:b:';
+  defaults.describe.labels = false;
+  const b = make();
+  await a.ask('ASK {}');
+  await b.ask('ASK {}');
+  await a.ask('ASK {}', { describe: 'outgoing', noCache: false });
+  await a.ask('ASK {}');
+  assert.match(requests[0].body, /urn:a:/);
+  assert.match(requests[1].body, /urn:b:/);
+  assert.deepEqual(
+    requests.map(({ p }) => p.get('describe-labels')),
+    ['true', 'false', null, 'true'],
+  );
+  assert.equal(requests[2].p.get('describe'), 'outgoing');
+  assert.equal(requests[2].p.get('nocache'), 'false');
+});
+
+test('unsupported Fetch options and invalid DESCRIBE values fail before dispatch', async () => {
+  let calls = 0;
+  const fetch = async () => {
+    calls++;
+    return ask();
+  };
+  const ds = dataset(fetch);
+  for (const describe of [
+    null,
+    [],
+    'typo',
+    { mode: 0 },
+    { labels: 1 },
+    { maxTriples: 0 },
+    { maxDepth: 2 ** 32 },
+  ])
+    await assert.rejects(ds.query('DESCRIBE <urn:a>', { describe }), InvalidInputError);
+  for (const options of [
+    { allowMaterialization: false },
+    { allowMaterialization: true },
+    { onProgress() {} },
+    { noWait: false },
+    { unknown: true },
+  ])
+    await assert.rejects(ds.query('ASK {}', options), UnsupportedError);
+  for (const run of [
+    () =>
+      SparklesClient.endpoint('https://example.test', { fetch }).ask('ASK {}', {
+        execution: 'eager',
+      }),
+    () =>
+      ds.batch(() => assert.fail('unsupported batch must not call the producer'), { ifHead: 1 }),
+    () => ds.explain('ASK {}', { factory }),
+    () => ds.explain('ASK {}', { allowMaterialization: true }),
+    () => ds.graphs.get(undefined, { execution: 'streaming' }),
+    () => ds.graphs.post(undefined, '', { ifMatch: 'etag' }),
+    () => ds.update('INSERT DATA {}', { onProgress() {} }),
+    () => ds.commits({ at: 1 }),
+    () => ds.previewUpdate('INSERT DATA {}', { onProgress() {} }),
+  ])
+    await assert.rejects(run(), UnsupportedError);
+  assert.equal(calls, 0);
+});
+
+test('portable query settings validate scope, method, body and unsupported controls', async () => {
+  const calls = [];
+  const client = new SparklesClient('https://example.test', {
+    fetch: async (request) => {
+      calls.push([request.method, new URL(request.url).pathname, await request.text()]);
+      return Response.json(
+        request.url.includes('/describe/')
+          ? {
+              mode: 'scbd',
+              labels: true,
+              reifiers: false,
+              maxDepth: null,
+              maxTriples: 7,
+              source: 'dataset',
+              modes: ['cbd', 'scbd', 'outgoing'],
+            }
+          : { mode: 'spec', source: 'dataset', modes: ['jena', 'spec', 'sparkles'] },
+      );
+    },
+  });
+  const { settings } = client.dataset('wiki books');
+  assert.deepEqual(await settings.describe.get(), {
+    mode: 'scbd',
+    labels: true,
+    reifiers: false,
+    maxTriples: 7,
+  });
+  await settings.describe.set({ mode: 'outgoing', labels: false });
+  assert.equal((await settings.aggregateErrors.set({ mode: 'spec' })).mode, 'spec');
+  await settings.describe.reset();
+  await assert.rejects(settings.describe.set({ maxDepth: -1 }), InvalidInputError);
+  await assert.rejects(settings.describe.set({ typo: true }), UnsupportedError);
+  await assert.rejects(settings.describe.get({ noWait: true }), UnsupportedError);
+  await assert.rejects(client.dataset('wiki', 'draft').settings.describe.reset(), UnsupportedError);
+  await assert.rejects(
+    SparklesClient.endpoint('http://example.test').settings.describe.get(),
+    UnsupportedError,
+  );
+  assert.deepEqual(calls, [
+    ['GET', '/$/describe/wiki%20books', ''],
+    ['PUT', '/$/describe/wiki%20books', '{"mode":"outgoing","labels":false}'],
+    ['PUT', '/$/aggregate-errors/wiki%20books', '{"mode":"spec"}'],
+    ['DELETE', '/$/describe/wiki%20books', ''],
+  ]);
+});

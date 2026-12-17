@@ -462,7 +462,9 @@ impl NativeDataset {
         let flag = cancel.flag.clone();
         let deadline = operation_deadline(&v).map_err(err)?;
         let _permit = query_permit(&v, &flag, deadline).await?;
-        let result = blocking(move || {
+        let mode = execution(&v, false)?;
+        let first = first_batch_option(&v);
+        blocking(move || {
             let (stored, bindings) = shared.ds.queries().bind(
                 &name,
                 version
@@ -478,17 +480,17 @@ impl NativeDataset {
                     "'{name}' is a stored update: run it with update_version"
                 )));
             }
-            let mut opts = read_options(&shared.ds, &v, flag, false, deadline)?;
+            let mut opts = read_options(&shared.ds, &v, flag.clone(), false, deadline)?;
             opts.initial_bindings.extend(bindings.initial);
             opts.list_bindings.extend(bindings.lists);
-            sparkles::sparql::query(
-                query_snapshot(&shared.ds, &v, &opts)?,
-                &stored.definition.query,
-                &opts,
-            )
+            match open_cursor_with(&shared.ds, &stored.definition.query, &v, &opts, mode)? {
+                sparkles::sparql::QueryExecution::Eager(result) => {
+                    NativeResult::query(result.into_result()).with_first(first)
+                }
+                cursor => NativeResult::streaming(cursor, flag),
+            }
         })
-        .await?;
-        Ok(NativeResult::query(result))
+        .await
     }
     #[napi]
     pub fn clone_memory<'env>(
@@ -740,11 +742,11 @@ fn run_admin(
         "settings.describe.get" => value(ds.settings().describe().get())?,
         "settings.describe.set" => {
             ds.settings().describe().set(decode(a)?)?;
-            Value::Null
+            value(ds.settings().describe().get())?
         }
         "settings.describe.reset" => {
             ds.settings().describe().reset()?;
-            Value::Null
+            value(ds.settings().describe().get())?
         }
         "settings.aggregateErrors.get" => value(ds.settings().aggregate_errors().status())?,
         "settings.aggregateErrors.set" => {

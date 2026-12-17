@@ -2,11 +2,20 @@ import type { Dataset } from './index.js';
 import type {
   RDF,
   OperationOptions,
+  QuerySetting,
+  DescribeOptions,
   QueryOptions,
   UpdateOptions,
   CommitReceipt,
 } from '@sparkles-rdf/common';
-import { InvalidInputError, QueryTimeoutError, decodeTerm, unsigned } from '@sparkles-rdf/common';
+import {
+  InvalidInputError,
+  QueryTimeoutError,
+  decodeTerm,
+  unsigned,
+  aggregateSetting,
+  describeOptions,
+} from '@sparkles-rdf/common';
 export type Configuration = Record<string, unknown>;
 export type InferenceProfile = 'auto' | 'rdfs' | 'rdfs-simple' | 'owl-rl' | 'owl-ql' | 'rules';
 /** The dataset's query-time reasoning setting in its HTTP JSON form. */
@@ -121,16 +130,17 @@ export interface Setting<T = Configuration> {
   set(value: T, options?: UpdateOptions): Promise<unknown>;
   reset(options?: UpdateOptions): Promise<unknown>;
 }
-/** How aggregates treat errors (see "Aggregate errors" in API.md). */
-export type AggregateErrors = 'jena' | 'sparkles' | 'spec';
-/**
- * The reading of errors in aggregates. `get` also reports `source` (`dataset` or
- * `default`) and the readings there are, and `set` takes `{ mode }`.
- */
-export interface AggregateErrorsSetting {
-  mode: AggregateErrors;
-  source?: 'dataset' | 'default';
-  modes?: AggregateErrors[];
+function querySetting<T>(
+  call: AdminCall,
+  name: string,
+  validate: (value: T) => T,
+): QuerySetting<T> {
+  return {
+    get: (o) => call(`settings.${name}.get`, {}, o, false),
+    set: async (value, o) =>
+      call(`settings.${name}.set`, validate(value) as Configuration, o, true),
+    reset: (o) => call(`settings.${name}.reset`, {}, o, true),
+  };
 }
 const at = (v: string | number | bigint = 'head') =>
   typeof v === 'string' ? v : 'commit:' + unsigned(v);
@@ -1168,8 +1178,8 @@ export class Administration {
       prune: (o?: UpdateOptions) => call<bigint>('history.prune', {}, o, true),
     };
     this.settings = {
-      aggregateErrors: setting<AggregateErrorsSetting>(call, 'aggregateErrors'),
-      describe: setting(call, 'describe'),
+      aggregateErrors: querySetting(call, 'aggregateErrors', aggregateSetting),
+      describe: querySetting<DescribeOptions>(call, 'describe', describeOptions),
       compaction: setting(call, 'compaction'),
       quota: {
         get: (o?: OperationOptions) => call<Configuration>('settings.quota.get', {}, o, false),

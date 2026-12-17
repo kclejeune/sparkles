@@ -205,6 +205,56 @@ fn load_rebuild(
     // a load that changed nothing has the receipt of the earlier head
     Ok((if r.committed { r.commit.inserted } else { 0 }, r))
 }
+/// Whole inputs keep their rebuild and prefix semantics even when JavaScript
+/// hands them across in bounded pieces to let the event loop run.
+fn load_held(
+    ds: &Dataset,
+    v: &Value,
+    bytes: Vec<u8>,
+    opts: WriteOptions,
+    progress: &sparkles::task::Progress,
+) -> sparkles::Result<(u64, sparkles::commit::Receipt)> {
+    let store = ds.store();
+    let syntax = syntax(v)?;
+    let graph = to_graph(v)?;
+    let source = |data: Vec<u8>| {
+        load_source(
+            sparkles::io::Source::from_bytes(data, syntax, graph.clone()),
+            v,
+        )
+    };
+    // The writer permit is held, so no other write of this dataset changes
+    // whether it is empty before the plan reads it.
+    let compressed = codec(v)? != sparkles::codec::Codec::None;
+    let (inserted, r) = if ds.is_empty() && compressed {
+        // Compressed bytes are offered as a stream, since only their decoded
+        // bytes tell their size. The bytes the plan reads ahead stay in the
+        // stream for the parse that follows.
+        let stream = load_source(
+            sparkles::io::Source::from_reader(std::io::Cursor::new(bytes), syntax, graph.clone()),
+            v,
+        )?;
+        if store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
+            load_rebuild(store, &stream, &opts)?
+        } else {
+            load_transaction(ds, &stream, opts, progress)?
+        }
+    } else {
+        // Uncompressed bytes into an empty dataset are sized by their length,
+        // which is their decoded length, as a stream of that length would be.
+        // Into any other dataset the plan applies the codec's expansion
+        // estimate to their length. A rebuild of uncompressed bytes parses
+        // them in parallel chunks.
+        let source = source(bytes)?;
+        if store.load_rebuilds_held(std::slice::from_ref(&source), &opts)? {
+            load_rebuild(store, &source, &opts)?
+        } else {
+            load_transaction(ds, &source, opts, progress)?
+        }
+    };
+    Ok((inserted, r))
+}
+
 /// The bytes of a `Uint8Array`, copied while the call that receives them runs. A view
 /// of a `SharedArrayBuffer` is refused, since another thread may write its memory while
 /// it is copied, so the addon never reads shared memory. JavaScript copies such a view
@@ -590,6 +640,7 @@ impl NativeDataset {
         options: String,
         cancel: &Cancellation,
         on_progress: Option<Function<'env, FnArgs<(f64, String)>, ()>>,
+        held: Option<bool>,
     ) -> napi::Result<PromiseRaw<'env, NativeUpload>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
@@ -611,16 +662,27 @@ impl NativeDataset {
                     let result = (|| {
                         let opts = write_options_until(&v, workerflag.clone(), deadline)?;
                         progress.report(0.0, "starting load");
-                        let reader = Chunks {
+                        let mut reader = Chunks {
                             rx: receiver,
                             bytes: std::io::Cursor::new(Vec::new()),
                             flag: workerflag.clone(),
                         };
-                        let source = load_source(
-                            sparkles::io::Source::from_reader(reader, syntax(&v)?, to_graph(&v)?),
-                            &v,
-                        )?;
-                        let (inserted, r) = load_transaction(&shared.ds, &source, opts, &progress)?;
+                        let (inserted, r) = if held == Some(true) {
+                            let mut bytes = Vec::new();
+                            reader.read_to_end(&mut bytes)?;
+                            opts.check()?;
+                            load_held(&shared.ds, &v, bytes, opts, &progress)?
+                        } else {
+                            let source = load_source(
+                                sparkles::io::Source::from_reader(
+                                    reader,
+                                    syntax(&v)?,
+                                    to_graph(&v)?,
+                                ),
+                                &v,
+                            )?;
+                            load_transaction(&shared.ds, &source, opts, &progress)?
+                        };
                         progress.report(1.0, "loaded");
                         Ok(json!({
                             "inserted": inserted.to_string(),
@@ -691,48 +753,7 @@ impl NativeDataset {
                 let opts = write_options_until(&v, flag, deadline)?;
                 opts.check()?;
                 progress.report(0.0, "starting load");
-                let store = shared.ds.store();
-                let syntax = syntax(&v)?;
-                let graph = to_graph(&v)?;
-                let source = |data: Vec<u8>| {
-                    load_source(
-                        sparkles::io::Source::from_bytes(data, syntax, graph.clone()),
-                        &v,
-                    )
-                };
-                // The writer permit is held, so no other write of this dataset changes
-                // whether it is empty before the plan reads it.
-                let compressed = codec(&v)? != sparkles::codec::Codec::None;
-                let (inserted, r) = if shared.ds.is_empty() && compressed {
-                    // Compressed bytes are offered as a stream, since only their decoded
-                    // bytes tell their size. The bytes the plan reads ahead stay in the
-                    // stream for the parse that follows.
-                    let stream = load_source(
-                        sparkles::io::Source::from_reader(
-                            std::io::Cursor::new(bytes),
-                            syntax,
-                            graph.clone(),
-                        ),
-                        &v,
-                    )?;
-                    if store.load_rebuilds(std::slice::from_ref(&stream), &opts)? {
-                        load_rebuild(store, &stream, &opts)?
-                    } else {
-                        load_transaction(&shared.ds, &stream, opts, &progress)?
-                    }
-                } else {
-                    // Uncompressed bytes into an empty dataset are sized by their length,
-                    // which is their decoded length, as a stream of that length would be.
-                    // Into any other dataset the plan applies the codec's expansion
-                    // estimate to their length. A rebuild of uncompressed bytes parses
-                    // them in parallel chunks.
-                    let source = source(bytes)?;
-                    if store.load_rebuilds_held(std::slice::from_ref(&source), &opts)? {
-                        load_rebuild(store, &source, &opts)?
-                    } else {
-                        load_transaction(&shared.ds, &source, opts, &progress)?
-                    }
-                };
+                let (inserted, r) = load_held(&shared.ds, &v, bytes, opts, &progress)?;
                 progress.report(1.0, "loaded");
                 Ok(json!({
                     "inserted": inserted.to_string(),

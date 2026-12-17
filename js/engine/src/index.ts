@@ -22,7 +22,13 @@ import {
   LazyBindings,
   factory,
   encodeTerm,
-  wireTerms,
+  wireCells,
+  resolveQueryOptions,
+  snapshotDefaults,
+  supportedOptions,
+  updateKeys,
+  type QueryDefaults,
+  type QueryAdministration,
   storedGraphName,
   nativeError,
   InvalidInputError,
@@ -61,7 +67,8 @@ import {
   type NativeResult,
   type NativeTransaction,
 } from './native.js';
-import { TermCache } from './terms.js';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { TermCache, quadBatches, type QuadInput } from './terms.js';
 const transactionContext = new AsyncLocalStorage<ReadonlySet<string>>();
 /** The term numbering of each native dataset, which every wrapper of it must share. */
 const termCaches = new WeakMap<NativeDataset, TermCache>();
@@ -73,8 +80,6 @@ function termsOf(handle: NativeDataset) {
 const defaults = { batchSize: 1024, batchBytes: 1 << 20, longTransactionWarningMs: 30_000 };
 /** rows of a match's first batch when it is computed on the JavaScript thread */
 const INLINE_ROWS = 16;
-/** quads per request of `addAll` */
-const ADD_BATCH = 4096;
 /** the information of a quad scan, which `info()` would only repeat */
 const scanInfo = { type: 'quads' };
 /**
@@ -100,10 +105,16 @@ export interface EngineConfiguration {
   longTransactionWarningMs?: number;
 }
 export function configure(options: EngineConfiguration) {
+  supportedOptions('Configure', options, [
+    'batchSize',
+    'batchBytes',
+    'maxConcurrentQueries',
+    'longTransactionWarningMs',
+  ]);
   for (const key of ['batchSize', 'batchBytes', 'maxConcurrentQueries'] as const) {
     const value = options[key];
-    if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
-      throw new InvalidInputError(`${key} must be a positive integer`);
+    if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0 || value > 0xffff_ffff))
+      throw new InvalidInputError(`${key} must be a positive 32-bit integer`);
   }
   if (
     options.longTransactionWarningMs !== undefined &&
@@ -112,8 +123,6 @@ export function configure(options: EngineConfiguration) {
   )
     throw new InvalidInputError('longTransactionWarningMs must be a nonnegative integer');
   if (options.maxConcurrentQueries !== undefined) {
-    if (options.maxConcurrentQueries > 0xffff_ffff)
-      throw new InvalidInputError('maxConcurrentQueries is too large');
     try {
       native.setMaxConcurrentQueries(options.maxConcurrentQueries);
     } catch (e) {
@@ -124,6 +133,7 @@ export function configure(options: EngineConfiguration) {
     if (options[key] !== undefined) defaults[key] = options[key]!;
 }
 export interface DatasetOptions {
+  queryDefaults?: QueryDefaults;
   readOnly?: boolean;
   unionDefaultGraph?: boolean;
   cacheBytes?: number;
@@ -139,12 +149,45 @@ export interface DatasetOptions {
    */
   totalQueryMemoryBytes?: number;
 }
+function datasetWire({ queryDefaults: _defaults, ...options }: DatasetOptions) {
+  return JSON.stringify(options);
+}
 export interface LoadOptions extends UpdateOptions {
+  /** Hand ownership of a full private ArrayBuffer to load, detaching all views. */
+  transfer?: boolean;
   format?: string;
   baseIri?: string;
   toGraph?: RDF.NamedNode;
   compression?: string;
   lenient?: boolean;
+}
+function checkLoadOptions(options: LoadOptions) {
+  supportedOptions('Load', options, [
+    'signal',
+    'timeout',
+    'onProgress',
+    'baseIri',
+    'format',
+    'lenient',
+    'compression',
+    'toGraph',
+    'transfer',
+    'noWait',
+    'message',
+    'ifHead',
+    'dryRun',
+  ]);
+  if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
+  if (options.transfer !== undefined && typeof options.transfer !== 'boolean')
+    throw new InvalidInputError('transfer must be boolean');
+  if (
+    options.toGraph !== undefined &&
+    (options.toGraph?.termType !== 'NamedNode' || typeof options.toGraph.value !== 'string')
+  )
+    throw new InvalidInputError('toGraph must be a named node');
+  if (options.timeout === 0) throw new QueryTimeoutError();
+  if (options.timeout !== undefined && options.timeout > 0x7fff_ffff)
+    throw new InvalidInputError('timeout must be a nonnegative 32-bit integer');
 }
 export interface DumpOptions extends OperationOptions {
   format?: string;
@@ -166,7 +209,7 @@ function dumpOptions(options: DumpOptions, textOnly = false) {
     textOnly,
   });
 }
-import type { RdfInput } from './rdf.js';
+import { inputBytes, inputIterator, type RdfInput } from './rdf.js';
 export type { RdfInput } from './rdf.js';
 function makeProgress(onProgress?: (event: ProgressEvent) => void): {
   callback?: NativeProgressCallback;
@@ -320,6 +363,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
         this.options.batchSize ?? defaults.batchSize,
         this.options.batchBytes ?? defaults.batchBytes,
       ));
+    if (this.closed) return null;
     return value ? this.decode(value) : this.end();
   }
   private end(): null {
@@ -335,25 +379,18 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       this.exhausted = true;
       this.drained = true;
     }
-    const decode = wireTerms(text, data, this.options.factory);
+    if (this.type === 'quads') return decodeQuads({ text, data }, this.options.factory) as T[];
+    const getter = detachedCells(text, data, this.options.factory);
     const out: T[] = new Array(rows);
     let cell = 4 + 4 * entries;
-    if (this.type === 'bindings') {
-      const names = this.names;
-      const index = this.index;
-      for (let r = 0; r < rows; r++, cell += width)
-        out[r] = new LazyBindings(names, data, decode, cell, index) as T;
-      return out;
+    for (let r = 0; r < rows; r++) {
+      const cells = new Array<(() => RDF.Term) | undefined>(width);
+      for (let col = 0; col < width; col++) {
+        const id = data[cell++];
+        if (id) cells[col] = getter(id);
+      }
+      out[r] = new LazyBindings(this.names, cells, readCell, 0, this.index) as T;
     }
-    // a quad is four cells, subject, predicate, object and graph, each a term of the batch
-    const f = this.options.factory ?? factory;
-    for (let r = 0; r < rows; r++, cell += 4)
-      out[r] = f.quad(
-        decode(data[cell]) as RDF.Quad_Subject,
-        decode(data[cell + 1]) as RDF.Quad_Predicate,
-        decode(data[cell + 2]) as RDF.Quad_Object,
-        decode(data[cell + 3]) as RDF.Quad_Graph,
-      ) as T;
     return out;
   }
   /** The next decoded item, asking for the following batch once half of this one is used. */
@@ -411,7 +448,7 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
       try {
         const pending = this.prefetched;
         this.prefetched = undefined;
-        batch = this.exhausted ? null : await (pending ?? this.fetch());
+        batch = await (pending ?? (this.exhausted ? null : this.fetch()));
       } catch (e) {
         await this.close();
         throw nativeError(e);
@@ -474,6 +511,22 @@ class PullResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
 }
 
 abstract class Queryable implements SparqlDataset {
+  constructor(protected readonly queryDefaults: QueryDefaults) {}
+  /** @internal Capture the limits once, including for prefetched batches. */
+  batchLimits() {
+    return {
+      batchSize: this.queryDefaults.batchSize ?? defaults.batchSize,
+      batchBytes: this.queryDefaults.batchBytes ?? defaults.batchBytes,
+    };
+  }
+  protected queryOptions(options: QueryOptions) {
+    const q = resolveQueryOptions(this.queryDefaults, options);
+    if (q.execution === 'eager' && q.allowMaterialization === false)
+      throw new UnsupportedError('Eager execution requires materialization');
+    q.batchSize ??= defaults.batchSize;
+    q.batchBytes ??= defaults.batchBytes;
+    return q;
+  }
   protected abstract read(text: string, options: QueryOptions): Promise<NativeResult>;
   abstract update(text: string, options?: UpdateOptions): Promise<UpdateResult>;
   protected result(
@@ -490,6 +543,7 @@ abstract class Queryable implements SparqlDataset {
       | QuadsResult;
   }
   async query(text: string, options: QueryOptions = {}) {
+    options = this.queryOptions(options);
     return this.result(await this.read(text, options), options);
   }
   async select(text: string, options: QueryOptions = {}): Promise<BindingsResult> {
@@ -507,6 +561,9 @@ abstract class Queryable implements SparqlDataset {
       throw new InvalidInputError('Expected ASK query');
     }
     return r.value;
+  }
+  describe(text: string, options: QueryOptions = {}) {
+    return this.construct(text, options);
   }
   async construct(text: string, options: QueryOptions = {}): Promise<QuadsResult> {
     const r = await this.query(text, options);
@@ -530,7 +587,7 @@ abstract class Queryable implements SparqlDataset {
   }
 }
 
-export class Dataset extends Queryable {
+export class Dataset extends Queryable implements QueryAdministration {
   readonly id: string;
   private closing = false;
   private closed = false;
@@ -552,26 +609,29 @@ export class Dataset extends Queryable {
     public readonly options: DatasetOptions,
     family?: string,
   ) {
-    super();
+    super(snapshotDefaults(options.queryDefaults));
+    this.options = { ...options, queryDefaults: this.queryDefaults };
     this.terms = termsOf(handle);
     this.id = handle.identity();
     this.family = family ?? this.id;
     this.administration = new Administration(
       this.admin.bind(this),
       (name) => this.branch(name),
-      async (name, params, options) =>
-        this.result(
+      async (name, params, { version, ...request }) => {
+        const options = this.queryOptions(request);
+        return this.result(
           await this.run<NativeResult>(options, (cancel) =>
             this.handle.runQuery(
               name,
               JSON.stringify(params),
-              options.version === undefined ? undefined : unsigned(options.version),
-              wireOptions(options),
+              version === undefined ? undefined : unsigned(version),
+              queryWireOptions(options),
               cancel,
             ),
           ),
           options,
-        ),
+        );
+      },
     );
   }
   /** @internal Native handles are never shared across JavaScript environments. */
@@ -661,6 +721,81 @@ export class Dataset extends Queryable {
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
+    const controls = ['timeout', 'signal', 'onProgress'];
+    if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
+      supportedOptions(op, options, [
+        ...controls,
+        'noWait',
+        'unionDefaultGraph',
+        'includeInferred',
+        'inference',
+        'baseIri',
+        'prefixes',
+        'noCache',
+        'aggregateErrors',
+        'maxRows',
+        'maxRowsProduced',
+        'maxMemoryBytes',
+        ...(op === 'explain' ? ['at', 'bindings'] : []),
+        'defaultGraph',
+        'namedGraphs',
+      ]);
+    } else if (op.startsWith('ontology.')) {
+      supportedOptions(op, options, [
+        ...controls,
+        'answersWhenStopped',
+        'maxMemoryBytes',
+        'maxRows',
+        'maxRowsProduced',
+        ...(lock ? ['noWait'] : []),
+        ...Object.keys(args),
+      ]);
+    } else if (
+      op.startsWith('settings.') ||
+      op === 'info' ||
+      op === 'stats' ||
+      op === 'compact' ||
+      op === 'applyPatch'
+    ) {
+      supportedOptions(op, options, [
+        ...controls,
+        ...(lock ? ['noWait'] : []),
+        ...(op === 'stats' ? ['at'] : []),
+        ...(op === 'applyPatch' ? ['message', 'ifHead'] : []),
+      ]);
+    } else {
+      for (const key of [
+        'execution',
+        'allowMaterialization',
+        'batchSize',
+        'batchBytes',
+        'factory',
+        'describe',
+        'bindings',
+        'defaultGraph',
+        'namedGraphs',
+        'noCache',
+        'unionDefaultGraph',
+        'includeInferred',
+        'inference',
+        'aggregateErrors',
+        'maxRows',
+        'maxRowsProduced',
+        'maxMemoryBytes',
+      ] as const)
+        if ((options as QueryOptions)[key] !== undefined)
+          throw new UnsupportedError(`${op} does not support ${key}`);
+      if (options.noWait !== undefined && !lock)
+        throw new UnsupportedError(`${op} does not support noWait`);
+      if (!op.startsWith('evidence.')) {
+        supportedOptions(op, options, [
+          ...controls,
+          'answersWhenStopped',
+          'noWait',
+          ...Object.keys(args),
+        ]);
+      }
+    }
     const progress = makeProgress(options.onProgress);
     try {
       const value = JSON.parse(
@@ -702,8 +837,16 @@ export class Dataset extends Queryable {
   stats(options: OperationOptions & { at?: string } = {}) {
     return this.admin<Configuration>('stats', { at: options.at }, options, false);
   }
-  explain(query: string, options: QueryOptions = {}) {
-    return this.admin<{ text: string; plan: Configuration }>('explain', { query }, options, false);
+  async explain(query: string, options: QueryOptions = {}) {
+    const { onProgress, ...read } = options;
+    options = { ...resolveQueryOptions({}, read), onProgress };
+    const result = await this.admin<{ text: string; plan: Configuration }>(
+      'explain',
+      { query },
+      options,
+      false,
+    );
+    return { ...result, algebra: result.text };
   }
   clearCache() {
     return this.admin<void>('clearCache', {}, {}, false);
@@ -761,10 +904,7 @@ export class Dataset extends Queryable {
     return this.admin<void>('compact', {}, options, true);
   }
   async cloneToMemory(name = 'clone', options: QueryOptions & { graphs?: string[] } = {}) {
-    if ('ifHead' in options || 'dryRun' in options)
-      throw new UnsupportedError(
-        'Clone accepts read controls and historical at; conditional writes are unsupported',
-      );
+    supportedOptions('Clone', options, ['signal', 'timeout', 'onProgress', 'graphs', 'at']);
     const progress = makeProgress(options.onProgress);
     try {
       return Dataset.fromNative(
@@ -976,12 +1116,13 @@ export class Dataset extends Queryable {
   }
 
   static memory(options: DatasetOptions = {}) {
-    return new Dataset(native.NativeDataset.memory(JSON.stringify(options)), null, options);
+    return new Dataset(native.NativeDataset.memory(datasetWire(options)), null, options);
   }
   static async open(path: string, options: DatasetOptions = {}) {
+    options = { ...options, queryDefaults: snapshotDefaults(options.queryDefaults) };
     try {
       return new Dataset(
-        await native.NativeDataset.open(path, JSON.stringify(options)),
+        await native.NativeDataset.open(path, datasetWire(options)),
         path,
         options,
       );
@@ -1071,6 +1212,12 @@ export class Dataset extends Queryable {
    * with the `baseIri` and `prefixes` fixed here.
    */
   async prepare(text: string, options: PrepareOptions = {}): Promise<PreparedQuery> {
+    supportedOptions('Prepare', options, ['signal', 'timeout', 'baseIri', 'prefixes']);
+    options = {
+      baseIri: this.queryDefaults.baseIri,
+      prefixes: this.queryDefaults.prefixes,
+      ...options,
+    };
     const handle = await this.run<NativePreparedQuery>(options, () =>
       this.handle.prepare(
         text,
@@ -1096,7 +1243,8 @@ export class Dataset extends Queryable {
     );
   }
   /** @internal */
-  executePrepared(handle: NativePreparedQuery, options: QueryOptions): Promise<QueryResult> {
+  async executePrepared(handle: NativePreparedQuery, options: QueryOptions): Promise<QueryResult> {
+    options = this.queryOptions({ baseIri: undefined, prefixes: undefined, ...options });
     return this.run(options, (cancel) => handle.execute(queryWireOptions(options), cancel)).then(
       (res) => this.result(res, options),
     );
@@ -1115,6 +1263,7 @@ export class Dataset extends Queryable {
     return r as unknown as BindingsResult | QuadsResult;
   }
   async update(text: string, options: UpdateOptions = {}) {
+    supportedOptions('Update', options, updateKeys);
     return updateResult(
       await this.run<string>(
         options,
@@ -1132,6 +1281,7 @@ export class Dataset extends Queryable {
     o?: RDF.Term | null,
     g?: RDF.Term | null,
   ): AsyncIterable<RDF.Quad> & { toArray(): Promise<RDF.Quad[]>; toStream(): Readable } {
+    const limits = this.batchLimits();
     if (this.path === null) {
       // In memory, the scan and a first batch of a few rows take less time than a round
       // trip through the addon's pool, so they run here; later batches use the pool.
@@ -1140,7 +1290,12 @@ export class Dataset extends Queryable {
       try {
         const { text, data } = this.terms.pattern(s, p, o, g);
         try {
-          found = this.handle.matchedTerms(text, data, INLINE_ROWS, defaults.batchBytes);
+          found = this.handle.matchedTerms(
+            text,
+            data,
+            Math.min(INLINE_ROWS, limits.batchSize),
+            limits.batchBytes,
+          );
         } catch (e) {
           this.terms.forget();
           throw e;
@@ -1151,7 +1306,7 @@ export class Dataset extends Queryable {
       // a match that the first batch holds whole needs no result object
       if (found && 'data' in found)
         return readyQuads(decodeQuads(found), () => this.closing || this.closed);
-      if (found) return deferredQuads(this.result(found, {}, scanInfo) as QuadsResult);
+      if (found) return deferredQuads(this.result(found, limits, scanInfo) as QuadsResult);
     }
     return deferredQuads(this.matchOnPool(s, p, o, g));
   }
@@ -1161,15 +1316,16 @@ export class Dataset extends Queryable {
     o?: RDF.Term | null,
     g?: RDF.Term | null,
   ): Promise<QuadsResult> {
+    const limits = this.batchLimits();
     return this.run<NativeResult>({}, () => {
       const { text, data } = this.terms.pattern(s, p, o, g);
       try {
-        return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+        return this.handle.matchedRequest(text, data, limits.batchSize, limits.batchBytes);
       } catch (e) {
         this.terms.forget();
         throw e;
       }
-    }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult);
+    }).then((handle) => this.result(handle, limits, scanInfo) as QuadsResult);
   }
   has(quad: RDF.Quad): Promise<boolean> {
     if (this.path === null) {
@@ -1192,41 +1348,37 @@ export class Dataset extends Queryable {
     }
     return this.hasMatch(quad);
   }
-  /**
-   * Whether each quad is in the dataset, in the order given. The quads cross into the
-   * engine in one call and every answer is read from one snapshot, so a batch costs
-   * much less per quad than as many calls of `has()`. The snapshot is the dataset's
-   * state when `hasAll` is called. A short batch on a dataset in memory is answered on
-   * this thread, and a longer one on the pool.
-   */
-  hasAll(quads: Iterable<RDF.Quad>): Promise<boolean[]> {
-    let count: number;
-    let found: Uint32Array | Promise<Uint32Array>;
-    try {
-      this.check();
-      if (quads == null || typeof (quads as any)[Symbol.iterator] !== 'function')
-        throw new InvalidInputError('Expected an iterable of RDF quads');
-      const list = Array.isArray(quads) ? (quads as RDF.Quad[]) : Array.from(quads);
-      count = list.length;
-      if (count === 0) return Promise.resolve([]);
-      const { text, data } = this.terms.encode(list);
+  /** Probe each quad in order, in bounded requests against one call-time snapshot. */
+  async hasAll(
+    quads: QuadInput,
+    options: Pick<OperationOptions, 'signal' | 'timeout'> = {},
+  ): Promise<boolean[]> {
+    supportedOptions('hasAll', options, ['signal', 'timeout']);
+    if (
+      options.timeout !== undefined &&
+      (!Number.isSafeInteger(options.timeout) ||
+        options.timeout < 0 ||
+        options.timeout > 0x7fff_ffff)
+    )
+      throw new InvalidInputError('timeout must be a nonnegative 32-bit integer');
+    if (options.timeout === 0) throw new QueryTimeoutError();
+    return this.run(options, async (_cancel, signal) => {
+      const probes = this.handle.probes();
+      const cache = new TermCache();
+      const answers: boolean[] = [];
       try {
-        found = this.handle.containsAllTerms(text, data);
-      } catch (e) {
-        this.terms.forget();
-        throw nativeError(e);
+        for await (const batch of quadBatches(quads, this.batchLimits(), signal)) {
+          signal.throwIfAborted();
+          const { text, data } = cache.encode(batch);
+          const bits = await probes.containsAllTerms(text, data);
+          for (let i = 0; i < batch.length; i++)
+            answers.push(((bits[i >>> 5] >>> (i & 31)) & 1) === 1);
+        }
+        return answers;
+      } finally {
+        probes.close();
       }
-    } catch (e) {
-      return Promise.reject(e);
-    }
-    const answers = (bits: Uint32Array) => {
-      const out = new Array<boolean>(count);
-      for (let i = 0; i < count; i++) out[i] = ((bits[i >>> 5] >>> (i & 31)) & 1) === 1;
-      return out;
-    };
-    if (found instanceof Uint32Array) return Promise.resolve(answers(found));
-    const pending = found;
-    return this.run<Uint32Array>({}, () => pending).then(answers);
+    });
   }
   private async hasMatch(quad: RDF.Quad) {
     for await (const _ of this.match(quad.subject, quad.predicate, quad.object, quad.graph))
@@ -1300,6 +1452,14 @@ export class Dataset extends Queryable {
     return names.map(storedGraphName);
   }
   async beginTransaction(options: UpdateOptions = {}): Promise<Transaction> {
+    supportedOptions('Transaction', options, [
+      'signal',
+      'timeout',
+      'noWait',
+      'message',
+      'ifHead',
+      'dryRun',
+    ]);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use update dryRun');
     const started = performance.now();
@@ -1343,21 +1503,45 @@ export class Dataset extends Queryable {
     input: RdfInput,
     options: LoadOptions = {},
   ): Promise<{ inserted: bigint; receipt: CommitReceipt }> {
-    if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
-    if (typeof input === 'object' && 'path' in input) return this.loadFiles([input.path], options);
+    checkLoadOptions(options);
+    if (options.transfer && !(input instanceof Uint8Array))
+      throw new UnsupportedError('transfer requires a whole Uint8Array input');
+    if (input && typeof input === 'object' && 'path' in input)
+      return this.loadFiles([input.path], options);
     const json = JSON.stringify({
-      ...JSON.parse(wireOptions(options)),
+      ...wireObject(options),
       toGraph: options.toGraph?.value,
     });
     const progress = makeProgress(options.onProgress);
-    if (typeof input === 'string' || input instanceof Uint8Array) {
-      // Input held whole goes to the addon in one call. A view of shared memory is first
-      // copied by JavaScript into memory of its own, since another thread may write the
-      // shared memory while the addon copies it, and the addon refuses such a view.
-      const whole =
-        typeof input === 'string' || !utilTypes.isSharedArrayBuffer(input.buffer)
-          ? input
-          : new Uint8Array(input);
+    const held = typeof input === 'string' || input instanceof Uint8Array;
+    const small =
+      (typeof input === 'string' || input instanceof Uint8Array) && input.length <= 64 << 10;
+    if (input instanceof Uint8Array) {
+      this.check(true);
+      options.signal?.throwIfAborted();
+      const buffer = input.buffer;
+      if ('detached' in buffer && buffer.detached)
+        throw new InvalidInputError('RDF input is detached');
+      if (options.transfer) {
+        if (
+          utilTypes.isSharedArrayBuffer(buffer) ||
+          input.byteOffset ||
+          input.byteLength !== buffer.byteLength
+        )
+          throw new InvalidInputError('transfer requires a full private ArrayBuffer');
+        try {
+          input = new Uint8Array(structuredClone(buffer, { transfer: [buffer] }));
+        } catch {
+          throw new InvalidInputError('RDF input buffer is not transferable');
+        }
+      } else if (!small || utilTypes.isSharedArrayBuffer(buffer)) {
+        // Snapshot mutable input before the first await. Small private buffers
+        // are already copied synchronously by the addon.
+        input = new Uint8Array(input);
+      }
+    }
+    if (small && (typeof input === 'string' || input instanceof Uint8Array)) {
+      const whole = input;
       try {
         const result = JSON.parse(
           await this.run<string>(
@@ -1375,7 +1559,7 @@ export class Dataset extends Queryable {
       return await this.run(
         options,
         async (cancel, signal) => {
-          const upload = await this.handle.loadStart(json, cancel, progress.callback);
+          const upload = await this.handle.loadStart(json, cancel, progress.callback, held);
           // The worker can stop before the input ends: it fails on a bad prefix, or it
           // commits once a compressed body is complete. Each read of the input and each
           // push races that stop and the caller's abort. One subscription to each is held
@@ -1419,21 +1603,24 @@ export class Dataset extends Queryable {
             () => raise(WORKER_ENDED),
             () => raise(WORKER_ENDED),
           );
-          const chunks = inputChunks(input)[Symbol.asyncIterator]();
+          let chunks: ReturnType<typeof inputIterator> | undefined;
           let inputEnded = false;
           try {
+            chunks = inputIterator(input);
             stream: while (true) {
-              const next = await guard(chunks.next());
+              if (signal.aborted) throw signal.reason;
+              const next = await guard(Promise.resolve(chunks.next()));
               if (next === ABORTED) throw signal.reason;
               if (next === WORKER_ENDED) break;
               if (next.done) {
                 inputEnded = true;
                 break;
               }
-              const chunk = next.value;
-              for (let offset = 0; offset < chunk.length; offset += 64 << 10) {
+              let empty = true;
+              for (const bytes of inputBytes(next.value)) {
+                empty = false;
                 const pushed = await guard(
-                  upload.push(Buffer.from(chunk.subarray(offset, offset + (64 << 10)))).then(
+                  upload.push(Buffer.from(bytes)).then(
                     () => undefined,
                     // a push fails once the worker has dropped its receiver
                     () => WORKER_ENDED,
@@ -1442,6 +1629,7 @@ export class Dataset extends Queryable {
                 if (pushed === ABORTED) throw signal.reason;
                 if (pushed === WORKER_ENDED) break stream;
               }
+              if (empty) await guard(yieldTurn());
             }
             // The worker's own answer is the load's: its receipt when it committed before
             // the input ended, or the error that stopped it.
@@ -1453,7 +1641,13 @@ export class Dataset extends Queryable {
             throw e;
           } finally {
             signal.removeEventListener('abort', abort);
-            void chunks.return?.(undefined).catch(() => {});
+            if (chunks && !inputEnded) {
+              try {
+                void Promise.resolve(chunks.return?.()).catch(() => {});
+              } catch {
+                /* preserve the original failure */
+              }
+            }
             // a Node stream that has not ended is closed, since its iterator's return
             // queues behind a read that a stalled source never answers
             if (!inputEnded && input instanceof Readable && !input.readableEnded) input.destroy();
@@ -1469,7 +1663,8 @@ export class Dataset extends Queryable {
     paths: string[],
     options: LoadOptions = {},
   ): Promise<{ inserted: bigint; receipt: CommitReceipt }> {
-    if (options.dryRun) throw new UnsupportedError('Load dryRun is unsupported; use update dryRun');
+    checkLoadOptions(options);
+    if (options.transfer) throw new UnsupportedError('File loads cannot transfer a buffer');
     const json = JSON.stringify({
       ...JSON.parse(wireOptions(options)),
       toGraph: options.toGraph?.value,
@@ -1637,6 +1832,11 @@ export class Dataset extends Queryable {
     text: string,
     options: QueryOptions & { accept?: string; format?: string } = {},
   ): Promise<ReadableStream<Uint8Array> & { contentType: string }> {
+    options = resolveQueryOptions(this.queryDefaults, options, ['accept', 'format']);
+    if (options.factory !== undefined)
+      throw new UnsupportedError('queryToStream does not use a term factory');
+    if (options.execution === 'eager' && options.allowMaterialization === false)
+      throw new UnsupportedError('Eager execution requires materialization');
     const wire = wireOptions(options);
     const { stream, open } = this.byteStream(options, (cancel) =>
       this.handle.queryStream(text, wire, cancel),
@@ -1735,6 +1935,12 @@ export class PreparedQuery {
     }
     return r.value;
   }
+  describe(
+    bindings?: Record<string, RDF.Term> | Bindings,
+    options: PreparedQueryOptions = {},
+  ): Promise<QuadsResult> {
+    return this.construct(bindings, options);
+  }
   async construct(
     bindings?: Record<string, RDF.Term> | Bindings,
     options: PreparedQueryOptions = {},
@@ -1750,6 +1956,8 @@ export class PreparedQuery {
     bindings?: Record<string, RDF.Term> | Bindings,
     options: PreparedQueryOptions = {},
   ): Promise<BindingsResult | QuadsResult> {
+    if (options.execution !== undefined && options.execution !== 'streaming')
+      throw new UnsupportedError('A prepared cursor requires streaming execution');
     const r = await this.query(bindings, { ...options, execution: 'streaming' });
     if (r.type === 'boolean')
       throw new InvalidInputError('ASK queries cannot be opened as a streaming cursor');
@@ -1771,66 +1979,19 @@ const ABORTED = Symbol('aborted');
 const WORKER_ENDED = Symbol('worker ended');
 type Interrupt = typeof ABORTED | typeof WORKER_ENDED;
 
-function inputChunks(
-  input: Exclude<RdfInput, { path: string }>,
-): AsyncIterableIterator<Uint8Array> {
-  let source: AsyncIterator<string | Uint8Array> | Iterator<string | Uint8Array>;
-  if (typeof input === 'string' || input instanceof Uint8Array) source = [input][Symbol.iterator]();
-  else if (input instanceof ReadableStream) {
-    const reader = input.getReader();
-    let released = false;
-    const release = () => {
-      if (!released) {
-        released = true;
-        reader.releaseLock();
-      }
-    };
-    source = {
-      async next() {
-        try {
-          const row = await reader.read();
-          if (row.done) release();
-          return row;
-        } catch (e) {
-          release();
-          throw e;
-        }
-      },
-      return() {
-        // Cancel the owned reader directly: generator.return() would queue
-        // behind an outstanding read from a stalled source.
-        const cancellation = reader.cancel();
-        release();
-        void cancellation.catch(() => {});
-        return Promise.resolve({ done: true, value: undefined });
-      },
-    };
-  } else source = input[Symbol.asyncIterator]();
-  return {
-    [Symbol.asyncIterator]() {
-      return this;
-    },
-    async next() {
-      const row = await source.next();
-      return row.done
-        ? { done: true, value: undefined }
-        : {
-            done: false,
-            value: typeof row.value === 'string' ? new TextEncoder().encode(row.value) : row.value,
-          };
-    },
-    async return() {
-      await source.return?.();
-      return { done: true, value: undefined };
-    },
-  };
+// Sliced V8 strings can retain the entire dictionary. Decode independent ranges
+// from the UTF-16 backing copy once per entry, including nested triple terms.
+function detachedCells(text: string, data: Uint32Array, f?: RDF.DataFactory) {
+  const bytes = Buffer.from(text, 'utf16le');
+  return wireCells((a, b) => bytes.toString('utf16le', 2 * a, 2 * b), data, f);
 }
+const readCell = (get: () => RDF.Term) => get();
 
-/** The quads of a batch in the binary form that `wireTerms` describes. */
 function decodeQuads({ text, data }: NativeBatch, f?: RDF.DataFactory): RDF.Quad[] {
   const entries = data[0];
   const rows = data[1];
-  const decode = wireTerms(text, data, f);
+  const cellAt = detachedCells(text, data, f);
+  const decode = (id: number) => cellAt(id)();
   const make = f ?? factory;
   const out: RDF.Quad[] = new Array(rows);
   for (let r = 0, cell = 4 + 4 * entries; r < rows; r++, cell += 4)
@@ -1906,6 +2067,7 @@ export class Transaction extends Queryable {
   private inflight = 0;
   private timer?: ReturnType<typeof setTimeout>;
   private longWarningTimer?: ReturnType<typeof setTimeout>;
+  private readonly inputs = new AbortController();
   private results = new Set<{ close(): Promise<void> }>();
   private interrupt!: (reason: unknown) => void;
   readonly interrupted: Promise<never>;
@@ -1916,7 +2078,7 @@ export class Transaction extends Queryable {
     private options: UpdateOptions,
     private release: () => void,
   ) {
-    super();
+    super(ds.options.queryDefaults ?? {});
     this.interrupted = new Promise((_, reject) => {
       this.interrupt = reject;
     });
@@ -2051,11 +2213,24 @@ export class Transaction extends Queryable {
     return result as unknown as BindingsResult | QuadsResult;
   }
   protected read(text: string, options: QueryOptions) {
+    if (options.allowMaterialization === false || options.noWait !== undefined)
+      throw new UnsupportedError(
+        'Transaction queries require eager execution and do not acquire a reader permit',
+      );
     return this.call(options, (cancel) =>
       this.handle.query(text, queryWireOptions(options), cancel),
     );
   }
   async update(text: string, options: UpdateOptions = {}) {
+    supportedOptions('Transaction update', options, [
+      'signal',
+      'timeout',
+      'baseIri',
+      'prefixes',
+      'aggregateErrors',
+      'dryRun',
+      'ifHead',
+    ]);
     if (options.dryRun)
       throw new UnsupportedError('Transaction dryRun is unsupported; use dataset update dryRun');
     if (options.ifHead !== undefined)
@@ -2068,53 +2243,26 @@ export class Transaction extends Queryable {
       ),
     );
   }
-  /** Add an array of quads in one request; the number that were not there. */
   async addBatch(quads: RDF.Quad[]) {
-    return BigInt(await this.write(true, quads));
+    return this.addAll(quads);
   }
-  /**
-   * Add the quads of an array, an iterable or an async iterable, in requests of up to 4096
-   * quads; the number that were not there.
-   */
-  async addAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>) {
-    let inserted = 0;
-    if (Array.isArray(quads)) {
-      for (let i = 0; i < quads.length; i += ADD_BATCH)
-        inserted += await this.write(true, quads.slice(i, i + ADD_BATCH));
-      return BigInt(inserted);
-    }
-    let batch: RDF.Quad[] = [];
-    for await (const q of quads) {
-      batch.push(q);
-      if (batch.length >= ADD_BATCH) {
-        inserted += await this.write(true, batch);
-        batch = [];
+  private writeAll(insert: boolean, quads: QuadInput) {
+    // Reserve the request before the first yield so a later write cannot pass it.
+    const limits = this.batchLimits();
+    return this.call({}, async () => {
+      let changed = 0n;
+      for await (const batch of quadBatches(quads, limits, this.inputs.signal)) {
+        this.inputs.signal.throwIfAborted();
+        changed += BigInt(await this.writeNow(insert, batch));
       }
-    }
-    if (batch.length) inserted += await this.write(true, batch);
-    return BigInt(inserted);
+      return changed;
+    });
   }
-  /**
-   * Remove the quads of an array, an iterable or an async iterable, in requests of up to
-   * 4096 quads; the number that were there.
-   */
-  async deleteAll(quads: Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>) {
-    let deleted = 0;
-    if (Array.isArray(quads)) {
-      for (let i = 0; i < quads.length; i += ADD_BATCH)
-        deleted += await this.write(false, quads.slice(i, i + ADD_BATCH));
-      return BigInt(deleted);
-    }
-    let batch: RDF.Quad[] = [];
-    for await (const q of quads) {
-      batch.push(q);
-      if (batch.length >= ADD_BATCH) {
-        deleted += await this.write(false, batch);
-        batch = [];
-      }
-    }
-    if (batch.length) deleted += await this.write(false, batch);
-    return BigInt(deleted);
+  addAll(quads: QuadInput) {
+    return this.writeAll(true, quads);
+  }
+  deleteAll(quads: QuadInput) {
+    return this.writeAll(false, quads);
   }
   /**
    * Remove every quad that a match of the pattern gives, in one request; the number
@@ -2146,17 +2294,18 @@ export class Transaction extends Queryable {
     return this.writeOne(false, quad);
   }
   match(s?: RDF.Term | null, p?: RDF.Term | null, o?: RDF.Term | null, g?: RDF.Term | null) {
+    const limits = this.batchLimits();
     return deferredQuads(
       this.call<NativeResult>({}, () => {
         const terms = this.ds.terms;
         const { text, data } = terms.pattern(s, p, o, g);
         try {
-          return this.handle.matchedRequest(text, data, defaults.batchSize, defaults.batchBytes);
+          return this.handle.matchedRequest(text, data, limits.batchSize, limits.batchBytes);
         } catch (e) {
           terms.forget();
           throw e;
         }
-      }).then((handle) => this.result(handle, {}, scanInfo) as QuadsResult),
+      }).then((handle) => this.result(handle, limits, scanInfo) as QuadsResult),
     );
   }
   async commit(): Promise<CommitReceipt> {
@@ -2174,6 +2323,7 @@ export class Transaction extends Queryable {
   }
   private end(commit: boolean) {
     this.ended = true;
+    this.inputs.abort(new InvalidInputError('Transaction has ended'));
     if (this.timer) clearTimeout(this.timer);
     if (this.longWarningTimer) clearTimeout(this.longWarningTimer);
     this.options.signal?.removeEventListener('abort', this.abortListener);
@@ -2228,14 +2378,17 @@ export class Catalog {
     private handle: NativeCatalog,
     public readonly path: string | null,
     private options: DatasetOptions,
-  ) {}
+  ) {
+    this.options = { ...options, queryDefaults: snapshotDefaults(options.queryDefaults) };
+  }
   static memory(options: DatasetOptions = {}) {
-    return new Catalog(native.NativeCatalog.memory(JSON.stringify(options)), null, options);
+    return new Catalog(native.NativeCatalog.memory(datasetWire(options)), null, options);
   }
   static async open(path: string, options: DatasetOptions = {}) {
+    options = { ...options, queryDefaults: snapshotDefaults(options.queryDefaults) };
     try {
       return new Catalog(
-        await native.NativeCatalog.open(path, JSON.stringify(options)),
+        await native.NativeCatalog.open(path, datasetWire(options)),
         path,
         options,
       );

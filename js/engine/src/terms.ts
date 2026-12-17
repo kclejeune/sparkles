@@ -1,3 +1,4 @@
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type * as RDF from '@rdfjs/types';
 import { InvalidInputError } from '@sparkles-rdf/common';
 
@@ -35,6 +36,9 @@ export class TermCache {
   private literals = new Map<string, number>();
   private defaultGraph = 0;
   private next = 1;
+  // Count UTF-16 units as well as handles so a stream of wide literals cannot
+  // turn the dictionary into a second unbounded copy of the input.
+  private retainedUnits = 0;
   private reset = false;
   /** the request handed to the addon: the header and the entries, then the cells */
   private head = new Uint32Array(256);
@@ -161,6 +165,8 @@ export class TermCache {
     this.literals.clear();
     this.defaultGraph = 0;
     this.next = 1;
+    this.retainedUnits = 0;
+    this.text = '';
     this.reset = true;
   }
 
@@ -186,14 +192,16 @@ export class TermCache {
     return start;
   }
 
-  private handle() {
-    return this.next < MAX_HANDLES ? this.next++ : 0;
+  private handle(units = 0) {
+    if (this.next >= MAX_HANDLES || this.retainedUnits + units > 4 << 20) return 0;
+    this.retainedUnits += units;
+    return this.next++;
   }
 
   private iri(value: string): number {
     const known = this.iris.get(value);
     if (known !== undefined) return (known | HANDLE_BIT) >>> 0;
-    const h = this.handle();
+    const h = this.handle(value.length);
     const a = this.add(value);
     const e = this.entry(NAMED, h, a, this.units, 0);
     if (h) this.iris.set(value, h);
@@ -235,7 +243,7 @@ export class TermCache {
           a = this.add(term.value);
           b = this.units;
         }
-        const h = this.handle();
+        const h = this.handle(key.length);
         const e = this.entry(kind, h, a, b, c);
         if (h) this.literals.set(key, h);
         return e;
@@ -262,6 +270,97 @@ export class TermCache {
       }
       default:
         throw new InvalidInputError(`a ${term.termType} cannot be stored`);
+    }
+  }
+}
+
+/** quads per request of `addAll` */
+const ADD_BATCH = 4096;
+
+// Upper bound without relying on a cache hit. An entry costs four words, a
+// typed literal also references its datatype and a quoted triple owns children.
+function termBytes(t: RDF.Term): number {
+  if (!t || typeof t.value !== 'string') throw new InvalidInputError('Expected an RDF/JS term');
+  const bytes = 16 + Buffer.byteLength(t.value);
+  if (t.termType === 'Quad')
+    return bytes + termBytes(t.subject) + termBytes(t.predicate) + termBytes(t.object);
+  if (t.termType === 'Literal')
+    return (
+      bytes +
+      (t.language
+        ? Buffer.byteLength(t.language)
+        : 16 + Buffer.byteLength(t.datatype?.value ?? XSD_STRING))
+    );
+  return bytes;
+}
+
+export type QuadInput = Iterable<RDF.Quad> | AsyncIterable<RDF.Quad>;
+
+export async function* quadBatches(
+  input: QuadInput,
+  limits: { batchSize: number; batchBytes: number },
+  signal: AbortSignal,
+) {
+  const source =
+    (input as AsyncIterable<RDF.Quad>)?.[Symbol.asyncIterator]?.() ??
+    (input as Iterable<RDF.Quad>)?.[Symbol.iterator]?.();
+  if (!source) throw new InvalidInputError('Expected an iterable of RDF quads');
+  let batch: RDF.Quad[] = [];
+  let bytes = 32; // header and sentinel
+  let ended = false;
+  let interrupt: ((reason: unknown) => void) | undefined;
+  const abort = () => interrupt?.(signal.reason);
+  signal.addEventListener('abort', abort);
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const next = source.next();
+      const row =
+        'then' in next
+          ? await new Promise<IteratorResult<RDF.Quad>>((resolve, reject) => {
+              interrupt = reject;
+              next.then(resolve, reject);
+              if (signal.aborted) abort();
+            })
+          : next;
+      interrupt = undefined;
+      signal.throwIfAborted();
+      if (row.done) {
+        ended = true;
+        break;
+      }
+      const q = row.value;
+      if (q?.termType !== 'Quad') throw new InvalidInputError('Expected an RDF quad');
+      const size =
+        16 +
+        termBytes(q.subject) +
+        termBytes(q.predicate) +
+        termBytes(q.object) +
+        termBytes(q.graph);
+      if (batch.length && bytes + size > limits.batchBytes) {
+        yield batch;
+        await yieldTurn();
+        batch = [];
+        bytes = 32;
+      }
+      batch.push(q);
+      bytes += size;
+      if (batch.length >= Math.min(ADD_BATCH, limits.batchSize) || bytes >= limits.batchBytes) {
+        yield batch;
+        await yieldTurn();
+        batch = [];
+        bytes = 32;
+      }
+    }
+    if (batch.length) yield batch;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    if (!ended) {
+      try {
+        void Promise.resolve(source.return?.()).catch(() => {});
+      } catch {
+        /* preserve the original failure */
+      }
     }
   }
 }

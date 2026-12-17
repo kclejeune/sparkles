@@ -499,6 +499,10 @@ export class Bindings implements Iterable<[Variable, RDF.Term]> {
         ? noTerms
         : new Map(Array.from(entries, ([k, v]) => [typeof k === 'string' ? k : k.value, v]));
   }
+  /** An independent row with all bound terms materialized. */
+  detach(): Bindings {
+    return new Bindings(this);
+  }
   get size() {
     return this.terms.size;
   }
@@ -536,19 +540,16 @@ export class Bindings implements Iterable<[Variable, RDF.Term]> {
     return Object.fromEntries(this.terms);
   }
 }
-export class LazyBindings extends Bindings {
+export class LazyBindings<T = number> extends Bindings {
   /**
-   * `cells` holds a term index per variable, 0 for unbound, starting at `offset`.
-   * `decode` turns an index into its term.
-   */
-  /**
-   * `index`, when given, maps each name to its position in `names`; a result shares one
+   * Each cell holds a term reference for `decode`, or zero or undefined for unbound.
+   * `index`, when given, maps each name to its position in `names`. A result shares one
    * among its rows, so that `get` need not search `names`.
    */
   constructor(
     private names: string[],
-    private cells: ArrayLike<number>,
-    private decode: (index: number) => RDF.Term,
+    private cells: ArrayLike<T | undefined>,
+    private decode: (index: T) => RDF.Term,
     private offset = 0,
     private index?: ReadonlyMap<string, number>,
   ) {
@@ -604,58 +605,44 @@ export function storedGraphName(tagged: string): NamedNode | BlankNode {
  * cached, with `f` when it is given and with this package's classes otherwise.
  * @internal
  */
-export function wireTerms(
-  text: string,
-  data: Uint32Array,
+export function wireTerms(text: string, data: Uint32Array, f?: RDF.DataFactory) {
+  const cell = wireCells((a, b) => text.slice(a, b), data, f);
+  return (i: number) => cell(i)();
+}
+
+/** A cell retains just its own text and dependencies. Keep this function outside
+ * the dictionary builder so its closures cannot retain the batch or its cache. */
+function lazyTerm(
+  kind: number,
+  value: string,
+  language: string,
   f?: RDF.DataFactory,
-): (index: number) => RDF.Term {
-  const cache: (RDF.Term | undefined)[] = new Array(data[0]);
-  const decode = (i: number): RDF.Term => {
-    const cached = cache[i];
-    if (cached !== undefined) return cached;
-    const m = 4 + 4 * i;
-    const kind = data[m];
-    const a = data[m + 1];
-    const b = data[m + 2];
-    const c = data[m + 3];
-    let term: RDF.Term;
+  first?: () => RDF.Term,
+  second?: () => RDF.Term,
+  third?: () => RDF.Term,
+): () => RDF.Term {
+  let term: RDF.Term | undefined;
+  return () => {
+    if (term) return term;
     switch (kind) {
       case 1:
-        term = f ? f.namedNode(text.slice(a, b)) : trustedNamedNode(text.slice(a, b));
+        term = f ? f.namedNode(value) : (commonDatatypes.get(value) ?? trustedNamedNode(value));
         break;
       case 2:
-        term = f ? f.blankNode(text.slice(a, b)) : new BlankNode(text.slice(a, b));
+        term = f ? f.blankNode(value) : new BlankNode(value);
         break;
       case 3: {
-        let datatype = cache[c] as NamedNode | undefined;
-        if (datatype === undefined) {
-          // a common datatype is shared rather than made again for every batch
-          const d = 4 + 4 * c;
-          const common =
-            f || data[d] !== 1
-              ? undefined
-              : commonDatatypes.get(text.slice(data[d + 1], data[d + 2]));
-          if (common) cache[c] = datatype = common;
-          else datatype = decode(c) as NamedNode;
-        }
-        term = f
-          ? f.literal(text.slice(a, b), datatype)
-          : new Literal(text.slice(a, b), '', datatype);
+        const datatype = first!() as NamedNode;
+        term = f ? f.literal(value, datatype) : new Literal(value, '', datatype);
         break;
       }
       case 4:
       case 5:
       case 6: {
         const direction = kind === 5 ? 'ltr' : kind === 6 ? 'rtl' : '';
-        const language = text.slice(b, c);
         term = f
-          ? f.literal(text.slice(a, b), direction ? { language, direction } : language)
-          : new Literal(
-              text.slice(a, b),
-              language,
-              direction ? rdfDirLangString : rdfLangString,
-              direction,
-            );
+          ? f.literal(value, direction ? { language, direction } : language)
+          : new Literal(value, language, direction ? rdfDirLangString : rdfLangString, direction);
         break;
       }
       case 7:
@@ -663,19 +650,45 @@ export function wireTerms(
         break;
       case 8:
         term = (f ?? factory).quad(
-          decode(a) as RDF.Quad_Subject,
-          decode(b) as RDF.Quad_Predicate,
-          decode(c) as RDF.Quad_Object,
+          first!() as RDF.Quad_Subject,
+          second!() as RDF.Quad_Predicate,
+          third!() as RDF.Quad_Object,
           f ? f.defaultGraph() : defaultGraph,
         );
         break;
       default:
         throw new InvalidInputError(`Unknown term kind ${kind} in a result batch`);
     }
-    cache[i] = term;
     return term;
   };
-  return decode;
+}
+
+/** @internal The caller supplies a substring copy that cannot pin the batch text. */
+export function wireCells(
+  copy: (a: number, b: number) => string,
+  data: Uint32Array,
+  f?: RDF.DataFactory,
+) {
+  const cache: (() => RDF.Term)[] = new Array(data[0]);
+  function cell(i: number): () => RDF.Term {
+    if (cache[i]) return cache[i];
+    const m = 4 + 4 * i;
+    const kind = data[m],
+      a = data[m + 1],
+      b = data[m + 2],
+      c = data[m + 3];
+    return (cache[i] =
+      kind === 8
+        ? lazyTerm(kind, '', '', f, cell(a), cell(b), cell(c))
+        : lazyTerm(
+            kind,
+            copy(a, b),
+            kind >= 4 && kind <= 6 ? copy(b, c) : '',
+            f,
+            kind === 3 ? cell(c) : undefined,
+          ));
+  }
+  return cell;
 }
 
 export interface ProgressEvent {
@@ -696,6 +709,204 @@ export interface InferenceOverrides {
   profile?: 'auto' | 'rdfs' | 'rdfs-simple' | 'owl-rl' | 'owl-ql';
   maxDerived?: number;
 }
+export type DescribeMode = 'cbd' | 'scbd' | 'outgoing';
+export interface DescribeOptions {
+  mode?: DescribeMode;
+  labels?: boolean;
+  reifiers?: boolean;
+  maxTriples?: number;
+  maxDepth?: number;
+}
+
+/** Reject unsupported controls before calling a transport or opening a cursor. */
+export function supportedOptions(operation: string, options: object, keys: readonly string[]) {
+  if (!options || Object.prototype.toString.call(options) !== '[object Object]')
+    throw new InvalidInputError(`${operation} options must be an object`);
+  for (const [key, value] of Object.entries(options))
+    if (value !== undefined && !keys.includes(key))
+      throw new UnsupportedError(`${operation} does not support ${key}`, {
+        operation,
+        option: key,
+      });
+}
+
+export function describeOptions(value: DescribeMode | DescribeOptions): DescribeOptions {
+  const options = typeof value === 'string' ? { mode: value } : value;
+  supportedOptions('DESCRIBE', options, ['mode', 'labels', 'reifiers', 'maxTriples', 'maxDepth']);
+  const out = { ...options };
+  if (out.mode !== undefined) {
+    if (
+      typeof out.mode !== 'string' ||
+      !['cbd', 'scbd', 'outgoing'].includes(out.mode.trim().toLowerCase())
+    )
+      throw new InvalidInputError('DESCRIBE mode must be cbd, scbd or outgoing');
+    out.mode = out.mode.trim().toLowerCase() as DescribeMode;
+  }
+  for (const key of ['labels', 'reifiers'] as const)
+    if (out[key] !== undefined && typeof out[key] !== 'boolean')
+      throw new InvalidInputError(`DESCRIBE ${key} must be boolean`);
+  for (const key of ['maxDepth', 'maxTriples'] as const) {
+    const limit = out[key];
+    if (
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit <= 0 || (key === 'maxDepth' && limit > 0xffff_ffff))
+    )
+      throw new InvalidInputError(`DESCRIBE ${key} must be a positive integer in range`);
+  }
+  return out;
+}
+
+/** Defaults belong to one client. Cancellation and initial bindings belong to a call. */
+export type QueryDefaults = Omit<QueryOptions, 'signal' | 'onProgress' | 'bindings'>;
+
+export function snapshotDefaults(defaults: QueryDefaults = {}): QueryDefaults {
+  supportedOptions(
+    'Query defaults',
+    defaults,
+    queryKeys.filter((k) => k !== 'signal' && k !== 'bindings'),
+  );
+  const { factory, ...data } = resolveQueryOptions({}, defaults);
+  return { ...structuredClone(data), factory };
+}
+
+export const updateKeys = [
+  'signal',
+  'timeout',
+  'baseIri',
+  'prefixes',
+  'aggregateErrors',
+  'message',
+  'noWait',
+  'ifHead',
+  'dryRun',
+] as const;
+
+const queryKeys = [
+  'signal',
+  'timeout',
+  'baseIri',
+  'prefixes',
+  'at',
+  'aggregateErrors',
+  'includeInferred',
+  'inference',
+  'noCache',
+  'execution',
+  'allowMaterialization',
+  'unionDefaultGraph',
+  'bindings',
+  'defaultGraph',
+  'namedGraphs',
+  'maxRows',
+  'maxMemoryBytes',
+  'maxRowsProduced',
+  'factory',
+  'batchSize',
+  'batchBytes',
+  'describe',
+  'noWait',
+];
+
+export function resolveQueryOptions<T extends QueryOptions>(
+  defaults: QueryDefaults,
+  options: T,
+  extra: readonly string[] = [],
+): QueryOptions & T {
+  supportedOptions('Query', options, [...queryKeys, ...extra]);
+  const q = { ...defaults, ...options };
+  // Null historically means inherit for these two read controls.
+  if (q.at === null) delete q.at;
+  if (q.includeInferred === null) delete q.includeInferred;
+  if (q.baseIri !== undefined && typeof q.baseIri !== 'string')
+    throw new InvalidInputError('baseIri must be a string');
+  if (
+    q.prefixes !== undefined &&
+    (Object.prototype.toString.call(q.prefixes) !== '[object Object]' ||
+      Object.values(q.prefixes).some((value) => typeof value !== 'string'))
+  )
+    throw new InvalidInputError('prefixes must map names to strings');
+  if (
+    q.bindings !== undefined &&
+    !(q.bindings instanceof Bindings) &&
+    Object.prototype.toString.call(q.bindings) !== '[object Object]'
+  )
+    throw new InvalidInputError('bindings must be a Bindings or a record of terms');
+  if (q.inference !== undefined) {
+    if (
+      Object.prototype.toString.call(q.inference) !== '[object Object]' ||
+      Object.keys(q.inference).some((k) => !['mode', 'profile', 'maxDerived'].includes(k))
+    )
+      throw new InvalidInputError('Invalid inference options');
+    const { mode, profile, maxDerived } = q.inference;
+    if (mode !== undefined && q.includeInferred !== undefined)
+      throw new InvalidInputError('Choose either includeInferred or inference.mode');
+    if (mode !== undefined && !['off', 'materialized', 'demand', 'auto'].includes(mode))
+      throw new InvalidInputError('Invalid inference mode');
+    if (
+      profile !== undefined &&
+      !['auto', 'rdfs', 'rdfs-simple', 'owl-rl', 'owl-ql'].includes(profile)
+    )
+      throw new InvalidInputError('Invalid inference profile');
+    if (maxDerived !== undefined && (!Number.isSafeInteger(maxDerived) || maxDerived <= 0))
+      throw new InvalidInputError('maxDerived must be a positive safe integer');
+    if (
+      (mode === 'off' || mode === 'materialized' || q.includeInferred !== undefined) &&
+      (profile !== undefined || maxDerived !== undefined)
+    )
+      throw new InvalidInputError('profile and maxDerived require demand or auto reasoning');
+  }
+  if (q.describe !== undefined) q.describe = describeOptions(q.describe);
+  for (const key of [
+    'noCache',
+    'unionDefaultGraph',
+    'includeInferred',
+    'allowMaterialization',
+    'noWait',
+  ] as const)
+    if (q[key] !== undefined && typeof q[key] !== 'boolean')
+      throw new InvalidInputError(`${key} must be boolean`);
+  if (q.execution !== undefined && !['auto', 'streaming', 'eager'].includes(q.execution))
+    throw new InvalidInputError('execution must be eager, streaming or auto');
+  if (q.aggregateErrors !== undefined && !['jena', 'sparkles', 'spec'].includes(q.aggregateErrors))
+    throw new InvalidInputError('aggregateErrors must be jena, sparkles or spec');
+  for (const key of [
+    'maxRows',
+    'maxRowsProduced',
+    'maxMemoryBytes',
+    'batchSize',
+    'batchBytes',
+  ] as const) {
+    const n = q[key];
+    if (
+      n !== undefined &&
+      (!Number.isSafeInteger(n) || n <= 0 || (key.startsWith('batch') && n > 0xffff_ffff))
+    )
+      throw new InvalidInputError(`${key} must be a positive integer in range`);
+  }
+  if (
+    q.timeout !== undefined &&
+    (!Number.isSafeInteger(q.timeout) || q.timeout < 0 || q.timeout > 0x7fff_ffff)
+  )
+    throw new InvalidInputError('timeout must be a nonnegative 32-bit integer');
+  if (
+    q.at !== undefined &&
+    !(
+      typeof q.at === 'string' ||
+      typeof q.at === 'bigint' ||
+      typeof q.at === 'number' ||
+      (q.at instanceof Date && Number.isFinite(q.at.getTime()))
+    )
+  )
+    throw new InvalidInputError('at must be a commit, date or snapshot reference');
+  for (const key of ['defaultGraph', 'namedGraphs'] as const)
+    if (
+      q[key] !== undefined &&
+      (!Array.isArray(q[key]) || q[key].some((v) => typeof v !== 'string'))
+    )
+      throw new InvalidInputError(`${key} must be an array of graph IRIs`);
+  return q;
+}
+
 export interface QueryOptions extends OperationOptions {
   /**
    * How the query runs. `auto`, the default, streams the plans that measured faster and
@@ -721,7 +932,8 @@ export interface QueryOptions extends OperationOptions {
   factory?: RDF.DataFactory;
   batchSize?: number;
   batchBytes?: number;
-  describe?: string | Record<string, unknown>;
+  describe?: DescribeMode | DescribeOptions;
+  noWait?: boolean;
   /** How the query's MIN, MAX, AVG and GROUP_CONCAT treat errors, over the dataset's setting. */
   aggregateErrors?: 'jena' | 'sparkles' | 'spec';
 }
@@ -781,11 +993,38 @@ export type QueryResult =
   | BindingsResult
   | QuadsResult
   | { type: 'boolean'; value: boolean; plan?: unknown; timing?: unknown };
+export type AggregateErrors = 'jena' | 'sparkles' | 'spec';
+export interface AggregateErrorsSetting {
+  mode: AggregateErrors;
+  source?: 'dataset' | 'default';
+  modes?: AggregateErrors[];
+}
+export function aggregateSetting(value: AggregateErrorsSetting): AggregateErrorsSetting {
+  supportedOptions('Aggregate errors', value, ['mode', 'source', 'modes']);
+  if (!['jena', 'sparkles', 'spec'].includes(value.mode))
+    throw new InvalidInputError('aggregateErrors must be jena, sparkles or spec');
+  return value;
+}
+
+export interface QuerySetting<T> {
+  get(options?: OperationOptions): Promise<T>;
+  set(value: T, options?: OperationOptions): Promise<T>;
+  reset(options?: OperationOptions): Promise<T>;
+}
+export interface QueryAdministration {
+  readonly settings: {
+    describe: QuerySetting<DescribeOptions>;
+    aggregateErrors: QuerySetting<AggregateErrorsSetting>;
+  };
+  explain(text: string, options?: QueryOptions): Promise<{ algebra: string; plan: object }>;
+}
+
 export interface SparqlDataset {
   query(q: string, o?: QueryOptions): Promise<QueryResult>;
   select(q: string, o?: QueryOptions): Promise<BindingsResult>;
   ask(q: string, o?: QueryOptions): Promise<boolean>;
   construct(q: string, o?: QueryOptions): Promise<QuadsResult>;
+  describe(q: string, o?: QueryOptions): Promise<QuadsResult>;
   update(u: string, o?: UpdateOptions): Promise<UpdateResult>;
 }
 function checkedU64(value: unknown, name: string): bigint {

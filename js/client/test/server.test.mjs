@@ -85,6 +85,13 @@ test(
       });
       assert.equal(inserted.inserted, 1n);
       assert.equal(inserted.receipt.commit.seq, 1n);
+      assert.equal((await main.settings.describe.set({ mode: 'scbd' })).mode, 'scbd');
+      assert.equal((await main.settings.describe.get()).mode, 'scbd');
+      const description = await main.describe('DESCRIBE <urn:s>', { describe: 'cbd' });
+      assert.equal((await description.toArray())[0].object.value, 'héllo');
+      assert.equal((await main.settings.describe.reset()).mode, 'cbd');
+      assert.equal((await main.settings.aggregateErrors.set({ mode: 'spec' })).mode, 'spec');
+      await main.settings.aggregateErrors.reset();
       const create = await client.api.POST('/$/branches/{ds}', {
         params: { path: { ds: 'wiki' } },
         body: { name: 'work' },

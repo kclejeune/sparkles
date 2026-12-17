@@ -69,6 +69,10 @@ export interface NativePreparedQuery {
   execute(options: string, cancel: NativeCancellation): Promise<NativeResult>;
   close(): void;
 }
+export interface NativeProbes {
+  containsAllTerms(text: string, data: Uint32Array): Uint32Array | Promise<Uint32Array>;
+  close(): void;
+}
 export interface NativeDataset {
   identity(): string;
   contextIdentity(): string;
@@ -88,11 +92,7 @@ export interface NativeDataset {
   ): NativeBatch | NativeResult | null;
   /** whether the quad of a `TermCache` request is there, in memory; null for a dataset on disk */
   containsTerms(text: string, data: Uint32Array): boolean | null;
-  /**
-   * whether each quad of a `TermCache` request is there, as a bit array in the order of
-   * the request; a promise for a long request or a dataset on disk
-   */
-  containsAllTerms(text: string, data: Uint32Array): Uint32Array | Promise<Uint32Array>;
+  probes(): NativeProbes;
   matched(pattern: string, firstRows?: number, firstBytes?: number): Promise<NativeResult>;
   /** a match of a `TermCache` pattern on the pool, read before the call returns */
   matchedRequest(
@@ -154,6 +154,7 @@ export interface NativeDataset {
     options: string,
     cancel: NativeCancellation,
     onProgress?: NativeProgressCallback,
+    held?: boolean,
   ): Promise<NativeUpload>;
   /**
    * load text or bytes held whole; a view of a `SharedArrayBuffer` is refused, and is

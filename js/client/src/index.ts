@@ -20,6 +20,17 @@ import {
   receiptOf,
   unsigned,
   type QueryOptions,
+  type QueryDefaults,
+  type QueryAdministration,
+  type QuerySetting,
+  type DescribeOptions,
+  type OperationOptions,
+  describeOptions,
+  aggregateSetting,
+  snapshotDefaults,
+  resolveQueryOptions,
+  supportedOptions,
+  updateKeys,
   type UpdateOptions,
   type BindingsResult,
   type QuadsResult,
@@ -79,6 +90,7 @@ export interface RemoteCommitPage {
 }
 
 export interface ClientOptions {
+  queryDefaults?: QueryDefaults;
   token?: string;
   basic?: { username: string; password: string };
   credentials?: RequestCredentials;
@@ -318,9 +330,8 @@ function params(options: QueryOptions | UpdateOptions, sparkles: boolean): URLSe
   }
   const q = options as QueryOptions;
   if (q.execution !== undefined) {
-    if (!sparkles && q.execution !== 'eager')
-      throw new InvalidInputError('Streaming execution requires a Sparkles endpoint');
-    if (sparkles) p.set('execution', q.execution);
+    if (!sparkles) throw new UnsupportedError('Plain endpoints do not support execution');
+    p.set('execution', q.execution);
   }
   if (q.unionDefaultGraph !== undefined)
     throw new UnsupportedError('Remote queries cannot override the union default graph setting');
@@ -343,31 +354,9 @@ function params(options: QueryOptions | UpdateOptions, sparkles: boolean): URLSe
     p.set('reasoning', String(q.includeInferred));
   }
   if (q.inference !== undefined) {
-    if (
-      !q.inference ||
-      typeof q.inference !== 'object' ||
-      Array.isArray(q.inference) ||
-      Object.keys(q.inference).some((k) => !['mode', 'profile', 'maxDerived'].includes(k))
-    )
-      throw new InvalidInputError('Invalid inference options');
     const { mode, profile, maxDerived } = q.inference;
-    if (mode !== undefined) {
-      if (q.includeInferred !== undefined)
-        throw new InvalidInputError('Choose either includeInferred or inference.mode');
-      if (!['off', 'materialized', 'demand', 'auto'].includes(mode))
-        throw new InvalidInputError('Invalid inference mode');
-      p.set('reasoning', mode === 'off' ? 'false' : mode);
-    }
-    if (
-      (mode === 'off' || mode === 'materialized' || q.includeInferred !== undefined) &&
-      (profile !== undefined || maxDerived !== undefined)
-    )
-      throw new InvalidInputError('profile and maxDerived require demand or auto reasoning');
-    if (profile !== undefined) {
-      if (!['auto', 'rdfs', 'rdfs-simple', 'owl-rl', 'owl-ql'].includes(profile))
-        throw new InvalidInputError('Invalid inference profile');
-      p.set('reasoningProfile', profile);
-    }
+    if (mode !== undefined) p.set('reasoning', mode === 'off' ? 'false' : mode);
+    if (profile !== undefined) p.set('reasoningProfile', profile);
     if (maxDerived !== undefined) p.set('maxDerived', positive(maxDerived, 'maxDerived'));
   }
   if (q.maxRows !== undefined) p.set('max-rows', positive(q.maxRows, 'maxRows'));
@@ -380,24 +369,15 @@ function params(options: QueryOptions | UpdateOptions, sparkles: boolean): URLSe
     p.set('memory-mb', String(q.maxMemoryBytes / (1 << 20)));
   }
   if (q.describe !== undefined) {
-    if (typeof q.describe === 'string') p.set('describe', q.describe);
-    else
-      for (const [key, value] of Object.entries(q.describe)) {
-        const parameter: Record<string, string> = {
-          mode: 'describe',
-          labels: 'describe-labels',
-          reifiers: 'describe-reifiers',
-          maxTriples: 'describe-max-triples',
-          maxDepth: 'describe-max-depth',
-        };
-        if (!parameter[key]) throw new UnsupportedError(`Remote DESCRIBE does not support ${key}`);
-        if (['labels', 'reifiers'].includes(key) && typeof value !== 'boolean')
-          throw new InvalidInputError(`${key} must be boolean`);
-        if (['maxTriples', 'maxDepth'].includes(key)) positive(value as number, key);
-        if (key === 'mode' && typeof value !== 'string')
-          throw new InvalidInputError('DESCRIBE mode must be a string');
-        p.set(parameter[key], String(value));
-      }
+    const parameters = {
+      mode: 'describe',
+      labels: 'describe-labels',
+      reifiers: 'describe-reifiers',
+      maxTriples: 'describe-max-triples',
+      maxDepth: 'describe-max-depth',
+    };
+    for (const [key, value] of Object.entries(q.describe))
+      if (value !== undefined) p.set(parameters[key as keyof typeof parameters], String(value));
   }
   if (q.aggregateErrors !== undefined) {
     if (!['jena', 'sparkles', 'spec'].includes(q.aggregateErrors))
@@ -432,6 +412,21 @@ function writeHeaders(options: UpdateOptions, sparkles: boolean): Headers {
 
 export class SparklesClient {
   readonly api;
+  private readonly defaults: QueryDefaults;
+  /** @internal */
+  queryOptions(options: QueryOptions) {
+    const q = resolveQueryOptions(this.defaults, options);
+    for (const key of [
+      'allowMaterialization',
+      'noWait',
+      'bindings',
+      'batchSize',
+      'batchBytes',
+      'unionDefaultGraph',
+    ] as const)
+      if (q[key] !== undefined) throw new UnsupportedError(`Remote queries do not support ${key}`);
+    return q;
+  }
   private transport: (
     input: RequestInfo | URL,
     init?: RequestInit,
@@ -444,6 +439,8 @@ export class SparklesClient {
     baseUrl: string,
     private options: ClientOptions = {},
   ) {
+    this.defaults = snapshotDefaults(options.queryDefaults);
+    this.options = options = { ...options, basic: options.basic && { ...options.basic } };
     const base = httpUrl(baseUrl);
     if (base.search)
       throw new InvalidInputError(
@@ -693,7 +690,60 @@ class RemoteResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
   }
 }
 
-export class RemoteDataset implements SparqlDataset {
+export class RemoteDataset implements SparqlDataset, QueryAdministration {
+  readonly settings = {
+    describe: this.setting<DescribeOptions>('describe', describeOptions, (value) => {
+      const { source: _source, modes: _modes, maxDepth, maxTriples, ...rest } = value;
+      if (!rest.mode || typeof rest.labels !== 'boolean' || typeof rest.reifiers !== 'boolean')
+        throw new InvalidInputError('Malformed DESCRIBE settings');
+      return describeOptions({
+        ...rest,
+        ...(maxDepth == null ? {} : { maxDepth }),
+        ...(maxTriples == null ? {} : { maxTriples }),
+      });
+    }),
+    aggregateErrors: this.setting('aggregate-errors', aggregateSetting, aggregateSetting),
+  };
+
+  private setting<T>(
+    kind: string,
+    encode: (value: T) => T,
+    decode: (value: any) => T,
+  ): QuerySetting<T> {
+    const call = async (
+      method: 'GET' | 'PUT' | 'DELETE',
+      options: OperationOptions = {},
+      value?: T,
+    ) => {
+      if (this.name === undefined || this.branch !== undefined)
+        throw new UnsupportedError('Query settings require an unbranched Sparkles dataset');
+      supportedOptions(kind, options, ['timeout', 'signal']);
+      const body = method === 'PUT' ? JSON.stringify(encode(value!)) : undefined;
+      const response = await this.client.request(
+        `/$/${kind}/${encodeURIComponent(this.name)}`,
+        {
+          method,
+          signal: operationSignal(options),
+          body,
+          headers: body ? { 'content-type': 'application/json' } : undefined,
+        },
+        method === 'GET',
+      );
+      const result = await response.json().catch((cause) => {
+        if (!(cause instanceof SyntaxError)) throw cause;
+        throw new InvalidInputError(`Malformed ${kind} response`);
+      });
+      if (!result || typeof result !== 'object' || Array.isArray(result))
+        throw new InvalidInputError(`Malformed ${kind} response`);
+      return decode(result);
+    };
+    return {
+      get: (o) => call('GET', o),
+      set: (v, o) => call('PUT', o, v),
+      reset: (o) => call('DELETE', o),
+    };
+  }
+
   readonly graphs;
   constructor(
     private client: SparklesClient,
@@ -740,17 +790,18 @@ export class RemoteDataset implements SparqlDataset {
   ): Promise<components['schemas']['Explain']> {
     if (this.name === undefined)
       throw new UnsupportedError('Plain endpoints do not support Explain');
-    for (const key of [
-      'execution',
-      'bindings',
-      'defaultGraph',
-      'namedGraphs',
-      'describe',
-      'maxRows',
-      'maxRowsProduced',
-      'maxMemoryBytes',
-    ] as const)
-      if (options[key] !== undefined) throw new UnsupportedError(`Explain does not support ${key}`);
+    supportedOptions('Explain', options, [
+      'signal',
+      'timeout',
+      'baseIri',
+      'prefixes',
+      'at',
+      'includeInferred',
+      'inference',
+      'aggregateErrors',
+      'noCache',
+    ]);
+    options = resolveQueryOptions({}, options);
     const response = await this.client.request(
       withParams(this.path('explain'), params(options, true)),
       {
@@ -781,8 +832,7 @@ export class RemoteDataset implements SparqlDataset {
     return result;
   }
   async query(text: string, options: QueryOptions = {}): Promise<QueryResult> {
-    if (options.bindings !== undefined)
-      throw new UnsupportedError('Remote pre-bound variables require stored-query parameters');
+    options = this.client.queryOptions(options);
     const signal = operationSignal(options),
       p = params(options, this.name !== undefined);
     for (const graph of options.defaultGraph ?? [])
@@ -886,6 +936,9 @@ export class RemoteDataset implements SparqlDataset {
     }
     return r.value;
   }
+  describe(text: string, options: QueryOptions = {}) {
+    return this.construct(text, options);
+  }
   async construct(text: string, options: QueryOptions = {}) {
     const r = await this.query(text, options);
     if (r.type !== 'quads') {
@@ -903,6 +956,11 @@ export class RemoteDataset implements SparqlDataset {
     options: BatchOptions,
     statements?: number,
   ): Promise<UpdateResult> {
+    supportedOptions(
+      'Update',
+      options,
+      statements === undefined ? updateKeys : [...updateKeys, 'maxRequestBytes'],
+    );
     const signal = operationSignal(options),
       p = params(options, this.name !== undefined),
       headers = writeHeaders(options, this.name !== undefined);
@@ -944,6 +1002,7 @@ export class RemoteDataset implements SparqlDataset {
   async previewUpdate(text: string, options: UpdatePreviewOptions = {}): Promise<UpdatePreview> {
     if (this.name === undefined)
       throw new UnsupportedError('Plain SPARQL endpoints do not support Sparkles update previews');
+    supportedOptions('Update preview', options, [...updateKeys, 'changes']);
     const signal = operationSignal(options);
     const body = prologue(text, options);
     const p = params(options, true);
@@ -1010,7 +1069,8 @@ export class RemoteDataset implements SparqlDataset {
     input: readonly string[] | ((batch: BatchCollector) => unknown),
     options: BatchOptions = {},
   ): Promise<UpdateResult> {
-    if (options.dryRun) throw new UnsupportedError('Remote writes do not support dryRun');
+    supportedOptions('Batch', options, [...updateKeys, 'maxRequestBytes']);
+    writeHeaders(options, this.name !== undefined);
     let updates: readonly string[];
     if (typeof input === 'function') {
       const collected: string[] = [];
@@ -1052,27 +1112,25 @@ export class RemoteDataset implements SparqlDataset {
     metadata: { contentType?: string; ifMatch?: string },
     options: QueryOptions | UpdateOptions,
   ) {
-    const q = options as QueryOptions;
-    for (const key of [
-      'bindings',
-      'defaultGraph',
-      'namedGraphs',
-      'describe',
-      'aggregateErrors',
-      'batchSize',
-      'batchBytes',
-      'includeInferred',
-      'inference',
-      'maxRows',
-      'maxRowsProduced',
-      'maxMemoryBytes',
-      'factory',
-      'noCache',
-      'unionDefaultGraph',
-    ] as const)
-      if (q[key] !== undefined) throw new UnsupportedError(`Graph Store does not support ${key}`);
-    if (options.baseIri !== undefined || options.prefixes !== undefined)
-      throw new UnsupportedError('Graph Store data must carry its own base IRI and prefixes');
+    supportedOptions(
+      'Graph Store',
+      options,
+      method === 'GET'
+        ? ['signal', 'timeout', 'at']
+        : [
+            'signal',
+            'timeout',
+            'message',
+            'ifHead',
+            'dryRun',
+            'noWait',
+            ...(method === 'PUT'
+              ? ['contentType', 'ifMatch']
+              : method === 'POST'
+                ? ['contentType']
+                : []),
+          ],
+    );
     const signal = operationSignal(options),
       p = params(options, this.name !== undefined);
     if (!graph || graph.termType === 'DefaultGraph') p.set('default', '');
@@ -1102,9 +1160,11 @@ export class RemoteDataset implements SparqlDataset {
       limit?: number;
       before?: number | bigint;
       after?: number | bigint;
+      timeout?: number;
       signal?: AbortSignal;
     } = {},
   ) {
+    supportedOptions('Commits', options, ['signal', 'timeout', 'before', 'after', 'limit']);
     if (this.name === undefined) throw new UnsupportedError('Plain endpoint has no history');
     if (options.before !== undefined && options.after !== undefined)
       throw new InvalidInputError('Choose before or after');
@@ -1117,7 +1177,7 @@ export class RemoteDataset implements SparqlDataset {
     const body = (await (
       await this.client.request(
         withParams(`/\$/commits/${encodeURIComponent(this.name)}`, p),
-        { signal: options.signal },
+        { signal: operationSignal(options) },
         true,
       )
     ).json()) as Record<string, any>;
