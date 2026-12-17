@@ -3731,7 +3731,7 @@ enum State {
     /// A leaf ARQ property function (`Kind::PropertyFn` without plan inputs), streamed
     /// under the memory budget.
     PropertyFn(Box<propertyfn::PropertyFn>),
-    /// A text search without a limit, which holds its hits and decodes rows from them.
+    /// A constant text search, which holds its hits and decodes rows from them.
     Text(Box<text::Text>),
     /// A history query without a limit or input, read a page of whole commits at a time.
     History(Box<history::History>),
@@ -4404,7 +4404,7 @@ impl Operator {
         let service_reader = service::eligible(&node);
         // A leaf ARQ property function streams its rows under the memory budget.
         let propertyfn_reader = propertyfn::eligible(&node);
-        // A text search without a limit holds its hits and decodes rows as they are read.
+        // A constant text search holds its hits and decodes rows as they are read.
         let text_reader = text::eligible(&node);
         // A history query without a limit holds a page of its changes at a time.
         let history_reader = history::eligible(&node);
