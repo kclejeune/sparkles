@@ -1,7 +1,7 @@
 //! The projection: compressed sparse rows over dense node indexes (spec F14 §3).
 
 use super::memory::{self, Buffer, Growing, Reservation, Work};
-use super::{Control, Par};
+use super::{CHECK_EVERY, Control, Par};
 use crate::Result;
 use std::sync::OnceLock;
 
@@ -348,6 +348,19 @@ impl<'a> GraphView<'a> {
             }
             if !counted {
                 let units = self.out.deg(u) + if self.symmetric { 0 } else { inn.deg(u) };
+                if units >= CHECK_EVERY {
+                    let other = if self.symmetric { &[][..] } else { inn.row(u) };
+                    try_for_each_simple_neighbour(
+                        u,
+                        self.out.row(u),
+                        other,
+                        &mut work,
+                        "simple-rows",
+                        |v, _| adj.push(v),
+                    )?;
+                    off[u as usize + 1] = adj.len() as u64;
+                    continue;
+                }
                 work.tick_n(units + 1, "simple-rows")?;
             }
             let start = adj.len();
@@ -706,6 +719,55 @@ impl Graph {
     pub fn weighted_sym(&self, ctl: &Control) -> Result<Csr> {
         self.as_view().weighted_sym(ctl)
     }
+}
+
+/// Visit each unique neighbour `v != u` present in sorted `out_row` and/or `in_row`,
+/// passing its direction multiplicity (`1` for one direction, `2` for reciprocal edges).
+#[inline]
+pub(super) fn try_for_each_simple_neighbour(
+    u: u32,
+    out_row: &[u32],
+    in_row: &[u32],
+    work: &mut Work<'_>,
+    phase: &'static str,
+    mut f: impl FnMut(u32, u8) -> Result<()>,
+) -> Result<()> {
+    // Poll on raw edges. Even a single repeated neighbour may span many intervals.
+    let edges = out_row.len() + in_row.len();
+    let hub = edges >= CHECK_EVERY;
+    work.tick_n(if hub { 1 } else { edges + 1 }, phase)?;
+    let (mut i, mut j) = (0, 0);
+    while i < out_row.len() || j < in_row.len() {
+        let next = match (out_row.get(i), in_row.get(j)) {
+            (Some(&a), Some(&b)) => a.min(b),
+            (Some(&a), None) => a,
+            (None, Some(&b)) => b,
+            (None, None) => break,
+        };
+        let mut mult = 0u8;
+        if i < out_row.len() && out_row[i] == next {
+            mult += 1;
+            while i < out_row.len() && out_row[i] == next {
+                if hub {
+                    work.tick(phase)?;
+                }
+                i += 1;
+            }
+        }
+        if j < in_row.len() && in_row[j] == next {
+            mult += 1;
+            while j < in_row.len() && in_row[j] == next {
+                if hub {
+                    work.tick(phase)?;
+                }
+                j += 1;
+            }
+        }
+        if next != u {
+            f(next, mult)?;
+        }
+    }
+    Ok(())
 }
 
 /// Append the merge of two sorted rows.

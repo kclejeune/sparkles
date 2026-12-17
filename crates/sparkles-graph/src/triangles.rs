@@ -5,7 +5,7 @@
 //! the arboricity of the graph. Each triangle is found once and counted for its three
 //! nodes with atomic adds, which do not depend on the order.
 
-use super::graph::GraphView;
+use super::graph::{GraphView, try_for_each_simple_neighbour};
 use super::memory::{Buffer, Growing, Work};
 use super::{BLOCK, CHECK_EVERY, Control, Csr, Graph, Par, bad};
 use crate::Result;
@@ -62,12 +62,15 @@ fn count_in_u64(s: &Csr, par: &Par, ctl: &Control) -> Result<Buffer<AtomicU64>> 
     for u in 0..n as u32 {
         let start = adj.len();
         let row = s.row(u);
-        work.tick_n(row.len() + 1, "triangles-orient")?;
+        work.tick("triangles-orient")?;
         let ru = rank[u as usize];
-        for &v in row {
-            let rv = rank[v as usize];
-            if rv > ru {
-                adj.push(rv)?;
+        for chunk in row.chunks(CHECK_EVERY) {
+            work.tick_n(chunk.len(), "triangles-orient")?;
+            for &v in chunk {
+                let rv = rank[v as usize];
+                if rv > ru {
+                    adj.push(rv)?;
+                }
             }
         }
         adj[start..].sort_unstable();
@@ -190,43 +193,6 @@ pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clu
     })
 }
 
-/// Visit each unique neighbour `v != u` present in sorted `out_row` and/or `in_row`,
-/// passing its direction multiplicity (`1` for one direction, `2` for reciprocal edges).
-#[inline]
-fn try_for_each_simple_neighbour(
-    u: u32,
-    out_row: &[u32],
-    in_row: &[u32],
-    mut f: impl FnMut(u32, u8) -> Result<()>,
-) -> Result<()> {
-    let (mut i, mut j) = (0, 0);
-    while i < out_row.len() || j < in_row.len() {
-        let next = match (out_row.get(i), in_row.get(j)) {
-            (Some(&a), Some(&b)) => a.min(b),
-            (Some(&a), None) => a,
-            (None, Some(&b)) => b,
-            (None, None) => break,
-        };
-        let mut mult = 0u8;
-        if i < out_row.len() && out_row[i] == next {
-            mult += 1;
-            while i < out_row.len() && out_row[i] == next {
-                i += 1;
-            }
-        }
-        if j < in_row.len() && in_row[j] == next {
-            mult += 1;
-            while j < in_row.len() && in_row[j] == next {
-                j += 1;
-            }
-        }
-        if next != u {
-            f(next, mult)?;
-        }
-    }
-    Ok(())
-}
-
 /// Out-of-line polling loop for directed triangle merges whose node exceeds one interval.
 #[inline(never)]
 fn large_directed<'a>(
@@ -281,13 +247,16 @@ pub fn clustering_graphalytics_view(
     if g.symmetric {
         for u in 0..n as u32 {
             let row = g.out.row(u);
-            work.tick_n(row.len() + 1, "clustering-neighbours")?;
+            work.tick("clustering-neighbours")?;
             let mut d = 0u32;
             let mut last = u32::MAX;
-            for &v in row {
-                if v != u && v != last {
-                    d += 1;
-                    last = v;
+            for chunk in row.chunks(CHECK_EVERY) {
+                work.tick_n(chunk.len(), "clustering-neighbours")?;
+                for &v in chunk {
+                    if v != u && v != last {
+                        d += 1;
+                        last = v;
+                    }
                 }
             }
             deg[u as usize] = d;
@@ -296,9 +265,8 @@ pub fn clustering_graphalytics_view(
     } else {
         for u in 0..n as u32 {
             let (o, r) = (g.out.row(u), inn.row(u));
-            work.tick_n(o.len() + r.len() + 1, "clustering-neighbours")?;
             let mut d = 0u32;
-            try_for_each_simple_neighbour(u, o, r, |_, _| {
+            try_for_each_simple_neighbour(u, o, r, &mut work, "clustering-neighbours", |_, _| {
                 d += 1;
                 Ok(())
             })?;
@@ -330,15 +298,18 @@ pub fn clustering_graphalytics_view(
         for u in 0..n as u32 {
             let start = adj.len();
             let row = g.out.row(u);
-            work.tick_n(row.len() + 1, "clustering-orient")?;
+            work.tick("clustering-orient")?;
             let ru = rank[u as usize];
             let mut last = u32::MAX;
-            for &v in row {
-                if v != u && v != last {
-                    last = v;
-                    let rv = rank[v as usize];
-                    if rv > ru {
-                        adj.push(rv)?;
+            for chunk in row.chunks(CHECK_EVERY) {
+                work.tick_n(chunk.len(), "clustering-orient")?;
+                for &v in chunk {
+                    if v != u && v != last {
+                        last = v;
+                        let rv = rank[v as usize];
+                        if rv > ru {
+                            adj.push(rv)?;
+                        }
                     }
                 }
             }
@@ -353,10 +324,9 @@ pub fn clustering_graphalytics_view(
         for u in 0..n as u32 {
             let start = adj.len();
             let (o, r) = (g.out.row(u), inn.row(u));
-            work.tick_n(o.len() + r.len() + 1, "clustering-orient")?;
             let ru = rank[u as usize];
             pairs.clear();
-            try_for_each_simple_neighbour(u, o, r, |v, m| {
+            try_for_each_simple_neighbour(u, o, r, &mut work, "clustering-orient", |v, m| {
                 let rv = rank[v as usize];
                 if rv > ru {
                     pairs.push((rv, m))?;
@@ -364,9 +334,12 @@ pub fn clustering_graphalytics_view(
                 Ok(())
             })?;
             pairs.sort_unstable_by_key(|&(rv, _)| rv);
-            for &(rv, m) in pairs.iter() {
-                adj.push(rv)?;
-                mult.push(m)?;
+            for chunk in pairs.chunks(CHECK_EVERY) {
+                work.tick_n(chunk.len(), "clustering-orient")?;
+                for &(rv, m) in chunk {
+                    adj.push(rv)?;
+                    mult.push(m)?;
+                }
             }
             longest = longest.max(adj.len() - start);
             off[u as usize + 1] = adj.len() as u64;

@@ -21,7 +21,11 @@ pub fn run_view(g: super::graph::GraphView<'_>, ctl: &Control) -> Result<Vec<u32
         (0..n as u32).map(|u| s.deg(u) as u32),
         ctl,
     )?;
-    let max_deg = deg.iter().copied().max().unwrap_or(0) as usize;
+    let mut max_deg = 0;
+    for chunk in deg.chunks(super::CHECK_EVERY) {
+        work.tick_n(chunk.len(), "kcore-max-degree")?;
+        max_deg = max_deg.max(chunk.iter().copied().max().unwrap_or(0) as usize);
+    }
     // bin[d] = start of the nodes of degree d in `vert`
     let mut bin = Buffer::<usize>::zeroed("kcore-bins", max_deg + 2, ctl)?;
     for &d in deg.iter() {
@@ -47,22 +51,25 @@ pub fn run_view(g: super::graph::GraphView<'_>, ctl: &Control) -> Result<Vec<u32
     for i in 0..n {
         let v = vert[i];
         let row = s.row(v);
-        work.tick_n(row.len() + 1, "kcore-peel")?;
-        for &u in row {
-            let (du, dv) = (deg[u as usize], deg[v as usize]);
-            if du > dv {
-                // move u to the front of its bin and shrink its degree
-                let pu = pos[u as usize];
-                let pw = bin[du as usize];
-                let w = vert[pw];
-                if u != w {
-                    pos[u as usize] = pw;
-                    pos[w as usize] = pu;
-                    vert[pu] = w;
-                    vert[pw] = u;
+        work.tick("kcore-peel")?;
+        for chunk in row.chunks(super::CHECK_EVERY) {
+            work.tick_n(chunk.len(), "kcore-peel")?;
+            for &u in chunk {
+                let (du, dv) = (deg[u as usize], deg[v as usize]);
+                if du > dv {
+                    // move u to the front of its bin and shrink its degree
+                    let pu = pos[u as usize];
+                    let pw = bin[du as usize];
+                    let w = vert[pw];
+                    if u != w {
+                        pos[u as usize] = pw;
+                        pos[w as usize] = pu;
+                        vert[pu] = w;
+                        vert[pw] = u;
+                    }
+                    bin[du as usize] += 1;
+                    deg[u as usize] -= 1;
                 }
-                bin[du as usize] += 1;
-                deg[u as usize] -= 1;
             }
         }
     }
