@@ -812,6 +812,16 @@ impl ParsedQuery {
     /// Parse and validate `q` with `base` and `prefixes`, protecting the parser stack
     /// when the calling thread has less than 2 MiB of stack remaining.
     pub fn parse(q: &str, base: Option<&str>, prefixes: &[(String, String)]) -> Result<Self> {
+        Self::parse_listed(q, base, prefixes, &[])
+    }
+
+    /// Parse with leading VALUES blocks while retaining depth-safe execution and drop.
+    pub fn parse_listed(
+        q: &str,
+        base: Option<&str>,
+        prefixes: &[(String, String)],
+        lists: &[(String, Vec<Term>)],
+    ) -> Result<Self> {
         let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
             0
         } else {
@@ -820,7 +830,7 @@ impl ParsedQuery {
                 .min(depth::MAX_ALGEBRA_DEPTH)
         };
         let (query, depth) = depth::with_stack(parser_depth, || {
-            parse_query_inner_with_depth(q, base, prefixes, None, Vec::new())
+            parse_query_inner_with_depth(q, base, prefixes, None, list_values(lists)?)
         })?;
         let estimated_bytes = depth::with_stack(depth, || estimate_query_bytes(&query));
         Ok(Self {

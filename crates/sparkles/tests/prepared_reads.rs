@@ -1,0 +1,123 @@
+use sparkles::oxrdf::{Literal, NamedNode, Variable};
+use sparkles::{Dataset, Error, ExecutionMode, PreparedQuery, QueryExecution, QueryRequest};
+use std::sync::{Arc, atomic::AtomicBool};
+
+fn var(name: &str) -> Variable {
+    Variable::new(name).unwrap()
+}
+fn iri(name: &str) -> NamedNode {
+    NamedNode::new(name).unwrap()
+}
+
+#[test]
+fn prepared_projection_and_bindings_are_isolated_across_branch_changes() -> sparkles::Result<()> {
+    let root = Dataset::memory();
+    root.create_branch("draft", &Default::default())?;
+    let branch = root.branch("draft")?;
+    branch.update("INSERT DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 }")?;
+    let old = branch.read_snapshot();
+    let prepared = branch.prepare("# SELECT * ?o ?phantom\n SELECT ?s ?missing ?o WHERE { ?s <urn:p> ?o . FILTER(?o = ?wanted) }")?;
+    assert_eq!(prepared.metadata().variables, ["s", "missing", "o"]);
+    assert!(!prepared.metadata().parameters.contains(&"phantom".into()));
+    root.rename_branch("draft", "review")?;
+    branch.update("DELETE WHERE { ?s ?p ?o }")?;
+    root.create_branch("draft", &Default::default())?;
+    for (value, name) in [(1, "urn:a"), (2, "urn:b"), (1, "urn:a")] {
+        let request = QueryRequest::default()
+            .bind(var("wanted"), Literal::from(3))
+            .bind(var("wanted"), Literal::from(value));
+        let result = prepared.query(&old, &request)?;
+        assert_eq!(result.variables(), prepared.metadata().variables);
+        assert_eq!(
+            result.row(0)?.values(),
+            &[
+                Some(iri(name).into()),
+                None,
+                Some(Literal::from(value).into())
+            ]
+        );
+        let QueryExecution::Select(mut cursor) = prepared.execute(
+            &old,
+            &request,
+            &Default::default(),
+            ExecutionMode::Streaming,
+        )?
+        else {
+            panic!()
+        };
+        assert_eq!(cursor.variables(), result.variables());
+        assert_eq!(
+            cursor.next_batch()?.unwrap().row(0)?.values(),
+            result.row(0)?.values()
+        );
+        assert!(
+            prepared
+                .query(&branch.read_snapshot(), &request)?
+                .is_empty()
+        );
+        assert!(
+            prepared
+                .query(&root.branch("draft")?.read_snapshot(), &request)?
+                .is_empty()
+        );
+    }
+    assert!(matches!(
+        prepared.query(
+            &old,
+            &QueryRequest::default().bind(var("phantom"), Literal::from(1))
+        ),
+        Err(Error::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn prepared_star_ignores_comments_iris_and_quoted_variables_and_keeps_duplicate_values()
+-> sparkles::Result<()> {
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { <urn:s> <urn:p> <urn:t> }")?;
+    let p = PreparedQuery::parse(
+        "# ?a\n SELECT # ?a\n * { FILTER(\"?a\" != \"\") ?z ex:p ?a }",
+        None,
+        &[("ex".into(), "urn:".into())],
+    )?;
+    let read = ds.read_snapshot();
+    let req = QueryRequest::default()
+        .bind(var("z"), iri("urn:bad"))
+        .bind_list(var("z"), vec![iri("urn:s").into(), iri("urn:s").into()]);
+    assert_eq!(p.metadata().variables, ["z", "a"]);
+    let result = p.query(&read, &req)?;
+    assert_eq!(result.variables(), ["z", "a"]);
+    assert_eq!(result.len(), 2);
+    let QueryExecution::Select(mut cur) =
+        p.execute(&read, &req, &Default::default(), ExecutionMode::Streaming)?
+    else {
+        panic!()
+    };
+    assert_eq!(cur.variables(), result.variables());
+    assert_eq!(cur.next_batch()?.unwrap().len(), 2);
+    assert_eq!(p.query(&read, &Default::default())?.len(), 1);
+    let req = QueryRequest::default().cancel(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(p.query(&read, &req), Err(Error::Cancelled)));
+    let req = QueryRequest::default().deadline(std::time::Instant::now());
+    assert!(matches!(p.query(&read, &req), Err(Error::Timeout)));
+    Ok(())
+}
+
+#[test]
+fn prepared_graph_reuses_fixed_prefixes_for_scalar_bindings() -> sparkles::Result<()> {
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 }")?;
+    let p = PreparedQuery::parse(
+        "CONSTRUCT { ?s ex:q ?o } WHERE { ?s ex:p ?o }",
+        None,
+        &[("ex".into(), "urn:".into())],
+    )?;
+    let r = p.query(
+        &ds.read_snapshot(),
+        &QueryRequest::default().bind(var("s"), iri("urn:b")),
+    )?;
+    assert_eq!(r.triples().len(), 1);
+    assert_eq!(r.triples()[0].subject, iri("urn:b").into());
+    Ok(())
+}

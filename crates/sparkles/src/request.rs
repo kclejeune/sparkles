@@ -57,7 +57,7 @@ impl Budgets {
 }
 
 /// The options of one query, built from a dataset's defaults.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct QueryRequest {
     options: QueryOptions,
 }
@@ -107,5 +107,59 @@ impl QueryRequest {
     /// The options of the query.
     pub fn build(self) -> QueryOptions {
         self.options
+    }
+}
+
+impl QueryRequest {
+    /// Set an absolute deadline. The earlier of this and the timeout applies.
+    pub fn deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.options.deadline = Some(deadline);
+        self
+    }
+
+    /// Restrict graph access for this execution.
+    pub fn graphs(mut self, access: Arc<crate::access::GraphAccess>) -> Self {
+        self.options.graphs = Some(access);
+        self
+    }
+
+    /// Supply application functions and aggregates for this execution.
+    pub fn extensions(
+        mut self,
+        registry: Arc<crate::sparql::extensions::ExtensionRegistry>,
+    ) -> Self {
+        self.options.extensions = Some(registry);
+        self
+    }
+
+    /// Substitute a variable everywhere it occurs. The last binding wins.
+    pub fn bind(mut self, variable: oxrdf::Variable, value: impl Into<oxrdf::Term>) -> Self {
+        self.unbind(&variable);
+        self.options
+            .initial_bindings
+            .push((variable.into_string(), value.into()));
+        self
+    }
+
+    /// Join a VALUES block at the start of the outer WHERE. Duplicates are significant.
+    pub fn bind_list(mut self, variable: oxrdf::Variable, values: Vec<oxrdf::Term>) -> Self {
+        self.unbind(&variable);
+        self.options
+            .list_bindings
+            .push((variable.into_string(), values));
+        self
+    }
+
+    fn unbind(&mut self, variable: &oxrdf::Variable) {
+        self.options
+            .initial_bindings
+            .retain(|(v, _)| v != variable.as_str());
+        self.options
+            .list_bindings
+            .retain(|(v, _)| v != variable.as_str());
+    }
+
+    pub fn options(&self) -> &QueryOptions {
+        &self.options
     }
 }

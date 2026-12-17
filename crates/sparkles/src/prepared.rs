@@ -288,7 +288,7 @@ fn inspect_outer_form(tokens: &[SseTok]) -> (QueryKind, Vec<String>) {
 }
 
 /// Check whether the outermost query clause (ignoring comments, BASE, PREFIX) is `SELECT *`.
-fn is_outer_select_star(original: &str) -> bool {
+pub(crate) fn is_outer_select_star(original: &str) -> bool {
     let mut rest = skip_ws_and_comments(original);
     loop {
         if let Some(after) = strip_keyword(rest, "BASE") {
@@ -322,7 +322,7 @@ fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if s.starts_with('#') {
-            match s.find('\n') {
+            match s.find(['\n', '\r']) {
                 Some(nl) => s = &s[nl + 1..],
                 None => return "",
             }
@@ -356,6 +356,19 @@ fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 /// Reorder the already-projected outer variables of `SELECT *` by first appearance in `original`,
 /// matching `sparkles_core::sparql::select_star_order` without introducing subquery-local vars.
 fn reorder_select_star(original: &str, vars: &mut [String]) {
+    // A name in a comment, string or IRI cannot establish projection order.
+    // Consume escapes as a unit so an escaped quote or '#' cannot start a token.
+    static OPAQUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r####"(?sx)
+            \\. | \#[^\r\n]* | <[^<>\x00-\x20"{}|^`\\]*>
+            | """(?:\\.|[^\\])*?""" | '''(?:\\.|[^\\])*?'''
+            | "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*'
+        "####,
+        )
+        .unwrap()
+    });
+    let original = OPAQUE.replace_all(original, " ");
     let pos = |v: &str| {
         [format!("?{v}"), format!("${v}")]
             .iter()

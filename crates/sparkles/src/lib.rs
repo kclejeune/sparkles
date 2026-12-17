@@ -32,6 +32,7 @@ mod lookup;
 pub mod overview;
 pub mod prepared;
 pub mod querybuilder;
+mod read;
 pub mod reasoning;
 pub mod request;
 pub mod shared_entity;
@@ -55,3 +56,16 @@ pub use dataset::{
 pub use request::{Budgets, QueryRequest};
 pub use sparkles_core::{Budget, BudgetKind, Error, Result};
 pub use syntax::RdfSyntax;
+
+#[cfg(feature = "backup")]
+pub use handles::Backups;
+#[cfg(feature = "graphql")]
+pub use handles::GraphQl;
+#[cfg(feature = "ontology")]
+pub use handles::ontology::{OntologyRequest, Summary as OntologySummary};
+pub use oxrdf;
+pub use prepared::QueryMetadata;
+pub use read::{PreparedQuery, ReadSnapshot};
+pub use sparql::{
+    CursorOptions, ExecutionMode, FallbackPolicy, QueryExecution, QueryKind, QueryResult,
+};
