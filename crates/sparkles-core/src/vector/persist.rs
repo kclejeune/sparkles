@@ -582,8 +582,8 @@ mod tests {
         assert_eq!(&*m2.slice::<u8>(2).unwrap(), &bytes_sec);
         assert_eq!(&*m2.slice::<u16>(3).unwrap(), &u16_sec);
 
-        // Unknown versions (0, 3, 99) are cleanly refused with an explicit version message.
-        for bad_ver in [0u32, 3, 99] {
+        // Refuse unknown versions, including the largest u32, with a version error.
+        for bad_ver in [0u32, 3, 99, u32::MAX] {
             let pb = file_of(d.path(), &format!("bad_{bad_ver}"));
             write_version(&pb, bad_ver, &id, 1, &[Out::of(&meta), Out::of(&ids)]).unwrap();
             let err = Mapped::open(&pb, Some(&id), false).err().unwrap();

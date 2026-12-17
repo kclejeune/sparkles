@@ -17,8 +17,9 @@
 //!   reverse links it adds are merged per target and shrunk by the heuristic when a list
 //!   is full. A frozen node whose links change gets a replacement list in a side table,
 //!   which searches read instead of the frozen one. The search and selection run in
-//!   parallel under a read lock, so searches go on, and only the copy of the results
-//!   into the layer takes the write lock.
+//!   parallel against a pinned topology. Searches pin the same way. A writer
+//!   updates an unshared layer in place or reserves a copy before replacing
+//!   a pinned one. Without that headroom the rows remain pending.
 //! * **Visibility.** The layer is shared by every snapshot of the generation. A search
 //!   accepts a live node only when its own snapshot's delta holds a row of the pair, so
 //!   it sees exactly its own rows: a row inserted later is not in its delta, a row
@@ -37,7 +38,7 @@ use super::{Metric, graph_dist, norm};
 use crate::index::Perm;
 use crate::store::Snapshot;
 use crate::store::keyset::KeySet;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard};
+use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Bound;
@@ -46,6 +47,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Rows inserted per batch.
 pub const BATCH: usize = 512;
+
+/// Bound the copied f32 payload and the all-pairs work of a publication
+/// batch. Keep the original row limit through dimension 256.
+fn batch_rows(dim: usize) -> usize {
+    (512 * 1024 / size_of::<f32>() / dim.max(1)).clamp(1, BATCH)
+}
 
 /// Maximum delta rows scanned/buffered per catch-up iteration, bounding peak scratch
 /// memory even when one `(s, o)` pair repeats across many graphs or millions of rows
@@ -68,7 +75,7 @@ pub(crate) type Item = ((u64, u64), Option<Arc<[f32]>>);
 pub struct Live {
     state: RwLock<LiveState>,
     /// Serializes budgeted batch insertions so deterministic node IDs (`first + j`) used
-    /// to size reservations match the IDs assigned in [`Live::insert`].
+    /// to size reservations match the IDs assigned in [`Live::apply_insert`].
     insert_mu: parking_lot::Mutex<()>,
     /// Cumulative delta rows inspected by [`catch_up`] across all passes.
     catch_up_rows_scanned: AtomicU64,
@@ -82,6 +89,22 @@ pub struct LiveState {
     /// the frozen graph's node count: live node `i` is node `base + i`
     base: u32,
     dim: usize,
+    graph: Arc<LiveGraph>,
+    /// monotonic revision incremented whenever nodes/skipped keys or the caught-up
+    /// watermark change (keyed into the vector result cache)
+    revision: u64,
+    /// exact byte cost of the next delta item that catch-up could not fit into the
+    /// generation budget, cleared as soon as any item is inserted or catch-up finishes.
+    budget_blocked_bytes: Option<u64>,
+    /// the last snapshot whose rows were all looked at: a search of a snapshot with the
+    /// same delta has no row to score exactly
+    caught: Option<Caught>,
+}
+
+/// A pinned topology is immutable until the last search using it exits.
+/// The watermark is separate so metadata updates never copy vectors.
+#[derive(Clone, Default)]
+struct LiveGraph {
     /// (subject, object) per live node
     keys: Vec<(u64, u64)>,
     /// the vectors, `dim` values per live node, and their norms
@@ -99,15 +122,7 @@ pub struct LiveState {
     entry: Option<(u32, usize)>,
     /// bytes of links in `links` and `side`
     link_bytes: u64,
-    /// monotonic revision incremented whenever nodes/skipped keys or the caught-up
-    /// watermark change (keyed into the vector result cache)
-    revision: u64,
-    /// exact byte cost of the next delta item that catch-up could not fit into the
-    /// generation budget, cleared as soon as any item is inserted or catch-up finishes.
-    budget_blocked_bytes: Option<u64>,
-    /// the last snapshot whose rows were all looked at: a search of a snapshot with the
-    /// same delta has no row to score exactly
-    caught: Option<Caught>,
+    retired: std::sync::OnceLock<Arc<super::index::RetiredGraph>>,
 }
 
 /// The snapshot a layer last caught up with.
@@ -131,8 +146,8 @@ struct Caught {
     ins: KeySet,
 }
 
-/// Precomputed insertion plan with its exact net [`LiveState::bytes`] growth, built under
-/// a read lock before mutating [`LiveState`].
+/// Precomputed insertion plan with its exact net [`LiveState::bytes`] growth, built against
+/// a pinned topology before mutating [`LiveState`].
 struct PreparedInsert {
     first: u32,
     valid: Vec<(u64, u64)>,
@@ -141,13 +156,13 @@ struct PreparedInsert {
     levels: Vec<u8>,
     skipped: Vec<(u64, u64)>,
     chosen: Vec<Vec<Vec<u32>>>,
-    updates: Vec<((u8, u32), Vec<u32>)>,
+    updates: Vec<LinkUpdate>,
     exact_bytes: u64,
 }
 
 /// Exact net increase in [`LiveState::bytes`] caused by applying `(valid, skipped, chosen,
 /// updates)` to `st`, assuming `valid` and `skipped` contain distinct pairs absent from
-/// `st.by_key`.
+/// `st.graph.by_key`.
 fn exact_insert_bytes(
     st: &LiveState,
     first: u32,
@@ -155,7 +170,7 @@ fn exact_insert_bytes(
     valid_len: usize,
     skipped_len: usize,
     chosen: &[Vec<Vec<u32>>],
-    updates: &[((u8, u32), Vec<u32>)],
+    updates: &[LinkUpdate],
 ) -> u64 {
     let mut delta: i64 = 0;
     delta += (valid_len as i64) * ((dim as i64) * 4 + 4 + 16 + 1 + SKIPPED_ROW_BYTES as i64);
@@ -169,12 +184,12 @@ fn exact_insert_bytes(
     for ((l, e), list) in updates {
         if *e < base {
             delta += (list.len() as i64) * 4 + 32;
-            if let Some(old) = st.side.get(&(*l, *e)) {
+            if let Some(old) = st.graph.side.get(&(*l, *e)) {
                 delta -= (old.len() as i64) * 4 + 32;
             }
         } else if *e < first {
             let i = (*e - base) as usize;
-            let old_len = st.links[i][*l as usize].len() as i64;
+            let old_len = st.graph.links[i][*l as usize].len() as i64;
             delta += (list.len() as i64 - old_len) * 4;
         } else {
             let j = (*e - first) as usize;
@@ -210,24 +225,31 @@ impl Live {
         self.overlay_split_rows_scanned.load(Ordering::Relaxed)
     }
 
-    /// The layer as it stands (searches hold this while they walk the graph).
+    /// Read the layer briefly. Searches clone the state under this guard
+    /// and keep its shared topology while they walk the graph.
     pub fn read(&self) -> RwLockReadGuard<'_, LiveState> {
         self.state.read()
     }
 
-    /// Compute links and reverse updates for `items` under a read lock without mutating
+    /// Compute links and reverse updates for `items` from a pinned topology without mutating
     /// [`LiveState`], returning the exact byte growth of applying the batch. Caller must
     /// hold `self.insert_mu` so graph topology stays unchanged until [`Self::apply_insert`].
-    fn prepare_insert(&self, b: &Built, items: Vec<Item>, p: &Params) -> Option<PreparedInsert> {
+    fn prepare_insert(
+        &self,
+        b: &Built,
+        items: Vec<Item>,
+        p: &Params,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Option<PreparedInsert> {
         let g = b.graph.as_deref()?;
-        let st = self.state.read();
+        let st = self.state.read().clone();
         let metric = b.config.metric;
         let dim = st.dim;
         let mut skipped: Vec<(u64, u64)> = Vec::new();
         let (mut valid, mut bdata, mut bnorms) = (Vec::new(), Vec::new(), Vec::new());
         let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
         for (key, v) in items {
-            if st.by_key.contains_key(&key) || !batch_keys.insert(key) {
+            if st.graph.by_key.contains_key(&key) || !batch_keys.insert(key) {
                 continue;
             }
             match v {
@@ -244,7 +266,7 @@ impl Live {
                 _ => skipped.push(key),
             }
         }
-        let first = st.base + st.keys.len() as u32;
+        let first = st.base + st.graph.keys.len() as u32;
         let nb = valid.len();
         let levels: Vec<u8> = (0..nb as u32)
             .map(|j| hnsw::level_of(first + j, p) as u8)
@@ -263,8 +285,11 @@ impl Live {
             graph: g,
             live: &st,
         };
-        let chosen = choose(&vecs, &view, &levels, first, p);
-        let updates = reverse(&vecs, &view, &chosen, first, p);
+        let chosen = choose(&vecs, &view, &levels, first, p, cancel)?;
+        let updates = reverse(&vecs, &view, &chosen, first, p, cancel)?;
+        if cancel() {
+            return None;
+        }
         let exact_bytes = exact_insert_bytes(
             &st,
             first,
@@ -287,165 +312,113 @@ impl Live {
         })
     }
 
-    /// Apply a precomputed [`PreparedInsert`] under a write lock. Caller must hold
-    /// `self.insert_mu`.
-    fn apply_insert(&self, b: &Built, prep: PreparedInsert) -> usize {
-        let Some(g) = b.graph.as_deref() else {
-            return 0;
-        };
-        let mut w = self.state.write();
-        debug_assert_eq!(w.base + w.keys.len() as u32, prep.first);
-        let before_bytes = w.bytes();
+    /// Writers are serialized by insert_mu. When a reader pins the old
+    /// topology, charge its replacement before copying or publishing it.
+    /// A refusal leaves the batch pending for exact scoring and later retry.
+    fn apply_insert(
+        &self,
+        snap: &Snapshot,
+        b: &Built,
+        prep: PreparedInsert,
+        budget: u64,
+    ) -> Option<usize> {
+        let g = b.graph.as_deref()?;
+        let mut state = self.state.write();
+        let base = state.base;
+        debug_assert_eq!(base + state.nodes() as u32, prep.first);
+        let before = state.bytes();
+        let exact = prep.exact_bytes;
         let nb = prep.valid.len();
-        let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
-        let mut best: Option<(u32, usize)> = None;
-        w.data.extend_from_slice(&prep.bdata);
-        w.norms.extend_from_slice(&prep.bnorms);
-        for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
-            let id = prep.first + j as u32;
-            let l = prep.levels[j] as usize;
-            w.keys.push(key);
-            w.levels.push(prep.levels[j]);
-            w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
-            w.links.push(links);
-            w.by_key.insert(key, id);
-            if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
-                best = Some((id, l));
-            }
-        }
-        let skipped_any = !prep.skipped.is_empty();
-        for key in prep.skipped {
-            w.by_key.insert(key, SKIPPED);
-        }
-        let base = w.base;
-        for ((l, e), list) in prep.updates {
-            if e < base {
-                w.link_bytes += list.len() as u64 * 4 + 32;
-                if let Some(old) = w.side.insert((l, e), list) {
-                    w.link_bytes -= old.len() as u64 * 4 + 32;
+        let changed = nb != 0 || !prep.skipped.is_empty();
+        let apply = |w: &mut LiveGraph| {
+            let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
+            let mut best: Option<(u32, usize)> = None;
+            w.data.extend_from_slice(&prep.bdata);
+            w.norms.extend_from_slice(&prep.bnorms);
+            for (j, (key, links)) in prep.valid.into_iter().zip(prep.chosen).enumerate() {
+                let id = prep.first + j as u32;
+                let l = prep.levels[j] as usize;
+                w.keys.push(key);
+                w.levels.push(prep.levels[j]);
+                w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
+                w.links.push(links);
+                w.by_key.insert(key, id);
+                if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
+                    best = Some((id, l));
                 }
-            } else {
-                let i = (e - base) as usize;
-                let old = std::mem::replace(&mut w.links[i][l as usize], list);
-                let new = w.links[i][l as usize].len() as u64;
-                w.link_bytes = w.link_bytes + new * 4 - old.len() as u64 * 4;
             }
-        }
-        if best.is_some() {
-            w.entry = best;
-        }
-        if nb > 0 || skipped_any {
-            w.budget_blocked_bytes = None;
-            w.revision = w.revision.wrapping_add(1);
-        }
-        debug_assert_eq!(w.bytes(), before_bytes.saturating_add(prep.exact_bytes));
-        nb
-    }
 
-    /// Insert `items`, (subject, object) pairs and their vectors (`None`: not a vector),
-    /// into the graph of `b`. Pairs already looked at are skipped. Returns the nodes
-    /// added.
-    pub(crate) fn insert(&self, b: &Built, items: Vec<Item>, p: &Params) -> usize {
-        let Some(g) = b.graph.as_deref() else {
-            return 0;
-        };
-        let st = self.state.upgradable_read();
-        let metric = b.config.metric;
-        let dim = st.dim;
-        let mut skipped: Vec<(u64, u64)> = Vec::new();
-        // the pairs that become nodes, with their vectors and norms
-        let (mut valid, mut bdata, mut bnorms) = (Vec::new(), Vec::new(), Vec::new());
-        let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
-        for (key, v) in items {
-            if st.by_key.contains_key(&key) || !batch_keys.insert(key) {
-                continue;
+            for key in prep.skipped {
+                w.by_key.insert(key, SKIPPED);
             }
-            match v {
-                Some(v) if v.len() == dim => {
-                    let n = norm(&v);
-                    if metric == Metric::Cosine && n == 0.0 {
-                        skipped.push(key);
-                    } else {
-                        valid.push(key);
-                        bdata.extend_from_slice(&v);
-                        bnorms.push(n);
+
+            for ((l, e), list) in prep.updates {
+                if e < base {
+                    w.link_bytes += list.len() as u64 * 4 + 32;
+                    if let Some(old) = w.side.insert((l, e), list) {
+                        w.link_bytes -= old.len() as u64 * 4 + 32;
                     }
+                } else {
+                    let i = (e - base) as usize;
+                    let old = std::mem::replace(&mut w.links[i][l as usize], list);
+                    let new = w.links[i][l as usize].len() as u64;
+                    w.link_bytes = w.link_bytes + new * 4 - old.len() as u64 * 4;
                 }
-                _ => skipped.push(key),
             }
-        }
-        let first = st.base + st.keys.len() as u32;
-        let nb = valid.len();
-        let levels: Vec<u8> = (0..nb as u32)
-            .map(|j| hnsw::level_of(first + j, p) as u8)
-            .collect();
-        let vecs = Vectors {
-            seg: &b.segment,
-            node_rows: &b.node_rows,
-            live: &st,
-            batch: &bdata,
-            batch_norms: &bnorms,
-            first,
-            metric,
-            len: first as usize + nb,
+            if best.is_some() {
+                w.entry = best;
+            }
         };
-        let view = View {
-            graph: g,
-            live: &st,
-        };
-        let chosen = choose(&vecs, &view, &levels, first, p);
-        let updates = reverse(&vecs, &view, &chosen, first, p);
-        // only the copy into the layer waits for the searches under way
-        let mut w = RwLockUpgradableReadGuard::upgrade(st);
-        let top = w.entry.or(Layers::entry(g)).map(|e| e.1);
-        let mut best: Option<(u32, usize)> = None;
-        w.data.extend_from_slice(&bdata);
-        w.norms.extend_from_slice(&bnorms);
-        for (j, (key, links)) in valid.into_iter().zip(chosen).enumerate() {
-            let id = first + j as u32;
-            let l = levels[j] as usize;
-            w.keys.push(key);
-            w.levels.push(levels[j]);
-            w.link_bytes += links.iter().map(|x| x.len() as u64 * 4 + 24).sum::<u64>();
-            w.links.push(links);
-            w.by_key.insert(key, id);
-            if top.is_none_or(|t| l > t) && best.is_none_or(|b| l > b.1) {
-                best = Some((id, l));
+        if let Some(unique) = Arc::get_mut(&mut state.graph) {
+            apply(unique);
+        } else {
+            let old = state.graph.clone();
+            drop(state);
+            let reservation = snap
+                .generation
+                .vectors
+                .reserve_live_growth(
+                    budget,
+                    before,
+                    |room| {
+                        if room >= before { before } else { 0 }
+                    },
+                );
+            if reservation.bytes != before {
+                return None;
             }
-        }
-        let skipped_any = !skipped.is_empty();
-        for key in skipped {
-            w.by_key.insert(key, SKIPPED);
-        }
-        let base = w.base;
-        for ((l, e), list) in updates {
-            if e < base {
-                w.link_bytes += list.len() as u64 * 4 + 32;
-                if let Some(old) = w.side.insert((l, e), list) {
-                    w.link_bytes -= old.len() as u64 * 4 + 32;
-                }
-            } else {
-                let i = (e - base) as usize;
-                let old = std::mem::replace(&mut w.links[i][l as usize], list);
-                let new = w.links[i][l as usize].len() as u64;
-                w.link_bytes = w.link_bytes + new * 4 - old.len() as u64 * 4;
+            let lease = snap.cache.retained.reserve(before).ok()?;
+            let mut next = (*old).clone();
+            apply(&mut next);
+            let next = Arc::new(next);
+            let retired = Arc::new(reservation.retire(lease));
+            state = self.state.write();
+            debug_assert!(Arc::ptr_eq(&old, &state.graph));
+            assert!(old.retired.set(retired).is_ok());
+            state.graph = next;
+            // Keep a reference until the publication lock is released.
+            if changed {
+                state.budget_blocked_bytes = None;
+                state.revision = state.revision.wrapping_add(1);
             }
+            debug_assert_eq!(state.bytes(), before.saturating_add(exact));
+            drop(state);
+            drop(old);
+            return Some(nb);
         }
-        if best.is_some() {
-            w.entry = best;
+        if changed {
+            state.budget_blocked_bytes = None;
+            state.revision = state.revision.wrapping_add(1);
         }
-        if nb > 0 || skipped_any {
-            w.budget_blocked_bytes = None;
-            w.revision = w.revision.wrapping_add(1);
-        }
-        nb
+        debug_assert_eq!(state.bytes(), before.saturating_add(exact));
+        Some(nb)
     }
 }
 
 impl LiveState {
     /// Live nodes.
     pub fn nodes(&self) -> usize {
-        self.keys.len()
+        self.graph.keys.len()
     }
 
     /// Monotonic revision of this live layer (increments on every node insert, skipped
@@ -457,15 +430,19 @@ impl LiveState {
     /// The node of pair (s, o), if it is one.
     #[inline]
     pub fn node_of(&self, s: u64, o: u64) -> Option<u32> {
-        if self.by_key.is_empty() {
+        if self.graph.by_key.is_empty() {
             return None;
         }
-        self.by_key.get(&(s, o)).copied().filter(|&x| x != SKIPPED)
+        self.graph
+            .by_key
+            .get(&(s, o))
+            .copied()
+            .filter(|&x| x != SKIPPED)
     }
 
     /// Whether pair (s, o) was looked at (a node, or skipped).
     pub fn seen(&self, s: u64, o: u64) -> bool {
-        self.by_key.contains_key(&(s, o))
+        self.graph.by_key.contains_key(&(s, o))
     }
 
     /// Whether the layer holds every row it can score of `snap`'s delta under the
@@ -523,19 +500,22 @@ impl LiveState {
 
     /// The (subject, object) pair of live node `x` (`x ≥ base`).
     pub fn key(&self, x: u32) -> (u64, u64) {
-        self.keys[(x - self.base) as usize]
+        self.graph.keys[(x - self.base) as usize]
     }
 
     /// The vector and norm of live node `x` (`x ≥ base`).
     #[inline]
     pub fn vector(&self, x: u32) -> (&[f32], f32) {
         let i = (x - self.base) as usize;
-        (&self.data[i * self.dim..(i + 1) * self.dim], self.norms[i])
+        (
+            &self.graph.data[i * self.dim..(i + 1) * self.dim],
+            self.graph.norms[i],
+        )
     }
 
     /// The level of live node `x`.
     pub fn level(&self, x: u32) -> usize {
-        self.levels[(x - self.base) as usize] as usize
+        self.graph.levels[(x - self.base) as usize] as usize
     }
 
     /// The links of node `x` on layer `l` as the layer holds them: a live node's, or a
@@ -543,14 +523,15 @@ impl LiveState {
     pub fn links_of(&self, l: usize, x: u32) -> Option<&[u32]> {
         if x >= self.base {
             let i = (x - self.base) as usize;
-            self.links
+            self.graph
+                .links
                 .get(i)
                 .and_then(|v| v.get(l))
                 .map(|v| v.as_slice())
-        } else if self.side.is_empty() {
+        } else if self.graph.side.is_empty() {
             None
         } else {
-            self.side.get(&(l as u8, x)).map(|v| v.as_slice())
+            self.graph.side.get(&(l as u8, x)).map(|v| v.as_slice())
         }
     }
 
@@ -562,11 +543,11 @@ impl LiveState {
     pub fn layer0(&self, visible: &dyn Fn((u64, u64)) -> bool) -> Layer0 {
         let mut live = Vec::new();
         let mut links = FxHashMap::default();
-        for (i, key) in self.keys.iter().enumerate() {
+        for (i, key) in self.graph.keys.iter().enumerate() {
             if visible(*key) {
                 let x = self.base + i as u32;
                 live.push((x, *key));
-                links.insert(x, self.links[i].first().cloned().unwrap_or_default());
+                links.insert(x, self.graph.links[i].first().cloned().unwrap_or_default());
             }
         }
         Layer0 {
@@ -574,6 +555,7 @@ impl LiveState {
             live,
             links,
             side: self
+                .graph
                 .side
                 .iter()
                 .filter(|((l, _), _)| *l == 0)
@@ -584,10 +566,12 @@ impl LiveState {
 
     /// Heap bytes of the layer.
     pub fn bytes(&self) -> u64 {
-        (self.data.len() * 4 + self.norms.len() * 4 + self.keys.len() * 16 + self.levels.len())
-            as u64
-            + self.link_bytes
-            + self.by_key.len() as u64 * 24
+        (self.graph.data.len() * 4
+            + self.graph.norms.len() * 4
+            + self.graph.keys.len() * 16
+            + self.graph.levels.len()) as u64
+            + self.graph.link_bytes
+            + self.graph.by_key.len() as u64 * 24
     }
 }
 
@@ -627,11 +611,11 @@ pub struct View<'a> {
 
 impl Layers for View<'_> {
     fn len(&self) -> usize {
-        self.graph.nodes + self.live.keys.len()
+        self.graph.nodes + self.live.graph.keys.len()
     }
 
     fn entry(&self) -> Option<(u32, usize)> {
-        self.live.entry.or_else(|| Layers::entry(self.graph))
+        self.live.graph.entry.or_else(|| Layers::entry(self.graph))
     }
 
     #[inline]
@@ -692,7 +676,8 @@ fn choose(
     levels: &[u8],
     first: u32,
     p: &Params,
-) -> Vec<Vec<Vec<u32>>> {
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<Vec<u32>>>> {
     let nb = levels.len();
     let entry = view.entry();
     let n = view.len();
@@ -701,6 +686,9 @@ fn choose(
     (0..nb)
         .into_par_iter()
         .map(|j| {
+            if cancel() {
+                return None;
+            }
             let id = first + j as u32;
             let lj = levels[j] as usize;
             let dist = |x: u32| vecs.dist(id, x);
@@ -734,18 +722,25 @@ fn choose(
                     )
                 })
                 .collect();
-            per.iter_mut()
-                .enumerate()
-                .map(|(l, c)| {
-                    c.extend(mates.iter().filter(|m| m.1 >= l).map(|m| m.0));
-                    c.sort_unstable();
-                    c.truncate(efc);
-                    hnsw::select(vecs, c, p.cap(l))
-                })
-                .collect()
+            if cancel() {
+                return None;
+            }
+            Some(
+                per.iter_mut()
+                    .enumerate()
+                    .map(|(l, c)| {
+                        c.extend(mates.iter().filter(|m| m.1 >= l).map(|m| m.0));
+                        c.sort_unstable();
+                        c.truncate(efc);
+                        hnsw::select(vecs, c, p.cap(l))
+                    })
+                    .collect(),
+            )
         })
         .collect()
 }
+
+type LinkUpdate = ((u8, u32), Vec<u32>);
 
 /// The reverse links the members add: per (layer, target), the target's links with the
 /// new nodes, shrunk by the heuristic when over the layer's cap.
@@ -755,17 +750,25 @@ fn reverse(
     chosen: &[Vec<Vec<u32>>],
     first: u32,
     p: &Params,
-) -> Vec<((u8, u32), Vec<u32>)> {
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<LinkUpdate>> {
     let mut adds: FxHashMap<(u8, u32), Vec<u32>> = FxHashMap::default();
     for (j, layers) in chosen.iter().enumerate() {
+        if j.is_multiple_of(32) && cancel() {
+            return None;
+        }
         for (l, links) in layers.iter().enumerate() {
             for &e in links {
                 adds.entry((l as u8, e)).or_default().push(first + j as u32);
             }
         }
     }
+    let processed = AtomicU64::new(0);
     adds.into_par_iter()
         .map(|((l, e), new)| {
+            if processed.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) && cancel() {
+                return None;
+            }
             let cap = p.cap(l as usize);
             let mut cur: Vec<u32> = if e >= first {
                 chosen[(e - first) as usize][l as usize].clone()
@@ -784,7 +787,7 @@ fn reverse(
                 c.sort_unstable();
                 cur = hnsw::select(vecs, &c, cap);
             }
-            ((l, e), cur)
+            Some(((l, e), cur))
         })
         .collect()
 }
@@ -879,6 +882,7 @@ fn insert_batch_budgeted(
     p: &Params,
     keys: Vec<(u64, u64)>,
     budget: u64,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> (usize, bool) {
     let Some(g) = b.graph.as_deref() else {
         return (0, false);
@@ -888,22 +892,63 @@ fn insert_batch_budgeted(
     let dim = b.segment.dim;
     let metric = b.config.metric;
 
+    // Never retain wrong-width payloads across a batch. Include the
+    // decoded rows, keys and temporary lookup tables before parsing.
+    let Some(batch) = (dim as u64)
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(384))
+        .and_then(|n| n.checked_mul(keys.len() as u64))
+    else {
+        return (0, true);
+    };
+    let Ok(_batch) = snap.cache.retained.reserve(batch) else {
+        return (0, true);
+    };
     // Filter already-seen and duplicate pairs up front so the sequence of `first + j`
-    // node IDs computed for reservation matches `Live::insert` exactly.
+    // node IDs computed for reservation matches `Live::apply_insert` exactly.
     let mut remaining: Vec<Item> = {
-        let st = b.live.read();
+        let st = b.live.read().clone();
         let mut batch_keys: FxHashSet<(u64, u64)> = FxHashSet::default();
         keys.into_iter()
-            .filter(|key| !st.by_key.contains_key(key) && batch_keys.insert(*key))
-            .map(|key| (key, gv.overlay_vector(snap, key.1)))
+            .filter(|key| !st.graph.by_key.contains_key(key) && batch_keys.insert(*key))
+            .map(|key| {
+                (
+                    key,
+                    gv.overlay_vector(snap, key.1).filter(|v| v.len() == dim),
+                )
+            })
             .collect()
     };
 
+    let valid = remaining
+        .iter()
+        .filter(|(_, v)| is_scorable_vector(v.as_ref(), dim, metric))
+        .count();
+    let nodes = g.nodes.saturating_add(b.live.read().nodes());
+    if nodes
+        .checked_add(valid)
+        .is_none_or(|n| n >= SKIPPED as usize)
+    {
+        return (0, true);
+    }
+    let workers = rayon::current_num_threads().min(valid);
+    let Some(scratch) = hnsw::worker_scratch(nodes + valid, p.ef_construction.max(p.m), p.m)
+        .and_then(|n| n.checked_add((valid as u64).checked_mul(64)?))
+        .and_then(|n| n.checked_mul(workers as u64))
+    else {
+        return (0, true);
+    };
+    let Ok(_scratch) = snap.cache.retained.reserve(scratch) else {
+        return (0, true);
+    };
     let mut total_added = 0usize;
     while !remaining.is_empty() {
+        if cancel() {
+            return (total_added, true);
+        }
         let first = {
             let st = b.live.read();
-            st.base + st.keys.len() as u32
+            st.base + st.graph.keys.len() as u32
         };
         let mut need = 0u64;
         let mut valid_idx = 0u32;
@@ -963,9 +1008,11 @@ fn insert_batch_budgeted(
         }
         let took_any = !items.is_empty();
         let added = if took_any {
-            b.live.insert(b, items, p)
+            b.live
+                .prepare_insert(b, items, p, cancel)
+                .and_then(|prep| b.live.apply_insert(snap, b, prep, budget))
         } else {
-            0
+            Some(0)
         };
         let actual = b.live.read().bytes().saturating_sub(before);
         let _ = snap
@@ -974,6 +1021,9 @@ fn insert_batch_budgeted(
             .resize(&mut held, base.saturating_add(actual));
         drop(held);
         reservation.finish(budget);
+        let Some(added) = added else {
+            return (total_added, true);
+        };
         total_added += added;
 
         if deferred.is_empty() {
@@ -1001,8 +1051,8 @@ fn insert_batch_budgeted(
             b.live.state.write().budget_blocked_bytes = Some(min_cost);
             return (total_added, true);
         }
-        let Some(prep) = b.live.prepare_insert(b, vec![next_item], p) else {
-            return (total_added, false);
+        let Some(prep) = b.live.prepare_insert(b, vec![next_item], p, cancel) else {
+            return (total_added, true);
         };
         let exact = prep.exact_bytes;
         let mut admitted = false;
@@ -1020,8 +1070,12 @@ fn insert_batch_budgeted(
             if snap.cache.retained.resize(&mut held, target).is_err() {
                 return (total_added, true);
             }
+            let Some(added) = b.live.apply_insert(snap, b, prep, budget) else {
+                let _ = snap.cache.retained.resize(&mut held, target - exact);
+                return (total_added, true);
+            };
             drop(held);
-            total_added += b.live.apply_insert(b, prep);
+            total_added += added;
             exact_res.finish(budget);
             remaining = deferred;
             continue;
@@ -1043,7 +1097,7 @@ fn flush_diff_chunk(
     chunk: &mut Vec<([u64; 4], bool)>,
     indexed: &mut u64,
     graphs: &mut Option<Vec<u64>>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     budget: u64,
 ) -> (usize, bool) {
     if chunk.is_empty() {
@@ -1081,11 +1135,11 @@ fn flush_diff_chunk(
     }
 
     let mut total = 0usize;
-    for sub in new_pairs.chunks(BATCH) {
+    for sub in new_pairs.chunks(batch_rows(b.segment.dim)) {
         if cancel() {
             return (total, true);
         }
-        let (added, left) = insert_batch_budgeted(snap, b, p, sub.to_vec(), budget);
+        let (added, left) = insert_batch_budgeted(snap, b, p, sub.to_vec(), budget, cancel);
         total += added;
         if left {
             return (total, true);
@@ -1127,14 +1181,14 @@ fn flush_diff_chunk(
 /// 2. On an initial cold pass (no watermark yet), a forward `Bound<[u64; 4]>` cursor
 ///    advances in chunks of at most [`SCAN_BATCH`] rows and [`BATCH`] unseen pairs, polling
 ///    cancellation during scanning, counting, and before watermark publication.
-pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &dyn Fn() -> bool) -> usize {
+pub(crate) fn catch_up(snap: &Snapshot, b: &Built, cancel: &(dyn Fn() -> bool + Sync)) -> usize {
     catch_up_with_budget(snap, b, cancel, super::budget())
 }
 
 pub(crate) fn catch_up_with_budget(
     snap: &Snapshot,
     b: &Built,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     budget: u64,
 ) -> usize {
     let (Some(_), Some(pred), Some(p)) = (b.graph.as_ref(), pred_in(b, snap), params_of(b)) else {
@@ -1285,7 +1339,7 @@ pub(crate) fn catch_up_with_budget(
                         out.push(key);
                     }
                 }
-                if out.len() >= BATCH || scanned >= SCAN_BATCH {
+                if out.len() >= batch_rows(b.segment.dim) || scanned >= SCAN_BATCH {
                     break;
                 }
             }
@@ -1298,9 +1352,9 @@ pub(crate) fn catch_up_with_budget(
             return total;
         }
 
-        let hit_cap = keys.len() >= BATCH || scanned >= SCAN_BATCH;
+        let hit_cap = keys.len() >= batch_rows(b.segment.dim) || scanned >= SCAN_BATCH;
         if !keys.is_empty() {
-            let (added, left) = insert_batch_budgeted(snap, b, &p, keys, budget);
+            let (added, left) = insert_batch_budgeted(snap, b, &p, keys, budget, cancel);
             total += added;
             if left {
                 return total;
@@ -1359,13 +1413,16 @@ pub(crate) fn at_budget(snap: &Snapshot, b: &Built) -> bool {
     let next_cost = {
         let st = b.live.read();
         st.budget_blocked_bytes.unwrap_or_else(|| {
-            let next_id = st.base + st.keys.len() as u32;
+            let next_id = st.base + st.graph.keys.len() as u32;
             node_min_bytes(b.segment.dim, hnsw::level_of(next_id, &p))
         })
     };
+    // A writer can reserve all remaining room temporarily. Reporting
+    // that reservation as exhaustion would release waiters before the
+    // batch commits and returns its unused credit.
     snap.generation
         .vectors
-        .index_used_bytes()
+        .installed_bytes()
         .saturating_add(next_cost)
         > super::budget()
 }
@@ -1382,7 +1439,7 @@ pub(crate) fn overlay_split(snap: &Snapshot, b: &Built) -> (u64, u64) {
     if rows == 0 {
         return (0, 0);
     }
-    let st = b.live.read();
+    let st = b.live.read().clone();
     if let Some(indexed) = st.caught_up_indexed(snap, rows) {
         return (indexed, 0);
     }
@@ -1757,13 +1814,18 @@ mod tests {
             .unwrap();
         let snap_c2 = store2.snapshot();
         let built2 = snap_c2.generation.vectors.built("emb").unwrap();
-        // Polls on a 16-row cold pass: 0 (loop entry), 1 (post-scan), 2 (post-insert),
-        // 3 (post-unseen count), 4 (pre-watermark publish). Trip at poll 2 so insertion
-        // ran but watermark MUST NOT be published!
+        // Interrupt link construction, then interrupt after insertion
+        // but before watermark publication. Neither stop can lose rows.
         let cold_polls = AtomicUsize::new(0);
-        let added_c2 = catch_up(&snap_c2, &built2, &|| {
-            cold_polls.fetch_add(1, Ordering::Relaxed) >= 2
-        });
+        assert_eq!(
+            catch_up(&snap_c2, &built2, &|| {
+                cold_polls.fetch_add(1, Ordering::Relaxed) >= 5
+            }),
+            0
+        );
+        assert_eq!(built2.live.read().nodes(), 0);
+        assert!(built2.live.read().caught.is_none());
+        let added_c2 = catch_up(&snap_c2, &built2, &|| built2.live.read().nodes() == 16);
         assert_eq!(added_c2, 16);
         assert!(
             built2.live.read().caught.is_none(),
@@ -1831,6 +1893,16 @@ mod tests {
         let snap_skip = store_skip.snapshot();
         let built_skip = snap_skip.generation.vectors.built("emb").unwrap();
 
+        // A pending batch can occupy all free bytes until it publishes.
+        // Enforce the reservation for admission without declaring catch-up
+        // finished in the middle of the write.
+        let cap = crate::vector::budget();
+        let in_flight = gv_skip.reserve_live_growth(cap, cap, |room| room);
+        assert_eq!(gv_skip.index_used_bytes(), cap);
+        assert!(!at_budget(&snap_skip, &built_skip));
+        drop(in_flight);
+        assert_eq!(gv_skip.index_used_bytes(), base_used);
+
         // Exact cap (0 bytes headroom): neither skipped pair may be inserted.
         let added = catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used);
         assert_eq!(added, 0);
@@ -1854,6 +1926,26 @@ mod tests {
         catch_up_with_budget(&snap_skip, &built_skip, &|| false, base_used + 48);
         assert_eq!(snap_skip.generation.vectors.used_bytes(), base_used + 48);
         assert!(built_skip.live.read().caught.is_some());
+
+        // A pinned graph costs another 48 bytes while the writer publishes.
+        // With only the new key's 24 bytes available the watermark must
+        // remain unchanged and a later retry must fit without the pin.
+        let pin = built_skip.live.read().clone();
+        store_skip
+            .load(&[Source::from_bytes(
+                b"<urn:bad3> <urn:emb> \"bad\" .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let latest = store_skip.snapshot();
+        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + 72);
+        assert_eq!(gv_skip.used_bytes(), base_used + 48);
+        assert_eq!(built_skip.live.read().revision(), pin.revision());
+        drop(pin);
+        catch_up_with_budget(&latest, &built_skip, &|| false, base_used + 72);
+        assert_eq!(gv_skip.used_bytes(), base_used + 72);
+        assert!(built_skip.live.read().is_caught_up(&latest, 3));
 
         // Case B: Valid vector linking to the frozen node (`m = 2`) with an empty cache.
         // Its actual growth includes both the outgoing list (28 B) and the frozen node's
@@ -1912,5 +2004,15 @@ mod tests {
             "expected exact growth including outgoing + frozen side list ({exact_cost} B)"
         );
         assert!(built_v.live.read().caught.is_some());
+    }
+
+    #[test]
+    fn wide_batches_bound_the_copied_payload() {
+        assert_eq!(batch_rows(16), BATCH);
+        for dim in [256, 384, 768, 1536, crate::vector::MAX_DIM] {
+            let rows = batch_rows(dim);
+            assert!((1..=BATCH).contains(&rows));
+            assert!(rows * dim * size_of::<f32>() <= 512 * 1024);
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! The live layer of a vector index counts against the process-wide vector memory budget.
-//! This file runs in its own process because the budget is a static.
+//! Run these cases in isolation or serially because the budget is a static.
 
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
@@ -77,6 +77,15 @@ fn top10(s: &Store, q: &[f32], mode: SearchMode) -> (Vec<(u64, f32)>, vector::Se
 /// The tests change the process-wide budget, so they run one at a time.
 static BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// Restore the process-wide limit even when an assertion unwinds.
+struct RestoreBudget(u64);
+
+impl Drop for RestoreBudget {
+    fn drop(&mut self) {
+        vector::set_budget(self.0);
+    }
+}
+
 fn config() -> VectorIndexConfig {
     VectorIndexConfig {
         hnsw: Some(HnswConfig {
@@ -114,7 +123,7 @@ fn indexed_store(vs: &[Vec<f32>]) -> (Store, u64) {
 #[test]
 fn the_live_layer_stops_at_the_memory_budget() {
     let _held = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-    let initial = vector::budget();
+    let initial = RestoreBudget(vector::budget());
     let all = clustered(2_500, 41);
     let (base, extra) = all.split_at(2_000);
     let (s, used) = indexed_store(base);
@@ -154,7 +163,7 @@ fn the_live_layer_stops_at_the_memory_budget() {
         );
     }
     // more room: the rows left pending join the graph
-    vector::set_budget(initial);
+    drop(initial);
     assert!(s.wait_vector_catch_up(std::time::Duration::from_secs(60)));
     let st = s.vector_index("emb").unwrap();
     assert_eq!(
@@ -171,7 +180,7 @@ fn the_live_layer_stops_at_the_memory_budget() {
 #[test]
 fn catch_up_resumes_after_a_compaction() {
     let _held = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-    let initial = vector::budget();
+    let initial = RestoreBudget(vector::budget());
     let all = clustered(2_270, 53);
     let (base, rest) = all.split_at(2_000);
     let (replaced, later) = rest.split_at(250);
@@ -209,7 +218,7 @@ fn catch_up_resumes_after_a_compaction() {
     .unwrap();
     assert!(s.wait_vector_catch_up(std::time::Duration::from_secs(60)));
     let st = s.vector_index("emb").unwrap();
-    vector::set_budget(initial);
+    drop(initial);
     assert!(
         st.memory.segment_bytes + st.memory.hnsw_bytes <= budget,
         "live layer after compaction must stay within budget {budget}: {:?}",

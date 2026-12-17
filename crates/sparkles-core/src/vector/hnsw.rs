@@ -381,6 +381,22 @@ pub(crate) fn with_visited<R>(n: usize, f: impl FnOnce(&mut dyn FnMut(u32) -> bo
     })
 }
 
+/// A construction worker can visit each node once per layer. The visit
+/// arena and candidate heap may both grow geometrically. Include both old
+/// and new buffers at growth, along with the beam, seeds and link scratch.
+pub(super) fn worker_scratch(nodes: usize, ef: usize, m: usize) -> Option<u64> {
+    let n = nodes as u64;
+    let beam = ef as u64;
+    let marks = n.checked_mul(3 * size_of::<u32>() as u64)?;
+    let candidates = n.checked_mul(3)?.max(beam.checked_mul(2)?);
+    let near = candidates
+        .checked_add(beam.checked_mul(3)?)?
+        .checked_add(2)?
+        .checked_mul(size_of::<Near>() as u64)?;
+    let links = (m.max(32) as u64).checked_mul(64)?;
+    marks.checked_add(near)?.checked_add(links)
+}
+
 /// Algorithm 2: the `ef` nearest accepted nodes reachable from `eps` on one layer,
 /// nearest first. `links(node, out)` appends a node's neighbours on the layer.
 pub(crate) fn search_layer(
@@ -457,7 +473,10 @@ fn search_layer_admitted(
         for &n in &buf {
             prefetch(n);
         }
-        for &n in &buf {
+        for (i, &n) in buf.iter().enumerate() {
+            if i % 64 == 63 {
+                check()?;
+            }
             if !visit(n) {
                 continue;
             }
@@ -481,7 +500,15 @@ fn search_layer_admitted(
         }
     }
     let mut v = best.into_vec();
-    v.sort_unstable();
+    let mut steps = 0usize;
+    sparkles_budget::sort_checked(&mut v, || {
+        steps += 1;
+        if steps.is_multiple_of(1024) {
+            check()
+        } else {
+            Ok(())
+        }
+    })?;
     Ok(v)
 }
 
@@ -600,7 +627,10 @@ fn search_layer_filtered_admitted(
                 }
                 buf2.clear();
                 links(r, &mut buf2);
-                for &z in &buf2 {
+                for (i, &z) in buf2.iter().enumerate() {
+                    if i % 64 == 63 {
+                        check()?;
+                    }
                     if mask.get(z) && visit.mark_scored(z) {
                         prefetch(z);
                         to_score.push(z);
@@ -679,7 +709,15 @@ fn search_layer_filtered_admitted(
     }
 
     let mut v = best.into_vec();
-    v.sort_unstable();
+    let mut steps = 0usize;
+    sparkles_budget::sort_checked(&mut v, || {
+        steps += 1;
+        if steps.is_multiple_of(1024) {
+            check()
+        } else {
+            Ok(())
+        }
+    })?;
     Ok(v)
 }
 
@@ -740,7 +778,7 @@ pub fn search(
     }
     let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
     with_visited(n, |v| {
-        search_layer(&eps, ef.max(1), dist, &links, accept, v)
+        search_layer(&eps, ef.max(1).min(n), dist, &links, accept, v)
     })
     .into_iter()
     .map(|x| (x.0, x.1))
@@ -751,6 +789,23 @@ pub fn search(
 /// predicate mask, so spatially correlated predicates always start inside accepted regions.
 const FILTERED_SEEDS: usize = 8;
 
+/// Query-local landing point and filtered seeds. Layer zero must be
+/// revisited for a wider beam, but the greedy descent and seed distances
+/// are independent of ef. Never share these across snapshots or queries.
+#[derive(Default)]
+pub(super) struct Retry {
+    starts: Option<Vec<Near>>,
+}
+
+impl Retry {
+    pub(super) fn bytes(&self) -> u64 {
+        self.starts
+            .as_ref()
+            .map_or(0, |s| (s.capacity() * size_of::<Near>()) as u64)
+    }
+}
+
+#[cfg(test)]
 /// Search with a reservation for the visited marks, layer queues and hit transfer.
 /// When `mask` is `Some`, layer 0 uses ACORN-style 2-hop predicate-aware traversal seeded
 /// with both the upper-layer greedy landing point and strided accepted nodes.
@@ -767,6 +822,38 @@ pub(super) fn search_with_admit(
     check: &dyn Fn() -> crate::error::Result<()>,
     admit: &mut dyn FnMut(u64) -> crate::error::Result<()>,
 ) -> crate::error::Result<Vec<(f32, u32)>> {
+    search_retry(
+        g,
+        dist,
+        prefetch,
+        ef,
+        accept,
+        mask,
+        m,
+        links_cap,
+        check,
+        admit,
+        &mut Retry::default(),
+    )
+}
+
+/// Search with a reservation for the visited marks, layer queues and hit transfer.
+/// When `mask` is `Some`, layer 0 uses ACORN-style 2-hop predicate-aware traversal seeded
+/// with both the upper-layer greedy landing point and strided accepted nodes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_retry(
+    g: &dyn Layers,
+    dist: &dyn Fn(u32) -> f32,
+    prefetch: &dyn Fn(u32),
+    ef: usize,
+    accept: &dyn Fn(u32) -> crate::error::Result<bool>,
+    mask: Option<&NodeMask>,
+    m: usize,
+    links_cap: usize,
+    check: &dyn Fn() -> crate::error::Result<()>,
+    admit: &mut dyn FnMut(u64) -> crate::error::Result<()>,
+    retry: &mut Retry,
+) -> crate::error::Result<Vec<(f32, u32)>> {
     let Some((ep, top)) = g.entry() else {
         return Ok(Vec::new());
     };
@@ -776,6 +863,7 @@ pub(super) fn search_with_admit(
         return Ok(Vec::new());
     }
     let n = g.len();
+    let ef = ef.min(n);
     let (mark_bytes, growth_bytes) = VISITED.with(|v| {
         let v = v.borrow();
         let cap = v.0.capacity();
@@ -795,55 +883,36 @@ pub(super) fn search_with_admit(
     admit(
         mark_bytes
             .saturating_add(growth_bytes)
-            .saturating_add(near_bytes(1)),
+            .saturating_add(retry.bytes().max(near_bytes(1))),
     )?;
     // Perform any visited-arena growth immediately while `growth_bytes` is reserved, so
     // layer-0-only graphs never drop the old-buffer charge before resizing.
     ensure_visited(n);
-    let mut eps = vec![Near(dist(ep), ep)];
-    let all = |_: u32| Ok(true);
-    for l in (1..=top).rev() {
-        check()?;
-        let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
-        let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
-        eps = with_visited(n, |visit| {
-            search_layer_admitted(
-                &eps,
-                1,
-                dist,
-                prefetch,
-                &links,
-                &all,
-                visit,
-                links_cap,
-                check,
-                |b| admit(base.saturating_add(b)),
-            )
-        })?;
-    }
-    check()?;
-    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
-    eps = if let Some(mask) = mask {
-        if mask.count().saturating_mul(2) >= n {
-            // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
-            // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
-            let mask_accept = |x: u32| Ok(mask.get(x));
+    if retry.starts.is_none() {
+        let mut eps = vec![Near(dist(ep), ep)];
+        let all = |_: u32| Ok(true);
+        for l in (1..=top).rev() {
+            check()?;
+            let links = |x: u32, out: &mut Vec<u32>| g.links(l, x, out);
             let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
-            with_visited(n, |visit| {
+            eps = with_visited(n, |visit| {
                 search_layer_admitted(
                     &eps,
-                    ef.max(1).min(mask.count()),
+                    1,
                     dist,
                     prefetch,
                     &links,
-                    &mask_accept,
+                    &all,
                     visit,
                     links_cap,
                     check,
                     |b| admit(base.saturating_add(b)),
                 )
-            })?
-        } else {
+            })?;
+        }
+        if let Some(mask) = mask
+            && mask.count().saturating_mul(2) < n
+        {
             let seed_budget = 1 + FILTERED_SEEDS;
             admit(
                 mark_bytes
@@ -857,16 +926,43 @@ pub(super) fn search_with_admit(
             for &s in &seeds {
                 prefetch(s);
             }
-            eps.reserve(seeds.len());
+            eps.reserve_exact(seeds.len());
             for s in seeds {
                 if !eps.iter().any(|e| e.1 == s) {
                     eps.push(Near(dist(s), s));
                 }
             }
-            let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+        }
+        retry.starts = Some(eps);
+    }
+    let eps = retry.starts.as_deref().expect("greedy descent complete");
+    check()?;
+    let links = |x: u32, out: &mut Vec<u32>| g.links(0, x, out);
+    let found = if let Some(mask) = mask {
+        if mask.count().saturating_mul(2) >= n {
+            // High selectivity (>= 50%): standard full-graph traversal with 1-cycle
+            // bitmask checks keeps full HNSW connectivity without 2-hop overhead.
+            let mask_accept = |x: u32| Ok(mask.get(x));
+            let base = mark_bytes.saturating_add(retry.bytes());
+            with_visited(n, |visit| {
+                search_layer_admitted(
+                    eps,
+                    ef.max(1).min(mask.count()),
+                    dist,
+                    prefetch,
+                    &links,
+                    &mask_accept,
+                    visit,
+                    links_cap,
+                    check,
+                    |b| admit(base.saturating_add(b)),
+                )
+            })?
+        } else {
+            let base = mark_bytes.saturating_add(retry.bytes());
             with_visit_state(n, |visit| {
                 search_layer_filtered_admitted(
-                    &eps,
+                    eps,
                     ef.max(1),
                     dist,
                     prefetch,
@@ -881,10 +977,10 @@ pub(super) fn search_with_admit(
             })?
         }
     } else {
-        let base = mark_bytes.saturating_add(near_bytes(eps.capacity()));
+        let base = mark_bytes.saturating_add(retry.bytes());
         with_visited(n, |visit| {
             search_layer_admitted(
-                &eps,
+                eps,
                 ef.max(1),
                 dist,
                 prefetch,
@@ -899,10 +995,11 @@ pub(super) fn search_with_admit(
     };
     admit(
         mark_bytes
-            .saturating_add(near_bytes(eps.capacity()))
-            .saturating_add((eps.len() as u64).saturating_mul(size_of::<(f32, u32)>() as u64)),
+            .saturating_add(retry.bytes())
+            .saturating_add(near_bytes(found.capacity()))
+            .saturating_add((found.len() as u64).saturating_mul(size_of::<(f32, u32)>() as u64)),
     )?;
-    Ok(eps.into_iter().map(|x| (x.0, x.1)).collect())
+    Ok(found.into_iter().map(|x| (x.0, x.1)).collect())
 }
 
 /// A graph being built: nodes with fixed levels whose links insertions add, in
@@ -1150,9 +1247,9 @@ impl<'a> Builder<'a> {
             let d = done.fetch_add(1, Mem::Relaxed) + 1;
             if d.is_multiple_of(4096) {
                 (ctl.progress)(d);
-                if (ctl.cancel)() {
-                    stop.store(true, Mem::Relaxed);
-                }
+            }
+            if d.is_multiple_of(64) && (ctl.cancel)() {
+                stop.store(true, Mem::Relaxed);
             }
         };
         let seq = if self.p.sequential {
@@ -1760,5 +1857,57 @@ mod tests {
         });
         assert!(matches!(err, Err(crate::error::Error::Cancelled)));
         assert!(polls.load(Mem::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn retry_reuses_landing_and_filtered_seeds_but_widens_the_beam() {
+        let pts = Points(points(1024, 148));
+        let g = Graph::build(
+            &pts,
+            &Params {
+                m: 8,
+                ef_construction: 32,
+                seed: 13,
+                sequential: true,
+            },
+            &ctl(),
+        )
+        .unwrap();
+        let mut mask = NodeMask::new(1024);
+        for i in (0..1024).step_by(4) {
+            mask.set(i);
+        }
+        for filter in [None, Some(&mask)] {
+            let mut retry = Retry::default();
+            let calls = std::cell::Cell::new(0);
+            let dist = |x: u32| {
+                calls.set(calls.get() + 1);
+                l2(&[0.5; 4], &pts.0[x as usize])
+            };
+            let run = |ef, retry: &mut Retry| {
+                calls.set(0);
+                let result = search_retry(
+                    &g,
+                    &dist,
+                    &|_| {},
+                    ef,
+                    &|_| Ok(true),
+                    filter,
+                    8,
+                    64,
+                    &|| Ok(()),
+                    &mut |_| Ok(()),
+                    retry,
+                )
+                .unwrap();
+                (result, calls.get())
+            };
+            let _ = run(4, &mut retry);
+            let (wide, reused) = run(64, &mut retry);
+            let (cold, fresh) = run(64, &mut Retry::default());
+            assert_eq!(wide, cold);
+            assert!(reused < fresh);
+            assert!(retry.bytes() <= (FILTERED_SEEDS + 1) as u64 * size_of::<Near>() as u64);
+        }
     }
 }
