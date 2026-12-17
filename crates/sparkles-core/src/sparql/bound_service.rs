@@ -758,15 +758,17 @@ pub(super) fn build_values_query(
 
 // ----------------------------------------------------------------- execution -----
 
-/// Whether `err` may be suppressed into `Table::unit()` under `SERVICE SILENT` on the
-/// eager path, matching `exec.rs`'s ordinary `Kind::Service` classification: refusals,
-/// memory/row budgets, and caller-side cancellation/timeout always propagate, whereas
-/// callee-local errors when the caller is still live are suppressed.
+/// An outbound time or concurrency reservation can fail with `Error::Timeout`
+/// while the caller's own deadline is still live. Only callee cancellation
+/// depends on the caller's state. Remote timeouts arrive as `Error::Service`.
 fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
-    if matches!(err, Error::NotPermitted(_) | Error::BudgetExceeded(_)) {
+    if matches!(
+        err,
+        Error::NotPermitted(_) | Error::BudgetExceeded(_) | Error::Timeout
+    ) {
         return false;
     }
-    if matches!(err, Error::Timeout | Error::Cancelled) && ctx.check().is_err() {
+    if matches!(err, Error::Cancelled) && ctx.check().is_err() {
         return false;
     }
     if super::extensions::is_unconfigured(err) {
@@ -793,7 +795,7 @@ fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
 /// `RejectMaterialization`.
 fn is_cursor_suppressible(ctx: &Ctx, err: &Error, fallback: FallbackPolicy) -> bool {
     let strict_policy = fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
-    !matches!(err, Error::Cancelled | Error::Timeout)
+    !matches!(err, Error::Cancelled)
         && is_eager_suppressible(ctx, err)
         && !matches!(err, Error::Unsupported(m) if m.starts_with(super::cursor::REFUSAL))
         && !matches!(err, Error::Service(m) if strict_policy && m.starts_with(super::cursor::LATE_HEAD))
@@ -1614,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_silent_propagates_cancelled_and_timeout_unconditionally() {
+    fn silent_propagates_admission_timeout_even_with_a_live_caller() {
         let store = Store::in_memory(StoreOptions::default());
         let ctx = Ctx::new(store.snapshot());
         assert!(ctx.check().is_ok());
@@ -1628,12 +1630,13 @@ mod tests {
                 !is_cursor_suppressible(&ctx, &err, FallbackPolicy::RejectMaterialization),
                 "cursor SILENT must propagate {err:?} under RejectMaterialization"
             );
-            // Eager path preserves callee-local suppression while caller is live.
-            assert!(
-                is_eager_suppressible(&ctx, &err),
-                "eager SILENT keeps ctx.check() distinction for {err:?}"
-            );
         }
+        assert!(!is_eager_suppressible(&ctx, &Error::Timeout));
+        assert!(is_eager_suppressible(&ctx, &Error::Cancelled));
+        assert!(is_eager_suppressible(
+            &ctx,
+            &Error::Service("remote timeout".into())
+        ));
     }
 
     #[test]

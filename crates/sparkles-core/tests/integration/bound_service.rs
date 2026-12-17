@@ -692,6 +692,59 @@ fn optional_service_preserves_unmatched_rows_and_filter_condition() {
     assert_eq!(reqs_f[0].rows_returned, 5);
 }
 
+#[test]
+fn eager_bound_service_silent_propagates_reserved_time_and_slots() {
+    let local = store_from_nt("<urn:a> <urn:kind> <urn:Target> .");
+    let mock = MockServiceHandler::start(store_from_nt(
+        "<urn:a> <urn:val> 1 . <urn:b> <urn:val> 2 . <urn:c> <urn:val> 3 .",
+    ));
+    let outer = format!(
+        "SELECT * {{ SERVICE <{}> {{ ?s <urn:val> ?v }} }}",
+        mock.url()
+    );
+    let bound = format!(
+        "SELECT ?s ?v {{ ?s <urn:kind> <urn:Target> . SERVICE SILENT <{}> {{ ?s <urn:val> ?v }} }}",
+        mock.url()
+    );
+    let cursor = CursorOptions {
+        batch_rows: 1,
+        fallback: FallbackPolicy::RejectMaterialization,
+        ..Default::default()
+    };
+    for (seconds, slots) in [(8, 2), (12, 1)] {
+        let mut opts = service_opts();
+        opts.no_cache = true;
+        opts.outbound.timeout = Duration::from_secs(8);
+        opts.outbound.request_timeout = Duration::from_secs(seconds);
+        opts.outbound.service_parallel_max = slots;
+        let budget = sparkles_core::outbound::RequestBudget::new(&opts.outbound);
+        opts.outbound_budget = Some(budget.clone());
+
+        // Keep the response open so it reserves all the time or the only slot.
+        let mut first = select_cursor(local.snapshot(), &outer, &opts, &cursor).unwrap();
+        assert_eq!(first.next_batch().unwrap().unwrap().len(), 1);
+        let left = Duration::from_secs(seconds - 8);
+        assert_eq!(budget.remaining_time(), left);
+        assert!(matches!(
+            query(local.snapshot(), &bound, &opts),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(budget.remaining_time(), left);
+        assert_eq!(mock.reset().len(), 1);
+
+        // The same eager join can now push its single local key and return its match.
+        drop(first);
+        let result = query(local.snapshot(), &bound, &opts).unwrap();
+        assert_eq!(result.len(), 1);
+        let plan = serde_json::to_string(result.plan()).unwrap();
+        assert!(plan.contains("\"BoundService\""), "{plan}");
+        let sent = mock.reset();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].query.contains("VALUES"));
+        assert_eq!(sent[0].rows_returned, 1);
+    }
+}
+
 /// `SERVICE SILENT` error classification matches ordinary `SERVICE SILENT`:
 /// - HTTP 500 -> suppressed into single unit solution (all left rows preserved with None).
 /// - `allow_service = false` -> suppressed into single unit solution, matching non-bound!
