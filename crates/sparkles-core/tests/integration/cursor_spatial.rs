@@ -1042,6 +1042,8 @@ fn unindexed_join_replays_a_scan_across_blocks_and_preserves_graph_multiplicity(
         let (got, plan, _) = drain_strict(&snap, &q, &opts, n);
         assert_eq!(got, expected);
         assert!(plan_contains(&plan, "SpatialJoin"));
-        assert_eq!(find_counter(&plan, "SpatialJoin", "pairs"), Some(173 * 4));
+        // The pair counter precedes expansion of repeated literals. The matched
+        // counter includes all four graph combinations and every build block.
+        assert_eq!(find_counter(&plan, "SpatialJoin", "matched"), Some(173 * 4));
     }
 }
