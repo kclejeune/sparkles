@@ -21,6 +21,7 @@ use oxrdf::{
     BlankNode, BlankNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef, Triple,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How strictly the reverse mapping is applied.
@@ -1003,39 +1004,47 @@ fn cmp_key_display(a: KeyRef<'_>, b: KeyRef<'_>) -> std::cmp::Ordering {
 struct Index<'a> {
     t: &'a [Triple],
     g: &'a [u32],
-    by_s: FxHashMap<KeyRef<'a>, Vec<usize>>,
+    by_s: OnceCell<FxHashMap<KeyRef<'a>, Vec<usize>>>,
     by_p: FxHashMap<&'a str, Vec<usize>>,
     /// triples whose object is a blank node, by that node; references through
     /// `owl:annotatedSource` and `owl:annotatedTarget` are not counted
-    refs: FxHashMap<BlankNodeRef<'a>, Vec<usize>>,
+    refs: OnceCell<FxHashMap<BlankNodeRef<'a>, Vec<usize>>>,
 }
 
 impl<'a> Index<'a> {
-    fn new(t: &'a [Triple], g: &'a [u32]) -> Self {
-        let mut by_s: FxHashMap<KeyRef<'a>, Vec<usize>> =
-            FxHashMap::with_capacity_and_hasher(t.len() / 8, Default::default());
-        let mut by_p: FxHashMap<&'a str, Vec<usize>> =
-            FxHashMap::with_capacity_and_hasher(t.len().min(64), Default::default());
-        let mut refs: FxHashMap<BlankNodeRef<'a>, Vec<usize>> = FxHashMap::default();
+    fn new(t: &'a [Triple], g: &'a [u32], mode: Mode) -> Self {
+        let mut by_p: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
         for (i, tr) in t.iter().enumerate() {
-            by_s.entry(tr.subject.as_ref()).or_default().push(i);
-            by_p.entry(tr.predicate.as_str()).or_default().push(i);
-            if let Term::BlankNode(b) = &tr.object
-                && !matches!(
-                    tr.predicate.as_str(),
-                    v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_TARGET
-                )
-            {
-                refs.entry(b.as_ref()).or_default().push(i);
+            let p = tr.predicate.as_str();
+            // Only lenient property inference probes arbitrary predicates.
+            if mode == Mode::Lenient || matches!(p, v::RDF_TYPE | v::OWL_ANNOTATED_PROPERTY) {
+                by_p.entry(p).or_default().push(i);
             }
         }
         Index {
             t,
             g,
-            by_s,
             by_p,
-            refs,
+            by_s: OnceCell::new(),
+            refs: OnceCell::new(),
         }
+    }
+
+    fn blank_refs(&self) -> &FxHashMap<BlankNodeRef<'a>, Vec<usize>> {
+        self.refs.get_or_init(|| {
+            let mut refs = FxHashMap::default();
+            for (i, tr) in self.t.iter().enumerate() {
+                if let Term::BlankNode(b) = &tr.object
+                    && !matches!(
+                        tr.predicate.as_str(),
+                        v::OWL_ANNOTATED_SOURCE | v::OWL_ANNOTATED_TARGET
+                    )
+                {
+                    refs.entry(b.as_ref()).or_insert_with(Vec::new).push(i);
+                }
+            }
+            refs
+        })
     }
 
     fn pred(&self, p: &str) -> &[usize] {
@@ -1043,7 +1052,20 @@ impl<'a> Index<'a> {
     }
 
     fn about<'b>(&'b self, s: KeyRef<'b>) -> &'b [usize] {
-        self.by_s.get(&s).map(Vec::as_slice).unwrap_or(&[])
+        self.by_s
+            .get_or_init(|| {
+                let mut subjects = FxHashMap::default();
+                for (i, tr) in self.t.iter().enumerate() {
+                    subjects
+                        .entry(tr.subject.as_ref())
+                        .or_insert_with(Vec::new)
+                        .push(i);
+                }
+                subjects
+            })
+            .get(&s)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The triples `s p ?o`.
@@ -1092,11 +1114,11 @@ impl<'a> Index<'a> {
 
     /// The number of triples that use blank node `b` as their object.
     fn ref_count(&self, b: BlankNodeRef<'_>) -> usize {
-        self.refs.get(&b).map_or(0, Vec::len)
+        self.blank_refs().get(&b).map_or(0, Vec::len)
     }
 
     fn ref_triples<'b>(&'b self, b: BlankNodeRef<'b>) -> &'b [usize] {
-        self.refs.get(&b).map(Vec::as_slice).unwrap_or(&[])
+        self.blank_refs().get(&b).map(Vec::as_slice).unwrap_or(&[])
     }
 
     fn graph_of_triples(&self, ts: &[usize]) -> u32 {
@@ -1157,7 +1179,7 @@ impl<'a> Parser<'a> {
         scope: Scope,
         admission: Option<&'a dyn Fn(usize) -> bool>,
     ) -> Parser<'a> {
-        let idx = Index::new(t, g);
+        let idx = Index::new(t, g, opts.mode);
         Parser {
             idx,
             admission,

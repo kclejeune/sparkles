@@ -44,12 +44,70 @@ fn named_ope(p: &ObjectProperty) -> Ope {
     Ope::Property(p.clone())
 }
 
-fn tick<E>(steps: &mut usize, stop: &mut impl FnMut() -> Result<(), E>) -> Result<(), E> {
+pub(super) fn tick<E>(
+    steps: &mut usize,
+    stop: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
     *steps = steps.wrapping_add(1);
     if (*steps & 31) == 0 {
         stop()?;
     }
     Ok(())
+}
+
+/// Two iterative DFS passes identify precisely the nontrivial strongly connected
+/// components and self edges. A datatype pointing into a cycle is not cyclic.
+fn cyclic_definitions<E>(
+    defs: &BTreeMap<String, BTreeSet<String>>,
+    steps: &mut usize,
+    stop: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BTreeSet<String>, E> {
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    let mut cyclic = BTreeSet::new();
+    for root in defs.keys() {
+        tick(steps, stop)?;
+        let mut stack = vec![(root.as_str(), false)];
+        while let Some((d, done)) = stack.pop() {
+            tick(steps, stop)?;
+            if done {
+                order.push(d);
+            } else if seen.insert(d) {
+                stack.push((d, true));
+                for next in &defs[d] {
+                    tick(steps, stop)?;
+                    if next == d {
+                        cyclic.insert(next.clone());
+                    } else if defs.contains_key(next) {
+                        reverse.entry(next).or_default().push(d);
+                        stack.push((next, false));
+                    }
+                }
+            }
+        }
+    }
+    for root in order.into_iter().rev() {
+        tick(steps, stop)?;
+        if !seen.remove(root) {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            tick(steps, stop)?;
+            if let Some(prev) = reverse.get(d) {
+                for &p in prev {
+                    tick(steps, stop)?;
+                    if seen.remove(p) {
+                        cyclic.insert(root.to_owned());
+                        cyclic.insert(p.to_owned());
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+    Ok(cyclic)
 }
 
 impl Dl {
@@ -75,13 +133,7 @@ impl Dl {
         let mut steps: usize = 0;
         stop()?;
         let mut dl = Dl {
-            // Routing ignores per-axiom missing declarations. Conflicts below
-            // still use the ontology's complete declared set.
-            typing: if routing {
-                Typing::default()
-            } else {
-                o.typing.clone()
-            },
+            typing: Typing::default(),
             arrow: BTreeMap::new(),
             non_simple: BTreeSet::new(),
             irregular: BTreeSet::new(),
@@ -105,7 +157,9 @@ impl Dl {
                 AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
                     dl.arrow_add(a, b)
                 }
-                AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), b) => {
+                AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), b)
+                    if !super::axiom_exceeds_nesting(ax) =>
+                {
                     if ps.len() > 1 {
                         composite.insert(b.clone());
                         composite.insert(b.inverse());
@@ -133,12 +187,12 @@ impl Dl {
                     composite.insert(a.clone());
                     composite.insert(a.inverse());
                 }
-                AxiomKind::DatatypeDefinition(d, _) => {
+                AxiomKind::DatatypeDefinition(d, _) if !super::axiom_exceeds_nesting(ax) => {
                     *dl.definitions.entry(d.as_str().to_string()).or_default() += 1;
                     // The first entity is the definition's name. A later
                     // occurrence of it in the range is a genuine self-edge.
                     let mut name = true;
-                    let mut used = BTreeSet::new();
+                    let used = defs.entry(d.as_str().to_string()).or_default();
                     visit_axiom_entities(&ax.kind, &mut |entity| {
                         tick(&mut steps, stop)?;
                         if !name && let EntityRef::Datatype(iri) = entity {
@@ -147,11 +201,6 @@ impl Dl {
                         name = false;
                         Ok::<(), E>(())
                     })?;
-                    let entry = defs.entry(d.as_str().to_string()).or_default();
-                    for iri in used {
-                        tick(&mut steps, stop)?;
-                        entry.insert(iri);
-                    }
                 }
                 _ => {}
             }
@@ -171,37 +220,19 @@ impl Dl {
         }
         stop()?;
         dl.regularity(&chains, &mut steps, stop)?;
+        dl.arrow.clear();
         stop()?;
-        // datatype definitions must be acyclic
-        for d in defs.keys() {
-            tick(&mut steps, stop)?;
-            let mut seen = BTreeSet::new();
-            let mut stack = Vec::new();
-            for next in &defs[d] {
-                tick(&mut steps, stop)?;
-                stack.push(next.as_str());
-            }
-            while let Some(x) = stack.pop() {
-                tick(&mut steps, stop)?;
-                if x == d.as_str() {
-                    dl.cyclic.insert(d.clone());
-                    break;
-                }
-                if seen.insert(x)
-                    && let Some(n) = defs.get(x)
-                {
-                    for next in n {
-                        tick(&mut steps, stop)?;
-                        stack.push(next.as_str());
-                    }
-                }
-            }
-        }
+        dl.cyclic = cyclic_definitions(&defs, &mut steps, stop)?;
         // typing constraints between declarations (ordered deterministically via BTreeMap)
         let mut declared: BTreeMap<&str, crate::read::Kinds> = BTreeMap::new();
         for (k, v) in &o.typing.declared {
             tick(&mut steps, stop)?;
             declared.insert(k.as_str(), *v);
+            // Streaming checks use only explicit declarations. Routing only
+            // needs the ordered conflict check below.
+            if !routing {
+                dl.typing.declared.insert(k.clone(), *v);
+            }
         }
         for (iri, kinds) in declared {
             tick(&mut steps, stop)?;
@@ -318,33 +349,6 @@ impl Dl {
             .insert(b.inverse());
     }
 
-    /// Whether →* reaches either orientation of the target property.
-    fn reaches<E>(
-        &self,
-        start: &Ope,
-        target: &ObjectProperty,
-        steps: &mut usize,
-        stop: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<bool, E> {
-        let mut seen = BTreeSet::new();
-        let mut stack = vec![start];
-        while let Some(y) = stack.pop() {
-            tick(steps, stop)?;
-            if y.named() == target {
-                return Ok(true);
-            }
-            if seen.insert(y)
-                && let Some(next) = self.arrow.get(y)
-            {
-                for z in next {
-                    tick(steps, stop)?;
-                    stack.push(z);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// The restriction on the property hierarchy of §11.2. Each chain member x
     /// requires x < y, with x and INV(x) sharing the same successors.
     fn regularity<E>(
@@ -375,26 +379,50 @@ impl Dl {
             }
             needs.push((ax, members));
         }
+        let mut irregular = BTreeMap::new();
         for (ax, members) in needs {
-            'members: for x in members {
+            for x in members {
                 tick(steps, stop)?;
                 let a = x.named();
+                if let Some(&bad) = irregular.get(a) {
+                    if bad {
+                        self.irregular.insert(ax.clone());
+                        break;
+                    }
+                    continue;
+                }
+                // Each ordering root needs one union of the reachable role
+                // subgraphs, even if many required successors share a tail.
+                let mut reachable = BTreeSet::new();
                 let mut seen = BTreeSet::new();
                 let mut stack = vec![a];
-                while let Some(name) = stack.pop() {
+                let mut bad = false;
+                'order: while let Some(name) = stack.pop() {
                     tick(steps, stop)?;
                     if let Some(next) = req.get(name) {
                         for &z in next {
                             tick(steps, stop)?;
                             if seen.insert(z) {
-                                if self.reaches(z, a, steps, stop)? {
-                                    self.irregular.insert(ax.clone());
-                                    break 'members;
+                                if super::walk_roles(
+                                    &self.arrow,
+                                    z,
+                                    &mut reachable,
+                                    steps,
+                                    stop,
+                                    |y| y.named() == a,
+                                )? {
+                                    bad = true;
+                                    break 'order;
                                 }
                                 stack.push(z.named());
                             }
                         }
                     }
+                }
+                irregular.insert(a, bad);
+                if bad {
+                    self.irregular.insert(ax.clone());
+                    break;
                 }
             }
         }
@@ -413,26 +441,50 @@ impl Dl {
         }
     }
 
-    fn simple_ce(&self, c: &ClassExpression, out: &mut Vec<Broken>) {
+    /// Walk in structural order so simple-property diagnostics remain stable.
+    /// The anonymous-value diagnostic is emitted later, once per axiom.
+    fn check_expression<E>(
+        &self,
+        root: &ClassExpression,
+        out: &mut Vec<Broken>,
+        steps: &mut usize,
+        stop: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
         use ClassExpression as C;
-        match c {
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-                cs.iter().for_each(|c| self.simple_ce(c, out))
-            }
-            C::ObjectComplementOf(c)
-            | C::ObjectSomeValuesFrom(_, c)
-            | C::ObjectAllValuesFrom(_, c) => self.simple_ce(c, out),
-            C::ObjectMinCardinality(_, p, f)
-            | C::ObjectMaxCardinality(_, p, f)
-            | C::ObjectExactCardinality(_, p, f) => {
-                self.simple(p, c.type_name(), out);
-                if let Some(f) = f {
-                    self.simple_ce(f, out);
+        let mut stack = vec![root];
+        let mut anonymous = false;
+        while let Some(c) = stack.pop() {
+            tick(steps, stop)?;
+            match c {
+                C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                    for child in cs.iter().rev() {
+                        tick(steps, stop)?;
+                        stack.push(child);
+                    }
                 }
+                C::ObjectComplementOf(c)
+                | C::ObjectSomeValuesFrom(_, c)
+                | C::ObjectAllValuesFrom(_, c) => stack.push(c),
+                C::ObjectMinCardinality(_, p, f)
+                | C::ObjectMaxCardinality(_, p, f)
+                | C::ObjectExactCardinality(_, p, f) => {
+                    self.simple(p, c.type_name(), out);
+                    if let Some(f) = f {
+                        stack.push(f);
+                    }
+                }
+                C::ObjectHasSelf(p) => self.simple(p, "ObjectHasSelf", out),
+                C::ObjectOneOf(is) => {
+                    for i in is {
+                        tick(steps, stop)?;
+                        anonymous |= matches!(i, Individual::Anonymous(_));
+                    }
+                }
+                C::ObjectHasValue(_, Individual::Anonymous(_)) => anonymous = true,
+                _ => {}
             }
-            C::ObjectHasSelf(p) => self.simple(p, "ObjectHasSelf", out),
-            _ => {}
         }
+        Ok(anonymous)
     }
 
     fn class_expressions(ax: &AxiomKind) -> Vec<&ClassExpression> {
@@ -447,24 +499,6 @@ impl Dl {
             | K::HasKey(c, _, _)
             | K::ClassAssertion(c, _) => vec![c],
             _ => Vec::new(),
-        }
-    }
-
-    fn anon_in_value_positions(c: &ClassExpression) -> bool {
-        use ClassExpression as C;
-        match c {
-            C::ObjectOneOf(is) => is.iter().any(|i| matches!(i, Individual::Anonymous(_))),
-            C::ObjectHasValue(_, Individual::Anonymous(_)) => true,
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-                cs.iter().any(Self::anon_in_value_positions)
-            }
-            C::ObjectComplementOf(c)
-            | C::ObjectSomeValuesFrom(_, c)
-            | C::ObjectAllValuesFrom(_, c) => Self::anon_in_value_positions(c),
-            C::ObjectMinCardinality(_, _, Some(c))
-            | C::ObjectMaxCardinality(_, _, Some(c))
-            | C::ObjectExactCardinality(_, _, Some(c)) => Self::anon_in_value_positions(c),
-            _ => false,
         }
     }
 
@@ -508,10 +542,22 @@ impl Dl {
     }
 
     pub(super) fn axiom(&mut self, ax: &Axiom) -> Vec<Broken> {
+        self.axiom_polled(ax, &mut || Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    pub(super) fn axiom_polled<E>(
+        &mut self,
+        ax: &Axiom,
+        stop: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<Broken>, E> {
         use AxiomKind as K;
+        let mut steps = 0;
         let mut out = Vec::new();
         // typing constraints and the reserved vocabulary
-        for e in ax.signature() {
+        let sig = ax.signature();
+        for e in &sig {
+            tick(&mut steps, stop)?;
             let i = e.iri().as_str();
             let declared =
                 matches!(e, Entity::NamedIndividual(_)) || self.typing.is_declared(i, e.kind());
@@ -533,7 +579,6 @@ impl Dl {
         }
         // owl:topDataProperty only as the superproperty of SubDataPropertyOf
         let top_data = DataProperty::top();
-        let sig = ax.signature();
         if sig.contains(&Entity::DataProperty(top_data.clone()))
             && !matches!(&ax.kind, K::SubDataPropertyOf(a, b) if *b == top_data && *a != top_data)
             && !matches!(&ax.kind, K::Declaration(_))
@@ -575,8 +620,9 @@ impl Dl {
         // literals and facets
         self.literals(&Literals::of(ax), &mut out);
         // simple properties
+        let mut anonymous_value = false;
         for c in Self::class_expressions(&ax.kind) {
-            self.simple_ce(c, &mut out);
+            anonymous_value |= self.check_expression(c, &mut out, &mut steps, stop)?;
         }
         match &ax.kind {
             K::FunctionalObjectProperty(p) => self.simple(p, "FunctionalObjectProperty", &mut out),
@@ -604,17 +650,15 @@ impl Dl {
             ));
         }
         // anonymous individuals
-        let anonymous = individuals(&ax.kind)
+        if matches!(
+            &ax.kind,
+            K::SameIndividual(_)
+                | K::DifferentIndividuals(_)
+                | K::NegativeObjectPropertyAssertion(..)
+                | K::NegativeDataPropertyAssertion(..)
+        ) && individuals(&ax.kind)
             .iter()
-            .any(|i| matches!(i, Individual::Anonymous(_)));
-        if anonymous
-            && matches!(
-                &ax.kind,
-                K::SameIndividual(_)
-                    | K::DifferentIndividuals(_)
-                    | K::NegativeObjectPropertyAssertion(..)
-                    | K::NegativeDataPropertyAssertion(..)
-            )
+            .any(|i| matches!(i, Individual::Anonymous(_)))
         {
             out.push(broken(
                 GLOBAL,
@@ -624,10 +668,7 @@ impl Dl {
                 ),
             ));
         }
-        if Self::class_expressions(&ax.kind)
-            .into_iter()
-            .any(Self::anon_in_value_positions)
-        {
+        if anonymous_value {
             out.push(broken(
                 GLOBAL,
                 "anonymous individuals cannot occur in ObjectOneOf or ObjectHasValue",
@@ -648,7 +689,7 @@ impl Dl {
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
 
     /// The restrictions of the whole ontology, once every axiom was seen.
@@ -776,6 +817,9 @@ pub fn ql_global_violation_with_scratch<E, H>(
     // traversal stacks before building them. Ordinary class lists need none.
     for ax in o.axiom_set() {
         tick(&mut steps, &mut stop)?;
+        if super::axiom_exceeds_nesting(ax) {
+            return Ok(true);
+        }
         visit_axiom_entities(&ax.kind, &mut |e| {
             tick(&mut steps, &mut stop)?;
             match e {
@@ -1030,9 +1074,14 @@ mod regularity_tests {
         }
         let mut steps = 0;
         assert_eq!(
-            dl.reaches(&prop(0), prop(128).named(), &mut steps, &mut || Err(
-                "reach"
-            )),
+            super::super::walk_roles(
+                &dl.arrow,
+                &prop(0),
+                &mut BTreeSet::new(),
+                &mut steps,
+                &mut || Err("reach"),
+                |_| false
+            ),
             Err("reach")
         );
         assert_eq!(steps, 32);

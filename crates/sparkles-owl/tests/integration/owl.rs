@@ -2103,3 +2103,89 @@ fn swrl_malformed_rdf_rule_emits_warning_and_stays_unmapped() {
         "malformed SWRL rules must not produce DlSafeRule axioms"
     );
 }
+
+#[test]
+fn sparse_profile_walks_preserve_strict_multi_profile_diagnostics() {
+    let o = strict(
+        r#"
+        :o a owl:Ontology .
+        :p a owl:ObjectProperty ; owl:inverseOf :q .
+        :q a owl:ObjectProperty ; rdfs:subPropertyOf :r .
+        :r a owl:ObjectProperty ; owl:propertyChainAxiom ( :p :last ) ; rdfs:range :C ; rdfs:subPropertyOf :q .
+        :last a owl:ObjectProperty .
+        :C a owl:Class .
+        :d a rdfs:Datatype ; owl:equivalentClass :e .
+        :e a rdfs:Datatype ; owl:equivalentClass :d .
+        :tail a rdfs:Datatype ; owl:equivalentClass :d .
+        :unknown rdfs:domain :C .
+    "#,
+    );
+    let reports = profiles::check(&o, &Profile::ALL, CheckOptions::default());
+    for r in reports {
+        let only = report(&o, r.profile);
+        assert_eq!(r.violations, only.violations);
+        assert_eq!(r.total, only.total);
+        let mut streamed = Vec::new();
+        profiles::visit_violations_polled(
+            &o,
+            r.profile,
+            || Ok::<_, ()>(()),
+            |rule, _, message| {
+                streamed.push(format!("{rule}: {message}"));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed, rules(&r));
+        assert_eq!(
+            streamed.iter().filter(|v| v.contains("is cyclic")).count(),
+            2
+        );
+        assert!(!streamed.iter().any(|v| v.contains("tail> is cyclic")));
+        assert!(streamed.iter().any(|v| v.contains("hierarchy irregular")));
+        assert!(streamed.iter().any(|v| v.contains("maps to no axiom")));
+        assert_eq!(
+            streamed.iter().any(|v| v.contains("chain's last property")),
+            r.profile == Profile::El
+        );
+    }
+}
+
+#[test]
+fn bounded_dl_walk_polls_inside_one_expression_and_refuses_excess_depth() {
+    let mut c = class("C");
+    for _ in 1..read::MAX_NESTING {
+        c = ClassExpression::ObjectComplementOf(Box::new(c));
+    }
+    let mut o = read::Ontology::default();
+    o.axioms.insert(
+        Axiom::new(AxiomKind::SubClassOf(class("A"), c.clone())),
+        vec![],
+    );
+    let mut polls = 0;
+    let result = profiles::visit_violations_polled(
+        &o,
+        Profile::Dl,
+        || {
+            polls += 1;
+            if polls == 5 {
+                Err("expression")
+            } else {
+                Ok(())
+            }
+        },
+        |_, _, _| panic!("cancellation must precede the first diagnostic"),
+    );
+    assert_eq!(result, Err("expression"));
+    let mut checker = profiles::Checker::new(&o, &Profile::ALL, CheckOptions::default());
+    let deep = ClassExpression::ObjectComplementOf(Box::new(c));
+    checker.axiom(
+        &Axiom::new(AxiomKind::SubClassOf(class("A"), deep)),
+        Some(7),
+    );
+    for r in checker.finish() {
+        let first = &r.violations[0];
+        assert_eq!(first.graph, Some(7));
+        assert!(first.axiom.is_none() && first.message.contains("nesting limit"));
+    }
+}

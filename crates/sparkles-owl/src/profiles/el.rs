@@ -1073,15 +1073,24 @@ pub(super) fn breaks_and_top_with_anonymous_polled<E>(
 
 /// The global restriction of §2.2.6 on the ranges of property chains.
 pub(super) struct El {
-    /// the ranges each object property has, through its superproperties
-    ranges: BTreeMap<ObjectProperty, BTreeSet<ClassExpression>>,
+    sup: BTreeMap<ObjectProperty, BTreeSet<ObjectProperty>>,
+    direct: BTreeMap<ObjectProperty, BTreeSet<ClassExpression>>,
 }
 
 impl El {
     pub(super) fn new<'a>(axioms: impl Iterator<Item = &'a Axiom>) -> El {
+        Self::new_polled(axioms, &mut || Ok::<_, std::convert::Infallible>(())).unwrap()
+    }
+
+    pub(super) fn new_polled<'a, E>(
+        axioms: impl Iterator<Item = &'a Axiom>,
+        stop: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<El, E> {
+        let mut steps = 0;
         let mut sup: BTreeMap<ObjectProperty, BTreeSet<ObjectProperty>> = BTreeMap::new();
         let mut direct: BTreeMap<ObjectProperty, BTreeSet<ClassExpression>> = BTreeMap::new();
         for ax in axioms {
+            super::dl::tick(&mut steps, stop)?;
             match &ax.kind {
                 AxiomKind::SubObjectPropertyOf(
                     SubObjectPropertyExpression::Expression(ObjectPropertyExpression::Property(a)),
@@ -1089,78 +1098,94 @@ impl El {
                 ) => {
                     sup.entry(a.clone()).or_default().insert(b.clone());
                 }
-                AxiomKind::ObjectPropertyRange(ObjectPropertyExpression::Property(p), c) => {
+                AxiomKind::ObjectPropertyRange(ObjectPropertyExpression::Property(p), c)
+                    if !super::axiom_exceeds_nesting(ax) =>
+                {
                     direct.entry(p.clone()).or_default().insert(c.clone());
                 }
-                // equivalent properties are subproperties of each other
                 AxiomKind::EquivalentObjectProperties(ps) => {
-                    let named: Vec<&ObjectProperty> = ps
-                        .iter()
-                        .filter_map(|p| match p {
-                            ObjectPropertyExpression::Property(p) => Some(p),
-                            ObjectPropertyExpression::InverseOf(_) => None,
-                        })
-                        .collect();
-                    for a in &named {
-                        for b in &named {
-                            if a != b {
-                                sup.entry((*a).clone()).or_default().insert((*b).clone());
-                            }
+                    // EL projects onto named members before choosing the hub.
+                    let mut hub: Option<&ObjectProperty> = None;
+                    for role in ps {
+                        super::dl::tick(&mut steps, stop)?;
+                        let ObjectPropertyExpression::Property(p) = role else {
+                            continue;
+                        };
+                        if let Some(a) = hub {
+                            sup.entry(a.clone()).or_default().insert(p.clone());
+                            sup.entry(p.clone()).or_default().insert(a.clone());
+                        } else {
+                            hub = Some(p);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        let mut props: BTreeSet<ObjectProperty> = sup.keys().cloned().collect();
-        props.extend(direct.keys().cloned());
-        let mut ranges = BTreeMap::new();
-        for p in props {
-            let mut seen = BTreeSet::new();
-            let mut stack = vec![p.clone()];
-            let mut rs = BTreeSet::new();
-            while let Some(q) = stack.pop() {
-                if !seen.insert(q.clone()) {
-                    continue;
-                }
-                if let Some(d) = direct.get(&q) {
-                    rs.extend(d.iter().cloned());
-                }
-                if let Some(s) = sup.get(&q) {
-                    stack.extend(s.iter().cloned());
+        Ok(El { sup, direct })
+    }
+
+    fn ranges<E>(
+        &self,
+        p: &ObjectProperty,
+        stop: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<BTreeSet<&ClassExpression>, E> {
+        let mut steps = 0;
+        let mut seen = BTreeSet::new();
+        super::walk_roles(&self.sup, p, &mut seen, &mut steps, stop, |_| false)?;
+        let mut ranges = BTreeSet::new();
+        for role in seen {
+            super::dl::tick(&mut steps, stop)?;
+            if let Some(direct) = self.direct.get(role) {
+                for range in direct {
+                    super::dl::tick(&mut steps, stop)?;
+                    ranges.insert(range);
                 }
             }
-            ranges.insert(p, rs);
         }
-        El { ranges }
+        Ok(ranges)
     }
 
     pub(super) fn chain_ranges(&self, ax: &Axiom) -> Vec<Broken> {
+        self.chain_ranges_polled(ax, &mut || Ok::<_, std::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    pub(super) fn chain_ranges_polled<E>(
+        &self,
+        ax: &Axiom,
+        stop: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<Broken>, E> {
         let AxiomKind::SubObjectPropertyOf(
             SubObjectPropertyExpression::Chain(ps),
             ObjectPropertyExpression::Property(p),
         ) = &ax.kind
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(ObjectPropertyExpression::Property(last)) = ps.last() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let empty = BTreeSet::new();
-        let want = self.ranges.get(p).unwrap_or(&empty);
-        let have = self.ranges.get(last).unwrap_or(&empty);
-        want.iter()
-            .filter(|c| !have.contains(*c))
-            .map(|c| {
-                broken(
-                    GLOBAL,
-                    format!(
-                        "the range {c} of <{}> is not a range of the chain's last property <{}>",
-                        p.as_str(),
-                        last.as_str()
-                    ),
-                )
-            })
-            .collect()
+        if self.direct.is_empty() || p == last {
+            return Ok(Vec::new());
+        }
+        let want = self.ranges(p, stop)?;
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let have = self.ranges(last, stop)?;
+        let mut out = Vec::new();
+        for c in want.difference(&have) {
+            stop()?;
+            out.push(broken(
+                GLOBAL,
+                format!(
+                    "the range {c} of <{}> is not a range of the chain's last property <{}>",
+                    p.as_str(),
+                    last.as_str()
+                ),
+            ));
+        }
+        Ok(out)
     }
 }

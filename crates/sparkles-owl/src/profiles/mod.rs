@@ -14,7 +14,51 @@ mod rl;
 
 use crate::model::*;
 use crate::read::Ontology;
+use sparkles_ontology::write_common::axiom_exceeds_nesting;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+/// Visit the reachable part of a sparse property hierarchy. A caller with
+/// multiple roots can share the visited set without materializing a closure.
+fn walk_roles<'a, P: Ord, E>(
+    edges: &'a BTreeMap<P, BTreeSet<P>>,
+    root: &'a P,
+    seen: &mut BTreeSet<&'a P>,
+    steps: &mut usize,
+    stop: &mut impl FnMut() -> Result<(), E>,
+    mut found: impl FnMut(&P) -> bool,
+) -> Result<bool, E> {
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        dl::tick(steps, stop)?;
+        if !seen.insert(p) {
+            continue;
+        }
+        if found(p) {
+            return Ok(true);
+        }
+        if let Some(next) = edges.get(p) {
+            for q in next {
+                dl::tick(steps, stop)?;
+                stack.push(q);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn depth_violation(graph: Option<u32>) -> Violation {
+    // Cloning an over-deep axiom for a diagnostic would itself recurse.
+    Violation {
+        graph,
+        axiom: None,
+        rule: "OWL structural nesting limit".into(),
+        message: format!(
+            "the axiom exceeds the nesting limit of {} levels",
+            crate::read::MAX_NESTING
+        ),
+    }
+}
 
 /// An OWL 2 profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -249,11 +293,9 @@ pub(crate) fn el_breaks_and_top_with_anonymous_polled<E>(
 pub struct Checker {
     profiles: Vec<Profile>,
     opts: CheckOptions,
-    dl: dl::Dl,
-    el: el::El,
+    dl: Option<dl::Dl>,
+    el: Option<el::El>,
     reports: Vec<Report>,
-    /// violations of the whole ontology for DL, added to every report at the end
-    dl_global: Vec<Violation>,
     checked: usize,
 }
 
@@ -262,8 +304,10 @@ impl Checker {
         let mut profiles: Vec<Profile> = profiles.to_vec();
         profiles.sort();
         profiles.dedup();
-        let dl = dl::Dl::new(ontology);
-        let el = el::El::new(ontology.axiom_set());
+        let dl = (!profiles.is_empty()).then(|| dl::Dl::new(ontology));
+        let el = profiles
+            .contains(&Profile::El)
+            .then(|| el::El::new(ontology.axiom_set()));
         let reports = profiles
             .iter()
             .map(|p| Report {
@@ -282,7 +326,6 @@ impl Checker {
             dl,
             el,
             reports,
-            dl_global: Vec::new(),
             checked: 0,
         }
     }
@@ -301,13 +344,20 @@ impl Checker {
 
     /// Check one axiom; `graph` is where it was read from.
     pub fn axiom(&mut self, ax: &Axiom, graph: Option<u32>) {
+        let Some(dl) = self.dl.as_mut() else { return };
         self.checked += 1;
-        let dl: Vec<Broken> = self.dl.axiom(ax);
+        if axiom_exceeds_nesting(ax) {
+            for n in 0..self.profiles.len() {
+                self.push(n, depth_violation(graph));
+            }
+            return;
+        }
+        let dl = dl.axiom(ax);
         for n in 0..self.profiles.len() {
             let own = match self.profiles[n] {
                 Profile::El => {
                     let mut b = el::axiom(ax);
-                    b.extend(self.el.chain_ranges(ax));
+                    b.extend(self.el.as_ref().expect("EL requested").chain_ranges(ax));
                     b
                 }
                 Profile::Ql => ql::axiom(ax),
@@ -353,9 +403,10 @@ impl Checker {
 
     /// Finish the check: the restrictions of the whole ontology, and the reports.
     pub fn finish(mut self) -> Vec<Report> {
-        let global = self.dl.finish();
-        self.dl_global.extend(global);
-        let global = std::mem::take(&mut self.dl_global);
+        let Some(mut dl) = self.dl.take() else {
+            return self.reports;
+        };
+        let global = dl.finish();
         for n in 0..self.profiles.len() {
             for v in &global {
                 self.push(n, v.clone());
@@ -402,6 +453,11 @@ pub fn partition(ontology: &Ontology, profile: Profile) -> Partition {
     let title = profile.title();
     let mut out = Partition::default();
     for (ax, origins) in &ontology.axioms {
+        if axiom_exceeds_nesting(ax) {
+            out.outside
+                .push(depth_violation(origins.first().map(|o| o.graph)));
+            continue;
+        }
         let broken = match (profile, &el, &mut dl) {
             (Profile::El, Some(el), _) => {
                 let mut b = el::axiom(ax);
@@ -475,6 +531,10 @@ fn report_terms<E, const N: usize>(
 /// restriction on property chains in OWL 2 EL, are left out, and OWL 2 DL, whose
 /// restrictions need the whole ontology, answers nothing.
 pub fn axiom_violations(ax: &Axiom, profile: Profile) -> Vec<(String, String)> {
+    if profile != Profile::Dl && axiom_exceeds_nesting(ax) {
+        let v = depth_violation(None);
+        return vec![(v.rule, v.message)];
+    }
     let broken = match profile {
         Profile::El => el::axiom(ax),
         Profile::Ql => ql::axiom(ax),
@@ -514,7 +574,9 @@ pub fn visit_violations_polled<E>(
     mut visit: impl FnMut(&str, Option<&Axiom>, &str) -> Result<bool, E>,
 ) -> Result<(), E> {
     let mut dl = dl::Dl::new_polled(ontology, &mut stop)?;
-    let el = (profile == Profile::El).then(|| el::El::new(ontology.axiom_set()));
+    let el = (profile == Profile::El)
+        .then(|| el::El::new_polled(ontology.axiom_set(), &mut stop))
+        .transpose()?;
     let title = profile.title();
     let mut steps: usize = 0;
     for ax in ontology.axioms.keys() {
@@ -522,17 +584,24 @@ pub fn visit_violations_polled<E>(
         if (steps & 31) == 0 {
             stop()?;
         }
+        if axiom_exceeds_nesting(ax) {
+            let v = depth_violation(None);
+            if !visit(&v.rule, None, &v.message)? {
+                return Ok(());
+            }
+            continue;
+        }
         let own = match (profile, &el) {
             (Profile::El, Some(el)) => {
                 let mut b = el::axiom(ax);
-                b.extend(el.chain_ranges(ax));
+                b.extend(el.chain_ranges_polled(ax, &mut stop)?);
                 b
             }
             (Profile::Ql, _) => ql::axiom(ax),
             (Profile::Rl, _) => rl::axiom(ax),
             _ => Vec::new(),
         };
-        let dl_broken = dl.axiom(ax);
+        let dl_broken = dl.axiom_polled(ax, &mut stop)?;
         for b in own.into_iter().chain(dl_broken) {
             let message = if b.rule.starts_with("OWL 2 Profiles") {
                 format!("{} in {title}", b.message)

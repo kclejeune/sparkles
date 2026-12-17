@@ -1430,3 +1430,22 @@ fn unmapped_lists_deduplicate_type_triples_and_obey_diagnostic_limits() {
     assert!(parser.refused.get());
     assert!(parser.diags.is_empty());
 }
+
+#[test]
+fn strict_index_skips_inference_predicates_and_defers_blank_references() {
+    let triples = parse_ttl(
+        ":p a owl:ObjectProperty . :a :p _:x . :b :p _:x . :ax owl:annotatedTarget _:x .",
+    );
+    let graphs = vec![0; triples.len()];
+    let strict = super::Index::new(&triples, &graphs, Mode::Strict);
+    assert!(strict.pred("http://example.org/p").is_empty());
+    assert!(strict.by_s.get().is_none() && strict.refs.get().is_none());
+    assert_eq!(strict.about(triples[1].subject.as_ref()), &[1]);
+    assert!(strict.refs.get().is_none());
+    let Term::BlankNode(b) = &triples[1].object else {
+        unreachable!()
+    };
+    assert_eq!(strict.ref_triples(b.as_ref()), &[1, 2]);
+    let lenient = super::Index::new(&triples, &graphs, Mode::Lenient);
+    assert_eq!(lenient.pred("http://example.org/p"), &[1, 2]);
+}
