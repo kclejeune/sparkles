@@ -16,6 +16,14 @@ See [capability status](../CAPABILITIES.md#capability-status) and [Architecture]
 
 Sparkles stores quads across seven compressed columnar permutations with a front-coded vocabulary and per-generation statistics.
 
+With a server memory pool, a bulk builder reserves its working set before
+reading sources. Parsing, vocabulary construction, sorting and statistics
+reuse that reservation in successive phases. The plan accounts for the host
+and cgroup limits and normally uses at most half of the pool. Each builder
+needs at least 128 MiB. A staged load reserves additional space for its rows
+and term keys and falls back to the streaming builder if staging cannot fit.
+The generation metadata records why optional predicate patterns were skipped.
+
 ### Indexes and vocabulary
 
 - **Term encoding:** 64-bit tagged IDs; canonical integers, decimals, doubles, booleans, dates, and dateTimes store inline, while other terms stay in the vocabulary to preserve lexical identity.

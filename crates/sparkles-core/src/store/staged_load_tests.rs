@@ -1536,3 +1536,25 @@ fn a_branch_on_another_device_is_loaded_without_a_stage() {
     .unwrap();
     assert!(last_staged().is_some());
 }
+
+#[test]
+fn staged_bulk_load_refuses_a_full_server_pool_without_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+    store.bind_bulk_pool(&pool);
+    let before = store.snapshot();
+    let held = pool.work_parent().reserve(pool.capacity()).unwrap();
+    let input = load_text();
+    let failed = store.load(&[source(&input)]);
+    assert!(
+        matches!(failed, Err(Error::BudgetExceeded(_))),
+        "{failed:?}"
+    );
+    assert_eq!(store.snapshot().commit, before.commit);
+    assert_eq!(store.snapshot().generation.uid, before.generation.uid);
+    drop(held);
+    store.load(&[source(&input)]).unwrap();
+    assert!(store.snapshot().commit > before.commit);
+    assert_eq!(pool.granted(), 0);
+}

@@ -741,7 +741,33 @@ impl Store {
             (head, w.head, w.next_bnode)
         };
         let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
-        let Some(parsed) = self.stage_sources(sources, captured, o)? else {
+        // The fork, the merge and a concurrent rebase precede the reference
+        // builder. Fall through to its streaming parser when staging cannot fit.
+        let stage_grant = if let Some(pool) = self.bulk_pool() {
+            let bytes = (pool.capacity() / 4)
+                .min(crate::builder::staged_load_bytes() as u64)
+                .min(
+                    pool.capacity()
+                        .saturating_sub(pool.granted())
+                        .saturating_sub(128 << 20),
+                );
+            if bytes == 0 {
+                return Ok(None);
+            }
+            let Ok(lease) = pool.work_parent().reserve(bytes) else {
+                return Ok(None);
+            };
+            Some(lease)
+        } else {
+            None
+        };
+        let Some(parsed) = self.stage_sources(
+            sources,
+            captured,
+            o,
+            stage_grant.as_ref().map(|g| g.bytes()),
+        )?
+        else {
             return Ok(None);
         };
         self.failpoint("staged-load-parsed");
@@ -795,8 +821,12 @@ impl Store {
         sources: &[Source],
         (head, commit, next_bnode): (Arc<Snapshot>, CommitInfo, u64),
         o: &crate::guard::WriteOptions,
+        allowance: Option<u64>,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
         let max = stage_row_limit(&head);
+        let mut remaining = allowance.map(|n| {
+            n.saturating_sub((head.delta.ins[Perm::Spo.index()].len() * size_of::<Key>()) as u64)
+        });
         if max == 0 {
             return Ok(None);
         }
@@ -811,6 +841,29 @@ impl Store {
                 let step = (|| -> Result<()> {
                     if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
+                    }
+                    if let Some(left) = &mut remaining {
+                        // Allow for both forks, copied keys and the merge buffers.
+                        // Count repeated terms too, before interning any of them.
+                        let subject = match &q.subject {
+                            NamedOrBlankNode::NamedNode(n) => n.as_str(),
+                            NamedOrBlankNode::BlankNode(b) => b.as_str(),
+                        };
+                        let graph = match &q.graph_name {
+                            GraphName::NamedNode(n) => n.as_str(),
+                            GraphName::BlankNode(b) => b.as_str(),
+                            GraphName::DefaultGraph => "",
+                        };
+                        let width = crate::explain::term_bytes(&q.object)
+                            .saturating_add(subject.len())
+                            .saturating_add(q.predicate.as_str().len())
+                            .saturating_add(graph.len());
+                        let needed = (width as u64).saturating_mul(4).saturating_add(1024);
+                        if needed > *left {
+                            over = true;
+                            return Err(Error::Cancelled);
+                        }
+                        *left -= needed;
                     }
                     if stage.rows.len() >= max {
                         over = true;
@@ -836,7 +889,7 @@ impl Store {
             if over {
                 tracing::debug!(
                     target: "sparkles::store",
-                    "a bulk load holds more than {max} quads; it is loaded without a stage"
+                    "a bulk load exceeds its byte or row allowance and will retry without staging"
                 );
                 return Ok(None);
             }
@@ -991,7 +1044,8 @@ impl Store {
             kinds.push("reference");
             let mut bopts = self.build_options(&view.generation);
             bopts.first_bnode = stage.end_bnode;
-            let builder = Builder::new(&dir, bopts)?.with_interrupt(interrupt.clone());
+            let builder =
+                Builder::admitted(&dir, bopts, self.bulk_pool())?.with_interrupt(interrupt.clone());
             write_snapshot(&builder, &view, None, |_| Ok(true), &[])?;
             builder.add_prefixes(self.prefixes());
             let meta = builder.finish()?;

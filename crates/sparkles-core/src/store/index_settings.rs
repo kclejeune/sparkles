@@ -39,6 +39,7 @@ impl IndexSettingsSource {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) bulk_pool: std::sync::OnceLock<Arc<crate::sparql::pool::QueryPool>>,
     pub(super) runtime: Mutex<IndexSettings>,
     pub(super) source: RwLock<Option<IndexSettingsSource>>,
 }
@@ -62,6 +63,19 @@ impl State {
 }
 
 impl Store {
+    /// All branches share the process pool of the owning dataset.
+    #[doc(hidden)]
+    pub fn bind_bulk_pool(&self, pool: &Arc<crate::sparql::pool::QueryPool>) {
+        self.family
+            .index_settings
+            .bulk_pool
+            .get_or_init(|| pool.clone());
+    }
+
+    pub(super) fn bulk_pool(&self) -> Option<&Arc<crate::sparql::pool::QueryPool>> {
+        self.family.index_settings.bulk_pool.get()
+    }
+
     /// The saved dataset-local layer, before server defaults, declarations and locks.
     pub fn index_settings_layer(&self) -> IndexSettings {
         *self.family.index_settings.runtime.lock()

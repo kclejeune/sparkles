@@ -413,6 +413,8 @@ pub struct Builder {
     tap: Option<ChangeTap>,
     /// the managed graphs a source quad must not be in (see [`crate::managed`])
     fence: Option<crate::managed::GraphFence>,
+    // Returned after every parser, vocabulary, sort and statistics buffer drops.
+    _grant: Option<sparkles_budget::MemoryLease>,
 }
 
 /// The quads that a build takes from its sources, as vocabulary keys, up to a cap. The
@@ -478,6 +480,37 @@ impl Builder {
         Self::with_plan(dir, opts, memory)
     }
 
+    /// Reserve the peak of the successive phases before creating scratch files.
+    /// Leave room for a second builder where the pool can fit two minimum plans.
+    /// A race for the available credit fails before consuming a one-shot source.
+    pub(crate) fn admitted(
+        dir: &Path,
+        mut opts: BuildOptions,
+        pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
+    ) -> Result<Builder> {
+        let Some(pool) = pool else {
+            return Self::new(dir, opts);
+        };
+        let host = BuildPlan::new(&mut opts)?;
+        let bytes = (pool.capacity() / 2)
+            .max(128 << 20)
+            .min(host.bytes as u64)
+            .min(pool.capacity().saturating_sub(pool.granted()));
+        let minimum = bytes.max(128 << 20);
+        let grant = pool.work_parent().reserve(minimum).map_err(|_| {
+            Error::BudgetExceeded(crate::error::Budget {
+                kind: crate::error::BudgetKind::ServerMemory,
+                limit: pool.capacity(),
+                requested: pool.granted().saturating_add(minimum),
+            })
+        })?;
+        let plan = BuildPlan::for_bytes(&mut opts, minimum as usize)?;
+        tracing::debug!(target: "sparkles::builder", ?plan, "admitted bulk working sets");
+        let mut builder = Self::with_plan(dir, opts, plan)?;
+        builder._grant = Some(grant);
+        Ok(builder)
+    }
+
     fn with_plan(dir: &Path, opts: BuildOptions, memory: BuildPlan) -> Result<Builder> {
         std::fs::create_dir_all(dir)?;
         // The generation layout reserves this exact name. Only remove a
@@ -511,6 +544,7 @@ impl Builder {
             phases: Mutex::new((iostat::Phases::start(), iostat::Phases::start())),
             tap: None,
             fence: None,
+            _grant: None,
         })
     }
 
@@ -996,10 +1030,8 @@ impl Builder {
                 self.interrupted()?;
                 self.report("writing predicate patterns");
                 let info = p.finish(&self.dir)?;
-                // Only the caller's configured pattern policy may drop patterns.
-                let limit = self.memory.share(1024);
-                if self.opts.pattern_bytes > limit && info.skipped.is_some() {
-                    return Err(memory::exceeded(limit, limit + 1));
+                if let Some(reason) = &info.skipped {
+                    self.report(&format!("skipped predicate patterns: {reason}"));
                 }
                 self.phase_done("predicate patterns");
                 info
@@ -2151,6 +2183,69 @@ mod tests {
     use super::*;
     use crate::index::{BlockCache, PermIndex};
     use crate::io::{RdfFormat, Source};
+
+    #[test]
+    fn concurrent_bulk_grants_cover_unknown_gzip_width_and_release_on_failure() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            Builder::admitted(
+                &dir.path().join(name),
+                BuildOptions {
+                    batch_key_bytes: 4096,
+                    pattern_bytes: 1,
+                    ..Default::default()
+                },
+                Some(&pool),
+            )
+        };
+        let first = open("first").unwrap();
+        let second = open("second").unwrap();
+        assert_eq!(pool.granted(), pool.capacity());
+        assert!(matches!(open("third"), Err(Error::BudgetExceeded(_))));
+        assert!(!dir.path().join("third").exists());
+        let mut compressed = GzEncoder::new(Vec::new(), Compression::fast());
+        for i in 0..12 {
+            writeln!(
+                compressed,
+                r#"<urn:s{i}> <urn:p> "{}-{i}" ."#,
+                "x".repeat(4096)
+            )
+            .unwrap();
+        }
+        let data = compressed.finish().unwrap();
+        let build = |builder: Builder| {
+            let src = Source::from_reader(
+                std::io::Cursor::new(data.clone()),
+                RdfFormat::NTriples,
+                None,
+            );
+            builder.add_source(&src).unwrap();
+            assert!(builder.batches.lock().len() > 1);
+            let meta = builder.finish().unwrap();
+            assert_eq!(meta.quads, 12);
+            assert!(meta.patterns.unwrap().skipped.is_some());
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| build(first));
+            build(second);
+        });
+        assert_eq!(pool.granted(), 0);
+        let failed = open("failed").unwrap();
+        assert!(
+            failed
+                .add_source(&Source::from_bytes(
+                    b"invalid".to_vec(),
+                    RdfFormat::NTriples,
+                    None
+                ))
+                .is_err()
+        );
+        drop(failed);
+        assert_eq!(pool.granted(), 0);
+    }
 
     #[test]
     fn packed_slot_limits_and_rejected_ids_cannot_publish() {

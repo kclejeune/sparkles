@@ -9973,7 +9973,10 @@ impl Store {
         // Held bytes count as a stream only for an empty head, where streams take the
         // small-stream rule. Into a dataset that holds data, they keep the size estimate
         // that `load_with` gives them, so the two plans agree.
-        let held = held && empty_head;
+        // A small in-memory upload on a pooled server uses the existing
+        // small-stream transaction path even when the store is empty.
+        // A first row must not require a full builder reservation.
+        let held = (held || self.bulk_pool().is_some()) && empty_head;
         // the decoded length of each uncompressed bytes source sized as a stream
         let known = |s: &Source| match &s.data {
             crate::io::SourceData::Bytes(b)
@@ -11020,9 +11023,9 @@ impl Store {
                 if dir.exists() {
                     std::fs::remove_dir_all(&dir).map_err(|e| SparqlLoadError::Store(e.into()))?;
                 }
-                Builder::new(&dir, bopts).map_err(SparqlLoadError::Store)?
+                Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             } else {
-                Builder::new(&dir, bopts).map_err(SparqlLoadError::Store)?
+                Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             };
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);

@@ -695,6 +695,9 @@ impl Dataset {
         opts: DatasetOptions,
         (reasoning, pending): (RecordedReasoning, crate::reasoning::imports::PendingImports),
     ) -> Dataset {
+        if let Some(pool) = &opts.pool {
+            store.bind_bulk_pool(pool);
+        }
         let shown = || {
             opts.name
                 .as_deref()

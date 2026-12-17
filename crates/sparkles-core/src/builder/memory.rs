@@ -40,6 +40,10 @@ impl BuildPlan {
         // 512 MiB for stacks, libraries and allocator retention on large hosts.
         let target = capacity.unwrap_or(u64::MAX).min(4096 << 20) * 13 / 16;
         let bytes = (target - (target / 4).min(512 << 20)) as usize;
+        Self::for_bytes(opts, bytes)
+    }
+
+    pub(super) fn for_bytes(opts: &mut BuildOptions, bytes: usize) -> Result<Self> {
         if bytes < 128 * MIB {
             return Err(exceeded(bytes, 128 * MIB));
         }
