@@ -184,7 +184,7 @@ pub fn parse_size(v: &J) -> Option<u64> {
 /// `"7d"`, `"12h"`, `"30m"`, `"90s"`, `"2w"`, or a number of seconds.
 pub fn parse_age(v: &J) -> Option<u64> {
     match v {
-        J::Number(n) => n.as_u64().map(|s| s * 1000),
+        J::Number(n) => n.as_u64().and_then(|s| s.checked_mul(1000)),
         J::String(s) => {
             sparkles::duration::parse_duration(s).and_then(|d| u64::try_from(d.as_millis()).ok())
         }
@@ -295,8 +295,8 @@ pub(super) async fn create_snapshot(
             }
             .or_else(|| {
                 parse_age(&J::String(e.to_string()))
-                    .or_else(|| e.parse::<u64>().ok().map(|s| s * 1000))
-                    .map(|ms| now_ms() + ms as i64)
+                    .or_else(|| e.parse::<u64>().ok()?.checked_mul(1000))
+                    .and_then(|ms| now_ms().checked_add(i64::try_from(ms).ok()?))
             })
             .ok_or_else(|| {
                 err(
@@ -397,6 +397,12 @@ pub(super) async fn put_history(
     let ds = dataset(&st, &name)?;
     let j: J = serde_json::from_slice(&body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+    if !j.is_object() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "history settings must be an object",
+        ));
+    }
     let keep_commits = match j.get("keepCommits") {
         None | Some(J::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| {

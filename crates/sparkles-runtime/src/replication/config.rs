@@ -312,6 +312,14 @@ impl ReplicaSpec {
             );
         }
         validate_primary_url(&self.primary, self.allow_http)?;
+        for (field, seconds) in [
+            ("max_lag_seconds", self.max_lag_seconds),
+            ("max_contact_age_seconds", self.max_contact_age_seconds),
+        ] {
+            if seconds.is_some_and(|n| n.checked_mul(1000).is_none()) {
+                bail!("replica '{}': {field} overflows milliseconds", self.dataset);
+            }
+        }
         if self.client_cert_file.is_some() != self.client_key_file.is_some() {
             bail!(
                 "replica '{}': client_cert_file and client_key_file must both be set or both omitted",

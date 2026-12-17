@@ -404,7 +404,7 @@ impl FollowerHandle {
         } else if lag_commits == Some(0) {
             Some(0)
         } else {
-            Some(lag_since.map_or(0, |t0| now_boot.saturating_sub(t0)))
+            lag_since.map(|t0| now_boot.saturating_sub(t0))
         };
 
         let last_error = state
@@ -444,6 +444,11 @@ impl FollowerHandle {
                 false,
                 Some("replica has not established verified primary contact".into()),
             );
+        }
+        if (snap.max_lag_commits.is_some() && snap.lag_commits.is_none())
+            || (snap.max_lag_seconds.is_some() && snap.lag_ms.is_none())
+        {
+            return (false, Some("replica lag is unknown".into()));
         }
         if let Some(max_c) = snap.max_lag_commits
             && let Some(lag_c) = snap.lag_commits
@@ -1836,4 +1841,43 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/health/primary", get(admin::health_primary))
         .route("/$/health/replica", get(admin::health_replica))
         .route("/$/health/read", get(admin::health_read))
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_observations_cannot_erase_lag_or_bypass_freshness_limits() {
+        let mut spec = ReplicaSpec::from_primary_url("d".into(), "http://127.0.0.1".into());
+        spec.max_lag_seconds = Some(u64::MAX);
+        assert!(spec.validate().is_err());
+        spec.max_lag_seconds = Some(2);
+        spec.max_contact_age_seconds = Some(u64::MAX);
+        assert!(spec.validate().is_err());
+        spec.max_contact_age_seconds = Some(60);
+        spec.max_lag_commits = Some(4);
+        spec.validate().unwrap();
+        let fh = FollowerHandle::new("d".into(), spec, FollowerState::CatchingUp);
+        let id = uuid::Uuid::new_v4();
+        assert!(!fh.is_ready(Some(id), 10).0);
+        std::thread::scope(|scope| {
+            for head in 11..=15 {
+                let follower = &fh;
+                scope.spawn(move || follower.note_contact(id, 10, head));
+            }
+        });
+        let snap = fh.snapshot(Some(id), 10, None);
+        assert_eq!(snap.lag_commits, Some(5));
+        assert!(!FollowerHandle::ready_from_snapshot(&snap).0);
+        let mut at_limit = fh.snapshot(Some(id), 11, None);
+        assert_eq!(at_limit.lag_commits, Some(4));
+        for (lag, expected) in [(Some(2000), true), (Some(2001), false), (None, false)] {
+            at_limit.lag_ms = lag;
+            assert_eq!(FollowerHandle::ready_from_snapshot(&at_limit).0, expected);
+        }
+        fh.note_contact(id, 15, 15);
+        assert!(fh.is_ready(Some(id), 15).0);
+        assert!(!fh.is_ready(Some(uuid::Uuid::new_v4()), 15).0);
+    }
 }
