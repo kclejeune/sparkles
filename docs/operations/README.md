@@ -60,9 +60,12 @@ Inspect startup limits, `GET /$/server/memory`, and `sparkles_query_pool_*`. [Me
 
 Within one process, spill, staged uploads, local backup writes, restores and
 storage writers share reservations by filesystem. A new reservation must leave
-room for outstanding writes and the highest active free-space reserve. Separate
-processes and unrelated filesystem users can still consume space. Dataset quotas
-and per-query spill limits apply independently.
+room for outstanding writes and the highest active free-space reserve, including
+when the new writer has no floor of its own. Restore downloads release credit as
+blobs land. For generation builds the check subtracts output already on disk from
+the estimated peak when space is tight. Separate processes and unrelated
+filesystem users can still consume space. Dataset quotas and per-query spill
+limits apply independently.
 
 Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
 through `DatasetOptions::pool`. The retained allowance covers cache entries and

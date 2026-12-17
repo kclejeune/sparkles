@@ -145,6 +145,72 @@ fn current(root: &Path) -> String {
 }
 
 #[test]
+fn volume_commit_during_compaction_counts_output_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = Store::open(
+        root,
+        StoreOptions {
+            min_free_disk_bytes: Some(4096),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store.load(&[nt(2048, 0)]).unwrap();
+    store.compact().unwrap();
+    let snap = store.snapshot();
+    let bytes = snap.generation.disk_bytes();
+    let peak = compaction::rebuild_disk_need(bytes, snap.generation.meta.quads, snap.len());
+    // More headroom than one build, less than the peak plus its output.
+    let capacity = dir_size(root) + 4096 + peak + bytes / 2;
+    let _disk = crate::disk::fake::install(root, capacity);
+    store.set_failpoint(
+        "compact-built",
+        Some(Arc::new(move |st: &Store| {
+            assert!(crate::disk::free_bytes(st.root().unwrap()).unwrap() < peak + 4096);
+            upd(st, "INSERT DATA { <urn:a> <urn:p> <urn:b> }");
+        })),
+    );
+    let report = store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.caught_up_commits, 1);
+}
+
+#[test]
+fn volume_zero_floor_bulk_and_commit_obey_a_sibling_promise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = Store::open(
+        root,
+        StoreOptions {
+            min_free_disk_bytes: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _disk = crate::disk::fake::install(root, dir_size(root) + (1 << 20));
+    let sibling = crate::disk::Reservation::new(root, 4096, (1 << 20) - 4096).unwrap();
+    assert!(matches!(
+        store.load(&[nt(200, 0)]),
+        Err(Error::StorageFull(_))
+    ));
+    assert!(matches!(
+        update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> <urn:b> }",
+            &QueryOptions::default()
+        ),
+        Err(Error::StorageFull(_))
+    ));
+    drop(sibling);
+    store.load(&[nt(200, 0)]).unwrap();
+}
+
+#[test]
 fn commits_made_during_the_build_are_carried_over() {
     for persistent in [true, false] {
         let dir = tempfile::tempdir().unwrap();

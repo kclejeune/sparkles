@@ -209,8 +209,8 @@ impl Repository {
             &format!("restoring {name}"),
         )?;
         o.ctl.report(0.02, "downloading");
-        self.download(&m, tmp, &o.ctl, &security, lock).await?;
-        drop(space);
+        self.download(&m, tmp, &o.ctl, &security, lock, space)
+            .await?;
         o.ctl.check()?;
 
         let source = ForkedFrom {
@@ -358,7 +358,10 @@ impl Repository {
         ctl: &Ctl,
         security: &crate::security::Security,
         lock: &LockGuard,
+        space: sparkles_core::disk::Reservation,
     ) -> std::result::Result<(), Failure> {
+        // In-flight blocking writes may outlive a cancelled download.
+        let space = Arc::new(std::sync::Mutex::new(space));
         // Every path was validated against its closed root, generation, history
         // or definition grammar before this unpublished directory is populated.
         let files: Arc<Vec<(PathBuf, File)>> = {
@@ -397,11 +400,16 @@ impl Repository {
             .read_batches(jobs, concurrency, ctl)
             .err_into::<Failure>()
             .map_ok(|(i, id, size, off, path)| {
-                let (files, done) = (files.clone(), done.clone());
+                let (files, done, space) = (files.clone(), done.clone(), space.clone());
                 async move {
                     let plain = self.fetch_blob(&id, size, &path, ctl, security).await?;
                     if !plain.is_empty() {
-                        blocking(move || Ok(write_at(&files[i].1, &plain, off)?)).await?;
+                        blocking(move || {
+                            write_at(&files[i].1, &plain, off)?;
+                            space.lock().unwrap().written(plain.len() as u64);
+                            Ok(())
+                        })
+                        .await?;
                     }
                     let d = done.fetch_add(size, Ordering::Relaxed) + size;
                     ctl.report(

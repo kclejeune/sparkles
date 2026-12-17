@@ -348,6 +348,13 @@ async fn nested_history_download_stages_plain_parents_and_syncs() {
         &Ctl::default(),
         &crate::security::Security::default(),
         &LockGuard::none(),
+        reserve_restore_space(
+            &target,
+            manifest::logical_size(&manifest),
+            0,
+            "test restore",
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -401,6 +408,13 @@ async fn nested_history_download_refuses_parent_aliases_and_existing_leaves() {
                     &Ctl::default(),
                     &crate::security::Security::default(),
                     &LockGuard::none(),
+                    reserve_restore_space(
+                        &target,
+                        manifest::logical_size(&manifest),
+                        0,
+                        "test restore",
+                    )
+                    .unwrap(),
                 )
                 .await
                 .unwrap_err()
@@ -421,6 +435,13 @@ async fn nested_history_download_refuses_parent_aliases_and_existing_leaves() {
             &Ctl::default(),
             &crate::security::Security::default(),
             &LockGuard::none(),
+            reserve_restore_space(
+                &target,
+                manifest::logical_size(&manifest),
+                0,
+                "test restore"
+            )
+            .unwrap(),
         )
         .await
         .is_err()

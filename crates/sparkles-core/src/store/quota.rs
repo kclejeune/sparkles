@@ -667,11 +667,11 @@ impl Store {
                 return Err(Quota::exceeded(limit, projected));
             }
         }
-        let _volume = self
-            .opts
-            .min_free_disk_bytes
-            .map(|floor| crate::disk::Reservation::new(dir, floor, bytes.len() as u64))
-            .transpose()?;
+        let _volume = crate::disk::Reservation::new(
+            dir,
+            self.opts.min_free_disk_bytes.unwrap_or(0),
+            bytes.len() as u64,
+        )?;
         // No directory walk can see a partial transfer from queued to physical bytes.
         let written = file.write(bytes)?;
         measured.physical_bytes = measured.physical_bytes.saturating_add(written as u64);

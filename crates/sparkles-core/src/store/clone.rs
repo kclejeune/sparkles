@@ -1170,7 +1170,7 @@ fn share_generation(
             *len,
             opts.mode,
             &mut reflink,
-            reserve.map(|r| (gdir, r)),
+            Some((gdir, reserve.unwrap_or(0))),
         )?;
         method = method.max(m);
         done += len;

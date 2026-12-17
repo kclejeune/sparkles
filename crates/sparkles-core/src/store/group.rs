@@ -86,7 +86,7 @@ pub(super) struct Pending {
     /// what the quota counts for the commit until its fence writes it: its records and
     /// its new terms, released when the commit is dropped unwritten
     pub reserved: quota::Reservation,
-    _volume: Option<crate::disk::Reservation>,
+    volume: Option<crate::disk::Reservation>,
     /// While the commit is queued, its ticket has exactly two holders, this entry and
     /// its committer, which keeps its own until its `wait` returns. A ticket that only
     /// the queue holds belongs to a committer that unwound after enqueueing, and
@@ -590,6 +590,13 @@ impl Coordinator {
                 Err(e) => Err(e),
             }
         };
+        if synced.is_ok() {
+            // write_prefix settled the quota. The bytes are already visible
+            // to statvfs while this batch waits for publication.
+            for pending in &mut batch {
+                pending.volume = None;
+            }
+        }
         if grouped {
             store
                 .commit_stats
@@ -1263,7 +1270,7 @@ impl WriteTxn<'_> {
             prealloc,
             bytes: data_len + staged,
             reserved,
-            _volume: volume,
+            volume,
             ticket: ticket.clone(),
             validation: validation.clone(),
             annotation: annotation.clone(),

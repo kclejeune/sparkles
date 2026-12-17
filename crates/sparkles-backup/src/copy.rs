@@ -240,7 +240,7 @@ impl Repository {
             }
             let body = transfer.target_security.seal_manifest(&copied.name, json)?;
             if destination
-                .publish_manifest(&copied, body.into(), ctl, guards.1)
+                .publish_manifest(&copied, body.into(), ctl, guards.1, 0)
                 .await?
                 .is_some()
             {
@@ -280,8 +280,8 @@ impl Repository {
             Err(error) if is_not_found(&error) => {
                 let payload: PutPayload = security.encode(Bytes::from(plain))?;
                 let stored = payload.content_length() as u64;
-                self.check_space(stored, None, true)?;
                 self.upload.take(stored, ctl).await?;
+                let _reservation = self.reserve_object(stored, 0)?;
                 ctl.check()?;
                 if self
                     .create_object_until(&key, payload, until)

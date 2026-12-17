@@ -627,7 +627,13 @@ impl Repository {
             sparkles.backup.name = %o.name);
         let e_tag = async {
             match self
-                .publish_manifest(&manifest, PutPayload::from(body.clone()), ctl, guard)
+                .publish_manifest(
+                    &manifest,
+                    PutPayload::from(body.clone()),
+                    ctl,
+                    guard,
+                    o.min_free_disk_bytes.unwrap_or(0),
+                )
                 .await?
             {
                 Some(put) => Ok(put.e_tag),
@@ -744,6 +750,27 @@ impl Repository {
         })
     }
 
+    /// Hold local capacity across the object store's asynchronous write.
+    pub(crate) fn reserve_object(
+        &self,
+        stored: u64,
+        floor: u64,
+    ) -> Result<Option<sparkles_core::disk::Reservation>> {
+        Ok(match (self.config.kind, self.config.path.as_deref()) {
+            (RepoType::Fs, Some(path)) => Some(
+                sparkles_core::disk::Reservation::new(std::path::Path::new(path), floor, stored)
+                    .map_err(|e| match e {
+                        sparkles_core::Error::StorageFull(msg) => BackupError::new(
+                            Code::InsufficientStorage,
+                            format!("repository {}: {msg}", self.config.name),
+                        ),
+                        other => other.into(),
+                    })?,
+            ),
+            _ => None,
+        })
+    }
+
     /// `fs` repositories: `507 insufficient-storage` unless writing `need` more bytes
     /// leaves `reserve` free on the repository's file system (`cached`: a measurement
     /// up to a second old will do).
@@ -822,23 +849,7 @@ impl Repository {
         let payload = blocking(move || security.encode(p2)).await?;
         let stored = payload.content_length() as u64;
         self.upload.take(stored, ctl).await?;
-        let _reservation = match (self.config.kind, self.config.path.as_deref()) {
-            (RepoType::Fs, Some(path)) => Some(
-                sparkles_core::disk::Reservation::new(
-                    std::path::Path::new(path),
-                    options.min_free_disk_bytes.unwrap_or(0),
-                    stored,
-                )
-                .map_err(|e| match e {
-                    sparkles_core::Error::StorageFull(msg) => BackupError::new(
-                        Code::InsufficientStorage,
-                        format!("repository {}: {msg}", self.config.name),
-                    ),
-                    other => other.into(),
-                })?,
-            ),
-            _ => None,
-        };
+        let _reservation = self.reserve_object(stored, options.min_free_disk_bytes.unwrap_or(0))?;
         ctl.check()?;
         if self.marker.s3_policy.is_some() {
             return Ok(done(

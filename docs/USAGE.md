@@ -501,7 +501,7 @@ Help omits the tuning flags `--default-execution`, `--request-cpus`,
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--min-free-disk-mb N` | `1024` | Keep this reserve on temporary storage for spooling and on data storage for commits, rebuilds, clones and N-Quads backups. Zero disables the check. |
+| `--min-free-disk-mb N` | `1024` | Spooling and storage writes must leave this much free. Zero adds no reserve, but other writers’ reservations still apply. |
 | `--max-mem-dataset-mb N` | `4096` | Largest in-memory dataset; `0` means unlimited. A commit that would grow one past it fails with `507`. |
 | `--max-dataset-mb N` | `0` | Set the persistent quota per dataset in MiB. Zero allows unlimited storage. See [quota overrides](API.md#storage-quotas). |
 | `--shutdown-grace S` | `20` | Allow active requests this many seconds to drain on SIGTERM or SIGINT. See [shutdown](API.md#shutdown). |

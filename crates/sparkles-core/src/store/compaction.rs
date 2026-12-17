@@ -1319,6 +1319,7 @@ impl Store {
         };
         let _volume = if relink.is_none() {
             self.reserve_disk(self.compaction_disk_need(&snap0))?
+                .map(|v| v.building(&dir))
         } else {
             None
         };
@@ -2112,7 +2113,10 @@ impl Store {
         on_pacing_enter: Option<Arc<dyn Fn(Instant) + Send + Sync>>,
     ) -> crate::builder::InterruptFn {
         let cancel = o.cancel.clone();
-        let reserve = self.root.as_ref().and(self.opts.min_free_disk_bytes);
+        let reserve = self
+            .root
+            .as_ref()
+            .map(|_| self.opts.min_free_disk_bytes.unwrap_or(0));
         let rate = o
             .io_bytes_per_sec
             .filter(|r| *r > 0)
@@ -2125,7 +2129,7 @@ impl Store {
                 return Err(Error::Cancelled);
             }
             if let Some(r) = reserve {
-                crate::disk::check_reserve(&dir, r, 0, false)?;
+                drop(crate::disk::Reservation::new(&dir, r, 0)?);
             }
             if let Some((rate, meter)) = &rate {
                 // The counter survives removal of temporary output and a

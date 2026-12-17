@@ -1040,6 +1040,7 @@ impl Repository {
         payload: PutPayload,
         ctl: &Ctl,
         guard: &crate::lock::LockGuard,
+        floor: u64,
     ) -> Result<Option<PutResult>> {
         #[cfg(feature = "s3")]
         let until = self.publish_retention_deadline(guard).await?;
@@ -1051,6 +1052,7 @@ impl Repository {
         }
         guard.check_live().await?;
         ctl.check()?;
+        let _space = self.reserve_object(payload.content_length() as u64, floor)?;
         self.create_object_until(&layout::manifest_key(&manifest.name), payload, until)
             .await
     }

@@ -9165,7 +9165,10 @@ impl Store {
     ) -> Option<crate::builder::InterruptFn> {
         let o =
             o.filter(|o| o.cancel.is_some() || o.cancellation.is_some() || o.deadline.is_some());
-        let reserve = self.root.as_ref().and(self.opts.min_free_disk_bytes);
+        let reserve = self
+            .root
+            .as_ref()
+            .map(|_| self.opts.min_free_disk_bytes.unwrap_or(0));
         if o.is_none() && reserve.is_none() {
             return None;
         }
@@ -9175,7 +9178,7 @@ impl Store {
                 o.check()?;
             }
             match reserve {
-                Some(r) => crate::disk::check_reserve(&dir, r, 0, false),
+                Some(r) => crate::disk::Reservation::new(&dir, r, 0).map(drop),
                 None => Ok(()),
             }
         }))
@@ -9184,8 +9187,13 @@ impl Store {
     fn reserve_disk(&self, need: u64) -> Result<Option<crate::disk::Reservation>> {
         self.root
             .as_ref()
-            .zip(self.opts.min_free_disk_bytes)
-            .map(|(root, floor)| crate::disk::Reservation::new(root, floor, need))
+            .map(|root| {
+                crate::disk::Reservation::new(
+                    root,
+                    self.opts.min_free_disk_bytes.unwrap_or(0),
+                    need,
+                )
+            })
             .transpose()
     }
 
@@ -11063,6 +11071,27 @@ impl Store {
         };
         let mut bopts = self.build_options(&snap.generation);
         bopts.first_bnode = w.next_bnode;
+        // Known rows and staged runs share the volume with compaction, spill
+        // and backups. Revisit the estimate after parsing one-shot readers.
+        let estimate = |rows: u64| {
+            let base_rows = rows.min(snap.generation.meta.quads);
+            compaction::rebuild_disk_need(
+                snap.generation.disk_bytes(),
+                snap.generation.meta.quads,
+                base_rows,
+            )
+            .saturating_add((rows - base_rows).saturating_mul(load_plan::BYTES_PER_QUAD + 32))
+        };
+        let existing = if drop_all { 0 } else { snap.len() };
+        let incoming = extra_runs.iter().fold(extra_quads.len() as u64, |n, r| {
+            n.saturating_add(r.exact_len().unwrap_or_else(|| r.min_len()))
+        });
+        let rows = existing
+            .saturating_add(incoming)
+            .saturating_add(estimated_quads(extra));
+        let mut volume = self
+            .reserve_disk(estimate(rows))
+            .map_err(SparqlLoadError::Store)?;
         let interrupt = self.build_interrupt(Some(o.clone()), &dir);
         let mut sourced: Option<Vec<QuadKey>> = None;
         let mut retained_extra: Vec<[Id; 4]> = Vec::new();
@@ -11090,6 +11119,7 @@ impl Store {
             } else {
                 Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             };
+            volume = volume.take().map(|v| v.building(&dir));
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);
             }
@@ -11155,6 +11185,10 @@ impl Store {
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
             parsed = builder.input_quads() - before;
+            if let Some(held) = &mut volume {
+                held.grow_build(estimate(builder.input_quads()))
+                    .map_err(SparqlLoadError::Store)?;
+            }
             if let Some((keys, remaining)) = builder.take_tapped(parsed) {
                 sourced = Some(keys);
                 change_bytes = remaining;
@@ -11289,12 +11323,17 @@ impl Store {
         let mut bopts = self.build_options(&snap.generation);
         bopts.first_bnode = next_bnode;
         let mut builder = Builder::new(gdir, bopts)?;
-        if let Some(reserve) = reserve {
-            let gdir = gdir.to_path_buf();
-            builder = builder.with_interrupt(Arc::new(move || {
-                crate::disk::check_reserve(&gdir, reserve, 0, false)
-            }));
-        }
+        let floor = reserve.unwrap_or(0);
+        let need = compaction::rebuild_disk_need(
+            snap.generation.disk_bytes(),
+            snap.generation.meta.quads,
+            snap.len(),
+        );
+        let _volume = crate::disk::Reservation::new(gdir, floor, need)?.building(gdir);
+        let dir = gdir.to_path_buf();
+        builder = builder.with_interrupt(Arc::new(move || {
+            crate::disk::Reservation::new(&dir, floor, 0).map(drop)
+        }));
         write_snapshot(&builder, snap, graphs, keep, &[])?;
         indexing();
         builder.add_prefixes(prefixes);
