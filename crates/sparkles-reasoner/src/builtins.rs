@@ -366,39 +366,31 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> anyhow::Result<bool> {
     let (Some(Term::Literal(l)), Some(Term::NamedNode(d))) = (value, datatype) else {
         return Ok(false);
     };
-    // Cover lexical validation and the temporary literal made for the
-    // fallback conversion, including a possibly long datatype IRI.
     held.try_grow(crate::datavalue::canonical_scratch(&l))?;
-    held.try_grow(d.as_str().len())?;
-    Ok(matches_dtype(&l, &d))
-}
-
-fn matches_dtype(l: &Literal, d: &NamedNode) -> bool {
     // dt-type2 for the datatypes whose value spaces the data values decide
-    if let Some(member) = crate::datavalue::has_type(l, d) {
-        return member;
+    if let Some(member) = crate::datavalue::has_type(&l, &d) {
+        return Ok(member);
     }
     if crate::diagnostics::decidable_range(d.as_str())
         && crate::diagnostics::decidable_range(l.datatype().as_str())
     {
-        return false;
+        return Ok(false);
     }
     let d = d.as_str();
     if d == "http://www.w3.org/2000/01/rdf-schema#Literal" || l.datatype().as_str() == d {
-        return true;
+        return Ok(true);
     }
     if l.language().is_some() {
-        return d == "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
+        return Ok(d == "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString");
     }
-    // derived / compatible XSD types: `Value::from_literal` already checks lexical form
-    // and XSD value-space bounds for every derived integer type (including beyond `i128`),
-    // so matching the value families suffices.
-    let src = Value::from_literal(l);
-    let target = Value::from_literal(&Literal::new_typed_literal(
-        l.value(),
-        NamedNode::new_unchecked(d),
-    ));
-    matches!(
+    // Either conversion can produce Value::Other, which owns its datatype
+    // IRI in addition to the lexical bytes covered by canonical_scratch.
+    held.try_grow(l.datatype().as_str().len())?;
+    held.try_grow(d.len())?;
+    // Both conversions check the lexical form and derived integer bounds.
+    let src = Value::from_literal(&l);
+    let target = Value::from_typed(l.value(), d);
+    Ok(matches!(
         (&src, &target),
         (
             Value::Integer(_) | Value::BigInteger(_),
@@ -407,7 +399,7 @@ fn matches_dtype(l: &Literal, d: &NamedNode) -> bool {
             Value::Decimal(_) | Value::BigDecimal(_),
             Value::Decimal(_) | Value::BigDecimal(_)
         )
-    )
+    ))
 }
 
 /// The id of the canonical literal of the data value of `v` (see
@@ -900,6 +892,32 @@ fn bind_all(ev: &mut Eval<'_>, slots: &[Slot], vals: &[u64], k: usize, b: &mut [
 mod tests {
     use super::*;
     use oxrdf::vocab::xsd;
+
+    #[test]
+    fn is_dtype_charges_unknown_source_iri_before_fallback() {
+        use crate::budget::{Budget, Held};
+
+        let store = sparkles_core::store::Store::in_memory(Default::default());
+        let budget = Budget::new(Some(8 << 20));
+        let terms = Terms::new_in(store.snapshot(), &budget).unwrap();
+        let source = NamedNode::new_unchecked(format!("urn:custom:{}", "x".repeat(256 * 1024)));
+        let value = terms
+            .try_id_for(&Term::Literal(Literal::new_typed_literal("1", source)))
+            .unwrap();
+        let target = terms.try_id_for(&xsd::INTEGER.into()).unwrap();
+        assert!(!is_dtype(&terms, value, target).unwrap());
+
+        // Both decoded terms fit, but a second copy of the source IRI does not.
+        let _pressure = Held::try_new_exact(&budget, budget.available() - 320 * 1024).unwrap();
+        let before = budget.used();
+        {
+            let _value = terms.term_admitted(value, &budget).unwrap();
+            let _target = terms.term_admitted(target, &budget).unwrap();
+        }
+        let error = is_dtype(&terms, value, target).unwrap_err();
+        assert!(BudgetFailure::from_anyhow(&error).is_some(), "{error:#}");
+        assert_eq!(budget.used(), before);
+    }
 
     #[test]
     fn is_dtype_checks_derived_integer_bounds_beyond_i128() {
