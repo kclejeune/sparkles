@@ -216,3 +216,38 @@ async fn stored_page_requires_the_same_tool_and_bound_list() {
     let last: Value = serde_json::from_str(&c.text("t__people", args).await).unwrap();
     assert_eq!(last["rows"], json!([["ex:bob"]]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registering_a_page_after_pin_eviction_restores_its_snapshot() {
+    let server = fixture_server();
+    let ds = server.state.get("t").unwrap();
+    let pins = &server.shared.pins;
+    let mut c = Client::start(server.clone());
+    let mut args =
+        json!({"query":"SELECT ?p { ?p a ex:Person } ORDER BY ?p", "format":"json", "maxRows":1});
+    let first = page(&mut c, args.clone()).await;
+    assert_eq!(first["rows"], json!([["ex:alice"]]));
+    let token = first["truncated"]["next"]["cursor"].as_str().unwrap();
+    // Hold the same snapshot and continuation metadata as an in-flight query
+    // that has rendered the page but has not registered its cursor yet.
+    let (held, mut cursor) = pins.resume(&ds, token).unwrap();
+    cursor.id = uuid::Uuid::new_v4();
+    for i in 0..pins::PER_DATASET {
+        sparkles::sparql::update::update(
+            &ds.store,
+            &format!("INSERT DATA {{ <http://ex.org/a{i}> a <http://ex.org/Person> }}"),
+            &sparkles::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        resolve(pins, &ds, None).unwrap();
+    }
+    assert!(!pins.holds(&ds, 1));
+    pins.remember(&ds, held, cursor);
+    assert!(pins.holds(&ds, 1));
+    assert!(!pins.holds(&ds, 2));
+    assert!(pins.resume(&ds, token).is_err());
+    args["cursor"] = json!(cursor.id);
+    let last = page(&mut c, args).await;
+    assert_eq!(last["commit"], 1);
+    assert_eq!(last["rows"], json!([["ex:bob"]]));
+}

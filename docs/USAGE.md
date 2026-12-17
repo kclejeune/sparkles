@@ -4902,6 +4902,12 @@ UTF-8, TOML or settings fields give `settings-invalid`. The `connection` object 
 dataset and MCP arguments without connecting. A local database uses `mcp --loc`.
 A server uses `mcp --url` with the server's tools and limits.
 
+The local stdio server holds the database lock for its lifetime. A Codex setup
+preview with `--loc` shows the standalone MCP entry and omits the competing hooks.
+A combined `--write` requires a server. Run `sparkles serve --mcp` with the database
+and point setup at it with `--server`. For a session start hook alone, use `--brief`
+without a local MCP server holding the database.
+
 From a project's directory:
 
 ```sh
@@ -5006,7 +5012,14 @@ extraction. Against a server it reports the task ids, which
 `sparkles memory setup claude-code` prints the hooks, the extraction skill and, for
 Codex, the MCP entry for [harness integration](specs/C18-natural-language-questions-and-ingest/SPEC.md#104-harness-integration).
 `--write` merges them into `~/.claude/settings.json` (or `.claude/settings.json`
-with `--scope project`) or `~/.codex/hooks.json`. The hooks sync a memory file when
+with `--scope project`) or `~/.codex/hooks.json`. Repeating setup replaces the
+generated Sparkles hooks in that file, including when the server or dataset changes.
+The `--brief` option keeps only the generated session start hook. Full Codex setup
+also updates the generated MCP entry in `~/.codex/config.toml`. A conflicting
+custom entry stops setup before any files change. Setup also checks the user and
+current project hook files for conflicting destinations across scopes.
+
+The hooks sync a memory file when
 Claude writes it, sync the project when a session ends, and print the brief when a
 session starts. A hook never fails a session, because `--if-reachable` exits 0 when the
 server cannot be reached. The session start hook has two seconds for the whole brief,

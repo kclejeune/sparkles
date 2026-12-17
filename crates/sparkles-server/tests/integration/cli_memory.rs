@@ -2618,6 +2618,8 @@ fn memory_loc() {
     let (code, setup, e) = local(&["setup", "codex"]);
     assert_eq!(code, Some(0), "{e}");
     assert_eq!(setup["connection"]["transport"], "stdio");
+    assert!(setup["hooks"].is_null());
+    assert!(setup["notice"].as_str().unwrap().contains("sparkles serve"));
     let tools = discover_setup(&f, &setup["connection"], "");
     assert_eq!(tools["_meta"]["io.sparkles/target"]["defaultDataset"], DS);
     let (code, j, e) = local(&["init"]);
@@ -2992,4 +2994,180 @@ fn memory_setup_bridge_discovers_the_authenticated_callers_limits() {
             .collect::<Vec<_>>(),
         ["sparql_query", "recall"]
     );
+}
+
+#[test]
+fn memory_setup_refuses_competing_local_owners_before_writing() {
+    let f = Fixture::new();
+    let create = f
+        .cmd()
+        .args([
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{create:?}");
+    let out = f
+        .cmd()
+        .args([
+            "memory", "setup", "codex", "--loc", "db", "--write", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let refusal: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("sparkles serve"),
+        "{refusal}"
+    );
+    for name in [
+        "hooks.json",
+        "config.toml",
+        "skills/sparkles-memory-extract/SKILL.md",
+    ] {
+        assert!(!f.home().join(".codex").join(name).exists());
+    }
+    // An existing standalone server would also conflict with installing
+    // just the session hook.
+    let dir = f.home().join(".codex");
+    std::fs::write(
+        dir.join("config.toml"),
+        "[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [\"mcp\", \"--loc\", \"db=db\"]\n",
+    )
+    .unwrap();
+    let out = f
+        .cmd()
+        .args([
+            "memory", "setup", "codex", "--loc", "db", "--brief", "--write",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(stderr(&out).contains("sparkles serve"));
+    assert!(!dir.join("hooks.json").exists());
+}
+
+#[test]
+fn memory_setup_replaces_one_destination_and_preserves_other_settings() {
+    for harness in ["codex", "claude-code"] {
+        let f = Fixture::new();
+        let hooks = f.home().join(if harness == "codex" {
+            ".codex/hooks.json"
+        } else {
+            ".claude/settings.json"
+        });
+        let config = f.home().join(".codex/config.toml");
+        std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, r#"{"model":"keep","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other"}]}]}}"#).unwrap();
+        let install = |url: &str, ds: &str| {
+            let out = f
+                .cmd()
+                .args([
+                    "memory",
+                    "setup",
+                    harness,
+                    "--write",
+                    "--json",
+                    "--server",
+                    url,
+                    "--dataset",
+                    ds,
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        install("https://first.example.org", "old-dataset");
+        if harness == "codex" {
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str("\n# keep me\n[other]\noption = true\n");
+            std::fs::write(&config, text).unwrap();
+        }
+        install("https://second.example.org", "old-dataset");
+        install("https://second.example.org", "new-dataset");
+        install("https://second.example.org", "new-dataset");
+        let text = std::fs::read_to_string(&hooks).unwrap();
+        assert!(
+            !text.contains("first.example.org") && !text.contains("old-dataset"),
+            "{text}"
+        );
+        assert_eq!(text.matches("second.example.org").count(), 3);
+        assert_eq!(text.matches("new-dataset").count(), 3);
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["model"], "keep");
+        assert_eq!(
+            doc["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+            "other"
+        );
+        if harness == "codex" {
+            let text = std::fs::read_to_string(&config).unwrap();
+            assert!(!text.contains("first.example.org"));
+            assert_eq!(text.matches("second.example.org").count(), 1);
+            assert!(text.ends_with("# keep me\n[other]\noption = true\n"));
+        }
+    }
+}
+
+#[test]
+fn memory_setup_checks_custom_mcp_entries_before_installing_hooks() {
+    let f = Fixture::new();
+    let dir = f.home().join(".codex");
+    let config = dir.join("config.toml");
+    let original = "[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [\"mcp\", \"--url\", \"https://first.example.org\"]\nenabled = false\n";
+    std::fs::write(&config, original).unwrap();
+    let out = f
+        .cmd()
+        .args([
+            "memory",
+            "setup",
+            "codex",
+            "--write",
+            "--server",
+            "https://second.example.org",
+            "--dataset",
+            DS,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    assert!(!dir.join("hooks.json").exists());
+    assert!(!dir.join("skills/sparkles-memory-extract/SKILL.md").exists());
+}
+
+#[test]
+fn memory_setup_rejects_a_second_destination_in_another_scope() {
+    let f = Fixture::new();
+    let install = |scope: &str, ds: &str| {
+        f.cmd()
+            .args([
+                "memory",
+                "setup",
+                "codex",
+                "--write",
+                "--json",
+                "--server",
+                "https://example.org",
+                "--scope",
+                scope,
+                "--dataset",
+                ds,
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(install("user", "personal").status.success());
+    let out = install("project", "team");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!f.project().join(".codex/hooks.json").exists());
+    let text = std::fs::read_to_string(f.home().join(".codex/hooks.json")).unwrap();
+    assert!(text.contains("personal") && !text.contains("team"));
 }

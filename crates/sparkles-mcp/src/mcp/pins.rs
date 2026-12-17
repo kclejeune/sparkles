@@ -46,13 +46,17 @@ fn expired() -> ToolError {
     .hint("restart the query without cursor, offset or atCommit")
 }
 
+/// Keep the configuration identity with the in-flight read even if the LRU
+/// evicts its entry. An explicit commit can pin different settings at the head.
+#[derive(Clone)]
+pub(super) struct ReadPin {
+    pub snap: Arc<Snapshot>,
+    pinned_config: bool,
+}
+
 struct Pin {
     cursors: VecDeque<(Instant, Cursor)>,
-    commit: u64,
-    snap: Arc<Snapshot>,
-    /// Whether `snap` carries pinned historical configuration (when configuration history
-    /// is activated) so explicit `At::Commit` selectors never reuse an unpinned live head.
-    pinned_config: bool,
+    read: ReadPin,
     /// the dataset instance the snapshot belongs to: a dataset deleted and recreated
     /// under the same name never serves old pins
     owner: Weak<Dataset>,
@@ -91,6 +95,16 @@ impl Pins {
         ho: &HistoryOptions,
         engine: &dyn Fn(Error) -> ToolError,
     ) -> Result<Arc<Snapshot>, ToolError> {
+        Ok(self.resolve_read(ds, at, ho, engine)?.snap)
+    }
+
+    pub(super) fn resolve_read(
+        &self,
+        ds: &Arc<Dataset>,
+        at: Option<&At>,
+        ho: &HistoryOptions,
+        engine: &dyn Fn(Error) -> ToolError,
+    ) -> Result<ReadPin, ToolError> {
         let head = ds.store.snapshot();
         let now = self.now();
         let cfg_active = ds.store.configuration_history_activated();
@@ -99,7 +113,10 @@ impl Pins {
         // `snapshot_at` without reducing to `At::Commit` or serving commit-keyed pins.
         if let Some(sel @ At::Snapshot(_)) = at {
             return match ds.store.snapshot_at(sel, ho) {
-                Ok((snap, _)) => Ok(snap),
+                Ok((snap, _)) => Ok(ReadPin {
+                    snap,
+                    pinned_config: true,
+                }),
                 Err(e) => Err(history_error(ds, sel, head.commit, e, engine)),
             };
         }
@@ -114,25 +131,25 @@ impl Pins {
         let c = {
             let mut inner = self.inner.lock();
             expire(&mut inner, now);
-            let Some(c) = c else {
-                // Live `At::Head` (or omitted): return unpinned live head and record it
-                // as an unpinned entry without overwriting any pinned historical entry.
-                touch(&mut inner, ds, head.clone(), false, now);
-                return Ok(head);
+            // The live head never replaces the historical configuration of
+            // an explicit commit, even when their sequence numbers agree.
+            let Some(c) = c.filter(|&c| cfg_active || c != head.commit) else {
+                let read = ReadPin {
+                    snap: head,
+                    pinned_config: false,
+                };
+                touch(&mut inner, ds, read.clone(), now);
+                return Ok(read);
             };
-            if !cfg_active && c == head.commit {
-                touch(&mut inner, ds, head.clone(), false, now);
-                return Ok(head);
-            }
             if let Some(p) = inner.get_mut(&ds.key()).and_then(|pins| {
                 pins.iter_mut().find(|p| {
-                    p.commit == c
-                        && (!cfg_active || p.pinned_config)
+                    p.read.snap.commit == c
+                        && (!cfg_active || p.read.pinned_config)
                         && p.owner.ptr_eq(&Arc::downgrade(ds))
                 })
             }) {
                 p.last_used = now;
-                return Ok(p.snap.clone());
+                return Ok(p.read.clone());
             }
             if c > head.commit {
                 return Err(ToolError::new(
@@ -155,15 +172,19 @@ impl Pins {
             Err(e) => return Err(history_error(ds, &sel, head.commit, e, engine)),
         };
         let mut inner = self.inner.lock();
-        touch(&mut inner, ds, snap.clone(), cfg_active, self.now());
-        Ok(snap)
+        let read = ReadPin {
+            snap,
+            pinned_config: cfg_active,
+        };
+        touch(&mut inner, ds, read.clone(), self.now());
+        Ok(read)
     }
 
     pub(super) fn resume(
         &self,
         ds: &Arc<Dataset>,
         token: &str,
-    ) -> Result<(Arc<Snapshot>, Cursor), ToolError> {
+    ) -> Result<(ReadPin, Cursor), ToolError> {
         let id =
             uuid::Uuid::parse_str(token).map_err(|_| ToolError::bad_argument("invalid cursor"))?;
         let now = self.now();
@@ -176,38 +197,24 @@ impl Pins {
                 })
             {
                 pin.last_used = now;
-                return Ok((pin.snap.clone(), *cursor));
+                return Ok((pin.read.clone(), *cursor));
             }
         }
         Err(expired())
     }
 
-    pub(super) fn remember(
-        &self,
-        ds: &Arc<Dataset>,
-        snap: &Arc<Snapshot>,
-        cursor: Cursor,
-    ) -> Result<(), ToolError> {
-        let now = self.now();
+    pub(super) fn remember(&self, ds: &Arc<Dataset>, read: ReadPin, cursor: Cursor) {
+        // The query owns the snapshot until it publishes the next page. Restore
+        // an evicted pin and attach the new cursor under the same lock. Older
+        // cursors that expired during execution stay expired.
         let mut inner = self.inner.lock();
+        let now = self.now();
         expire(&mut inner, now);
-        let pin = inner
-            .get_mut(&ds.key())
-            .and_then(|pins| {
-                pins.iter_mut().find(|p| {
-                    p.owner.ptr_eq(&Arc::downgrade(ds))
-                        && p.commit == snap.commit
-                        && p.snap.branch_id == snap.branch_id
-                        && p.snap.historical == snap.historical
-                })
-            })
-            .ok_or_else(expired)?;
+        let pin = touch(&mut inner, ds, read, now);
         if pin.cursors.len() >= CURSORS_PER_PIN {
             pin.cursors.pop_front();
         }
         pin.cursors.push_back((now, cursor));
-        pin.last_used = now;
-        Ok(())
     }
 
     /// Whether commit `c` of `ds` is held (for tests).
@@ -215,7 +222,7 @@ impl Pins {
     pub fn holds(&self, ds: &Arc<Dataset>, c: u64) -> bool {
         self.inner.lock().get(&ds.key()).is_some_and(|pins| {
             pins.iter()
-                .any(|p| p.commit == c && p.owner.ptr_eq(&Arc::downgrade(ds)))
+                .any(|p| p.read.snap.commit == c && p.owner.ptr_eq(&Arc::downgrade(ds)))
         })
     }
 }
@@ -229,42 +236,35 @@ fn expire(inner: &mut HashMap<String, VecDeque<Pin>>, now: Instant) {
     inner.retain(|_, pins| !pins.is_empty());
 }
 
-fn touch(
-    inner: &mut HashMap<String, VecDeque<Pin>>,
+fn touch<'a>(
+    inner: &'a mut HashMap<String, VecDeque<Pin>>,
     ds: &Arc<Dataset>,
-    snap: Arc<Snapshot>,
-    pinned_config: bool,
+    read: ReadPin,
     now: Instant,
-) {
+) -> &'a mut Pin {
     let owner = Arc::downgrade(ds);
-    let pins = inner.entry(ds.key()).or_default();
-    // pins of an older dataset instance under this name are dead
+    let key = ds.key();
+    let pins = inner.entry(key.clone()).or_default();
     pins.retain(|p| p.owner.ptr_eq(&owner));
     // Live and historical views of one RDF commit can carry different
     // configurations. Do not move a cursor between those views.
-    if let Some(p) = pins.iter_mut().find(|p| {
-        p.commit == snap.commit
-            && p.pinned_config == pinned_config
-            && p.snap.historical == snap.historical
+    if let Some(i) = pins.iter().position(|p| {
+        p.read.snap.commit == read.snap.commit
+            && p.read.snap.branch_id == read.snap.branch_id
+            && p.read.pinned_config == read.pinned_config
+            && p.read.snap.historical == read.snap.historical
     }) {
-        p.last_used = now;
-        p.snap = snap;
-    } else {
-        pins.push_back(Pin {
-            cursors: VecDeque::new(),
-            commit: snap.commit,
-            snap,
-            pinned_config,
-            owner,
-            last_used: now,
-        });
+        let pin = &mut inner.get_mut(&key).expect("existing pin")[i];
+        pin.last_used = now;
+        pin.read = read;
+        return pin;
     }
-    while pins.len() > PER_DATASET {
-        let oldest = lru(pins.iter());
-        pins.remove(oldest);
+    // Make room before inserting so timestamp ties cannot evict the new page.
+    if pins.len() >= PER_DATASET {
+        pins.remove(lru(pins.iter()));
     }
     // the overall limit: drop the least recently used pin of any dataset
-    while inner.values().map(VecDeque::len).sum::<usize>() > TOTAL {
+    while inner.values().map(VecDeque::len).sum::<usize>() >= TOTAL {
         let Some((name, i)) = inner
             .iter()
             .flat_map(|(n, pins)| {
@@ -282,6 +282,14 @@ fn touch(
         }
         inner.retain(|_, pins| !pins.is_empty());
     }
+    let pins = inner.entry(key).or_default();
+    pins.push_back(Pin {
+        cursors: VecDeque::new(),
+        read,
+        owner,
+        last_used: now,
+    });
+    pins.back_mut().expect("just inserted")
 }
 
 fn lru<'a>(pins: impl Iterator<Item = &'a Pin>) -> usize {

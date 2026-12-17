@@ -2687,54 +2687,171 @@ fn codex_hooks(brief_only: bool, transcripts: bool, flags: &str) -> Value {
     }})
 }
 
-/// Merge hook entries into a settings document: an entry whose command is already
-/// there is left out. Returns how many entries were added.
-fn merge_hooks(doc: &mut Value, add: &Value) -> usize {
-    if !doc.is_object() {
-        *doc = json!({});
+/// Recognize only the command lines emitted by setup, including older installs
+/// that relied entirely on the environment for their server and dataset.
+fn hook_destination<'a>(command: &'a str, harness: &str) -> Option<&'a str> {
+    static COMMAND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        // A quoted shell argument may contain an escaped single quote.
+        let arg = r"'(?:[^']|'\\'')*'";
+        regex::Regex::new(&format!(
+            r"^sparkles memory (?:brief --hook|sync --from-hook) (codex|claude-code) (?:--instructions-only )?((?:--loc {arg}|--if-reachable(?: --server {arg}(?: --insecure-http)?)?)(?: --dataset {arg})?)(?: --quiet(?: --detach(?: --transcripts)?)?)?$"
+        )).expect("setup command pattern")
+    });
+    let captures = COMMAND.captures(command)?;
+    if &captures[1] != harness {
+        return None;
     }
+    captures.get(2).map(|m| m.as_str())
+}
+
+fn read_hooks(settings_path: &Path) -> Result<Value, CmdError> {
+    let doc: Value = match std::fs::read(settings_path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .map_err(|e| CmdError::error("parse", format!("{}: {e}", settings_path.display())))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e.into()),
+    };
+    if !doc.is_object() || doc.get("hooks").is_some_and(|h| !h.is_object()) {
+        return Err(CmdError::error(
+            "parse",
+            format!(
+                "{}: expected a settings object with optional hooks object",
+                settings_path.display()
+            ),
+        ));
+    }
+    Ok(doc)
+}
+
+/// Replace the harness's managed hooks as a set. A command may share an event
+/// or matcher with unrelated user hooks, which must keep their relative order.
+fn merge_hooks(doc: &mut Value, add: &Value, harness: &str) -> Result<usize, CmdError> {
     if !doc["hooks"].is_object() {
         doc["hooks"] = json!({});
     }
-    let mut n = 0;
-    for (event, entries) in add["hooks"].as_object().into_iter().flatten() {
-        if !doc["hooks"][event].is_array() {
-            doc["hooks"][event] = json!([]);
+    let hooks = doc["hooks"].as_object_mut().expect("hooks object");
+    let mut added = 0;
+    for event in ["SessionStart", "SessionEnd", "Stop", "PostToolUse"] {
+        let desired = add["hooks"][event].as_array().and_then(|a| a.first());
+        if desired.is_none() && !hooks.contains_key(event) {
+            continue;
         }
-        let have: Vec<String> = doc["hooks"][event]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|e| e["hooks"].as_array().cloned().unwrap_or_default())
-            .filter_map(|h| h["command"].as_str().map(str::to_string))
-            .collect();
-        for e in entries.as_array().into_iter().flatten() {
-            let cmds: Vec<&str> = e["hooks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|h| h["command"].as_str())
-                .collect();
-            if cmds.iter().all(|c| have.iter().any(|h| h == c)) {
-                continue;
+        let entries = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| {
+                CmdError::error("parse", format!("expected an array of {event} hooks"))
+            })?;
+        let mut installed = false;
+        entries.retain_mut(|entry| {
+            if !installed && Some(&*entry) == desired {
+                installed = true;
+                return true;
             }
-            doc["hooks"][event]
-                .as_array_mut()
-                .expect("array")
-                .push(e.clone());
-            n += 1;
+            let Some(commands) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let old_len = commands.len();
+            commands.retain(|hook| {
+                hook["command"]
+                    .as_str()
+                    .and_then(|c| hook_destination(c, harness))
+                    .is_none()
+            });
+            old_len == 0 || !commands.is_empty()
+        });
+        if !installed && let Some(entry) = desired {
+            entries.push(entry.clone());
+            added += 1;
         }
     }
-    n
+    Ok(added)
 }
 
-fn write_json_file(path: &Path, v: &Value) -> Result<(), CmdError> {
+fn codex_entry(args: &[String]) -> String {
+    let args = args
+        .iter()
+        .map(|v| sparkles_memory_import::quoted(v))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [{args}]\n")
+}
+
+/// Check for conflicts before installing hooks. Replace only the exact block
+/// emitted by setup, preserving comments and other tables byte for byte.
+fn codex_config(
+    path: &Path,
+    args: &[String],
+    brief_only: bool,
+) -> Result<Option<String>, CmdError> {
+    let current = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let conflict = || {
+        CmdError::usage(format!(
+            "cannot reconcile [mcp_servers.sparkles] in {} with these hooks. Check the existing entry and use sparkles serve --mcp with --server for a shared database",
+            path.display()
+        ))
+    };
+    let mut expected: toml::Table = toml::from_str(&current).map_err(|_| conflict())?;
+    let servers = expected
+        .entry("mcp_servers")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(conflict)?;
+    let desired = codex_entry(args);
+    let updated = if let Some(entry) = servers.get("sparkles") {
+        let old: Vec<String> = entry
+            .get("args")
+            .and_then(|v| v.as_array())
+            .ok_or_else(conflict)?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or_else(conflict))
+            .collect::<Result<_, _>>()?;
+        if entry.get("command").and_then(|v| v.as_str()) != Some("sparkles") {
+            return Err(conflict());
+        }
+        if old == args && old.get(1).is_some_and(|v| v == "--url") {
+            return Ok(None);
+        }
+        let block = codex_entry(&old);
+        if brief_only
+            || !matches!(old.as_slice(), [cmd, flag, _, rest @ ..]
+            if cmd == "mcp" && (flag == "--url" || flag == "--loc")
+                && (rest.is_empty() || rest == ["--insecure-http"]))
+            || current.matches(&block).count() != 1
+        {
+            return Err(conflict());
+        }
+        current.replacen(&block, &desired, 1)
+    } else if brief_only {
+        return Ok(None);
+    } else {
+        format!(
+            "{current}{}{desired}",
+            if current.is_empty() { "" } else { "\n\n" }
+        )
+    };
+    // Also reject custom keys, lookalike blocks in strings and invalid TOML.
+    let generated: toml::Table = toml::from_str(&desired).map_err(|_| conflict())?;
+    servers.insert(
+        "sparkles".into(),
+        generated["mcp_servers"]["sparkles"].clone(),
+    );
+    if toml::from_str::<toml::Table>(&updated).map_err(|_| conflict())? != expected {
+        return Err(conflict());
+    }
+    Ok(Some(updated))
+}
+
+fn write_setup_file(path: &Path, bytes: &[u8]) -> Result<(), CmdError> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("json.sparkles.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)?;
+    crate::settings::secrets::write_atomic(path, bytes, 0o600)?;
     Ok(())
 }
 
@@ -2748,6 +2865,11 @@ fn setup(
 ) -> Result<i32, CmdError> {
     let roots = env.roots();
     let cwd = std::env::current_dir()?;
+    let local_pair = harness == "codex" && !brief_only && env.common.loc.is_some();
+    const LOCAL_NOTICE: &str = "Local stdio MCP and memory hooks both need the exclusive database lock. Run sparkles serve --mcp and repeat setup with --server instead of --loc, or use --brief for the session hook alone.";
+    if local_pair && write {
+        return Err(CmdError::usage(LOCAL_NOTICE));
+    }
     let dataset = env.dataset().ok();
     let mut mcp_args = vec!["mcp".to_string()];
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -2782,7 +2904,7 @@ fn setup(
             }
         } else if write && !brief_only && harness == "codex" {
             return Err(CmdError::usage(
-                "no server for MCP setup: pass --server or --loc, or set a default with sparkles auth login",
+                "no server for MCP setup: pass --server or set a default with sparkles auth login",
             ));
         }
         ("bridge", base, flags)
@@ -2793,59 +2915,55 @@ fn setup(
     let target_info = json!({"transport": transport, "target": target, "dataset": dataset,
         "settings": if env.cfg.loaded { "loaded" } else { "absent" },
         "path": config_path(), "args": target.as_ref().map(|_| &mcp_args)});
-    let (hooks, settings_path, skill_path) = match harness {
+    let (hooks, home, project, file) = match harness {
         "claude-code" => (
             claude_hooks(brief_only, transcripts, &hook_flags),
-            if scope == "project" {
-                cwd.join(".claude").join("settings.json")
-            } else {
-                roots.claude.join("settings.json")
-            },
-            roots
-                .claude
-                .join("skills")
-                .join(SKILL_NAME)
-                .join("SKILL.md"),
+            &roots.claude,
+            cwd.join(".claude"),
+            "settings.json",
         ),
         _ => (
             codex_hooks(brief_only, transcripts, &hook_flags),
-            if scope == "project" {
-                cwd.join(".codex").join("hooks.json")
-            } else {
-                roots.codex.join("hooks.json")
-            },
-            roots.codex.join("skills").join(SKILL_NAME).join("SKILL.md"),
+            &roots.codex,
+            cwd.join(".codex"),
+            "hooks.json",
         ),
     };
-    let codex_mcp = if target.is_some() {
-        let args = mcp_args
-            .iter()
-            .map(|v| sparkles_memory_import::quoted(v))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [{args}]\n")
+    let skill_path = home.join("skills").join(SKILL_NAME).join("SKILL.md");
+    let (settings_path, other_path) = if scope == "project" {
+        (project.join(file), home.join(file))
     } else {
-        "# No server configured. Pass --server or --loc for the MCP entry.\n".to_string()
+        (home.join(file), project.join(file))
     };
     if !write {
+        let codex_mcp =
+            (harness == "codex" && !brief_only && target.is_some()).then(|| codex_entry(&mcp_args));
         let out = json!({
             "harness": harness,
             "connection": target_info,
             "settings": settings_path.display().to_string(),
-            "hooks": hooks,
-            "skill": { "path": skill_path.display().to_string(), "text": SKILL },
-            "mcp": if harness == "codex" { Value::from(codex_mcp.clone()) } else { Value::Null },
+            "hooks": (!local_pair).then_some(&hooks),
+            "notice": local_pair.then_some(LOCAL_NOTICE),
+            "skill": (!brief_only).then(|| json!({ "path": skill_path.display().to_string(), "text": SKILL })),
+            "mcp": codex_mcp,
         });
         env.out(&out, || {
-            let mut t = format!(
-                "# {target_info}\n# {}\n{}\n\n# {}\n{SKILL}",
-                settings_path.display(),
-                serde_json::to_string_pretty(&hooks).unwrap_or_default(),
-                skill_path.display()
-            );
-            if harness == "codex" {
+            let mut t = format!("# {target_info}\n");
+            if local_pair {
+                t.push_str(&format!("# {LOCAL_NOTICE}\n"));
+            } else {
                 t.push_str(&format!(
-                    "\n# {}\n{codex_mcp}",
+                    "# {}\n{}\n",
+                    settings_path.display(),
+                    serde_json::to_string_pretty(&hooks).unwrap_or_default()
+                ));
+            }
+            if !brief_only {
+                t.push_str(&format!("\n# {}\n{SKILL}", skill_path.display()));
+            }
+            if let Some(entry) = codex_mcp {
+                t.push_str(&format!(
+                    "\n# {}\n{entry}",
                     roots.codex.join("config.toml").display()
                 ));
             }
@@ -2853,58 +2971,57 @@ fn setup(
         });
         return Ok(0);
     }
-    let mut doc: Value = match std::fs::read(&settings_path) {
-        Ok(b) => serde_json::from_slice(&b)
-            .map_err(|e| CmdError::error("parse", format!("{}: {e}", settings_path.display())))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(e) => return Err(e.into()),
+    // User and project hooks can both run in this project. Never silently
+    // redirect another scope or add a second sync destination alongside it.
+    if other_path != settings_path {
+        let other = read_hooks(&other_path)?;
+        for entries in other["hooks"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            for entry in entries.as_array().into_iter().flatten() {
+                for hook in entry["hooks"].as_array().into_iter().flatten() {
+                    if let Some(flags) = hook["command"]
+                        .as_str()
+                        .and_then(|c| hook_destination(c, harness))
+                        && flags != hook_flags
+                    {
+                        return Err(CmdError::usage(format!(
+                            "Sparkles memory hooks in {} use another destination. Reconfigure or remove those hooks first",
+                            other_path.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let mut doc = read_hooks(&settings_path)?;
+    let original = doc.clone();
+    let added = merge_hooks(&mut doc, &hooks, harness)?;
+    let cfg = roots.codex.join("config.toml");
+    let config = if harness == "codex" {
+        codex_config(&cfg, &mcp_args, brief_only)?
+    } else {
+        None
     };
-    if !doc.is_object() || doc.get("hooks").is_some_and(|h| !h.is_object()) {
-        return Err(CmdError::error(
-            "parse",
-            format!(
-                "{}: expected a settings object with optional hooks object",
-                settings_path.display()
-            ),
-        ));
-    }
-    let added = merge_hooks(&mut doc, &hooks);
-    if added > 0 {
-        write_json_file(&settings_path, &doc)?;
-    }
     let mut changes = vec![json!({ "file": settings_path.display().to_string(), "added": added })];
     if !brief_only {
         let current = std::fs::read_to_string(&skill_path).ok();
         if current.as_deref() != Some(SKILL) {
-            if let Some(d) = skill_path.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            std::fs::write(&skill_path, SKILL)?;
+            write_setup_file(&skill_path, SKILL.as_bytes())?;
             changes.push(json!({ "file": skill_path.display().to_string(), "written": true }));
         }
-        if harness == "codex" {
-            let cfg = roots.codex.join("config.toml");
-            let cur = match std::fs::read_to_string(&cfg) {
-                Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(e.into()),
-            };
-            if !cur.contains("[mcp_servers.sparkles]") {
-                let mut t = cur.clone();
-                if !t.is_empty() && !t.ends_with('\n') {
-                    t.push('\n');
-                }
-                if !t.is_empty() {
-                    t.push('\n');
-                }
-                t.push_str(&codex_mcp);
-                if let Some(d) = cfg.parent() {
-                    std::fs::create_dir_all(d)?;
-                }
-                std::fs::write(&cfg, t)?;
-                changes.push(json!({ "file": cfg.display().to_string(), "written": true }));
-            }
-        }
+    }
+    if let Some(text) = config {
+        write_setup_file(&cfg, text.as_bytes())?;
+        changes.push(json!({ "file": cfg.display().to_string(), "written": true }));
+    }
+    if doc != original {
+        write_setup_file(
+            &settings_path,
+            &serde_json::to_vec_pretty(&doc).expect("JSON value"),
+        )?;
     }
     let out = json!({ "harness": harness, "connection": target_info, "changes": changes });
     env.out(&out, || {
@@ -3837,11 +3954,21 @@ mod tests {
     fn hooks_merge_once() {
         let mut doc = json!({ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "other" } ] } ] }, "model": "x" });
         assert_eq!(
-            merge_hooks(&mut doc, &claude_hooks(false, false, "--if-reachable")),
+            merge_hooks(
+                &mut doc,
+                &claude_hooks(false, false, "--if-reachable"),
+                "claude-code"
+            )
+            .unwrap(),
             3
         );
         assert_eq!(
-            merge_hooks(&mut doc, &claude_hooks(false, false, "--if-reachable")),
+            merge_hooks(
+                &mut doc,
+                &claude_hooks(false, false, "--if-reachable"),
+                "claude-code"
+            )
+            .unwrap(),
             0
         );
         let h = claude_hooks(false, true, "--if-reachable");

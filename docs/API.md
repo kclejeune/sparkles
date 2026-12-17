@@ -13551,8 +13551,10 @@ elapsedMs}`, also bounded by `maxBytes`. Metadata alone over that budget gives
 **Continuations.** A deterministic local SELECT with an outer ORDER BY on every
 projected variable can return a cursor. Repeat the same tool, query, bindings and
 options with the cursor, omitting `at`. The cursor supplies the offset and commit.
-Explicit `offset` and `atCommit` must match. Without a cursor, an offset starts an
-independent slice of an ordered result. A cursor reuses the pinned snapshot across
+Explicit `offset` and `atCommit` must match. Without a cursor, a positive `offset`
+starts an independent slice of a SELECT that meets the same ordering requirements.
+A positive `offset` on CONSTRUCT or DESCRIBE returns `unstable-order`.
+A cursor reuses the pinned snapshot across
 head changes and verifies the preceding rows on replay, which costs more work on
 later pages. Each pin holds at most `maxCursorsPerPin` cursors, currently 32, for up
 to ten minutes each. Eviction or expiry requires restarting the query.

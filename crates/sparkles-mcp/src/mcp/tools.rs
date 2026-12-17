@@ -728,6 +728,16 @@ impl Tools<'_> {
         at: Option<&Value>,
         deadline: Instant,
     ) -> Result<Arc<Snapshot>, ToolError> {
+        Ok(self.read_pin(ds, at_commit, at, deadline)?.snap)
+    }
+
+    fn read_pin(
+        &self,
+        ds: &Arc<Dataset>,
+        at_commit: Option<u64>,
+        at: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<super::pins::ReadPin, ToolError> {
         let sel = selector(at_commit, at)?;
         let ho = HistoryOptions {
             cancel: Some(self.call.cancel.clone()),
@@ -740,7 +750,7 @@ impl Tools<'_> {
         self.server
             .shared
             .pins
-            .resolve(ds, sel.as_ref(), &ho, &|e| ctx.engine(e))
+            .resolve_read(ds, sel.as_ref(), &ho, &|e| ctx.engine(e))
     }
 
     pub fn ctx<'n>(&'n self, prefix_names: &'n [&'n str], timeout_secs: f64) -> ErrorContext<'n> {
@@ -1470,21 +1480,22 @@ impl Tools<'_> {
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let deadline = self.deadline(timeout);
         let pins = &self.server.shared.pins;
-        let (snap, previous) = if let Some(token) = &a.cursor {
-            let (snap, cursor) = pins.resume(&ds, token)?;
+        let (read, previous) = if let Some(token) = &a.cursor {
+            let (read, cursor) = pins.resume(&ds, token)?;
             if a.at.is_some()
-                || a.at_commit.is_some_and(|c| c != snap.commit)
+                || a.at_commit.is_some_and(|c| c != read.snap.commit)
                 || a.offset.is_some_and(|o| o != cursor.offset as u64)
             {
                 return Err(cursor_mismatch());
             }
-            (snap, Some(cursor))
+            (read, Some(cursor))
         } else {
             (
-                self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?,
+                self.read_pin(&ds, a.at_commit, a.at.as_ref(), deadline)?,
                 None,
             )
         };
+        let snap = &read.snap;
         let offset = previous.map_or_else(
             || {
                 usize::try_from(bounded("offset", a.offset, 0, 0, u64::MAX >> 1)?)
@@ -1591,7 +1602,7 @@ impl Tools<'_> {
         let policy = opts.graphs.take();
         let access = policy.as_deref().unwrap_or(&all);
         let physical = access
-            .masked_controlled(&snap, &controlled)
+            .masked_controlled(snap, &controlled)
             .map_err(|e| ctx.engine(e))?;
         let mut r =
             sparql::execute_source(physical.read_source(), &ds.store, &parsed, &opts, parse_ms)
@@ -1697,14 +1708,14 @@ impl Tools<'_> {
                     }
                     pins.remember(
                         &ds,
-                        &snap,
+                        read,
                         super::pins::Cursor {
                             id,
                             offset: next,
                             prefix: prefix.finish(),
                             options: options.expect("ordered SELECT"),
                         },
-                    )?;
+                    );
                 } else if previous.is_some() && ds.dataset.query_config_revision() != revision {
                     // A configuration change during execution also invalidates
                     // a resumed final page, which issues no further cursor.
