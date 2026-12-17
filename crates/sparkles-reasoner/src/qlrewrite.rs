@@ -2065,6 +2065,7 @@ fn find(sub: &FxHashMap<u32, T>, mut t: T) -> T {
 
 /// The variables and constants of one basic graph pattern.
 struct Bgp<'a> {
+    extensions: Option<&'a sparkles_core::sparql::extensions::ExtensionRegistry>,
     tbox: &'a Tbox,
     /// each variable as the query wrote it, and whether it is distinguished
     vars: Vec<(TermPattern, bool)>,
@@ -2074,6 +2075,18 @@ struct Bgp<'a> {
 }
 
 impl Bgp<'_> {
+    /// Application calls are opaque to schema expansion. An explicit call
+    /// has a symbol outside the TBox, so it remains a constant predicate.
+    fn registered(&self, p: u32) -> bool {
+        self.extensions.is_some_and(|ext| {
+            self.tbox
+                .names
+                .get(p as usize)
+                .and_then(Option::as_deref)
+                .is_some_and(|iri| ext.property(iri).is_some())
+        })
+    }
+
     /// Atoms and bindings sorted and each once. A variable keeps its name, so a branch
     /// gives the query's variables the values its stored facts bind them to.
     /// An individual atom that adds nothing is left out: one of `_`, of an IRI, or of a
@@ -2413,6 +2426,9 @@ impl Bgp<'_> {
                 self.implied(q.atoms[i], &unbound, &mut implied);
                 for &a in &implied {
                     attempt()?;
+                    if matches!(a, Atom::R(p, ..) | Atom::Rd(p, ..) if self.registered(p)) {
+                        continue;
+                    }
                     let mut atoms = q.atoms.clone();
                     atoms[i] = a;
                     let f = self.normalize(Cq {
@@ -4045,6 +4061,7 @@ impl Rewriter<'_> {
         let t0 = std::time::Instant::now();
         let tbox = self.tbox;
         let mut bgp = Bgp {
+            extensions: self.extensions,
             tbox,
             vars: Vec::new(),
             consts: Vec::new(),
@@ -4117,7 +4134,7 @@ impl Rewriter<'_> {
                         p.as_str()
                     )));
                 }
-                let sym = tbox.lookup(p.as_str());
+                let sym = tbox.lookup(p.as_str()).filter(|&id| !bgp.registered(id));
                 affected |= sym.is_some_and(|r| tbox.affects_role(r));
                 atoms.push(Atom::R(sym.unwrap_or(u32::MAX), s, o));
             }
@@ -4163,50 +4180,39 @@ impl Rewriter<'_> {
             binds: Vec::new(),
         };
         let start = bgp.normalize(q0.clone());
-        // Multi-atom BGPs run the factored choice-set rewriter directly so independent
-        // heterogeneous factors lower in O(k · m) without Cartesian UNION expansion.
-        // Single-atom BGPs use flat PerfectRef when within `max_union` (already O(m)) and
-        // fall through to factored `VALUES` lowering when a single atom exceeds `max_union`.
-        if factoring_enabled() && start.atoms.len() > 1 {
-            return factored::rewrite_bgp_factored(
-                self,
-                &bgp,
-                q0,
-                base,
-                &extra,
-                patterns.len(),
-                t0,
-            );
-        }
-        let (branches, branches_held) =
-            match bgp.perfect_ref(q0.clone(), self.max_union, self.stop, &self.budget)? {
-                Some((branches, branches_held)) => {
-                    // no inclusion applied: the pattern keeps its own form and multiplicities
-                    if branches.len() == 1 && branches[0] == start {
-                        drop(branches);
-                        drop(branches_held);
-                        return Ok(Outcome::Unchanged);
-                    }
-                    (branches, branches_held)
-                }
-                None if factoring_enabled() => {
+        let (branches, branches_held) = if factoring_enabled() {
+            let single = if let [atom] = start.atoms.as_slice() {
+                Some(factored::Single::expand(&bgp, &start, *atom, self)?)
+            } else {
+                None
+            };
+            match single {
+                Some(one) if one.fits(self.max_union) => one.flat(&bgp, self)?,
+                _ => {
                     return factored::rewrite_bgp_factored(
                         self,
                         &bgp,
-                        q0,
+                        start,
                         base,
                         &extra,
                         patterns.len(),
                         t0,
+                        single,
                     );
                 }
-                None => {
-                    return Ok(Outcome::Derive(format!(
-                        "its rewriting passed budget.maxUnion ({} branches)",
-                        self.max_union
-                    )));
-                }
+            }
+        } else {
+            let Some(flat) = bgp.perfect_ref(q0, self.max_union, self.stop, &self.budget)? else {
+                return Ok(Outcome::Derive(format!(
+                    "its rewriting passed budget.maxUnion ({} branches)",
+                    self.max_union
+                )));
             };
+            flat
+        };
+        if branches.len() == 1 && branches[0] == start {
+            return Ok(Outcome::Unchanged);
+        }
         let iri = |s: u32| -> &str {
             if s >= base {
                 extra[(s - base) as usize].as_str()

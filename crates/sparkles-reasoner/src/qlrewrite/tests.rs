@@ -309,10 +309,29 @@ fn a_reflexive_property_relates_every_individual_to_itself() {
         "{PREFIXES} ex:knows a owl:ObjectProperty , owl:ReflexiveProperty . \
          ex:meets a owl:ObjectProperty . ex:knows rdfs:subPropertyOf ex:meets ."
     ));
-    assert_eq!(
-        branches(&rewrite_text(&t, "SELECT ?x ?y { ?x ex:meets ?y }")),
-        vec![3]
+    // Both stored predicates share a table beside the reflexive branch.
+    let q = "SELECT ?x ?y { ?x ex:meets ?y }";
+    let r = rewrite_text(&t, q);
+    assert_eq!(branches(&r), vec![2]);
+    let sse = r.query.to_sse();
+    assert!(
+        sse.contains("(table ") && sse.contains("knows") && sse.contains("meets"),
+        "{sse}"
     );
+    let store = test_store(
+        "ex:knows a owl:ObjectProperty , owl:ReflexiveProperty .
+         ex:meets a owl:ObjectProperty . ex:knows rdfs:subPropertyOf ex:meets .
+         ex:a ex:knows ex:b ; ex:meets ex:b . ex:b ex:meets ex:c .",
+    );
+    for query in [
+        q,
+        "SELECT ?x ?y { VALUES ?x { UNDEF ex:a ex:a } ?x ex:meets ?y }",
+    ] {
+        assert_eq!(
+            sorted_rows(&run_sparql(&store, query, &ql_opts(2))),
+            sorted_rows(&run_flat_ql(&store, query, 1024, vec![])),
+        );
+    }
 }
 
 /// Item 985: `owl:Thing ⊑ A` makes every individual an `A`, and an existential with
@@ -568,8 +587,8 @@ fn factored_graph_names_cover_witness_copies_and_live_originals() {
     let names = algebra.matches(INPUT_GRAPH_PREFIX).count();
     let name_bytes = INPUT_GRAPH_PREFIX.len() + graph.as_str().len();
     assert!(budget.used() >= names * name_bytes + graph.as_str().len());
-    // At least the B and W branches coexist with their own emitted copies.
-    assert!(budget.peak() >= budget.used() + 2 * name_bytes);
+    // Original branches move to the union. The exclusion alone is copied.
+    assert!(budget.peak() < budget.used() + 2 * name_bytes);
     drop(guarded);
     assert_eq!(budget.used(), 0);
 }
@@ -1799,6 +1818,7 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
     let q_sym = t.lookup(&format!("{EX}q")).unwrap();
     let base = t.names.len() as u32;
     let bgp = Bgp {
+        extensions: None,
         tbox: &t,
         vars: vec![
             (TermPattern::Variable(Variable::new_unchecked("x")), true),
@@ -2104,17 +2124,18 @@ fn values_factoring_preserves_builtin_and_registered_property_functions_as_const
         DISABLE_FACTORING.set(true);
         let _reset = Reset;
         let mut flat_opts = ql_opts(4_096);
-        flat_opts.extensions = Some(registry);
+        flat_opts.extensions = Some(registry.clone());
         run_sparql(&ext_store, ext_q, &flat_opts)
     };
     let got = sorted_rows(&factored);
-    assert!(
-        got.contains(&format!("\"pf:<{EX}bob>\"")),
-        "registered property function must execute in factored rewrite: {got:?}"
-    );
-    assert!(
-        got.contains(&"\"stored-rel\"".to_string()),
-        "factored VALUES alternatives must also execute: {got:?}"
+    assert_eq!(got, vec!["\"stored-rel\""]);
+    // An explicitly invoked function never inherits stored subproperties.
+    ext_ttl.push_str("ex:stored a owl:ObjectProperty ; rdfs:subPropertyOf ex:customPf . ex:bob ex:stored \"decoy\" .");
+    let calls = test_store(&ext_ttl);
+    let explicit = "SELECT ?v { ?x a ex:A . ?x ex:customPf ?v }";
+    assert_eq!(
+        sorted_rows(&run_sparql(&calls, explicit, &factored_opts)),
+        vec![format!("\"pf:<{EX}bob>\"")]
     );
     assert_eq!(got, sorted_rows(&flat));
 }
@@ -3689,7 +3710,7 @@ fn factored_eight_reflexive_properties_collapse_without_spurious_fallback() {
 }
 
 #[test]
-fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies() {
+fn factored_borrows_reducer_slots_and_moves_original_groups() {
     // Finding 5 (P1):
     // (a) Tight-budget admission on the coupled reducer path (`factored.rs:1445`): two
     //     coupled slots sharing a non-distinguished variable with wide shared closures.
@@ -3721,7 +3742,7 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
     drop(ok_red);
     assert_eq!(big_pool.granted(), 0);
 
-    // Sweeping tight pools below peak saturation memory (including reducer clones + scratch)
+    // Sweeping tight pools below peak saturation memory (including reduction scratch)
     // must cleanly refuse with `ServerMemory` and release 100% of credit.
     for cap in [8 * 1024, 16 * 1024, 24 * 1024, 32 * 1024] {
         let p = sparkles_core::sparql::pool::QueryPool::new(cap);
@@ -3744,11 +3765,8 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
         assert_eq!(p.granted(), 0, "leaked pool credit at cap {cap}");
     }
 
-    // (b) Tight-budget admission on witness-suppression group copies (`factored.rs:2772`):
-    //     while `groups` stays live so wider groups can be cloned, each group's `own`
-    //     patterns are also cloned into `parts`. Peak credit MUST include `own_bytes` on
-    //     top of `bgp_emitted` (`own_bytes + wider_copy_bytes`), then release `own_bytes`
-    //     once `groups` drops.
+    // With long names a second copy of the original groups would
+    // dominate the temporary memory of the witness suppression step.
     let pad = "w".repeat(512);
     let mut ttl_ws = format!(
         "{PREFIXES}\n\
@@ -3787,17 +3805,14 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
         final_emitted > 40 * 1024,
         "expected sizeable emitted algebra, got {final_emitted}"
     );
+    eprintln!("QL witness rewrite peak {peak}, retained {final_emitted}");
     assert!(
-        peak > final_emitted + 40 * 1024,
-        "expected own-group clone overlap during witness suppression: peak={peak}, final={final_emitted}"
+        peak < final_emitted + 40 * 1024,
+        "originals cloned: {peak} vs {final_emitted}"
     );
     drop(guarded_ws);
     assert_eq!(measure_budget.used(), 0);
-
-    // A tight memory cap strictly between `final_emitted` (`own_bytes + wider_copy_bytes`)
-    // and `peak` (`2 * own_bytes + wider_copy_bytes`) MUST fail during witness suppression
-    // before cloning and release 100% of parent pool credit.
-    let tight_cap = (final_emitted + peak) / 2;
+    let tight_cap = final_emitted / 2;
     let tight_ws = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
     let err = rewrite_query_guarded_with_parent(
         &q_ws,
@@ -3811,7 +3826,7 @@ fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies()
     .unwrap_err();
     assert!(
         err.to_string().contains("memory limit"),
-        "expected memory-limit refusal when own-group clone overlaps live groups (final={final_emitted}, peak={peak}, cap={tight_cap}), got {err:?}"
+        "expected memory-limit refusal before retaining emitted branches (final={final_emitted}, peak={peak}, cap={tight_cap}), got {err:?}"
     );
     assert_eq!(tight_ws.granted(), 0);
 }
@@ -4516,4 +4531,44 @@ fn ql_global_admits_and_polls_xml_literal_scratch() {
         .unwrap()
     );
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn shared_rewrite_work_and_memory_against_flat() {
+    let mut schema = format!("{PREFIXES} ex:A a owl:Class . ex:B a owl:Class . ");
+    for i in 0..12 {
+        schema += &format!(
+            "ex:A{i} a owl:Class ; rdfs:subClassOf ex:A . ex:B{i} a owl:Class ; rdfs:subClassOf ex:B . "
+        );
+    }
+    let t = tbox(&schema);
+    let measure = |body: &str, flat, max| {
+        let query = parse(&format!("PREFIX ex: <{EX}> SELECT * WHERE {{ {body} }}"));
+        let budget = crate::budget::Budget::new(Some(16 << 20));
+        let old = DISABLE_FACTORING.replace(flat);
+        let result = rewrite_query_in_budget(&query, &[], &t, max, &budget, &|| Ok(()));
+        DISABLE_FACTORING.set(old);
+        let guarded = result.unwrap().unwrap();
+        let result = (
+            branches(&guarded.rewritten),
+            budget.peak(),
+            budget.used(),
+            guarded.rewritten.derive.len(),
+        );
+        drop(guarded);
+        assert_eq!(budget.used(), 0);
+        result
+    };
+    for (body, flat_count) in [("?x a ex:A", 13), ("?x a ex:A . ?y a ex:B", 169)] {
+        let flat = measure(body, true, 1024);
+        let factored = measure(body, false, 1);
+        eprintln!(
+            "QL {body} flat {flat:?}, shared {factored:?} (branches, peak, retained, fallback)"
+        );
+        assert_eq!(flat.0, vec![flat_count]);
+        assert_eq!(factored.0, vec![1]);
+        assert_eq!(factored.3, 0);
+        assert!(factored.2 < flat.2);
+        assert_eq!(measure(body, true, 1).3, 1);
+    }
 }
