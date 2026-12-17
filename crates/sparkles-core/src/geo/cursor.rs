@@ -45,7 +45,6 @@ const CHECK_EVERY: usize = 256;
 const CHECK_CANDIDATES: u64 = 4096;
 const PREPARE_OVER: usize = 2;
 const WORLD: [f64; 4] = [-180.0, -90.0, 180.0, 90.0];
-const JOIN_WORLD: [f64; 4] = [-1e30, -1e30, 1e30, 1e30];
 
 #[inline]
 fn next_cap(len: usize, cap: usize, extra: usize) -> usize {
@@ -3685,110 +3684,6 @@ impl JoinSideData {
         Ok(())
     }
 
-    fn add_hit_charged(
-        &mut self,
-        ctx: &Ctx,
-        ix: &OwnedIndexSide,
-        h: &Hit,
-        admit: &mut dyn FnMut(u64) -> Result<()>,
-    ) -> Result<()> {
-        let item = match self.by_id.get(&h.o) {
-            Some(&idx) => idx,
-            None => {
-                let by_id_add = if self.by_id.len() == self.by_id.capacity() {
-                    (next_cap(self.by_id.len(), self.by_id.capacity(), 1) - self.by_id.capacity())
-                        as u64
-                        * (size_of::<Id>() + 5) as u64
-                } else {
-                    0
-                };
-                let idx = match noted(ctx, h.entry.geom(&ctx.snap))
-                    .ok()
-                    .and_then(|g| item_box(&g).map(|b| (g, b)))
-                {
-                    Some((g, b)) => {
-                        let items_add = if self.items.len() == self.items.capacity() {
-                            (next_cap(self.items.len(), self.items.capacity(), 1)
-                                - self.items.capacity()) as u64
-                                * size_of::<JoinItem>() as u64
-                        } else {
-                            0
-                        };
-                        let rows_add = if self.rows.len() == self.rows.capacity() {
-                            (next_cap(self.rows.len(), self.rows.capacity(), 1)
-                                - self.rows.capacity()) as u64
-                                * size_of::<Vec<u32>>() as u64
-                        } else {
-                            0
-                        };
-                        if by_id_add > 0 || items_add > 0 || rows_add > 0 {
-                            admit(
-                                self.retained_bytes()
-                                    .saturating_add(by_id_add)
-                                    .saturating_add(items_add)
-                                    .saturating_add(rows_add),
-                            )?;
-                        }
-                        let idx = self.items.len() as u32;
-                        if g.vertices >= super::join::PREPARE_MIN_VERTICES {
-                            self.has_complex = true;
-                        }
-                        self.items.push(JoinItem {
-                            row: idx,
-                            id: h.o,
-                            bbox84: b,
-                            geom: g,
-                        });
-                        self.rows.push(Vec::new());
-                        idx
-                    }
-                    None => {
-                        if by_id_add > 0 {
-                            admit(self.retained_bytes().saturating_add(by_id_add))?;
-                        }
-                        u32::MAX
-                    }
-                };
-                self.by_id.insert(h.o, idx);
-                idx
-            }
-        };
-        if item != u32::MAX {
-            let tbl_add: u64 = self
-                .table
-                .cols
-                .iter()
-                .map(|col| {
-                    if col.len() == col.capacity() {
-                        (next_cap(col.len(), col.capacity(), 1) - col.capacity()) as u64 * 8
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-            let rvec = &self.rows[item as usize];
-            let rvec_add = if rvec.len() == rvec.capacity() {
-                (next_cap(rvec.len(), rvec.capacity(), 1) - rvec.capacity()) as u64
-                    * size_of::<u32>() as u64
-            } else {
-                0
-            };
-            if tbl_add > 0 || rvec_add > 0 {
-                admit(
-                    self.retained_bytes()
-                        .saturating_add(tbl_add)
-                        .saturating_add(rvec_add),
-                )?;
-            }
-            let row_idx = self.table.len() as u32;
-            let mut row_buf = vec![Id::UNDEF; ix.cols.len()];
-            ix.hit_row(h, &mut row_buf);
-            self.table.push_row(&row_buf);
-            self.push_item_row(item as usize, row_idx);
-        }
-        Ok(())
-    }
-
     fn pack_charged(&mut self, admit: &mut dyn FnMut(u64) -> Result<()>) -> Result<()> {
         let n_boxed = self.items.iter().filter(|it| placed(&it.bbox84)).count();
         let n_unplaced = self.items.len().saturating_sub(n_boxed);
@@ -3812,50 +3707,6 @@ impl JoinSideData {
                 .map(|&i| round_out(self.items[i].bbox84)),
         );
         admit(self.retained_bytes())
-    }
-
-    fn read_index(
-        ctx: &Ctx,
-        ix: &OwnedIndexSide,
-        st: &mut SearchStats,
-        charge: &mut OwnedCharge,
-    ) -> Result<Self> {
-        let mut side = Self::new(ix.vars.clone());
-        let mut iter = WindowIter::open(
-            ctx,
-            vec![ix.pred],
-            vec![JOIN_WORLD],
-            ix.graph.clone(),
-            ix.scan.dedup,
-            &mut |b| charge.resize(b),
-        )?;
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let base = side.retained_bytes();
-            let ended = iter.next_hits(ctx, &mut buf, 4096, &mut |b| {
-                charge.resize(base.saturating_add(b))
-            })?;
-            let iter_bytes = iter.retained_bytes();
-            for h in &buf {
-                if ix.subj.is_none_or(|s| s == h.s) {
-                    side.add_hit_charged(ctx, ix, h, &mut |b| {
-                        charge.resize(b.saturating_add(iter_bytes))
-                    })?;
-                }
-            }
-            ctx.check_output(side.table.len(), side.table.width())?;
-            charge.resize(side.retained_bytes().saturating_add(iter_bytes))?;
-            if ended {
-                break;
-            }
-        }
-        st.nodes += iter.st.nodes;
-        st.rechecked += iter.st.rechecked;
-        st.fallback |= iter.st.fallback;
-        drop(iter);
-        side.pack_charged(&mut |b| charge.resize(b))?;
-        Ok(side)
     }
 }
 
@@ -4336,17 +4187,6 @@ enum JoinMode {
         outer_stream: Option<PosOuterStream>,
         active: Option<Box<ActivePosProbe>>,
     },
-    /// Two index sides where inner is not indexed: inner built into `JoinSideData`,
-    /// outer streamed via `WindowIter`.
-    IndexIndexBuild {
-        outer_ix: OwnedIndexSide,
-        inner: JoinSideData,
-        outer_is_left: bool,
-        map: OutputMap,
-        outer_iter: Option<Box<WindowIter>>,
-        outer_hits: VecDeque<Hit>,
-        active_probe: Option<Box<SideProbeState>>,
-    },
     /// One plan child streamed batch-by-batch, probing a usable spatial index.
     PlanIndexProbe {
         child_idx: usize,
@@ -4357,17 +4197,6 @@ enum JoinMode {
         batch: Option<JoinSideData>,
         active: Option<Box<ActiveProbe>>,
         next_item: usize,
-        child_done: bool,
-    },
-    /// One plan child streamed batch-by-batch against a built (unindexed) `IndexSide`.
-    PlanIndexBuild {
-        child_idx: usize,
-        geom_var: VarId,
-        plan_is_left: bool,
-        inner: JoinSideData,
-        map: OutputMap,
-        batch: Option<(Table, usize)>,
-        active_probe: Option<Box<SideProbeState>>,
         child_done: bool,
     },
     /// Two plan children: build side read whole into `JoinSideData`, probe child streamed
@@ -4397,7 +4226,7 @@ impl SpatialJoinEngine {
         let l = OwnedIndexSide::of(&spec.left)?;
         let r = OwnedIndexSide::of(&spec.right)?;
         let mut charge = OwnedCharge::new(ctx, 0)?;
-        let mut st = SearchStats::default();
+        let st = SearchStats::default();
         // Direct resumable dual-tree join over `base.tree` × `base.tree` when both sides
         // are unselective index scans on a clean base snapshot with a topological test.
         if !matches!(spec.test, JoinTest::Within { .. })
@@ -4449,44 +4278,18 @@ impl SpatialJoinEngine {
         } else {
             OutputMap::new(vars, &inner_ix.vars, &outer_ix.vars)
         };
-        let inner_usable = search::indexed(&ctx.snap, &[inner_ix.pred]).is_some();
-        let (mode, probes) = if inner_usable {
-            let outer_stream = PosOuterStream::open(&outer_ix);
-            (
-                JoinMode::IndexIndexProbe {
-                    outer_ix,
-                    inner_ix,
-                    outer_is_left,
-                    map,
-                    outer_stream: Some(outer_stream),
-                    active: None,
-                },
-                true,
-            )
-        } else {
-            let inner = JoinSideData::read_index(ctx, &inner_ix, &mut st, &mut charge)?;
-            let base = inner.retained_bytes();
-            let outer_iter = WindowIter::open(
-                ctx,
-                vec![outer_ix.pred],
-                vec![JOIN_WORLD],
-                outer_ix.graph.clone(),
-                outer_ix.scan.dedup,
-                &mut |b| charge.resize(base.saturating_add(b)),
-            )?;
-            (
-                JoinMode::IndexIndexBuild {
-                    outer_ix,
-                    inner,
-                    outer_is_left,
-                    map,
-                    outer_iter: Some(Box::new(outer_iter)),
-                    outer_hits: VecDeque::new(),
-                    active_probe: None,
-                },
-                false,
-            )
+        // WindowIter already implements a resumable PSO scan if a cached
+        // plan outlives index availability. Never build the whole inner layer.
+        let outer_stream = PosOuterStream::open(&outer_ix);
+        let mode = JoinMode::IndexIndexProbe {
+            outer_ix,
+            inner_ix,
+            outer_is_left,
+            map,
+            outer_stream: Some(outer_stream),
+            active: None,
         };
+        let probes = true;
         Ok(Self {
             spec: spec.clone(),
             vars: vars.to_vec(),
@@ -4523,40 +4326,20 @@ impl SpatialJoinEngine {
         } else {
             OutputMap::new(vars, &ix.vars, child_vars)
         };
-        let mut charge = OwnedCharge::new(ctx, 0)?;
-        let mut st = SearchStats::default();
-        let usable = search::indexed(&ctx.snap, &[ix.pred]).is_some();
-        let (mode, probes) = if usable {
-            (
-                JoinMode::PlanIndexProbe {
-                    child_idx,
-                    geom_var,
-                    plan_is_left,
-                    ix,
-                    map,
-                    batch: None,
-                    active: None,
-                    next_item: 0,
-                    child_done: false,
-                },
-                true,
-            )
-        } else {
-            let inner = JoinSideData::read_index(ctx, &ix, &mut st, &mut charge)?;
-            (
-                JoinMode::PlanIndexBuild {
-                    child_idx,
-                    geom_var,
-                    plan_is_left,
-                    inner,
-                    map,
-                    batch: None,
-                    active_probe: None,
-                    child_done: false,
-                },
-                false,
-            )
+        let charge = OwnedCharge::new(ctx, 0)?;
+        let st = SearchStats::default();
+        let mode = JoinMode::PlanIndexProbe {
+            child_idx,
+            geom_var,
+            plan_is_left,
+            ix,
+            map,
+            batch: None,
+            active: None,
+            next_item: 0,
+            child_done: false,
         };
+        let probes = true;
         Ok(Self {
             spec: spec.clone(),
             vars: vars.to_vec(),
@@ -4633,6 +4416,14 @@ impl SpatialJoinEngine {
         })
     }
 
+    /// A fresh build block shares the query's cumulative pair and candidate limits.
+    pub(crate) fn continue_blocks(&mut self, previous: Self) {
+        debug_assert!(matches!(previous.mode, JoinMode::Done));
+        self.st = previous.st;
+        self.npairs = previous.npairs;
+        self.st.fallback = true;
+    }
+
     pub(crate) fn counters(&self) -> Counters {
         let mut c = Counters::new();
         c.insert("candidates".into(), self.st.candidates.into());
@@ -4676,38 +4467,10 @@ impl SpatialJoinEngine {
                 .as_ref()
                 .map_or(0, PosOuterStream::retained_bytes)
                 .saturating_add(active.as_deref().map_or(0, ActivePosProbe::retained_bytes)),
-            JoinMode::IndexIndexBuild {
-                inner,
-                outer_iter,
-                outer_hits,
-                active_probe,
-                ..
-            } => inner
-                .retained_bytes()
-                .saturating_add(outer_iter.as_deref().map_or(0, WindowIter::retained_bytes))
-                .saturating_add(outer_hits.capacity() as u64 * size_of::<Hit>() as u64)
-                .saturating_add(
-                    active_probe
-                        .as_deref()
-                        .map_or(0, SideProbeState::retained_bytes),
-                ),
             JoinMode::PlanIndexProbe { batch, active, .. } => batch
                 .as_ref()
                 .map_or(0, JoinSideData::retained_bytes)
                 .saturating_add(active.as_deref().map_or(0, ActiveProbe::retained_bytes)),
-            JoinMode::PlanIndexBuild {
-                inner,
-                batch,
-                active_probe,
-                ..
-            } => inner
-                .retained_bytes()
-                .saturating_add(batch.as_ref().map_or(0, |(t, _)| table_capacity_bytes(t)))
-                .saturating_add(
-                    active_probe
-                        .as_deref()
-                        .map_or(0, SideProbeState::retained_bytes),
-                ),
             JoinMode::PlanPlan {
                 build,
                 batch,
@@ -6221,121 +5984,6 @@ impl SpatialJoinEngine {
                         &mut prep_charged,
                     )?;
                 }
-                JoinMode::IndexIndexBuild {
-                    outer_ix,
-                    inner,
-                    outer_is_left,
-                    map,
-                    outer_iter,
-                    outer_hits,
-                    active_probe,
-                } => {
-                    if let Some(probe) = active_probe.as_deref_mut() {
-                        let other_bytes = inner
-                            .retained_bytes()
-                            .saturating_add(
-                                outer_iter.as_deref().map_or(0, WindowIter::retained_bytes),
-                            )
-                            .saturating_add(outer_hits.capacity() as u64 * size_of::<Hit>() as u64);
-                        let mut sink = ProbeSink {
-                            ctx,
-                            exact: &self.exact,
-                            st: &mut self.st,
-                            npairs: &mut self.npairs,
-                            map,
-                            vars_len,
-                            pending_out: &mut self.pending_out,
-                            prep_cache: &mut prep_cache,
-                            prep_charge: &mut prep_charge,
-                            prep_charged: &mut prep_charged,
-                            charge: &mut self.charge,
-                            other_bytes,
-                        };
-                        if Self::step_side_probe(&mut sink, inner, probe, cap)? {
-                            *active_probe = None;
-                        }
-                        self.update_charge_releasing_prep(
-                            &mut prep_cache,
-                            &mut prep_charge,
-                            &mut prep_charged,
-                        )?;
-                        continue;
-                    }
-                    if outer_hits.is_empty() {
-                        let Some(iter) = outer_iter.as_mut() else {
-                            self.mode = JoinMode::Done;
-                            continue;
-                        };
-                        let mut buf = Vec::new();
-                        let base_outer = pending_bytes.saturating_add(inner.retained_bytes());
-                        let charge = &mut self.charge;
-                        let ended =
-                            iter.next_hits(ctx, &mut buf, cap.clamp(64, 4096), &mut |b| {
-                                resize_or_release_prep(
-                                    charge,
-                                    &mut prep_cache,
-                                    &mut prep_charge,
-                                    &mut prep_charged,
-                                    base_outer.saturating_add(b),
-                                )
-                            })?;
-                        if ended {
-                            self.st.nodes += iter.st.nodes;
-                            self.st.rechecked += iter.st.rechecked;
-                            self.st.fallback |= iter.st.fallback;
-                            *outer_iter = None;
-                        }
-                        if !buf.is_empty() {
-                            let next_oh =
-                                next_cap(outer_hits.len(), outer_hits.capacity(), buf.len()) as u64
-                                    * size_of::<Hit>() as u64;
-                            let iter_b =
-                                outer_iter.as_deref().map_or(0, WindowIter::retained_bytes);
-                            resize_or_release_prep(
-                                &mut self.charge,
-                                &mut prep_cache,
-                                &mut prep_charge,
-                                &mut prep_charged,
-                                base_outer.saturating_add(iter_b).saturating_add(next_oh),
-                            )?;
-                            outer_hits.extend(buf);
-                        }
-                        if outer_hits.is_empty() && outer_iter.is_none() {
-                            self.mode = JoinMode::Done;
-                            continue;
-                        }
-                    }
-                    while self.pending_out.len() < cap && active_probe.is_none() {
-                        let Some(h) = outer_hits.pop_front() else {
-                            break;
-                        };
-                        if outer_ix.subj.is_some_and(|s| s != h.s) {
-                            continue;
-                        }
-                        let Ok(g) = noted(ctx, h.entry.geom(&ctx.snap)) else {
-                            continue;
-                        };
-                        let Some(b) = item_box(&g) else {
-                            continue;
-                        };
-                        let mut outer_row = vec![Id::UNDEF; outer_ix.cols.len()];
-                        outer_ix.hit_row(&h, &mut outer_row);
-                        *active_probe = Some(Box::new(SideProbeState::open(
-                            inner,
-                            &self.exact.test,
-                            h.o,
-                            g,
-                            b,
-                            outer_row,
-                            *outer_is_left,
-                        )));
-                    }
-                    self.update_charge_releasing_prep(
-                        &mut prep_cache,
-                        &mut prep_charge,
-                        &mut prep_charged,
-                    )?;
-                }
                 JoinMode::PlanIndexProbe {
                     child_idx,
                     geom_var,
@@ -6449,99 +6097,6 @@ impl SpatialJoinEngine {
                             *child_done = true;
                             self.mode = JoinMode::Done;
                         }
-                    }
-                    self.update_charge_releasing_prep(
-                        &mut prep_cache,
-                        &mut prep_charge,
-                        &mut prep_charged,
-                    )?;
-                }
-                JoinMode::PlanIndexBuild {
-                    child_idx,
-                    geom_var,
-                    plan_is_left,
-                    inner,
-                    map,
-                    batch,
-                    active_probe,
-                    child_done,
-                } => {
-                    if let Some(probe) = active_probe.as_deref_mut() {
-                        let other_bytes = inner.retained_bytes().saturating_add(
-                            batch.as_ref().map_or(0, |(t, _)| table_capacity_bytes(t)),
-                        );
-                        let mut sink = ProbeSink {
-                            ctx,
-                            exact: &self.exact,
-                            st: &mut self.st,
-                            npairs: &mut self.npairs,
-                            map,
-                            vars_len,
-                            pending_out: &mut self.pending_out,
-                            prep_cache: &mut prep_cache,
-                            prep_charge: &mut prep_charge,
-                            prep_charged: &mut prep_charged,
-                            charge: &mut self.charge,
-                            other_bytes,
-                        };
-                        if Self::step_side_probe(&mut sink, inner, probe, cap)? {
-                            *active_probe = None;
-                        }
-                        self.update_charge_releasing_prep(
-                            &mut prep_cache,
-                            &mut prep_charge,
-                            &mut prep_charged,
-                        )?;
-                        continue;
-                    }
-                    if batch.is_none() {
-                        if *child_done {
-                            self.mode = JoinMode::Done;
-                            continue;
-                        }
-                        match pull_child(*child_idx)? {
-                            Some(t) => *batch = Some((t, 0)),
-                            None => {
-                                *child_done = true;
-                                self.mode = JoinMode::Done;
-                                continue;
-                            }
-                        }
-                    }
-                    let (t, at) = batch.as_mut().expect("active batch");
-                    let Some(gcol) = t.col_of(*geom_var) else {
-                        *batch = None;
-                        continue;
-                    };
-                    while *at < t.len() && self.pending_out.len() < cap && active_probe.is_none() {
-                        let i = *at;
-                        *at += 1;
-                        let id = t.cols[gcol][i];
-                        if id.is_undef() {
-                            continue;
-                        }
-                        let Ok(g) = super::memo::by_id(ctx, id, None) else {
-                            continue;
-                        };
-                        let Some(b) = item_box(&g) else {
-                            continue;
-                        };
-                        let mut probe_row = vec![Id::UNDEF; t.width()];
-                        for (c, dst) in probe_row.iter_mut().enumerate() {
-                            *dst = t.cols[c][i];
-                        }
-                        *active_probe = Some(Box::new(SideProbeState::open(
-                            inner,
-                            &self.exact.test,
-                            id,
-                            g,
-                            b,
-                            probe_row,
-                            *plan_is_left,
-                        )));
-                    }
-                    if *at >= t.len() && active_probe.is_none() {
-                        *batch = None;
                     }
                     self.update_charge_releasing_prep(
                         &mut prep_cache,

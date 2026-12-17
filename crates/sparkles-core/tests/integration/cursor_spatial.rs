@@ -1009,3 +1009,39 @@ fn streaming_nearest_ignores_oversized_skipped_tail_geometry_outside_graph_filte
     let eager = query(snap, &default_q, &tight_opts).unwrap();
     assert_eq!(eager.rows().unwrap().len(), 1);
 }
+
+#[test]
+fn unindexed_join_replays_a_scan_across_blocks_and_preserves_graph_multiplicity() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    for g in 0..2 {
+        for i in 0..173 {
+            for p in ["a", "b"] {
+                data.push_str(&format!("<urn:{p}:{i}> <urn:{p}> \"POINT({i} 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> <urn:g:{g}> .\n"));
+            }
+        }
+    }
+    load(&store, &data, RdfFormat::NQuads);
+    let q = format!(
+        "{P} SELECT ?a ?b ?g ?h {{ GRAPH ?g {{ ?a <urn:a> ?w }} GRAPH ?h {{ ?b <urn:b> ?v }} FILTER(geof:sfIntersects(?w,?v)) }}"
+    );
+    let opts = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    let snap = store.snapshot();
+    let expected = query(snap.clone(), &q, &opts).unwrap();
+    assert_eq!(expected.len(), 173 * 4);
+    let expected = bag(expected
+        .rows()
+        .unwrap()
+        .iter()
+        .map(|r| r.values().to_vec())
+        .collect());
+    for n in [1, 4096] {
+        let (got, plan, _) = drain_strict(&snap, &q, &opts, n);
+        assert_eq!(got, expected);
+        assert!(plan_contains(&plan, "SpatialJoin"));
+        assert_eq!(find_counter(&plan, "SpatialJoin", "pairs"), Some(173 * 4));
+    }
+}

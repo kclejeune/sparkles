@@ -4807,7 +4807,9 @@ impl Operator {
                         node.operator()
                     )
                 } else if spatial_join {
-                    if spatial::join_full_input(&node) {
+                    if matches!(&node.kind, Kind::SpatialKnnJoin(_)) {
+                        "SpatialKnn packs its right input once and ranks neighbours for one left row at a time".to_string()
+                    } else if spatial::join_full_input(&node, &children) {
                         format!(
                             "{} builds a spatial index over its smaller input under the memory budget and streams its probe input",
                             node.operator()
@@ -5322,7 +5324,7 @@ impl Operator {
                     | State::VectorOrder(_)
                     | State::Text(_)
             )
-            || matches!(&self.state, State::SpatialJoin(_) if self.children.len() == 2)
+            || matches!(&self.state, State::SpatialJoin(join) if join.full_input(&self.children))
             || matches!(&self.state, State::PathSearch(_) if !self.children.is_empty())
             || matches!(&self.state, State::Service(service) if service.full_input_before_output())
     }

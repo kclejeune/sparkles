@@ -1711,3 +1711,86 @@ ex:b a ex:B ; geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(1001
     assert_eq!(sorted_rows(&fast), sorted_rows(&slow));
     assert_eq!(sorted_rows(&fast), vec!["a b 1.001000"]);
 }
+
+#[test]
+fn nearest_join_pulls_one_wide_left_row_and_resumes_its_ties() {
+    let _serial = heap::serial();
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::from(
+        "@prefix ex: <http://example.org/> . @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+    );
+    for i in 0..4096 {
+        data.push_str(&format!(
+            "ex:l{i} ex:origin \"POINT(0 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    for i in 0..96 {
+        let x = match i {
+            0 => 360,
+            1 => -1,
+            _ => 1,
+        };
+        data.push_str(&format!(
+            "ex:r{i} ex:target \"POINT({x} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load_trig(&s, &data);
+    let snap = s.snapshot();
+    let params = (0..24)
+        .map(|i| format!("?v{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let values = "1 ".repeat(24);
+    let full = format!(
+        "{P} SELECT * {{ ?l ex:origin ?a . VALUES ({params}) {{ ({values}) }}
+        LATERAL {{ SELECT ?a ?r ?d {{ ?r ex:target ?b . BIND(geof:metricDistance(?a,?b) AS ?d)
+        FILTER(BOUND(?d)) }} ORDER BY ?d ?r LIMIT 8 }} }}"
+    );
+    let ((seen, probes, live), peak) = heap::peak(|| {
+        let mut cursor = select_cursor(
+            snap.clone(),
+            &full,
+            &opts(true),
+            &CursorOptions {
+                batch_rows: 1,
+                fallback: sparkles_core::sparql::FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let meter = cursor.memory_meter();
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let batch = cursor.next_batch().unwrap().unwrap();
+            assert_eq!(batch.len(), 1);
+            seen.push(batch.row(0).unwrap().values().to_vec());
+        }
+        fn probes(plan: &sparkles_core::sparql::CursorPlan) -> Option<u64> {
+            plan.operator
+                .counters
+                .as_ref()
+                .and_then(|c| c.get("leftRows")?.as_u64())
+                .or_else(|| plan.children.iter().find_map(probes))
+        }
+        (seen, probes(cursor.plan()), meter.live_bytes())
+    });
+    eprintln!(
+        "wide nearest join left=4096 winners={} probes={probes:?} heap_peak={peak} live={live}",
+        seen.len()
+    );
+    assert_eq!(probes, Some(1));
+    assert!(
+        peak < 4 << 20,
+        "unexpectedly retained wide probe input: {peak}"
+    );
+    assert!(
+        seen[0]
+            .iter()
+            .flatten()
+            .any(|v| v.to_string().ends_with("/r0>"))
+    );
+    assert_eq!(
+        seen.iter().collect::<std::collections::HashSet<_>>().len(),
+        8
+    );
+}

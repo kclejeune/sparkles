@@ -26,7 +26,9 @@ pub(super) fn leaf_eligible(node: &Node) -> bool {
 
 /// Whether `node` runs as a native spatial join cursor (0, 1, or 2 plan inputs).
 pub(super) fn join_eligible(node: &Node) -> bool {
-    cfg!(feature = "geo") && matches!(&node.kind, Kind::SpatialJoin(_))
+    cfg!(feature = "geo")
+        && (matches!(&node.kind, Kind::SpatialJoin(_))
+            || matches!(&node.kind, Kind::SpatialKnnJoin(_)) && node.children.len() == 2)
 }
 
 /// Whether `node` runs as a native k-nearest-neighbour cursor (`SpatialKnn`).
@@ -34,11 +36,14 @@ pub(super) fn knn_eligible(node: &Node) -> bool {
     cfg!(feature = "geo") && matches!(&node.kind, Kind::SpatialKnn(_)) && node.children.len() == 1
 }
 
-/// Whether a `SpatialJoin` needs to read a full build input before emitting its first
-/// row (two plan children, or an unindexed index side — conservatively reported for
-/// two plan children).
-pub(super) fn join_full_input(node: &Node) -> bool {
-    matches!(&node.kind, Kind::SpatialJoin(_)) && node.children.len() == 2
+/// A pair of subplans without a replayable scan needs a full build input.
+pub(super) fn join_full_input(node: &Node, children: &[Operator]) -> bool {
+    matches!(&node.kind, Kind::SpatialKnnJoin(_))
+        || children.len() == 2 && !children.iter().any(replayable)
+}
+
+fn replayable(child: &Operator) -> bool {
+    matches!(&child.state, super::State::Scan(scan) if scan.filter.is_empty())
 }
 
 // ------------------------------------------------------------ SpatialLeaf --
@@ -159,16 +164,24 @@ pub(super) struct SpatialJoin {
     opened: bool,
     #[cfg(feature = "geo")]
     engine: Option<crate::geo::cursor::SpatialJoinEngine>,
+    #[cfg(feature = "geo")]
+    nearest: Option<Box<NearestJoin>>,
     pub(super) counters: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl SpatialJoin {
+    pub(super) fn full_input(&self, children: &[Operator]) -> bool {
+        join_full_input(&self.node, children)
+    }
+
     pub(super) fn new(node: Node) -> Self {
         Self {
             node,
             opened: false,
             #[cfg(feature = "geo")]
             engine: None,
+            #[cfg(feature = "geo")]
+            nearest: None,
             counters: None,
         }
     }
@@ -178,13 +191,14 @@ impl SpatialJoin {
         #[cfg(feature = "geo")]
         {
             self.engine = None;
+            self.nearest = None;
         }
     }
 
     pub(super) fn done(&self) -> bool {
         #[cfg(feature = "geo")]
         {
-            self.opened && self.engine.is_none()
+            self.opened && self.engine.is_none() && self.nearest.is_none()
         }
         #[cfg(not(feature = "geo"))]
         {
@@ -217,72 +231,167 @@ impl SpatialJoin {
         vars: &[VarId],
         cap: usize,
     ) -> Result<Option<Buffer>> {
+        if let Kind::SpatialKnnJoin(spec) = &self.node.kind {
+            if !self.opened {
+                self.opened = true;
+                if spec.limit == 0 {
+                    return Ok(None);
+                }
+                let Some(left) = children[0].next(ctx, options, 1)? else {
+                    return Ok(None);
+                };
+                let right = super::collect_operator(ctx, &mut children[1], options)?;
+                let Some(col) = right.table.col_of(spec.right_geom_var) else {
+                    return Ok(None);
+                };
+                if right.table.is_empty() {
+                    return Ok(None);
+                }
+                let build = crate::geo::knn::KnnBuild::new(ctx, spec, &right.table, col)?;
+                self.nearest = Some(Box::new(NearestJoin {
+                    build,
+                    right,
+                    left: Some(left),
+                    winners: None,
+                    at: 0,
+                    counts: [0; 5],
+                }));
+            }
+            let Some(join) = &mut self.nearest else {
+                return Ok(None);
+            };
+            let batch = join.next(ctx, &mut children[0], options, spec, vars, cap)?;
+            self.counters = Some(join.counters(ctx));
+            if batch.is_none() {
+                self.nearest = None;
+            }
+            return Ok(batch);
+        }
         let Kind::SpatialJoin(spec) = &self.node.kind else {
             unreachable!("a spatial join node")
         };
-        if !self.opened {
-            self.opened = true;
-            let engine = match children.len() {
-                0 => crate::geo::cursor::SpatialJoinEngine::open_no_children(
-                    ctx,
-                    spec,
-                    &self.node.vars,
-                )?,
-                1 => crate::geo::cursor::SpatialJoinEngine::open_one_child(
-                    ctx,
-                    spec,
-                    &self.node.vars,
-                    &children[0].vars,
-                )?,
-                2 => {
-                    let build_is_left = self.node.children[0].est <= self.node.children[1].est;
-                    let left_vars = children[0].vars.clone();
-                    let right_vars = children[1].vars.clone();
-                    let engine = crate::geo::cursor::SpatialJoinEngine::open_two_children(
+        // A plain predicate scan is repeatable on the cursor's pinned snapshot.
+        // Pack at most one block of its partner, then revisit the scan. Never
+        // re-evaluate an arbitrary expression or subquery for another block.
+        const BLOCK: usize = 128;
+        let probe = if children.len() == 2 {
+            let preferred = usize::from(self.node.children[0].est <= self.node.children[1].est);
+            [preferred, 1 - preferred]
+                .into_iter()
+                .find(|&i| replayable(&children[i]))
+        } else {
+            None
+        };
+        loop {
+            ctx.check()?;
+            if !self.opened {
+                self.opened = true;
+                let engine = match children.len() {
+                    0 => crate::geo::cursor::SpatialJoinEngine::open_no_children(
                         ctx,
                         spec,
                         &self.node.vars,
-                        &left_vars,
-                        &right_vars,
-                        build_is_left,
-                        &mut |child_idx, sink| {
-                            while let Some(batch) =
-                                children[child_idx].next(ctx, options, options.batch_rows)?
-                            {
-                                sink(&batch.table)?;
+                    )?,
+                    1 => crate::geo::cursor::SpatialJoinEngine::open_one_child(
+                        ctx,
+                        spec,
+                        &self.node.vars,
+                        &children[0].vars,
+                    )?,
+                    2 => {
+                        let build_is_left = probe.map_or_else(
+                            || self.node.children[0].est <= self.node.children[1].est,
+                            |i| i == 1,
+                        );
+                        let left_vars = children[0].vars.clone();
+                        let right_vars = children[1].vars.clone();
+                        let engine = crate::geo::cursor::SpatialJoinEngine::open_two_children(
+                            ctx,
+                            spec,
+                            &self.node.vars,
+                            &left_vars,
+                            &right_vars,
+                            build_is_left,
+                            &mut |child_idx, sink| {
+                                let mut remaining =
+                                    if probe.is_some() { BLOCK } else { usize::MAX };
+                                while remaining != 0 {
+                                    let Some(batch) = children[child_idx].next(
+                                        ctx,
+                                        options,
+                                        remaining.min(options.batch_rows),
+                                    )?
+                                    else {
+                                        break;
+                                    };
+                                    remaining -= batch.table.len();
+                                    sink(&batch.table)?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        let mut engine = engine;
+                        if let Some(i) = probe {
+                            if let Some(previous) = self.engine.take() {
+                                engine.continue_blocks(previous);
                             }
-                            Ok(())
-                        },
-                    )?;
-                    if let Some(probe_idx) = engine.empty_build_probe_child() {
-                        children[probe_idx].mark_skipped("build side has no geometries");
+                            if engine.empty_build_probe_child().is_none() && children[i].done {
+                                let child = &mut children[i];
+                                let super::State::Scan(scan) = &mut child.state else {
+                                    unreachable!()
+                                };
+                                scan.at = 0;
+                                scan.last = None;
+                                scan.position = None;
+                                scan.base_checked = false;
+                                scan.base = None;
+                                child.done = false;
+                                child.released = false;
+                                child.rows = 0;
+                                // Replays are internal probes of an already counted input.
+                                child.uncounted = true;
+                                #[cfg(debug_assertions)]
+                                {
+                                    child.last = None;
+                                }
+                            }
+                        } else if let Some(probe_idx) = engine.empty_build_probe_child() {
+                            children[probe_idx].mark_skipped("build side has no geometries");
+                        }
+                        engine
                     }
-                    engine
-                }
-                _ => unreachable!("spatial join has at most two children"),
+                    _ => unreachable!("spatial join has at most two children"),
+                };
+                self.counters = Some(engine.counters());
+                self.engine = Some(engine);
+            }
+            let Some(engine) = &mut self.engine else {
+                return Ok(None);
             };
+            let want = cap.max(1);
+            let mut b = Buffer::new(ctx, &self.node.vars, want.min(64))?;
+            let ended = engine.next(ctx, &mut b.table, want, &mut |child_idx| {
+                Ok(children[child_idx]
+                    .next(ctx, options, options.batch_rows.min(BLOCK))?
+                    .map(|buf| buf.table))
+            })?;
             self.counters = Some(engine.counters());
-            self.engine = Some(engine);
+            if ended {
+                if probe.is_some_and(|i| !children[1 - i].done) {
+                    self.opened = false;
+                    if b.table.is_empty() {
+                        continue;
+                    }
+                } else {
+                    self.engine = None;
+                }
+            }
+            b.reconcile()?;
+            if b.table.vars != vars {
+                b.project(vars)?;
+            }
+            return Ok((b.table.len > 0).then_some(b));
         }
-        let Some(engine) = &mut self.engine else {
-            return Ok(None);
-        };
-        let want = cap.max(1);
-        let mut b = Buffer::new(ctx, &self.node.vars, want.min(64))?;
-        let ended = engine.next(ctx, &mut b.table, want, &mut |child_idx| {
-            Ok(children[child_idx]
-                .next(ctx, options, options.batch_rows)?
-                .map(|buf| buf.table))
-        })?;
-        self.counters = Some(engine.counters());
-        if ended {
-            self.engine = None;
-        }
-        b.reconcile()?;
-        if b.table.vars != vars {
-            b.project(vars)?;
-        }
-        Ok((b.table.len > 0).then_some(b))
     }
 
     #[cfg(not(feature = "geo"))]
@@ -295,6 +404,120 @@ impl SpatialJoin {
         _: usize,
     ) -> Result<Option<Buffer>> {
         unreachable!("spatial join requires geo feature")
+    }
+}
+
+/// A left row and its winning right row indices survive across output batches.
+/// No subsequent left row is pulled until the consumer asks for it.
+#[cfg(feature = "geo")]
+struct NearestJoin {
+    build: crate::geo::knn::KnnBuild,
+    right: Buffer,
+    left: Option<Buffer>,
+    winners: Option<crate::geo::knn::Winners>,
+    at: usize,
+    counts: [u64; 5],
+}
+
+#[cfg(feature = "geo")]
+impl NearestJoin {
+    fn counters(&self, ctx: &Ctx) -> crate::geo::exec::Counters {
+        let mut c = crate::geo::exec::Counters::new();
+        for (key, n) in [
+            "candidates",
+            "refined",
+            "treeNodesVisited",
+            "leftRows",
+            "matched",
+        ]
+        .into_iter()
+        .zip(self.counts)
+        {
+            c.insert(key.into(), n.into());
+        }
+        c.insert(
+            "index".into(),
+            crate::geo::exec::state(ctx).to_string().into(),
+        );
+        c.insert("rightItems".into(), self.build.items().into());
+        c.insert("fallback".into(), false.into());
+        c
+    }
+
+    fn next(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        child: &mut Operator,
+        options: &CursorOptions,
+        spec: &crate::sparql::geojoin::SpatialKnnJoinSpec,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<Option<Buffer>> {
+        loop {
+            ctx.check()?;
+            if self.left.is_none() {
+                self.left = child.next(ctx, options, 1)?;
+            }
+            let Some(left) = &self.left else {
+                return Ok(None);
+            };
+            debug_assert_eq!(left.table.len(), 1);
+            if self.winners.is_none() {
+                let Some(col) = left.table.col_of(spec.left_geom_var) else {
+                    return Ok(None);
+                };
+                let (winners, counts) =
+                    self.build
+                        .winners(ctx, spec, &self.right.table, left.table.get(0, col))?;
+                for (total, n) in self.counts.iter_mut().zip(counts) {
+                    *total = total.saturating_add(n);
+                }
+                self.counts[3] += 1;
+                self.winners = Some(winners);
+                self.at = 0;
+            }
+            let winners = &self.winners.as_ref().unwrap().rows;
+            let n = cap.min(winners.len() - self.at);
+            if n == 0 {
+                self.left = None;
+                self.winners = None;
+                continue;
+            }
+            let mut out = Buffer::new(ctx, vars, n)?;
+            for (i, &(dist, ri)) in winners[self.at..self.at + n].iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    ctx.check()?;
+                }
+                for (&v, dst) in vars.iter().zip(&mut out.table.cols) {
+                    use crate::id::Id;
+                    let id = if let Some(col) = left.table.col_of(v) {
+                        left.table.get(0, col)
+                    } else if spec.right_project.as_ref().is_some_and(|p| !p.contains(&v)) {
+                        Id::UNDEF
+                    } else if Some(v) == spec.bind_dist_var {
+                        dist.map(|d| {
+                            ctx.intern_value(&crate::sparql::value::Value::Double(d.into()))
+                        })
+                        .unwrap_or(Id::UNDEF)
+                    } else {
+                        self.right
+                            .table
+                            .col_of(v)
+                            .map_or(Id::UNDEF, |c| self.right.table.get(ri, c))
+                    };
+                    dst.push(id);
+                }
+                out.table.len += 1;
+            }
+            self.at += n;
+            self.counts[4] += n as u64;
+            if self.at == winners.len() {
+                self.left = None;
+                self.winners = None;
+            }
+            out.reconcile()?;
+            return Ok(Some(out));
+        }
     }
 }
 
