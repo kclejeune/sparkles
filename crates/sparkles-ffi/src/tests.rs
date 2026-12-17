@@ -1874,6 +1874,65 @@ mod boundaries {
     }
 
     #[test]
+    fn empty_streamed_select_charges_and_refuses_delivery_credit_in_both_bridges() {
+        let ds = dataset();
+        let wide_var = format!("v_{}", "x".repeat(48 << 10));
+        let sparql = format!("SELECT ?{wide_var} WHERE {{ ?s ?p ?o }} LIMIT 0");
+
+        // Credit path (cursor): empty streamed cursor retains and returns delivery credit.
+        let q = ds.prepare_query(sparql.clone(), qopts()).unwrap();
+        let c = q.open_cursor(8, 1 << 20, true).unwrap();
+        let meter = c.memory_meter();
+        let delivery = FfiDelivery::new();
+        let batch = delivery.cursor_batch(c.clone(), 8).unwrap();
+        assert!(batch.done);
+        let payload = batch.batch.capacity() as u64;
+        let wire = batch.batch.len() as u64 + 5;
+        let charged = meter.live_bytes();
+        assert!(charged >= payload + 3 * wire);
+        drop(batch);
+        drop(delivery);
+        assert_eq!(meter.live_bytes() + payload + 3 * wire, charged);
+
+        // Credit & refusal path (JNI): empty streamed execute_with_timed carries credit and
+        // charges variable_bytes, refusing when the remaining query budget is exhausted.
+        let mut tight = qopts();
+        tight.max_memory_bytes = Some(160 << 10);
+        let q_jni = ds.prepare_query(sparql.clone(), tight).unwrap();
+        let mut timed = q_jni.execute_with_timed(8, true).unwrap();
+        assert!(timed.execution.done);
+        let before = timed
+            .credit
+            .as_ref()
+            .expect("empty streamed SELECT must hold credit")
+            .bytes();
+        let var_bytes = timed.execution.variable_bytes();
+        timed.cover_copy(var_bytes).unwrap();
+        assert_eq!(
+            timed.credit.as_ref().unwrap().bytes(),
+            before + var_bytes as u64
+        );
+        let err = timed.cover_copy(160 << 10).unwrap_err();
+        assert_eq!(FfiError::from(err).kind(), ErrorKind::BudgetExceeded);
+
+        // Refusal path (UniFFI): many short projected variables make 3 * wire_bytes exceed
+        // the parse peak, so execute_with_timed succeeds while FfiDelivery::execute_timed refuses.
+        let many_vars = (0..4000)
+            .map(|i| format!("?v{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many_sparql = format!("SELECT {many_vars} WHERE {{ ?s ?p ?o }} LIMIT 0");
+        let mut opts_uniffi = qopts();
+        opts_uniffi.max_memory_bytes = Some(90 << 10);
+        let q_uniffi = ds.prepare_query(many_sparql, opts_uniffi).unwrap();
+        let err = FfiDelivery::new()
+            .execute_timed(q_uniffi.clone(), 8, true)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BudgetExceeded);
+        assert!(!q_uniffi.streams());
+    }
+
+    #[test]
     fn uniffi_delivery_returns_credit_after_lowering_or_disposal() {
         use uniffi::Lower;
         let ds = oversized_select_dataset();

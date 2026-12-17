@@ -135,6 +135,7 @@ impl FfiSelectCursor {
                 None => &mut fresh,
             };
             let mut writer = SelectWriter::new(table, self.variables.len() as u16);
+            writer.admit(state.cursor.output_budget())?;
             while !writer.full(limit as u32) {
                 if self.closed.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed) {
                     return Err(sparkles::Error::Cancelled);
@@ -145,7 +146,6 @@ impl FfiSelectCursor {
                     state.batch = state.cursor.next_batch()?;
                 }
                 let Some(batch) = &state.batch else { break };
-                writer.admit(batch.output_budget())?;
                 writer.row(
                     |column| batch.key(state.row, column),
                     |column, _| batch.term(state.row, column),

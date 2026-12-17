@@ -2591,6 +2591,11 @@ impl QueryCursor {
         self.depth
     }
 
+    /// Receiving admission for explicit independent copies into this query.
+    pub fn output_budget(&self) -> super::output::OutputBudget {
+        super::output::OutputBudget::new(self.ctx.clone())
+    }
+
     /// A reader of the bytes the query has admitted to its memory budget, for tests
     /// that compare them with an allocator's count. It is no part of the API.
     #[doc(hidden)]
