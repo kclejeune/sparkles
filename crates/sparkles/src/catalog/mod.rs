@@ -1098,7 +1098,7 @@ impl Catalog {
                 };
                 let store = Store::open_with_index_settings(
                     &root,
-                    opts.store.clone(),
+                    opts.opening_store(),
                     self.index_settings_source(name),
                 )?;
                 Dataset::try_from_store_with(store, opts)
@@ -1135,7 +1135,7 @@ impl Catalog {
         if let Some(caches) = &self.inner.caches {
             opts.store.shared = Some(caches.scope());
         }
-        let store = Store::open_existing(root, opts.store.clone(), expected)?;
+        let store = Store::open_existing(root, opts.opening_store(), expected)?;
         self.apply_index_settings_source(name, &store);
         Dataset::try_from_store_with(store, opts)
     }

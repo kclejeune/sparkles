@@ -1751,6 +1751,15 @@ async fn timeline_refuses_an_unaffordable_page_before_returning_any_buckets() {
 }
 
 #[tokio::test]
+async fn timeline_charges_history_ranges_even_for_an_empty_page() {
+    let s = server(|state| state.query_memory_bytes = Some(1)).await;
+    s.state.attach("empty", DbType::Mem, None).unwrap();
+    let r = get(&s.app, "/$/commits/empty/timeline?from=50").await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert!(r.json().get("readable").is_none());
+}
+
+#[tokio::test]
 async fn timeline_pages_preserve_buckets_across_a_page_boundary() {
     let s = server(|_| {}).await;
     s.state.attach("m", DbType::Mem, None).unwrap();

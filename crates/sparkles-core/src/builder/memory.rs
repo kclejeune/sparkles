@@ -88,6 +88,24 @@ impl BuildPlan {
 
 /// Physical memory limited by the tightest visible v1 or v2 ancestor.
 pub fn capacity() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    let physical = {
+        let mut bytes = 0u64;
+        let mut len = size_of::<u64>();
+        // SAFETY: the name is NUL-terminated, the output points to a writable
+        // u64 of the supplied size, and the null input requests a read only.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut bytes).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len == size_of::<u64>() && bytes > 0).then_some(bytes)
+    };
+    #[cfg(not(target_os = "macos"))]
     let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
         s.lines()
             .find_map(|line| line.strip_prefix("MemTotal:"))?
@@ -105,6 +123,12 @@ pub fn capacity() -> Option<u64> {
         )
     });
     physical.into_iter().chain(limit).min()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_reports_physical_capacity() {
+    assert!(capacity().is_some_and(|bytes| bytes > 0));
 }
 
 fn mount_path(bytes: &[u8]) -> PathBuf {

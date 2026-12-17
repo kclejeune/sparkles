@@ -821,11 +821,13 @@ reports capacity, the server assumes 512 MiB. Explicit cache sizes take priority
 and can exceed the automatic allowance. The remaining caches shrink in proportion
 to their profile sizes, rounded down to whole MiB. A cache can shrink to zero.
 
-The server shares the sum of the cache allowances across retained data, including
-vector and spatial indexes. An index that overlaps its predecessor during a
-rebuild needs room for both. A cache can skip an insertion under pressure. A
-spatial index that cannot fit falls back to scans. The individual cache and
-index ceilings still apply.
+The server adds the configured vector and spatial generation budgets to the
+cache allowances to size the shared retained pool. All datasets draw from that
+pool. An index that overlaps its predecessor during a rebuild needs room for
+both. The configured index budgets can exceed available physical memory, so
+small deployments should set `--vector-memory-mb` and `--geo-mb` accordingly.
+A cache can skip an insertion under pressure. A spatial index that cannot fit
+falls back to scans. The individual cache and index ceilings still apply.
 
 `--prewarm` lets a restarted server start with the blocks and pages that the last run
 used. A server started with it writes `prewarm.json` into each persistent dataset's

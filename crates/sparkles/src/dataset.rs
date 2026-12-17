@@ -143,6 +143,28 @@ pub struct DatasetOptions {
     pub views: crate::incr::RuntimeOptions,
 }
 
+impl DatasetOptions {
+    /// Reopening can publish a mapped index or start a build before the
+    /// Dataset exists. Give even a standalone store a bound cache scope first.
+    pub(crate) fn opening_store(&self) -> StoreOptions {
+        use crate::store::caches::{CacheSizes, SharedCaches};
+        let mut store = self.store.clone();
+        if let Some(pool) = &self.pool {
+            let scope = store.shared.get_or_insert_with(|| {
+                SharedCaches::new(CacheSizes {
+                    blocks: store.cache_bytes,
+                    results: store.result_cache_bytes,
+                    service: store.service_cache_bytes,
+                    history: store.history_cache_bytes,
+                })
+                .scope()
+            });
+            scope.caches.bind_pool(pool);
+        }
+        store
+    }
+}
+
 impl Default for DatasetOptions {
     fn default() -> DatasetOptions {
         DatasetOptions {
@@ -640,7 +662,7 @@ impl Dataset {
     /// [`open`](Self::open) with options: a [`DatasetOptions`], or a `StoreOptions`.
     pub fn open_with(path: impl AsRef<Path>, opts: impl Into<DatasetOptions>) -> Result<Dataset> {
         let opts = opts.into();
-        let store = Store::open(path.as_ref(), opts.store.clone())?;
+        let store = Store::open(path.as_ref(), opts.opening_store())?;
         Dataset::try_from_store_with(store, opts)
     }
 
@@ -653,7 +675,7 @@ impl Dataset {
         opts: impl Into<DatasetOptions>,
     ) -> Result<Dataset> {
         let opts = opts.into();
-        let store = Store::open_existing(path.as_ref(), opts.store.clone(), None)?;
+        let store = Store::open_existing(path.as_ref(), opts.opening_store(), None)?;
         Dataset::try_from_store_with(store, opts)
     }
 
@@ -3830,5 +3852,47 @@ mod graph_output_ownership_tests {
         assert!(graph.get(2).is_none());
         assert!(dataset.construct("ASK {}").is_err());
         assert!(dataset.construct_quads("ASK {}").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "geo"))]
+#[test]
+fn retained_pool_precedes_persisted_index_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.load_str(r#"<urn:s> <urn:emb> "[1,2]"^^<urn:x-sparkles:vector> .
+<urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(0 0)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> ."#, crate::io::RdfFormat::NTriples).unwrap();
+        ds.store().compact().unwrap();
+        ds.store()
+            .create_vector_index("test", crate::vector::VectorIndexConfig::new("urn:emb", 2))
+            .unwrap();
+        assert_eq!(ds.store().wait_vector_index("test").unwrap().state, "ready");
+        assert_eq!(
+            ds.store()
+                .enable_geo(crate::geo::GeoConfig::default())
+                .unwrap()
+                .state,
+            "ready"
+        );
+    }
+    for existing in [true, false] {
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(64 << 20, 0).unwrap();
+        let opts = DatasetOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        let ds = if existing {
+            Dataset::open_existing_with(dir.path(), opts)
+        } else {
+            Dataset::open_with(dir.path(), opts)
+        }
+        .unwrap();
+        assert_eq!(ds.store().wait_geo().unwrap().state, "over-budget");
+        assert_eq!(
+            ds.store().wait_vector_index("test").unwrap().state,
+            "over-budget"
+        );
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 }

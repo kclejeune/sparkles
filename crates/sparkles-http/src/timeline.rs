@@ -144,7 +144,8 @@ pub(super) async fn timeline(
     let page = PAGE.min(wanted);
     // Bucket records include a small tree of counts and their JSON representation.
     charge.charge(page * size_of::<CommitInfo>() as u64 + wanted.min(buckets) * 4096)?;
-    let (width, first, last, count, out, _charge) = blocking({
+    let cancel_history = cancel.clone();
+    let (width, first, last, count, out, mut charge) = blocking({
         let ds = ds.clone();
         move || {
             let main = ds.main().unwrap_or_else(|| ds.clone());
@@ -226,9 +227,32 @@ pub(super) async fn timeline(
         }
     })
     .await?;
-    let status = ds.dataset.history().status();
-    let oldest = status.oldest_reconstructable();
-    let readable = history::ranges(&status.reconstructable);
+    // History can have many more generations and pins than the requested
+    // page. Bound the range merge independently of the number of buckets.
+    let (ranges, _charge) = blocking({
+        let ds = ds.clone();
+        move || {
+            let reserved = charge.reserve_replay(u64::MAX)?;
+            let room = reserved.unwrap_or(u64::MAX);
+            let prep = sparkles::access::Preparation::new(
+                sparkles::task::Control::with_cancel(cancel_history),
+                room,
+            )?;
+            let ranges = ds
+                .store
+                .published_history_ranges(&prep, room.saturating_sub(prep.used()))?;
+            prep.check()?;
+            drop(prep);
+            let bytes = (ranges.capacity() as u64)
+                .saturating_mul(16)
+                .saturating_add((ranges.len() as u64).saturating_mul(1024));
+            charge.settle_replay(reserved, bytes)?;
+            Ok((ranges, charge))
+        }
+    })
+    .await?;
+    let oldest = ranges.first().map(|r| r.0);
+    let readable = history::ranges(&ranges);
     Ok(Json(json!({
         "dataset": name,
         "datasetId": ds.store.owner_dataset_id(),

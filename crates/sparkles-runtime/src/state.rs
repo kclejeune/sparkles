@@ -800,8 +800,8 @@ pub struct AppStateBuilder {
     extensions: std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-// Host sizing already deducted these cache allowances from work. Reuse
-// that fixed branch for retained ownership across datasets and generations.
+// One retained allowance across the catalog covers cache tiers and one
+// generation of each configured index type. Pinned generations share it.
 fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::CatalogOptions> {
     let mut options: sparkles::CatalogOptions = store.clone().into();
     if let Some(work) = work {
@@ -810,17 +810,74 @@ fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::
             store.result_cache_bytes,
             store.service_cache_bytes,
             store.history_cache_bytes,
+            #[cfg(feature = "geo")]
+            store.geo_budget_bytes,
+            sparkles::vector::budget(),
             #[cfg(feature = "reasoning")]
             sparkles_reasoner::tables::capacity(),
         ]
         .into_iter()
         .try_fold(0u64, u64::checked_add)
-        .ok_or_else(|| anyhow::anyhow!("combined cache capacity overflows"))?;
+        .ok_or_else(|| anyhow::anyhow!("combined retained capacity overflows"))?;
         options.dataset.pool = Some(sparkles::sparql::pool::QueryPool::with_retained_capacity(
             work, retained,
         )?);
     }
     Ok(options)
+}
+
+#[cfg(all(test, feature = "geo"))]
+#[test]
+fn retained_warm_caches_leave_room_for_vector_search_and_spatial_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        cache_bytes: 1 << 20,
+        result_cache_bytes: 1 << 20,
+        history_cache_bytes: 1 << 20,
+        service_cache_bytes: 1 << 20,
+        geo_budget_bytes: 1 << 20,
+        result_cache_min_ms: 0.,
+        ..Default::default()
+    };
+    let state = AppState::with_memory(
+        dir.path(),
+        opts,
+        std::time::Duration::from_secs(30),
+        Some(128 << 20),
+    )
+    .unwrap();
+    let ds = state.attach("warm", DbType::Mem, None).unwrap();
+    ds.dataset.load_str(r#"<urn:s> <urn:emb> "[1,2]"^^<urn:x-sparkles:vector> .
+<urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(0 0)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> ."#, sparkles::io::RdfFormat::NTriples).unwrap();
+    ds.store.compact().unwrap();
+    for _ in 0..2 {
+        ds.dataset
+            .query("SELECT ?s ?p ?o WHERE { ?s ?p ?o }")
+            .unwrap();
+    }
+    let pool = state.catalog.pool().unwrap();
+    let cache_budget = 4u64 << 20;
+    #[cfg(feature = "reasoning")]
+    let cache_budget = cache_budget + sparkles_reasoner::tables::capacity();
+    let stats = pool.domain_stats();
+    assert_eq!(
+        stats.retained_capacity,
+        cache_budget + (1 << 20) + sparkles::vector::budget()
+    );
+    // Fill the rest deterministically, including cold cache tiers.
+    let _warm = pool
+        .retained_parent()
+        .reserve(cache_budget - stats.retained_reserved)
+        .unwrap();
+    ds.dataset.query(r#"SELECT ?s { ?s <urn:x-sparkles:vectorSearch> (<urn:emb> "[1,2]"^^<urn:x-sparkles:vector> 1) }"#).unwrap();
+    assert!(pool.domain_stats().retained_reserved > cache_budget);
+    assert_eq!(
+        ds.store
+            .enable_geo(sparkles::geo::GeoConfig::default())
+            .unwrap()
+            .state,
+        "ready"
+    );
 }
 
 impl AppStateBuilder {
