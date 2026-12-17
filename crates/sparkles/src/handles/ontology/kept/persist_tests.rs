@@ -3156,3 +3156,47 @@ fn reloaded_result_reports_entailments_unavailable_until_a_later_commit() {
         "available"
     );
 }
+
+#[test]
+fn edited_el_coverage_preserves_dirty_and_clean_classes_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let opts = QueryOptions::default();
+    let request = ClassifyRequest {
+        el_only: true,
+        ..terminology_request()
+    };
+    let id = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        let before = ds.ontology().classify(&req, &request, &opts).unwrap();
+        let dog = Class::new("http://ex.org/Dog");
+        assert!(!before.classification.incomplete.contains(&dog));
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{ :Dog rdfs:subClassOf :Heart }}"
+        ))
+        .unwrap();
+        let after = ds.ontology().classify(&req, &request, &opts).unwrap();
+        assert!(after.retained());
+        assert!(after.classification.incomplete.contains(&dog));
+        after.publication.id
+    };
+    let ds = Dataset::open(dir.path()).unwrap();
+    for (name, dirty) in [("Dog", true), ("Heart", true), ("Plant", false)] {
+        let kept = ds
+            .ontology()
+            .kept_classification(
+                &req,
+                &KeptQuery {
+                    assertions: false,
+                    el_only: true,
+                    about: Some(format!("http://ex.org/{name}")),
+                    ..Default::default()
+                },
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(kept.result.unwrap().result_id, id);
+        assert_eq!(kept.entity.unwrap().incomplete, Some(dirty), "{name}");
+    }
+}

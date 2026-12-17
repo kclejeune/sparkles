@@ -1154,117 +1154,80 @@ impl RetainedCoverage {
         }
 
         self.set_turns(classes, meter)?;
-        let mut incomplete: Vec<&'c Class> = Vec::new();
-        let mut added_ents: Vec<u32> = Vec::new();
-        let mut queue: Vec<u32> = Vec::new();
+        self.cover_classes(classes, cold_upper, budget, &work)
+    }
+
+    /// Finish both a rebuild and a patch in taxonomy order. The initial
+    /// bound includes the base passes and all shares retained by the patch.
+    /// The caller settles the meter on every exit, keeping only the cache
+    /// and the returned references after the two scratch vectors drop.
+    fn cover_classes<'c>(
+        &mut self,
+        classes: &[&'c Class],
+        mut cold_upper: usize,
+        budget: usize,
+        work: &Work<'_>,
+    ) -> Result<Option<CoverageRefs<'c>>, Stopped> {
+        let mult = self.cold_mult();
+        let mut incomplete = Vec::new();
+        let mut added_ents = Vec::new();
+        let mut queue = Vec::new();
         for (i, &c) in classes.iter().enumerate() {
-            if polled(i, stop) {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
+            if polled(i, work.stop) {
                 return Err(Stopped::Caller);
             }
             let Some(id) = self.id(c.as_str()) else {
                 continue;
             };
-            match self.status[id as usize] {
-                1 => continue,
-                2 => {
-                    if !meter.push(&mut incomplete, c) {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Memory);
-                    }
-                    continue;
+            let seed = id as usize;
+            if self.status[seed] == 0 {
+                let (dirty, edges) =
+                    self.extend_frozen_class(id, i as u32, work, &mut added_ents, &mut queue);
+                if let Some(h) = work.halted.get() {
+                    return match h {
+                        Halt::Stopped => Err(Stopped::Caller),
+                        Halt::Memory => Err(Stopped::Memory),
+                        Halt::Budget => Ok(None),
+                    };
                 }
-                _ => {}
-            }
-            let (dirty, popped_edges) =
-                self.extend_frozen_class(id, i as u32, &work, &mut added_ents, &mut queue);
-            if let Some(h) = work.halted.get()
-                && !dirty
-            {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
-                return match h {
-                    Halt::Stopped => Err(Stopped::Caller),
-                    Halt::Memory => Err(Stopped::Memory),
-                    Halt::Budget => Ok(None),
-                };
-            } else if dirty {
-                self.status[id as usize] = 2;
-                let share = mult.saturating_mul(popped_edges);
-                self.charge[id as usize] = self.charge[id as usize].saturating_add(share);
-                cold_upper = cold_upper.saturating_add(share);
-                if !meter.push(&mut incomplete, c) {
-                    meter.free(
-                        added_ents
-                            .capacity()
-                            .saturating_add(queue.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
-                    return Err(Stopped::Memory);
-                }
-            } else {
-                let mut newly_clean = 0usize;
-                for (ai, &e) in added_ents.iter().enumerate() {
-                    if polled(ai, stop) {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Caller);
+                let share = mult.saturating_mul(edges);
+                if dirty {
+                    self.status[seed] = 2;
+                    self.charge[seed] = self.charge[seed].saturating_add(share);
+                    cold_upper = cold_upper.saturating_add(share);
+                } else {
+                    let mut newly_clean = 0usize;
+                    for (ai, &e) in added_ents.iter().enumerate() {
+                        if polled(ai, work.stop) {
+                            return Err(Stopped::Caller);
+                        }
+                        let e = e as usize;
+                        if self.status[e] == 0 {
+                            self.status[e] = 1;
+                            self.charge[e] = self.charge[e].saturating_add(share);
+                            newly_clean += 1;
+                        }
                     }
-                    if self.status[e as usize] == 0 {
-                        self.status[e as usize] = 1;
-                        self.charge[e as usize] = self.charge[e as usize]
-                            .saturating_add(mult.saturating_mul(popped_edges));
+                    // Each newly clean entity holds the extension's bound.
+                    // The seed holds it when the extension found nothing new.
+                    if self.status[seed] == 0 || newly_clean == 0 {
+                        self.charge[seed] = self.charge[seed].saturating_add(share);
+                    }
+                    if self.status[seed] == 0 {
+                        self.status[seed] = 1;
                         newly_clean += 1;
                     }
+                    cold_upper =
+                        cold_upper.saturating_add(share.saturating_mul(newly_clean.max(1)));
                 }
-                // each entity found clean holds the bound of this extension, and the class
-                // holds it when the extension found nothing new
-                if self.status[id as usize] == 0 || newly_clean == 0 {
-                    self.charge[id as usize] =
-                        self.charge[id as usize].saturating_add(mult.saturating_mul(popped_edges));
+                if cold_upper > budget {
+                    return Ok(None);
                 }
-                if self.status[id as usize] == 0 {
-                    self.status[id as usize] = 1;
-                    newly_clean += 1;
-                }
-                let class_upper = mult.saturating_mul(popped_edges);
-                cold_upper =
-                    cold_upper.saturating_add(class_upper.saturating_mul(newly_clean.max(1)));
             }
-            if cold_upper > budget {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
-                return Ok(None);
+            if self.status[seed] == 2 && !work.meter.push(&mut incomplete, c) {
+                return Err(Stopped::Memory);
             }
         }
-        meter.free(
-            added_ents
-                .capacity()
-                .saturating_add(queue.capacity())
-                .saturating_mul(size_of::<u32>()),
-        );
         incomplete.sort_unstable();
         incomplete.dedup();
         self.full_work_used = cold_upper;
@@ -1724,130 +1687,7 @@ impl RetainedCoverage {
             meter,
         };
 
-        // Re-extract ONLY classes whose status is 0 (affected or newly introduced).
-        let mut inc_cold_upper = 0usize;
-        let mut incomplete: Vec<&'c Class> = Vec::new();
-        let mut added_ents: Vec<u32> = Vec::new();
-        let mut queue: Vec<u32> = Vec::new();
-        for (i, &c) in classes.iter().enumerate() {
-            if polled(i, stop) {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
-                return Err(Stopped::Caller);
-            }
-            let Some(id) = self.id(c.as_str()) else {
-                continue;
-            };
-            match self.status[id as usize] {
-                1 => continue,
-                2 => {
-                    if !meter.push(&mut incomplete, c) {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Memory);
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let (dirty, popped_edges) =
-                self.extend_frozen_class(id, i as u32, &work, &mut added_ents, &mut queue);
-            if let Some(h) = work.halted.get()
-                && !dirty
-            {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
-                return match h {
-                    Halt::Stopped => Err(Stopped::Caller),
-                    Halt::Memory => Err(Stopped::Memory),
-                    // Deterministic budget semantics require a fresh full pass.
-                    Halt::Budget => Ok(None),
-                };
-            }
-            if dirty {
-                self.status[id as usize] = 2;
-                let share = mult.saturating_mul(popped_edges);
-                self.charge[id as usize] = self.charge[id as usize].saturating_add(share);
-                inc_cold_upper = inc_cold_upper.saturating_add(share);
-                if !meter.push(&mut incomplete, c) {
-                    meter.free(
-                        added_ents
-                            .capacity()
-                            .saturating_add(queue.capacity())
-                            .saturating_mul(size_of::<u32>()),
-                    );
-                    return Err(Stopped::Memory);
-                }
-            } else {
-                let mut newly_clean = 0usize;
-                for (ai, &e) in added_ents.iter().enumerate() {
-                    if polled(ai, stop) {
-                        meter.free(
-                            added_ents
-                                .capacity()
-                                .saturating_add(queue.capacity())
-                                .saturating_mul(size_of::<u32>()),
-                        );
-                        return Err(Stopped::Caller);
-                    }
-                    if self.status[e as usize] == 0 {
-                        self.status[e as usize] = 1;
-                        self.charge[e as usize] = self.charge[e as usize]
-                            .saturating_add(mult.saturating_mul(popped_edges));
-                        newly_clean += 1;
-                    }
-                }
-                // each entity found clean holds the bound of this extension, and the class
-                // holds it when the extension found nothing new
-                if self.status[id as usize] == 0 || newly_clean == 0 {
-                    self.charge[id as usize] =
-                        self.charge[id as usize].saturating_add(mult.saturating_mul(popped_edges));
-                }
-                if self.status[id as usize] == 0 {
-                    self.status[id as usize] = 1;
-                    newly_clean += 1;
-                }
-                let class_upper = mult.saturating_mul(popped_edges);
-                inc_cold_upper =
-                    inc_cold_upper.saturating_add(class_upper.saturating_mul(newly_clean.max(1)));
-            }
-            if base_cold_used.saturating_add(inc_cold_upper) > budget {
-                meter.free(
-                    added_ents
-                        .capacity()
-                        .saturating_add(queue.capacity())
-                        .saturating_mul(size_of::<u32>()),
-                );
-                return Ok(None);
-            }
-        }
-        meter.free(
-            added_ents
-                .capacity()
-                .saturating_add(queue.capacity())
-                .saturating_mul(size_of::<u32>()),
-        );
-        incomplete.sort_unstable();
-        incomplete.dedup();
-        // Maintain the sound traversal-order-independent upper bound `cold_work <= full_work_used <= budget`.
-        self.full_work_used = base_cold_used.saturating_add(inc_cold_upper);
-        Ok(Some(CoverageRefs {
-            consistency_known: true,
-            incomplete,
-            over_budget: false,
-        }))
+        self.cover_classes(&classes, base_cold_used, budget, &work)
     }
 
     /// Computes all entities that can reach any seed in `seeds` along the forward

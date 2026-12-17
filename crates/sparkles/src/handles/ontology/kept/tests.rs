@@ -4226,3 +4226,36 @@ fn signature_wide_incomplete_list_is_owned_by_oneshot_and_evicted_publications()
 
 #[path = "assertions_tests.rs"]
 mod assertions_tests;
+
+#[test]
+fn unmapped_assertion_skips_modules_even_with_el_exclusions() {
+    let dataset = ds(
+        ":A a owl:Class . :B a owl:Class . :p a owl:ObjectProperty ; owl:inverseOf :q . :q a owl:ObjectProperty . :x a [] .",
+    );
+    for assertions in [false, true] {
+        let run = dataset
+            .ontology()
+            .classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions,
+                    el_only: true,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+        let result = &run.classification;
+        assert!(run.retained && !run.excluded.is_empty());
+        assert!(result.stats.unmapped > 0);
+        assert_eq!(result.stats.coverage_memory, 0);
+        assert!(!result.stats.coverage_stopped && !result.complete);
+        for name in ["A", "B"] {
+            assert!(
+                result
+                    .incomplete
+                    .contains(&sparkles_owl::Class::new(format!("http://ex.org/{name}")))
+            );
+        }
+    }
+}

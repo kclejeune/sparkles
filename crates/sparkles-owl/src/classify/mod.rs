@@ -6675,243 +6675,102 @@ impl Saturation {
             .max(COVERAGE_WORK_MIN);
         let stop = || poll(limits).is_err();
 
-        match (prev_cov, changes) {
-            (Some(mut cov), Some(c)) => {
-                // Unified ledger: `base_held` excludes `prev_cov_bytes`, while `meter`
-                // starts at `prev_cov_bytes` and owns both retained buffers and transient
-                // scratch throughout patching so `regrow` never subtracts against a fixed floor.
-                let base_held = admitted
-                    .classification
-                    .stats
-                    .memory
-                    .saturating_sub(prev_cov_bytes);
-                let work_base_held =
-                    base_held.saturating_sub(admitted.admission.shared_taxonomy_memory);
-                let paid = std::cell::Cell::new(admitted.admission.paid_memory);
-                let refused = std::cell::Cell::new(None);
-                let admit = |ledger_live: usize| {
-                    let used = work_base_held.saturating_add(ledger_live);
-                    let charge = limits
-                        .charge
-                        .as_deref()
-                        .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-                    let mut p = paid.get();
-                    if cover_memory(used, limits.max_memory, charge, &mut p) {
-                        paid.set(p);
-                        true
-                    } else {
-                        refused.set(Some(used));
-                        false
-                    }
-                };
-                let meter = crate::transform::Meter::new_with_live(
-                    Some(&admit as &dyn Fn(usize) -> bool),
-                    prev_cov_bytes,
-                );
-                let res = (|| {
-                    if stop() {
-                        return Err(crate::transform::Stopped::Caller);
-                    }
-                    let left = metered_refs(&meter, self.excluded.iter().map(|e| &e.axiom))?;
-                    let classes = by_depth(&admitted.classification.taxonomy, &meter)?;
-                    cov.patch_and_cover(
-                        c.added, c.removed, &left, true, classes, budget, &stop, &meter,
-                    )
-                })();
-                admitted.classification.stats.coverage = start.elapsed();
-                admitted.classification.stats.coverage_memory = meter.peak();
-                admitted.admission.paid_memory = paid.get();
-                admitted.classification.stats.peak_memory = admitted
-                    .classification
-                    .stats
-                    .peak_memory
-                    .max(base_held.saturating_add(meter.peak()));
-                match res {
-                    Ok(Some(refs)) => {
-                        #[cfg(test)]
-                        retained_norm::COVERAGE_PATCHES.with(|x| x.set(x.get() + 1));
-                        if can_keep_cov {
-                            let new_cov_bytes = cov.bytes();
-                            let updated_mem = base_held.saturating_add(new_cov_bytes);
-                            admitted.classification.stats.memory = updated_mem;
-                            admitted.classification.stats.peak_memory =
-                                admitted.classification.stats.peak_memory.max(updated_mem);
-                            self.retained_coverage = Some(cov);
-                        } else {
-                            drop(cov);
-                            admitted.classification.stats.memory = base_held;
-                        }
-                        let consistency_known = refs.consistency_known;
-                        let over_budget = refs.over_budget;
-                        if !refs.incomplete.is_empty() {
-                            let merged = admit_and_merge_incomplete(
-                                &mut admitted.classification.incomplete,
-                                &admitted.classification.taxonomy,
-                                &mut admitted.classification.stats,
-                                limits,
-                                Some(&mut admitted.admission),
-                                refs.incomplete,
-                            );
-                            match merged {
-                                Ok(()) => {}
-                                Err(Error::Memory { .. }) if self.retained_coverage.is_some() => {
-                                    // Shed optional retained coverage cache and retry fresh.
-                                    if let Some(shed) = self.retained_coverage.take() {
-                                        admitted.classification.stats.memory = admitted
-                                            .classification
-                                            .stats
-                                            .memory
-                                            .saturating_sub(shed.bytes());
-                                    }
-                                    admitted.cover(axioms, &self.excluded, None)?;
-                                    return Ok(());
-                                }
-                                Err(Error::Memory { .. }) if limits.partial => {
-                                    admitted.classification.stopped_pass_admitted(
-                                        limits,
-                                        Some(&mut admitted.admission),
-                                    )?;
-                                    return Ok(());
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        admitted.classification.complete = false;
-                        if !consistency_known {
-                            admitted.classification.consistency = Consistency::Unknown;
-                        }
-                        admitted.classification.stats.coverage_over = over_budget;
-                        Ok(())
-                    }
-                    Ok(None) | Err(crate::transform::Stopped::Memory) => {
-                        drop(cov);
-                        admitted.classification.stats.memory = base_held;
-                        admitted.cover(axioms, &self.excluded, None)?;
-                        Ok(())
-                    }
-                    Err(crate::transform::Stopped::Caller) => {
-                        drop(cov);
-                        admitted.classification.stats.memory = base_held;
-                        admitted
-                            .classification
-                            .stopped_pass_admitted(limits, Some(&mut admitted.admission))?;
-                        Ok(())
-                    }
-                }
+        // The meter owns the previous cache during a patch. On every exit the
+        // classification starts from the same base without that cache.
+        let stats = &mut admitted.classification.stats;
+        let base = stats.memory.saturating_sub(prev_cov_bytes);
+        stats.memory = base;
+        let work = base.saturating_sub(admitted.admission.shared_taxonomy_memory);
+        let paid = std::cell::Cell::new(admitted.admission.paid_memory);
+        let admit = |live: usize| {
+            let charge = limits
+                .charge
+                .as_deref()
+                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+            let mut p = paid.get();
+            let ok = cover_memory(work.saturating_add(live), limits.max_memory, charge, &mut p);
+            paid.set(p);
+            ok
+        };
+        let meter = crate::transform::Meter::new_with_live(Some(&admit), prev_cov_bytes);
+        let result = (|| {
+            if stop() {
+                return Err(crate::transform::Stopped::Caller);
             }
-            (prev, _) => {
-                drop(prev);
-                drop_prev(admitted);
-                let held = admitted.classification.stats.memory;
-                let work_held = held.saturating_sub(admitted.admission.shared_taxonomy_memory);
-                let paid = std::cell::Cell::new(admitted.admission.paid_memory);
-                let refused = std::cell::Cell::new(None);
-                let admit = |scratch: usize| {
-                    let used = work_held.saturating_add(scratch);
-                    let charge = limits
-                        .charge
-                        .as_deref()
-                        .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-                    let mut p = paid.get();
-                    if cover_memory(used, limits.max_memory, charge, &mut p) {
-                        paid.set(p);
-                        true
-                    } else {
-                        refused.set(Some(used));
-                        false
-                    }
-                };
-                let meter = crate::transform::Meter::new(Some(&admit as &dyn Fn(usize) -> bool));
-                let res = (|| {
-                    if stop() {
-                        return Err(crate::transform::Stopped::Caller);
-                    }
-                    let left = metered_refs(&meter, self.excluded.iter().map(|e| &e.axiom))?;
-                    let classes = by_depth(&admitted.classification.taxonomy, &meter)?;
-                    crate::transform::RetainedCoverage::build_and_cover(
-                        axioms, &left, true, classes, budget, &stop, &meter,
-                    )
-                })();
-                admitted.classification.stats.coverage = start.elapsed();
-                admitted.classification.stats.coverage_memory = meter.peak();
-                admitted.admission.paid_memory = paid.get();
-                admitted.classification.stats.peak_memory = admitted
+            let left = metered_refs(&meter, self.excluded.iter().map(|e| &e.axiom))?;
+            let classes = by_depth(&admitted.classification.taxonomy, &meter)?;
+            if let (Some(mut cov), Some(c)) = (prev_cov, changes) {
+                let refs = cov.patch_and_cover(
+                    c.added, c.removed, &left, true, classes, budget, &stop, &meter,
+                )?;
+                Ok(refs.map(|refs| (cov, refs)))
+            } else {
+                crate::transform::RetainedCoverage::build_and_cover(
+                    axioms, &left, true, classes, budget, &stop, &meter,
+                )
+            }
+        })();
+        stats.coverage = start.elapsed();
+        stats.coverage_memory = meter.peak();
+        stats.peak_memory = stats.peak_memory.max(base.saturating_add(meter.peak()));
+        admitted.admission.paid_memory = paid.get();
+        let (cov, refs) = match result {
+            Ok(Some(result)) => result,
+            Ok(None) | Err(crate::transform::Stopped::Memory) => {
+                // The cold pass needs no retained axiom table.
+                admitted.cover(axioms, &self.excluded, None)?;
+                return Ok(());
+            }
+            Err(crate::transform::Stopped::Caller) => {
+                return admitted
                     .classification
-                    .stats
-                    .peak_memory
-                    .max(held.saturating_add(meter.peak()));
-                match res {
-                    Ok(Some((cov, refs))) => {
-                        #[cfg(test)]
-                        retained_norm::COVERAGE_BUILDS.with(|x| x.set(x.get() + 1));
-                        let cov_bytes = cov.bytes();
-                        let with_cov = held.saturating_add(cov_bytes);
-                        admitted.classification.stats.memory = with_cov;
-                        admitted.classification.stats.peak_memory =
-                            admitted.classification.stats.peak_memory.max(with_cov);
-                        self.retained_coverage = Some(cov);
-                        let consistency_known = refs.consistency_known;
-                        let over_budget = refs.over_budget;
-                        if !refs.incomplete.is_empty() {
-                            let merged = admit_and_merge_incomplete(
-                                &mut admitted.classification.incomplete,
-                                &admitted.classification.taxonomy,
-                                &mut admitted.classification.stats,
-                                limits,
-                                Some(&mut admitted.admission),
-                                refs.incomplete,
-                            );
-                            match merged {
-                                Ok(()) => {}
-                                Err(Error::Memory { .. }) if self.retained_coverage.is_some() => {
-                                    if let Some(shed) = self.retained_coverage.take() {
-                                        admitted.classification.stats.memory = admitted
-                                            .classification
-                                            .stats
-                                            .memory
-                                            .saturating_sub(shed.bytes());
-                                    }
-                                    admitted.cover(axioms, &self.excluded, None)?;
-                                    return Ok(());
-                                }
-                                Err(Error::Memory { .. }) if limits.partial => {
-                                    admitted.classification.stopped_pass_admitted(
-                                        limits,
-                                        Some(&mut admitted.admission),
-                                    )?;
-                                    return Ok(());
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        admitted.classification.complete = false;
-                        if !consistency_known {
-                            admitted.classification.consistency = Consistency::Unknown;
-                        }
-                        admitted.classification.stats.coverage_over = over_budget;
-                        Ok(())
-                    }
-                    Ok(None) => {
-                        // Trivial pass or cold work bound unprovable: fall back cleanly to
-                        // deterministic cold `admitted.cover`.
-                        admitted.cover(axioms, &self.excluded, None)?;
-                        Ok(())
-                    }
-                    Err(crate::transform::Stopped::Caller) => {
-                        admitted
-                            .classification
-                            .stopped_pass_admitted(limits, Some(&mut admitted.admission))?;
-                        Ok(())
-                    }
-                    Err(crate::transform::Stopped::Memory) => {
-                        // Fall back cleanly to plain `admitted.cover`, which has lower
-                        // memory overhead (no retained `Arc<AxiomKind>` table).
-                        admitted.cover(axioms, &self.excluded, None)?;
-                        Ok(())
-                    }
+                    .stopped_pass_admitted(limits, Some(&mut admitted.admission));
+            }
+        };
+        #[cfg(test)]
+        if prev_cov_bytes > 0 {
+            retained_norm::COVERAGE_PATCHES.with(|x| x.set(x.get() + 1));
+        } else {
+            retained_norm::COVERAGE_BUILDS.with(|x| x.set(x.get() + 1));
+        }
+        if can_keep_cov {
+            stats.memory = base.saturating_add(cov.bytes());
+            stats.peak_memory = stats.peak_memory.max(stats.memory);
+            self.retained_coverage = Some(cov);
+        } else {
+            drop(cov);
+        }
+        if !refs.incomplete.is_empty() {
+            match admit_and_merge_incomplete(
+                &mut admitted.classification.incomplete,
+                &admitted.classification.taxonomy,
+                stats,
+                limits,
+                Some(&mut admitted.admission),
+                refs.incomplete,
+            ) {
+                Ok(()) => {}
+                Err(Error::Memory { .. }) if self.retained_coverage.is_some() => {
+                    self.retained_coverage = None;
+                    stats.memory = base;
+                    admitted.admission.rollback_extra(stats);
+                    admitted.cover(axioms, &self.excluded, None)?;
+                    return Ok(());
                 }
+                Err(Error::Memory { .. }) if limits.partial => {
+                    return admitted
+                        .classification
+                        .stopped_pass_admitted(limits, Some(&mut admitted.admission));
+                }
+                Err(e) => return Err(e),
             }
         }
+        admitted.classification.complete = false;
+        if !refs.consistency_known {
+            admitted.classification.consistency = Consistency::Unknown;
+        }
+        stats.coverage_over = refs.over_budget;
+        Ok(())
     }
 
     /// Saturates `axioms` as [`classify`](Saturation::classify) does, but builds no

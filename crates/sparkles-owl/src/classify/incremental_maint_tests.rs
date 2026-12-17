@@ -2901,3 +2901,77 @@ fn kept_runs_without_checker_data_leave_out_the_checker_check() {
     }
     assert!(total >= 1, "a kept run left out the checker's check");
 }
+
+#[test]
+fn coverage_build_and_patch_release_the_cache_on_stop_or_denial() {
+    let held = [
+        ax(AxiomKind::InverseObjectProperties(prop("p"), prop("q"))),
+        ax(AxiomKind::SubClassOf(
+            ce("Dirty"),
+            ClassExpression::some(prop("p"), ce("Top")),
+        )),
+        ax(AxiomKind::SubClassOf(ce("Clean"), ce("Top"))),
+    ];
+    let axioms: Vec<_> = held.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        threads: 1,
+        el_only: true,
+        ..Limits::default()
+    };
+    let cold = cold_coverage_classify(&held, &limits);
+    assert!(cold.incomplete.contains(&cls("Dirty")));
+    assert!(!cold.incomplete.contains(&cls("Clean")));
+
+    for patch in [false, true] {
+        for cancel in [false, true] {
+            let mut k = Classifier::of(&held);
+            let prev = patch.then(|| {
+                k.classify(&limits).unwrap();
+                k.sat.retained_coverage.take().unwrap()
+            });
+            let bytes = prev.as_ref().map_or(0, |cov| cov.bytes());
+            // Inject the failure at the coverage boundary, after saturation succeeds.
+            let mut run = k
+                .classify_admitted(&Limits {
+                    cover_later: true,
+                    ..limits.clone()
+                })
+                .unwrap();
+            let base = run.classification.stats.memory;
+            run.classification.stats.memory += bytes;
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let calls = attempts.clone();
+            let control = Limits {
+                cancelled: Some(Arc::new(move || cancel)),
+                charge: Some(Arc::new(move |_| {
+                    cancel || calls.fetch_add(1, Ordering::Relaxed) != 0
+                })),
+                ..limits.clone()
+            };
+            run.limits = control.clone();
+            run.admission.paid_memory = 0;
+            k.sat
+                .cover_incremental(
+                    &mut run,
+                    &axioms,
+                    Some(Changes::default()),
+                    prev,
+                    bytes,
+                    &control,
+                )
+                .unwrap();
+            assert!(k.sat.retained_coverage.is_none());
+            let result = run.classification();
+            assert_eq!(result.stats.memory, base + result.incomplete_bytes());
+            assert_eq!(result.stats.coverage_stopped, cancel);
+            if cancel {
+                assert!(result.has_all_taxonomy_classes());
+                assert!(!result.complete);
+                assert_eq!(result.consistency, Consistency::Unknown);
+            } else {
+                assert!(attempts.load(Ordering::Relaxed) > 1);
+                assert_exact_classification(result, &cold, "denied retention");
+            }
+        }
+    }
+}

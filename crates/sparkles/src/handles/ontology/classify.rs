@@ -3859,8 +3859,14 @@ fn run(
             ..limits.clone()
         };
         let mut out = k.classify_with_credit(axioms, changes, &limits, reused_credit as usize)?;
-        let witness = out.cover(axioms, k.excluded(), dropped)?;
-        out.leave_out_unmapped(unmapped())?;
+        // Scanning unread assertions may discover the first unmapped triple.
+        // Either that or a logical witness already opens every signature class.
+        let witness = out.cover(axioms, &[], dropped)?;
+        let missing = unmapped();
+        if missing.count == 0 && witness.is_none() && !out.classification().stats.coverage_stopped {
+            out.cover(axioms, k.excluded(), None)?;
+        }
+        out.leave_out_unmapped(missing)?;
         Ok((out.into_classification(), witness))
     })
 }
