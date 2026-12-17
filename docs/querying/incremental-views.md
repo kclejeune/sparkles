@@ -32,6 +32,14 @@ event id together. On disconnect the client discards the partial pages and resum
 from that id, or repeats the original request if no id has arrived. A row's `count`
 gives its multiplicity and defaults to one.
 
+The HTTP stream reads one page at a time from the same result version and checks
+access again before sending each page. Pages normally hold up to 10,000 rows or
+1 MiB. A single wider row can have a page of its own if it fits the remaining
+grants and the 8 MiB row ceiling. A diff that cannot fit atomically triggers a
+reset. If the replacement cannot fit, the stream ends with an error and the
+client reconnects from its last complete answer. The server counts each
+principal's open subscriptions across datasets, including paused streams.
+
 ## Maintained property paths and ordered windows
 
 Sparkles maintains recursive paths and top-k slices incrementally via stateful operators.

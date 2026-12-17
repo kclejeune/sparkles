@@ -737,7 +737,7 @@ impl Runtime {
             if !st.subs.iter().any(|s| {
                 s.shared
                     .upgrade()
-                    .is_some_and(|sh| sh.can_accept_rows(event_rows))
+                    .is_some_and(|sh| !sh.paged && sh.can_accept_rows(event_rows))
             }) {
                 for s in &mut st.subs {
                     if let Some(sh) = s.shared.upgrade() {

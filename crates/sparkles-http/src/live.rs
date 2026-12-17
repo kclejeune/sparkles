@@ -18,8 +18,10 @@
 //! policy changes.
 
 use super::*;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::StreamExt;
+use sparkles::incr::live::QueuedEvent;
 use sparkles::incr::{LiveEvent, LiveOptions, LiveQuery, LiveRow};
+use sparkles_runtime::server_memory::transfer::Meter;
 use std::time::Instant;
 
 /// The most rows a `snapshot` event carries.
@@ -47,11 +49,40 @@ fn row_json(r: &LiveRow) -> J {
     row
 }
 
-/// Encode one page. The caller advances the SSE id only when no rows remain.
-/// A coalesced change can cancel out without sending an event, so a visible
-/// diff starts at the last complete answer even if the circuit has moved on.
-fn page(e: &LiveEvent, start: usize, checkpoint: Option<u64>) -> (Event, bool) {
-    let event = match e {
+/// Bound the serialized page independently of its row count. A single wide
+/// row can occupy a larger page, but a change is atomic and never split.
+const PAGE_BYTES: usize = 1 << 20;
+const MAX_ROW_BYTES: usize = 8 << 20;
+
+fn row_bytes(row: &LiveRow, meter: &Meter) -> Option<Bytes> {
+    let width = row.terms.iter().try_fold(128usize, |n, term| {
+        n.checked_add(256)?
+            .checked_add(term.as_ref().map_or(0, sparkles::explain::term_bytes))
+    })?;
+    if width > MAX_ROW_BYTES {
+        return None;
+    }
+    // Escaped control characters can take six bytes. Cover the term JSON
+    // and transient serialization buffers as well as the resulting bytes.
+    let credit = meter.reserve(width.checked_mul(10)?).ok()?;
+    let bytes = serde_json::to_vec(&row_json(row)).ok()?;
+    if bytes.len() > MAX_ROW_BYTES {
+        return None;
+    }
+    Some(credit.attach(bytes.into()))
+}
+
+fn page(
+    answer: &mut QueuedEvent,
+    start: usize,
+    checkpoint: Option<u64>,
+    meter: &Meter,
+) -> Option<(Bytes, Option<usize>)> {
+    use std::io::Write;
+    let mut credit = meter.reserve(PAGE_BYTES).ok()?;
+    let mut out = Vec::new();
+    let mut next = None;
+    match &answer.event {
         LiveEvent::Snapshot {
             commit,
             vars,
@@ -60,20 +91,56 @@ fn page(e: &LiveEvent, start: usize, checkpoint: Option<u64>) -> (Event, bool) {
             reset,
         } => {
             let name = if *reset { "reset" } else { "snapshot" };
-            let event = Event::default().event(name);
-            if let Some(v) = value {
-                event.data(json!({ "commit": commit, "value": v }).to_string())
+            write!(out, "event: {name}\ndata: {{\"commit\":{commit},").ok()?;
+            if let Some(value) = value {
+                write!(out, "\"value\":{value}}}").ok()?;
             } else {
-                let end = (start + PAGE_ROWS).min(rows.len());
-                let more = end < rows.len();
-                let rows: Vec<J> = rows[start..end].iter().map(row_json).collect();
-                let data = json!({
-                    "commit": commit,
-                    "vars": &**vars,
-                    "rows": rows,
-                    "more": more,
-                });
-                return (event.data(data.to_string()), more);
+                if vars
+                    .iter()
+                    .try_fold(0usize, |sum, s| sum.checked_add(s.len() + 3))?
+                    > PAGE_BYTES / 8
+                {
+                    return None;
+                }
+                out.extend_from_slice(b"\"vars\":");
+                serde_json::to_writer(&mut out, vars.as_ref()).ok()?;
+                out.extend_from_slice(b",\"rows\":[");
+                let rows = rows.clone();
+                let mut accepted = 0;
+                let mut push = |row: &LiveRow| {
+                    let Some(bytes) = row_bytes(row, meter) else {
+                        return false;
+                    };
+                    let end = out.len() + bytes.len() + 80;
+                    if end > PAGE_BYTES && (accepted > 0 || credit.grow(end - PAGE_BYTES).is_err())
+                    {
+                        return false;
+                    }
+                    if accepted != 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&bytes);
+                    accepted += 1;
+                    true
+                };
+                let more = match answer.visit_page(PAGE_ROWS, &mut push).ok()? {
+                    Some(more) => more,
+                    None => {
+                        for row in rows.iter().skip(start).take(PAGE_ROWS) {
+                            if !push(row) {
+                                break;
+                            }
+                        }
+                        start + accepted < rows.len()
+                    }
+                };
+                if more {
+                    if accepted == 0 {
+                        return None;
+                    }
+                    next = Some(start + accepted);
+                }
+                write!(out, "],\"more\":{more}}}").ok()?;
             }
         }
         LiveEvent::Diff {
@@ -81,28 +148,56 @@ fn page(e: &LiveEvent, start: usize, checkpoint: Option<u64>) -> (Event, bool) {
             from,
             removed,
             added,
-        } => Event::default().event("diff").data(
-            json!({
-                "commit": commit,
-                "from": checkpoint.unwrap_or(*from),
-                "removed": removed.iter().map(row_json).collect::<Vec<_>>(),
-                "added": added.iter().map(row_json).collect::<Vec<_>>(),
-            })
-            .to_string(),
-        ),
+        } => {
+            let from = checkpoint.unwrap_or(*from);
+            write!(
+                out,
+                "event: diff\ndata: {{\"commit\":{commit},\"from\":{from}"
+            )
+            .ok()?;
+            for (field, rows) in [("removed", removed), ("added", added)] {
+                write!(out, ",\"{field}\":[").ok()?;
+                for (i, row) in rows.iter().enumerate() {
+                    let bytes = row_bytes(row, meter)?;
+                    if out.len() + bytes.len() + 80 > PAGE_BYTES {
+                        return None;
+                    }
+                    if i != 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&bytes);
+                }
+                out.push(b']');
+            }
+            out.push(b'}');
+        }
         LiveEvent::Value {
             commit,
             from,
             value,
-        } => Event::default().event("diff").data(
-            json!({ "commit": commit, "from": checkpoint.unwrap_or(*from), "value": value })
-                .to_string(),
-        ),
-        LiveEvent::Error { code, message } => Event::default()
-            .event("error")
-            .data(json!({ "code": code, "error": message }).to_string()),
-    };
-    (event, false)
+        } => {
+            let from = checkpoint.unwrap_or(*from);
+            write!(
+                out,
+                "event: diff\ndata: {{\"commit\":{commit},\"from\":{from},\"value\":{value}}}"
+            )
+            .ok()?;
+        }
+        LiveEvent::Error { code, message } => {
+            if code.len().saturating_add(message.len()) > PAGE_BYTES / 8 {
+                return None;
+            }
+            out.extend_from_slice(b"event: error\ndata: ");
+            serde_json::to_writer(&mut out, &json!({"code":code, "error":message})).ok()?;
+        }
+    }
+    if next.is_none()
+        && let Some(commit) = answer.event.commit()
+    {
+        write!(out, "\nid: {commit}").ok()?;
+    }
+    out.extend_from_slice(b"\n\n");
+    Some((credit.attach(out.into_boxed_slice().into()), next))
 }
 
 /// A commit number from `commit:N` or `N`.
@@ -111,22 +206,23 @@ fn commit_param(v: &str) -> Option<u64> {
 }
 
 /// The error that ends a stream whose caller's access changed or ended.
-fn access_changed() -> LiveEvent {
-    LiveEvent::Error {
-        code: "access-changed".into(),
-        message: "the access policy, a disclosure registry or the caller's credential changed or expired; reconnect to read under the new rules".into(),
-    }
+fn access_changed() -> QueuedEvent {
+    QueuedEvent::error(
+        "access-changed",
+        "the access policy, a disclosure registry or the caller's credential changed or expired; reconnect to read under the new rules",
+    )
 }
 
 struct Stream {
     st: Arc<AppState>,
     ds: Arc<Dataset>,
     live: Arc<LiveQuery>,
+    _subscriber: sparkles_runtime::server_memory::transfer::Subscriber,
     coalesce: Duration,
     /// Last complete answer, initially the cursor supplied on this connection.
     checkpoint: Option<u64>,
     /// One immutable answer and the next row to send. Never interleave a diff.
-    sending: Option<(LiveEvent, usize)>,
+    sending: Option<(QueuedEvent, usize)>,
     /// the caller, whose views were decided under its authority: a policy change or
     /// the revocation of its own credential ends the stream
     principal: Principal,
@@ -139,12 +235,15 @@ struct Stream {
     evidence_key: Option<String>,
     done: bool,
     /// an event read while coalescing that does not merge
-    pending: Option<LiveEvent>,
+    pending: Option<QueuedEvent>,
 }
 
 impl Stream {
     fn access_current(&self) -> bool {
-        if !self.st.access_current(&self.principal) {
+        if !self.st.access_current(&self.principal)
+            || !self.st.opening_current(&self.ds)
+            || self.ds.offline.load(std::sync::atomic::Ordering::Acquire)
+        {
             return false;
         }
         if !self.restricted {
@@ -156,7 +255,7 @@ impl Stream {
             && now_ev_key == self.evidence_key
     }
 
-    async fn recv(&mut self) -> Option<LiveEvent> {
+    async fn recv(&mut self) -> Option<QueuedEvent> {
         loop {
             if self.st.phase() == sparkles_runtime::obs::Phase::Draining {
                 return None;
@@ -165,7 +264,7 @@ impl Stream {
                 return Some(access_changed());
             }
             tokio::select! {
-                e = self.live.recv() => {
+                e = self.live.recv_leased() => {
                     // an event read after the access ended is not sent
                     if e.is_some() && !self.access_current() {
                         return Some(access_changed());
@@ -177,8 +276,11 @@ impl Stream {
         }
     }
 
-    async fn next(mut self) -> Option<(Result<Event, std::convert::Infallible>, Stream)> {
+    async fn next(mut self) -> Option<(Result<Bytes, std::convert::Infallible>, Stream)> {
         loop {
+            if self.st.phase() == sparkles_runtime::obs::Phase::Draining {
+                return None;
+            }
             // Checked before every event, so the rest of a paged snapshot and events
             // read or merged under an access that has since ended are dropped.
             if !self.done && !self.access_current() {
@@ -186,19 +288,28 @@ impl Stream {
                 self.pending = None;
                 self.done = true;
             }
-            if let Some((answer, start)) = self.sending.take() {
-                let (mut event, more) = page(&answer, start, self.checkpoint);
-                // Access may also have ended while serializing a wide page.
+            if let Some((mut answer, start)) = self.sending.take() {
+                let meter = self.st.admission.response_meter();
+                let Some((bytes, next)) = page(&mut answer, start, self.checkpoint, &meter) else {
+                    if matches!(answer.event, LiveEvent::Diff { .. }) {
+                        self.pending = None;
+                        self.live.request_reset();
+                        continue;
+                    }
+                    self.done = true;
+                    self.live.close();
+                    self.pending = None;
+                    return Some((Ok(Bytes::from_static(b"event: error\ndata: {\"code\":\"over-budget\",\"error\":\"live page expired; reconnect for a new snapshot\"}\n\n")), self));
+                };
                 if !self.done && !self.access_current() {
                     continue;
                 }
-                if more {
-                    self.sending = Some((answer, start + PAGE_ROWS));
-                } else if let Some(commit) = answer.commit() {
-                    event = event.id(commit.to_string());
+                if let Some(at) = next {
+                    self.sending = Some((answer, at));
+                } else if let Some(commit) = answer.event.commit() {
                     self.checkpoint = Some(commit);
                 }
-                return Some((Ok(event), self));
+                return Some((Ok(bytes), self));
             }
             if self.done {
                 return None;
@@ -209,8 +320,8 @@ impl Stream {
             };
             // positioned diffs do not merge, so waiting for the next would only delay them
             if !self.coalesce.is_zero()
-                && !e.positioned()
-                && matches!(e, LiveEvent::Diff { .. } | LiveEvent::Value { .. })
+                && !e.event.positioned()
+                && matches!(e.event, LiveEvent::Diff { .. } | LiveEvent::Value { .. })
             {
                 #[cfg(all(test, feature = "auth"))]
                 if let Some(a) = &self.st.auth {
@@ -224,8 +335,8 @@ impl Stream {
                         break;
                     }
                     let tick = left.min(Duration::from_secs(1));
-                    match tokio::time::timeout(tick, self.live.recv()).await {
-                        Ok(Some(next)) => match e.merge(&next) {
+                    match tokio::time::timeout(tick, self.live.recv_leased()).await {
+                        Ok(Some(next)) => match self.live.merge_leased(&e, &next) {
                             Some(m) => e = m,
                             None => {
                                 self.pending = Some(next);
@@ -241,14 +352,14 @@ impl Stream {
                     continue;
                 }
                 // a merge that cancels out sends nothing
-                if let LiveEvent::Diff { removed, added, .. } = &e
+                if let LiveEvent::Diff { removed, added, .. } = &e.event
                     && removed.is_empty()
                     && added.is_empty()
                 {
                     continue;
                 }
             }
-            if matches!(e, LiveEvent::Error { .. }) {
+            if matches!(e.event, LiveEvent::Error { .. }) {
                 self.done = true;
             }
             self.sending = Some((e, 0));
@@ -296,12 +407,17 @@ pub(super) async fn live(
         max_memory_bytes: None,
         principal: (!p.is_local()).then(|| p.rate_key()),
     };
+    let subscriber = st
+        .admission
+        .subscribe(p.rate_key(), st.views_options.max_live_per_principal)?;
     let ds2 = ds.clone();
-    let live = blocking(move || Ok(ds2.dataset.live_as(&query, access, &o)?)).await?;
+    let (live, subscriber) =
+        blocking(move || Ok((ds2.dataset.live_paged_as(&query, access, &o)?, subscriber))).await?;
     let stream = Stream {
         st: st.clone(),
         ds: ds.clone(),
         live: Arc::new(live),
+        _subscriber: subscriber,
         coalesce,
         checkpoint: after,
         sending: None,
@@ -313,9 +429,20 @@ pub(super) async fn live(
         pending: None,
     };
     let events = futures_util::stream::unfold(stream, Stream::next);
-    let mut resp = Sse::new(events)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response();
+    // Keep the pending receive future alive between keep-alives. Cancelling
+    // it could lose a coalesced change or the remainder of a pinned snapshot.
+    let frames = futures_util::stream::unfold(Box::pin(events), |mut events| async move {
+        let frame = match tokio::time::timeout(Duration::from_secs(15), events.next()).await {
+            Ok(frame) => frame?,
+            Err(_) => Ok(Bytes::from_static(b":\n\n")),
+        };
+        Some((frame, events))
+    });
+    let mut resp = Response::new(axum::body::Body::from_stream(frames));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

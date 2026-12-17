@@ -375,7 +375,35 @@ impl Slot {
             );
         }
         let applied = self.circuit.applied;
-        let event = self.event_budgeted(true).and_then(|(event, lease)| {
+        let pinned = self
+            .circuit
+            .version
+            .as_ref()
+            .filter(|v| shared.paged && self.circuit.kind != Kind::Ask && v.commit == applied)
+            .cloned();
+        let event = if let Some(version) = &pinned {
+            // Live-only versions are ordinarily charged to the current circuit.
+            // Cover their retention across later commits until the last page.
+            let mut lease = self.circuit.scratch_lease();
+            let bytes = version
+                .retained_bytes()
+                .saturating_sub(version.published_bytes());
+            lease.try_reserve(bytes).map(|()| {
+                (
+                    LiveEvent::Snapshot {
+                        commit: applied,
+                        vars: self.vars.clone(),
+                        rows: Arc::from([]),
+                        value: None,
+                        reset: true,
+                    },
+                    lease,
+                )
+            })
+        } else {
+            self.event_budgeted(true)
+        };
+        let event = event.and_then(|(event, lease)| {
             if lease.bytes() <= shared.byte_limit() {
                 Ok((event, lease))
             } else {
@@ -396,10 +424,18 @@ impl Slot {
                 let detached = self.detach_event_lease(&mut lease);
                 let stamp = Some(self.circuit.evidence_stamp());
                 let retired = self.circuit.drain_retired();
-                (
-                    crate::live::QueuedEvent::stamped(ev, detached, stamp),
-                    retired,
-                )
+                let mut event = crate::live::QueuedEvent::stamped(ev, detached, stamp);
+                event.pinned = pinned.map(|version| crate::live::Pinned {
+                    version,
+                    ordered: self.circuit.ordered(),
+                    budget: crate::budget::ViewBudget::new(
+                        Some(shared.byte_limit()),
+                        shared.pool.as_ref().map(|p| p.work_parent()),
+                    ),
+                    next: 0,
+                    position: 0,
+                });
+                (event, retired)
             }
             Err(e) => {
                 self.subs

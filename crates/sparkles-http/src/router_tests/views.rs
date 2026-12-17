@@ -600,3 +600,112 @@ fn no_route_constructs_internal_access() {
         );
     }
 }
+
+#[tokio::test]
+async fn live_wide_ordered_pages_pin_one_commit_and_reset_oversized_changes() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let literal = "w".repeat(600_000);
+    let insert = |i| format!(r#"<urn:s{i}> <urn:wide> "{literal}{i}" ."#);
+    ds.dataset
+        .update(&format!("INSERT DATA {{ {} {} }}", insert(1), insert(2)))
+        .unwrap();
+    let q = "SELECT ?s ?v WHERE { ?s <urn:wide> ?v } ORDER BY ?s LIMIT 4";
+    let open = |after: &str| {
+        s.app.clone().oneshot(
+            Request::get(format!("/ds/live?query={}{}", enc(q), after))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let mut body = open("").await.unwrap().into_body().into_data_stream();
+    let mut buf = String::new();
+    let (event, data, id) = next(&mut body, &mut buf).await;
+    assert_eq!(event, "snapshot");
+    let first: J = serde_json::from_str(&data).unwrap();
+    assert_eq!(first["rows"][0]["position"], 0);
+    assert_eq!(first["more"], true);
+    assert!(id.is_none());
+    ds.dataset
+        .update(&format!("INSERT DATA {{ {} {} }}", insert(3), insert(4)))
+        .unwrap();
+    let (event, data, id) = next(&mut body, &mut buf).await;
+    let second: J = serde_json::from_str(&data).unwrap();
+    assert_eq!(event, "snapshot");
+    assert_eq!(second["commit"], first["commit"]);
+    assert_eq!(second["rows"][0]["position"], 1);
+    assert_eq!(second["more"], false);
+    assert_eq!(id.unwrap(), first["commit"].to_string());
+    for position in 0..4 {
+        let (event, data, id) = next(&mut body, &mut buf).await;
+        let reset: J = serde_json::from_str(&data).unwrap();
+        assert_eq!(event, "reset");
+        assert_eq!(reset["rows"][0]["position"], position);
+        assert_eq!(
+            reset["rows"][0]["values"][0]["value"],
+            format!("urn:s{}", position + 1)
+        );
+        assert_eq!(reset["more"], position != 3);
+        assert_eq!(id.is_some(), position == 3);
+    }
+    drop(body);
+    let mut stale = open("&after=999999999")
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let frame = stale.next().await.unwrap().unwrap();
+    assert!(frame.starts_with(b"event: reset"));
+    let held = || {
+        sparkles_runtime::server_memory::report(&s.state)["http"]["responseBytes"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(held(), frame.len() as u64);
+    drop(stale);
+    assert_eq!(held(), frame.len() as u64);
+    drop(frame);
+    assert_eq!(held(), 0);
+}
+
+#[tokio::test]
+async fn live_response_pressure_expires_without_acknowledging_a_partial_snapshot() {
+    let s = server();
+    let open = || {
+        s.app.clone().oneshot(
+            Request::get(format!("/ds/live?query={}&after=999999999", enc(TEAM)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let response = open().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let capacity =
+        sparkles_runtime::server_memory::report(&s.state)["http"]["capacityBytesPerClass"]
+            .as_u64()
+            .unwrap() as usize;
+    let held = s
+        .state
+        .admission
+        .response_meter()
+        .reserve(capacity)
+        .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let mut buf = String::new();
+    let (kind, data, id) = next(&mut body, &mut buf).await;
+    assert_eq!(kind, "error");
+    assert_eq!(
+        serde_json::from_str::<J>(&data).unwrap()["code"],
+        "over-budget"
+    );
+    assert_eq!(id, None);
+    assert!(body.next().await.is_none());
+    drop(held);
+    let mut retry = open().await.unwrap().into_body().into_data_stream();
+    let (kind, data, id) = next(&mut retry, &mut buf).await;
+    let event = serde_json::from_str::<J>(&data).unwrap();
+    assert_eq!(kind, "reset");
+    assert_eq!(event["more"], false);
+    assert_eq!(event["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(id.unwrap(), event["commit"].to_string());
+}

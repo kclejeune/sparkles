@@ -293,3 +293,57 @@ fn slot_drop_frees_history_buf_before_parent_release() {
         "dropping Runtime without close() must free Slot::history and return credit to 0"
     );
 }
+
+#[test]
+fn live_paged_snapshot_returns_decoding_credit_between_reader_polls() {
+    use crate::runtime::{Runtime, RuntimeOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    let rows: String = (0..8)
+        .map(|i| format!(r#"<urn:s{i}> <urn:p> "{}-{i}" . "#, "w".repeat(100_000)))
+        .collect();
+    sparkles_core::sparql::update::update(
+        &store,
+        &format!("INSERT DATA {{ {rows} }}"),
+        &Default::default(),
+    )
+    .unwrap();
+    let pool = QueryPool::new(32 << 20);
+    let rt = Runtime::open_with_pool(
+        None,
+        store.dataset_id(),
+        RuntimeOptions::default(),
+        Some(pool.clone()),
+    );
+    rt.set_host(Arc::new(crate::runtime::OpenHost));
+    let live = rt
+        .subscribe(
+            &store,
+            "SELECT ?s ?o WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 8",
+            None,
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+    let mut event = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(live.recv_leased())
+        .unwrap();
+    assert!(matches!(&event.event, crate::LiveEvent::Snapshot { rows, .. } if rows.is_empty()));
+    let pinned = pool.granted();
+    for i in 0..8 {
+        let more = event
+            .visit_page(1, |row| {
+                assert_eq!(row.position, Some(i));
+                assert!(pool.granted() > pinned);
+                true
+            })
+            .unwrap();
+        assert_eq!(more, Some(i != 7));
+        assert_eq!(pool.granted(), pinned);
+    }
+    drop(event);
+    drop(live);
+    drop(rt);
+    assert_eq!(pool.granted(), 0);
+}

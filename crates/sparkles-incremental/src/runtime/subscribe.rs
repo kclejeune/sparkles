@@ -12,6 +12,19 @@ impl Runtime {
         access: Option<Arc<GraphAccess>>,
         o: &LiveOptions,
     ) -> Result<LiveQuery> {
+        self.subscribe(store, query, access, o, false)
+    }
+
+    /// HTTP keeps immutable snapshot versions and decodes rows on demand.
+    #[doc(hidden)]
+    pub fn subscribe(
+        self: &Arc<Self>,
+        store: &Store,
+        query: &str,
+        access: Option<Arc<GraphAccess>>,
+        o: &LiveOptions,
+        paged: bool,
+    ) -> Result<LiveQuery> {
         let _operation = Operation::enter();
         let host = self.host_or_open();
         let q = self.parse(host.as_ref(), query)?;
@@ -23,11 +36,14 @@ impl Runtime {
             .max_memory_bytes
             .unwrap_or(self.opts.read().live_memory_bytes);
         let restricted = access.as_ref().is_some_and(|a| !a.reads_everything());
-        let shared = Arc::new(Shared::new(
+        let mut shared = Shared::new(
             budget,
             restricted,
             Some(sparkles_core::view_contract::bridge::LiveEvidenceGuard::from_store(store)),
-        ));
+        );
+        shared.paged = paged;
+        shared.pool = self.pool.clone();
+        let shared = Arc::new(shared);
         self.refresh_mode();
         let (cell, mut target, mut has_lagging) = {
             let mut reg = self.reg.lock();
@@ -132,9 +148,13 @@ impl Runtime {
                         ));
                     }
                     let first = match o.after {
+                        None if paged && st.circuit.kind != Kind::Ask => {
+                            shared.defer_snapshot(true);
+                            None
+                        }
                         None => Some(st.event_budgeted(false)?),
                         Some(after) => {
-                            self.resume(store, st, after, &mut deferred_state.circuits)?
+                            self.resume(store, st, after, &mut deferred_state.circuits, &shared)?
                         }
                     };
                     // An unchanged ASK sends nothing on resume. Its next change
@@ -314,16 +334,25 @@ impl Runtime {
         st: &Slot,
         after: u64,
         temp_circuits: &mut Vec<Circuit>,
+        shared: &Shared,
     ) -> Result<Option<(LiveEvent, crate::budget::ScratchLease)>> {
+        let reset = || {
+            if shared.paged && st.circuit.kind != Kind::Ask {
+                shared.defer_snapshot(false);
+                Ok(None)
+            } else {
+                st.event_budgeted(true).map(Some)
+            }
+        };
         let applied = st.circuit.applied;
         let switched = self.switched.load(Ordering::Acquire);
         if switched > 0 && after <= switched {
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         // an ordered window keeps no positions for past commits, and a circuit built
         // again since the subscriber's event may order ties otherwise, even at its commit
         if st.circuit.ordered() {
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         // A commit number cannot establish which side of a same-commit evidence
         // configuration change the subscriber saw; return a fresh reset instead of
@@ -333,13 +362,13 @@ impl Runtime {
                 && (st.circuit.evidence_key().is_some()
                     || sparkles_core::view_contract::bridge::store_has_evidence_visibility_for_access(store, a))
         }) {
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         if after == applied {
             return Ok(None);
         }
         if after > applied {
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         let ask = st.circuit.kind == Kind::Ask;
         let change = st.history_since_budgeted(after).or_else(|| {
@@ -379,7 +408,7 @@ impl Runtime {
             Some((change, lease))
         });
         let Some((change, mut lease)) = change else {
-            return st.event_budgeted(true).map(Some);
+            return reset();
         };
         if ask {
             let delta: i64 = change.iter().map(|x| x.1).sum();
@@ -399,7 +428,7 @@ impl Runtime {
         if change.len() > crate::live::QUEUE_ROWS {
             drop(change);
             drop(lease);
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         let row_slot = std::mem::size_of::<LiveRow>() as u64;
         let rows = change.len() as u64;
@@ -414,7 +443,7 @@ impl Runtime {
         {
             drop(change);
             drop(lease);
-            return st.event_budgeted(true).map(Some);
+            return reset();
         }
         let event = diff_event(after, applied, change.into_iter());
         lease.try_set(terms + rows * row_slot)?;

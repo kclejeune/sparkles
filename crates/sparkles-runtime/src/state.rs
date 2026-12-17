@@ -1768,6 +1768,27 @@ impl AppState {
         out
     }
 
+    /// Publication runs under the store writer. Avoid catalog locks there:
+    /// a leaving or replaced opening has already lost its routing entry.
+    pub fn opening_current(&self, ds: &Dataset) -> bool {
+        let Some(current) = self.routing.lock().get(&ds.name).cloned() else {
+            return false;
+        };
+        if current.offline.load(Ordering::Acquire) {
+            return false;
+        }
+        match &ds.branch {
+            None => current.open_id == ds.open_id,
+            Some(branch) => {
+                branch.main.ptr_eq(&Arc::downgrade(&current))
+                    && current
+                        .store
+                        .branch_id_of(&ds.branch_name())
+                        .is_ok_and(|id| id == ds.store.branch_id())
+            }
+        }
+    }
+
     /// Whether `(name, open_id)` is still the live catalog opening and not currently
     /// leaving (being deleted or renamed).
     pub fn is_live_opening(&self, name: &str, open_id: u64) -> bool {

@@ -570,3 +570,24 @@ async fn compressed_unknown_upload_respects_disk_reserve_and_releases_credit() {
         0
     );
 }
+
+#[tokio::test]
+async fn live_ceiling_counts_a_principal_across_datasets_even_before_the_first_poll() {
+    let (_dir, st, app) = server(|st| st.views_options.max_live_per_principal = 1);
+    st.attach("other", DbType::Mem, None).unwrap();
+    let open = |name| {
+        app.clone().oneshot(
+            Request::get(format!("/{name}/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let held = open("c").await.unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+    assert_eq!(
+        open("other").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held);
+    assert_eq!(open("other").await.unwrap().status(), StatusCode::OK);
+}

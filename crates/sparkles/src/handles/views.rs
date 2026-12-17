@@ -220,6 +220,20 @@ impl Dataset {
         self.inner.views.live(&self.inner.store, query, access, o)
     }
 
+    /// Subscribe for HTTP delivery through `LiveQuery::recv_leased`.
+    #[doc(hidden)]
+    pub fn live_paged_as(
+        &self,
+        query: &str,
+        access: Option<Arc<GraphAccess>>,
+        o: &LiveOptions,
+    ) -> Result<LiveQuery> {
+        start(&self.inner, None);
+        self.inner
+            .views
+            .subscribe(&self.inner.store, query, access, o, true)
+    }
+
     /// Attach an internal circuit for server code (spec F13 §3.6): a circuit that no
     /// user defined, which no view listing, read, rebuild or removal reaches. Only the
     /// embedding process constructs an [`InternalAccess`](crate::incr::InternalAccess),

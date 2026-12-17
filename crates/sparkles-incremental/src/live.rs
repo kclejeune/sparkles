@@ -260,8 +260,10 @@ pub(crate) struct EvidenceStamp {
 ///
 /// `event` is declared before `lease` so `Arc<[LiveRow]>` payloads drop strictly before
 /// parent credit returns to the pool.
-pub(crate) struct QueuedEvent {
-    pub(crate) event: LiveEvent,
+#[doc(hidden)]
+pub struct QueuedEvent {
+    pub event: LiveEvent,
+    pub(crate) pinned: Option<Pinned>,
     pub(crate) stamp: Option<EvidenceStamp>,
     lease: Option<Arc<QueuedLease>>,
 }
@@ -270,6 +272,7 @@ impl QueuedEvent {
     pub(crate) fn new(event: LiveEvent, lease: Option<Arc<QueuedLease>>) -> Self {
         Self {
             event,
+            pinned: None,
             stamp: None,
             lease,
         }
@@ -282,14 +285,79 @@ impl QueuedEvent {
     ) -> Self {
         Self {
             event,
+            pinned: None,
             stamp,
             lease,
         }
     }
 }
 
+pub(crate) struct Pinned {
+    pub(crate) version: Arc<sparkles_core::sparql::viewsvc::ViewVersion>,
+    pub(crate) ordered: bool,
+    pub(crate) budget: crate::budget::ViewBudget,
+    pub(crate) next: usize,
+    pub(crate) position: u64,
+}
+
+impl QueuedEvent {
+    #[doc(hidden)]
+    pub fn error(code: &str, message: &str) -> Self {
+        Self::new(
+            LiveEvent::Error {
+                code: code.into(),
+                message: message.into(),
+            },
+            None,
+        )
+    }
+
+    /// Visit a pinned snapshot one decoded row at a time. A row the encoder
+    /// declines stays at the same position for the following page.
+    #[doc(hidden)]
+    pub fn visit_page(
+        &mut self,
+        limit: usize,
+        mut accept: impl FnMut(&LiveRow) -> bool,
+    ) -> sparkles_core::Result<Option<bool>> {
+        let Some(p) = &mut self.pinned else {
+            return Ok(None);
+        };
+        let v = &p.version;
+        let mut scratch = p.budget.scratch_lease();
+        for _ in 0..limit {
+            if p.next == v.table.len() {
+                break;
+            }
+            let (ids, weight) = v.table.row(p.next);
+            scratch.try_set((ids.len() * size_of::<Option<Term>>()) as u64)?;
+            // This private budget runs outside the circuit lock. Return
+            // the previous row's detached credit before decoding the next.
+            drop(p.budget.drain_retired());
+            let mut terms = Vec::with_capacity(ids.len());
+            for &id in ids {
+                terms.push(v.terms.term_budgeted(&v.snap, id, &mut scratch)?);
+            }
+            let count = weight.unsigned_abs();
+            if !accept(&LiveRow {
+                terms,
+                count,
+                position: p.ordered.then_some(p.position),
+            }) {
+                break;
+            }
+            p.next += 1;
+            p.position += count;
+        }
+        drop(scratch);
+        drop(p.budget.drain_retired());
+        Ok(Some(p.next < v.table.len()))
+    }
+}
+
 #[derive(Default)]
 struct Queue {
+    initial: bool,
     events: VecDeque<QueuedEvent>,
     rows: usize,
     bytes: u64,
@@ -300,6 +368,8 @@ struct Queue {
 
 /// What a pass and a subscriber share.
 pub(crate) struct Shared {
+    pub(crate) paged: bool,
+    pub(crate) pool: Option<Arc<sparkles_core::sparql::pool::QueryPool>>,
     byte_limit: u64,
     restricted: bool,
     managed: Option<sparkles_core::view_contract::bridge::LiveEvidenceGuard>,
@@ -315,6 +385,8 @@ impl Shared {
         managed: Option<sparkles_core::view_contract::bridge::LiveEvidenceGuard>,
     ) -> Self {
         Self {
+            paged: false,
+            pool: None,
             byte_limit,
             restricted,
             managed,
@@ -338,6 +410,12 @@ impl Shared {
             return true;
         };
         managed.matches(expected.managed_gen, &expected.key)
+    }
+
+    pub(crate) fn defer_snapshot(&self, initial: bool) {
+        let mut q = self.queue.lock();
+        q.initial = initial;
+        q.overflow = true;
     }
 
     pub(crate) fn byte_limit(&self) -> u64 {
@@ -564,6 +642,11 @@ impl LiveQuery {
                             }
                             q.events = kept;
                             let (mut event, mut retired) = slot.resync_budgeted(&self.shared);
+                            if std::mem::take(&mut q.initial)
+                                && let LiveEvent::Snapshot { reset, .. } = &mut event.event
+                            {
+                                *reset = false;
+                            }
                             if !matches!(event.event, LiveEvent::Error { .. })
                                 && !self.shared.stamp_current(&event.stamp)
                             {
@@ -710,6 +793,12 @@ impl LiveQuery {
 
     /// The next event, awaiting it. `None` once the subscription has ended.
     pub async fn recv(&self) -> Option<LiveEvent> {
+        self.recv_leased().await.map(|e| e.event)
+    }
+
+    /// Retain the queue's decoded grant until delivery completes.
+    #[doc(hidden)]
+    pub async fn recv_leased(&self) -> Option<QueuedEvent> {
         loop {
             // registered before the queue is read, so that a wake in between is kept
             let mut notified = std::pin::pin!(self.shared.notify.notified());
@@ -718,7 +807,7 @@ impl LiveQuery {
                 let mut q = self.shared.queue.lock();
                 if let Some(e) = self.take(&mut q) {
                     drop(q);
-                    return Some(e.event);
+                    return Some(e);
                 }
                 if q.closed {
                     return None;
@@ -726,6 +815,39 @@ impl LiveQuery {
             }
             notified.await;
         }
+    }
+
+    /// Discard incomplete changes and resynchronize on the next read.
+    #[doc(hidden)]
+    pub fn request_reset(&self) {
+        drop(self.shared.mark_overflow());
+    }
+
+    /// Reserve both merge scratch and the resulting copy before coalescing.
+    #[doc(hidden)]
+    pub fn merge_leased(&self, a: &QueuedEvent, b: &QueuedEvent) -> Option<QueuedEvent> {
+        if a.pinned.is_some() || b.pinned.is_some() {
+            return None;
+        }
+        let size = |e: &QueuedEvent| e.lease.as_ref().map_or(0, |l| l.bytes);
+        let bytes = size(a).checked_add(size(b))?;
+        let scratch = (a.event.rows() + b.event.rows()) as u64 * 192;
+        let total = bytes.checked_add(scratch)?;
+        if total > self.shared.byte_limit {
+            return None;
+        }
+        let mut credit = self
+            .shared
+            .pool
+            .as_ref()
+            .map(|p| p.work_parent().reserve(total))
+            .transpose()
+            .ok()?;
+        let event = a.event.merge(&b.event)?;
+        if let Some(c) = &mut credit {
+            c.shrink(scratch).ok()?;
+        }
+        Some(QueuedEvent::new(event, QueuedLease::new(bytes, credit)))
     }
 
     /// End the subscription and wake every thread waiting for its next event.
