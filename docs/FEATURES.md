@@ -149,6 +149,10 @@ depends on how many processes share the store.
 | One process owns the files | Embed Sparkles in [Rust](USAGE.md#embedding-the-library), [Python](USAGE.md#python), [Node.js](USAGE.md#javascript-and-typescript) or the [JVM](USAGE.md#jvm-apache-jena). Some Jena queries fall back to ARQ. |
 | Several processes need the same data | Let the server own the files. Use SPARQL over HTTP, the [Rust client](USAGE.md#rust-client) or the [TypeScript client](USAGE.md#javascript-and-typescript). |
 
+The [CLI](USAGE.md#load-and-query-rdf) and [Rust client](USAGE.md#graph-store-uploads-and-the-admin-api)
+stream remote RDF loads and patches with checked write receipts. Replaying
+a one-shot input requires explicit staging.
+
 ## Deployment and operations
 
 An [asynchronous replica](operations/README.md#replication) follows one

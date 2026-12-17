@@ -63,3 +63,358 @@ fn cli_load_modes_and_jsonld_profile() {
     let store = sparkles::store::Store::open(&dir.path().join("json"), Default::default()).unwrap();
     assert_eq!(store.snapshot().len(), 0);
 }
+
+use super::cli_update_support::expect;
+use std::process::{Output, Stdio};
+
+fn pipe(dir: &std::path::Path, args: &[&str], bytes: &[u8]) -> Output {
+    let mut child = Command::new(BIN)
+        .current_dir(dir)
+        .env_remove("SPARKLES_SERVER")
+        .env_remove("SPARKLES_TOKEN")
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("NO_PROXY", "*")
+        .env("TMPDIR", dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(bytes);
+    child.wait_with_output().unwrap()
+}
+
+fn compressed(codec: Codec, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut w = codec.writer(&mut out, None, 1).unwrap();
+    w.write_all(data).unwrap();
+    w.finish().unwrap();
+    out
+}
+
+const NT: &[u8] = b"<urn:s> <urn:p> <urn:o> .\n";
+
+#[test]
+fn stdin_needs_a_syntax_and_checked_input_has_a_hard_staging_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str]| {
+        pipe(
+            d.path(),
+            &[&["load", "--loc", "db", "--create"][..], flags].concat(),
+            NT,
+        )
+    };
+    for (args, marker) in [
+        (&["-"][..], "--format"),
+        (&["--format", "bogus", "-"], "unknown RDF syntax"),
+        (
+            &["--format", "nt", "--parse-mode", "buffered", "-"],
+            "buffered",
+        ),
+        (
+            &["--format", "nt", "--check", "--max-stage-bytes", "2", "-"],
+            "--max-stage-bytes",
+        ),
+        (&["--format", "nt", "-", "-"], "stdin can only be read once"),
+    ] {
+        let out = run(args);
+        assert!(expect(&out, 1).contains(marker), "{out:?}");
+        assert!(!d.path().join("db").exists());
+        assert!(out.stdout.is_empty());
+    }
+    let out = run(&[
+        "--format",
+        "nt",
+        "--check",
+        "--max-stage-bytes",
+        &NT.len().to_string(),
+        "-",
+    ]);
+    expect(&out, 0);
+}
+
+#[test]
+fn mixed_local_files_and_compressed_stdin_commit_once_or_roll_back() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("data.ttl"), "<urn:f> <urn:p> 1 .").unwrap();
+    let load = |data: &[u8]| {
+        pipe(
+            d.path(),
+            &[
+                "load",
+                "--create",
+                "--loc",
+                "db",
+                "--receipt",
+                "json",
+                "--format",
+                "application/n-quads",
+                "data.ttl",
+                "-",
+            ],
+            &compressed(Codec::Xz, data),
+        )
+    };
+    let quads = b"<urn:s> <urn:p> <urn:o> <urn:g> .\n";
+    let out = load(&[quads.as_slice(), b"broken"].concat());
+    expect(&out, 1);
+    assert!(out.stdout.is_empty());
+    let count = || {
+        sparkles::store::Store::open(&d.path().join("db"), Default::default())
+            .unwrap()
+            .snapshot()
+            .len()
+    };
+    assert_eq!(count(), 0);
+    let out = load(quads);
+    expect(&out, 0);
+    assert_eq!(count(), 2);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["receipt"]["commit"]["seq"], 1);
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn remote_stdin_retry_is_explicit_and_never_follows_a_redirect() {
+    use super::cli_update_support::HttpProbe;
+    let d = tempfile::tempdir().unwrap();
+    const REFUSAL: &str = r#"{"writeOutcome":"not-committed","retryable":true}"#;
+    const RECEIPT: &str = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
+    for (status, replay, attempts) in [
+        ("503 Busy\r\nRetry-After: 0", false, 1),
+        ("503 Busy\r\nRetry-After: 0", true, 2),
+        ("307 Redirect\r\nLocation: /ds/data", true, 1),
+    ] {
+        let probe = HttpProbe::responses(
+            move |i| {
+                Some(if i == 0 {
+                    (status, REFUSAL)
+                } else {
+                    ("200 OK", RECEIPT)
+                })
+            },
+            "application/json",
+        );
+        let mut args = vec![
+            "load",
+            "--server",
+            &probe.url,
+            "--dataset",
+            "ds",
+            "--format",
+            "nt",
+            "--receipt",
+            "json",
+            "-",
+        ];
+        if replay {
+            args.push("--replay-stdin");
+        }
+        let bytes = compressed(Codec::Gzip, NT);
+        let out = pipe(d.path(), &args, &bytes);
+        expect(&out, i32::from(attempts == 1));
+        let requests = probe.finish();
+        assert_eq!(requests.len(), attempts);
+        for request in requests {
+            assert_eq!(request.body, bytes);
+            assert!(
+                request
+                    .headers
+                    .iter()
+                    .any(|h| h == "content-encoding: gzip")
+            );
+        }
+    }
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn remote_mixed_upload_and_streamed_patches_return_checked_receipts() {
+    use crate::common;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let (_child, port) = common::ServerProcess::start(
+        common::serve()
+            .args(["--mem", "ds", "--idle-release-ms", "0"])
+            .arg("--data")
+            .arg(p.join("data")),
+        &p.join("server.log"),
+    );
+    common::wait_ready(port);
+    let base = format!("http://127.0.0.1:{port}");
+    let run = |command: &str, flags: &[&str], bytes: &[u8]| {
+        pipe(
+            p,
+            &[
+                &[
+                    command,
+                    "--server",
+                    &base,
+                    "--dataset",
+                    "ds",
+                    "--receipt",
+                    "jsonl",
+                ][..],
+                flags,
+            ]
+            .concat(),
+            bytes,
+        )
+    };
+    std::fs::write(p.join("data.ttl"), "<urn:f> <urn:p> 1 .").unwrap();
+    let load = |data: &[u8]| {
+        run(
+            "load",
+            &["data.ttl", "--format", "nt", "-"],
+            &compressed(Codec::Gzip, data),
+        )
+    };
+    let bad = load(b"bad");
+    expect(&bad, 1);
+    assert!(bad.stdout.is_empty());
+    let receipt = |output: Output, code: i32| {
+        expect(&output, code);
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["version"], 1);
+        assert_eq!(doc["branch"], "main");
+        assert_eq!(doc["type"], "receipt");
+        doc
+    };
+    let loaded = receipt(load(NT), 0);
+    assert_eq!(loaded["receipt"]["commit"]["seq"], 1);
+    assert_eq!(loaded["receipt"]["count"], 2);
+    let patch = b"TX .\nA <urn:a> <urn:p> <urn:o> .\nTC .\n";
+    let applied = receipt(run("patch", &["--format", "text", "-"], patch), 0);
+    assert_eq!(applied["receipt"]["commit"]["seq"], 2);
+    let aborted = receipt(run("patch", &["--format", "text", "-"], b"TX .\nTA .\n"), 0);
+    assert_eq!(aborted["outcome"], "aborted");
+    assert_eq!(aborted["receipt"]["commit"]["seq"], 2);
+    std::fs::write(
+        p.join("one.rdfp.gz"),
+        compressed(Codec::Gzip, b"D <urn:a> <urn:p> <urn:o> .\n"),
+    )
+    .unwrap();
+    let partial = receipt(run("patch", &["one.rdfp.gz", "-"], b"invalid"), 4);
+    assert_eq!(partial["receipt"]["commit"]["seq"], 3);
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn staging_limits_stop_remote_inputs_before_http_and_remove_temporary_files() {
+    use super::cli_update_support::HttpProbe;
+    for (command, flags, data) in [
+        (
+            "load",
+            &["--format", "nt", "--replay-stdin"][..],
+            NT.to_vec(),
+        ),
+        ("load", &["--format", "nt"][..], compressed(Codec::Xz, NT)),
+        (
+            "patch",
+            &["--format", "text", "--replay-stdin"][..],
+            NT.to_vec(),
+        ),
+        (
+            "patch",
+            &["--format", "text"][..],
+            compressed(Codec::Gzip, NT),
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let probe = HttpProbe::new(None);
+        let args = [
+            &[
+                command,
+                "--server",
+                &probe.url,
+                "--dataset",
+                "ds",
+                "--max-stage-bytes",
+                "8",
+                "-",
+            ][..],
+            flags,
+        ]
+        .concat();
+        let out = pipe(d.path(), &args, &data);
+        let message = expect(&out, 1);
+        assert!(
+            message.contains("staging limit") || message.contains("max-stage-bytes"),
+            "{message}"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(probe.finish().is_empty());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(all(feature = "auth", unix))]
+#[tokio::test]
+async fn remote_input_streams_before_eof_and_stops_on_cancellation_or_refusal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, timeout};
+    let d = tempfile::tempdir().unwrap();
+    for command in ["load", "patch"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let format = if command == "load" { "nt" } else { "text" };
+        let mut child = tokio::process::Command::new(BIN)
+            .args([
+                command,
+                "--server",
+                &url,
+                "--dataset",
+                "ds",
+                "--format",
+                format,
+                "-",
+            ])
+            .env("XDG_CONFIG_HOME", d.path())
+            .env_remove("SPARKLES_TOKEN")
+            .env("NO_PROXY", "*")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(NT).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            while !received.windows(5).any(|w| w == b"urn:o") {
+                assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
+            }
+            if command == "load" {
+                let status = Command::new("kill")
+                    .args(["-INT", &child.id().unwrap().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            } else {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let out = child.wait_with_output().await.unwrap();
+            let msg = expect(&out, 1);
+            assert!(
+                msg.contains(if command == "load" {
+                    "cancelled"
+                } else {
+                    "403"
+                }),
+                "{msg}"
+            );
+            assert!(out.stdout.is_empty());
+        })
+        .await
+        .expect("the CLI must stop while the producer still holds stdin open");
+        drop(input);
+    }
+}

@@ -150,6 +150,25 @@ fn record(
     {
         request.body.resize(length.parse().unwrap(), 0);
         reader.read_exact(&mut request.body).unwrap();
+    } else if request
+        .headers
+        .iter()
+        .any(|h| h == "transfer-encoding: chunked")
+    {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let n = usize::from_str_radix(line.trim(), 16).unwrap();
+            let start = request.body.len();
+            request.body.resize(start + n, 0);
+            reader.read_exact(&mut request.body[start..]).unwrap();
+            let mut end = [0; 2];
+            reader.read_exact(&mut end).unwrap();
+            assert_eq!(&end, b"\r\n");
+            if n == 0 {
+                break;
+            }
+        }
     }
     write!(
         stream,

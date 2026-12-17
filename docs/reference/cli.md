@@ -29,6 +29,12 @@ The value `--file -` reads standard input, including for `memory query` and
 receipts identify the database and branch. Memory assertion and import receipts
 include `target` and `branch` in JSON output.
 
+`load --format ttl -` reads Turtle from stdin. `patch --format binary -` reads
+RDF Thrift. Both support `--receipt jsonl` locally and remotely. Remote stdin
+is single-use unless `--replay-stdin` allows the SDK to stage it and retry
+a verified refusal. [Loading RDF](../USAGE.md#load-and-query-rdf) describes
+compression, `--max-stage-bytes` and transaction boundaries.
+
 | Target mode | Flags and environment | Ownership and locking |
 |---|---|---|
 | Local persistent store | `--loc PATH` (and optional `--branch NAME`) | Opens `PATH` directly and holds `sparkles.lock` for the duration of the command, except metadata-only read commands that bypass the writer lock. |

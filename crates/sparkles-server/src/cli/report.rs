@@ -42,9 +42,27 @@ pub(super) fn receipt(
     receipt: &Receipt,
     aborted: bool,
 ) -> Result<()> {
+    write_receipt(
+        &loc.to_string_lossy(),
+        branch,
+        command,
+        receipt,
+        receipt.committed,
+        aborted,
+    )
+}
+
+pub(super) fn write_receipt(
+    target: &str,
+    branch: &str,
+    command: &str,
+    receipt: &impl serde::Serialize,
+    committed: bool,
+    aborted: bool,
+) -> Result<()> {
     let outcome = if aborted {
         "aborted"
-    } else if receipt.committed {
+    } else if committed {
         "committed"
     } else {
         "noChange"
@@ -54,7 +72,7 @@ pub(super) fn receipt(
         &mut out,
         &json!({
             "version": VERSION, "type": "receipt", "command": command,
-            "target": loc.to_string_lossy(), "branch": branch, "outcome": outcome,
+            "target": target, "branch": branch, "outcome": outcome,
             "receipt": receipt,
         }),
     )

@@ -945,6 +945,23 @@ sparkles query   --loc db 'SELECT ?s { ?s ?p ?o } LIMIT 10'        # --results t
 sparkles query   --data file.ttl --query q.rq # query files in memory (arq --data)
 ```
 
+A single `-` reads RDF from standard input. The required `--format` names its
+syntax or media type. Other files keep their own syntax. For example, both
+commands below read gzip data directly from a pipe.
+
+```sh
+cat books.ttl.gz | sparkles load --loc books --format ttl --receipt json -
+cat books.ttl.gz | sparkles load --server http://localhost:3030 --dataset books --format ttl --receipt json -
+```
+
+Standard input streams through the local parser or into a single remote request.
+The local parser refuses `--parse-mode buffered` for stdin. A second pass for
+`--check`, a remote load combining files and stdin, or a compression format
+without an HTTP content coding requires a temporary file. The limit for these
+files is 8 GiB per load. Set `--max-stage-bytes BYTES` to change it. A limit
+failure during preparation sends no write. Use `--compression brotli` for
+Brotli on stdin because it has no magic number.
+
 A remote `sparkles load` opens every source before writing. When the server advertises
 multipart upload, the command sends multiple files in one atomic request. Use distinct
 file names because each name supplies the document base. Blank node labels are local
@@ -953,6 +970,19 @@ write per file. Standard error reports each confirmed commit and any counts the 
 supplies. A failure lists the completed and pending files. If a reply is missing or
 inconsistent, the command identifies the files with an unknown receipt and stops.
 Check the server history before retrying those files.
+
+`sparkles patch` streams text or binary RDF Patch, with one transaction per
+input. A final compression extension such as `.trp.gz` preserves the patch
+syntax. Standard input defaults to text and accepts `--format binary`.
+Compressed remote patches use the staging limit per patch. Both commands
+accept `--receipt jsonl` for a versioned record per confirmed write.
+`load --receipt json` requires a single transaction. Receipts go to stdout
+and progress goes to stderr. An aborted patch reports the unchanged head.
+
+Remote writes that include stdin make one attempt by default, even if another
+option required staging. `--replay-stdin` stages a one-shot stream within
+the same limit and permits [the SDK's write retries](#credentials-retries-and-deadlines).
+An interrupted write may already have committed. Check the log before repeating it.
 
 Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
 `.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
@@ -7863,7 +7893,35 @@ The names follow Jena's `RDFConnection`:
 
 ### Graph Store, uploads and the admin API
 
-Send Graph Store requests with ETag preconditions, upload tabular files, run stored queries and poll asynchronous backup tasks.
+The async and blocking clients share `Dataset::load_with`. A `Load::Rdf`
+sends triples to the default graph and quads to the dataset unless
+`UploadOptions::graph` selects a graph. `Load::Multipart` sends all parts
+together. `Load::Patch` applies one text or RDF Thrift patch. Each returns
+a checked `Receipt`. A missing or inconsistent success receipt returns
+`Error::UnknownReceipt`.
+
+```rust
+use sparkles_client::{Load, PatchBody, PatchFormat, RdfBody, RdfFormat, UploadOptions};
+
+let options = UploadOptions::new().message("Import books");
+let input = RdfBody::reader(tokio::io::stdin(), RdfFormat::Turtle);
+let loaded = ds.load_with(Load::Rdf(input), &options).await?;
+let patch = PatchBody::file("changes.rdfp", PatchFormat::Text);
+let applied = ds.load_with(Load::Patch(patch), &options).await?;
+```
+
+`RdfBody` and `PatchBody` accept files, bytes and asynchronous readers.
+`RdfBody::triple_stream` and `quad_stream` consume fallible streams of owned
+terms on demand. The encoder holds up to 64 KiB of encoded data in memory
+before spilling to disk. The borrowed `triples` and `quads` constructors finish
+encoding before returning and stage up to 8 GiB. For live streams this limit
+applies to an individual statement.
+
+A reader or term stream is single-use across clones. One such part disables
+retries for the entire request. `UploadOptions::stage_for_replay(bytes)` or
+`WriteOptions::stage_for_replay(bytes)` stages readers before submission and
+shares the byte limit across them. Cancellation and the call deadline cover
+staging and retries. An error during staging leaves the server unchanged.
 
 ```rust
 use sparkles_client::{RdfBody, UploadOptions, UploadPart, WriteOptions};
@@ -7916,13 +7974,17 @@ takes precedence over the saved token. `Client::from_env()` picks the server as 
 CLI's `--server` does. Credentials are never sent over plain http to a host other than
 localhost unless the builder calls `allow_insecure_http()`.
 
-A request is retried, three times by default, when the connection failed, on `429`, and
-on `503` with `Retry-After`. In those cases the server did no work, so writes are
-retried too. Reads, queries, `PUT` and `DELETE` are also retried after other transport
-errors and on `502`, `503` and `504`. The client waits as long as `Retry-After` says, or
-until the reset time of an exhausted `RateLimit` field, else it backs off exponentially
-with jitter. `RetryPolicy` changes the counts and delays. Each options type takes a
-`deadline` for the whole call, a `CancellationToken`, extra headers and `no_retry()`.
+The client retries reads on transport failures and on `429`, `502`, `503` and
+`504`. A replayable write can retry when the connection was never made. After
+submission, a `429` or a `503` with `Retry-After` also needs a complete JSON
+refusal with `"writeOutcome": "not-committed"` and `"retryable": true`.
+Timeouts, cancellation and uncertain outcomes stop retries. The client never
+follows a write redirect. These rules also apply to `PUT` and `DELETE`.
+
+`RetryPolicy` controls the retry count and delays. The default allows three
+retries. The client respects `Retry-After` and exhausted rate limits, falling
+back to exponential backoff with jitter. Each options type takes a `deadline`
+for the whole call, a `CancellationToken`, extra headers and `no_retry()`.
 
 ### Blocking
 

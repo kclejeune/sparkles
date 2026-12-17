@@ -1,17 +1,20 @@
 //! `sparkles patch`: apply RDF Patch files to a local database, one commit per file, or
 //! send them to a server's patch endpoint.
 
+use super::writes::InputOptions;
 use crate::tools::rdfpatch::{binary_input, open};
 use anyhow::Result;
+use sparkles::codec::Codec;
 use sparkles::store::{PatchOptions, StoreOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct PatchArgs {
     #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
-    /// Write a versioned local receipt to stdout for each completed write
-    #[arg(long, requires = "loc", value_parser = ["jsonl"])]
+    /// Write a versioned receipt to stdout for each completed write
+    #[arg(long, value_parser = ["jsonl"])]
     receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc")]
@@ -20,6 +23,8 @@ pub struct PatchArgs {
     /// the text form, unless --format says otherwise.
     #[arg(required = true)]
     files: Vec<PathBuf>,
+    #[command(flatten)]
+    input: InputOptions,
     /// The form of the patches: text or binary (RDF Thrift)
     #[arg(long, value_parser = ["text", "binary"])]
     format: Option<String>,
@@ -61,8 +66,26 @@ fn summary(o: &sparkles::store::PatchOutcome, ms: f64) -> String {
     s
 }
 
+pub(super) fn binary(path: &Path, format: Option<&str>) -> bool {
+    binary_input(
+        path.to_str()
+            .map(Codec::strip_extension)
+            .map(Path::new)
+            .unwrap_or(path),
+        format,
+    )
+}
+
+fn decoded(path: &Path) -> Result<Box<dyn Read>> {
+    let mut file = open(path)?;
+    let (codec, head) = super::writes::codec(&mut file, path, None)?;
+    Ok(codec.reader(std::io::Cursor::new(head).chain(file), None)?)
+}
+
 pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
     crate::cli::common::single_stdin(&a.files)?;
+    a.input
+        .check(a.files.iter().any(|p| p.as_os_str() == "-"))?;
     let message = a
         .message
         .as_deref()
@@ -73,14 +96,14 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
         let ds =
             crate::cli::common::remote_dataset("patch", a.server.as_deref(), a.dataset.as_deref())?;
         #[cfg(feature = "auth")]
-        return crate::remote::client::patch(
-            a.server.as_deref(),
+        return super::writes::Writer::new(
+            a.server.as_deref().expect("validated remote server"),
             a.insecure_http,
             &ds,
-            &a.files,
-            a.format.as_deref(),
             message.as_deref(),
-        );
+            a.receipt,
+        )?
+        .run(|writer| writer.patches(&a.files, a.format.as_deref(), &a.input));
         #[cfg(not(feature = "auth"))]
         return crate::cli::common::no_remote(&ds, a.insecure_http);
     };
@@ -89,12 +112,12 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
     let mut committed = 0;
     for path in &a.files {
         let t0 = std::time::Instant::now();
-        let o = open(path)
+        let o = decoded(path)
             .and_then(|input| {
                 Ok(store.apply_patch(
                     input,
                     &PatchOptions {
-                        binary: binary_input(path, a.format.as_deref()),
+                        binary: binary(path, a.format.as_deref()),
                         write: sparkles::guard::WriteOptions {
                             message: message.clone(),
                             ..Default::default()

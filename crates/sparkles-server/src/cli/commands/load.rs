@@ -1,14 +1,13 @@
 //! `sparkles load`: bulk load RDF files and CSV/TSV tables into a database.
 
 use super::csv as csv_cmd;
+use super::writes::{InputOptions, Staging};
 #[cfg(not(feature = "auth"))]
 use crate::cli::common::no_remote;
 use crate::cli::common::{open_for_write, remote_dataset, report_index_overrides, validation_note};
-#[cfg(feature = "auth")]
-use crate::remote;
 use crate::tools;
-use anyhow::{Result, bail};
-use sparkles::io::Source;
+use anyhow::{Context, Result, bail, ensure};
+use sparkles::io::{RdfSyntax, Source, SourceData};
 use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -17,8 +16,8 @@ use std::time::Instant;
 pub struct LoadArgs {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
-    /// Write a versioned local receipt to stdout for each completed write
-    #[arg(long, requires = "loc", value_parser = ["json", "jsonl"])]
+    /// Write a versioned receipt to stdout for each completed write
+    #[arg(long, value_parser = ["json", "jsonl"])]
     receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc", conflicts_with = "lookup")]
@@ -26,7 +25,13 @@ pub struct LoadArgs {
     /// Load triples into this named graph
     #[arg(long)]
     pub graph: Option<String>,
+    /// RDF or table files. Use - once with --format for RDF on stdin
     pub files: Vec<PathBuf>,
+    /// RDF syntax for stdin, such as ttl, nt or nq. Files retain their own syntax
+    #[arg(long, visible_alias = "stdin-format", value_name = "SYNTAX")]
+    format: Option<String>,
+    #[command(flatten)]
+    input: InputOptions,
     #[command(flatten)]
     pub csv: csv_cmd::CsvArgs,
     /// Compression of the files: auto (magic bytes, then the extension), none, gzip,
@@ -82,7 +87,9 @@ pub fn run(
         create,
         receipt,
         graph,
-        files,
+        mut files,
+        format,
+        input,
         csv,
         compression,
         parse_mode,
@@ -100,6 +107,24 @@ pub fn run(
     if files.is_empty() && csv.mapping.is_none() {
         bail!("no files given");
     }
+    let stdin = files.iter().position(|p| p.as_os_str() == "-");
+    input.check(stdin.is_some())?;
+    let syntax = match (stdin, format.as_deref()) {
+        (Some(_), None) => bail!("stdin requires --format SYNTAX"),
+        (None, Some(_)) => bail!("--format requires - for stdin"),
+        (Some(i), Some(name)) => {
+            ensure!(
+                parse_mode != sparkles::io::ParseMode::Buffered,
+                "stdin does not support --parse-mode buffered"
+            );
+            files.remove(i);
+            Some(
+                RdfSyntax::from_name(name)
+                    .with_context(|| format!("unknown RDF syntax '{name}'"))?,
+            )
+        }
+        _ => None,
+    };
     if loc.is_none() && (csv.lookup || no_validate) {
         bail!("--lookup and --no-validate require --loc");
     }
@@ -151,7 +176,7 @@ pub fn run(
     let prepared = csv_cmd::prepare(&files, &csv, lookup)?;
     let files = &prepared.files;
     let g = graph.map(oxrdf::NamedNode::new).transpose()?;
-    let sources = files
+    let mut sources = files
         .iter()
         .zip(&prepared.names)
         .zip(&prepared.converted)
@@ -180,6 +205,37 @@ pub fn run(
             Ok(s)
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut stage = Staging::new(&input);
+    let mut stdin_index = None;
+    if let (Some(index), Some(format)) = (stdin, syntax) {
+        let mut s = Source::from_reader(std::io::stdin(), format, g.clone());
+        s.name = "<stdin>".into();
+        s.base = Some("file:///stdin".into());
+        s.triples_only = g.is_some();
+        s.compression = explicit;
+        s.lenient = lenient;
+        s.parse_mode = sparkles::io::ParseMode::Streaming;
+        if jsonld_streaming
+            && let RdfSyntax::Rdf(oxrdfio::RdfFormat::JsonLd { profile }) = &mut s.format
+        {
+            *profile |= oxrdfio::JsonLdProfile::Streaming;
+        }
+        if check || (loc.is_none() && !sources.is_empty()) {
+            s.data = SourceData::File(
+                stage
+                    .copy(std::io::stdin().lock())
+                    .context("staging stdin")?,
+            );
+        }
+        // A single remote input streams directly. Its HTTP encoder
+        // probes the prefix once and forwards it with the remaining bytes.
+        if loc.is_some() || matches!(s.data, SourceData::File(_)) {
+            s.codec()?;
+        }
+        let index = index.min(sources.len());
+        stdin_index = Some(index);
+        sources.insert(index, s);
+    }
     if sources.is_empty() {
         bail!("no files given");
     }
@@ -200,15 +256,19 @@ pub fn run(
         }
         let ds = remote_target.expect("a remote target without --loc");
         #[cfg(feature = "auth")]
-        return remote::client::load_sources(
-            server.as_deref(),
+        return super::writes::Writer::new(
+            server.as_deref().expect("validated remote server"),
             insecure_http,
             &ds,
-            &sources,
             message.as_deref(),
-        );
+            receipt,
+        )?
+        .run(|writer| writer.load(&sources, stdin_index, &input, &mut stage));
         #[cfg(not(feature = "auth"))]
-        return no_remote(&ds, insecure_http);
+        {
+            let _ = stdin_index;
+            return no_remote(&ds, insecure_http);
+        }
     };
     let store = match early {
         Some(db) => db,

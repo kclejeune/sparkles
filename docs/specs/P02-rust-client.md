@@ -485,7 +485,12 @@ layout of §3.
   operation answers the schema the client reads.
 - The CLI reads and writes the credentials file through `sparkles_client::credentials`.
   The server crate's `auth` feature depends on the client without its blocking facade.
-  `--server`, `rsparql` and `rupdate` keep their own request code, as §6 proposed.
+  Remote `load` and `patch` now use `Dataset::load_with` for RDF documents,
+  multipart uploads and RDF Patch. The same checked receipts and transport
+  apply to file, byte, reader and term inputs. One-shot inputs require explicit
+  bounded staging for replay. The CLI retains table conversion, compression
+  detection and legacy server preflight. Other remote commands keep their
+  own request code.
 - `scripts/lint-features.sh` lints the crate without default features.
 - No new crate entered the lock file. The client turns on reqwest's `stream` and
   `multipart` features and the `async-tokio` features of oxrdfio and sparesults. The

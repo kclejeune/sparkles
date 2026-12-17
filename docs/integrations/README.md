@@ -32,6 +32,11 @@ Sparkles ships embedded Rust, Python, JVM, and Node.js bindings plus Rust and Ty
 
 Python releases the GIL during engine calls, Node.js streams rows lazily, and the JVM binding falls back to ARQ for Java-only functions. The Rust and TypeScript HTTP clients work with standard SPARQL and Graph Store endpoints and add typed Sparkles admin calls, with `sparkles-client` honoring cancellation, deadlines, and `Retry-After` without retrying uncertain writes.
 
+The CLI and Rust client share [streaming writes](../USAGE.md#graph-store-uploads-and-the-admin-api).
+Each request carries one RDF document, one multipart upload or one RDF Patch
+transaction. A reader or term stream makes the request single-use unless
+the caller sets a replay staging budget.
+
 ### Shared cross-binding capabilities
 
 - Batch membership tests quads against one snapshot in order via `contains_all` in Rust and Python, `containsAll` on the JVM, and `hasAll` in Node.js ([USAGE.md](../USAGE.md#python)).

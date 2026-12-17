@@ -532,7 +532,7 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
         &[
             "load",
             "--receipt",
-            "json",
+            "bogus",
             "--dataset",
             "demo",
             "missing.ttl",
@@ -540,7 +540,7 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
         &[
             "patch",
             "--receipt",
-            "jsonl",
+            "bogus",
             "--dataset",
             "demo",
             "missing.rdfp",

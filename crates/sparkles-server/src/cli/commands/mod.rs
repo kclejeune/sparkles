@@ -54,3 +54,4 @@ pub mod validation;
 pub mod vector;
 pub mod views;
 pub mod vocab_index;
+mod writes;
