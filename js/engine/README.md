@@ -261,9 +261,9 @@ reading file contents.
 
 ## Platforms and development
 
-The concurrent streaming test consumes every term in eight concurrent SELECT
-loops and records event-loop delay and sampled process external memory in
-bytes. Set `SPARKLES_NODE_STREAM_MS=10000` for a ten-second sample with
+The concurrent streaming test runs in a fresh Node process. It consumes every
+term in eight SELECT loops and records event-loop delay and sampled process
+external memory in bytes. Set `SPARKLES_NODE_STREAM_MS=10000` for a ten-second sample with
 `mise run node:test`. The sample covers the test fixture and includes garbage
 collection. It does not measure the engine's full memory use.
 

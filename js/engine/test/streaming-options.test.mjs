@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TermCache, quadBatches } from '../dist/terms.js';
-import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   Dataset,
   Bindings,
@@ -340,51 +342,17 @@ test(
   'concurrent full-consumption streams measure loop delay and external memory',
   { timeout: 60000 },
   async (t) => {
-    const ds = resource(t, Dataset.memory({ queryDefaults: { batchSize: 64, batchBytes: 16384 } }));
-    const count = 1024;
-    await ds.addAll(Array.from({ length: count }, (_, i) => quad(i, '😀'.repeat(32) + i)));
-    const delay = monitorEventLoopDelay({ resolution: 1 });
-    const baseline = process.memoryUsage().external;
-    let peak = baseline,
-      reads = 0;
-    const measure = setInterval(() => {
-      peak = Math.max(peak, process.memoryUsage().external);
-    }, 2);
-    const until = performance.now() + Number(process.env.SPARKLES_NODE_STREAM_MS ?? 200);
-    delay.enable();
-    try {
-      await Promise.all(
-        Array.from({ length: 8 }, async () => {
-          do {
-            const rows = await ds.select(select, { execution: 'streaming' });
-            let seen = 0;
-            for await (const row of rows) {
-              assert.equal(row.get('o').value, '😀'.repeat(32) + row.get('s').value.slice(5));
-              seen++;
-            }
-            assert.equal(seen, count);
-            reads++;
-          } while (performance.now() < until);
-        }),
-      );
-    } finally {
-      clearInterval(measure);
-      delay.disable();
-    }
-    assert.ok(delay.count > 0);
-    assert.ok(reads >= 8);
-    assert.ok(peak - baseline < 128 << 20);
-    t.diagnostic(
-      JSON.stringify({
-        streams: 8,
-        reads,
-        rows: reads * count,
-        p99Ms: delay.percentile(99) / 1e6,
-        maxMs: delay.max / 1e6,
-        externalBaseline: baseline,
-        externalPeak: peak,
-        externalEnd: process.memoryUsage().external,
-      }),
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL('./stream-sample.mjs', import.meta.url))],
+      { timeout: 55000, signal: t.signal },
     );
+    const sample = JSON.parse(stdout);
+    assert.equal(sample.streams, 8);
+    assert.ok(sample.samples > 0);
+    assert.ok(sample.p99Ms > 0 && sample.p99Ms <= sample.maxMs);
+    assert.ok(sample.reads >= sample.streams);
+    assert.ok(sample.externalPeak - sample.externalBaseline < 128 << 20);
+    t.diagnostic(stdout);
   },
 );
