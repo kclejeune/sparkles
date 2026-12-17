@@ -1751,6 +1751,13 @@ fn run_node<'ctx>(
                     }
                     None => child(1, infos)?,
                 };
+                #[cfg(test)]
+                let algo = if super::joinorder::physical::replan(ctx, n, &l, &r)? {
+                    note = Some("[replanned sorted inputs as merge]".into());
+                    &JoinAlgo::Merge
+                } else {
+                    algo
+                };
                 match algo {
                     JoinAlgo::Cross => match equality {
                         Some(keys) => match string_cross(ctx, n, &l, &r, keys)? {

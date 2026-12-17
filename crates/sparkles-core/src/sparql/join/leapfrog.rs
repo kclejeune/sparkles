@@ -421,6 +421,8 @@ impl KeyCursor {
         ctx: &Ctx,
         budget: &mut DecodeBudget<'_>,
     ) -> Result<Option<Key>> {
+        #[cfg(test)]
+        crate::sparql::joinorder::physical::SEEKS.with(|n| n.set(n.get() + 1));
         self.steps = self.steps.wrapping_add(1);
         if self.steps.is_multiple_of(POLL) {
             ctx.check()?;
@@ -3981,6 +3983,66 @@ mod tests {
         );
         assert_eq!(mw_rows, bin_rows);
         assert_eq!(stream_rows, bin_rows);
+    }
+
+    #[test]
+    fn physical_costs_reordered_held_out_cycles_match_binary() {
+        use crate::sparql::joinorder::physical::{PRICES, SEEKS, THRESHOLD};
+        use crate::sparql::{Optimizations, QueryOptions, query};
+
+        let (_dir, snap) = build_skewed_triangle_fixture(113);
+        for tail in ["", " . ?a ex:p1 ?d"] {
+            let mut reference = None;
+            for pattern in [
+                "?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a",
+                "?c ex:p3 ?a . ?a ex:p1 ?b . ?b ex:p2 ?c",
+            ] {
+                let text =
+                    format!("PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE {{ {pattern}{tail} }}");
+                let (binary, _) = run_eager(
+                    &snap,
+                    &text,
+                    Optimizations::ALL.disable("multiway_join").unwrap(),
+                );
+                assert!(!binary.is_empty());
+                assert_eq!(&binary, reference.get_or_insert_with(|| binary.clone()));
+                let opts = QueryOptions {
+                    no_cache: true,
+                    ..Default::default()
+                };
+                let mut crossover = 1.0;
+                for factor in [1.0, 0.99, 1.01] {
+                    PRICES.set(None);
+                    SEEKS.set(0);
+                    let threshold = crossover * factor;
+                    THRESHOLD.set(Some(threshold));
+                    let result = query(snap.clone(), &text, &opts);
+                    THRESHOLD.set(None);
+                    let result = result.unwrap();
+                    let (b, h) = PRICES.get().expect("compared complete alternatives");
+                    crossover = h / b;
+                    assert!(crossover.is_finite() && crossover > 0.0);
+                    let multiway = has_op(result.plan(), "MultiwayJoin");
+                    assert_eq!(multiway, h < b * threshold);
+                    let est = result.plan().estimated_rows.max(1.0);
+                    let actual = result.len() as f64;
+                    let error = (actual / est).max(est / actual);
+                    eprintln!(
+                        "physical tail={tail:?} threshold={threshold:.5} multiway={multiway} estimated={est:.1} actual={actual} qerror={error:.2} rows_produced={} trie_seeks={} planning_ms={:.3}",
+                        result.rows_produced,
+                        SEEKS.get(),
+                        result.timing.plan_ms
+                    );
+                    let mut rows: Vec<Vec<String>> = result
+                        .test_application_rows()
+                        .into_iter()
+                        .map(|row| row.into_iter().map(|t| t.unwrap().to_string()).collect())
+                        .collect();
+                    rows.sort();
+                    assert_eq!(rows, binary);
+                }
+            }
+        }
     }
 
     /// Manual timing micro-benchmark (ignored in ordinary test runs to avoid host-load

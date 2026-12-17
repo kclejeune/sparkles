@@ -27,6 +27,9 @@
 //! program's, but never more than the greedy plan. A group of more than 16 inputs, or
 //! one whose inputs share more than 128 variables, keeps the greedy plan.
 
+#[cfg(test)]
+pub(super) mod physical;
+
 use super::ctx::{Charge, Ctx};
 use super::expr::Expr;
 use super::indexjoin::{self, ProbeSide};
@@ -1101,12 +1104,25 @@ fn bits_of(mut m: u32) -> impl Iterator<Item = usize> + Clone {
 /// trees via AGM/characteristic-set bounds. Groups of up to 16 inputs run dense bitmask
 /// DP, larger groups collapse subject stars and run DPccp up to [`DP_MAX_ITEMS`], and
 /// wider groups keep the greedy plan.
-pub(super) fn order(
+pub(super) fn order(pl: &Planner, items: Vec<Vec<Node>>, filters: &mut Vec<Expr>) -> Result<Node> {
+    #[cfg(test)]
+    if let Some(threshold) = physical::THRESHOLD.get()
+        && pl.ctx.opt.multiway_join
+        && filters.is_empty()
+        && physical::eligible(&items)
+    {
+        return physical::compare(pl, items, threshold);
+    }
+    order_inner(pl, items, filters, pl.ctx.opt.multiway_join)
+}
+
+fn order_inner(
     pl: &Planner,
     mut items: Vec<Vec<Node>>,
     filters: &mut Vec<Expr>,
+    multiway: bool,
 ) -> Result<Node> {
-    if pl.ctx.opt.multiway_join && items.len() >= 3 {
+    if multiway && items.len() >= 3 {
         collapse_cyclic_multiway(pl, &mut items, filters)?;
         if items.len() == 1 {
             let only = items
