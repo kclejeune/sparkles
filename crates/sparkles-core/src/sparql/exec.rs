@@ -1822,15 +1822,18 @@ fn run_node<'ctx>(
         Kind::KeyedLeftJoin { expr, left, right } => {
             let l = child(0, infos)?;
             let r = child(1, infos)?;
-            // a keyed join partitions in neither mode, since its sides share no variable
-            keyed_left_join(ctx, &l, &r, expr, (*left, *right), &mut note)?
+            join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                keyed_left_join(ctx, l, r, expr, (*left, *right), note)
+            })?
         }
         Kind::KeyedJoin {
             expr, left, right, ..
         } => {
             let l = child(0, infos)?;
             let r = child(1, infos)?;
-            keyed_join(ctx, &l, &r, expr, (*left, *right), false, &mut note)?
+            join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                keyed_join(ctx, l, r, expr, (*left, *right), false, note)
+            })?
         }
         Kind::RangeLeftJoin { expr, spec } => {
             let l = child(0, infos)?;
@@ -1840,7 +1843,9 @@ fn run_node<'ctx>(
                 Table::empty(n.vars.clone())
             } else {
                 let r = child(1, infos)?;
-                super::join::inequality::run_eager(ctx, &l, &r, expr, spec, true, &mut note)?
+                join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                    super::join::inequality::run_eager(ctx, l, r, expr, spec, true, note)
+                })?
             }
         }
         Kind::RangeJoin { expr, spec } => {
@@ -1851,7 +1856,9 @@ fn run_node<'ctx>(
                 Table::empty(n.vars.clone())
             } else {
                 let r = child(1, infos)?;
-                super::join::inequality::run_eager(ctx, &l, &r, expr, spec, false, &mut note)?
+                join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                    super::join::inequality::run_eager(ctx, l, r, expr, spec, false, note)
+                })?
             }
         }
         Kind::Minus { scope } => {

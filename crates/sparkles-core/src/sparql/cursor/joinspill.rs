@@ -21,10 +21,10 @@
 //!
 //! Unbound build rows on disk are not part of any partition, so they never count toward
 //! the decision to partition again and are never copied into the files of a deeper
-//! level. An inner join meets them in one job of their own, which reads every probe file
-//! against them in chunks. The other joins decide a probe row from all its candidates at
-//! once, so each of their jobs reads the unbound build file as further chunks after its
-//! partition's build rows.
+//! level. One final job joins them to every probe file. OPTIONAL, semi, anti and
+//! MINUS share verdict bits indexed by the original probe number across partition
+//! jobs. When those bits would crowd out a chunk, each job reads the unbound file
+//! separately with its own smaller bitmap.
 //!
 //! Output order changes when a join spills. An operator above may rely on the order of
 //! the probe input, which the cursor fixes when it is built, so such a join numbers its
@@ -104,13 +104,25 @@ pub(in crate::sparql) fn row_hash(depth: u64, key: impl IntoIterator<Item = Id>)
 /// unbound. Composite keys use per-column seeded [`row_hash`] so colliding hashes separate
 /// across repartition levels.
 fn partition_key(
+    ctx: &Ctx,
     key: &JoinKey,
     probe_side: bool,
     get: impl Fn(usize) -> Id,
     level: u64,
     fanout: usize,
-) -> Option<usize> {
-    match key {
+) -> Result<Option<usize>> {
+    use crate::sparql::eqkey::{EqKey, eq_key};
+    Ok(match key {
+        JoinKey::Blocks => Some(0),
+        JoinKey::Equality(p, b) => {
+            // All loose terms must meet, including numerics with unlike IDs.
+            // Unbound rows stay in the stream for OPTIONAL's final verdict.
+            let key = match eq_key(ctx, get(if probe_side { *p } else { *b }))? {
+                EqKey::Key(id) => id,
+                EqKey::Loose | EqKey::Unbound => Id::UNDEF,
+            };
+            Some(partition(key, level, fanout))
+        }
         JoinKey::Single(p, b) => {
             let id = get(if probe_side { *p } else { *b });
             (!id.is_undef()).then(|| partition(id, level, fanout))
@@ -121,12 +133,12 @@ fn partition_key(
         } => {
             let cols = if probe_side { probe_cols } else { build_cols };
             if cols.iter().any(|&c| get(c).is_undef()) {
-                return None;
+                return Ok(None);
             }
             let h = row_hash(level, cols.iter().map(|&c| get(c)));
             Some((h >> 58) as usize % fanout)
         }
-    }
+    })
 }
 
 /// The bytes a table of `rows` rows of `width` columns and a hash index over it may
@@ -614,6 +626,9 @@ pub(super) struct Stats {
     pub(super) partitions: usize,
     pub(super) levels: u64,
     pub(super) chunks: u64,
+    pub(super) probe_reads: u64,
+    pub(super) build_reads: u64,
+    pub(super) unbound_reads: u64,
     pub(super) merge_passes: u64,
 }
 
@@ -642,6 +657,8 @@ pub(super) struct JoinSpill {
     /// The next probe row's number, when the output keeps the probe input's order.
     seq: u64,
     probed: bool,
+    /// Original probe positions survive repartitioning, even without output order.
+    shared_matches: Option<(Vec<u64>, Option<RetainedCharge>)>,
     jobs: Vec<Job>,
     pass: Option<Pass>,
     spooler: Option<Spooler>,
@@ -731,6 +748,9 @@ impl JoinSpill {
         {
             fanout /= 2;
         }
+        if matches!(key, JoinKey::Blocks) {
+            fanout = 1;
+        }
         let frame_rows = frame_rows(fanout);
         let mut spill = Self {
             query: query.clone(),
@@ -745,6 +765,7 @@ impl JoinSpill {
             builds: Vec::new(),
             seq: 0,
             probed: false,
+            shared_matches: None,
             jobs: Vec::new(),
             pass: None,
             spooler: None,
@@ -781,7 +802,14 @@ impl JoinSpill {
         ctx.check()?;
         let mut unbound = Vec::new();
         for row in 0..table.len {
-            match partition_key(&self.key, false, |c| table.cols[c][row], 0, self.fanout) {
+            match partition_key(
+                ctx,
+                &self.key,
+                false,
+                |c| table.cols[c][row],
+                0,
+                self.fanout,
+            )? {
                 None => unbound.push(row),
                 Some(part) => parts.push(part, &table.cols, row, None)?,
             }
@@ -827,7 +855,7 @@ impl JoinSpill {
         children: &mut [Operator],
         options: &CursorOptions,
     ) -> Result<()> {
-        let width = binary.probe_vars.len() + usize::from(binary.ordered);
+        let width = binary.probe_vars.len() + usize::from(self.numbers_probes(binary));
         let mut parts = Parts::new(ctx, &self.query, width, self.fanout + 1, self.frame_rows)?;
         if let Some(batch) = binary.probe.take() {
             self.route_probe(ctx, binary, &mut parts, &batch.table, binary.row)?;
@@ -842,8 +870,18 @@ impl JoinSpill {
         let builds = std::mem::take(&mut self.builds);
         // A probe row without candidates still passes an OPTIONAL, anti or MINUS join.
         let alone = matches!(binary.mode, Mode::Optional | Mode::Anti | Mode::Minus);
-        // An inner join meets the unbound build rows on disk in a job of their own.
-        let separate = self.unbound_run.is_some() && binary.mode == Mode::Inner;
+        // The final job sees every original probe file, so its verdict can
+        // include matches from every prior job. Keep space for the chunk itself.
+        if self.unbound_run.is_some() && binary.mode != Mode::Inner {
+            let words = self.seq.div_ceil(64);
+            let bytes = words * 8 + 64;
+            if words > 0 && bytes <= ctx.memory_room() / 8 {
+                let charge = ctx.retained_charge(bytes)?;
+                self.shared_matches = Some((vec![0; words as usize], charge));
+            }
+        }
+        let separate = self.unbound_run.is_some()
+            && (binary.mode == Mode::Inner || self.shared_matches.is_some());
         let in_jobs = self.unbound_run.is_some() && !separate;
         let has_unbound = self.unbound.table.len > 0 || in_jobs;
         let mut every_probe = Vec::new();
@@ -860,7 +898,7 @@ impl JoinSpill {
                 probes: vec![probe],
                 unbound: in_jobs,
                 level: 0,
-                keyed: true,
+                keyed: !matches!(self.key, JoinKey::Blocks),
             });
         }
         // The unbound probe rows meet every build file, before the partitions' jobs
@@ -881,19 +919,27 @@ impl JoinSpill {
             }
         }
         if separate && !every_probe.is_empty() {
-            self.jobs.push(Job {
-                builds: self.unbound_run.iter().cloned().collect(),
-                probes: every_probe,
-                unbound: false,
-                level: MAX_LEVEL,
-                keyed: false,
-            });
+            // Jobs pop from the end. Emit the verdicts only after all keyed jobs.
+            self.jobs.insert(
+                0,
+                Job {
+                    builds: self.unbound_run.iter().cloned().collect(),
+                    probes: every_probe,
+                    unbound: false,
+                    level: MAX_LEVEL,
+                    keyed: false,
+                },
+            );
         }
         binary.row = 0;
         binary.offset = 0;
         binary.matched = false;
         self.probed = true;
         Ok(())
+    }
+
+    fn numbers_probes(&self, binary: &Binary) -> bool {
+        binary.ordered || (self.unbound_run.is_some() && binary.mode != Mode::Inner)
     }
 
     fn route_probe(
@@ -906,9 +952,9 @@ impl JoinSpill {
     ) -> Result<()> {
         ctx.check()?;
         for row in from..table.len {
-            let part = partition_key(&self.key, true, |c| table.cols[c][row], 0, self.fanout)
+            let part = partition_key(ctx, &self.key, true, |c| table.cols[c][row], 0, self.fanout)?
                 .unwrap_or(self.fanout);
-            let seq = binary.ordered.then(|| {
+            let seq = self.numbers_probes(binary).then(|| {
                 self.seq += 1;
                 Id(self.seq)
             });
@@ -932,29 +978,43 @@ impl JoinSpill {
         let build_width = binary.build_vars.len();
         let mut builds = Parts::new(ctx, &self.query, build_width, self.fanout, self.frame_rows)?;
         for run in &job.builds {
+            self.stats.build_reads += 1;
             let mut reader = run.reader()?;
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part =
-                        partition_key(&self.key, false, |c| columns[c][row], level, self.fanout)
-                            .expect("repartitioned build row has bound key");
+                    let part = partition_key(
+                        ctx,
+                        &self.key,
+                        false,
+                        |c| columns[c][row],
+                        level,
+                        self.fanout,
+                    )?
+                    .expect("repartitioned build row has bound key");
                     builds.push(part, &columns, row, None)?;
                 }
             }
         }
         let (builds, bytes) = builds.finish()?;
         self.stats.written += bytes;
-        let probe_width = binary.probe_vars.len() + usize::from(binary.ordered);
+        let probe_width = binary.probe_vars.len() + usize::from(self.numbers_probes(binary));
         let mut probes = Parts::new(ctx, &self.query, probe_width, self.fanout, self.frame_rows)?;
         for run in &job.probes {
+            self.stats.probe_reads += 1;
             let mut reader = run.reader()?;
             while let Some((columns, rows)) = reader.next_frame()? {
                 ctx.check()?;
                 for row in 0..rows {
-                    let part =
-                        partition_key(&self.key, true, |c| columns[c][row], level, self.fanout)
-                            .expect("repartitioned probe row has bound key");
+                    let part = partition_key(
+                        ctx,
+                        &self.key,
+                        true,
+                        |c| columns[c][row],
+                        level,
+                        self.fanout,
+                    )?
+                    .expect("repartitioned probe row has bound key");
                     probes.push(part, &columns, row, None)?;
                 }
             }
@@ -1012,6 +1072,14 @@ impl JoinSpill {
                     break;
                 };
                 pass.chunks.reader = Some(run.reader()?);
+                self.stats.build_reads += 1;
+                if self
+                    .unbound_run
+                    .as_ref()
+                    .is_some_and(|u| Arc::ptr_eq(u, run))
+                {
+                    self.stats.unbound_reads += 1;
+                }
             }
             ctx.check()?;
             match pass
@@ -1051,7 +1119,9 @@ impl JoinSpill {
             let n = self.unbound.table.len;
             merge::append(ctx, &mut table, &self.unbound.table, 0..n)?;
         }
-        if pass.job.keyed && table.table.len > 1 {
+        if binary.equality.is_some() || binary.range.is_some() {
+            binary.index_condition(ctx, &table.table)?;
+        } else if pass.job.keyed && table.table.len > 1 {
             binary.build_index(ctx, &table.table, self.key.clone())?;
         }
         binary.build = Some(table);
@@ -1083,9 +1153,10 @@ impl JoinSpill {
                 continue;
             }
             // The verdicts of an inner join need no bitmap.
-            let deferred = !fits;
+            let deferred = !fits || self.shared_matches.is_some();
             let probe_rows = job.probe_rows();
-            let needs_bits = deferred && binary.mode != Mode::Inner;
+            let needs_bits =
+                deferred && binary.mode != Mode::Inner && self.shared_matches.is_none();
             let words = if needs_bits {
                 probe_rows.div_ceil(64) as usize
             } else {
@@ -1131,6 +1202,7 @@ impl JoinSpill {
         self.restarted = true;
         let pass = self.pass.as_mut().expect("a running pass");
         pass.reader = Some(pass.job.probes[0].reader()?);
+        self.stats.probe_reads += 1;
         pass.probe_at = 0;
         pass.base = 0;
         pass.read = 0;
@@ -1152,12 +1224,13 @@ impl JoinSpill {
             if pass.probe_at + 1 < pass.job.probes.len() {
                 pass.probe_at += 1;
                 pass.reader = Some(pass.job.probes[pass.probe_at].reader()?);
+                self.stats.probe_reads += 1;
                 self.restarted = true;
                 return Ok(Probe::NextFile);
             }
             return Ok(Probe::End);
         };
-        pass.seq = if binary.ordered {
+        pass.seq = if binary.ordered || (self.unbound_run.is_some() && binary.mode != Mode::Inner) {
             columns.pop().expect("a number column")
         } else {
             Vec::new()
@@ -1216,14 +1289,25 @@ impl JoinSpill {
         let pass = self.pass.as_mut().expect("a running pass");
         lp.clear();
         rp.clear();
+        let (bits, global) = match &mut self.shared_matches {
+            Some((bits, _)) => (bits, true),
+            None => (&mut pass.matched, false),
+        };
+        let position = |row: usize| {
+            if global {
+                pass.seq[row].0 - 1
+            } else {
+                pass.base + row as u64
+            }
+        };
         if pass.finishing {
             // The rows whose verdict waited: unmatched rows of OPTIONAL, anti and MINUS
             // joins, matched rows of a semi join.
             let probe = &binary.probe.as_ref().expect("a probe batch").table;
             let keep_matched = binary.mode == Mode::Semi;
             while binary.row < probe.len && lp.len() < room {
-                let at = pass.base + binary.row as u64;
-                let matched = pass.matched[(at / 64) as usize] >> (at % 64) & 1 == 1;
+                let at = position(binary.row);
+                let matched = bits[(at / 64) as usize] >> (at % 64) & 1 == 1;
                 if matched == keep_matched {
                     lp.push(crate::sparql::table::row_slot(binary.row)?);
                 }
@@ -1232,7 +1316,7 @@ impl JoinSpill {
         } else {
             match binary.mode {
                 Mode::Semi | Mode::Anti | Mode::Minus => binary.filter(ctx, room, lp)?,
-                Mode::Optional if binary.expression.is_some() => {
+                Mode::Inner | Mode::Optional if binary.expression.is_some() => {
                     binary.condition(ctx, vars, room, lp, rp)?
                 }
                 Mode::Inner | Mode::Optional => binary.pairs(ctx, room, lp, rp)?,
@@ -1249,8 +1333,8 @@ impl JoinSpill {
                         _ => true,
                     };
                     if matched {
-                        let at = pass.base + u64::from(row);
-                        pass.matched[(at / 64) as usize] |= 1 << (at % 64);
+                        let at = position(row as usize);
+                        bits[(at / 64) as usize] |= 1 << (at % 64);
                     }
                     if binary.mode == Mode::Optional && paired {
                         lp[kept] = row;
@@ -1287,7 +1371,11 @@ impl JoinSpill {
             return self.restart_probe(binary);
         }
         let pass = self.pass.as_mut().expect("a running pass");
-        if !pass.finishing && pass.deferred && binary.mode != Mode::Inner {
+        if !pass.finishing
+            && pass.deferred
+            && binary.mode != Mode::Inner
+            && (self.shared_matches.is_none() || self.jobs.is_empty())
+        {
             pass.finishing = true;
             binary.clear_index();
             binary.build = None;
@@ -1885,6 +1973,129 @@ mod tests {
     }
 
     #[test]
+    fn expression_and_band_chunks_validate_candidates_and_finish_optional_once() {
+        use crate::sparql::join::inequality::{BoundDir, RangeBound, RangeSpec};
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let mut left = Table::new(vec![LEFT]);
+        for v in [
+            Id::from_f64(7.0).unwrap(),
+            Id::from_i64(7).unwrap(),
+            Id::from_i64(-1).unwrap(),
+            Id::UNDEF,
+        ] {
+            left.push_row(&[v]);
+        }
+        let mut right = Table::new(vec![RIGHT, KEY, SHARED]);
+        for i in 0..16000 {
+            let id = Id::from_i64(i).unwrap();
+            right.push_row(&[
+                if i % 500 == 0 {
+                    Id::UNDEF
+                } else {
+                    Id::from_i64(i % 400).unwrap()
+                },
+                id,
+                id,
+            ]);
+        }
+        let l = || Box::new(Expr::Var(LEFT));
+        let r = || Box::new(Expr::Var(RIGHT));
+        let eq = Expr::Eq(l(), r());
+        let band = Expr::And(
+            Box::new(Expr::Cmp(r(), l(), CmpOp::Ge)),
+            Box::new(Expr::Cmp(r(), l(), CmpOp::Le)),
+        );
+        let spec = RangeSpec {
+            build_var: RIGHT,
+            bounds: [BoundDir::Lower, BoundDir::Upper]
+                .map(|dir| RangeBound {
+                    probe_var: LEFT,
+                    dir,
+                    offset: 0,
+                })
+                .to_vec(),
+        };
+        for kind in [
+            Kind::KeyedJoin {
+                expr: eq.clone(),
+                left: LEFT,
+                right: RIGHT,
+                ripple: false,
+            },
+            Kind::KeyedLeftJoin {
+                expr: eq,
+                left: LEFT,
+                right: RIGHT,
+            },
+            Kind::RangeJoin {
+                expr: band.clone(),
+                spec: spec.clone(),
+            },
+            Kind::RangeLeftJoin { expr: band, spec },
+            Kind::LeftJoin { expr: None },
+        ] {
+            let node = binary(
+                kind,
+                exec::values_leaf(left.clone()),
+                exec::values_leaf(right.clone()),
+            );
+            let eager = context(u64::MAX, None);
+            let mut expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            expected.sort();
+            {
+                let ctx = context(512 << 10, Some(&spill));
+                let mut op =
+                    Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
+                        .unwrap();
+                let options = CursorOptions {
+                    batch_rows: 128,
+                    ..Default::default()
+                };
+                let first = op.next(&ctx, &options, 1).unwrap().unwrap();
+                assert_eq!(first.table.len, 1);
+                assert!(spill.reserved_bytes() > 0);
+                ctx.cancel.store(true, std::sync::atomic::Ordering::Release);
+                assert!(matches!(
+                    op.next(&ctx, &options, 1),
+                    Err(crate::Error::Cancelled)
+                ));
+            }
+            assert_eq!(spill.reserved_bytes(), 0);
+            let ctx = context(512 << 10, Some(&spill));
+            let mut op =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let options = CursorOptions {
+                batch_rows: 128,
+                ..Default::default()
+            };
+            let mut actual = Vec::new();
+            while let Some(batch) = op.next(&ctx, &options, 13).unwrap() {
+                actual.extend(rows(&batch.table));
+            }
+            actual.sort();
+            assert_eq!(actual, expected);
+            let c = op.info.counters.as_ref().unwrap();
+            assert!(c["spillChunks"].as_u64().unwrap() > 1);
+            assert!(c["spillProbeReads"].as_u64().unwrap() >= c["spillChunks"].as_u64().unwrap());
+            // A single loose equality bucket is repartitioned once before
+            // skew is detected. A keyless block stream needs only one pass.
+            assert_eq!(
+                c["spillBuildReads"],
+                if c["spillLevels"] == 1 { 1 } else { 2 }
+            );
+        }
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn keyless_builds_above_the_proactive_threshold_still_fit() {
         let tmp = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
@@ -2237,6 +2448,17 @@ mod tests {
                         "{case}: {counters:?}"
                     );
                     assert_eq!(counter("spillLevels"), Some(1), "{case}: {counters:?}");
+                    assert!(
+                        counter("spillUnboundBuildReads").unwrap() <= 1,
+                        "{case}: {counters:?}"
+                    );
+                    if every == 2 {
+                        assert_eq!(
+                            counter("spillUnboundBuildReads"),
+                            Some(1),
+                            "{case}: {counters:?}"
+                        );
+                    }
                     if ordered {
                         assert!(
                             counter("spillMergePasses").unwrap_or(0) > 0,

@@ -374,7 +374,7 @@ fn allowance(name: &str) -> Allowance {
         // item 1193: the external sort holds its pieces' sorts outside its ledger inside a
         // pull and charges its merge a formula above what it holds, and its runs are
         // written under the in-memory sort's charge of item 1187
-        "sort spilled" => Allowance {
+        "sort spilled" | "deep offset" => Allowance {
             under: 100 * K,
             over: 300 * K,
             peak: 1300 * K,
@@ -519,6 +519,13 @@ const SPILLED: &[(&str, &str, u64, &str, bool)] = &[
     (
         "sort spilled",
         "SELECT ?s ?n { ?s <urn:name> ?n } ORDER BY DESC(?n)",
+        2 << 20,
+        "OrderBy",
+        false,
+    ),
+    (
+        "deep offset",
+        "SELECT ?s ?n { ?s <urn:name> ?n } ORDER BY DESC(?n) LIMIT 257 OFFSET 17000",
         2 << 20,
         "OrderBy",
         false,

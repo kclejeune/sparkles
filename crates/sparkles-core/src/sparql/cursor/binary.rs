@@ -71,6 +71,10 @@ pub(super) fn probe_side(node: &Node) -> usize {
 /// Hash / spill partition key for [`Binary`] and [`JoinSpill`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum JoinKey {
+    /// No equality to partition on. One build stream is joined in chunks.
+    Blocks,
+    /// SPARQL value equality, with a residual expression on candidate pairs.
+    Equality(usize, usize),
     /// Single shared column `(probe_col, build_col)`.
     Single(usize, usize),
     /// Composite hash of multiple shared columns that are bound on every probe row (used by
@@ -91,6 +95,7 @@ impl JoinKey {
     #[inline]
     pub(super) fn build_key(&self, table: &Table, row: usize) -> Id {
         match self {
+            JoinKey::Blocks | JoinKey::Equality(..) => unreachable!("not an identity index"),
             JoinKey::Single(_, b) => table.cols[*b][row],
             JoinKey::Composite { build_cols, .. } => {
                 composite_key(build_cols, |c| table.cols[c][row])
@@ -101,7 +106,7 @@ impl JoinKey {
     #[inline]
     pub(super) fn probe_cols(&self) -> Option<&[usize]> {
         match self {
-            JoinKey::Single(_, _) => None,
+            JoinKey::Blocks | JoinKey::Equality(..) | JoinKey::Single(_, _) => None,
             JoinKey::Composite { probe_cols, .. } => Some(probe_cols),
         }
     }
@@ -336,6 +341,8 @@ impl Binary {
         self.counts = None;
         self.index = None;
         self.index_key = None;
+        self.equality_index = None;
+        self.range_index = None;
     }
 
     pub(super) fn set_probe(&mut self, probe: Option<Buffer>) {
@@ -359,6 +366,7 @@ impl Binary {
             return Ok(());
         }
         let index = match &key {
+            JoinKey::Blocks | JoinKey::Equality(..) => unreachable!("not an identity index"),
             JoinKey::Single(p, b) => {
                 let certain = self
                     .shared
@@ -423,9 +431,6 @@ impl Binary {
         // The most the input's operators took above what the query held before, while
         // making one batch, as the ledger's peak shows when it rises.
         let mut demand = 0u64;
-        // A synthetic threshold must not reject builds that have no key to
-        // partition. Inspect each appended batch only until a usable key appears.
-        let mut partitionable = false;
         loop {
             let (live, peak) = (ctx.live_bytes(), ctx.mem_peak());
             let Some(batch) = child.next(ctx, options, options.batch_rows)? else {
@@ -442,12 +447,11 @@ impl Binary {
                 .saturating_mul(4)
                 .max(demand.saturating_sub(held));
             let grown = threshold.filter(|&threshold| {
-                partitionable
-                    && build
-                        .charge
-                        .bytes()
-                        .saturating_add(super::capacity_bytes(&batch.table))
-                        > threshold
+                build
+                    .charge
+                    .bytes()
+                    .saturating_add(super::capacity_bytes(&batch.table))
+                    > threshold
                     && build.table.len > 0
             });
             let appended = match grown {
@@ -459,13 +463,7 @@ impl Binary {
                 // quarter of the room it had, or less than a few of the input's batches, so
                 // that the input can still give its next batch.
                 Ok(()) => {
-                    if threshold.is_some() && !partitionable {
-                        partitionable = self.preferred.iter().any(|&(_, b)| {
-                            batch.table.cols[b].iter().any(|value| !value.is_undef())
-                        });
-                    }
-                    if partitionable
-                        && let Some(threshold) = threshold
+                    if let Some(threshold) = threshold
                         && ctx.memory_room() < (threshold / 2).max(next_batch)
                     {
                         let error = ctx.memory_exceeded(threshold);
@@ -478,13 +476,13 @@ impl Binary {
                 Err(error) => return Err(error),
             }
         }
-        if let Some((p, b)) = self.equality {
-            self.equality_index = Some(EqualityIndex::new(ctx, &build.table, b, p)?);
-            self.build = Some(build);
-            return Ok(());
-        }
-        if let Some(spec) = &self.range {
-            self.range_index = RangeIndex::new(ctx, &build.table, &self.probe_vars, spec)?;
+        if self.equality.is_some() || self.range.is_some() {
+            if let Err(error) = self.index_condition(ctx, &build.table) {
+                if spills(ctx, &error) {
+                    return self.start_spill(ctx, children, options, build, None, error);
+                }
+                return Err(error);
+            }
             self.build = Some(build);
             return Ok(());
         }
@@ -505,6 +503,16 @@ impl Binary {
             }
         }
         self.build = Some(build);
+        Ok(())
+    }
+
+    /// The same candidate index is valid for a whole input or a single build chunk.
+    pub(super) fn index_condition(&mut self, ctx: &Ctx, build: &Table) -> Result<()> {
+        if let Some((p, b)) = self.equality {
+            self.equality_index = Some(EqualityIndex::new(ctx, build, b, p)?);
+        } else if let Some(spec) = &self.range {
+            self.range_index = RangeIndex::new(ctx, build, &self.probe_vars, spec)?;
+        }
         Ok(())
     }
 
@@ -601,8 +609,7 @@ impl Binary {
     }
 
     /// Partition the build input to disk: the rows read so far in `build`, the batch
-    /// `pending` that did not fit, and the rest of the input. A join without a key to
-    /// partition on fails with `error`, the budget error that started the spill.
+    /// `pending` that did not fit, and the rest of the input.
     fn start_spill(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -616,10 +623,11 @@ impl Binary {
         // The rows read so far choose the key. A first batch that did not fit has no
         // rows before it, and build rows that leave every shared column unbound select
         // nothing, so the pending batch chooses the key then.
-        let Some(key) =
+        let key = if let Some((probe, build)) = self.equality {
+            JoinKey::Equality(probe, build)
+        } else {
             self.select_spill_key(ctx, &build.table, pending.as_ref().map(|b| &b.table))?
-        else {
-            return Err(error);
+                .unwrap_or(JoinKey::Blocks)
         };
         let child = &mut children[1 - self.probe_side];
         let spill = JoinSpill::start(ctx, self, key, build, pending, child, options, error)?;
@@ -725,8 +733,6 @@ impl Binary {
     /// Parents that spill can use this room for their remaining passes.
     pub(super) fn release_working_sets(&mut self) {
         self.clear_index();
-        self.equality_index = None;
-        self.range_index = None;
         self.build = None;
         self.set_probe(None);
         self.spill = None;

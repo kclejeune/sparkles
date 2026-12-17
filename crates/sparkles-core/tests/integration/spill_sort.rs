@@ -142,6 +142,35 @@ fn numbered_distinct_can_spill_partially_ordered_scan_input() {
 }
 
 #[test]
+fn deep_offsets_spill_and_keep_stable_prefixes() {
+    let s = store(30_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = spill(tmp.path());
+    for order in ["?o", "DESC(?o) ?s", "(STR(?o))"] {
+        let q = format!("SELECT ?s ?o {{ ?s <urn:p> ?o }} ORDER BY {order}");
+        let expected = query(s.snapshot(), &q, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap()
+            .iter()
+            .map(|row| row.values().to_vec())
+            .collect::<Vec<_>>();
+        for offset in [24_000, 29_990, 31_000] {
+            let before = spill.written_bytes();
+            let slice = format!("{q} LIMIT 37 OFFSET {offset}");
+            let rows = run(&s, &slice, MEMORY, Some(spill.clone()), None).unwrap();
+            assert_eq!(
+                rows,
+                expected[offset.min(expected.len())..(offset + 37).min(expected.len())],
+                "{slice}"
+            );
+            assert!(spill.written_bytes() > before);
+            assert_eq!(spill.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn spilled_order_by_matches_eager_order_with_ties_and_expressions() {
     let s = store(60_000);
     let tmp = tempfile::tempdir().unwrap();

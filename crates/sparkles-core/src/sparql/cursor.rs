@@ -5698,6 +5698,10 @@ impl Operator {
                         counters.insert("spilledBytes".into(), stats.written.into());
                         counters.insert("spillPartitions".into(), stats.partitions.into());
                         counters.insert("spillLevels".into(), stats.levels.into());
+                        counters.insert("spillBuildReads".into(), stats.build_reads.into());
+                        counters.insert("spillProbeReads".into(), stats.probe_reads.into());
+                        counters
+                            .insert("spillUnboundBuildReads".into(), stats.unbound_reads.into());
                         if stats.chunks > 0 {
                             counters.insert("spillChunks".into(), stats.chunks.into());
                         }

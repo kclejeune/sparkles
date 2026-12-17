@@ -9251,6 +9251,20 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
     // A DISTINCT that the planner moved below its sort so that it may spill keeps the
     // sort, which spills too, where a top-k heap would hold its `k` rows in memory.
     let spilling = |order: &Node| {
+        // Keep the Slice above the ordinary external sort when even the fixed
+        // slots of the prefix would consume the heap's share. Reserve the
+        // remaining half for decoded keys, the child and output batches.
+        if ctx.spill.is_some()
+            && let Kind::OrderBy { keys, .. } = &order.kind
+        {
+            use super::sortkey::{Entry, SortKey};
+            let slot = size_of::<Entry<u32>>()
+                .saturating_add(keys.len().saturating_mul(size_of::<SortKey>()))
+                .saturating_add(order.vars.len().saturating_mul(size_of::<Id>()));
+            if limit.unwrap_or(0).saturating_mul(slot) as u64 > ctx.memory_room() / 2 {
+                return true;
+            }
+        }
         order
             .children
             .first()
