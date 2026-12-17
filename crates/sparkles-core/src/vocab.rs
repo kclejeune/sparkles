@@ -39,23 +39,6 @@ const FSST_ROOM: usize = 64;
 /// Every key of a front-coded block, as a mask of [`Vocab::decode_block_with`].
 const ALL_KEYS: u32 = (1 << FC_BLOCK) - 1;
 
-/// How many bytes of key `i` of a front-coded block a decode of the keys in `wanted`
-/// (a bit per key) needs, given the entry after it: all of a wanted key
-/// (`usize::MAX`), and of another key the bytes that the next key takes from it, its
-/// shared-prefix length. A key that gives the next no more than its own shared prefix
-/// is not decoded at all, and another only up to what the next takes, so a lookup of
-/// one key decodes little more than that key. This holds for plain and FSST suffixes
-/// alike, so a long key in the block is not rebuilt for a short neighbour (item 948).
-/// The need of a key after the last wanted one does not arise, since decoding stops
-/// there.
-#[inline(always)]
-fn lookahead(wanted: u32, i: usize, next: Option<Entry>) -> usize {
-    match next {
-        Some(e) if wanted >> i & 1 == 0 => e.shared,
-        _ => usize::MAX,
-    }
-}
-
 /// Front-coded blocks per entry of the sparse index (`vocab.idx`).
 const IDX_BLOCKS: usize = 128;
 const IDX_MAGIC: &[u8; 8] = b"SPKVIDX1";
@@ -1279,26 +1262,35 @@ impl Vocab {
         // Under checked non-polling decoders, capacity changes only through our own
         // reservations below, so cache it in a register across entries.
         let mut cap = key.capacity();
-        let mut e = self.entry::<F>(data, &mut pos, true);
+        // The prefix surviving a chain of skipped keys is the minimum of
+        // their shared lengths through the next wanted key. Inspect each
+        // header once and never rebuild a long abandoned prefix.
+        let mut entries = [Entry::default(); FC_BLOCK];
+        let mut needs = [usize::MAX; FC_BLOCK];
+        for (i, slot) in entries.iter_mut().enumerate().take(last + 1) {
+            *slot = self.entry::<F>(data, &mut pos, i == 0);
+        }
+        for i in (0..last).rev() {
+            if wanted >> i & 1 == 0 {
+                needs[i] = entries[i + 1].shared.min(needs[i + 1]);
+            }
+        }
         if !S::CHECKED {
             for i in 0..=last {
-                let next = (i < last).then(|| self.entry::<F>(data, &mut pos, false));
-                let need = lookahead(wanted, i, next);
+                let e = entries[i];
+                let need = needs[i];
                 self.step::<F>(data, e, (start + i) as u64, need, key, false);
                 if wanted >> i & 1 == 1 && !each(i, e.shared, key, scratch)? {
                     return Ok(e.shared);
                 }
-                if let Some(n) = next {
-                    e = n;
-                }
             }
-            return Ok(e.shared);
+            return Ok(entries[last].shared);
         }
         if !F && !S::POLLS && !S::EXACT_GROW {
             // Checked plain-suffix fast path: keep the tight register-friendly loop.
             for at in 0..=last {
-                let next = (at < last).then(|| self.entry::<F>(data, &mut pos, false));
-                let nd = lookahead(wanted, at, next);
+                let e = entries[at];
+                let nd = needs[at];
                 if nd <= e.shared {
                     key.truncate(nd);
                 } else {
@@ -1322,42 +1314,18 @@ impl Vocab {
                 if wanted >> at & 1 == 1 && !each(at, e.shared, key, scratch)? {
                     return Ok(e.shared);
                 }
-                if let Some(n) = next {
-                    e = n;
-                }
             }
-            return Ok(e.shared);
+            return Ok(entries[last].shared);
         }
-        let mut entries = [Entry::default(); FC_BLOCK];
-        let mut needs = [0usize; FC_BLOCK];
-        if S::POLLS {
-            entries[0] = e;
-            for slot in entries.iter_mut().take(last + 1).skip(1) {
-                *slot = self.entry::<F>(data, &mut pos, false);
-            }
-            // Propagate required prefix lengths backward so a single-key read never
-            // reconstructs a longer unrelated prefix shared only by earlier entries.
-            for at in (0..=last).rev() {
-                needs[at] = if wanted >> at & 1 == 1 {
-                    usize::MAX
-                } else {
-                    entries[at + 1].shared.min(needs[at + 1])
-                };
-            }
-        }
+        let mut last_shared = 0;
         for at in 0..=last {
             if S::POLLS {
                 scratch.checkpoint("reconstructing vocabulary entry")?;
             }
             let id = (start + at) as u64;
-            let (next, nd) = if S::POLLS {
-                e = entries[at];
-                (None, needs[at])
-            } else {
-                let next = (at < last).then(|| self.entry::<F>(data, &mut pos, false));
-                let nd = lookahead(wanted, at, next);
-                (next, nd)
-            };
+            let e = entries[at];
+            last_shared = e.shared;
+            let nd = needs[at];
             if S::POLLS {
                 key.truncate(e.shared.min(nd));
             }
@@ -1510,14 +1478,11 @@ impl Vocab {
             if wanted >> at & 1 == 1 && !each(at, e.shared, key, scratch)? {
                 break;
             }
-            if let Some(n) = next {
-                e = n;
-            }
         }
         if S::POLLS {
             scratch.checkpoint("completed vocabulary reconstruction")?;
         }
-        Ok(e.shared)
+        Ok(last_shared)
     }
 
     /// The entry at `pos` (advanced past it), the first of its block when `first`.
@@ -1760,8 +1725,18 @@ impl Vocab {
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.get_sorted_checked_in(ids, &mut Vec::new(), reserve, f)
+    }
+
+    pub(crate) fn get_sorted_checked_in<E>(
+        &self,
+        ids: &[u64],
+        key: &mut Vec<u8>,
+        reserve: impl FnMut(usize) -> std::result::Result<(), E>,
+        f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let mut scratch = CheckedScratch::<_, false> { reserve };
-        self.get_sorted_with(ids, &mut Vec::new(), &mut scratch, f, true)
+        self.get_sorted_with(ids, key, &mut scratch, f, true)
     }
 
     /// [`Vocab::get_sorted_checked`] with an optional raw-block prefilter. Before
@@ -2638,11 +2613,9 @@ impl Vocab {
         if ioacct::profiling() {
             ioacct::vocab_find();
             let _t = ioacct::timer(Phase::VocabFind);
-            self.find_with::<true, _, _>(key, &mut Unlimited)
-                .unwrap_or_else(|e| match e {})
+            self.find_with::<true>(key)
         } else {
-            self.find_with::<false, _, _>(key, &mut Unlimited)
-                .unwrap_or_else(|e| match e {})
+            self.find_with::<false>(key)
         }
     }
 
@@ -2725,47 +2698,19 @@ impl Vocab {
         Ok(block)
     }
 
-    /// Unified binary search over front-coded blocks, generic over [`BlockScratch`].
-    /// Under [`Unlimited`], uses the zero-rebuild LCP in-block scan. The checked
-    /// projection path admits its reconstruction scratch.
     #[inline(always)]
-    fn find_with<const P: bool, S: BlockScratch<E>, E>(
-        &self,
-        key: &[u8],
-        scratch: &mut S,
-    ) -> std::result::Result<std::result::Result<u64, u64>, E> {
-        let Some(b) = self.find_block_with::<P, S, E>(key, scratch)? else {
-            return Ok(Err(0));
+    fn find_with<const P: bool>(&self, key: &[u8]) -> std::result::Result<u64, u64> {
+        let Some(b) = self
+            .find_block_with::<P, _, _>(key, &mut Unlimited)
+            .unwrap_or_else(|e| match e {})
+        else {
+            return Err(0);
         };
-        if !S::CHECKED {
-            return Ok(if self.fsst.is_some() {
-                self.find_in_block::<P, true>(b, key)
-            } else {
-                self.find_in_block::<P, false>(b, key)
-            });
+        if self.fsst.is_some() {
+            self.find_in_block::<P, true>(b, key)
+        } else {
+            self.find_in_block::<P, false>(b, key)
         }
-        let mut result = Err(((b + 1) * FC_BLOCK).min(self.len as usize) as u64);
-        let mut buf = Vec::new();
-        self.decode_block_dispatch::<P, S, E>(
-            b,
-            ALL_KEYS,
-            &mut buf,
-            scratch,
-            &mut |at, _, actual, scratch| {
-                Ok(match compare_bytes_with::<S, E>(actual, key, scratch)? {
-                    std::cmp::Ordering::Less => true,
-                    std::cmp::Ordering::Equal => {
-                        result = Ok((b * FC_BLOCK + at) as u64);
-                        false
-                    }
-                    std::cmp::Ordering::Greater => {
-                        result = Err((b * FC_BLOCK + at) as u64);
-                        false
-                    }
-                })
-            },
-        )?;
-        Ok(result)
     }
 
     /// Find `probe` in block `b`, whose first key is not above it: `Ok(id)` when it is
@@ -2868,8 +2813,9 @@ impl Vocab {
         key: &[u8],
         reserve: impl FnMut(usize) -> crate::error::Result<()>,
     ) -> crate::error::Result<std::result::Result<u64, u64>> {
-        let mut scratch = ExactScratch { reserve };
-        self.find_with::<false, _, crate::error::Error>(key, &mut scratch)
+        // Check the caller's budget even when no reconstruction is needed.
+        let mut reserve = reserve;
+        self.find_exact_controlled(key, |_| reserve(0))
     }
 
     /// Id range `[lo, hi)` of keys with the given byte prefix.
@@ -4116,29 +4062,18 @@ mod tests {
         }
         writer.finish().unwrap();
         let v = Vocab::open(dir.path()).unwrap();
-        for allowed in [0, 1] {
-            let observed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let seen = observed.clone();
-            crate::algo::set_projection_observer(Some(std::sync::Arc::new(move |event| {
-                if let crate::algo::ProjectionEvent::Materialized("vocab-scratch-allocated", _) =
-                    event
-                {
-                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            })));
-            let mut calls = 0;
-            let result = v.find_with_checked(&keys[2], |_| {
-                calls += 1;
-                if calls > allowed {
-                    Err(crate::Error::Cancelled)
-                } else {
-                    Ok(())
-                }
-            });
-            crate::algo::set_projection_observer(None);
-            assert!(matches!(result, Err(crate::Error::Cancelled)));
-            assert_eq!(observed.load(std::sync::atomic::Ordering::Relaxed), allowed);
-        }
+        assert_eq!(
+            v.find_with_checked(&keys[2], |n| {
+                assert_eq!(n, 0);
+                Ok(())
+            })
+            .unwrap(),
+            Ok(2)
+        );
+        assert!(matches!(
+            v.find_with_checked(&keys[2], |_| Err(crate::Error::Cancelled)),
+            Err(crate::Error::Cancelled)
+        ));
         assert_eq!(
             v.get_with_fallible(2, |_| Ok(()), |key| key.to_vec())
                 .unwrap(),
@@ -4264,6 +4199,44 @@ mod tests {
                     Ok::<_, usize>(Some(keys[3].clone())),
                 );
                 assert_eq!(key.as_ptr(), allocation);
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_shared_prefix_needs_no_long_sibling_scratch() {
+        let long = "x".repeat(64 << 10);
+        let keys = [
+            format!("a{long}1").into_bytes(),
+            format!("a{long}2").into_bytes(),
+            b"az".to_vec(),
+        ];
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_codec(dir.path(), &keys, fsst);
+            let vocab = Vocab::open(dir.path()).unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(
+                vocab.get_with_checked_in(
+                    2,
+                    &mut buf,
+                    |n| if n <= 256 { Ok(()) } else { Err(n) },
+                    |key| key.to_vec()
+                ),
+                Ok(Some(keys[2].clone()))
+            );
+            for probe in [b"ay".as_slice(), b"az", b"az1", keys[1].as_slice()] {
+                assert_eq!(
+                    vocab
+                        .find_with_checked(probe, |n| {
+                            assert_eq!(n, 0);
+                            Ok(())
+                        })
+                        .unwrap(),
+                    keys.binary_search_by(|k| k.as_slice().cmp(probe))
+                        .map(|n| n as u64)
+                        .map_err(|n| n as u64)
+                );
             }
         }
     }

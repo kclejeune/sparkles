@@ -469,6 +469,12 @@ pub(crate) fn change_log_bytes() -> usize {
     BuildPlan::new(&mut BuildOptions::default()).map_or(0, BuildPlan::change_tap_bytes)
 }
 
+/// Streaming compaction never allocates a bulk sort. Give its concurrent
+/// working sets the corresponding host-scaled phase allowance.
+pub(crate) fn merge_memory_bytes() -> u64 {
+    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(1792) as u64)
+}
+
 /// Bound the simultaneous row and key buffers of an incremental merge by
 /// the same share as the reference build's in-memory sort.
 pub(crate) fn staged_load_bytes() -> usize {
@@ -1019,7 +1025,8 @@ impl Builder {
         // the global id of each hot id
         let mut hot = vec![0u64; hot_keys as usize];
         if hot_keys > 0 {
-            let ids = maps.read(batches.len(), hot_keys)?;
+            let (ids, _lease) =
+                maps.read_with_room(batches.len(), hot_keys, 0, &|| self.interrupted())?;
             for (&h, g) in hot_order.iter().zip(ids) {
                 hot[h as usize] = g;
             }
@@ -1225,7 +1232,8 @@ impl Builder {
                 for (b, out) in group.iter().zip(parts) {
                     let qp = self.tmp.path().join(format!("b{}.q", b.id));
                     let bad = || Error::Corrupt(format!("batch file {}", qp.display()));
-                    let mut map = maps.read_with_room(b.pos, b.keys, b.hot)?;
+                    let (mut map, _lease) =
+                        maps.read_with_room(b.pos, b.keys, b.hot, &|| self.interrupted())?;
                     if b.hot > 0 {
                         let hp = self.tmp.path().join(format!("b{}.h", b.id));
                         for h in hotkeys::read_list(&hp, b.hot)? {

@@ -2337,7 +2337,7 @@ mod streaming_full {
     }
 
     enum AdmitFailure {
-        /// Only the non-binding `sort_mem_quads * 32` heuristic ceiling was exceeded.
+        /// Only the non-binding merge working-set ceiling was exceeded.
         HeuristicFallback,
         /// A binding memory limit (`max_memory_bytes` or `private_memory`) refused admission.
         Binding(Error),
@@ -2577,10 +2577,65 @@ mod streaming_full {
             || tag_bits == Tag::Date as u64
     }
 
-    /// Compact `old_vocab_id -> new_vocab_id` table.
+    /// The merge visits surviving old ids in increasing order. This bounds
+    /// sparse pairs by the live count, and discontinuities in the sequence
+    /// of output ids by the number of new terms interleaved with survivors.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RemapPlan {
+        Dense(bool),
+        Sparse,
+        RankSelect,
+    }
+
+    impl RemapPlan {
+        pub(super) fn choose(
+            len: usize,
+            live: usize,
+            delta: usize,
+            narrow: bool,
+        ) -> Result<(Self, u64)> {
+            let dense = len.checked_mul(if narrow { 4 } else { 8 });
+            let sparse = live.checked_mul(size_of::<(usize, u64)>());
+            let ranked = len
+                .div_ceil(64)
+                .checked_add(live.min(delta))
+                .and_then(|n| n.checked_mul(size_of::<(u64, u64)>()));
+            [
+                (Self::Dense(narrow), dense),
+                (Self::Sparse, sparse),
+                (Self::RankSelect, ranked),
+            ]
+            .into_iter()
+            .filter_map(|(plan, bytes)| Some((plan, bytes? as u64)))
+            .filter(|&(_, bytes)| bytes <= isize::MAX as u64)
+            .min_by_key(|&(_, bytes)| bytes)
+            .ok_or_else(|| Error::invalid("vocabulary remap size overflow"))
+        }
+
+        pub(super) fn allocate(self, len: usize, live: usize, delta: usize) -> RemapTable {
+            match self {
+                Self::Dense(narrow) => RemapTable::new(len, narrow),
+                Self::Sparse => RemapTable::Sparse(Vec::with_capacity(live)),
+                Self::RankSelect => RemapTable::RankSelect {
+                    ranks: vec![(0, 0); len.div_ceil(64)],
+                    gaps: Vec::with_capacity(live.min(delta)),
+                    count: 0,
+                },
+            }
+        }
+    }
+
     pub(super) enum RemapTable {
         U32(Vec<u32>),
         U64(Vec<u64>),
+        Sparse(Vec<(usize, u64)>),
+        RankSelect {
+            // Per word, the live mask and the number of survivors before it.
+            ranks: Vec<(u64, u64)>,
+            // Select the output id by adding the cumulative gap at this rank.
+            gaps: Vec<(u64, u64)>,
+            count: u64,
+        },
     }
 
     impl RemapTable {
@@ -2597,6 +2652,19 @@ mod streaming_full {
             match self {
                 RemapTable::U32(v) => v[old] = new_id as u32,
                 RemapTable::U64(v) => v[old] = new_id,
+                Self::Sparse(pairs) => pairs.push((old, new_id)),
+                Self::RankSelect { ranks, gaps, count } => {
+                    let (mask, prefix) = &mut ranks[old / 64];
+                    if *mask == 0 {
+                        *prefix = *count;
+                    }
+                    *mask |= 1u64 << (old % 64);
+                    let gap = new_id - *count;
+                    if gaps.last().map_or(0, |p| p.1) != gap {
+                        gaps.push((*count, gap));
+                    }
+                    *count += 1;
+                }
             }
         }
 
@@ -2609,35 +2677,57 @@ mod streaming_full {
                     .filter(|&x| x != DEAD_U32)
                     .map(u64::from),
                 RemapTable::U64(v) => v.get(old).copied().filter(|&x| x != DEAD_U64),
+                Self::Sparse(pairs) => pairs
+                    .binary_search_by_key(&old, |p| p.0)
+                    .ok()
+                    .map(|i| pairs[i].1),
+                Self::RankSelect { ranks, gaps, .. } => {
+                    let &(mask, prefix) = ranks.get(old / 64)?;
+                    let bit = 1u64 << (old % 64);
+                    if mask & bit == 0 {
+                        return None;
+                    }
+                    let rank = prefix + u64::from((mask & (bit - 1)).count_ones());
+                    let i = gaps.partition_point(|p| p.0 <= rank);
+                    Some(rank + if i == 0 { 0 } else { gaps[i - 1].1 })
+                }
             }
         }
 
         /// Verify that every live base vocabulary id maps to a valid 60-bit payload in
         /// strictly increasing order.
-        pub(super) fn is_strictly_monotonic_for(&self, live_bits: &[u64], len: usize) -> bool {
+        pub(super) fn is_strictly_monotonic_for(
+            &self,
+            live_bits: &[u64],
+            len: usize,
+            check: &dyn Fn() -> Result<()>,
+        ) -> Result<bool> {
             let mut prev: Option<u64> = None;
             for (w_idx, &word) in live_bits.iter().enumerate() {
+                if w_idx.is_multiple_of(64) {
+                    check()?;
+                }
                 let mut w = word;
                 while w != 0 {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let old = w_idx * 64 + bit;
                     if old >= len {
-                        return false;
+                        return Ok(false);
                     }
                     let Some(new_id) = self.get(old) else {
-                        return false;
+                        return Ok(false);
                     };
                     if new_id > crate::id::PAYLOAD_MASK {
-                        return false;
+                        return Ok(false);
                     }
                     if prev.is_some_and(|p| new_id <= p) {
-                        return false;
+                        return Ok(false);
                     }
                     prev = Some(new_id);
                 }
             }
-            true
+            Ok(true)
         }
 
         /// Translate one id from a surviving base quad; returns `None` for any unmapped
@@ -2684,7 +2774,7 @@ mod streaming_full {
 
     /// Memory admission tracker for streaming compaction working sets.
     ///
-    /// Separates the non-binding heuristic ceiling (`sort_mem_quads * 32`, which may fall
+    /// Separates the non-binding merge ceiling (which may fall
     /// back to `Builder`) from binding limits (`store.opts.max_memory_bytes` and
     /// `store.private_memory`, whose refusals return `Error::BudgetExceeded`).
     struct StreamingMemory {
@@ -3459,7 +3549,7 @@ mod streaming_full {
             return Ok(Outcome::Fallback("base vocabulary exceeds 60-bit payload"));
         }
 
-        let heuristic_limit = (bopts.sort_mem_quads as u64).saturating_mul(32);
+        let heuristic_limit = crate::builder::merge_memory_bytes();
         let mem = Mutex::new(StreamingMemory::new(
             heuristic_limit,
             o.max_memory_bytes,
@@ -3471,7 +3561,9 @@ mod streaming_full {
 
         // ---- 1. Liveness scan (tombstones subtracted before translation) & tag proof ----
         let bitset_words = base_vocab_len.div_ceil(64);
-        let bitset_bytes = (bitset_words as u64).saturating_mul(8);
+        let bitset_bytes = (bitset_words as u64)
+            .checked_mul(8)
+            .ok_or_else(|| Error::invalid("vocabulary bitset size overflow"))?;
         let mut bitset_guard = AdmitGuard::new(&mem);
         if let Err(abort) = bitset_guard.try_admit(bitset_bytes) {
             return abort.into_outcome("memory budget exceeded by base vocabulary liveness bitset");
@@ -3677,10 +3769,21 @@ mod streaming_full {
 
         // Pre-check memory admission for remap tables, vocabulary writer, and at least one
         // permutation worker BEFORE creating any files in `dir`.
-        let live_base_count: u64 = live_base.iter().map(|w| u64::from(w.count_ones())).sum();
-        let max_new_terms = live_base_count.saturating_add(live_delta_count);
+        let mut live_base_count = 0u64;
+        for words in live_base.chunks(4096) {
+            interrupt()?;
+            live_base_count += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+        }
+        let max_new_terms = live_base_count
+            .checked_add(live_delta_count)
+            .ok_or_else(|| Error::invalid("merged vocabulary length overflow"))?;
         let use_u32 = max_new_terms < u64::from(DEAD_U32);
-        let base_remap_bytes = (base_vocab_len as u64).saturating_mul(if use_u32 { 4 } else { 8 });
+        let (remap_plan, base_remap_bytes) = RemapPlan::choose(
+            base_vocab_len,
+            live_base_count as usize,
+            live_delta_count as usize,
+            use_u32,
+        )?;
         let delta_remap_bytes = if live_delta_count == 0 {
             0
         } else {
@@ -3819,7 +3922,11 @@ mod streaming_full {
             }
         };
 
-        let mut base_remap = RemapTable::new(base_vocab_len, use_u32);
+        let mut base_remap = remap_plan.allocate(
+            base_vocab_len,
+            live_base_count as usize,
+            live_delta_count as usize,
+        );
         let mut delta_remap: FxHashMap<u64, u64> =
             FxHashMap::with_capacity_and_hasher(live_delta_count as usize, Default::default());
         let mut di = 0usize;
@@ -4143,12 +4250,14 @@ mod streaming_full {
         };
 
         let mut id_chunk: Vec<u64> = Vec::with_capacity(VOCAB_CHUNK_IDS);
+        let mut decoder_guard = AdmitGuard::new(&mem);
+        let mut decoder_admitted = 0u64;
+        let mut decoder_key = Vec::new();
         let mut process_chunk = |chunk: &[u64]| -> Result<Option<&'static str>> {
             interrupt()?;
-            let mut decoder_guard = AdmitGuard::new(&mem);
-            let mut decoder_admitted = 0u64;
-            let res = g.vocab.get_sorted_checked(
+            let res = g.vocab.get_sorted_checked_in(
                 chunk,
+                &mut decoder_key,
                 |new_cap| -> std::result::Result<(), MergeAbort> {
                     let target = new_cap as u64;
                     if target > decoder_admitted {
@@ -4218,7 +4327,6 @@ mod streaming_full {
                     )
                 },
             );
-            drop(decoder_guard);
             match res {
                 Ok(()) => Ok(None),
                 Err(MergeAbort::Error(e)) => Err(e),
@@ -4227,6 +4335,16 @@ mod streaming_full {
         };
 
         for (w_idx, &word) in live_base.iter().enumerate() {
+            if w_idx.is_multiple_of(4096) {
+                interrupt()?;
+            }
+            // Never split a front-coded block across consecutive decodes.
+            if id_chunk.len() + word.count_ones() as usize > VOCAB_CHUNK_IDS {
+                if let Some(why) = process_chunk(&id_chunk)? {
+                    return Ok(Outcome::Fallback(why));
+                }
+                id_chunk.clear();
+            }
             let mut w = word;
             while w != 0 {
                 let bit = w.trailing_zeros() as usize;
@@ -4234,12 +4352,6 @@ mod streaming_full {
                 let id = w_idx * 64 + bit;
                 if id < base_vocab_len {
                     id_chunk.push(id as u64);
-                    if id_chunk.len() == VOCAB_CHUNK_IDS {
-                        if let Some(why) = process_chunk(&id_chunk)? {
-                            return Ok(Outcome::Fallback(why));
-                        }
-                        id_chunk.clear();
-                    }
                 }
             }
         }
@@ -4248,6 +4360,8 @@ mod streaming_full {
         {
             return Ok(Outcome::Fallback(why));
         }
+        drop(decoder_key);
+        drop(decoder_guard);
         drop(id_chunk);
         drop(id_chunk_guard);
 
@@ -4275,7 +4389,7 @@ mod streaming_full {
         drop(delta_entries);
         drop(delta_entries_guard);
 
-        if !base_remap.is_strictly_monotonic_for(&live_base, base_vocab_len) {
+        if !base_remap.is_strictly_monotonic_for(&live_base, base_vocab_len, &**interrupt)? {
             return Ok(Outcome::Fallback(
                 "base vocabulary remapping failed monotonicity verification",
             ));
@@ -4865,6 +4979,45 @@ mod tests {
     }
 
     #[test]
+    fn streaming_full_remap_costs_and_ranks_match_dense_at_word_boundaries() {
+        use streaming_full::RemapPlan::{self, Dense, RankSelect, Sparse};
+        let len = 65_537;
+        let cases = [(1, 7, RankSelect), (997, 7, Sparse), (1, len, Dense(true))];
+        for (step, delta, expected) in cases {
+            let live = (0..len).step_by(step).count();
+            let (chosen, bytes) = RemapPlan::choose(len, live, delta, true).unwrap();
+            assert_eq!(chosen, expected);
+            let mut dense = Dense(true).allocate(len, live, delta);
+            let mut sparse = Sparse.allocate(len, live, delta);
+            let mut ranked = RankSelect.allocate(len, live, delta);
+            for (rank, old) in (0..len).step_by(step).enumerate() {
+                let id = (rank + (1 + rank / 64).min(delta)) as u64;
+                for map in [&mut dense, &mut sparse, &mut ranked] {
+                    map.set(old, id);
+                }
+            }
+            for old in 0..=len {
+                assert_eq!(sparse.get(old), dense.get(old));
+                assert_eq!(ranked.get(old), dense.get(old));
+            }
+            let actual = |map: &streaming_full::RemapTable| {
+                use streaming_full::RemapTable::*;
+                match map {
+                    U32(v) => v.capacity() * 4,
+                    U64(v) => v.capacity() * 8,
+                    Sparse(v) => v.capacity() * size_of::<(usize, u64)>(),
+                    RankSelect { ranks, gaps, .. } => (ranks.capacity() + gaps.capacity()) * 16,
+                }
+            };
+            let sizes = [actual(&dense), actual(&sparse), actual(&ranked)];
+            assert_eq!(bytes as usize, *sizes.iter().min().unwrap());
+            eprintln!(
+                "remap len {len}, live {live}, delta bound {delta}, heap bytes dense/sparse/rank-select {sizes:?}, selected {chosen:?}"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_full_unchanged_tags_and_monotonicity_proof() {
         for tag in [
             Tag::Special,
@@ -4905,7 +5058,11 @@ mod tests {
             remap.set(4, 5);
             remap.set(5, 9);
             remap.set(7, 12);
-            assert!(remap.is_strictly_monotonic_for(&live_bits, 8));
+            assert!(
+                remap
+                    .is_strictly_monotonic_for(&live_bits, 8, &|| Ok(()))
+                    .unwrap()
+            );
 
             // Surviving base ids stay strictly ordered across tags and remapped vocab ids.
             let sample = [
@@ -4946,7 +5103,11 @@ mod tests {
             equal.set(4, 4);
             equal.set(5, 9);
             equal.set(7, 12);
-            assert!(!equal.is_strictly_monotonic_for(&live_bits, 8));
+            assert!(
+                !equal
+                    .is_strictly_monotonic_for(&live_bits, 8, &|| Ok(()))
+                    .unwrap()
+            );
 
             // Reversed target id breaks strict monotonicity.
             let mut reversed = streaming_full::RemapTable::new(8, use_u32);
@@ -4955,7 +5116,11 @@ mod tests {
             reversed.set(4, 5);
             reversed.set(5, 9);
             reversed.set(7, 12);
-            assert!(!reversed.is_strictly_monotonic_for(&live_bits, 8));
+            assert!(
+                !reversed
+                    .is_strictly_monotonic_for(&live_bits, 8, &|| Ok(()))
+                    .unwrap()
+            );
 
             // Missing live mapping fails verification.
             let mut missing = streaming_full::RemapTable::new(8, use_u32);
@@ -4963,13 +5128,21 @@ mod tests {
             missing.set(2, 4);
             missing.set(5, 9);
             missing.set(7, 12);
-            assert!(!missing.is_strictly_monotonic_for(&live_bits, 8));
+            assert!(
+                !missing
+                    .is_strictly_monotonic_for(&live_bits, 8, &|| Ok(()))
+                    .unwrap()
+            );
         }
 
         // Payload exceeding 60 bits fails verification.
         let mut overflow = streaming_full::RemapTable::new(2, false);
         overflow.set(0, crate::id::PAYLOAD_MASK + 1);
-        assert!(!overflow.is_strictly_monotonic_for(&[1u64], 2));
+        assert!(
+            !overflow
+                .is_strictly_monotonic_for(&[1u64], 2, &|| Ok(()))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -5119,7 +5292,7 @@ mod tests {
     #[test]
     fn streaming_full_mixed_heuristic_and_binding_never_bypasses_and_preserves_store_opts_contract()
     {
-        // 1. Mixed heuristic (`sort_mem_quads: 1` = 32 B) + binding `CompactOptions::max_memory_bytes`
+        // 1. A small sort and a binding compaction limit
         // must NOT bypass into the unadmitted reference builder.
         let dir = tempfile::tempdir().unwrap();
         let mixed_root = dir.path().join("mixed-binding");
@@ -5156,7 +5329,7 @@ mod tests {
         let err = mixed
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
-                max_memory_bytes: Some(32 << 20),
+                max_memory_bytes: Some(1024),
                 progress: Some(Arc::new({
                     let msgs = msgs.clone();
                     move |m: &str| msgs.lock().push(m.to_string())
@@ -5176,8 +5349,7 @@ mod tests {
             "binding limit must never fall back to unadmitted Builder, saw {collected:?}"
         );
 
-        // 2. Mixed heuristic (`sort_mem_quads: 1`) + `private_memory` must likewise refuse
-        // instead of bypassing into `Builder`.
+        // 2. A generous private pool admits streaming even with a one-row sort.
         let parent = sparkles_budget::MemoryDomain::new().parent(|_| Ok(()), |_| {});
         let priv_store = Store::private_memory(
             StoreOptions {
@@ -5196,16 +5368,19 @@ mod tests {
             &crate::sparql::QueryOptions::default(),
         )
         .unwrap();
-        let err = priv_store
+        let report = priv_store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
                 ..Default::default()
             })
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::BudgetExceeded(_)),
-            "private_memory + tight heuristic must return BudgetExceeded, got {err}"
-        );
+            .unwrap();
+        assert_eq!(report.quads, 1);
+        crate::sparql::update::update(
+            &priv_store,
+            "INSERT DATA { <urn:b> <urn:p> \"c\" }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
 
         // 3. `force_reference_full: true` must NOT bypass binding compaction limits (either
         // `CompactOptions::max_memory_bytes` or `private_memory`).
@@ -5542,13 +5717,13 @@ mod tests {
     }
 
     #[test]
-    fn streaming_full_falls_back_cleanly_on_tight_memory_budget() {
+    fn streaming_full_admits_merge_independently_of_sort_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let opts = StoreOptions {
             bulk_threshold: 0,
             build: crate::builder::BuildOptions {
-                sort_mem_quads: 1, // 32 bytes -> forces streaming memory admission fallback
+                sort_mem_quads: 1,
                 ..Default::default()
             },
             ..Default::default()
@@ -5586,10 +5761,10 @@ mod tests {
         assert_eq!(report.mode, "full");
         assert_eq!(report.quads, 50);
         assert!(
-            !collected
+            collected
                 .iter()
-                .any(|m| m.starts_with("streaming full compaction:")),
-            "tight sort_mem_quads should fall back to reference builder, saw {collected:?}"
+                .any(|m| m == streaming_full::STREAMING_FULL_COMPLETE),
+            "a one-row sort must still admit the streaming merge, saw {collected:?}"
         );
         let check = crate::check::check(&root, &Default::default()).unwrap();
         assert_eq!(

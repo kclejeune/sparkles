@@ -3,8 +3,8 @@
 //! Each batch's partial vocabulary is a file of its sorted distinct keys in blocks (see
 //! [`write_partial`]), with a sample of every [`SAMPLE_EVERY`]th key and the byte offset
 //! of its block kept in memory. Keys taken from the samples split the key space into
-//! ranges, and each range is merged by a task of its own: it seeks every batch file to
-//! the range's first key, merges the keys of the range, keeps the distinct ones
+//! ranges, and a worker merges consecutive ranges. It seeks every batch file to
+//! its first key, merges the keys of each range, keeps the distinct ones
 //! front-coded, and writes each batch key's id, in rank order, to the map file (see
 //! [`Maps`]). The ranges are appended to the vocabulary in key order as they complete.
 //!
@@ -28,7 +28,9 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// Every this many keys of a partial vocabulary, a sample is kept.
 pub(super) const SAMPLE_EVERY: u64 = 4096;
@@ -39,6 +41,8 @@ const BLOCK_KEYS: u64 = 256;
 const BLOCK_BYTES: usize = 16 << 10;
 /// Map entries buffered per batch before they are written.
 const MAP_BUF: usize = 4096;
+/// Read consecutive records together, without fetching other batches' bytes.
+const MAP_TILE: usize = 64 << 10;
 /// Bytes of map records a range collects before it appends them to the map file.
 const MAP_FLUSH: usize = 1 << 20;
 /// Bytes of partial vocabularies per range of the merge, about.
@@ -160,38 +164,91 @@ pub(super) struct Maps {
     records: Vec<Vec<MapRecord>>,
     /// the first global id of each range
     starts: Vec<u64>,
+    read_pool: ParentHandle,
+    #[cfg(test)]
+    reads: AtomicUsize,
 }
 
 impl Maps {
-    /// The global ids of the keys of batch `part` (which has `keys` keys), in rank order.
-    pub(super) fn read(&self, part: usize, keys: u64) -> Result<Vec<u64>> {
-        self.read_with_room(part, keys, 0)
-    }
-
-    pub(super) fn read_with_room(&self, part: usize, keys: u64, hot: u64) -> Result<Vec<u64>> {
+    /// The output lease stays with the caller through batch translation. The
+    /// tile is released immediately after reading the last record.
+    pub(super) fn read_with_room(
+        &self,
+        part: usize,
+        keys: u64,
+        hot: u64,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<u64>, MemoryLease)> {
         let bad = || Error::Corrupt("vocabulary map record".into());
-        let mut out = Vec::with_capacity((keys + hot) as usize);
+        let mut records = self.records.get(part).ok_or_else(bad)?.as_slice();
+        let bytes = keys
+            .checked_add(hot)
+            .and_then(|n| n.checked_mul(8))
+            .filter(|&n| n <= isize::MAX as u64)
+            .ok_or_else(bad)?;
+        check()?;
+        let grant = self.read_pool.reserve(bytes).map_err(memory::refused)?;
+        let mut out = Vec::with_capacity(bytes as usize / 8);
+        let mut tile = self.read_pool.reserve(0).map_err(memory::refused)?;
         let mut buf = Vec::new();
-        for r in self.records.get(part).ok_or_else(bad)? {
-            buf.resize(r.len as usize, 0);
-            self.file.read_exact_at(&mut buf, r.offset)?;
-            let (mut pos, mut id) = (0, 0u64);
-            for i in 0..r.count {
-                let v = read_varint_checked(&buf, &mut pos).ok_or_else(bad)?;
-                id = if i == 0 { v } else { id + v };
-                out.push(self.starts[r.range] + id);
+        while let Some(first) = records.first() {
+            check()?;
+            let mut len = 0;
+            let mut count = 0;
+            for r in records {
+                if r.len == 0
+                    || r.len as usize > MAP_TILE
+                    || r.count == 0
+                    || r.count as usize > MAP_BUF
+                {
+                    return Err(bad());
+                }
+                if first.offset.checked_add(len as u64) != Some(r.offset)
+                    || len + r.len as usize > MAP_TILE
+                {
+                    break;
+                }
+                len += r.len as usize;
+                count += 1;
             }
-            if pos != buf.len() {
-                return Err(bad());
+            if len > buf.capacity() {
+                let old = tile.bytes();
+                tile.try_grow(len as u64).map_err(memory::refused)?;
+                buf.reserve_exact(len - buf.len());
+                tile.shrink(old).map_err(memory::refused)?;
             }
+            buf.resize(len, 0);
+            self.file.read_exact_at(&mut buf, first.offset)?;
+            #[cfg(test)]
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let mut tile_data = buf.as_slice();
+            for r in &records[..count] {
+                check()?;
+                let (data, tail) = tile_data.split_at(r.len as usize);
+                tile_data = tail;
+                let start = *self.starts.get(r.range).ok_or_else(bad)?;
+                let (mut pos, mut id) = (0, 0u64);
+                if (out.len() as u64)
+                    .checked_add(u64::from(r.count))
+                    .is_none_or(|n| n > keys)
+                {
+                    return Err(bad());
+                }
+                for _ in 0..r.count {
+                    let v = read_varint_checked(data, &mut pos).ok_or_else(bad)?;
+                    id = id.checked_add(v).ok_or_else(bad)?;
+                    out.push(start.checked_add(id).ok_or_else(bad)?);
+                }
+                if pos != data.len() {
+                    return Err(bad());
+                }
+            }
+            records = &records[count..];
         }
         if out.len() as u64 != keys {
-            return Err(Error::Corrupt(format!(
-                "vocabulary map of {} ids for {keys} keys",
-                out.len()
-            )));
+            return Err(bad());
         }
-        Ok(out)
+        Ok((out, grant))
     }
 
     /// Delete the map file.
@@ -235,11 +292,15 @@ pub(super) fn merge(
 ) -> Result<(u64, Maps)> {
     // Each range can open every nonempty part. Include reader and map,
     // two growable block buffers, key and heap head, plus worker scratch.
+    let cursor_pool = plan.share(1280);
     let cursor_bytes = parts
         .iter()
         .filter(|p| p.keys != 0)
-        .fold(8 * MIB, |n, p| n.saturating_add(160 * 1024 + 8 * p.max_key));
-    let cursor_pool = plan.share(1280);
+        .try_fold(8 * MIB, |n, p| {
+            n.checked_add(160 * 1024)?
+                .checked_add(p.max_key.checked_mul(8)?)
+        })
+        .ok_or_else(|| memory::exceeded(cursor_pool, usize::MAX))?;
     if cursor_bytes > cursor_pool {
         return Err(memory::exceeded(cursor_pool, cursor_bytes));
     }
@@ -251,16 +312,24 @@ pub(super) fn merge(
         .collect();
     all.sort_unstable();
     all.dedup();
-    let bytes: u64 = parts.iter().map(|p| p.bytes).sum();
+    let bytes = parts
+        .iter()
+        .try_fold(0u64, |n, p| n.checked_add(p.bytes))
+        .ok_or_else(|| Error::invalid("partial vocabulary size overflow"))?;
     // A part contributes at most one short record per range, plus
     // full MAP_BUF records. Both pending and final directories can coexist.
-    let full = parts.iter().map(|p| p.keys / MAP_BUF as u64).sum::<u64>() as usize;
+    let full = parts
+        .iter()
+        .try_fold(0usize, |n, p| {
+            n.checked_add(usize::try_from(p.keys / MAP_BUF as u64).ok()?)
+        })
+        .ok_or_else(|| memory::exceeded(plan.share(256), usize::MAX))?;
     let record_limit = plan.share(256) / 128;
     let max_ranges = record_limit.saturating_sub(full) / parts.len().max(1);
     if max_ranges == 0 {
         return Err(memory::exceeded(
             plan.share(256),
-            (full + parts.len()).saturating_mul(128),
+            full.saturating_add(parts.len()).saturating_mul(128),
         ));
     }
     let ranges = (threads.max(1) * 4)
@@ -270,7 +339,7 @@ pub(super) fn merge(
     let mut bounds: Vec<&[u8]> = (1..ranges).map(|i| all[i * all.len() / ranges]).collect();
     bounds.dedup();
     let ranges = bounds.len() + 1;
-    let next = AtomicUsize::new(0);
+    let stopped = std::sync::atomic::AtomicBool::new(false);
     let held = memory::pool(plan.share(RANGE_MEMORY));
     let map_path = tmp.join("vocab-map");
     let map_file: MapFile = Mutex::new((
@@ -281,7 +350,7 @@ pub(super) fn merge(
     let mut w = match codec {
         VocabCodec::Front => VocabWriter::create(dir)?,
         VocabCodec::Fsst => {
-            let [a, b] = training_sample(parts)?;
+            let [a, b] = training_sample(parts, interrupted)?;
             let a: Vec<&[u8]> = a.iter().map(|k| &k[..]).collect();
             let b: Vec<&[u8]> = b.iter().map(|k| &k[..]).collect();
             VocabWriter::create_fsst(dir, fsst::Encoder::train([&a, &b]))?
@@ -290,19 +359,32 @@ pub(super) fn merge(
     let mut records: Vec<Vec<MapRecord>> = (0..parts.len()).map(|_| Vec::new()).collect();
     let mut starts = Vec::with_capacity(ranges);
     let written: Result<()> = std::thread::scope(|s| {
-        for _ in 0..threads.max(1).min(ranges) {
+        let workers = threads.max(1).min(ranges);
+        for worker in 0..workers {
             let tx = tx.clone();
-            let (next, bounds, held, map_file) = (&next, &bounds, &held, &map_file);
+            let (stopped, bounds, held, map_file) = (&stopped, &bounds, &held, &map_file);
             s.spawn(move || {
-                loop {
-                    let r = next.fetch_add(1, Ordering::Relaxed);
-                    if r >= ranges {
+                let mut cursors = Vec::new();
+                let first = worker * ranges / workers;
+                for r in first..(worker + 1) * ranges / workers {
+                    if stopped.load(Ordering::Relaxed) {
                         return;
                     }
                     let lo = r.checked_sub(1).map(|i| bounds[i]);
                     let hi = bounds.get(r).copied();
-                    let out = interrupted()
-                        .and_then(|()| merge_range(tmp, parts, r, lo, hi, held, map_file));
+                    let out = interrupted().and_then(|()| {
+                        if r == first {
+                            for (i, p) in parts.iter().enumerate() {
+                                interrupted()?;
+                                if p.keys != 0
+                                    && let Some(c) = seek(parts, i, lo, interrupted)?
+                                {
+                                    cursors.push(c);
+                                }
+                            }
+                        }
+                        merge_range(tmp, &mut cursors, r, hi, held, map_file, interrupted)
+                    });
                     let failed = out.is_err();
                     if tx.send((r, out)).is_err() || failed {
                         return;
@@ -317,7 +399,7 @@ pub(super) fn merge(
         for (r, out) in rx.iter() {
             let out = out.inspect_err(|_| {
                 // the other threads take no further range
-                next.store(ranges, Ordering::Relaxed);
+                stopped.store(true, Ordering::Relaxed);
             })?;
             done.insert(r, out);
             while let Some(out) = done.remove(&starts.len()) {
@@ -327,7 +409,10 @@ pub(super) fn merge(
                 match out.keys {
                     RangeKeys::Memory(bytes, reserved) => {
                         let mut r = &bytes[..];
-                        for _ in 0..out.terms {
+                        for i in 0..out.terms {
+                            if i.is_multiple_of(BLOCK_KEYS) {
+                                interrupted()?;
+                            }
                             read_front_coded(&mut r, &mut key)?;
                             w.push(&key)?;
                         }
@@ -337,7 +422,10 @@ pub(super) fn merge(
                     RangeKeys::File(path) => {
                         let mut f = BufReader::with_capacity(1 << 20, File::open(&path)?);
                         tmp_bytes.add(Tmp::VocabRanges, f.get_ref().metadata()?.len());
-                        for _ in 0..out.terms {
+                        for i in 0..out.terms {
+                            if i.is_multiple_of(BLOCK_KEYS) {
+                                interrupted()?;
+                            }
                             read_front_coded(&mut f, &mut key)?;
                             w.push(&key)?;
                         }
@@ -364,6 +452,9 @@ pub(super) fn merge(
         file,
         records,
         starts,
+        read_pool: memory::pool(plan.share(192)),
+        #[cfg(test)]
+        reads: AtomicUsize::new(0),
     });
     if let Err(e) = written.and(flushed.map_err(Error::from)) {
         let _ = std::fs::remove_file(&map_path);
@@ -384,7 +475,7 @@ const TRAIN_BLOCKS: usize = 64;
 /// vocabulary, which shares a shorter prefix, but a table trained on these suffixes
 /// codes the merged suffixes as well as one trained on those (measured on the DBpedia
 /// and 10.5M vocabularies). Each kind takes up to [`fsst::TRAIN_BYTES`].
-fn training_sample(parts: &[Partial]) -> Result<[Vec<Vec<u8>>; 2]> {
+fn training_sample(parts: &[Partial], check: &dyn Fn() -> Result<()>) -> Result<[Vec<Vec<u8>>; 2]> {
     let mut out: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
     for (kind, out) in out.iter_mut().enumerate() {
         let at: Vec<(usize, u64)> = parts
@@ -400,6 +491,7 @@ fn training_sample(parts: &[Partial]) -> Result<[Vec<Vec<u8>>; 2]> {
         let step = at.len().div_ceil(TRAIN_BLOCKS).max(1);
         let (mut bytes, mut block, mut comp) = (0, Vec::new(), Vec::new());
         for &(part, offset) in at.iter().step_by(step) {
+            check()?;
             if bytes >= fsst::TRAIN_BYTES {
                 break;
             }
@@ -417,11 +509,16 @@ fn training_sample(parts: &[Partial]) -> Result<[Vec<Vec<u8>>; 2]> {
             while pos < block.len() {
                 let shared = read_varint_checked(&block, &mut pos).ok_or_else(bad)? as usize;
                 let n = read_varint_checked(&block, &mut pos).ok_or_else(bad)? as usize;
-                let rest = block.get(pos..pos + n).ok_or_else(bad)?;
-                if shared > key.len() {
+                let end = pos.checked_add(n).ok_or_else(bad)?;
+                let rest = block.get(pos..end).ok_or_else(bad)?;
+                if shared > key.len()
+                    || shared
+                        .checked_add(n)
+                        .is_none_or(|len| len > parts[part].max_key)
+                {
                     return Err(bad());
                 }
-                pos += n;
+                pos = end;
                 let first = key.is_empty();
                 key.truncate(shared);
                 key.extend_from_slice(rest);
@@ -442,8 +539,11 @@ struct Cursor {
     block: Vec<u8>,
     pos: usize,
     comp: Vec<u8>,
-    /// the key read last
+    /// The next key to emit. A range boundary leaves it in place.
     key: Vec<u8>,
+    exhausted: bool,
+    #[cfg(test)]
+    decoded: u64,
     /// rank of the next key
     rank: u64,
     keys: u64,
@@ -485,23 +585,18 @@ impl Cursor {
             .block
             .get(self.pos..self.pos.saturating_add(len))
             .ok_or_else(bad)?;
-        if shared > self.key.len() {
+        if shared > self.key.len() || shared.checked_add(len).is_none_or(|n| n > self.max_key) {
             return Err(bad());
         }
         self.key.truncate(shared);
         self.key.extend_from_slice(rest);
         self.pos += len;
         self.rank += 1;
-        Ok(true)
-    }
-
-    /// The next key, or `None` at the end of the partial vocabulary or at a key not below
-    /// `hi`.
-    fn next(&mut self, hi: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
-        if !self.advance()? || hi.is_some_and(|h| *self.key >= *h) {
-            return Ok(None);
+        #[cfg(test)]
+        {
+            self.decoded += 1;
         }
-        Ok(Some(self.key.clone()))
+        Ok(true)
     }
 
     fn put(&mut self, out: &mut MapOut, id: u64) -> Result<()> {
@@ -557,9 +652,12 @@ impl MapOut<'_> {
         }
         let base = {
             let mut f = self.file.lock();
-            f.0.write_all(&self.buf)?;
             let base = f.1;
-            f.1 += self.buf.len() as u64;
+            let end = base
+                .checked_add(self.buf.len() as u64)
+                .ok_or_else(|| Error::invalid("vocabulary map length overflow"))?;
+            f.0.write_all(&self.buf)?;
+            f.1 = end;
             base
         };
         self.records
@@ -588,10 +686,20 @@ impl KeysOut {
             f.write_all(bytes)?;
             return Ok(());
         }
-        let need = (self.mem.len() + bytes.len()) as u64;
+        let need = self
+            .mem
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| Error::invalid("vocabulary range size overflow"))?
+            as u64;
         if need > self.reserved.bytes() {
             let old = self.reserved.bytes();
-            let next = need.max(old * 2).next_multiple_of(RANGE_STEP);
+            let Some(next) = old
+                .checked_mul(2)
+                .and_then(|n| need.max(n).checked_next_multiple_of(RANGE_STEP))
+            else {
+                return self.spill(bytes);
+            };
             // Admit the replacement before releasing the old capacity.
             if self.reserved.try_grow(next).is_err() {
                 return self.spill(bytes);
@@ -628,13 +736,18 @@ impl KeysOut {
 }
 
 /// Open partial vocabulary `part` at the first key not below `lo`.
-fn seek(parts: &[Partial], part: usize, lo: Option<&[u8]>) -> Result<(Cursor, Option<Vec<u8>>)> {
+fn seek(
+    parts: &[Partial],
+    part: usize,
+    lo: Option<&[u8]>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<Cursor>> {
     let p = &parts[part];
     let f = File::open(&p.voc)?;
     let (mut rank, mut offset) = (0, 0);
     if let Some(lo) = lo {
-        // the last sample below `lo`
-        let i = p.samples.partition_point(|s| *s.2 < *lo);
+        // the last sample at or below `lo`
+        let i = p.samples.partition_point(|s| *s.2 <= *lo);
         if i > 0 {
             (rank, offset) = (p.samples[i - 1].0, p.samples[i - 1].1);
         }
@@ -647,6 +760,9 @@ fn seek(parts: &[Partial], part: usize, lo: Option<&[u8]>) -> Result<(Cursor, Op
         pos: 0,
         comp: Vec::new(),
         key: Vec::new(),
+        exhausted: false,
+        #[cfg(test)]
+        decoded: 0,
         rank,
         keys: p.keys,
         max_key: p.max_key,
@@ -654,24 +770,26 @@ fn seek(parts: &[Partial], part: usize, lo: Option<&[u8]>) -> Result<(Cursor, Op
         map: Vec::new(),
     };
     while c.advance()? {
+        if c.rank.is_multiple_of(BLOCK_KEYS) {
+            check()?;
+        }
         if lo.is_none_or(|lo| *c.key >= *lo) {
-            let first = c.key.clone();
-            return Ok((c, Some(first)));
+            return Ok(Some(c));
         }
     }
-    Ok((c, None))
+    Ok(None)
 }
 
 /// Merge the keys in `[lo, hi)` of every partial vocabulary, keep the distinct ones
 /// front-coded, and append the ids of the batches' keys in the range to the map file.
 fn merge_range(
     tmp: &Path,
-    parts: &[Partial],
+    cursors: &mut [Cursor],
     r: usize,
-    lo: Option<&[u8]>,
     hi: Option<&[u8]>,
     held: &ParentHandle,
     map_file: &MapFile,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<RangeOut> {
     let mut out = KeysOut {
         mem: Vec::new(),
@@ -686,40 +804,42 @@ fn merge_range(
         pending: Vec::new(),
         records: Vec::new(),
     };
-    let mut cursors = Vec::with_capacity(parts.len());
     let mut heap = BinaryHeap::new();
-    for (i, p) in parts.iter().enumerate() {
-        if p.keys == 0 {
-            cursors.push(None);
-            continue;
+    for (i, c) in cursors.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            check()?;
         }
-        let (c, first) = seek(parts, i, lo)?;
-        match first {
-            Some(k) if hi.is_none_or(|h| *k < *h) => {
-                heap.push(Reverse((k, i)));
-                cursors.push(Some(c));
-            }
-            // the range holds none of its keys
-            _ => cursors.push(None),
+        if !c.exhausted && hi.is_none_or(|h| *c.key < *h) {
+            heap.push(Reverse((c.key.clone(), i)));
         }
     }
     let mut n = 0u64;
     let mut last: Vec<u8> = Vec::new();
     let mut buf = Vec::new();
+    let mut visits = 0u64;
     while let Some(Reverse((k, i))) = heap.pop() {
+        if visits.is_multiple_of(BLOCK_KEYS) {
+            check()?;
+        }
+        visits += 1;
         if n == 0 || k != last {
             front_code(&last, &k, n == 0, &mut buf);
             out.write(&buf)?;
             last = k;
             n += 1;
         }
-        let c = cursors[i].as_mut().unwrap();
+        let c = &mut cursors[i];
         c.put(&mut maps, n - 1)?;
-        if let Some(k) = c.next(hi)? {
-            heap.push(Reverse((k, i)));
+        if !c.advance()? {
+            c.exhausted = true;
+        } else if hi.is_none_or(|h| *c.key < *h) {
+            heap.push(Reverse((c.key.clone(), i)));
         }
     }
-    for c in cursors.iter_mut().flatten() {
+    for c in cursors {
+        if !c.map.is_empty() {
+            check()?;
+        }
         c.flush(&mut maps)?;
     }
     maps.append()?;
@@ -855,7 +975,9 @@ mod tests {
         let v = Vocab::open(dir.path()).unwrap();
         assert_eq!(v.is_fsst(), codec == VocabCodec::Fsst);
         for (i, keys) in sets.iter().enumerate() {
-            let ids = maps.read(i, keys.len() as u64).unwrap();
+            let (ids, _lease) = maps
+                .read_with_room(i, keys.len() as u64, 0, &|| Ok(()))
+                .unwrap();
             assert_eq!(ids.len(), keys.len());
             for (k, &id) in keys.iter().zip(&ids) {
                 assert_eq!(&v.get(id).unwrap(), k);
@@ -865,6 +987,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), parts.len() + 1);
         maps.remove().unwrap();
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), parts.len());
+    }
+
+    #[test]
+    fn adjacent_ranges_decode_once_and_tiles_obey_their_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let voc = tmp.join("part");
+        let keys: Vec<_> = (0..20 * MAP_BUF).map(|i| format!("<k{i:06}")).collect();
+        let metadata = Mutex::new(memory::pool(MIB).reserve(0).unwrap());
+        let (samples, bytes, max_key) = write_partial(
+            &voc,
+            keys.iter().map(String::as_bytes),
+            &metadata,
+            &Default::default(),
+        )
+        .unwrap();
+        let parts = [Partial {
+            voc,
+            keys: keys.len() as u64,
+            bytes,
+            max_key,
+            samples,
+        }];
+        let check = || Ok(());
+        let mut cursors = [seek(&parts, 0, None, &check).unwrap().unwrap()];
+        let path = tmp.join("map");
+        let file = Mutex::new((BufWriter::new(File::create(&path).unwrap()), 0));
+        let held = memory::pool(4 * MIB);
+        let mut records = Vec::new();
+        let mut starts = Vec::new();
+        let mut terms = 0;
+        let ends = [4095, 4096, 4097]
+            .into_iter()
+            .chain((2..=20).map(|i| i * MAP_BUF));
+        for (r, end) in ends.enumerate() {
+            let hi = keys.get(end).map(String::as_bytes);
+            let range = merge_range(tmp, &mut cursors, r, hi, &held, &file, &check).unwrap();
+            starts.push(terms);
+            terms += range.terms;
+            assert_eq!(terms, end as u64);
+            records.extend(range.records.into_iter().map(|(_, rec)| rec));
+        }
+        assert_eq!(cursors[0].decoded, terms);
+        assert!(cursors[0].exhausted);
+        file.into_inner().0.flush().unwrap();
+        let count = records.len();
+        let output = keys.len() * 8;
+        let peak = output + MAP_TILE;
+        let mut maps = Maps {
+            file: File::open(&path).unwrap(),
+            path,
+            starts,
+            records: vec![records],
+            read_pool: memory::pool(peak - 1),
+            reads: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            maps.read_with_room(0, terms, 0, &check),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert!(maps.read_pool.reserve((peak - 1) as u64).is_ok());
+        maps.read_pool = memory::pool(peak);
+        maps.reads.store(0, Ordering::Relaxed);
+        let (ids, grant) = maps.read_with_room(0, terms, 0, &check).unwrap();
+        assert!(ids.iter().copied().eq(0..terms));
+        assert_eq!(grant.bytes(), output as u64);
+        let reads = maps.reads.load(Ordering::Relaxed);
+        assert_eq!(reads, 2);
+        assert!(matches!(
+            maps.read_with_room(0, u64::MAX, 1, &check),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            maps.read_with_room(0, terms, 0, &|| Err(Error::Cancelled)),
+            Err(Error::Cancelled)
+        ));
+        eprintln!(
+            "cursor decoded {} keys for {terms} terms, {count} records in {reads} positioned reads, peak grant {peak} bytes",
+            cursors[0].decoded
+        );
     }
 
     #[test]
