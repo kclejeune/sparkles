@@ -400,6 +400,8 @@ impl TextSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinAlgo {
+    /// First-pair symmetric hash join on one certainly bound shared variable.
+    Ripple,
     Merge,
     Hash,
     Cross,
@@ -875,6 +877,10 @@ impl Node {
                 algo: JoinAlgo::Hash,
                 ..
             } => "HashJoin",
+            Kind::Join {
+                algo: JoinAlgo::Ripple,
+                ..
+            } => "RippleJoin",
             Kind::Join {
                 algo: JoinAlgo::Cross,
                 ..
@@ -7539,6 +7545,7 @@ pub(super) fn mk_join(a: Node, b: Node, algo: JoinAlgo, keys: Vec<VarId>, ctx: &
     let vars = union_vars(&a.vars, &b.vars);
     let certain = union_vars(&a.certain, &b.certain);
     let sorted = match algo {
+        JoinAlgo::Ripple => Vec::new(),
         JoinAlgo::Merge => vec![keys[0]],
         JoinAlgo::Hash => {
             // probe side (larger) order is preserved
@@ -7552,7 +7559,7 @@ pub(super) fn mk_join(a: Node, b: Node, algo: JoinAlgo, keys: Vec<VarId>, ctx: &
     };
     let base = match algo {
         JoinAlgo::Merge => (a.est + b.est) * merge_row_cost(),
-        JoinAlgo::Hash => hash_base(Costing::of(ctx).hash_build, a.est, b.est),
+        JoinAlgo::Hash | JoinAlgo::Ripple => hash_base(Costing::of(ctx).hash_build, a.est, b.est),
         JoinAlgo::Cross => a.est * b.est,
     };
     let cost = a.cost + b.cost + base + est;

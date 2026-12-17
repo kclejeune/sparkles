@@ -170,6 +170,55 @@ impl QuickQueries {
         h.finish()
     }
 
+    /// Keep the common main-branch JSON key cheap. A learned duration
+    /// includes inference and serialization, so it belongs to one request shape.
+    pub fn scoped(
+        key: u64,
+        branch: Option<&str>,
+        inference: (bool, Option<&str>, bool),
+        response: (&str, bool, &str, bool),
+        send: Option<usize>,
+    ) -> u64 {
+        if branch.is_none()
+            && inference == (false, None, false)
+            && response
+                == (
+                    "application/sparql-results+json",
+                    false,
+                    "text/turtle; charset=utf-8",
+                    false,
+                )
+            && send.is_none()
+        {
+            return key;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        (key, branch, inference, response, send).hash(&mut h);
+        h.finish()
+    }
+
+    /// Scheduler key for a router test with an explicit Accept header.
+    #[cfg(test)]
+    pub fn for_accept(dataset: &str, query: &str, accept: &str, send: Option<usize>) -> u64 {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::ACCEPT, accept.parse().unwrap());
+        let formats =
+            crate::negotiation::Formats::new(&crate::Params(Default::default()), &headers);
+        let (graph, native) = formats.graph();
+        Self::scoped(
+            Self::key(dataset, query),
+            None,
+            (false, None, false),
+            (
+                formats.solutions().media_type(),
+                formats.thrift(),
+                graph.media_type(),
+                native,
+            ),
+            send,
+        )
+    }
+
     /// What is remembered of the text with this key, in one snapshot. A failed
     /// concurrent request can change it, but cannot turn this hint into a different
     /// policy.
@@ -281,6 +330,59 @@ mod tests {
         assert_eq!(
             rt.block_on(async { tokio::spawn(async { 1 }).await.unwrap() }),
             1
+        );
+    }
+
+    #[test]
+    fn scheduler_history_is_scoped_to_branch_inference_and_writer() {
+        let base = QuickQueries::key("ds", "SELECT * {}");
+        let json = (
+            "application/sparql-results+json",
+            false,
+            "text/turtle; charset=utf-8",
+            false,
+        );
+        let plain = (false, None, false);
+        let scoped =
+            |branch, inf, response, send| QuickQueries::scoped(base, branch, inf, response, send);
+        let keys = [
+            scoped(None, plain, json, None),
+            scoped(Some("dev"), plain, json, None),
+            scoped(None, (true, None, false), json, None),
+            scoped(
+                None,
+                (false, Some("auto, profile owl-rl"), false),
+                json,
+                None,
+            ),
+            scoped(
+                None,
+                (false, Some("demand, profile owl-rl"), false),
+                json,
+                None,
+            ),
+            scoped(None, (false, None, true), json, None),
+            scoped(
+                None,
+                plain,
+                ("text/csv", false, "text/turtle; charset=utf-8", false),
+                None,
+            ),
+            scoped(None, plain, (json.0, true, json.2, false), None),
+            scoped(
+                None,
+                plain,
+                (json.0, false, "application/n-triples", false),
+                None,
+            ),
+            scoped(None, plain, json, Some(1)),
+        ];
+        assert_eq!(keys[0], base);
+        assert_eq!(
+            keys.into_iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            keys.len()
         );
     }
 

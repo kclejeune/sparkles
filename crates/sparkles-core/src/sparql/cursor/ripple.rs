@@ -22,7 +22,7 @@ use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
 use crate::sparql::expr::Expr;
-use crate::sparql::plan::{Kind, Node};
+use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -82,13 +82,30 @@ pub(super) struct Ripple {
     /// The equality's column in each input.
     key: [usize; 2],
     columns: Vec<(Option<usize>, Option<usize>)>,
-    expression: Expr,
+    expression: Option<Expr>,
     turn: usize,
     probe: Option<Probe>,
 }
 
 pub(super) fn eligible(node: &Node) -> bool {
-    node.children.len() == 2 && matches!(node.kind, Kind::KeyedJoin { ripple: true, .. })
+    node.children.len() == 2
+        && matches!(
+            node.kind,
+            Kind::KeyedJoin { ripple: true, .. }
+                | Kind::Join {
+                    algo: JoinAlgo::Ripple,
+                    ..
+                }
+        )
+}
+
+fn candidate_key(ctx: &Ctx, id: Id, identity: bool) -> Result<EqKey> {
+    if identity {
+        debug_assert!(!id.is_undef());
+        Ok(EqKey::Key(id))
+    } else {
+        eq_key(ctx, id)
+    }
 }
 
 impl Ripple {
@@ -105,11 +122,15 @@ impl Ripple {
     }
 
     pub(super) fn new(ctx: &Ctx, node: &Node) -> Result<Self> {
-        let Kind::KeyedJoin {
-            expr, left, right, ..
-        } = &node.kind
-        else {
-            unreachable!("a ripple join is a keyed join");
+        let (expression, left, right) = match &node.kind {
+            Kind::KeyedJoin {
+                expr, left, right, ..
+            } => (Some(expr.clone()), left, right),
+            Kind::Join {
+                algo: JoinAlgo::Ripple,
+                keys,
+            } => (None, &keys[0], &keys[0]),
+            _ => unreachable!("a ripple join"),
         };
         let (l, r) = (&node.children[0], &node.children[1]);
         let position = |vars: &[VarId], v: VarId| vars.iter().position(|x| *x == v);
@@ -138,7 +159,7 @@ impl Ripple {
             sides: [side()?, side()?],
             key,
             columns,
-            expression: expr.clone(),
+            expression,
             turn: 1,
             probe: None,
         })
@@ -243,7 +264,7 @@ impl Ripple {
                 if row.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                let k = eq_key(ctx, held.cols[key][row])?;
+                let k = candidate_key(ctx, held.cols[key][row], self.expression.is_none())?;
                 keys.push(k);
                 match k {
                     EqKey::Unbound => {}
@@ -295,7 +316,11 @@ impl Ripple {
             // a row of a batch that is only probed is keyed here, as the probe reaches it
             let k = match keys.get(probe.row) {
                 Some(k) => *k,
-                None => eq_key(ctx, held.cols[self.key[s]][probe.row])?,
+                None => candidate_key(
+                    ctx,
+                    held.cols[self.key[s]][probe.row],
+                    self.expression.is_none(),
+                )?,
             };
             let rows: &[u32] = match k {
                 EqKey::Unbound => &[],
@@ -354,9 +379,20 @@ impl Ripple {
             let empty = Table::new(Vec::new());
             let table = |s: usize| self.sides[s].held.as_ref().map_or(&empty, |b| &b.table);
             let (lp, rp): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
+            let Some(expression) = &self.expression else {
+                gather(
+                    &mut output.table,
+                    &self.columns,
+                    table(0),
+                    table(1),
+                    &lp,
+                    &rp,
+                );
+                continue;
+            };
             let mut merged = Table::new(vars.to_vec());
             gather(&mut merged, &self.columns, table(0), table(1), &lp, &rp);
-            let keep = exec::filter_mask(ctx, &merged, std::slice::from_ref(&self.expression))?;
+            let keep = exec::filter_mask(ctx, &merged, std::slice::from_ref(expression))?;
             let (lp, rp): (Vec<u32>, Vec<u32>) = lp
                 .iter()
                 .zip(&rp)
@@ -398,6 +434,83 @@ mod tests {
     use super::*;
     use crate::store::{Store, StoreOptions};
     use crate::{BudgetKind, Error};
+
+    #[test]
+    fn one_witness_does_not_build_either_large_values_input() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let x = ctx.var("x");
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let mut t = Table::new(vec![x]);
+        for row in 0..65537 {
+            t.push_row(&[Id::bnode(row)]);
+        }
+        let mut join = Node::leaf(
+            Kind::Join {
+                algo: JoinAlgo::Hash,
+                keys: vec![x],
+            },
+            vec![x],
+            65537.,
+            String::new(),
+        );
+        join.children = vec![
+            crate::sparql::exec::values_leaf(t.clone()),
+            crate::sparql::exec::values_leaf(t),
+        ];
+        let mut base = Ctx::new(store.snapshot());
+        assert_eq!(base.var("x"), x);
+        base.enable_cursor_accounting().unwrap();
+        let base = Arc::new(base);
+        base.attach_owner();
+        let mut full = Operator::build(
+            &base,
+            join.clone(),
+            super::super::FallbackPolicy::RejectMaterialization,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let baseline = full
+            .next(&base, &CursorOptions::default(), 1)
+            .unwrap()
+            .unwrap();
+        let full_time = started.elapsed();
+        assert_eq!(baseline.table.cols[0], [Id::bnode(0)]);
+        assert!(full.children.iter().any(|side| side.rows == 65537));
+        drop((baseline, full));
+        crate::sparql::demand::plan_slice(&ctx, &mut join, 0, Some(1));
+        assert!(matches!(
+            join.kind,
+            Kind::Join {
+                algo: JoinAlgo::Ripple,
+                ..
+            }
+        ));
+        let mut op = Operator::build(
+            &ctx,
+            join,
+            super::super::FallbackPolicy::RejectMaterialization,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let first = op
+            .next(&ctx, &CursorOptions::default(), 1)
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "First pull, full hash {} bytes {full_time:?}, ripple {} bytes {:?}",
+            base.mem_peak(),
+            ctx.mem_peak(),
+            started.elapsed()
+        );
+        assert!(ctx.mem_peak() < base.mem_peak());
+        assert_eq!(first.table.cols[0], [Id::bnode(0)]);
+        for side in &op.children {
+            assert!((1..=64).contains(&side.rows), "read {} rows", side.rows);
+        }
+    }
 
     #[test]
     fn refused_index_growth_leaves_its_allocations_unchanged() {

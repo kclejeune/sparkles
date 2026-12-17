@@ -257,14 +257,31 @@ impl PlanCache {
 #[derive(Default)]
 pub struct Decor {
     state: Mutex<State>,
-    /// outer rows answered by a probe
-    probed: AtomicU64,
-    /// outer rows evaluated per row while the key set was in use
-    per_row: AtomicU64,
+    pub(super) work: Arc<Work>,
     /// why the EXISTS was last left to per-row evaluation (EXPLAIN)
     reason: Mutex<Option<String>>,
     /// distinct outer keys of the cursor batches filtered before the key set was built
     seen: Mutex<Seen>,
+}
+
+/// Cursor plans keep only these counts when an operator drops its key sets.
+#[derive(Default)]
+pub(super) struct Work {
+    probed: AtomicU64,
+    per_row: AtomicU64,
+}
+
+impl Work {
+    pub(super) fn substitution(&self) {
+        self.per_row.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (
+            self.probed.load(Ordering::Relaxed),
+            self.per_row.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// The distinct outer keys of preceding batches. Small batches can accumulate
@@ -729,8 +746,7 @@ fn answers(
 ) -> Result<Option<Vec<bool>>> {
     // The probe's charge covers `found` and the answers, and it stays held while the
     // rows the key set cannot answer are evaluated.
-    let Some((found, held, complete)) = probe_rows(ctx, t, spec, t.len() as u64, true, warmup)?
-    else {
+    let Some((found, held, complete)) = probe_rows(ctx, t, spec, t.len() as u64, warmup)? else {
         return Ok(None);
     };
     if complete {
@@ -778,16 +794,13 @@ const UNKNOWN: u8 = 2;
 /// its key set, if it has (or gets) one, as [`ABSENT`], [`FOUND`] or [`UNKNOWN`], with
 /// the charge that covers the answers and `extra` bytes more for the caller's use of
 /// them, and whether every row has its answer, so that none is [`UNKNOWN`]. The caller
-/// holds the charge while it uses them. With
-/// `count_unknown`, the rows left to substitution are counted for EXPLAIN here, because
-/// the caller evaluates every one of them. Otherwise the evaluation counts those it
-/// reaches.
+/// holds the charge while it uses them. The expression evaluator counts substitutions, including batches
+/// that run before a key set is built.
 fn probe_rows<'a>(
     ctx: &'a Ctx,
     t: &Table,
     spec: &ExistsSpec,
     extra: u64,
-    count_unknown: bool,
     warmup: Option<&mut Warmup>,
 ) -> Result<Option<(Vec<u8>, Charge<'a>, bool)>> {
     let Some(build) = prepare(ctx, spec, t, warmup)? else {
@@ -831,6 +844,7 @@ fn probe_rows<'a>(
             .map(|id| set.contains(id) as u8)
             .collect();
         decor
+            .work
             .probed
             .fetch_add(found.len() as u64, Ordering::Relaxed);
         return Ok(Some((found, held, true)));
@@ -886,10 +900,7 @@ fn probe_rows<'a>(
             None => per_row += 1,
         }
     }
-    decor.probed.fetch_add(probed, Ordering::Relaxed);
-    if count_unknown {
-        decor.per_row.fetch_add(per_row, Ordering::Relaxed);
-    }
+    decor.work.probed.fetch_add(probed, Ordering::Relaxed);
     Ok(Some((found, held, per_row == 0)))
 }
 
@@ -929,10 +940,7 @@ impl Answers<'_> {
         match found.get(i).copied()? {
             FOUND => Some(true),
             ABSENT => Some(false),
-            _ => {
-                spec.decor.per_row.fetch_add(1, Ordering::Relaxed);
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -972,8 +980,7 @@ pub(super) fn nested_batch<'a>(
         if specs.iter().any(|(s, _)| *s == ptr) {
             continue;
         }
-        if let Some((found, charge, _)) = probe_rows(ctx, t, spec, 0, false, warmup.as_deref_mut())?
-        {
+        if let Some((found, charge, _)) = probe_rows(ctx, t, spec, 0, warmup.as_deref_mut())? {
             specs.push((ptr, found));
             held.push(charge);
         }
@@ -1969,10 +1976,7 @@ pub(super) fn explain(
                     .filter(|n| !n.starts_with(' '))
                     .map(|n| format!("?{n}"))
                     .collect();
-                let (probed, per_row) = (
-                    d.probed.load(Ordering::Relaxed),
-                    d.per_row.load(Ordering::Relaxed),
-                );
+                let (probed, per_row) = d.work.counts();
                 notes.push(format!(
                     "[{what} decorrelated on {}: {} keys from {} solutions, {probed} rows probed, {per_row} per row]",
                     vars.join(" "),
@@ -1985,6 +1989,11 @@ pub(super) fn explain(
                 add("existsPerRow", per_row);
             }
             _ => {
+                let (_, per_row) = d.work.counts();
+                if per_row != 0 {
+                    add("existsProbed", 0);
+                    add("existsPerRow", per_row);
+                }
                 if let Some(r) = &*d.reason.lock() {
                     notes.push(format!("[{what} per row: {r}]"));
                 }
@@ -2162,11 +2171,7 @@ mod borrowed_input_tests {
             _charge: None,
         }));
         let largest = crate::test_alloc::record_largest(|| {
-            assert!(
-                probe_rows(&ctx, &rows, &spec, 0, false, None)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(probe_rows(&ctx, &rows, &spec, 0, None).unwrap().is_none());
         });
         assert!(largest < slot_bytes, "probing allocated {largest} bytes");
         assert_eq!(ctx.live_bytes(), 0);

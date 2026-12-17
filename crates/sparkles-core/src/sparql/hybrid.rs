@@ -475,7 +475,7 @@ fn vector_ranks(
     let (table, c) = super::exec::vector_search(ctx, v, input, &spec.vector_vars)?;
     add_count(counters, "vectorHits", table.table.len());
     if let Some(m) = c.get("method") {
-        counters.insert("vectorMethod".into(), m.clone());
+        record_method(counters, m);
     }
     ranks(
         ctx,
@@ -485,6 +485,24 @@ fn vector_ranks(
         spec.graph_var,
         spec.vector_lower_better,
     )
+}
+
+fn record_method(counters: &mut Counters, method: &serde_json::Value) {
+    let current = counters
+        .entry("vectorMethod")
+        .or_insert_with(|| method.clone());
+    if current != method {
+        *current = "mixed".into();
+    }
+}
+
+#[test]
+fn mixed_vector_methods_do_not_report_only_the_last_search() {
+    let mut counters = Counters::default();
+    for method in ["exact", "exact", "hnsw", "exact"] {
+        record_method(&mut counters, &method.into());
+    }
+    assert_eq!(counters["vectorMethod"], "mixed");
 }
 
 fn add_count(counters: &mut Counters, name: &str, n: usize) {

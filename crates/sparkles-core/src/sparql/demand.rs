@@ -66,6 +66,35 @@ fn below_projections(mut node: &mut Node) -> &mut Node {
 /// against the smaller one, which it holds.
 fn orient_first_row(ctx: &Ctx, node: &mut Node) {
     let filtered = below_projections(node);
+    // A symmetric join can change which pair arrives first. Restrict it to
+    // unordered, effect-free first-row demand. With spill, retain the bounded
+    // partitioned path for a long search without a witness.
+    let mut remaining = MAX_NODES;
+    if let Kind::Join {
+        algo: JoinAlgo::Hash,
+        keys,
+    } = &filtered.kind
+        && let [key] = keys.as_slice()
+        && filtered.children.len() == 2
+        && filtered
+            .children
+            .iter()
+            .all(|side| side.est > WHOLE_ROWS as f64 && side.certain.contains(key))
+        && ctx.spill.is_none()
+        && !ctx.calls_extensions
+        && filtered.children[0]
+            .vars
+            .iter()
+            .all(|v| v == key || !filtered.children[1].vars.contains(v))
+        && plain(filtered, &mut remaining)
+    {
+        filtered.kind = Kind::Join {
+            algo: JoinAlgo::Ripple,
+            keys: vec![*key],
+        };
+        filtered.sorted.clear();
+        return;
+    }
     if let Kind::KeyedJoin { ripple, .. } = &mut filtered.kind {
         let batch_rows = super::cursor::CursorOptions::default().batch_rows;
         *ripple = filtered.children.len() == 2;
@@ -468,8 +497,8 @@ fn first_cost(node: &Node, want: f64, left: &mut usize) -> f64 {
         Kind::Join { algo, .. } if node.children.len() == 2 => {
             let [a, b] = [&node.children[0], &node.children[1]];
             let inputs = a.cost + b.cost;
-            if *algo == JoinAlgo::Merge {
-                // both inputs stream in key order
+            if matches!(algo, JoinAlgo::Merge | JoinAlgo::Ripple) {
+                // both inputs stream
                 first_cost(a, input_want(a), left)
                     + first_cost(b, input_want(b), left)
                     + own(inputs)

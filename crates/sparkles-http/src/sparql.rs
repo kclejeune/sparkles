@@ -419,6 +419,24 @@ pub async fn run_query(
         }
         inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", parts.join("\n")))
     };
+    let quick_key = inline::QuickQueries::scoped(
+        quick_key,
+        ds.branch
+            .as_ref()
+            .map(|b| b.name.read())
+            .as_deref()
+            .map(String::as_str),
+        (
+            opts.rdfs.is_some(),
+            opts.reasoning
+                .as_ref()
+                .map(|provider| provider.label())
+                .as_deref(),
+            inferences.0.is_some(),
+        ),
+        (sfmt.media_type(), thrift, rfmt.media_type(), native_graph),
+        send,
+    );
     opts.initial_bindings = bindings.initial;
     opts.list_bindings = bindings.lists;
     // A graph-algorithm call can take milliseconds on a cached projection and much

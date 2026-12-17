@@ -26,19 +26,29 @@ async fn select(app: &Router, q: &str, accept: &str) -> Resp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quick_query_runs_in_place_the_second_time_with_the_same_answer() {
     let s = server();
-    let q = "SELECT ?s ?n WHERE { ?s <http://xmlns.com/foaf/0.1/name> ?n } ORDER BY ?n";
-    ignore_time(q);
+    let q = "# response-specific history\nSELECT ?s ?n WHERE { ?s <http://xmlns.com/foaf/0.1/name> ?n } ORDER BY ?n";
     for accept in [
         "application/sparql-results+json",
         "text/csv",
         "application/x-sparkles+json",
     ] {
+        let key = crate::inline::QuickQueries::for_accept("ds", q, accept, None);
+        crate::QUICK.ignore_time(key);
+        assert_eq!(
+            crate::QUICK.history(key),
+            crate::inline::History::Unseen,
+            "no previous run for {accept}"
+        );
         let first = select(&s.app, q, accept).await;
         assert_eq!(first.status, StatusCode::OK, "{}", first.text());
-        let before = ran();
+        assert!(crate::QUICK.is_quick(key));
+        let before = crate::inline::ran_by_key(key);
         let second = select(&s.app, q, accept).await;
         assert_eq!(second.status, StatusCode::OK, "{}", second.text());
-        assert!(ran() > before, "the second run is in place ({accept})");
+        assert!(
+            crate::inline::ran_by_key(key) > before,
+            "the second run is in place ({accept})"
+        );
         if accept == "application/x-sparkles+json" {
             // the document carries timings, which differ between runs
             let (a, b) = (first.json(), second.json());
@@ -338,7 +348,8 @@ async fn a_quick_streamed_scan_runs_in_place_the_second_time() {
     };
     let rows = |r: &Resp| r.json()["rows"].as_array().unwrap().len();
     let q = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
-    let key = crate::inline::QuickQueries::key("scan", q);
+    let key =
+        crate::inline::QuickQueries::for_accept("scan", q, "application/x-sparkles+json", None);
     crate::QUICK.ignore_time(key);
     let first = send(&s.app, scan(q, "")).await;
     assert_eq!(first.status, StatusCode::OK, "{}", first.text());
@@ -359,7 +370,8 @@ async fn a_quick_streamed_scan_runs_in_place_the_second_time() {
     assert_eq!(second.json()["rows"], first.json()["rows"]);
     // a stream that `send` stops has not run the whole query
     let q = "SELECT ?o ?s WHERE { ?s <urn:p> ?o }";
-    let key = crate::inline::QuickQueries::key("scan", q);
+    let key =
+        crate::inline::QuickQueries::for_accept("scan", q, "application/x-sparkles+json", Some(10));
     crate::QUICK.ignore_time(key);
     let stopped = send(&s.app, scan(q, "?send=10")).await;
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.text());
@@ -605,7 +617,12 @@ async fn a_first_run_that_fails_to_answer_sends_the_next_run_to_the_pool() {
     assert_eq!(crate::QUICK.history(key), crate::inline::History::Slow);
     // a stream that `send` stops did not answer the whole query
     let q = "SELECT ?o ?s WHERE { ?s <urn:p> ?o }";
-    let key = crate::inline::QuickQueries::key("big", q);
+    let key = crate::inline::QuickQueries::for_accept(
+        "big",
+        q,
+        "application/sparql-results+json",
+        Some(10),
+    );
     for _ in 0..2 {
         let r = send(&s.app, request(q, "send=10")).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());

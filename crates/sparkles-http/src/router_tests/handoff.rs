@@ -106,7 +106,7 @@ async fn auto_cursor_runs_in_place_whole_while_explicit_streaming_stays_on_pool(
     load_turtle(&s.state, "handoff_small", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:ip:p> ?o }";
-    let key = QuickQueries::key("handoff_small", q);
+    let key = QuickQueries::for_accept("handoff_small", q, "application/x-sparkles+json", None);
     crate::QUICK.ignore_time(key);
 
     // 1. Default / `execution=auto` first run: opens and drains in place whole.
@@ -186,7 +186,7 @@ async fn small_cursor_exact_parity_across_all_solution_formats() {
         // Distinct query text per format so each format hits the unseen first-run in-place
         // cursor path instead of settling to the eager shortcut from an earlier format.
         let q = format!("# fmt-{idx}\nSELECT ?s ?o WHERE {{ ?s <urn:par:p> ?o }}");
-        let key = QuickQueries::key("handoff_parity", &q);
+        let key = QuickQueries::for_accept("handoff_parity", &q, accept, None);
         let (st_auto, h_auto, body_auto) =
             post_query(&s.app, "/handoff_parity/sparql?execution=auto", &q, accept).await;
         assert_eq!(st_auto, StatusCode::OK, "auto {fname}");
@@ -298,7 +298,7 @@ async fn in_place_cursor_hands_off_past_threshold_with_exact_parity_all_formats(
     ];
     for (idx, (fname, accept)) in formats.iter().enumerate() {
         let q = format!("# handoff-{idx}\nSELECT ?s ?o WHERE {{ ?s <urn:big:p> ?o }}");
-        let key = QuickQueries::key("handoff_big", &q);
+        let key = QuickQueries::for_accept("handoff_big", &q, accept, None);
         // First run: opens in place, exceeds 1 MiB, hands off to blocking pool.
         let (st_auto, h_auto, body_auto) =
             post_query(&s.app, "/handoff_big/sparql?execution=auto", &q, accept).await;
@@ -490,7 +490,7 @@ async fn max_result_bytes_enforced_on_in_place_handoff_and_streaming() {
     let s_big = pool_server(Some(limit), None);
     load_turtle(&s_big.state, "lim_big", data);
     let q_big = "SELECT ?s ?o WHERE { ?s <urn:lim:p> ?o }";
-    let key = QuickQueries::key("lim_big", q_big);
+    let key = QuickQueries::for_accept("lim_big", q_big, "text/tab-separated-values", None);
     for mode in ["auto", "streaming"] {
         let req = Request::post(format!("/lim_big/sparql?execution={mode}"))
             .header(header::CONTENT_TYPE, "application/sparql-query")
@@ -780,7 +780,7 @@ async fn single_oversized_row_hands_off_with_bounded_initial_chunk() {
     .enumerate()
     {
         let q = format!("# huge-row-{idx}\nSELECT ?s ?o WHERE {{ ?s <urn:huge:p> ?o }}");
-        let key = QuickQueries::key("big_row", &q);
+        let key = QuickQueries::for_accept("big_row", &q, accept, None);
         let req = Request::post("/big_row/sparql?execution=auto")
             .header(header::CONTENT_TYPE, "application/sparql-query")
             .header(header::ACCEPT, *accept)
@@ -909,7 +909,7 @@ async fn dropping_unread_in_place_whole_cursor_body_records_cancelled() {
     load_turtle(&s.state, "drop_whole", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:drop:p> ?o }";
-    let key = QuickQueries::key("drop_whole", q);
+    let key = QuickQueries::for_accept("drop_whole", q, "text/tab-separated-values", None);
     let req = Request::post("/drop_whole/sparql?execution=auto")
         .header(header::CONTENT_TYPE, "application/sparql-query")
         .header(header::ACCEPT, "text/tab-separated-values")
@@ -959,7 +959,7 @@ async fn failed_initial_handoff_send_reports_zero_bytes_zero_rows_and_releases_r
     load_turtle(&s.state, "fail_init", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:fail0:p> ?o }";
-    let key = QuickQueries::key("fail_init", q);
+    let key = QuickQueries::for_accept("fail_init", q, "text/tab-separated-values", None);
     let gate = Arc::new(Gate::default());
     let _release = Release(gate.clone());
     let probe = Probe {
@@ -1439,7 +1439,7 @@ async fn settled_quick_cursor_stays_in_place_on_subsequent_runs() {
     load_turtle(&s.state, "settled_cur", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:set:p> ?o }";
-    let key = QuickQueries::key("settled_cur", q);
+    let key = QuickQueries::for_accept("settled_cur", q, "text/tab-separated-values", None);
     // a slow last run sends the next one to the blocking pool
     crate::QUICK.record(key, f64::INFINITY);
     crate::QUICK.ignore_time(key);
@@ -1858,7 +1858,7 @@ async fn client_disconnect_after_in_place_handoff_releases_resources() {
     load_turtle(&s.state, "dch_ds", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:dch:p> ?o }";
-    let key = QuickQueries::key("dch_ds", q);
+    let key = QuickQueries::for_accept("dch_ds", q, "text/tab-separated-values", None);
     let gate = Arc::new(Gate::default());
     let _release = Release(gate.clone());
     let probe = Probe {
@@ -1972,7 +1972,7 @@ async fn mid_stream_timeout_after_handoff_aborts_and_releases_resources() {
     load_turtle(&s.state, "to_ds", data);
 
     let q = "SELECT ?s ?o WHERE { ?s <urn:to:p> ?o }";
-    let key = QuickQueries::key("to_ds", q);
+    let key = QuickQueries::for_accept("to_ds", q, "text/tab-separated-values", None);
     let gate = Arc::new(Gate::default());
     let _release = Release(gate.clone());
     let clock_advance_ns = Arc::new(AtomicU64::new(0));

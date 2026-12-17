@@ -2007,9 +2007,12 @@ fn from_prepared(
             }
             lookup => {
                 let root = Operator::build_for(&ctx, prepared.node, cursor.fallback, false)?;
-                let plan = root.describe_with_graph_branches(&ctx)?;
+                let mut plan = root.describe_with_graph_branches(&ctx)?;
                 let fill = match lookup {
-                    cached::Lookup::Fill(fill) => Some(fill),
+                    cached::Lookup::Fill(fill) => {
+                        plan.operator.fidelity_mut().cache_miss = true;
+                        Some(fill)
+                    }
                     _ => None,
                 };
                 (root, plan, fill, None)
@@ -3314,8 +3317,8 @@ fn pull_planned<'ctx>(
             if let Some(note) = note {
                 info.description = format!("{} {note}", info.description);
             }
-            if counters.is_some() {
-                info.counters = counters;
+            if let Some(counters) = counters {
+                info.counters.get_or_insert_default().extend(counters);
             }
         }
         if node.children.len() == info.children.len() {
@@ -3839,6 +3842,7 @@ fn load_eager(
 
 struct Operator {
     state: State,
+    exists_work: Box<[Arc<super::exists::Work>]>,
     children: Vec<Operator>,
     info: PlanInfo,
     vars: Vec<VarId>,
@@ -4360,6 +4364,15 @@ impl Operator {
         // materializes does not depend on the order its children turn out to have.
         // An operator that evaluates EXISTS streams when every EXISTS pattern does.
         let exists = own_exprs(&node.kind).iter().any(|e| e.has_exists());
+        let exists_work = if exists {
+            let mut specs = Vec::new();
+            for expr in own_exprs(&node.kind) {
+                expr.exists_specs(&mut specs);
+            }
+            specs.into_iter().map(|s| s.decor.work.clone()).collect()
+        } else {
+            Box::default()
+        };
         let exists_streams = !exists || !check_exists || exists_streams(ctx, &node.kind)?;
         let joins = exists_streams && binary::eligible(&node);
         let incremental_group = exists_streams && group::eligible(ctx, &node);
@@ -5038,6 +5051,7 @@ impl Operator {
             #[cfg(debug_assertions)]
             last: None,
             ahead,
+            exists_work,
             singleton_graph: None,
         })
     }
@@ -5090,6 +5104,7 @@ impl Operator {
             #[cfg(debug_assertions)]
             last: None,
             ahead: None,
+            exists_work: Box::default(),
             singleton_graph: None,
         })
     }
@@ -5337,6 +5352,18 @@ impl Operator {
         }
         if self.info.counters.is_some() {
             plan.operator.counters.clone_from(&self.info.counters);
+        }
+        if !self.exists_work.is_empty() && self.info.actual_rows >= 0 {
+            let (probed, per_row) = self
+                .exists_work
+                .iter()
+                .map(|w| w.counts())
+                .fold((0u64, 0u64), |(p, r), (a, b)| {
+                    (p.saturating_add(a), r.saturating_add(b))
+                });
+            let counters = plan.operator.counters.get_or_insert_default();
+            counters.insert("existsProbed".into(), probed.into());
+            counters.insert("existsPerRow".into(), per_row.into());
         }
         // An expanding, whole-input, reifier-scan, or fallback-switching kernel notes its runs in its description.
         if matches!(

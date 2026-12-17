@@ -757,3 +757,70 @@ fn depth_eight_exists_reports_decorrelation() {
     assert_eq!(counter(on.plan(), "existsProbed"), Some(1000));
     assert_eq!(counter(on.plan(), "existsPerRow"), Some(0));
 }
+
+#[test]
+fn cursor_reports_exists_work_outside_filter() {
+    fn counts(p: &CursorPlan) -> u64 {
+        p.operator
+            .counters
+            .as_ref()
+            .and_then(|c| c.get("existsPerRow"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default()
+            + p.children.iter().map(counts).sum::<u64>()
+    }
+    let s =
+        store("<urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 . <urn:c> <urn:p> 3 . <urn:a> <urn:q> 1 .");
+    for query in [
+        "SELECT ?s { ?s <urn:p> ?v FILTER EXISTS { ?s <urn:q> 1 } }",
+        "SELECT ?s ?b { ?s <urn:p> ?v BIND(EXISTS { ?s <urn:q> 1 } AS ?b) }",
+        "SELECT ?s { ?s <urn:p> ?v } ORDER BY (EXISTS { ?s <urn:q> 1 })",
+        "SELECT (SUM(IF(EXISTS { ?s <urn:q> 1 },1,0)) AS ?n) { ?s <urn:p> ?v }",
+        "SELECT * { ?s <urn:p> ?v OPTIONAL { ?s <urn:p> ?w FILTER EXISTS { ?s <urn:q> 1 } } }",
+    ] {
+        let mut cursor = select_cursor(
+            s.snapshot(),
+            query,
+            &opts(without()),
+            &CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        while cursor.next_batch().unwrap().is_some() {}
+        assert_eq!(
+            counts(cursor.plan()),
+            3,
+            "{query}: {}",
+            cursor.plan_json().unwrap()
+        );
+    }
+}
+
+#[test]
+fn result_cache_provenance_is_separate_from_execution() {
+    let store = Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    });
+    let q = "SELECT DISTINCT ?x WHERE { VALUES ?x { 1 2 2 } }";
+    for (status, no_cache, work) in [("miss", false, 2), ("hit", false, 0), ("bypass", true, 2)] {
+        let mut cursor = select_cursor(
+            store.snapshot(),
+            q,
+            &QueryOptions {
+                no_cache,
+                ..Default::default()
+            },
+            &CursorOptions::default(),
+        )
+        .unwrap();
+        while cursor.next_batch().unwrap().is_some() {}
+        let plan: serde_json::Value = serde_json::from_str(&cursor.plan_json().unwrap()).unwrap();
+        let plan = &plan["operator"];
+        assert_eq!(plan["cacheStatus"], status, "{plan}");
+        assert_eq!(plan["actualRows"], 2);
+        assert_eq!(plan["executedRows"], work);
+    }
+}

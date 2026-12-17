@@ -540,6 +540,8 @@ pub struct PlanFidelity {
     pub pushed_filters: Vec<String>,
     /// The estimate is a fixed guess rather than a statistic (`SERVICE`).
     pub estimate_guessed: bool,
+    /// A result lookup missed and this operator ran to produce the answer.
+    pub cache_miss: bool,
 }
 
 static NO_FIDELITY: PlanFidelity = PlanFidelity {
@@ -549,6 +551,7 @@ static NO_FIDELITY: PlanFidelity = PlanFidelity {
     reruns: 0,
     pushed_filters: Vec::new(),
     estimate_guessed: false,
+    cache_miss: false,
 };
 
 /// The deepest plan whose nodes are written with their ids. A node's id is its path from
@@ -653,6 +656,22 @@ impl PlanInfo {
         m.serialize_entry("actualRows", &self.actual_rows)?;
         m.serialize_entry("timeMs", &self.time_ms)?;
         m.serialize_entry("cached", &self.cached)?;
+        let status = if self.cached {
+            "hit"
+        } else if self.fidelity().cache_miss {
+            "miss"
+        } else if self.actual_rows < 0 {
+            "unexecuted"
+        } else {
+            "bypass"
+        };
+        m.serialize_entry("cacheStatus", status)?;
+        let executed = if self.cached {
+            0
+        } else {
+            self.actual_rows.max(0)
+        };
+        m.serialize_entry("executedRows", &executed)?;
         if let Some(c) = &self.counters {
             m.serialize_entry("counters", c)?;
         }
@@ -1184,8 +1203,9 @@ fn execute_owned_with_diagnostics<'ctx>(
             return Ok((t, info));
         }
     }
-    let (t, info) = execute_node(ctx, n, None, algorithm, None, header)?;
+    let (t, mut info) = execute_node(ctx, n, None, algorithm, None, header)?;
     if let Some(k) = key {
+        info.fidelity_mut().cache_miss = true;
         // only worth caching when recomputation is not trivially cheap
         if info.time_ms >= results.min_ms {
             results.put_with_plan(k, plan, &t.table, ctx);
@@ -1731,9 +1751,11 @@ fn run_node<'ctx>(
                     JoinAlgo::Merge => join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
                         join_noted(ctx, l, r, true, note)
                     })?,
-                    JoinAlgo::Hash => join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
-                        join_noted(ctx, l, r, false, note)
-                    })?,
+                    JoinAlgo::Hash | JoinAlgo::Ripple => {
+                        join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
+                            join_noted(ctx, l, r, false, note)
+                        })?
+                    }
                 }
             }
         }

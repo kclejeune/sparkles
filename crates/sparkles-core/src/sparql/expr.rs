@@ -1771,6 +1771,7 @@ pub(super) fn eval_charged<'c>(
             if let Some(found) = row.exists.and_then(|a| a.get(spec, row.table, row.i)) {
                 return Ok(ChargedVal::uncharged(b(found)));
             }
+            spec.decor.work.substitution();
             let key: Vec<Id> = spec.vars.iter().map(|&v| spec.value(row, v)).collect();
             // nothing to substitute: one answer for every such row
             let unbound = !ctx.calls_extensions && key.iter().all(|id| id.is_undef());
