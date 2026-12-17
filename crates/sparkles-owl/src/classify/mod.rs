@@ -162,6 +162,8 @@ mod shared_props_tests;
 #[cfg(test)]
 mod shared_world_found_row_tests;
 mod swrl;
+#[doc(hidden)]
+pub use swrl::{SwrlResult, swrl_binds_first, swrl_evaluate};
 mod taxonomy;
 #[cfg(test)]
 mod tierd_data_tests;

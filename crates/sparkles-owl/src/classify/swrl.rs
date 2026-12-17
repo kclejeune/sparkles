@@ -1533,7 +1533,7 @@ mod builtins {
     }
 
     /// Outcome of evaluating a `swrlb:*` built-in atom given currently bound data arguments.
-    pub(super) enum EvalResult {
+    pub enum EvalResult {
         /// Holds without binding any new variable.
         True,
         /// Definitely does not hold.
@@ -5222,6 +5222,35 @@ fn resolve_darg<'a>(arg: &'a SwrlDArg, binding: &'a Binding<'_>) -> Option<&'a L
     }
 }
 
+#[doc(hidden)]
+pub use builtins::EvalResult as SwrlResult;
+
+/// For the rule frontend, whether a supported built-in binds its first argument.
+#[doc(hidden)]
+pub fn swrl_binds_first(iri: &str, arity: usize) -> Option<bool> {
+    builtins::is_supported(iri, arity).then(|| builtins::binds_first(iri))
+}
+
+/// Evaluate a ground call or bind its first argument with the same datatype
+/// semantics and work limit as classification. The caller holds the admitted
+/// peak until it has consumed the result. None means the work limit was hit.
+#[doc(hidden)]
+pub fn swrl_evaluate(
+    iri: &str,
+    args: &[Option<Literal>],
+    limits: &Limits,
+    admit_peak: &dyn Fn(usize) -> bool,
+) -> Result<Option<SwrlResult>, Error> {
+    poll(limits)?;
+    let meter = Meter::new(Some(admit_peak));
+    let s = Scratch {
+        meter: &meter,
+        limits,
+        work: Cell::new(0),
+    };
+    Ok(eval_values(iri, args.iter().map(Option::as_ref), &s)?.map(|(value, _)| value))
+}
+
 /// All three evaluation sites borrow their arguments. The argument slots and
 /// conversion scratch die here. A newly bound result carries its own grant.
 fn eval_builtin<'m>(
@@ -5230,28 +5259,43 @@ fn eval_builtin<'m>(
     binding: &Binding<'_>,
     s: &Scratch<'m>,
 ) -> Result<Option<(builtins::EvalResult, Held<'m>)>, Error> {
+    eval_values(
+        bi.as_str(),
+        args.iter().map(|arg| resolve_darg(arg, binding)),
+        s,
+    )
+}
+
+fn eval_values<'m, 'a>(
+    iri: &str,
+    args: impl Iterator<Item = Option<&'a Literal>>,
+    s: &Scratch<'m>,
+) -> Result<Option<(builtins::EvalResult, Held<'m>)>, Error> {
     let mut temporary = Held::new(s.meter);
     let mut refs = Vec::new();
     let mut scratch_bytes = 0usize;
-    for arg in args {
+    for value in args {
         if !s.spend(1)? {
             return Ok(None);
         }
-        let value = resolve_darg(arg, binding);
         if let Some(lit) = value {
             if !s.spend(literal_payload(lit))? {
                 return Ok(None);
             }
-            scratch_bytes = scratch_bytes.saturating_add(builtins::value_scratch(lit, s.limits)?);
+            let Some(next) = scratch_bytes.checked_add(builtins::value_scratch(lit, s.limits)?)
+            else {
+                return Ok(None);
+            };
+            scratch_bytes = next;
         }
         temporary.push(&mut refs, value, s.limits)?;
     }
-    temporary.grow(scratch_bytes.saturating_mul(2), s.limits)?;
+    let Some(bytes) = scratch_bytes.checked_mul(2) else {
+        return Ok(None);
+    };
+    temporary.grow(bytes, s.limits)?;
     let mut grant = Held::new(s.meter);
-    Ok(
-        work_result(builtins::evaluate(bi.as_str(), &refs, s, &mut grant))?
-            .map(|result| (result, grant)),
-    )
+    Ok(work_result(builtins::evaluate(iri, &refs, s, &mut grant))?.map(|result| (result, grant)))
 }
 
 /// One suspended scan. Only variables introduced by this frame are undone on resumption.

@@ -83,3 +83,29 @@ fn swrl_numeric_promotion_does_not_coalesce_literal_facts() {
         assert_eq!((actual.0, actual.1), (consistency, complete), "{rule}");
     }
 }
+
+#[test]
+fn swrl_ground_builtin_obeys_admission_and_cancellation() {
+    use sparkles_owl::{
+        Literal,
+        classify::{Error, SwrlResult, swrl_evaluate},
+    };
+    let iri = "http://www.w3.org/2003/11/swrlb#add";
+    let one = Literal::typed("1", "http://www.w3.org/2001/XMLSchema#integer");
+    let args = [None, Some(one.clone()), Some(one)];
+    let cancelled = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    assert!(matches!(
+        swrl_evaluate(iri, &args, &cancelled, &|_| true),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        swrl_evaluate(iri, &args, &Limits::default(), &|_| false),
+        Err(Error::Memory { .. })
+    ));
+    assert!(
+        matches!(swrl_evaluate(iri, &args, &Limits::default(), &|_| true), Ok(Some(SwrlResult::BindFirst(l))) if l.0.value() == "2")
+    );
+}

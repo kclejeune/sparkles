@@ -801,6 +801,79 @@ pub fn read_admitted(
     read_inner(triples, graph_of, primary, opts, Scope::All, Some(admit))
 }
 
+/// Read the rule subgraph selected by a forward reasoner. Its atom types
+/// determine the kinds of named predicates even without OWL declarations.
+/// Keep the same list, argument and DL-safety checks as a full ontology read.
+/// The caller retains the input and the admission until it drops the rules.
+/// A refusal returns no partial program.
+#[doc(hidden)]
+pub fn swrl_admitted(
+    triples: &[Triple],
+    admit: &dyn Fn(usize) -> bool,
+) -> Option<Result<Vec<DlSafeRule>, &'static str>> {
+    for t in triples {
+        if !admit(triple_payload(t).checked_mul(8)?.checked_add(1024)?) {
+            return None;
+        }
+    }
+    let graphs = vec![0; triples.len()];
+    let mut p = Parser::new(
+        triples,
+        &graphs,
+        ReadOptions::default(),
+        Scope::All,
+        Some(admit),
+    );
+    for t in triples {
+        if !p.admit(0) {
+            return None;
+        }
+        let Term::NamedNode(n) = &t.object else {
+            continue;
+        };
+        let kind = match t.predicate.as_str() {
+            v::SWRL_CLASS_PREDICATE => EntityKind::Class,
+            v::SWRL_DATA_RANGE => EntityKind::Datatype,
+            v::OWL_INVERSE_OF => EntityKind::ObjectProperty,
+            v::SWRL_PROPERTY_PREDICATE => {
+                if p.idx
+                    .has_type(t.subject.as_ref(), v::SWRL_DATAVALUED_PROPERTY_ATOM)
+                    .is_some()
+                {
+                    EntityKind::DataProperty
+                } else {
+                    EntityKind::ObjectProperty
+                }
+            }
+            _ => continue,
+        };
+        p.typing.infer(n.as_str(), kind);
+    }
+    p.swrl_rules(true);
+    if !p.admit(0) {
+        return None;
+    }
+    if p.diags.iter().any(|d| d.code == "swrl-forward-limit") {
+        return Some(Err("SWRL rule exceeds the forward engine limit"));
+    }
+    if p.dropped != 0 || p.diags.iter().any(|d| d.code == "malformed-swrl-rule") {
+        return Some(Err("malformed or unsupported SWRL rule"));
+    }
+    if p.diags.iter().any(|d| d.code == "unsafe-rule") {
+        return Some(Err("SWRL rule is not DL-safe"));
+    }
+    let mut rules = Vec::new();
+    for ax in p.axioms.into_keys() {
+        if !admit(0) {
+            return None;
+        }
+        if let AxiomKind::DlSafeRule(rule) = ax.kind {
+            rules.push(rule);
+        }
+    }
+    Some(Ok(rules))
+}
+
 fn read_inner(
     triples: Vec<Triple>,
     graph_of: Vec<u32>,
@@ -1351,7 +1424,7 @@ impl<'a> Parser<'a> {
         if self.refused.get() {
             return;
         }
-        self.swrl_rules();
+        self.swrl_rules(false);
         if self.refused.get() {
             return;
         }
@@ -3901,10 +3974,13 @@ impl<'a> Parser<'a> {
     }
 
     /// SWRL `swrl:Imp` rules in RDF (item 970).
-    fn swrl_rules(&mut self) {
+    fn swrl_rules(&mut self, forward: bool) {
         let mut var_triples: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
         let mut imps: Vec<(usize, KeyRef<'a>)> = Vec::new();
-        for &i in self.idx.pred(v::RDF_TYPE) {
+        for (index, &i) in self.idx.pred(v::RDF_TYPE).iter().enumerate() {
+            if index.is_multiple_of(256) && !self.admit(0) {
+                return;
+            }
             if self.used[i] {
                 continue;
             }
@@ -3927,7 +4003,7 @@ impl<'a> Parser<'a> {
             return;
         }
         for (ti, xk) in imps {
-            if self.refused.get() {
+            if !self.admit(512) {
                 return;
             }
             if self.used[ti] {
@@ -3973,11 +4049,31 @@ impl<'a> Parser<'a> {
                 );
                 continue;
             };
+            // Bound the safety check's repeated scans of dependent
+            // functions before compiling a rule for the forward engine.
+            if forward
+                && (body.len() > 256
+                    || head.len() > 256
+                    || body
+                        .iter()
+                        .chain(&head)
+                        .any(|a| matches!(a, SwrlAtom::BuiltInAtom(_, args) if args.len() > 128)))
+            {
+                self.warn(
+                    "swrl-forward-limit",
+                    "SWRL rule exceeds the forward engine limit".into(),
+                    vec![ti],
+                );
+                return;
+            }
             let rule = DlSafeRule { body, head };
             let dl_safe = rule.is_dl_safe();
             let (anns, ats) = self.take_annotations(xk);
             ts.extend(ats);
             for v_iri in used_vars {
+                if !self.admit(0) {
+                    return;
+                }
                 if let Some(vis) = var_triples.get(v_iri) {
                     for &vi in vis {
                         if !self.used[vi] {
@@ -4026,6 +4122,19 @@ impl<'a> Parser<'a> {
             }
             if let Some(lti) = self.idx.has_type(cell, v::RDF_LIST) {
                 ts.push(lti);
+            }
+            // Shared tails and repeated atoms can expand well beyond the
+            // number of triples. Admit every occurrence before copying it.
+            if !self.admit(2 * size_of::<SwrlAtom>() + 512) {
+                return None;
+            }
+            if self.admission.is_some() {
+                let key = key_ref_of(first.as_ref())?;
+                for &i in self.idx.about(key) {
+                    if !self.admit(triple_payload(&self.idx.t[i]).checked_mul(4)?) {
+                        return None;
+                    }
+                }
             }
             let atom = self.swrl_atom(first.as_ref(), var_triples, ts, used_vars)?;
             atoms.push(atom);
@@ -4144,8 +4253,14 @@ impl<'a> Parser<'a> {
             if list.value.is_empty() {
                 return None;
             }
+            if !self.admit(list.value.len().checked_mul(size_of::<SwrlDArg>())?) {
+                return None;
+            }
             let mut args = Vec::with_capacity(list.value.len());
             for item in list.value {
+                if !self.admit(0) {
+                    return None;
+                }
                 args.push(self.swrl_darg(item, var_triples, used_vars)?);
             }
             ts.extend([ti, bi, ai]);
