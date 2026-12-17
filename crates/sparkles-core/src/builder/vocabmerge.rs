@@ -77,6 +77,7 @@ pub(super) fn write_partial<'a>(
     path: &Path,
     keys: impl Iterator<Item = &'a [u8]>,
     metadata: &Mutex<MemoryLease>,
+    disk: &super::ParseDisk,
 ) -> Result<(Vec<Sample>, u64, usize)> {
     // Batch descriptors persist into sorting. Samples, their quantile
     // pointers and training offsets persist through the vocabulary merge.
@@ -94,7 +95,7 @@ pub(super) fn write_partial<'a>(
         let rank = rank as u64;
         let sample = rank.is_multiple_of(SAMPLE_EVERY);
         if in_block > 0 && (sample || in_block == BLOCK_KEYS || raw.len() >= BLOCK_BYTES) {
-            offset += write_block(&mut w, &mut codec, &raw)?;
+            offset += write_block(&mut w, &mut codec, &raw, disk)?;
             raw.clear();
             in_block = 0;
         }
@@ -117,14 +118,20 @@ pub(super) fn write_partial<'a>(
         in_block += 1;
     }
     if in_block > 0 {
-        offset += write_block(&mut w, &mut codec, &raw)?;
+        offset += write_block(&mut w, &mut codec, &raw, disk)?;
     }
     w.flush()?;
     Ok((samples, offset, max_key))
 }
 
-fn write_block(w: &mut impl Write, codec: &mut BlockCodec, raw: &[u8]) -> Result<u64> {
+fn write_block(
+    w: &mut impl Write,
+    codec: &mut BlockCodec,
+    raw: &[u8],
+    disk: &super::ParseDisk,
+) -> Result<u64> {
     let c = codec.compress(raw)?;
+    disk.admit(8 + c.len() as u64)?;
     w.write_all(&(c.len() as u32).to_le_bytes())?;
     w.write_all(&(raw.len() as u32).to_le_bytes())?;
     w.write_all(&c)?;
@@ -813,8 +820,13 @@ mod tests {
             .enumerate()
             .map(|(i, keys)| {
                 let voc = tmp.join(format!("b{i}.voc"));
-                let (samples, bytes, max_key) =
-                    write_partial(&voc, keys.iter().map(|k| &k[..]), &metadata).unwrap();
+                let (samples, bytes, max_key) = write_partial(
+                    &voc,
+                    keys.iter().map(|k| &k[..]),
+                    &metadata,
+                    &Default::default(),
+                )
+                .unwrap();
                 Partial {
                     voc,
                     keys: keys.len() as u64,

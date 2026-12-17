@@ -1267,6 +1267,32 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
     }
 
     #[test]
+    fn retained_geo_settlement_keeps_unknown_crs_strings() {
+        let ds = Store::in_memory(opts());
+        let iri = format!("http://example.org/{}", "x".repeat(8192));
+        let mut data = format!("@prefix geo: <{GEO}> .\n");
+        for i in 0..8 {
+            data.push_str(&format!(
+                r#"<urn:s{i}> geo:asWKT "<{iri}{i}> POINT(1 2)"^^geo:wktLiteral .
+"#
+            ));
+        }
+        ds.load_str(&data, RdfFormat::Turtle).unwrap();
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 4 << 20).unwrap();
+        ds.bind_bulk_pool(&pool);
+        ds.enable_geo(GeoConfig::default()).unwrap();
+        let snap = ds.snapshot();
+        let base = snap.geo.as_ref().unwrap().usable().unwrap();
+        let counts = base.column.counts();
+        assert_eq!(counts.unknown_crs, 8);
+        let strings = counts.crs.keys().map(|iri| iri.len() as u64).sum::<u64>();
+        assert!(strings >= 8 * 8192);
+        assert!(base.column.bytes() >= strings + 8 * 64);
+        assert!(base.lease.as_ref().unwrap().bytes() >= base.column.bytes());
+    }
+
+    #[test]
     fn retained_geo_growth_refuses_before_insertion_and_decoding_can_retry() {
         let dir = tempfile::tempdir().unwrap();
         let ds = Store::open(dir.path(), opts()).unwrap();

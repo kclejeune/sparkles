@@ -190,6 +190,41 @@ limited_body!(
 /// How often, in bytes written, a spooled body re-checks the free disk space.
 pub const DISK_CHECK_EVERY: u64 = 64 << 20;
 
+/// A streamed writer's outstanding promise on its current volume. Even a
+/// writer with no free-space floor must honor other writers' promises.
+#[derive(Default)]
+pub struct DiskWindow {
+    held: Option<(std::path::PathBuf, u64, sparkles::disk::Reservation)>,
+    remaining: u64,
+}
+
+impl DiskWindow {
+    /// Cover the next write before passing any bytes to a buffered writer.
+    pub fn admit(
+        &mut self,
+        dir: &std::path::Path,
+        floor: Option<u64>,
+        bytes: usize,
+    ) -> sparkles::Result<()> {
+        let floor = floor.unwrap_or(0);
+        let bytes = bytes as u64;
+        if self.remaining < bytes
+            || !self
+                .held
+                .as_ref()
+                .is_some_and(|(path, reserve, _)| path == dir && *reserve == floor)
+        {
+            self.held = None;
+            let window = DISK_CHECK_EVERY.max(bytes);
+            let lease = sparkles::disk::Reservation::new(dir, floor, window)?;
+            self.held = Some((dir.to_owned(), floor, lease));
+            self.remaining = window;
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
 /// The ceilings of a streamed request body (Graph Store writes, uploads): its size
 /// after decoding (`--max-upload-mb`), and the free space its temporary files leave on
 /// disk (`--min-free-disk-mb`).
@@ -197,9 +232,7 @@ pub struct BodyBudget {
     max: Option<u64>,
     pub reserve: Option<u64>,
     read: u64,
-    /// bytes written since the last free-space check (`None`: not checked yet)
-    unchecked: Option<u64>,
-    window: Option<(std::path::PathBuf, sparkles::disk::Reservation)>,
+    window: DiskWindow,
 }
 
 impl BodyBudget {
@@ -208,8 +241,7 @@ impl BodyBudget {
             max: limits.max_upload_bytes,
             reserve: limits.min_free_disk_bytes,
             read: 0,
-            unchecked: None,
-            window: None,
+            window: DiskWindow::default(),
         }
     }
 
@@ -228,30 +260,12 @@ impl BodyBudget {
         }
     }
 
-    /// Before writing `n` bytes to a file in `dir`: `507` when the free space there
-    /// would come within [`DISK_CHECK_EVERY`] of the reserve. Checked on the first write
-    /// and then every [`DISK_CHECK_EVERY`] bytes.
+    /// Reserve space for the next write or return 507 before spooling.
     pub fn disk(&mut self, dir: &std::path::Path, n: usize) -> ApiResult<()> {
-        let Some(reserve) = self.reserve else {
-            return Ok(());
-        };
-        let n = n as u64;
-        if let Some(u) = self.unchecked
-            && self.window.as_ref().is_some_and(|(path, _)| path == dir)
-            && u.saturating_add(n) < DISK_CHECK_EVERY
-        {
-            self.unchecked = Some(u + n);
-            return Ok(());
-        }
-        // The previous window has been written. Never lend its remaining
-        // headroom to a different volume.
-        self.window = None;
-        let lease = sparkles::disk::Reservation::new(dir, reserve, n.saturating_add(DISK_CHECK_EVERY))
-            .map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE,
-                format!("not enough free disk space to receive the request body (--min-free-disk-mb): {e}")))?;
-        self.window = Some((dir.to_owned(), lease));
-        self.unchecked = Some(n);
-        Ok(())
+        self.window.admit(dir, self.reserve, n).map_err(|e| err(
+            StatusCode::INSUFFICIENT_STORAGE,
+            format!("not enough free disk space to receive the request body (--min-free-disk-mb): {e}"),
+        ))
     }
 }
 

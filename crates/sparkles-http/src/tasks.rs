@@ -37,35 +37,24 @@ fn backup_level(codec: sparkles::codec::Codec, level: Option<&str>) -> ApiResult
 }
 
 /// A backup file being written: stops (an I/O error) once the file system would keep
-/// less than `reserve` free (checked every [`DISK_CHECK_EVERY`] bytes) or the task is
+/// less than `reserve` free (reserved in 64 MiB windows) or the task is
 /// cancelled.
 struct GuardedFile<W> {
     inner: W,
     dir: std::path::PathBuf,
     reserve: Option<u64>,
-    unchecked: u64,
+    window: body::DiskWindow,
     cancel: Arc<AtomicBool>,
 }
 
 impl<W: std::io::Write> std::io::Write for GuardedFile<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.unchecked += buf.len() as u64;
-        if self.unchecked >= DISK_CHECK_EVERY {
-            self.unchecked = 0;
-            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(std::io::Error::other("cancelled"));
-            }
-            if let Some(reserve) = self.reserve {
-                let free = free_disk_bytes(&self.dir)?;
-                if free < reserve.saturating_add(DISK_CHECK_EVERY) {
-                    return Err(std::io::Error::other(format!(
-                        "not enough free disk space ({} free, {} kept free by --min-free-disk-mb)",
-                        sparkles::error::human_bytes(free),
-                        sparkles::error::human_bytes(reserve)
-                    )));
-                }
-            }
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
         }
+        self.window
+            .admit(&self.dir, self.reserve, buf.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.inner.write(buf)
     }
 
@@ -133,20 +122,11 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
     task_start_check(&st, Some("backup"), &name)?;
     let dir = st.data_dir.join("backups");
     let reserve = st.limits.min_free_disk_bytes;
-    if let Some(reserve) = reserve {
-        let free = free_disk_bytes(&st.data_dir)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if free < reserve {
-            return Err(err(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "not enough free disk space for a backup ({} free, {} kept free by --min-free-disk-mb)",
-                    sparkles::error::human_bytes(free),
-                    sparkles::error::human_bytes(reserve)
-                ),
-            ));
-        }
-    }
+    // The backup directory can be a separate mount. Keep the first
+    // reservation from the HTTP preflight through the first task write.
+    std::fs::create_dir_all(&dir).map_err(sparkles::Error::Io)?;
+    let mut window = body::DiskWindow::default();
+    window.admit(&dir, reserve, 0)?;
     // a quarter of the cores (zstd only), at most 4: backups never take the machine
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get() / 4)
@@ -156,7 +136,6 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
         let ctl = h.control();
         ctl.progress.report(0.1, "writing N-Quads");
         let t = std::time::Instant::now();
-        std::fs::create_dir_all(&dir)?;
         let ts = sparkles::builder::now_rfc3339().replace(':', "-");
         let at_part = if historical {
             format!("_commit-{}", snap.commit)
@@ -172,7 +151,7 @@ pub async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiRes
             inner: std::io::BufWriter::new(tmp.as_file()),
             dir: dir.clone(),
             reserve,
-            unchecked: DISK_CHECK_EVERY,
+            window,
             cancel: ctl.cancel.flag(),
         };
         let written = (|| -> sparkles::Result<()> {

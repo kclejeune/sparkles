@@ -157,27 +157,15 @@ struct Reserve<W> {
     inner: W,
     dir: PathBuf,
     reserve: Option<u64>,
-    since: u64,
-    window: Option<sparkles::disk::Reservation>,
+    window: sparkles_runtime::http::body::DiskWindow,
 }
-
-const CHECK_EVERY: u64 = 64 << 20;
 
 impl<W: Write> Write for Reserve<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(r) = self.reserve
-            && (self.window.is_none() || self.since.saturating_add(buf.len() as u64) > CHECK_EVERY)
-        {
-            self.window = None;
-            self.window = Some(
-                sparkles::disk::Reservation::new(&self.dir, r, CHECK_EVERY.max(buf.len() as u64))
-                    .map_err(|e| std::io::Error::other(e.to_string()))?,
-            );
-            self.since = 0;
-        }
-        let n = self.inner.write(buf)?;
-        self.since += n.max(1) as u64;
-        Ok(n)
+        self.window
+            .admit(&self.dir, self.reserve, buf.len())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.inner.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
@@ -360,8 +348,7 @@ pub(super) fn convert(
             inner: std::io::BufWriter::with_capacity(1 << 20, file),
             dir: cx.dir.to_path_buf(),
             reserve: st.limits.min_free_disk_bytes,
-            since: 0,
-            window: None,
+            window: Default::default(),
         };
         let stats = storage_full(tabular::write(
             input,
@@ -460,8 +447,7 @@ fn run_engine(
         ),
         dir: cx.dir.to_path_buf(),
         reserve: st.limits.min_free_disk_bytes,
-        since: 0,
-        window: None,
+        window: Default::default(),
     };
     let stats = storage_full(engine::write(
         &mapping,

@@ -1060,6 +1060,17 @@ impl Store {
             .build_interrupt(Some(o.clone()), &dir)
             .unwrap_or_else(|| Arc::new(|| Ok(())));
         let built = (|| -> Result<IndexMeta> {
+            let need = compaction::rebuild_disk_need(
+                view.generation.disk_bytes(),
+                view.generation.meta.quads,
+                view.len(),
+            );
+            let volume = crate::disk::Reservation::new(
+                &dir,
+                self.opts.min_free_disk_bytes.unwrap_or(0),
+                need,
+            )?
+            .building(&dir);
             // The partial and streaming compaction plans own independent
             // budgets. In particular their base vocabulary remap can dwarf
             // this stage's rows. When a process pool is bound, use its
@@ -1074,8 +1085,9 @@ impl Store {
             kinds.push("reference");
             let mut bopts = self.build_options(&view.generation);
             bopts.first_bnode = stage.end_bnode;
-            let builder =
-                Builder::admitted(&dir, bopts, self.bulk_pool())?.with_interrupt(interrupt.clone());
+            let builder = Builder::admitted(&dir, bopts, self.bulk_pool())?
+                .with_volume(volume)
+                .with_interrupt(interrupt.clone());
             write_snapshot(&builder, &view, None, |_| Ok(true), &[])?;
             builder.add_prefixes(self.prefixes());
             let meta = builder.finish()?;

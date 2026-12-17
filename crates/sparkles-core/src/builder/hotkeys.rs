@@ -165,7 +165,11 @@ impl HotKeys {
 ///
 /// The file holds the differences of the ids as varints, compressed with the loader's
 /// codec, after the length of the varints as a little-endian `u32`.
-pub(super) fn write_list(path: &Path, ids: impl Iterator<Item = u32>) -> Result<u64> {
+pub(super) fn write_list(
+    path: &Path,
+    ids: impl Iterator<Item = u32>,
+    disk: &super::ParseDisk,
+) -> Result<u64> {
     let mut raw = Vec::new();
     let mut prev = 0;
     for id in ids {
@@ -173,6 +177,7 @@ pub(super) fn write_list(path: &Path, ids: impl Iterator<Item = u32>) -> Result<
         prev = id;
     }
     let comp = codec::compress(&raw)?;
+    disk.admit(4 + comp.len() as u64)?;
     let mut f = BufWriter::new(File::create(path)?);
     f.write_all(&(raw.len() as u32).to_le_bytes())?;
     f.write_all(&comp)?;
@@ -229,7 +234,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("b0.h");
         let ids = [0, 1, 7, 300, 70_000, u32::MAX - 1];
-        write_list(&p, ids.iter().copied()).unwrap();
+        write_list(&p, ids.iter().copied(), &Default::default()).unwrap();
         assert_eq!(read_list(&p, ids.len() as u64).unwrap(), ids);
         assert!(read_list(&p, 5).is_err());
     }

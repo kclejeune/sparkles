@@ -159,10 +159,10 @@ mod sparql;
 mod tasks;
 mod text;
 
-#[cfg(test)]
-use body::SPOOL_AFTER;
 pub use body::{AdminBody, BodyBudget, QueryBody, UpdateBody, read_admin_body_capped};
-use body::{DISK_CHECK_EVERY, Spooled, free_disk_bytes, read_body, spool, spool_after};
+#[cfg(test)]
+use body::{SPOOL_AFTER, free_disk_bytes};
+use body::{Spooled, read_body, spool, spool_after};
 
 #[cfg(feature = "ontology")]
 use commits::write_response_with_receipt_map;

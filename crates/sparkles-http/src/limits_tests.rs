@@ -439,6 +439,79 @@ async fn streamed_bodies_have_a_ceiling() {
     assert_eq!(count(&st), 10);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn volume_zero_floor_http_writers_share_promises() {
+    // The ledger is process-wide. Do not starve unrelated parallel tests
+    // while promising all but half a window on the temporary volume.
+    const CHILD: &str = "SPARKLES_HTTP_VOLUME_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "limits_tests::volume_zero_floor_http_writers_share_promises",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let (dir, st, app) = server(|st| st.limits.min_free_disk_bytes = None);
+    let file = dir.path().join("1-data.csv");
+    std::fs::write(&file, "id,name\n1,apple\n").unwrap();
+    let convert = || {
+        tabular::convert(
+            &mut vec![file.clone()],
+            &Default::default(),
+            &Params(vec![("base".into(), "https://example.org/data/".into())]),
+            &tabular::Ctx {
+                st: &st,
+                wopts: &Default::default(),
+                grant: None,
+                lookup: None,
+                only_graph: None,
+                dir: dir.path(),
+            },
+        )
+    };
+    let free = free_disk_bytes(dir.path()).unwrap();
+    let sibling =
+        sparkles::disk::Reservation::new(dir.path(), 0, free - body::DISK_CHECK_EVERY / 2).unwrap();
+    let mut budget = BodyBudget::new(&st.limits);
+    let failure = spool_after(Body::from("data"), 0, &mut budget)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(failure.0, StatusCode::INSUFFICIENT_STORAGE);
+    let failure = convert().unwrap_err();
+    assert_eq!(failure.0, StatusCode::INSUFFICIENT_STORAGE, "{}", failure.1);
+    let response = send(
+        &app,
+        Request::post("/$/backup/c?compression=none")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        response.text()
+    );
+    drop(sibling);
+    assert!(
+        spool_after(Body::from("data"), 0, &mut budget)
+            .await
+            .is_ok()
+    );
+    drop(budget);
+    assert!(convert().is_ok());
+}
+
 #[tokio::test]
 async fn spooling_keeps_free_disk_space() {
     let (_d, st, app) = server(|st| st.limits.min_free_disk_bytes = Some(u64::MAX / 2));
@@ -466,7 +539,7 @@ async fn spooling_keeps_free_disk_space() {
     let big = Body::from(vec![b' '; SPOOL_AFTER + 1]);
     let e = spool(big, &mut budget).await.err().unwrap();
     assert_eq!(e.0, StatusCode::INSUFFICIENT_STORAGE);
-    // without a reserve there is no check
+    // A zero floor still admits this write when space is available.
     budget.reserve = None;
     assert!(budget.disk(&std::env::temp_dir(), 1).is_ok());
     assert!(free_disk_bytes(&std::env::temp_dir()).unwrap() > 0);

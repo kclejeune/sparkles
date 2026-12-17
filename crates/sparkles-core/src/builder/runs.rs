@@ -108,7 +108,9 @@ pub(super) fn write_run_bounded(
 ///
 /// Up to `group` blocks are encoded in parallel and held until they are written.
 pub(super) fn write_run(path: &Path, keys: &[Key], group: usize) -> Result<u64> {
-    write_blocks(path, keys.len(), group, None, |r| encode_block(&keys[r]))
+    write_blocks(path, keys.len(), group, &Default::default(), |r| {
+        encode_block(&keys[r])
+    })
 }
 
 /// Write a run file of `len` keys whose blocks `fill` produces: it puts the keys of a
@@ -121,9 +123,10 @@ pub(super) fn write_run_from(
     path: &Path,
     len: usize,
     group: usize,
+    disk: &super::ParseDisk,
     fill: impl Fn(Range<usize>, &mut Vec<Key>) + Sync,
 ) -> Result<u64> {
-    write_blocks(path, len, group, None, |r| {
+    write_blocks(path, len, group, disk, |r| {
         let expected = r.len();
         let mut keys = Vec::with_capacity(expected);
         fill(r, &mut keys);
@@ -139,11 +142,12 @@ fn write_blocks(
     path: &Path,
     len: usize,
     group: usize,
-    disk_budget: Option<(u64, u64)>,
+    disk: &super::ParseDisk,
     encode: impl Fn(Range<usize>) -> Result<Vec<u8>> + Sync,
 ) -> Result<u64> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    let mut n = start_run(&mut w, Some(len), disk_budget)?;
+    disk.admit(PREAMBLE)?;
+    let mut n = start_run(&mut w, Some(len), None)?;
     let step = RUN_BLOCK.saturating_mul(group.max(1));
     for start in (0..len).step_by(step) {
         let end = start.saturating_add(step).min(len);
@@ -154,7 +158,8 @@ fn write_blocks(
             .map(|b| encode(b..b.saturating_add(RUN_BLOCK).min(end)))
             .collect::<Result<_>>()?;
         for b in blocks {
-            let next = charged_size(n, b.len(), disk_budget)?;
+            let next = charged_size(n, b.len(), None)?;
+            disk.admit(b.len() as u64)?;
             w.write_all(&b)?;
             n = next;
         }
@@ -999,7 +1004,9 @@ mod tests {
             assert_eq!(&wire[..8], MAGIC);
             assert_eq!(&wire[8..16], &(len as u64).to_le_bytes());
             assert_eq!(
-                write_run_from(&path, len, 1, |r, out| out.extend_from_slice(&input[r])).unwrap(),
+                write_run_from(&path, len, 1, &Default::default(), |r, out| out
+                    .extend_from_slice(&input[r]))
+                .unwrap(),
                 bytes
             );
             assert_eq!(std::fs::read(&path).unwrap(), wire);
@@ -1023,8 +1030,21 @@ mod tests {
         let path = dir.path().join("run");
         let input = keys(2, 42);
         #[cfg(target_pointer_width = "64")]
-        assert!(write_run_from(&path, usize::MAX, 1, |_, _| unreachable!()).is_err());
-        assert!(write_run_from(&path, 2, 1, |_, out| out.push(input[0])).is_err());
+        assert!(
+            write_run_from(
+                &path,
+                usize::MAX,
+                1,
+                &Default::default(),
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+        assert!(
+            write_run_from(&path, 2, 1, &Default::default(), |_, out| out
+                .push(input[0]))
+            .is_err()
+        );
         write_run(&path, &input, 1).unwrap();
         let wire = std::fs::read(&path).unwrap();
         std::fs::write(&path, &wire[..PREAMBLE as usize]).unwrap();

@@ -25,6 +25,20 @@ pub struct Rows {
     pub rows: Vec<Vec<Option<Term>>>,
 }
 
+/// A public cache hit pins its payload independently of cache membership.
+/// Clones of the returned Arc share the same credit.
+pub struct CachedRows {
+    inner: Arc<Rows>,
+    _lease: Option<Arc<sparkles_budget::MemoryLease>>,
+}
+
+impl std::ops::Deref for CachedRows {
+    type Target = Rows;
+    fn deref(&self) -> &Rows {
+        &self.inner
+    }
+}
+
 impl Rows {
     /// The estimated bytes the entry holds.
     pub fn bytes(&self) -> u64 {
@@ -278,7 +292,7 @@ pub struct Entry {
     /// the same moment by the wall clock, which the disk tier keeps
     pub stored: SystemTime,
     pub rows: Arc<Rows>,
-    lease: std::sync::OnceLock<sparkles_budget::MemoryLease>,
+    lease: std::sync::OnceLock<Arc<sparkles_budget::MemoryLease>>,
 }
 
 impl Entry {
@@ -729,8 +743,39 @@ impl ServiceCache {
 
     /// The solutions of the request `key` with the slice `want`, from an entry in
     /// memory or on disk that holds them. An entry read from disk is kept in memory too.
-    pub fn get(&self, key: &str, want: Slice) -> Option<Arc<Rows>> {
-        self.get_admitted(key, want, &|_| Ok(())).ok().flatten()
+    /// Full hits share the retained lease. Slices and disk reads need their
+    /// own credit because the caller has no query grant.
+    pub fn get(&self, key: &str, want: Slice) -> Option<Arc<CachedRows>> {
+        let retained = &self.store.retained;
+        let scratch = std::cell::RefCell::new(None::<sparkles_budget::MemoryLease>);
+        let admit = |n| {
+            let mut held = scratch.borrow_mut();
+            let used = held.as_ref().map_or(0, |l| l.bytes());
+            retained.resize(&mut held, used.saturating_add(n))
+        };
+        self.lookup(key, &admit, |entry| {
+            if entry.range(want) == Some(0..entry.rows.rows.len())
+                && let Some(lease) = entry.lease.get()
+            {
+                return Ok(Some(Arc::new(CachedRows {
+                    inner: entry.rows.clone(),
+                    _lease: Some(lease.clone()),
+                })));
+            }
+            let Some(inner) = entry.serve_admitted(want, &admit)? else {
+                return Ok(None);
+            };
+            let mut held = scratch.take();
+            if retained.bound() {
+                retained.resize(&mut held, inner.retained_bytes())?;
+            }
+            Ok(Some(Arc::new(CachedRows {
+                inner,
+                _lease: held.map(Arc::new),
+            })))
+        })
+        .ok()
+        .flatten()
     }
 
     /// [`ServiceCache::get`] admits disk reads, decoded rows and partial copies
@@ -742,8 +787,17 @@ impl ServiceCache {
         want: Slice,
         admit: &dyn Fn(u64) -> crate::error::Result<()>,
     ) -> crate::error::Result<Option<Arc<Rows>>> {
+        self.lookup(key, admit, |e| e.serve_admitted(want, admit))
+    }
+
+    fn lookup<T>(
+        &self,
+        key: &str,
+        admit: &dyn Fn(u64) -> crate::Result<()>,
+        serve: impl Fn(&Entry) -> crate::Result<Option<T>>,
+    ) -> crate::Result<Option<T>> {
         let mut r = match self.live(key) {
-            Some(e) => e.serve_admitted(want, admit)?,
+            Some(e) => serve(&e)?,
             None => None,
         };
         let before = self.removals.load(Ordering::SeqCst);
@@ -751,7 +805,7 @@ impl ServiceCache {
             && let Some(disk) = self.disk()
             && let Some(e) = disk.get(key, self.ttl(), admit)?
         {
-            r = e.serve_admitted(want, admit)?;
+            r = serve(&e)?;
             let e = Arc::new(e);
             let _gate = self
                 .store
@@ -821,7 +875,7 @@ impl ServiceCache {
                 .saturating_add((e.key.len() + size_of::<Entry>()) as u64);
             match self.store.retained.reserve(bytes) {
                 Ok(Some(lease)) => {
-                    let _ = e.lease.set(lease);
+                    let _ = e.lease.set(Arc::new(lease));
                 }
                 Err(_) => return,
                 Ok(None) => {}
@@ -1161,6 +1215,36 @@ mod tests {
     }
 
     #[test]
+    fn retained_public_service_hit_pins_credit_until_the_last_reader() {
+        let pool = super::super::pool::QueryPool::with_retained_capacity(1024, 4096).unwrap();
+        let store = Arc::new(ServiceStore::new(64 << 10));
+        store.retained.bind(&pool);
+        let cache = ServiceCache::attach(&store, 1);
+        cache.put("key".into(), Parts::default(), Slice::ALL, rows(3));
+        let held = pool.domain_stats().retained_reserved;
+        let hit = cache.get("key", Slice::ALL).unwrap();
+        assert!(held >= hit.retained_bytes());
+        assert_eq!(pool.domain_stats().retained_reserved, held);
+        let reader = Arc::clone(&hit);
+        let copy = cache
+            .get(
+                "key",
+                Slice {
+                    offset: 1,
+                    limit: Some(1),
+                },
+            )
+            .unwrap();
+        assert!(pool.domain_stats().retained_reserved >= held + copy.retained_bytes());
+        cache.clear().unwrap();
+        drop((hit, copy));
+        assert_eq!(pool.domain_stats().retained_reserved, held);
+        assert_eq!(reader.rows.len(), 3);
+        drop(reader);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+    }
+
+    #[test]
     fn retained_service_live_hit_has_reader_credit_after_eviction() {
         let pool = super::super::pool::QueryPool::with_retained_capacity(1024, 4096).unwrap();
         let store = Arc::new(ServiceStore::new(64 << 10));
@@ -1221,11 +1305,11 @@ mod tests {
                 second.clone(),
             );
             assert!(Arc::ptr_eq(
-                &one.get("same key", Slice::ALL).unwrap(),
+                &one.get("same key", Slice::ALL).unwrap().inner,
                 &first
             ));
             assert!(Arc::ptr_eq(
-                &two.get("same key", Slice::ALL).unwrap(),
+                &two.get("same key", Slice::ALL).unwrap().inner,
                 &second
             ));
             let usage = store.usage();
@@ -1235,7 +1319,7 @@ mod tests {
             one.remove("same key");
             assert!(one.get("same key", Slice::ALL).is_none());
             assert!(Arc::ptr_eq(
-                &two.get("same key", Slice::ALL).unwrap(),
+                &two.get("same key", Slice::ALL).unwrap().inner,
                 &second
             ));
             one.put("same key".into(), Parts::default(), Slice::ALL, first);
@@ -1243,7 +1327,7 @@ mod tests {
             assert_eq!(one.entries(), 0);
             assert_eq!(one.bytes(), 0);
             assert!(Arc::ptr_eq(
-                &two.get("same key", Slice::ALL).unwrap(),
+                &two.get("same key", Slice::ALL).unwrap().inner,
                 &second
             ));
             assert_eq!(two.entries(), store.entries());

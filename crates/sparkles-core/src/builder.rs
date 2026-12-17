@@ -396,6 +396,7 @@ pub struct Builder {
     collector_pool: sparkles_budget::ParentHandle,
     metadata: Mutex<sparkles_budget::MemoryLease>,
     batches: Mutex<Vec<BatchInfo>>,
+    parse_disk: ParseDisk,
     // No failed encoder may leave an apparently complete generation.
     flush_error: Mutex<Option<Error>>,
     next_batch: AtomicUsize,
@@ -474,6 +475,26 @@ pub(crate) fn staged_load_bytes() -> usize {
     BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(768))
 }
 
+/// All parsers write into one private generation. Count even bytes still
+/// buffered in their writers. No parse file is removed before the merge.
+#[derive(Default)]
+struct ParseDisk(Option<Mutex<(crate::disk::Reservation, u64)>>);
+
+impl ParseDisk {
+    fn admit(&self, bytes: u64) -> Result<()> {
+        if let Some(state) = &self.0 {
+            let mut state = state.lock();
+            let next = state
+                .1
+                .checked_add(bytes)
+                .ok_or_else(|| Error::StorageFull("bulk scratch size overflow".into()))?;
+            state.0.grow_build(next)?;
+            state.1 = next;
+        }
+        Ok(())
+    }
+}
+
 impl Builder {
     /// Start building an index generation in `dir` (must be empty or not exist).
     pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
@@ -535,6 +556,7 @@ impl Builder {
                     .map_err(memory::refused)?,
             ),
             batches: Mutex::new(Vec::new()),
+            parse_disk: ParseDisk::default(),
             flush_error: Mutex::new(None),
             next_batch: AtomicUsize::new(0),
             prefixes: Mutex::new(BTreeMap::new()),
@@ -548,6 +570,20 @@ impl Builder {
             fence: None,
             _grant: None,
         })
+    }
+
+    /// The estimate already includes parse scratch. Extend it only when the
+    /// actual encoded output or the final input count requires more space.
+    pub(crate) fn with_volume(mut self, reservation: crate::disk::Reservation) -> Self {
+        self.parse_disk = ParseDisk(Some(Mutex::new((reservation, 0))));
+        self
+    }
+
+    pub(crate) fn grow_volume(&mut self, peak: u64) -> Result<()> {
+        if let Some(state) = &mut self.parse_disk.0 {
+            state.get_mut().0.grow_build(peak)?;
+        }
+        Ok(())
     }
 
     /// Refuse the build when a source gives a quad in one of the graphs `fence` names,
@@ -834,6 +870,7 @@ impl Builder {
             let n = hotkeys::write_list(
                 &self.tmp.path().join(format!("b{id}.h")),
                 used.iter().map(|&(h, _)| h),
+                &self.parse_disk,
             )?;
             self.tmp_bytes.add(iostat::Tmp::HotLists, n);
         }
@@ -841,12 +878,14 @@ impl Builder {
             &self.tmp.path().join(format!("b{id}.voc")),
             order.iter().map(|&i| keys.key(i)),
             &self.metadata,
+            &self.parse_disk,
         )?;
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, voc_bytes);
         let q_bytes = runs::write_run_from(
             &self.tmp.path().join(format!("b{id}.q")),
             quads.len(),
             self.memory.flush_group,
+            &self.parse_disk,
             |r, out| quads.expand(r, rank, out),
         )?;
         self.tmp_bytes.add(iostat::Tmp::Quads, q_bytes);
@@ -893,7 +932,9 @@ impl Builder {
         let hot_keys = hot.len() as u64;
         let hot_voc = self.tmp.path().join("hot.voc");
         let ((hot_samples, hot_bytes, hot_max), hot_order) = if hot_keys > 0 {
-            hot.write(|keys| vocabmerge::write_partial(&hot_voc, keys, &self.metadata))?
+            hot.write(|keys| {
+                vocabmerge::write_partial(&hot_voc, keys, &self.metadata, &self.parse_disk)
+            })?
         } else {
             ((Vec::new(), 0, 0), Vec::new())
         };

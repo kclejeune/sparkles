@@ -181,6 +181,53 @@ fn volume_commit_during_compaction_counts_output_once() {
 }
 
 #[test]
+fn volume_unknown_stream_stops_before_the_first_scratch_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _disk = crate::disk::fake::install(root, 1 << 20);
+    let sibling = crate::disk::Reservation::new(root, 0, 1 << 20).unwrap();
+    let source = || {
+        Source::from_reader(
+            std::io::Cursor::new(b"<urn:s> <urn:p> <urn:o> .\n"),
+            RdfFormat::NTriples,
+            None,
+        )
+    };
+    let builder = Builder::new(root, Default::default()).unwrap().with_volume(
+        crate::disk::Reservation::new(root, 0, 0)
+            .unwrap()
+            .building(root),
+    );
+    assert!(matches!(
+        builder.add_source(&source()),
+        Err(Error::StorageFull(_))
+    ));
+    assert_eq!(dir_size(root), 0, "no scratch bytes can precede admission");
+    drop(builder);
+    drop(sibling);
+    let builder = Builder::new(root, Default::default()).unwrap().with_volume(
+        crate::disk::Reservation::new(root, 0, 0)
+            .unwrap()
+            .building(root),
+    );
+    builder.add_source(&source()).unwrap();
+    assert!(dir_size(root) > 0);
+}
+
+#[test]
+fn volume_in_memory_bulk_honors_the_temporary_volume_floor() {
+    let store = Store::in_memory(StoreOptions {
+        min_free_disk_bytes: Some(u64::MAX / 2),
+        ..Default::default()
+    });
+    assert!(matches!(
+        store.load(&[nt(20, 0)]),
+        Err(Error::StorageFull(_))
+    ));
+    assert!(store.snapshot().is_empty());
+}
+
+#[test]
 fn volume_zero_floor_bulk_and_commit_obey_a_sibling_promise() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

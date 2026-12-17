@@ -1318,8 +1318,14 @@ impl Store {
             )
         };
         let _volume = if relink.is_none() {
-            self.reserve_disk(self.compaction_disk_need(&snap0))?
-                .map(|v| v.building(&dir))
+            Some(
+                crate::disk::Reservation::new(
+                    self.root.as_deref().unwrap_or(&dir),
+                    self.opts.min_free_disk_bytes.unwrap_or(0),
+                    self.compaction_disk_need(&snap0),
+                )?
+                .building(&dir),
+            )
         } else {
             None
         };

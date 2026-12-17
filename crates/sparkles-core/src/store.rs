@@ -11089,9 +11089,13 @@ impl Store {
         let rows = existing
             .saturating_add(incoming)
             .saturating_add(estimated_quads(extra));
-        let mut volume = self
-            .reserve_disk(estimate(rows))
-            .map_err(SparqlLoadError::Store)?;
+        // Even an in-memory dataset builds in a real temporary directory.
+        let volume = crate::disk::Reservation::new(
+            self.root.as_deref().unwrap_or(&dir),
+            self.opts.min_free_disk_bytes.unwrap_or(0),
+            estimate(rows),
+        )
+        .map_err(SparqlLoadError::Store)?;
         let interrupt = self.build_interrupt(Some(o.clone()), &dir);
         let mut sourced: Option<Vec<QuadKey>> = None;
         let mut retained_extra: Vec<[Id; 4]> = Vec::new();
@@ -11119,7 +11123,7 @@ impl Store {
             } else {
                 Builder::admitted(&dir, bopts, self.bulk_pool()).map_err(SparqlLoadError::Store)?
             };
-            volume = volume.take().map(|v| v.building(&dir));
+            builder = builder.with_volume(volume.building(&dir));
             if let Some(i) = interrupt.clone() {
                 builder = builder.with_interrupt(i);
             }
@@ -11185,10 +11189,9 @@ impl Store {
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
             parsed = builder.input_quads() - before;
-            if let Some(held) = &mut volume {
-                held.grow_build(estimate(builder.input_quads()))
-                    .map_err(SparqlLoadError::Store)?;
-            }
+            builder
+                .grow_volume(estimate(builder.input_quads()))
+                .map_err(SparqlLoadError::Store)?;
             if let Some((keys, remaining)) = builder.take_tapped(parsed) {
                 sourced = Some(keys);
                 change_bytes = remaining;

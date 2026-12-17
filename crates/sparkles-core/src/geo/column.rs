@@ -864,6 +864,9 @@ impl Counts {
             Slot::Skipped(Skip::Empty) => self.empty += 1,
             Slot::Skipped(Skip::UnknownCrs(iri)) => {
                 self.unknown_crs += 1;
+                // Each skipped slot owns an Arc<str> with exactly len bytes.
+                // Equal IRIs can have distinct allocations despite the counts map.
+                self.bytes = self.bytes.saturating_add(iri.len() as u64);
                 *self.crs.entry(iri.clone()).or_default() += 1;
             }
             Slot::Other => {}
@@ -1143,7 +1146,8 @@ impl Column {
     /// Estimated memory of the column (geometries decoded from its file included).
     pub fn bytes(&self) -> u64 {
         let extra = self.extra.read();
-        let slots = (self.base.len() + extra.map.len()) as u64;
+        let slots = (self.base.capacity() + extra.map.capacity()) as u64;
+        let crs = (self.base_counts.crs.capacity() + extra.counts.crs.capacity()) as u64;
         let decoded = self
             .file
             .as_ref()
@@ -1151,9 +1155,11 @@ impl Column {
         self.base_counts.bytes
             + extra.counts.bytes
             + slots * 64
+            + crs * size_of::<(Arc<str>, u64)>() as u64
             + decoded
-            + self.pairs.len() as u64 * 64
-            + extra.pairs.len() as u64 * 128
+            + self.pairs.capacity() as u64 * 64
+            + extra.pairs.capacity() as u64 * 64
+            + extra.pair_ids.capacity() as u64 * 64
     }
 
     /// Bytes of geometry records decoded from the mapped `column.spkg` file so far.

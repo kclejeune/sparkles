@@ -61,16 +61,22 @@ Inspect startup limits, `GET /$/server/memory`, and `sparkles_query_pool_*`. [Me
 Within one process, spill, staged uploads, local backup writes, restores and
 storage writers share reservations by filesystem. A new reservation must leave
 room for outstanding writes and the highest active free-space reserve, including
-when the new writer has no floor of its own. Restore downloads release credit as
-blobs land. For generation builds the check subtracts output already on disk from
-the estimated peak when space is tight. Separate processes and unrelated
-filesystem users can still consume space. Dataset quotas and per-query spill
-limits apply independently.
+when the new writer has no floor of its own. Uploads, tabular conversions and
+N-Quads backups reserve 64 MiB at a time or enough for a larger single write.
+Restore downloads release credit as blobs land.
+
+Bulk loads reserve space for compressed batches before writing them, including
+on temporary storage for in-memory datasets. When space is tight, the check
+subtracts generation output already on disk from the estimated peak. Separate
+processes and unrelated filesystem users can still consume space. Dataset
+quotas and per-query spill limits apply independently.
 
 Embedded datasets and catalogs can share a `QueryPool::with_retained_capacity`
 through `DatasetOptions::pool`. The retained allowance covers cache entries and
 index generations separately from query work. An explicit `MemoryOptions::pool_bytes`
-selects a separate work pool for the catalog.
+selects a separate work pool for the catalog. In Rust, `ServiceCache::get`
+returns an `Arc<CachedRows>` that dereferences to `Rows`. A full cache hit keeps
+its reservation through eviction until the last reader releases it.
 
 Control temporary query spill files with `--spill on|encrypted|off`, `--spill-dir DIR`, `--query-spill-mb`, and `--spill-max-mb`. `--spill encrypted` encrypts spill files under in-memory keys, while `--spill off` keeps intermediate query state off disk ([memory and caches](../USAGE.md#memory-and-caches)).
 
