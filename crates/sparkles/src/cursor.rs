@@ -273,6 +273,19 @@ impl<T> BoundedCursor<T> {
         Ok(page)
     }
 
+    /// Keep one term independently of the row that contains it.
+    pub fn detach_term(&mut self, term: &Term) -> Result<CursorStep<Term>> {
+        let Some((_, budget)) = &self.producer else {
+            return Ok(CursorStep::End);
+        };
+        self.window.admit(
+            budget,
+            term_bytes(term).unwrap_or(u64::MAX),
+            term_depth(term),
+            || term.clone(),
+        )
+    }
+
     /// Copy an encoded frame into the same window, with its own query lease.
     pub fn detach_bytes(&mut self, bytes: &[u8]) -> Result<CursorStep<Vec<u8>>> {
         let Some((_, budget)) = &self.producer else {

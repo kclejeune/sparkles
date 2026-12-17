@@ -658,6 +658,18 @@ pub struct BoundedCursor<T> {
 }
 
 impl<T> BoundedCursor<T> {
+    pub fn detach_term(
+        &mut self,
+        term: &oxrdf::Term,
+    ) -> std::result::Result<crate::CursorStep<oxrdf::Term>, crate::CursorError> {
+        self.inner.detach_term(term)
+    }
+    pub fn detach_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> std::result::Result<crate::CursorStep<Vec<u8>>, crate::CursorError> {
+        self.inner.detach_bytes(bytes)
+    }
     pub fn pull(&mut self) -> std::result::Result<crate::CursorStep<T>, crate::CursorError> {
         self.rt.block_on(self.inner.pull())
     }

@@ -66,6 +66,21 @@ impl ReadSnapshot {
             cursor,
         )
     }
+
+    /// Pull a CONSTRUCT or DESCRIBE a batch at a time on this state.
+    pub fn graph_cursor(
+        &self,
+        text: &str,
+        request: &QueryRequest,
+        cursor: &CursorOptions,
+    ) -> Result<sparql::GraphCursor> {
+        sparql::graph_cursor(
+            self.snap.clone(),
+            text,
+            &self.ds.with_query_defaults(request.options()),
+            cursor,
+        )
+    }
 }
 
 /// Immutable algebra and projection. Each run plans against the supplied snapshot
@@ -80,7 +95,7 @@ struct Prepared {
     prefixes: Vec<(String, String)>,
     parsed: ParsedQuery,
     metadata: QueryMetadata,
-    order: String,
+    order: Option<String>,
 }
 
 impl PreparedQuery {
@@ -90,18 +105,21 @@ impl PreparedQuery {
         let metadata = inspect_sse(&sse, text);
         // The parsed executor consults the source only for SELECT * order and
         // memory sizing. Keep comments and inner stars out of that decision.
-        let mut order = String::with_capacity(text.len());
-        if crate::prepared::is_outer_select_star(text) {
-            order.push_str("SELECT *");
-            for name in &metadata.variables {
-                order.push_str(" ?");
-                order.push_str(name);
+        let order = (metadata.kind == QueryKind::Select && text.contains('*')).then(|| {
+            let mut order = String::with_capacity(text.len());
+            if crate::prepared::is_outer_select_star(text) {
+                order.push_str("SELECT *");
+                for name in &metadata.variables {
+                    order.push_str(" ?");
+                    order.push_str(name);
+                }
             }
-        }
-        order.extend(std::iter::repeat_n(
-            ' ',
-            text.len().saturating_sub(order.len()),
-        ));
+            order.extend(std::iter::repeat_n(
+                ' ',
+                text.len().saturating_sub(order.len()),
+            ));
+            order
+        });
         Ok(Self(Arc::new(Prepared {
             text: text.to_owned(),
             base: base.map(str::to_owned),
@@ -164,7 +182,7 @@ impl PreparedQuery {
         sparql::query_execution_parsed(
             snapshot.snap.clone(),
             parsed,
-            &prepared.order,
+            prepared.order.as_deref().unwrap_or(&prepared.text),
             &opts,
             cursor,
             mode,

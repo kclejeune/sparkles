@@ -37,6 +37,26 @@ async fn retained_aliases_fill_the_byte_window_and_resume_in_order() {
     assert!(first.charged_bytes() >= 8192);
     assert!(first.as_ref().get("empty").is_none());
     assert_eq!(first.as_ref().get("a"), first.as_ref().get("alias"));
+    assert!(matches!(
+        cursor
+            .detach_term(first.as_ref().get("a").unwrap())
+            .unwrap(),
+        CursorStep::Full
+    ));
+    let CursorStep::Item(frame) = cursor.detach_bytes(b"encoded").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        cursor.retained(),
+        (2, first.charged_bytes() + frame.charged_bytes())
+    );
+    let CursorStep::Item(term) = cursor
+        .detach_term(first.as_ref().get("i").unwrap())
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cursor.retained().0, 3);
     assert!(matches!(cursor.pull().await.unwrap(), CursorStep::Full));
     drop(first);
     let page = cursor.collect_page().await.unwrap();
@@ -46,6 +66,13 @@ async fn retained_aliases_fill_the_byte_window_and_resume_in_order() {
         Some(&sparkles_client::oxrdf::Literal::from(2).into())
     );
     drop(page);
+    assert_eq!(cursor.retained().0, 2);
+    assert_eq!(frame.as_ref(), b"encoded");
+    assert_eq!(
+        term.as_ref(),
+        &sparkles_client::oxrdf::Literal::from(1).into()
+    );
+    drop((term, frame));
     assert_eq!(cursor.retained(), (0, 0));
     let mut cursor = ds
         .select("SELECT * {}")

@@ -121,3 +121,26 @@ fn prepared_graph_reuses_fixed_prefixes_for_scalar_bindings() -> sparkles::Resul
     assert_eq!(r.triples()[0].subject, iri("urn:b").into());
     Ok(())
 }
+
+#[test]
+fn access_is_applied_on_every_execution_including_graph_reads() -> sparkles::Result<()> {
+    use sparkles::access::{GraphAccess, Graphs};
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { <urn:s> <urn:p> 1 }")?;
+    let read = ds.read_snapshot();
+    let p = ds.prepare("SELECT ?s WHERE { ?s <urn:p> ?o }")?;
+    let restricted = QueryRequest::default().graphs(Arc::new(GraphAccess::graphs(
+        Graphs::none(),
+        Graphs::none(),
+    )));
+    assert_eq!(p.query(&read, &Default::default())?.len(), 1);
+    assert!(p.query(&read, &restricted)?.is_empty());
+    assert_eq!(p.query(&read, &Default::default())?.len(), 1);
+    ds.clear()?;
+    let text = "CONSTRUCT WHERE { ?s <urn:p> ?o }";
+    let mut cur = read.graph_cursor(text, &restricted, &Default::default())?;
+    assert!(cur.next_batch()?.is_none());
+    let mut cur = read.graph_cursor(text, &Default::default(), &Default::default())?;
+    assert_eq!(cur.next_batch()?.unwrap().len(), 1);
+    Ok(())
+}

@@ -30,6 +30,15 @@ fn detached_aliases_and_bytes_outlive_early_close_without_pinning_the_snapshot()
     assert!(row.charged_bytes() >= 2 * text.len() as u64);
     assert_eq!(row.as_ref()[0], row.as_ref()[1]);
     assert!(row.as_ref()[2].is_none());
+    let CursorStep::Item(term) = cursor.detach_term(row.as_ref()[0].as_ref().unwrap())? else {
+        panic!()
+    };
+    assert_eq!(term.as_ref(), row.as_ref()[0].as_ref().unwrap());
+    assert!(matches!(
+        cursor.detach_bytes(text.as_bytes())?,
+        CursorStep::Full
+    ));
+    drop(term);
     let CursorStep::Item(frame) = cursor.detach_bytes(text.as_bytes())? else {
         panic!()
     };

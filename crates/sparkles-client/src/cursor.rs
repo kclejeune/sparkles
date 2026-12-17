@@ -64,6 +64,15 @@ struct Credit {
     bytes: usize,
 }
 
+impl Credit {
+    fn attach<T>(self, value: T) -> Detached<T> {
+        Detached(Arc::new(Backing {
+            value,
+            credit: self,
+        }))
+    }
+}
+
 impl Drop for Credit {
     fn drop(&mut self) {
         let mut held = self.held.lock().unwrap();
@@ -131,13 +140,12 @@ impl<T> BoundedCursor<T> {
         if self.retained().0 == self.limits.max_rows {
             return Ok(CursorStep::Full);
         }
-        let (value, bytes) = match self.pending.take() {
+        let (value, payload) = match self.pending.take() {
             Some(item) => item,
             None => match self.stream.as_mut().unwrap().next().await {
                 Some(Ok(value)) => {
-                    let bytes = (self.measure)(&value)
-                        .saturating_add(size_of::<Backing<T>>() + 2 * size_of::<usize>());
-                    (value, bytes)
+                    let payload = (self.measure)(&value);
+                    (value, payload)
                 }
                 other => {
                     self.close();
@@ -146,30 +154,62 @@ impl<T> BoundedCursor<T> {
                 }
             },
         };
+        match self.reserve::<T>(payload) {
+            Ok(Some(credit)) => Ok(CursorStep::Item(credit.attach(value))),
+            Ok(None) => {
+                self.pending = Some((value, payload));
+                Ok(CursorStep::Full)
+            }
+            Err(e) => {
+                self.close();
+                Err(e)
+            }
+        }
+    }
+
+    fn reserve<U>(&self, payload: usize) -> Result<Option<Credit>, CursorError> {
+        let bytes = payload.saturating_add(size_of::<Backing<U>>() + 2 * size_of::<usize>());
         let limit = self.limits.max_bytes;
         if bytes > limit {
-            self.close();
             return Err(CursorError::TooLarge {
                 requested: bytes,
                 limit,
             });
         }
         let mut held = self.held.lock().unwrap();
-        if bytes > limit - held.bytes {
-            self.pending = Some((value, bytes));
-            return Ok(CursorStep::Full);
+        if held.rows >= self.limits.max_rows || bytes > limit - held.bytes {
+            return Ok(None);
         }
         held.rows += 1;
         held.bytes += bytes;
-        drop(held);
-        let credit = Credit {
+        Ok(Some(Credit {
             held: self.held.clone(),
             bytes,
-        };
-        Ok(CursorStep::Item(Detached(Arc::new(Backing {
-            value,
-            credit,
-        }))))
+        }))
+    }
+
+    fn detach<U>(
+        &mut self,
+        payload: usize,
+        copy: impl FnOnce() -> U,
+    ) -> Result<CursorStep<U>, CursorError> {
+        if self.is_closed() {
+            return Ok(CursorStep::End);
+        }
+        match self.reserve::<U>(payload)? {
+            Some(credit) => Ok(CursorStep::Item(credit.attach(copy()))),
+            None => Ok(CursorStep::Full),
+        }
+    }
+
+    /// Copy a term into its own slot without keeping the whole solution.
+    pub fn detach_term(&mut self, term: &Term) -> Result<CursorStep<Term>, CursorError> {
+        self.detach(term_bytes(term), || term.clone())
+    }
+
+    /// Copy an encoded frame after admitting its bytes to the export window.
+    pub fn detach_bytes(&mut self, bytes: &[u8]) -> Result<CursorStep<Vec<u8>>, CursorError> {
+        self.detach(bytes.len(), || bytes.to_vec())
     }
 
     /// Read until the live window fills or the response ends. A short page
