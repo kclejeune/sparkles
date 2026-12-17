@@ -581,3 +581,25 @@ ex:S a sh:NodeShape ; sh:targetNode ex:prior ;
         }),
     );
 }
+
+#[test]
+fn inverse_path_and_target_move_in_the_same_write() {
+    let shapes = r#"
+ex:S a sh:NodeShape ; sh:targetObjectsOf ex:select ;
+  sh:property [ sh:path ( [ sh:inversePath ex:owner ] ex:value ) ; sh:minCount 1 ] .
+"#;
+    let select = |who| format!("{} {} {}", ex("list"), ex("select"), ex(who));
+    let owner = |who| format!("{} {} {}", ex("child"), ex("owner"), ex(who));
+    let value = format!("{} {} {}", ex("child"), ex("value"), ex("ok"));
+    let data = [select("prior"), select("a"), owner("a"), value.clone()];
+    let writes = [
+        write(
+            &[select("a"), owner("a"), value.clone()],
+            &[select("b"), owner("b")],
+        ),
+        write(&[], std::slice::from_ref(&value)),
+        write(&[select("b"), owner("b")], &[select("a"), owner("a")]),
+    ];
+    let writes = writes.map(|write| write.expect(Strategy::Incremental, None));
+    check("target and inverse path", shapes, &data, &writes, None);
+}

@@ -2689,6 +2689,17 @@ fn negative_inverse_and_selector_changes_match_fresh_typing() {
         ),
         ("INSERT DATA { ex:y ex:block false }", (2, 3)),
         ("DELETE DATA { ex:y ex:block false }", (1, 3)),
+        // Change selection, ownership and a negative match together. The
+        // unselected node must still have a fresh verdict on reselection.
+        (
+            "DELETE DATA { ex:list ex:select ex:a . ex:y ex:owner ex:a } ;
+             INSERT DATA { ex:y ex:owner ex:c ; ex:block true . ex:list ex:select ex:c }",
+            (2, 3),
+        ),
+        (
+            "DELETE DATA { ex:y ex:block true } ; INSERT DATA { ex:list ex:select ex:a }",
+            (2, 4),
+        ),
     ] {
         let report = summary(&upd(&store, write).unwrap());
         let fresh = verdicts(&guard, &store.snapshot());
