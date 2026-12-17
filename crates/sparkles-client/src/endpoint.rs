@@ -965,8 +965,7 @@ pub(crate) async fn checked_receipt(
         .ok_or_else(|| unknown("invalid dataset id"))?;
     if !(legacy || body["dataset"] == dataset || body["dataset"] == format!("{dataset}@{branch}"))
         || body.get("branch").is_some_and(|v| v != branch)
-        || (preview
-            && branch != "main"
+        || (branch != "main"
             && body["dataset"] == dataset
             && body.get("branch").is_none()
             && !headers.contains_key("sparkles-branch"))

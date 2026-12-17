@@ -29,6 +29,14 @@ struct Sent {
 type Log = Arc<Mutex<Vec<Sent>>>;
 
 async fn mock(status: u16, reply: impl Into<Bytes>) -> (Dataset, Log) {
+    mock_with_branch(status, reply, None).await
+}
+
+async fn mock_with_branch(
+    status: u16,
+    reply: impl Into<Bytes>,
+    branch: Option<&'static str>,
+) -> (Dataset, Log) {
     let log = Log::default();
     let reply = reply.into();
     let app = Router::new()
@@ -47,8 +55,11 @@ async fn mock(status: u16, reply: impl Into<Bytes>) -> (Dataset, Log) {
                     } else {
                         (200, Bytes::from_static(RECEIPT.as_bytes()))
                     };
-                    Response::builder()
-                        .status(code)
+                    let mut response = Response::builder().status(code);
+                    if let Some(branch) = branch {
+                        response = response.header("sparkles-branch", branch);
+                    }
+                    response
                         .header("content-type", "application/json")
                         .header("retry-after", "0")
                         .header("location", "/ds/redirected")
@@ -281,4 +292,63 @@ async fn typed_bytes_and_borrowed_terms_can_be_reopened_after_spilling() {
     assert_eq!(sent[0].uri, "/ds/data?receipt=true&graph=urn%3Ag");
     assert_eq!(sent[1].bytes, format!("{triple} .\n").repeat(4096));
     assert_eq!(sent[1].bytes, sent[2].bytes);
+}
+
+#[tokio::test]
+async fn non_main_writes_require_branch_evidence_without_replaying() {
+    for input in [
+        Load::Rdf(RdfBody::bytes("data", RdfFormat::Turtle)),
+        Load::Multipart(vec![UploadPart::bytes("a.ttl", "data")]),
+        Load::Patch(PatchBody::bytes("TA .", PatchFormat::Text)),
+    ] {
+        let (ds, log) = mock(200, RECEIPT).await;
+        let review = ds.client().dataset("ds@review");
+        let error = review
+            .load_with(input, &UploadOptions::new().accept_compact_receipts())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::UnknownReceipt { .. }));
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+    let compact = r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#;
+    for (reply, header) in [
+        (RECEIPT.replace("\"ds\"", "\"ds@review\""), None),
+        (
+            RECEIPT.replace("\"ds\"", "\"ds\",\"branch\":\"review\""),
+            None,
+        ),
+        (RECEIPT.into(), Some("review")),
+        (compact.into(), None),
+    ] {
+        let (ds, log) = mock_with_branch(200, reply, header).await;
+        ds.client()
+            .dataset("ds@review")
+            .load_with(
+                Load::Rdf(RdfBody::bytes("data", RdfFormat::Turtle)),
+                &UploadOptions::new().accept_compact_receipts(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn aborted_patch_receipts_require_zero_changes() {
+    for (inserted, deleted) in [(1, 0), (0, 1)] {
+        let mut aborted: serde_json::Value = serde_json::from_str(RECEIPT).unwrap();
+        aborted["aborted"] = true.into();
+        aborted["committed"] = false.into();
+        aborted["inserted"] = inserted.into();
+        aborted["deleted"] = deleted.into();
+        let (ds, log) = mock(200, aborted.to_string()).await;
+        let result = ds
+            .load_with(
+                Load::Patch(PatchBody::bytes("TA .", PatchFormat::Text)),
+                &UploadOptions::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::UnknownReceipt { .. })));
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
 }

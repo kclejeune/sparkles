@@ -9,6 +9,7 @@ use crate::tools;
 use anyhow::{Context, Result, bail, ensure};
 use sparkles::io::{RdfSyntax, Source, SourceData};
 use sparkles::store::StoreOptions;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -221,11 +222,18 @@ pub fn run(
             *profile |= oxrdfio::JsonLdProfile::Streaming;
         }
         if check || (loc.is_none() && !sources.is_empty()) {
-            s.data = SourceData::File(
-                stage
-                    .copy(std::io::stdin().lock())
-                    .context("staging stdin")?,
-            );
+            let mut stdin = std::io::stdin().lock();
+            // The whole-document OFN parser maps a plain file but inflates
+            // a compressed file in memory. Charge the decoded bytes once
+            // and reuse the file for preflight and the actual load.
+            let staged = if format == RdfSyntax::OwlFunctional {
+                let (codec, head) = super::writes::codec(&mut stdin, "-".as_ref(), explicit)?;
+                s.compression = Some(sparkles::codec::Codec::None);
+                stage.copy(codec.reader(head.as_slice().chain(stdin), None)?)
+            } else {
+                stage.copy(stdin)
+            };
+            s.data = SourceData::File(staged.context("staging stdin")?);
         }
         // A single remote input streams directly. Its HTTP encoder
         // probes the prefix once and forwards it with the remaining bytes.

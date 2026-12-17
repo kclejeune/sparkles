@@ -383,7 +383,10 @@ impl Dataset {
             if !body["inserted"].is_u64()
                 || !body["deleted"].is_u64()
                 || !body["aborted"].is_boolean()
-                || (body["aborted"] == true && receipt.committed == Some(true))
+                || (body["aborted"] == true
+                    && (receipt.committed == Some(true)
+                        || body["inserted"] != 0
+                        || body["deleted"] != 0))
             {
                 return Err(Error::UnknownReceipt {
                     target: self.name.clone(),

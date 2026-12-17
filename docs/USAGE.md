@@ -958,7 +958,9 @@ Standard input streams through the local parser or into a single remote request.
 The local parser refuses `--parse-mode buffered` for stdin. A second pass for
 `--check`, a remote load combining files and stdin, or a compression format
 without an HTTP content coding requires a temporary file. The limit for these
-files is 8 GiB per load. Set `--max-stage-bytes BYTES` to change it. A limit
+files is 8 GiB per load. Set `--max-stage-bytes BYTES` to change it. When
+Sparkles stages OWL functional syntax from stdin, it counts the decoded
+bytes and reuses the plain file for preflight and loading. A limit
 failure during preparation sends no write. Use `--compression brotli` for
 Brotli on stdin because it has no magic number.
 
@@ -7898,7 +7900,10 @@ sends triples to the default graph and quads to the dataset unless
 `UploadOptions::graph` selects a graph. `Load::Multipart` sends all parts
 together. `Load::Patch` applies one text or RDF Thrift patch. Each returns
 a checked `Receipt`. A missing or inconsistent success receipt returns
-`Error::UnknownReceipt`.
+`Error::UnknownReceipt`. For a non-main branch, a full receipt must identify
+the branch in the qualified dataset name, the `branch` field or the
+`Sparkles-Branch` header. An aborted patch must report zero insertions and
+deletions.
 
 ```rust
 use sparkles_client::{Load, PatchBody, PatchFormat, RdfBody, RdfFormat, UploadOptions};

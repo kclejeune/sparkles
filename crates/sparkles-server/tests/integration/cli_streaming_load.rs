@@ -418,3 +418,183 @@ async fn remote_input_streams_before_eof_and_stops_on_cancellation_or_refusal() 
         drop(input);
     }
 }
+
+#[test]
+fn compressed_ofn_check_charges_decoded_bytes_and_reuses_the_staged_document() {
+    let d = tempfile::tempdir().unwrap();
+    let doc = format!(
+        "Ontology(<urn:test> {}Declaration(Class(<urn:C>)))",
+        " ".repeat(4096)
+    );
+    let bytes = compressed(Codec::Gzip, doc.as_bytes());
+    assert!(bytes.len() < 128);
+    let run = |limit: usize| {
+        pipe(
+            d.path(),
+            &[
+                "load",
+                "--loc",
+                "db",
+                "--create",
+                "--check",
+                "--format",
+                "ofn",
+                "--max-stage-bytes",
+                &limit.to_string(),
+                "-",
+            ],
+            &bytes,
+        )
+    };
+    let out = run(128);
+    assert!(expect(&out, 1).contains("--max-stage-bytes"));
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    expect(&run(doc.len()), 0);
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn compressed_ofn_legacy_preflight_uses_bounded_decoded_stdin() {
+    use super::cli_update_support::HttpProbe;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("data.nt"), NT).unwrap();
+    let doc = format!(
+        "Ontology(<urn:test> {}Declaration(Class(<urn:C>)))",
+        " ".repeat(4096)
+    );
+    let bytes = compressed(Codec::Gzip, doc.as_bytes());
+    for limit in [128, doc.len()] {
+        let probe = HttpProbe::responses(
+            |i| {
+                Some(match i {
+                    0 => ("404 Not Found", "{}"),
+                    1 => (
+                        "200 OK",
+                        r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7}}"#,
+                    ),
+                    _ => (
+                        "200 OK",
+                        r#"{"datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":8}}"#,
+                    ),
+                })
+            },
+            "application/json",
+        );
+        let out = pipe(
+            d.path(),
+            &[
+                "load",
+                "--server",
+                &probe.url,
+                "--dataset",
+                "ds",
+                "--format",
+                "ofn",
+                "--max-stage-bytes",
+                &limit.to_string(),
+                "data.nt",
+                "-",
+            ],
+            &bytes,
+        );
+        let requests = probe.finish();
+        if limit < doc.len() {
+            assert!(expect(&out, 1).contains("--max-stage-bytes"));
+            assert!(requests.is_empty());
+        } else {
+            expect(&out, 0);
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2].body, doc.as_bytes());
+            assert!(
+                !requests[2]
+                    .headers
+                    .iter()
+                    .any(|h| h.starts_with("content-encoding:"))
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "auth", unix))]
+#[tokio::test]
+async fn interrupt_between_patches_preserves_the_first_commit() {
+    use super::cli_update_support::HttpProbe;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("first.rdfp"),
+        b"A <urn:s> <urn:p> <urn:o> .\n",
+    )
+    .unwrap();
+    let gzip = compressed(Codec::Gzip, NT);
+    for prefix in [&[][..], &gzip[..Codec::MAGIC_LEN]] {
+        let staging = tempfile::tempdir().unwrap();
+        let probe = HttpProbe::new(Some((
+            "200 OK",
+            r#"{"dataset":"ds","datasetId":"12345678-1234-1234-1234-123456789012","committed":true,"commit":{"seq":7,"ref":"commit:7","kind":"patch","generation":"gen-1","bulk":false},"aborted":false,"inserted":1,"deleted":0}"#,
+        )));
+        let mut child = tokio::process::Command::new(BIN)
+            .current_dir(d.path())
+            .args([
+                "patch",
+                "--server",
+                &probe.url,
+                "--dataset",
+                "ds",
+                "--receipt",
+                "jsonl",
+                "first.rdfp",
+                "-",
+            ])
+            .env("XDG_CONFIG_HOME", d.path())
+            .env("TMPDIR", staging.path())
+            .env_remove("SPARKLES_TOKEN")
+            .env("NO_PROXY", "*")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(prefix).await.unwrap();
+        let mut records = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = timeout(Duration::from_secs(5), records.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(receipt["outcome"], "committed");
+        if !prefix.is_empty() {
+            // Interrupt the decoder only after it has opened its output file.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut files = tokio::fs::read_dir(staging.path()).await.unwrap();
+                    if files.next_entry().await.unwrap().is_some() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("compressed input must reach staging");
+        }
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().unwrap().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("SIGINT must interrupt stdin without EOF")
+            .unwrap();
+        assert!(expect(&out, 4).contains("partial patch application after 1 commit"));
+        assert!(records.next_line().await.unwrap().is_none());
+        assert_eq!(probe.finish().len(), 1);
+        assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+        drop(input);
+    }
+}

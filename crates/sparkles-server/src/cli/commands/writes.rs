@@ -37,18 +37,22 @@ impl Staging {
 
     pub fn copy(&mut self, input: impl Read) -> Result<PathBuf> {
         let mut file = tempfile::NamedTempFile::new()?;
-        let mut input = input.take(self.left);
-        let n = std::io::copy(&mut input, &mut file)?;
-        ensure!(
-            input.into_inner().read(&mut [0])? == 0,
-            "input exceeds --max-stage-bytes"
-        );
-        self.left -= n;
+        self.left -= copy_limited(input, &mut file, self.left)?;
         let path = file.into_temp_path();
         let name = path.to_path_buf();
         self.files.push(path);
         Ok(name)
     }
+}
+
+fn copy_limited(input: impl Read, mut file: impl std::io::Write, limit: u64) -> Result<u64> {
+    let mut input = input.take(limit);
+    let n = std::io::copy(&mut input, &mut file)?;
+    ensure!(
+        input.into_inner().read(&mut [0])? == 0,
+        "input exceeds --max-stage-bytes"
+    );
+    Ok(n)
 }
 
 pub(super) fn codec(
@@ -269,48 +273,22 @@ mod remote {
         ) -> Result<()> {
             let mut committed = 0;
             let mut previous = None;
+            // Keep one listener registered between requests, including while
+            // the next input is waiting for its first bytes or being decoded.
+            let interrupt = tokio::signal::ctrl_c();
+            tokio::pin!(interrupt);
             for path in paths {
                 let result = (|| -> Result<()> {
-                    let mut stage = Staging::new(input);
-                    let mut options = self.opts.clone();
-                    let binary = super::super::patch::binary(path, format);
-                    let form = if binary {
-                        PatchFormat::Binary
-                    } else {
-                        PatchFormat::Text
-                    };
-                    let body = if path.as_os_str() == "-" {
-                        options = input.stdin_options(options);
-                        let (codec, head) = codec(&mut std::io::stdin().lock(), path, None)?;
-                        if codec == Codec::None {
-                            PatchBody::reader(stdin_bytes(head), form)
-                        } else {
-                            let reader = codec
-                                .reader(head.as_slice().chain(std::io::stdin().lock()), None)?;
-                            PatchBody::file(stage.copy(reader)?, form)
+                    let r = self.rt.block_on(async {
+                        tokio::select! {
+                            biased;
+                            signal = &mut interrupt => {
+                                signal?;
+                                Err(anyhow::Error::new(sparkles_client::Error::Cancelled)
+                                    .context(format!("{} · {} · check the server before retrying", self.target, path.display())))
+                            }
+                            result = self.patch(path, format, input) => result,
                         }
-                    } else {
-                        super::super::csv::check_input(path)?;
-                        let mut file = File::open(path)?;
-                        let (codec, head) = codec(&mut file, path, None)?;
-                        if codec == Codec::None {
-                            PatchBody::file(path, form)
-                        } else {
-                            let reader = codec.reader(head.as_slice().chain(file), None)?;
-                            PatchBody::file(stage.copy(reader)?, form)
-                        }
-                    };
-                    let r = self.send(Load::Patch(body), &options).map_err(|error| {
-                        let hint = match &error {
-                            sparkles_client::Error::Config(_)
-                            | sparkles_client::Error::Io { .. } => "",
-                            _ => " · check the server before retrying",
-                        };
-                        anyhow::Error::new(error).context(format!(
-                            "{} · {}{hint}",
-                            self.target,
-                            path.display()
-                        ))
                     })?;
                     if let Some(last) = &previous {
                         check_after(&r, last)?;
@@ -349,6 +327,68 @@ mod remote {
                 }
             }
             Ok(())
+        }
+
+        async fn patch(
+            &self,
+            path: &Path,
+            format: Option<&str>,
+            input: &InputOptions,
+        ) -> Result<Receipt> {
+            let form = if super::super::patch::binary(path, format) {
+                PatchFormat::Binary
+            } else {
+                PatchFormat::Text
+            };
+            let stdin = path.as_os_str() == "-";
+            let mut options = self.opts.clone();
+            if stdin {
+                options = input.stdin_options(options);
+            }
+            let source = path.to_owned();
+            let (codec, head, reader) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut reader: Box<dyn Read + Send> = if stdin {
+                    Box::new(std::io::stdin())
+                } else {
+                    super::super::csv::check_input(&source)?;
+                    Box::new(File::open(&source)?)
+                };
+                let (codec, head) = codec(&mut reader, &source, None)?;
+                Ok((codec, head, reader))
+            })
+            .await??;
+            let staged;
+            let body = if codec != Codec::None {
+                // Keep the path in the cancellable future. A blocking read
+                // can outlive it, but the temporary file must be unlinked.
+                let (file, name) = tempfile::NamedTempFile::new()?.into_parts();
+                staged = name;
+                let limit = input.max_stage_bytes;
+                tokio::task::spawn_blocking(move || {
+                    let decoded = codec.reader(head.as_slice().chain(reader), None)?;
+                    copy_limited(decoded, file, limit)
+                })
+                .await??;
+                PatchBody::file(&staged, form)
+            } else if stdin {
+                PatchBody::reader(stdin_bytes(head), form)
+            } else {
+                PatchBody::file(path, form)
+            };
+            self.ds
+                .load_with(Load::Patch(body), &options)
+                .await
+                .map_err(|error| {
+                    let hint = match &error {
+                        sparkles_client::Error::Config(_) | sparkles_client::Error::Io { .. } => "",
+                        _ => " · check the server before retrying",
+                    };
+                    anyhow::Error::new(error).context(format!(
+                        "{} · {}{hint}",
+                        self.target,
+                        path.display()
+                    ))
+                })
         }
     }
 
