@@ -16,7 +16,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sparkles::replication::{CaptureManifest, Role, SEED_DIR_PREFIX, boottime_ms};
 use sparkles::store::BackupCapture;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -1252,14 +1252,24 @@ impl ReplicationManager {
         });
     }
 
-    /// Reload is different from startup. A failed conversion must leave the
-    /// old roster, followers and policies serving, without a new startup fence.
-    pub(crate) fn install(
+    /// Publish the staged roster and configuration inside the server's policy
+    /// publication fences. This step must not acquire a dataset writer.
+    pub(crate) fn publish_config(&self, cfg: Arc<ReplicationConfig>, peers: &PeerRoster) {
+        self.peers.install(peers);
+        if !self.peers.is_empty() {
+            self.peer_auth_enforced.store(true, Ordering::Release);
+        }
+        self.config.store(cfg);
+    }
+
+    /// Perform durable conversions before entering the policy fences. If the
+    /// publication callback fails, it drops both fences before rollback takes
+    /// any dataset writer. Keep role locks until followers have been reconciled.
+    pub(crate) fn reconcile(
         &self,
         st: &Arc<AppState>,
-        cfg: ReplicationConfig,
-        peers: Arc<PeerRoster>,
-        commit_registry: impl FnOnce() -> anyhow::Result<()>,
+        cfg: &ReplicationConfig,
+        publish: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         use crate::{
             reload::Transient,
@@ -1273,6 +1283,12 @@ impl ReplicationManager {
             .map(|s| s.dataset.as_str())
             .collect();
         // Never wait for administrative work that may need this blocking pool.
+        let lock_work = |fh: &FollowerHandle| {
+            fh.work_lock
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| Transient("replication store mutation in progress"))
+        };
         let mut locks = Vec::new();
         let mut replace = BTreeMap::new();
         for &name in &names {
@@ -1291,60 +1307,67 @@ impl ReplicationManager {
                         .iter()
                         .any(|s| s.dataset == name && *s == *fh.spec.read()))
             {
-                locks.push(
-                    fh.work_lock
-                        .clone()
-                        .try_lock_owned()
-                        .map_err(|_| Transient("replication store mutation in progress"))?,
-                );
+                // Exclude bootstrap and upstream changes before reading the
+                // store we will convert or restore on failure.
+                locks.push(lock_work(&fh)?);
                 replace.insert(name, fh);
             }
         }
         // Check every target before touching durable roles. An opening
         // dataset may still publish a primary that a follower cannot convert.
-        let mut targets = Vec::with_capacity(cfg.replicas.len());
+        let mut start = Vec::new();
+        let mut transitions = Vec::new();
         for spec in &cfg.replicas {
-            let target = st.lookup(&spec.dataset);
+            let name = spec.dataset.as_str();
+            let target = st.lookup(name);
             if matches!(target, Lookup::Unavailable(Unavailable::Opening)) {
                 return Err(Transient("replication target is still opening").into());
             }
-            targets.push((spec, target));
+            if let Lookup::Open(d) = target {
+                let role = d.store.role();
+                if role == Role::Demoted
+                    || (role == Role::Primary
+                        && (d.store.replication_file().last_transition.as_deref()
+                            == Some("promote")
+                            || !d.store.lineage().is_empty()))
+                {
+                    continue;
+                }
+                // Even a running, matching follower can observe Primary and
+                // exit after the liveness check. Never reuse it on conversion.
+                if role == Role::Primary
+                    && let Entry::Vacant(entry) = replace.entry(name)
+                    && let Some(fh) = self.follower(name)
+                {
+                    locks.push(lock_work(&fh)?);
+                    entry.insert(fh);
+                }
+                let desired = Role::Replica {
+                    primary: spec.primary_ref(),
+                };
+                if role != desired {
+                    transitions.push((name, d, role, desired));
+                }
+            }
+            start.push(spec);
         }
-        let mut start = Vec::new();
         let mut undo = Vec::new();
         let result = (|| {
-            for (spec, target) in targets {
-                let name = spec.dataset.as_str();
-                if let Lookup::Open(d) = target {
-                    let role = d.store.role();
-                    if role == Role::Demoted
-                        || (role == Role::Primary
-                            && (d.store.replication_file().last_transition.as_deref()
-                                == Some("promote")
-                                || !d.store.lineage().is_empty()))
-                    {
-                        continue;
-                    }
-                    let desired = Role::Replica {
-                        primary: spec.primary_ref(),
-                    };
-                    if role != desired {
-                        // Preserve administrative history. Record even the failing
-                        // store because its in-memory file may already be staged.
-                        undo.push((name, d.clone(), role));
-                        d.store
-                            .set_role_with_transition(desired, None)
-                            .map_err(|e| {
-                                crate::reload::rejected(
-                                    "replication role persistence failed",
-                                    e.into(),
-                                )
-                            })?;
-                    }
+            for (name, d, role, desired) in transitions {
+                #[cfg(test)]
+                if let Some(fh) = self.follower(name) {
+                    fh.run_blocking_hook("before-role-conversion");
                 }
-                start.push(spec);
+                // Preserve administrative history. Record even the failing
+                // store because its in-memory file may already be staged.
+                undo.push((name, d.clone(), role));
+                d.store
+                    .set_role_with_transition(desired, None)
+                    .map_err(|e| {
+                        crate::reload::rejected("replication role persistence failed", e.into())
+                    })?;
             }
-            commit_registry()
+            publish()
         })();
         if let Err(error) = result {
             for (name, d, old) in undo.into_iter().rev() {
@@ -1359,10 +1382,6 @@ impl ReplicationManager {
                 }
             }
             return Err(error);
-        }
-        self.peers.install(&peers);
-        if !self.peers.is_empty() {
-            self.peer_auth_enforced.store(true, Ordering::Release);
         }
         for name in replace.keys() {
             follower::stop_follower(st, name);
@@ -1393,7 +1412,6 @@ impl ReplicationManager {
                 follower::spawn_or_replace(st.clone(), spec.dataset.clone(), spec.clone());
             }
         }
-        self.config.store(Arc::new(cfg));
         Ok(())
     }
 

@@ -218,42 +218,46 @@ impl Sources {
             Arc::ptr_eq(&previous, &st.generation.load()) && unchanged(),
             Transient("configuration changed during reload")
         );
-        st.replication.install(st, cfg, peers, || {
+        let cfg = Arc::new(cfg);
+        let published = previous.number + 1;
+        st.replication.reconcile(st, &cfg, || {
+            // Evidence publications take declarations before authority. Follow
+            // that order and keep the old generation live until both are held.
+            #[cfg(all(feature = "auth", any(test, feature = "failpoints")))]
+            if let Some(a) = &st.auth {
+                a.run_hook(|hooks| &mut hooks.before_reload);
+            }
+            let declarations = st.settings.declaration_update();
+            #[cfg(feature = "auth")]
+            let update = st
+                .auth
+                .as_ref()
+                .map(|a| a.authority_registry().begin_update());
+            // Registry replacement checks for conflicts with API entries before
+            // mutating anything. All subsequent policy swaps are infallible.
             #[cfg(feature = "backup")]
             if let Some(apply) = backup {
                 apply().map_err(|e| rejected("invalid backup registry", e))?;
             }
+            previous.retired.get_or_init(|| Policies::read(st));
+            st.replication.publish_config(cfg.clone(), &peers);
+            #[cfg(feature = "auth")]
+            if let Some((apply, guard)) = auth.zip(update.as_ref()) {
+                apply(&st.replication, guard);
+            }
+            if let Some(apply) = rate {
+                apply();
+            }
+            models(declarations.as_ref());
+            st.generation.store(Arc::new(Generation {
+                number: published,
+                ..Default::default()
+            }));
+            #[cfg(feature = "auth")]
+            drop(update);
+            drop(declarations);
             Ok(())
         })?;
-        // Evidence publications take declarations before authority. Follow
-        // that order and keep the old generation live until both are held.
-        #[cfg(all(feature = "auth", any(test, feature = "failpoints")))]
-        if let Some(a) = &st.auth {
-            a.run_hook(|hooks| &mut hooks.before_reload);
-        }
-        let declarations = st.settings.declaration_update();
-        #[cfg(feature = "auth")]
-        let update = st
-            .auth
-            .as_ref()
-            .map(|a| a.authority_registry().begin_update());
-        previous.retired.get_or_init(|| Policies::read(st));
-        #[cfg(feature = "auth")]
-        if let Some((apply, guard)) = auth.zip(update.as_ref()) {
-            apply(&st.replication, guard);
-        }
-        if let Some(apply) = rate {
-            apply();
-        }
-        models(declarations.as_ref());
-        let published = previous.number + 1;
-        st.generation.store(Arc::new(Generation {
-            number: published,
-            ..Default::default()
-        }));
-        #[cfg(feature = "auth")]
-        drop(update);
-        drop(declarations);
         drop(_guard);
         #[cfg(feature = "backup")]
         if let Some(b) = &st.backup
@@ -422,6 +426,68 @@ mod tests {
         assert_eq!(src.reload(st.clone()).await.unwrap(), 1);
         assert!(ds.store.role().is_replica());
         assert!(ds.store.replication_file().role().unwrap().is_replica());
+        let live = st.replication.follower("demo").unwrap();
+        assert!(!Arc::ptr_eq(&old, &live));
+        assert!(!live.task_handle.lock().as_ref().unwrap().is_finished());
+        st.stop_tasks();
+    }
+
+    #[tokio::test]
+    async fn matching_follower_exiting_after_liveness_check_is_replaced_on_conversion() {
+        use crate::{
+            replication::{FollowerState, follower},
+            state::DbType,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let wait = Duration::from_secs(3);
+        let st = Arc::new(AppState::new(root.path(), Default::default(), wait).unwrap());
+        let ds = st.create("demo", DbType::Persistent).unwrap();
+        let mut src = Sources::default();
+        src.replication.replica_of = Some("http://127.0.0.1:9".into());
+        src.replication.replicate = vec!["demo".into()];
+        let spec = ReplicationConfig::from_cli(&src.replication)
+            .unwrap()
+            .replicas
+            .remove(0);
+        let old = follower::spawn_or_replace_with_state(
+            st.clone(),
+            "demo".into(),
+            spec,
+            FollowerState::Paused,
+            true,
+            None,
+        );
+
+        // Keep the matching task alive through reconciliation's liveness
+        // check, then let it observe Primary before the durable role write.
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let signal = checked.clone();
+        let (resume, release) = std::sync::mpsc::channel();
+        let release = parking_lot::Mutex::new(release);
+        *old.blocking_hook.lock() = Some(Arc::new(move |phase| {
+            if phase == "before-role-conversion" {
+                signal.notify_one();
+                release.lock().recv_timeout(wait * 3).unwrap();
+            }
+        }));
+        let reload = tokio::spawn(Arc::new(src).reload(st.clone()));
+        tokio::time::timeout(wait, checked.notified())
+            .await
+            .unwrap();
+        assert!(!old.task_handle.lock().as_ref().unwrap().is_finished());
+        *old.paused.lock() = false;
+        old.wake.notify_one();
+        tokio::time::timeout(wait, async {
+            while !old.task_handle.lock().as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ds.store.role(), sparkles::replication::Role::Primary);
+        resume.send(()).unwrap();
+        assert_eq!(reload.await.unwrap().unwrap(), 1);
+        assert!(ds.store.role().is_replica());
         let live = st.replication.follower("demo").unwrap();
         assert!(!Arc::ptr_eq(&old, &live));
         assert!(!live.task_handle.lock().as_ref().unwrap().is_finished());

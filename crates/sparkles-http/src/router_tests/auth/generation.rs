@@ -1,6 +1,7 @@
 //! Ordinary routes use the same pre-lookup generation handshake as managed work.
 
 use super::*;
+use sparkles_runtime::reload::Sources;
 
 #[tokio::test]
 async fn waiting_for_an_authorized_publication_keeps_probes_available() {
@@ -52,21 +53,110 @@ async fn waiting_for_settings_declarations_keeps_auth_and_probes_available() {
     check_probes_during_reload(&st, &app, || drop(declarations)).await;
 }
 
-async fn check_probes_during_reload(st: &Arc<AppState>, app: &Router, release: impl FnOnce()) {
-    use sparkles_runtime::reload::Sources;
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn backup_and_peer_roster_wait_for_both_publication_fences() {
+    use sparkles_runtime::{backup::BackupState, settings};
+    use std::fs;
+    use tokio::time::timeout;
+
+    for block_declarations in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let config = root.path().join("auth.toml");
+        let file = root.path().join("settings.json");
+        let backup = root.path().join("backup.toml");
+        let replication = root.path().join("replication.toml");
+        let fixture = Fixture::default();
+        let policy = config_text(&fixture);
+        fs::write(&config, &policy).unwrap();
+        fs::write(&file, "{}").unwrap();
+        fs::write(&backup, "version = 1").unwrap();
+        let mut state = auth_test_support::default_app_state(&data, Default::default());
+        auth_test_support::configure_auth_state(&mut state, &data, &config, &fixture);
+        settings::server::start(&mut state, Some(&file), &Default::default()).unwrap();
+        state.backup = Some(Arc::new(
+            BackupState::new(&data, Some(backup.clone()), 1).unwrap(),
+        ));
+        assert!(state.mark_ready());
+        let st = Arc::new(state);
+        let app = router(st.clone());
+        let auth = st.auth.as_ref().unwrap();
+        let registry = &st.backup.as_ref().unwrap().registry;
+
+        // The new generation adds a repository and peer and revokes Alice's
+        // admin grant. Her old grant must never reveal the new repository.
+        fs::write(config, policy.replace("server-admin", "metrics")).unwrap();
+        fs::write(
+            backup,
+            "version = 1\n[repositories.next]\ntype = 's3'\nbucket = 'b'\nreadonly = true\n",
+        )
+        .unwrap();
+        let spki = "ab".repeat(32);
+        fs::write(
+            replication.as_path(),
+            format!(
+                "[[peers]]\nnode_id = 'incoming'\nrole = 'replica'\nleaf_spki_sha256 = '{spki}'\n"
+            ),
+        )
+        .unwrap();
+        let mut src = Sources::default();
+        src.replication.config_file = Some(replication);
+        let declarations = block_declarations.then(|| st.settings.hold_evidence_declarations());
+        let hold = (!block_declarations).then(|| auth.authority_registry().begin_hold());
+        let reload = blocked_reload(&st, src).await;
+        let wait = Duration::from_secs(3);
+        let alice = b("alice");
+        let path = "/$/repositories/next";
+        let response = timeout(wait, get_as(&app, path, Some(&alice)))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            response.text()
+        );
+        assert!(registry.view("next").is_err());
+        assert!(st.replication.peers.lookup(&spki).is_none());
+        assert!(st.replication.config.load().peers.is_empty());
+        drop(hold);
+        drop(declarations);
+        assert_eq!(timeout(wait, reload).await.unwrap().unwrap().unwrap(), 1);
+        assert!(registry.view("next").is_ok());
+        assert!(st.replication.peers.lookup(&spki).is_some());
+        assert_eq!(st.replication.config.load().peers.len(), 1);
+        assert_eq!(
+            get_as(&app, path, Some(&alice)).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+async fn blocked_reload(
+    st: &Arc<AppState>,
+    src: Sources,
+) -> tokio::task::JoinHandle<anyhow::Result<u64>> {
     use tokio::time::timeout;
     let auth = st.auth.as_ref().unwrap();
     let waiting = Arc::new(tokio::sync::Notify::new());
     let signal = waiting.clone();
     auth.hooks.lock().before_reload = Some(Box::new(move |_| signal.notify_one()));
     let wait = Duration::from_secs(3);
-    let mut reload = tokio::spawn(Arc::new(Sources::default()).reload(st.clone()));
+    let mut reload = tokio::spawn(Arc::new(src).reload(st.clone()));
     timeout(wait, waiting.notified()).await.unwrap();
     assert!(
         timeout(Duration::from_millis(100), &mut reload)
             .await
             .is_err()
     );
+    reload
+}
+
+async fn check_probes_during_reload(st: &Arc<AppState>, app: &Router, release: impl FnOnce()) {
+    use tokio::time::timeout;
+    let reload = blocked_reload(st, Sources::default()).await;
+    let wait = Duration::from_secs(3);
     for path in ["/$/ping", "/$/ready"] {
         let response = timeout(wait, get_as(app, path, None)).await.unwrap();
         assert_eq!(
