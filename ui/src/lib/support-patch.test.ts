@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Branch, SupportFact } from './api';
-import { unchangedDraft, patchTerm, removalPatch } from './support-patch';
+import { isRequestedDraft, patchTerm, removalPatch } from './support-patch';
 
 const id = '9d0c41e2-0000-4000-8000-000000000000';
 const fact: SupportFact = {
@@ -54,7 +54,7 @@ describe('support removals as RDF Patch', () => {
   });
 });
 
-it('only discards the same unchanged support draft with its original source', () => {
+it('only previews a branch created from the requested source revision', () => {
   const draft = {
     id,
     name: 'support-123',
@@ -63,16 +63,9 @@ it('only discards the same unchanged support draft with its original source', ()
     ahead: 0,
     protected: false,
   } as Branch;
-  expect(unchangedDraft(draft, draft, 'main', 7)).toBe(true);
-  for (const change of [
-    { id: 'replacement' },
-    { head: 8 },
-    { protected: true },
-    { ahead: 1 },
-    { from: null },
-    { name: 'main' },
-  ]) {
-    expect(unchangedDraft(draft, { ...draft, ...change }, 'main', 7)).toBe(false);
-  }
-  expect(unchangedDraft(draft, draft, draft.name, 7)).toBe(false);
+  expect(isRequestedDraft(draft, draft.name, 'main', 7)).toBe(true);
+  expect(isRequestedDraft(draft, 'support-other', 'main', 7)).toBe(false);
+  expect(isRequestedDraft(draft, draft.name, 'other', 7)).toBe(false);
+  expect(isRequestedDraft(draft, draft.name, 'main', 8)).toBe(false);
+  expect(isRequestedDraft({ ...draft, from: null }, draft.name, 'main', 7)).toBe(false);
 });

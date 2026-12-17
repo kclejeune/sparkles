@@ -44,24 +44,17 @@ export function removalPatch(fact: SupportFact, branchId: string, head: number):
   return `H prev <urn:uuid:${branchId}#commit:${head}> .\nTX .\nD ${fact.triple.map(patchTerm).join(' ')}${graph} .\nTC .\n`;
 }
 
-export function unchangedDraft(
-  draft: Branch,
-  current: Branch | undefined,
+export function isRequestedDraft(
+  branch: Branch,
+  requested: string,
   source: string,
   commit: number,
 ) {
   return (
-    !!current &&
-    draft.name.startsWith('support-') &&
-    draft.name !== source &&
-    current.name === draft.name &&
-    current.id === draft.id &&
-    current.head === draft.head &&
-    current.ahead === 0 &&
-    !current.protected &&
-    !current.broken &&
-    current.from?.branch === source &&
-    current.from.seq === commit &&
-    current.from.branchId === draft.from?.branchId
+    branch.name === requested &&
+    branch.name !== 'main' &&
+    branch.name !== source &&
+    branch.from?.branch === source &&
+    branch.from.seq === commit
   );
 }

@@ -330,7 +330,7 @@
                       initialComplete={f.justificationComplete}
                       profile={report.scope.inferences.included ? undefined : 'asserted'}
                       onopen={openIri}
-                      onremove={canWrite && auth.can(name, 'admin') && auth.can(name, 'write')
+                      onremove={canWrite && auth.can(name, 'write')
                         ? (fact) => {
                             removal = {
                               fact,
@@ -353,7 +353,7 @@
     ds={target}
     {prefixes}
     onopen={openIri}
-    onremove={canWrite && auth.can(name, 'admin') && auth.can(name, 'write')
+    onremove={canWrite && auth.can(name, 'write')
       ? (fact, commit, profile) => {
           removal = { fact, commit, profile };
         }
@@ -361,7 +361,7 @@
   />
 </div>
 
-{#if removal && canWrite && auth.can(name, 'admin')}<SupportRemovalPreview
+{#if removal && canWrite && auth.can(name, 'write')}<SupportRemovalPreview
     {name}
     source={branch ?? 'main'}
     commit={removal.commit}

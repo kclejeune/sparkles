@@ -90,7 +90,15 @@ test('diagnostic supports preview an inherited blank removal before applying it 
     creates++;
     branchName = body.name;
     expect(body).toMatchObject({ from: 'main', at: 'commit:7' });
-    await route.fulfill({ status: 201, json: { name: branchName, id: branchId, head: 42 } });
+    await route.fulfill({
+      status: 201,
+      json: {
+        name: branchName,
+        id: branchId,
+        head: 42,
+        from: { branch: 'main', seq: 7, branchId: 'original' },
+      },
+    });
   });
   await page.route(/\/f18-support(?:%40|@)support-[^/]+\/patch\?/, async (route) => {
     const url = new URL(route.request().url());

@@ -74,9 +74,7 @@
   const source = $derived(splitTarget(ds));
   let writable = $state(false);
   let removal = $state<SupportFact | null>(null);
-  const permitted = $derived(
-    allowRepair && auth.can(source.name, 'admin') && auth.can(source.name, 'write'),
-  );
+  const permitted = $derived(allowRepair && auth.can(source.name, 'write'));
   $effect(() => {
     void ds;
     writable = false;

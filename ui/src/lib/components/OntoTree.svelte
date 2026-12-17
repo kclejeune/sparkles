@@ -437,7 +437,9 @@
         <li
           role="treeitem"
           id={rowDomId(i)}
-          aria-label={b ? `${name(id)}, ${b}` : name(id)}
+          aria-label={[name(id), b, row.shared && 'children shown above']
+            .filter(Boolean)
+            .join(', ')}
           aria-level={row.depth + 1}
           aria-setsize={row.size}
           aria-posinset={row.pos}
@@ -519,7 +521,9 @@
                 class:warn={bt === 'warn'}
                 class:danger={bt === 'danger'}>{b}</span
               >{/if}
-            {#if childCount}<span class="kids faint">{childCount.toLocaleString('en-US')}</span
+            {#if row.shared}<span class="faint">Children shown above</span
+              >{:else if childCount}<span class="kids faint"
+                >{childCount.toLocaleString('en-US')}</span
               >{/if}
           </div>
         </li>

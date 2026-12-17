@@ -187,15 +187,20 @@ export class ExplicitClassification {
       );
       if (my !== this.#seq) return;
       if (c.commit !== commit) throw new Error('The classification returned a different revision.');
+      // The scope check above already cleared results from other inputs. Older
+      // responses can omit provenance, but never ignore a known mismatch.
+      const prior = this.classification?.classificationSource;
+      const next = c.classificationSource;
       if (
         c.partial &&
         this.classification &&
-        this.classification.classificationSource?.inputFingerprint &&
-        this.classification.classificationSource.inputFingerprint ===
-          c.classificationSource?.inputFingerprint &&
-        this.classification.classificationSource.boundStoreId ===
-          c.classificationSource.boundStoreId &&
-        this.classification.classificationSource.familyId === c.classificationSource.familyId
+        (!prior ||
+          !next ||
+          (prior.boundStoreId === next.boundStoreId &&
+            prior.familyId === next.familyId &&
+            (!prior.inputFingerprint ||
+              !next.inputFingerprint ||
+              prior.inputFingerprint === next.inputFingerprint)))
       ) {
         this.notice = 'Partial run. Showing the previous classification for the same input.';
         return;

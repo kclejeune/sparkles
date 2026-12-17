@@ -14,6 +14,8 @@ export type NodeRow = {
   parent: number;
   /** Whether the node has children, read or still to read. */
   hasKids: boolean;
+  /** Filtered descendants already appear under the first occurrence. */
+  shared?: boolean;
   open: boolean;
   /** The number of children the tree holds and shows. */
   kids: number;
@@ -41,7 +43,7 @@ export type FlattenInput = {
   children: (id: string) => readonly string[];
   name: (id: string) => string;
   open: (id: string) => boolean;
-  /** With a filter: the nodes it keeps, which are all open. */
+  /** With a filter: the nodes it keeps, which expand once per id. */
   keep?: ReadonlySet<string> | null;
   /** Whether a node has children that `children` has not read yet. */
   more?: (id: string) => boolean;
@@ -67,6 +69,7 @@ export function sortByName(ids: readonly string[], name: (id: string) => string)
 export function flattenTree(input: FlattenInput): TreeRow[] {
   const { children, name, open, keep, more, clipped } = input;
   const rows: TreeRow[] = [];
+  const expanded = keep ? new Set<string>() : null;
   const onPath = new Set<string>();
 
   // Keep traversal off the call stack even when a filter opens a deep taxonomy.
@@ -101,8 +104,12 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
       continue;
     }
     const id = shown[frame.index++];
-    const live = children(id).filter((k) => k !== id && !onPath.has(k) && (!keep || keep.has(k)));
-    const isOpen = !!keep || open(id);
+    // Retain each incoming edge for its badge, but visit outgoing edges only once.
+    const shared = expanded?.has(id) ?? false;
+    const live = shared
+      ? []
+      : children(id).filter((k) => k !== id && !onPath.has(k) && (!keep || keep.has(k)));
+    const isOpen = keep ? !shared : open(id);
     const at = rows.length;
     rows.push({
       kind: 'node',
@@ -111,12 +118,14 @@ export function flattenTree(input: FlattenInput): TreeRow[] {
       depth,
       parent,
       hasKids: live.length > 0 || (!keep && !!more?.(id)),
+      shared,
       open: isOpen,
       kids: live.length,
       pos: frame.index,
       size: shown.length,
     });
     if (live.length && isOpen) {
+      expanded?.add(id);
       onPath.add(id);
       stack.push(level(live, at, id));
     }

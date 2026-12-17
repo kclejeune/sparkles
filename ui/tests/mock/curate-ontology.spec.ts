@@ -9,6 +9,12 @@ test('Diff is explicit and keeps the filtered hierarchy after a partial or cance
   const gate = new Promise<void>((resolve) => (release = resolve));
   await page.route('**/ontology/uni/classify*', async (route) => {
     calls++;
+    if (calls === 2) {
+      const response = await route.fetch();
+      const body = await response.json();
+      if (body.classificationSource) delete body.classificationSource.inputFingerprint;
+      return route.fulfill({ json: body });
+    }
     if (calls === 3) await gate;
     await route.continue();
   });

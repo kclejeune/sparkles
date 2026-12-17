@@ -202,7 +202,7 @@ export type ClassificationSource = {
   boundStoreId: string;
   familyId: string;
   commit: number;
-  inputFingerprint: string;
+  inputFingerprint?: string;
   contentFingerprint: string;
 };
 
@@ -764,7 +764,15 @@ export async function classifyOntology(
     if (j.partial && !partialRequested)
       throw new Error('A partial classification cannot fill the inferred tree.');
     const source = j.classificationSource;
-    if (!source?.inputFingerprint || !source.contentFingerprint || source.commit !== j.commit)
+    // Only a pinned, self-contained answer can rely on the request scope alone.
+    // Partial answers stop at the first page even when they advertise a continuation.
+    const needsFingerprint =
+      !!first || !selected?.startsWith('commit:') || (!j.partial && j.next != null);
+    if (
+      !source?.contentFingerprint ||
+      source.commit !== j.commit ||
+      (needsFingerprint && !source.inputFingerprint)
+    )
       throw new Error('The classification has no stable source and content identity.');
     if (j.offset != null && j.offset !== offset)
       throw new Error('The classification page changed its requested offset.');

@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'vitest';
+import { filterTree } from './ontology';
+import { parentsFromChildrenMap } from './reasoning-ux';
 import { tabListKeyMove } from './tabstrip';
 import {
   ancestorsOfRow,
@@ -25,6 +27,43 @@ const base = {
 };
 
 describe('flattenTree', () => {
+  test('a filtered chain of 25 diamonds visits each edge once and keeps both parent rows', () => {
+    const roots = ['join0'];
+    const children = new Map<string, string[]>();
+    for (let i = 0; i < 25; i++) {
+      const sides = ['left' + i, 'right' + i];
+      children.set('join' + i, sides);
+      for (const side of sides) children.set(side, ['join' + (i + 1)]);
+    }
+    const parents = parentsFromChildrenMap(roots, children);
+    const name = (id: string) => id;
+    const keep = filterTree(
+      { roots, children, parents, nodes: new Set(parents.keys()) },
+      name,
+      'join25',
+    );
+    let reads = 0;
+    const rows = flattenTree({
+      roots,
+      keep,
+      name,
+      open: () => false,
+      children: (id) => {
+        // Fail fast even if a regression would otherwise allocate millions of rows.
+        if (++reads > 101) throw new Error('Repeated diamond expansion');
+        return children.get(id) ?? [];
+      },
+    });
+    expect(rows).toHaveLength(101);
+    for (let i = 1; i <= 25; i++) {
+      const joins = rows.filter((r) => r.kind === 'node' && r.id === 'join' + i);
+      expect(joins).toHaveLength(2);
+      expect(rows[joins[0].parent]).toMatchObject({ id: 'left' + (i - 1) });
+      expect(rows[joins[1].parent]).toMatchObject({ id: 'right' + (i - 1) });
+      if (i < 25) expect(joins[1]).toMatchObject({ shared: true, open: false, hasKids: false });
+    }
+  });
+
   test('a filter opens deep class chains without recursive stack overflow', () => {
     const keep = new Set(Array.from({ length: 12000 }, (_, i) => String(i)));
     const rows = flattenTree({

@@ -1,10 +1,7 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page, type APIRequestContext } from '@playwright/test';
 const iri = 'http://example.org/uni#Teacher';
 
-test('select an ambiguous DL class, review an alternative support and discard only its untouched branch', async ({
-  page,
-  request,
-}) => {
+async function openRepair(page: Page, request: APIRequestContext) {
   const branches = async () => (await (await request.get('/$/branches/uni')).json()).branches;
   const before = await branches();
   const main = before.find((b: { name: string }) => b.name === 'main');
@@ -74,26 +71,58 @@ test('select an ambiguous DL class, review an alternative support and discard on
     .getByRole('region', { name: 'Justification 2' })
     .getByText('Remove on a branch')
     .click();
+  return { branches, before, writes };
+}
+
+test('review an alternative support for an ambiguous class and close without deleting any branch', async ({
+  page,
+  request,
+}) => {
+  const { branches, before, writes } = await openRepair(page, request);
+  const deletes: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'DELETE') deletes.push(r.url());
+  });
   await page.getByText('Create branch and preview').click();
   await expect(page.getByText('Apply removal on branch')).toBeEnabled();
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatch(/uni@support-.*\/patch\?dryRun=true/);
-  await page.route(
-    '**/$/branches/uni',
-    async (route) => {
-      const response = await route.fetch();
-      const list = await response.json();
-      for (const b of list.branches) if (b.name.startsWith('support-')) b.head++;
-      await route.fulfill({ json: list });
-    },
-    { times: 1 },
+  const modal = page.getByRole('dialog', { name: 'Remove a support fact on a branch' });
+  await expect(modal).toContainText('cannot delete the branch');
+  await expect(modal.getByRole('button', { name: /discard|delete/i })).toHaveCount(0);
+  const draft = await modal.getByRole('link', { name: /^support-/ }).innerText();
+  await modal.getByText('Close', { exact: true }).click();
+  await expect(modal).toHaveCount(0);
+  const after = await branches();
+  expect(after).toHaveLength(before.length + 1);
+  expect(after.filter((b: { name: string }) => b.name !== draft)).toEqual(before);
+  expect(deletes).toEqual([]);
+});
+
+test('an unexpected draft origin stays visible without allowing a patch', async ({
+  page,
+  request,
+}) => {
+  const { writes } = await openRepair(page, request);
+  await page.route('**/$/branches/uni', (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    return route.fulfill({
+      json: {
+        name: route.request().postDataJSON().name,
+        head: 19,
+        from: { branch: 'other', seq: 12 },
+      },
+    });
+  });
+  await page.getByText('Create branch and preview').click();
+  const modal = page.getByRole('dialog', { name: 'Remove a support fact on a branch' });
+  await expect(modal).toContainText(
+    /unexpected branch support-\S+ at head 19\s+from other at commit 12/,
   );
-  await page.getByText('Discard unchanged draft').click();
-  await expect(page.getByText(/draft changed or was replaced/)).toBeVisible();
-  expect((await branches()).length).toBe(before.length + 1);
-  await page.getByText('Discard unchanged draft').click();
-  await expect(page.getByText('Discard unchanged draft')).toHaveCount(0);
-  expect(await branches()).toEqual(before);
+  await modal.getByRole('combobox').selectOption('rdfs');
+  await expect(modal).toContainText('No removal was attempted');
+  await expect(modal.getByRole('button', { name: /apply|preview|create/i })).toHaveCount(0);
+  expect(writes).toEqual([]);
 });
 
 test('unsatisfiable classes past the first hundred stay reachable without claiming a cause', async ({
@@ -103,10 +132,10 @@ test('unsatisfiable classes past the first hundred stay reachable without claimi
     route.fulfill({
       json: {
         authEnabled: true,
-        principal: { kind: 'token', name: 'writer' },
+        principal: { kind: 'token', name: 'reader' },
         method: 'bearer',
         server: [],
-        datasets: { uni: 'write' },
+        datasets: { uni: 'read' },
         canMintTokens: false,
         logout: false,
       },

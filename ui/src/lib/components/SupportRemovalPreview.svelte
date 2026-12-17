@@ -4,7 +4,7 @@
   import * as api from '$lib/api';
   import { onBranch } from '$lib/branches';
   import type { PrefixMap } from '$lib/rdf';
-  import { removalPatch, unchangedDraft } from '$lib/support-patch';
+  import { removalPatch, isRequestedDraft } from '$lib/support-patch';
   import Modal from './Modal.svelte';
   import TermView from './TermView.svelte';
   import EntailmentDiffView from './EntailmentDiffView.svelte';
@@ -49,26 +49,9 @@
       ? `${resolve('/datasets/[name]', { name })}?branch=${encodeURIComponent(draft.name)}`
       : '',
   );
-  async function discard() {
-    if (!draft || receipt || busy) return;
-    const branch = draft;
-    busy = true;
-    error = '';
-    preview = null;
-    try {
-      const current = (await api.branches(name)).branches.find((b) => b.name === branch.name);
-      if (!unchangedDraft(branch, current, source, commit))
-        throw new Error('The draft changed or was replaced. It was not discarded.');
-      await api.deleteBranch(name, branch.name);
-      open = false;
-      onclose();
-    } catch (e) {
-      error = api.errorMessage(e);
-    } finally {
-      busy = false;
-    }
-  }
+  let unexpected = $state<api.Branch | null>(null);
   async function prepare() {
+    if (unexpected) return;
     controller?.abort();
     controller = new AbortController();
     const current = ++generation;
@@ -84,14 +67,10 @@
           from: source,
           at: `commit:${commit}`,
         });
-        if (
-          branch.name !== branchName ||
-          branch.name === 'main' ||
-          branch.name === source ||
-          branch.from?.branch !== source ||
-          branch.from.seq !== commit
-        )
-          throw new Error('The server did not create the requested draft branch.');
+        if (!isRequestedDraft(branch, branchName, source, commit)) {
+          unexpected = branch;
+          return;
+        }
         draft = branch;
       }
       patch = removalPatch(fact, branch.id, branch.head);
@@ -185,8 +164,19 @@
     </select></label
   >
   {#if error}<p class="error-box">{error}</p>{/if}
+  {#if unexpected}
+    <p class="error-box">
+      The server returned an unexpected branch <strong>{unexpected.name}</strong> at head {unexpected.head}
+      {#if unexpected.from}
+        from {unexpected.from.branch} at commit {unexpected.from.seq}{:else}
+        with no recorded source{/if}. No removal was attempted. Check the branch list before
+      retrying.
+    </p>
+  {/if}
   {#if draft}<p class="faint">
       Draft branch <a {href}>{draft.name}</a> remains available after closing this preview.
+      {#if !receipt}This preview cannot delete the branch because the server cannot check its
+        identity and head atomically on deletion.{/if}
     </p>{/if}
   {#if receipt}<p class="success-box">
       Removed on <a {href}>{draft?.name}</a> in commit {receipt.commit.seq}.
@@ -212,10 +202,7 @@
         onclose();
       }}>Close</button
     >
-    {#if draft && !receipt}<button class="btn" disabled={busy} onclick={discard}
-        >Discard unchanged draft</button
-      >{/if}
-    {#if !receipt}<button class="btn" onclick={prepare} disabled={busy}
+    {#if !receipt && !unexpected}<button class="btn" onclick={prepare} disabled={busy}
         >{busy ? 'Working…' : draft ? 'Preview removal again' : 'Create branch and preview'}</button
       >
       <button

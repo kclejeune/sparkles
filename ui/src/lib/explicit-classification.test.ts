@@ -266,3 +266,31 @@ it('keeps a matching tree on partial and cancelled reruns but never across scope
   await state.run('uni', { ...selection, imports: false }, 7);
   expect(state.classification?.partial).toBe(true);
 });
+
+it.each([
+  ['missing fingerprint', { ...source, inputFingerprint: undefined }, true],
+  ['different store', { ...source, boundStoreId: 'store-b', inputFingerprint: undefined }, false],
+  ['different fingerprint', { ...source, inputFingerprint: 'input-b' }, false],
+] as const)('handles a partial rerun with %s', async (_, classificationSource, retain) => {
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce(partialResponse({ partial: false, complete: true }))
+      .mockResolvedValueOnce(partialResponse({ classificationSource }))
+      .mockResolvedValueOnce(
+        partialResponse({ classificationSource: { ...source, inputFingerprint: undefined } }),
+      ),
+  );
+  const state = new ExplicitClassification();
+  const selection = { graph: null, imports: true };
+  await state.run('uni', selection, 7);
+  const first = state.classification;
+  expect(first?.complete).toBe(true);
+  state.partial = true;
+  await state.run('uni', selection, 7);
+  expect(state.error).toBeNull();
+  expect(state.classification === first).toBe(retain);
+  await state.run('uni', { ...selection, graph: 'urn:other' }, 7);
+  expect(state.classification?.partial).toBe(true);
+});

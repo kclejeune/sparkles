@@ -49,6 +49,18 @@ function mock(pages: unknown[]) {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe('explicit legacy classification tree pages', () => {
+  it('requires input fingerprints before joining pages even at a pinned commit', async () => {
+    const missing = { classificationSource: { ...source, inputFingerprint: undefined } };
+    for (const pages of [
+      [page(7, 0, missing), page(7, 1)],
+      [page(7, 0), page(7, 1, missing)],
+    ]) {
+      mock(pages);
+      await expect(
+        classifyOntology('ds', { graph: null, imports: true }, undefined, 'commit:7'),
+      ).rejects.toThrow(/stable source/);
+    }
+  });
   it('never appends a page from a different commit', async () => {
     mock([page(7, 0), page(8, 1)]);
     await expect(classifyOntology('ds', { graph: null, imports: true })).rejects.toThrow(
