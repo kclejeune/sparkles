@@ -300,7 +300,8 @@ pub(super) fn run(
         // A volatile call observes each solution, including duplicates. No
         // grouping index is needed when every group is a singleton.
         if per_solution {
-            solutions += run_group(ctx, spec, l, &key, &[i], vars, &mut out)?;
+            solutions +=
+                ctx.with_bnode_scope(|| run_group(ctx, spec, l, &key, &[i], vars, &mut out))?;
             continue;
         }
         groups

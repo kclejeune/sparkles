@@ -1309,6 +1309,12 @@ impl LocalVocab {
     }
 }
 
+#[derive(Default)]
+struct BNodeMemo {
+    labels: FxHashMap<(Vec<Id>, String), Id>,
+    bytes: u64,
+}
+
 pub struct Ctx {
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
@@ -1329,7 +1335,7 @@ pub struct Ctx {
     values: ValueCache,
     floors: FloorCache,
     next_bnode: AtomicU64,
-    bnode_memo: parking_lot::Mutex<FxHashMap<(Vec<Id>, String), Id>>,
+    bnode_memo: parking_lot::Mutex<BNodeMemo>,
     /// blank nodes given to the query from outside (initial bindings) that are not
     /// stored ones: a fresh blank node per label
     outside_bnodes: parking_lot::Mutex<FxHashMap<String, Id>>,
@@ -4420,18 +4426,48 @@ impl Ctx {
         Id::bnode(Id::LOCAL_BNODE_BIT | self.next_bnode.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Each correlated evaluation has its own solutions even when substitution
+    /// leaves identical bindings. The query thread runs these groups serially,
+    /// but all workers evaluating a group must see the same label map.
+    pub(super) fn with_bnode_scope<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore<'a> {
+            ctx: &'a Ctx,
+            outer: BNodeMemo,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let BNodeMemo { labels, bytes } = std::mem::replace(
+                    &mut *self.ctx.bnode_memo.lock(),
+                    std::mem::take(&mut self.outer),
+                );
+                // Free the local map before making its reservation reusable.
+                drop(labels);
+                if bytes != 0 {
+                    self.ctx.retained.used.fetch_sub(bytes, Ordering::AcqRel);
+                }
+            }
+        }
+        let _restore = Restore {
+            ctx: self,
+            outer: std::mem::take(&mut *self.bnode_memo.lock()),
+        };
+        run()
+    }
+
     /// `BNODE(str)`: one blank node per (solution, string).
     pub fn bnode_for_row(&self, row: Vec<Id>, s: &str) -> Id {
         let mut memo = self.bnode_memo.lock();
         let key = (row, s.to_string());
-        if let Some(id) = memo.get(&key) {
+        if let Some(id) = memo.labels.get(&key) {
             return *id;
         }
-        if !self.retain_bytes(key.0.len() as u64 * 8 + s.len() as u64 + 128) {
+        let bytes = key.0.len() as u64 * 8 + s.len() as u64 + 128;
+        if !self.retain_bytes(bytes) {
             return Id::UNDEF;
         }
+        memo.bytes += bytes;
         let id = self.fresh_bnode();
-        memo.insert(key, id);
+        memo.labels.insert(key, id);
         id
     }
 
@@ -7289,6 +7325,32 @@ mod charge_tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn nested_bnode_scopes_restore_labels_and_reuse_memo_credit() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let label = || ctx.bnode_for_row(Vec::new(), "x");
+        let used = || ctx.retained.used.load(Ordering::Acquire);
+        let outer = label();
+        let initial = used();
+        ctx.with_bnode_scope(|| {
+            let inner = label();
+            assert_ne!(inner, outer);
+            let before = used();
+            assert!(before > initial);
+            ctx.with_bnode_scope(|| {
+                let nested = label();
+                assert_ne!(nested, inner);
+                assert_ne!(nested, outer);
+                assert_eq!(nested, label());
+            });
+            assert_eq!(used(), before);
+            assert_eq!(inner, label());
+        });
+        assert_eq!(used(), initial);
+        assert_eq!(outer, label());
     }
 
     /// A panic inside optional evaluation restores the scope it replaced, so a later

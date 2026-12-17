@@ -1098,3 +1098,25 @@ fn volatile_lateral_evaluates_each_duplicate_and_never_batches() {
     assert_eq!(batches, 0);
     assert_eq!(res.len(), 2);
 }
+
+#[test]
+fn lateral_bnode_labels_are_local_to_each_duplicate_solution() {
+    let store = store_ttl("@prefix ex: <http://ex.org/> . ex:a ex:p 1 .");
+    let q = r#"SELECT ?first ?again {
+        VALUES ?k { ex:a ex:a }
+        LATERAL { SELECT ?k ?first ?again {
+            ?k ex:p ?v
+            BIND(BNODE("x") AS ?first)
+            BIND(BNODE("x") AS ?again)
+        } LIMIT 1 }
+    }"#;
+    let (res, plans, batches, _, _) = run_with_mode(store.snapshot(), q, &opts_default(), false);
+    assert_eq!((plans, batches), (2, 0));
+    let rows = res.test_application_rows();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert!(matches!(row[0], Some(Term::BlankNode(_))));
+        assert_eq!(row[0], row[1]);
+    }
+    assert_ne!(rows[0][0], rows[1][0]);
+}
