@@ -669,3 +669,39 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
     assert!(plan_avg.contains("partitioned to disk"), "{plan_avg}");
     assert_eq!(sp.reserved_bytes(), 0);
 }
+
+#[test]
+fn ordered_distinct_runs_keep_equal_numeric_ids_across_batches() {
+    let s = Store::in_memory(uncached());
+    let q = "SELECT DISTINCT ?k ?a WHERE {
+        { SELECT ?k ?a ?n WHERE { VALUES (?k ?a ?n) {
+            (1 7 1) (1.0 9 2) (1 7 3) (1.0 9 4) (2 7 5) (2 7 6)
+        } } ORDER BY ?k ?n }
+    }";
+    let expected: Vec<_> = query(s.snapshot(), q, &Default::default())
+        .unwrap()
+        .rows()
+        .unwrap()
+        .into_iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    assert_eq!(expected.len(), 3);
+    let mut c = select_cursor(
+        s.snapshot(),
+        q,
+        &QueryOptions::default(),
+        &CursorOptions {
+            batch_rows: 1,
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut got = Vec::new();
+    while let Some(batch) = c.next_batch().unwrap() {
+        for i in 0..batch.len() {
+            got.push(format!("{:?}", batch.row(i).unwrap().values()));
+        }
+    }
+    assert_eq!(got, expected);
+}

@@ -400,11 +400,6 @@ fn allowance(name: &str) -> Allowance {
             under: 24 * K,
             ..exact
         },
-        // item 1194: DISTINCT's passes hold their spill frames outside its ledger
-        "distinct spilled" => Allowance {
-            under: 64 * K,
-            ..exact
-        },
         _ => exact,
     }
 }

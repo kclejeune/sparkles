@@ -63,12 +63,17 @@ pub(super) struct Distinct {
     frozen: bool,
     /// The rows this pass passes on, by partition.
     writers: Vec<Option<SpillWriter>>,
+    writer_credit: Option<RetainedCharge>,
+    frame_rows: usize,
+    /// A SPARQL order can tie different IDs, for instance 1 and 1.0.
+    value_segment: bool,
     /// The partitions later passes read, each with its partitioning depth.
     pending: Vec<(Arc<SpillRun>, u64)>,
     /// How many times the rows of this pass were partitioned.
     depth: u64,
     /// The partition this pass reads.
     source: Option<SpillReader>,
+    source_frame_rows: usize,
     /// Whether the last column numbers the input rows and is not part of the key.
     numbered: bool,
     /// The number of the next input row.
@@ -130,14 +135,26 @@ impl Distinct {
             threshold: 0,
             frozen: false,
             writers: Vec::new(),
+            writer_credit: None,
+            frame_rows: 0,
+            value_segment: false,
             pending: Vec::new(),
             depth: 0,
             source: None,
+            source_frame_rows: 0,
             numbered,
             next_number: 0,
             spilled: 0,
             passes: 0,
         })
+    }
+
+    pub(super) fn with_value_segment(mut self, column: Option<usize>) -> Self {
+        if self.segment.is_none() && !self.adjacent && !self.numbered && self.query.is_none() {
+            self.segment = column;
+            self.value_segment = column.is_some();
+        }
+        self
     }
 
     /// A later partition may precede rows already emitted in the input's order.
@@ -152,6 +169,9 @@ impl Distinct {
         }
         let len = buffer.table.len;
         let first = self.next_number;
+        buffer
+            .charge
+            .resize(buffer.charge.bytes().saturating_add(len as u64 * 8 + 64))?;
         self.next_number += len as i64;
         let column: Vec<Id> = (first..first + len as i64)
             .map(|n| Id::from_i64(n).ok_or_else(|| Error::invalid("too many DISTINCT rows")))
@@ -170,30 +190,49 @@ impl Distinct {
 
     /// The next rows of the partitions that passes passed on, deduplicated, once the
     /// input has ended.
-    pub(super) fn drain(&mut self, ctx: &Arc<Ctx>, vars: &[VarId]) -> Result<Option<Buffer>> {
+    pub(super) fn drain(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        vars: &[VarId],
+        cap: usize,
+    ) -> Result<Option<Buffer>> {
         loop {
             if let Some(reader) = &mut self.source {
-                if let Some((columns, len)) = reader.next_frame()? {
-                    let mut buffer = Buffer::new(ctx, vars, len)?;
+                // Coalesce small codec frames in the admitted output batch.
+                // A frame never straddles two passes, even when input is sparse.
+                let max_frame = self.source_frame_rows;
+                let room = ctx.memory_room() / (16 * 8 * vars.len().max(1) as u64);
+                let target = cap.min(room as usize).max(max_frame);
+                let mut buffer = Buffer::new(ctx, vars, target)?;
+                let frame = ctx.charge(0)?;
+                while target - buffer.table.len >= max_frame {
+                    ctx.check()?;
+                    let Some((columns, len)) = reader.next_frame_with(|n| frame.resize(n))? else {
+                        self.source = None;
+                        break;
+                    };
+                    reader.release_buffer();
                     for (to, from) in buffer.table.cols.iter_mut().zip(&columns) {
                         to.extend_from_slice(from);
                     }
-                    buffer.table.len = len;
+                    buffer.table.len += len;
+                }
+                drop(frame);
+                if buffer.table.len != 0 {
                     buffer.reconcile()?;
-                    drop(columns);
                     self.apply(ctx, &mut buffer)?;
                     if buffer.table.len > 0 {
                         return Ok(Some(buffer));
                     }
                     continue;
                 }
-                self.source = None;
             }
             for writer in std::mem::take(&mut self.writers).into_iter().flatten() {
                 let run = writer.finish()?;
                 self.spilled = self.spilled.saturating_add(run.bytes());
                 self.pending.push((Arc::new(run), self.depth + 1));
             }
+            self.writer_credit = None;
             let Some((run, depth)) = self.pending.pop() else {
                 return Ok(None);
             };
@@ -203,6 +242,7 @@ impl Distinct {
             // The pass sizes its set from the room it has when it starts.
             self.threshold = 0;
             self.depth = depth;
+            self.source_frame_rows = run.max_frame_rows().max(1);
             self.source = Some(run.reader()?);
             self.passes += 1;
         }
@@ -210,7 +250,8 @@ impl Distinct {
 
     /// The bytes [`Self::pass_on`] gathers for `rows` rows of `width` columns.
     fn gather_bytes(rows: usize, width: usize) -> u64 {
-        rows as u64 * (width as u64 * 8 + 8) + 256
+        // The per-partition row vectors may double, including one old allocation.
+        rows as u64 * (width as u64 * 8 + 24) + width as u64 * 48 + 1024
     }
 
     /// Write the rows of `buffer` marked in `passed` to the partitions of later passes,
@@ -241,7 +282,9 @@ impl Distinct {
                 .collect();
             let writer = &mut self.writers[part];
             if writer.is_none() {
-                *writer = Some(query.create(SpillKind::DistinctPartition, table.cols.len())?);
+                let mut opened = query.create(SpillKind::DistinctPartition, table.cols.len())?;
+                opened.set_frame_rows(self.frame_rows);
+                *writer = Some(opened);
             }
             let slices: Vec<&[Id]> = columns.iter().map(Vec::as_slice).collect();
             writer
@@ -295,7 +338,17 @@ impl Distinct {
             while end < len && buffer.table.cols[column][end] == id {
                 end += 1;
             }
-            if self.run != Some(id) {
+            let same_run = match self.run {
+                Some(prev) if prev == id => true,
+                Some(prev) if self.value_segment => {
+                    use crate::sparql::sortkey::SortKey;
+                    let scratch = ctx.charge(0)?;
+                    let key = |v| ctx.value_checked_into(v, &scratch).map(SortKey::new);
+                    key(prev)?.cmp(&key(id)?).is_eq()
+                }
+                _ => false,
+            };
+            if !same_run {
                 self.restart()?;
                 self.run = Some(id);
             }
@@ -494,6 +547,31 @@ impl Distinct {
             return Ok(());
         }
         let _gather = ctx.charge(Self::gather_bytes(passed.len(), buffer.table.cols.len()))?;
+        // Admit every writer before the first write. A refused range can then
+        // be halved and retried without duplicating any rows on disk.
+        let query = self.query.as_ref().expect("a spilling DISTINCT");
+        let columns = buffer.table.width();
+        if self.writers.is_empty() {
+            let mut rows = 16;
+            loop {
+                let resident = PARTITIONS as u64
+                    * (size_of::<Option<SpillWriter>>() as u64
+                        + query.file_key_bytes()
+                        + 2 * (query.frame_payload_bytes(columns, rows) + 10 * rows as u64));
+                if rows == 1 || resident <= ctx.memory_room() / 4 {
+                    self.writer_credit = ctx.retained_charge(resident)?;
+                    self.frame_rows = rows;
+                    break;
+                }
+                rows /= 2;
+            }
+        }
+        let codec =
+            ctx.charge(query.frame_writer_bytes(columns, self.frame_rows.min(passed.len())));
+        if codec.is_err() && self.writers.is_empty() {
+            self.writer_credit = None;
+        }
+        let _codec = codec?;
         self.pass_on(buffer, &passed)
     }
 
@@ -680,12 +758,18 @@ mod tests {
         drop(next);
         drop(neighbor);
         assert_eq!(
-            ctx.live_bytes() - table - arena_bytes,
+            ctx.live_bytes()
+                - table
+                - arena_bytes
+                - distinct
+                    .writer_credit
+                    .as_ref()
+                    .map_or(0, RetainedCharge::bytes),
             rest,
             "the set charges what it holds"
         );
         if expect != Expect::Refused {
-            while let Some(buffer) = distinct.drain(&ctx, &[0, 1]).unwrap() {
+            while let Some(buffer) = distinct.drain(&ctx, &[0, 1], 1024).unwrap() {
                 output.extend(collect(&buffer));
             }
             // Both spill modes must match the eager first-occurrence result,
@@ -780,7 +864,7 @@ mod tests {
             "{largest} {}",
             distinct.threshold
         );
-        while let Some(buffer) = distinct.drain(&ctx, &[0]).unwrap() {
+        while let Some(buffer) = distinct.drain(&ctx, &[0], 1024).unwrap() {
             output.extend(buffer.table.cols[0].iter().copied());
         }
         assert!(distinct.passes > 0 && distinct.spilled > 0);
@@ -858,7 +942,7 @@ mod tests {
             }
             collect(&buffer, &mut output);
         }
-        while let Some(buffer) = distinct.drain(&ctx, &vars).unwrap() {
+        while let Some(buffer) = distinct.drain(&ctx, &vars, 1024).unwrap() {
             collect(&buffer, &mut output);
         }
         output.sort_unstable();

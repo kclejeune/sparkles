@@ -4475,6 +4475,29 @@ impl Operator {
         // Read before the children below become shells that keep only their order.
         let value_ordered_input =
             matches!(node.kind, Kind::Distinct) && node.children.first().is_some_and(value_ordered);
+        // A projected leading ORDER BY variable divides the input into
+        // contiguous runs. Compare values at boundaries since IDs can tie.
+        let value_segment = if value_ordered_input {
+            let mut input = &node.children[0];
+            while matches!(
+                input.kind,
+                Kind::Project(_) | Kind::Filter(_) | Kind::Slice { .. } | Kind::Distinct
+            ) && input.children.len() == 1
+            {
+                input = &input.children[0];
+            }
+            let first = match &input.kind {
+                Kind::OrderBy { keys, .. } => keys.first().and_then(|(e, _)| match e {
+                    Expr::Var(v) => Some(*v),
+                    _ => None,
+                }),
+                Kind::OrderedTopK(spec) => Some(spec.var),
+                _ => None,
+            };
+            first.and_then(|v| node.vars.iter().position(|x| *x == v))
+        } else {
+            None
+        };
         // A DISTINCT that numbers its input rows has one variable more than its input.
         let numbered_distinct = super::demand::numbered_distinct(&node);
         // A hash join that spills keeps its probe input's order when that input comes in
@@ -4968,13 +4991,16 @@ impl Operator {
                     loaded: None,
                     at: 0,
                 },
-                Kind::Distinct => State::Distinct(distinct::Distinct::new(
-                    ctx,
-                    &node.vars,
-                    &children[0].order,
-                    value_ordered_input,
-                    numbered_distinct,
-                )?),
+                Kind::Distinct => State::Distinct(
+                    distinct::Distinct::new(
+                        ctx,
+                        &node.vars,
+                        &children[0].order,
+                        value_ordered_input,
+                        numbered_distinct,
+                    )?
+                    .with_value_segment(value_segment),
+                ),
                 Kind::Slice { offset, limit, .. } => State::Slice {
                     offset: *offset,
                     remaining: *limit,
@@ -5801,7 +5827,7 @@ impl Operator {
                             Some(buffer)
                         }
                         // Rows that did not fit in memory are deduplicated last.
-                        None => distinct.drain(ctx, &self.vars)?,
+                        None => distinct.drain(ctx, &self.vars, cap)?,
                     };
                     if distinct.spilled > 0 {
                         let mut counters = self.info.counters.take().unwrap_or_default();

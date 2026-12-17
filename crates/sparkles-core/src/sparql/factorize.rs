@@ -852,7 +852,7 @@ fn factorize_tree(
 /// Mutates `child` in-place when rewriting:
 /// - For multiplicity-insensitive aggregates, lowers dead branches to `HalfJoin` and returns
 ///   `None` so `plan::group` wraps the rewritten child in a standard `Kind::Group`.
-/// - For multiplicity-sensitive aggregates (when disk spilling is not enabled),
+/// - For eligible multiplicity-sensitive aggregates,
 ///   pre-aggregates dead branches into per-key multiplicity subplans and returns
 ///   `Some(weight_vars)` to wrap in `Kind::WeightedGroup`.
 pub(super) fn try_factorize_group(
@@ -873,10 +873,15 @@ pub(super) fn try_factorize_group(
         return None;
     }
 
-    // Preserve disk-partitioned grouping spill for grouped aggregations when spill is
-    // configured; ungrouped aggregations (`keys.is_empty()`) hold O(1) group state and
-    // never need group-table spilling.
-    if ctx.spill.is_some() && !keys.is_empty() {
+    // Grouped COUNT can carry the branch multiplicities as ordinary integer
+    // arguments through partition files. Other weighted folds need their own
+    // aggregate state, so keep their existing partitioned plan.
+    if ctx.spill.is_some()
+        && !keys.is_empty()
+        && !aggs
+            .iter()
+            .all(|(_, a)| matches!(a.func, AggregateFunction::Count) && !a.distinct)
+    {
         return None;
     }
 
@@ -937,12 +942,60 @@ pub(super) fn weighted_group_node(
         .filter(|k| child.certain.contains(k))
         .copied()
         .collect();
-    Node {
-        kind: Kind::WeightedGroup {
+    let mut child = child;
+    let kind = if ctx.spill.is_some() && !keys.is_empty() {
+        // COUNT contributes the product of the branch counts, or zero on
+        // unbound/error. Bind computed arguments once before partitioning.
+        // A balanced tree avoids linear expression depth for a many-arm star.
+        fn product(vars: &[VarId]) -> Expr {
+            if let [v] = vars {
+                return Expr::Var(*v);
+            }
+            let (l, r) = vars.split_at(vars.len() / 2);
+            Expr::Arith(
+                Box::new(product(l)),
+                Box::new(product(r)),
+                super::expr::ArithOp::Mul,
+            )
+        }
+        let weight = product(&weight_vars);
+        let mut aggs = aggs;
+        for (_, agg) in &mut aggs {
+            debug_assert!(matches!(agg.func, AggregateFunction::Count) && !agg.distinct);
+            let contribution = match agg.expr.take() {
+                None => weight.clone(),
+                Some(arg) => {
+                    let column = match arg {
+                        Expr::Var(v) => v,
+                        expr => {
+                            let v = ctx.fresh_var();
+                            child =
+                                Node::unary(Kind::Extend(v, expr), child, "COUNT argument".into());
+                            child.vars.push(v);
+                            child.dist.insert(v, child.est);
+                            v
+                        }
+                    };
+                    Expr::If(
+                        Box::new(Expr::Bound(column)),
+                        Box::new(weight.clone()),
+                        Box::new(Expr::Const(Id::from_i64(0).unwrap())),
+                    )
+                }
+            };
+            agg.func = AggregateFunction::Sum;
+            agg.expr = Some(contribution);
+        }
+        Kind::Group { keys, aggs }
+    } else {
+        Kind::WeightedGroup {
             keys,
             aggs,
             weight_vars,
-        },
+        }
+    };
+    Node {
+        kind,
         vars,
         certain,
         sorted: Vec::new(),
@@ -2441,6 +2494,76 @@ mod tests {
     }
 
     #[test]
+    fn weighted_counts_survive_partitioned_grouping() {
+        let mut data = String::from("@prefix ex: <http://ex.org/> .");
+        for k in 0..8000 {
+            data.push_str(&format!(
+                " ex:k{k} ex:group ex:g{k} ; ex:val {} ; ex:p1 1,2,3 ; ex:p2 4,5 .",
+                k % 2
+            ));
+        }
+        let s = make_store(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1 << 28,
+            query_bytes: 1 << 28,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let text = "SELECT ?g (COUNT(*) AS ?n) (COUNT(?v) AS ?c) (COUNT(1 / ?v) AS ?valid)
+            { ?k ex:group ?g ; ex:val ?v ; ex:p1 ?x ; ex:p2 ?y } GROUP BY ?g";
+        let expected = sorted_rows(&run_opt(s.snapshot(), text, opt_factorized(false)));
+        let opts = QueryOptions {
+            optimizations: Some(opt_factorized(true)),
+            no_cache: true,
+            spill: Some(spill.clone()),
+            max_memory_bytes: Some(3 << 20),
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut c) = query_cursor(
+            s.snapshot(),
+            &format!("{PREFIXES}{text}"),
+            &opts,
+            &CursorOptions {
+                batch_rows: 256,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let mut actual = Vec::new();
+        while let Some(batch) = c.next_batch().unwrap() {
+            for row in 0..batch.len() {
+                actual.push(
+                    (0..batch.width())
+                        .map(|col| {
+                            batch
+                                .term(row, col)
+                                .unwrap()
+                                .map_or("UNDEF".to_string(), |v| v.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
+        let plan = format!("{:?}", c.plan());
+        assert!(
+            plan.contains("factorized") && plan.contains("spilledBytes"),
+            "{plan}"
+        );
+        assert!(spill.written_bytes() > 0);
+        drop(c);
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn factorize_strict_cursor_and_spill_compatibility() {
         let s = star_dataset();
         let snap = s.snapshot();
@@ -2487,7 +2610,7 @@ mod tests {
         );
         assert_eq!(cursor_rows, sorted_rows(&eager_ref));
 
-        // 2. When disk spilling is enabled (`spill`), factorization defers to standard Group.
+        // 2. Mixed SUM and COUNT keep the ordinary spillable grouping.
         let dir = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
             dir: dir.path().to_path_buf(),

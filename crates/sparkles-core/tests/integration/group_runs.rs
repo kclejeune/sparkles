@@ -265,3 +265,34 @@ fn mixed_aggregates_match_eager_execution_at_every_batch_size() {
     }
     assert!(spilled, "no grouping spilled");
 }
+
+#[test]
+fn callback_admits_wide_duplicate_arguments_and_refuses_irreducible_state() {
+    let s = Store::in_memory(StoreOptions::default());
+    let data = format!("<urn:a> <urn:p> \"{}\" .", "x".repeat(256 << 10));
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let files = spill(tmp.path());
+    for q in [
+        "SELECT ?s (AGG <urn:test:sequence>(?v) AS ?seq) { ?s <urn:p> ?v VALUES ?copy { 1 2 } } GROUP BY ?s",
+        "SELECT (AGG <urn:test:sequence>(DISTINCT ?v) AS ?seq) { ?s <urn:p> ?v VALUES ?copy { 1 2 } }",
+    ] {
+        let expected = bag(query(s.snapshot(), q, &options(None, None))
+            .unwrap()
+            .rows()
+            .unwrap());
+        let ample = options(Some(32 << 20), Some(files.clone()));
+        let (actual, _) = cursor(&s, q, &ample, 1).unwrap();
+        assert_eq!(actual, expected);
+        let tight = options(Some(128 << 10), Some(files.clone()));
+        assert!(
+            matches!(cursor(&s,q,&tight,1),Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+        );
+        assert_eq!(files.reserved_bytes(), 0);
+    }
+}
