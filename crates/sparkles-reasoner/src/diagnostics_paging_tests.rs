@@ -809,3 +809,102 @@ fn negative_assertion_with_first_matching_value_beyond_a_page_is_reported_once()
     assert_eq!(r.findings.len(), 1);
     assert_eq!(r.findings[0].basis, Basis::Asserted);
 }
+
+#[test]
+fn functional_assertion_probe_does_not_rebuild_the_candidate_pairs() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let _seams = Seams;
+    let values = (0..128)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let s = turtle(&format!(
+        "ex:p a owl:FunctionalProperty . _:focus ex:p {values} ."
+    ));
+    let work = Arc::new(AtomicU64::new(0));
+    let at_page = Arc::new(AtomicU64::new(0));
+    // The ordered candidate query visits the pairs once. Measure only the
+    // asserted recheck that follows its first page, using the gate's counter.
+    AFTER_PAGE_HOOK.set(Some(Box::new({
+        let work = work.clone();
+        let at_page = at_page.clone();
+        move |_| {
+            at_page.store(work.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    })));
+    ASSERTION_BATCHES.set(0);
+    let result = diagnose_for_gate(
+        s.snapshot(),
+        &DiagnoseOptions {
+            checks: vec!["functional-literal-conflict".into()],
+            limit: 1,
+            inferences: true,
+            ..Default::default()
+        },
+        &QueryOptions {
+            max_memory_bytes: Some(32 << 20),
+            max_rows_produced: Some(1_000_000),
+            work: Some(work.clone()),
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.checks[0].status, CheckStatus::Truncated);
+    assert_eq!(result.findings.len(), 1);
+    assert!(result.findings[0].focus.is_blank_node());
+    assert_eq!(result.findings[0].basis, Basis::Asserted);
+    assert_eq!(ASSERTION_BATCHES.get(), 1);
+    let initial = at_page.load(Ordering::Relaxed);
+    assert!(initial > 0);
+    let extra = work.load(Ordering::Relaxed) - initial;
+    assert!(
+        extra < 128,
+        "one bound recheck produced {extra} intermediate rows"
+    );
+}
+
+#[test]
+fn staged_findings_charge_evidence_until_discarded() {
+    let s = turtle("ex:p a owl:FunctionalProperty . ex:a ex:p 1, 2 .");
+    let snap = s.snapshot();
+    let check = CHECKS
+        .iter()
+        .find(|c| c.id == "functional-literal-conflict")
+        .unwrap();
+    let run = Run {
+        snap: &snap,
+        check,
+        text: check.query.into(),
+        deadline: None,
+        inferences: true,
+        graphs: &[],
+        names: &Names::new(&BTreeMap::new()),
+        typings: None,
+        grant: None,
+        access: None,
+        cancel: None,
+        max_memory: Some(4 << 20),
+        gate_query: None,
+        report_bytes: None,
+        report_held: None,
+        scratch_held: None,
+    };
+    let rows = run.select(&run.text, true, Vec::new()).unwrap();
+    let owner = rows.result.clone();
+    let row = rows.into_iter().next().unwrap();
+    let before = owner.live_memory_bytes();
+    let mut ready = Vec::new();
+    run.finish_group(
+        (run.key(&row).unwrap(), vec![row]),
+        &mut HashSet::new(),
+        &mut ready,
+    )
+    .unwrap();
+    let charge = ready[0].finding.retained_bytes();
+    assert!(owner.live_memory_bytes() >= before + charge);
+    assert!(run.flush_groups(0, &mut Vec::new(), &mut ready).unwrap());
+    assert!(owner.live_memory_bytes() <= before);
+}

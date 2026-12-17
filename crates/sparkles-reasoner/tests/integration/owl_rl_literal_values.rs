@@ -971,3 +971,21 @@ fn all_different_directional_literals_are_different_members() {
         "{r:#}"
     );
 }
+
+/// The literal object of differentFrom belongs to its own class. That
+/// identity cannot establish a different literal reached only by inference.
+#[test]
+fn asserted_identity_cannot_replace_an_inferred_value_path() {
+    let s = with_inferred(
+        "ex:a owl:sameAs 2 ; owl:differentFrom 1 .",
+        r#"ex:b owl:sameAs 1, "02"^^xsd:int ."#,
+    );
+    let r = report(&s, "same-different", true, 1);
+    assert_eq!(finding_of(&r, "a")["basis"], "uses-inferences", "{r:#}");
+    assert!(
+        report(&s, "same-different", false, 1)["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}

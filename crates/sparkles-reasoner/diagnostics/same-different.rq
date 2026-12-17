@@ -39,6 +39,8 @@ SELECT DISTINCT ?x ?y ?v1 ?v2 WHERE {
           ?z owl:differentFrom ?y .
           FILTER(isLiteral(?y))
           BIND(?y AS ?v2)
+          # An asserted recheck can already have a different value bound.
+          FILTER(sameTerm(?y, ?v2))
         }
       }
     }

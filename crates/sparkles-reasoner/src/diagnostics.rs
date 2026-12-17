@@ -16,7 +16,7 @@ use oxrdf::vocab::{rdf, xsd};
 use oxrdf::{BlankNode, Literal, NamedNode, Term, Triple};
 use serde_json::{Value as J, json};
 use sparkles_core::Error;
-use sparkles_core::sparql::output::{OwnedRow, OwnedRows, OwnedTerm};
+use sparkles_core::sparql::output::{OutputReservation, OwnedRow, OwnedRows, OwnedTerm};
 use sparkles_core::sparql::results::term_json;
 use sparkles_core::sparql::{
     CursorOptions, MemoryMeter, QueryBatch, QueryOptions, QueryResult, select_cursor,
@@ -1098,6 +1098,14 @@ struct Run<'a> {
     scratch_held: Option<&'a std::cell::RefCell<crate::budget::Held>>,
 }
 
+/// The decoded rows retain their own credit. Keep a separate reservation
+/// for the finding's copied evidence and message until report admission.
+struct StagedFinding {
+    finding: Finding,
+    rows: Vec<Row>,
+    _charge: OutputReservation,
+}
+
 enum RowSource {
     Result(QueryResult),
     Page(QueryBatch, Arc<MemoryMeter>),
@@ -2010,11 +2018,19 @@ impl Run<'_> {
         &self,
         (key, rows): (String, Vec<Row>),
         seen: &mut HashSet<String>,
-        ready: &mut Vec<(Finding, Vec<Row>)>,
+        ready: &mut Vec<StagedFinding>,
     ) -> sparkles_core::Result<()> {
         if let Some(finding) = self.finding(&rows, Basis::Asserted)? {
+            let charge = rows[0]
+                .result
+                .output_budget()
+                .reserve(finding.retained_bytes())?;
             seen.insert(key);
-            ready.push((finding, rows));
+            ready.push(StagedFinding {
+                finding,
+                rows,
+                _charge: charge,
+            });
         }
         Ok(())
     }
@@ -2023,15 +2039,20 @@ impl Run<'_> {
         &self,
         limit: usize,
         out: &mut Vec<Finding>,
-        findings: &mut Vec<(Finding, Vec<Row>)>,
+        findings: &mut Vec<StagedFinding>,
     ) -> sparkles_core::Result<bool> {
         let remaining = limit - out.len();
         let truncated = findings.len() > remaining;
         findings.truncate(remaining);
-        let probes: Vec<_> = findings.iter().flat_map(|(_, rows)| rows).collect();
+        let probes: Vec<_> = findings.iter().flat_map(|item| &item.rows).collect();
         let asserted = self.assertions(&self.text, &probes)?;
         let mut start = 0;
-        for (mut finding, mut rows) in findings.drain(..) {
+        for StagedFinding {
+            mut finding,
+            mut rows,
+            _charge,
+        } in findings.drain(..)
+        {
             let end = start + rows.len();
             match asserted[start..end].iter().position(|&held| held) {
                 None => finding.basis = Basis::UsesInferences,
@@ -2049,57 +2070,80 @@ impl Run<'_> {
         Ok(truncated)
     }
 
-    /// Join the asserted projection to a small table of exact RDF bindings.
-    /// Bind parameters preserve blank identities and never put term text into
-    /// the query. Mark unbound value columns before the join so a term match
-    /// cannot stand in for a different literal pair, or vice versa.
+    /// Give each row its own bound pattern. Initial bindings reach the
+    /// triple scans before planning, including inside subqueries. Each arm
+    /// returns at most one index and never serializes a blank node as text.
     fn assertions(&self, query: &str, rows: &[&Row]) -> sparkles_core::Result<Vec<bool>> {
         use std::fmt::Write;
-        if !self.inferences {
+        if !self.inferences || rows.is_empty() {
             return Ok(vec![true; rows.len()]);
         }
+        // These are fixed diagnostic templates. Only variables use '?' in
+        // their WHERE bodies. Prefixes and comments stay outside the arms.
+        let (prefix, select) = query
+            .split_once("SELECT ")
+            .expect("fixed diagnostic SELECT");
+        let (_, body) = select
+            .split_once("WHERE {")
+            .expect("fixed diagnostic WHERE");
+        let body = body
+            .trim_end()
+            .strip_suffix('}')
+            .expect("fixed diagnostic body");
+        // In these three templates the outer UNION separates the term
+        // match from the data-value match. A bound value variable alone
+        // would not prevent the term arm from accepting a different proof.
+        let value_column = match self.check.id {
+            "negative-property-assertion" => Some("v"),
+            "same-different" | "all-different" => Some("v1"),
+            _ => None,
+        };
         let mut hits = vec![false; rows.len()];
         for (chunk, hits) in rows.chunks(PROBE_BATCH).zip(hits.chunks_mut(PROBE_BATCH)) {
             self.check()?;
-            let offset = query.find("SELECT ").expect("fixed diagnostic SELECT");
-            let (prefix, select) = query.split_at(offset);
-            let marker = match self.check.id {
-                "negative-property-assertion" => Some("v"),
-                "same-different" | "all-different" => Some("v1"),
-                _ => None,
-            };
+            // Account for the generated text, including the per-arm variable
+            // prefixes, and the copies owned by the initial binding table.
+            let arm_bytes = body.len() + 6 * body.matches('?').count() + 80;
+            let text_bytes = prefix.len() + 64 + arm_bytes * chunk.len();
             let bytes = chunk
                 .iter()
                 .flat_map(|r| r.iter())
-                .try_fold(query.len() as u64 * 2 + 512, |total, (_, term)| {
+                .try_fold(text_bytes as u64, |total, (_, term)| {
                     total.checked_add(
                         sparkles_core::sparql::output::term_bytes(term)?.checked_add(256)?,
                     )
                 })
                 .unwrap_or(u64::MAX);
             let _scratch = chunk[0].result.output_budget().reserve(bytes)?;
-            let mut text = format!("{prefix}SELECT DISTINCT ?__probe WHERE {{ {{ {{ {select} }} ");
-            if let Some(name) = marker {
-                write!(text, "BIND(BOUND(?{name}) AS ?__value) ").unwrap();
-            }
-            text.push_str("} { ");
+            let mut text = String::with_capacity(text_bytes);
+            write!(text, "{prefix}SELECT ?__probe WHERE {{ ").unwrap();
             let mut bindings = Vec::new();
             for (index, row) in chunk.iter().enumerate() {
                 if index > 0 {
                     text.push_str(" UNION ");
                 }
-                write!(text, "{{ BIND({index} AS ?__probe) ").unwrap();
-                if let Some(name) = marker {
-                    write!(text, "BIND({} AS ?__value) ", row.get(name).is_some()).unwrap();
+                let pattern = if let Some(column) = value_column {
+                    let (term, value) = body.split_once("UNION").expect("fixed value alternatives");
+                    if row.get(column).is_some() {
+                        value
+                    } else {
+                        term
+                    }
+                } else {
+                    body
+                };
+                write!(text, "{{ SELECT ({index} AS ?__probe) WHERE {{ ").unwrap();
+                let mut parts = pattern.split('?');
+                text.push_str(parts.next().unwrap());
+                for part in parts {
+                    write!(text, "?__{index}_{part}").unwrap();
                 }
+                text.push_str(" } LIMIT 1 }");
                 for (name, term) in row.iter() {
-                    let param = format!("__arg{}", bindings.len());
-                    write!(text, "BIND(?{param} AS ?{name}) ").unwrap();
-                    bindings.push((param, term.clone()));
+                    bindings.push((format!("__{index}_{name}"), term.clone()));
                 }
-                text.push('}');
             }
-            text.push_str(" } }");
+            text.push('}');
             #[cfg(test)]
             ASSERTION_BATCHES.set(ASSERTION_BATCHES.get() + 1);
             let result = self.select(&text, false, bindings)?;

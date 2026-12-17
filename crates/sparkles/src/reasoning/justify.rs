@@ -343,11 +343,11 @@ impl Search<'_> {
                     });
                 }
                 results.push(Justification { facts });
-                // A cutoff cannot certify unvisited alternatives. Do not
-                // allocate a child for each fact if none can be searched.
-                if results.len() >= max || *self.checks >= self.max_checks {
-                    return Ok((results, support.is_empty() && queue.is_empty()));
-                }
+            }
+            // Even a duplicate support can consume the last check. Do not
+            // allocate a child for each fact if none can be searched.
+            if results.len() >= max || *self.checks >= self.max_checks {
+                return Ok((results, support.is_empty() && queue.is_empty()));
             }
             // Every other minimal support must exclude at least one element of this
             // support. The empty support therefore closes this whole search tree.
