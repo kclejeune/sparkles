@@ -953,7 +953,7 @@ pub use imp::{Staged, TextIndex};
 #[cfg(feature = "text")]
 pub(crate) use imp::{cleanup_staging, next_owner, seed_branch};
 #[cfg(feature = "text")]
-pub(crate) use search::Reader;
+pub(crate) use search::{QueryOverlay, Reader};
 #[cfg(feature = "text")]
 pub use search::{search, search_in};
 

@@ -5,7 +5,7 @@
 //! (apostrophe + lowercase).
 
 use crate::galician_rslp::{self, RslpStep};
-use tantivy::tokenizer::{TokenStream, Tokenizer};
+use tantivy::tokenizer::Tokenizer;
 
 // ------------------------------------------------------------------ PersianCharFilter
 
@@ -16,45 +16,10 @@ use tantivy::tokenizer::{TokenStream, Tokenizer};
 pub struct PersianStandardTokenizer;
 
 impl Tokenizer for PersianStandardTokenizer {
-    type TokenStream<'a> = crate::cjk::CjkTokenStream;
+    type TokenStream<'a> = crate::standard::StandardTokenStream<'a>;
 
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> crate::cjk::CjkTokenStream {
-        if !text.contains('\u{200C}') {
-            let mut inner = crate::standard::StandardTokenizer;
-            let mut st = inner.token_stream(text);
-            let mut out = Vec::new();
-            while st.advance() {
-                out.push(st.token().clone());
-            }
-            return crate::cjk::CjkTokenStream::of(out);
-        }
-        let mut replaced = String::with_capacity(text.len());
-        // Byte offset in `text` for each byte position in `replaced` (including end).
-        let mut byte_map = Vec::with_capacity(text.len() + 1);
-        for (at, c) in text.char_indices() {
-            if c == '\u{200C}' {
-                replaced.push(' ');
-                byte_map.push(at);
-            } else {
-                let start = replaced.len();
-                replaced.push(c);
-                for k in 0..(replaced.len() - start) {
-                    byte_map.push(at + k);
-                }
-            }
-        }
-        byte_map.push(text.len());
-
-        let mut inner = crate::standard::StandardTokenizer;
-        let mut st = inner.token_stream(&replaced);
-        let mut out = Vec::new();
-        while st.advance() {
-            let mut tok = st.token().clone();
-            tok.offset_from = byte_map[tok.offset_from];
-            tok.offset_to = byte_map[tok.offset_to];
-            out.push(tok);
-        }
-        crate::cjk::CjkTokenStream::of(out)
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        crate::standard::StandardTokenStream::new(text, true)
     }
 }
 

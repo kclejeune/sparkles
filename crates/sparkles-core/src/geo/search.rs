@@ -13,7 +13,7 @@
 //! With `"wgs84": true`, searching the `wgs84_pos:lat` predicate finds the W3C Basic Geo
 //! points (rows whose object is a point's id, see [`super::wgs84`]), indexed or scanned.
 
-use super::column::{Column, ColumnEntry, Slot, classify_controlled, slot_bytes};
+use super::column::{Column, ColumnEntry, Slot, classify_controlled};
 use super::config::GeoConfig;
 use super::geom::Geom;
 use super::index::{GeoBase, GeoView, Row, intersects};
@@ -176,82 +176,34 @@ pub fn window_with(
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Hit]) -> Result<()>,
 ) -> Result<()> {
-    let snap = &ctx.snap;
-    let Some((view, base)) = indexed(snap, preds) else {
-        return scan_fallback(ctx, preds, Some(windows), graph, dedup, st, sink);
-    };
-    let mut f = Filter::new(snap, preds, graph, dedup);
-    let mut out: Vec<Hit> = Vec::with_capacity(CHUNK);
-    let mut flush = |out: &mut Vec<Hit>, st: &mut SearchStats, force: bool| -> Result<()> {
-        if out.len() >= CHUNK || (force && !out.is_empty()) {
-            ctx.check()?;
-            st.candidates += out.len() as u64;
-            sink(out)?;
-            out.clear();
+    let held = ctx.charge(0)?;
+    let mut iter = WindowIter::open(
+        ctx,
+        preds.to_vec(),
+        windows.to_vec(),
+        graph.clone(),
+        dedup,
+        &mut |b| held.resize(b),
+    )?;
+    const PAGE: usize = 64;
+    let _page = ctx.charge((PAGE * size_of::<Hit>()) as u64)?;
+    let mut hits = Vec::with_capacity(PAGE);
+    loop {
+        ctx.check()?;
+        let done = iter.next_hits(ctx, &mut hits, PAGE, &mut |b| held.resize(b))?;
+        if !hits.is_empty() {
+            sink(&hits)?;
+            hits.clear();
         }
-        Ok(())
-    };
-    // base rows
-    if let Some(t) = &base.tree {
-        let found = t.search(windows, &mut st.nodes);
-        for (n, &i) in found.iter().enumerate() {
-            if n % CHUNK == 0 {
-                ctx.check()?;
-            }
-            let r = &base.rows[i as usize];
-            if f.base_row(r)
-                && let Some(e) = base.column.base_entry(r.o)
-            {
-                out.push(Hit::new(r, e.clone()));
-                flush(&mut out, st, false)?;
-            }
+        if done {
+            break;
         }
     }
-    // overlay and tail rows
-    if let Some(t) = &view.overlay.tree {
-        let found = t.search(windows, &mut st.nodes);
-        for (n, &i) in found.iter().enumerate() {
-            if n % CHUNK == 0 {
-                ctx.check()?;
-            }
-            let r = &view.overlay.rows[i as usize];
-            if f.delta_row(&r.row) {
-                out.push(Hit::new(&r.row, r.entry.clone()));
-                flush(&mut out, st, false)?;
-            }
-        }
-    }
-    for (n, r) in view.tail.iter().enumerate() {
-        if n % CHUNK == 0 {
-            ctx.check()?;
-        }
-        let b = r.entry.bbox();
-        if windows.iter().any(|w| intersects(&b, w)) && f.delta_row(&r.row) {
-            out.push(Hit::new(&r.row, r.entry.clone()));
-            flush(&mut out, st, false)?;
-        }
-    }
-    // skipped rows that may still match, whatever the window
-    let mut re = Rechecked::new(ctx)?;
-    let delta = view.overlay.skipped.iter().chain(view.skipped.iter());
-    for (r, from_base) in base
-        .skipped
-        .iter()
-        .map(|r| (r, true))
-        .chain(delta.map(|r| (r, false)))
-    {
-        let valid = if from_base {
-            f.base_row(r)
-        } else {
-            f.delta_row(r)
-        };
-        if valid && let Some(e) = re.entry(r.o)? {
-            st.rechecked += 1;
-            out.push(Hit::new(r, e));
-            flush(&mut out, st, false)?;
-        }
-    }
-    flush(&mut out, st, true)
+    st.candidates += iter.st.candidates;
+    st.rechecked += iter.st.rechecked;
+    st.nodes += iter.st.nodes;
+    st.fallback |= iter.st.fallback;
+    Ok(())
 }
 
 /// Rows of the predicates `preds` in increasing lower bound of their distance to `q`,
@@ -259,7 +211,8 @@ pub fn window_with(
 ///
 /// The bound handed with a chunk holds for every row after it: none is nearer to `q`
 /// than that many metres. Chunks start small and grow, so a search for a few nearest
-/// rows refines few. Ties are broken by `(s, o, g)`.
+/// rows refines few. Indexed ties are broken by `(s, o, g)`. A scan reports
+/// zero until exhaustion, so the exact ranking sees every candidate.
 pub fn nearest(
     ctx: &Ctx,
     preds: &[Id],
@@ -318,146 +271,26 @@ pub fn nearest_with_max(
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
 ) -> Result<()> {
-    // a query that cannot be placed on the globe is near nothing
-    let Some(mut lb) = Bound::of(q) else {
-        return Ok(());
-    };
-    let snap = &ctx.snap;
-    let Some((view, base)) = indexed(snap, preds) else {
-        return nearest_fallback(ctx, preds, &lb, graph, dedup, max_metres, st, sink);
-    };
-    if !view.all_in_wgs84_bounds() {
-        lb.unbounded = true;
-    }
-    let mut f = Filter::new(snap, preds, graph, dedup);
-    let trees = [
-        base.tree.as_ref().map(PackedTree::tree),
-        view.overlay.tree.as_ref().map(PackedTree::tree),
-    ];
-    let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
-    for (t, src) in trees.iter().zip([Src::Base, Src::Overlay]) {
-        if let Some(t) = t {
-            let e = Entry::node(&lb, t, t.root(), src);
-            if !exceeds_max_metres(e.lb, max_metres) {
-                heap.push(e);
-            }
-        }
-    }
-    for r in view.tail.iter() {
-        let mut e = Entry::row(&lb, &r.row, r.entry.clone());
-        if !exceeds_max_metres(e.lb, max_metres) {
-            e.from_tail = true;
-            heap.push(e);
-        }
-    }
-    // skipped rows that may still match, by the bound of their own envelope (the whole
-    // world, a bound of 0, when it has no place on the globe or has out-of-bounds coords)
-    let mut re = Rechecked::new(ctx)?;
-    for r in &base.skipped {
-        if f.base_valid(r)
-            && let Some(en) = re.entry(r.o)?
-        {
-            st.rechecked += 1;
-            let e = Entry::rechecked_row(&lb, snap, r, en);
-            if !exceeds_max_metres(e.lb, max_metres) {
-                heap.push(e);
-            }
-        }
-    }
-    for r in view.overlay.skipped.iter().chain(view.skipped.iter()) {
-        if f.delta_valid(r)
-            && let Some(en) = re.entry(r.o)?
-        {
-            st.rechecked += 1;
-            let mut e = Entry::rechecked_row(&lb, snap, r, en);
-            if !exceeds_max_metres(e.lb, max_metres) {
-                e.from_tail = true;
-                heap.push(e);
-            }
-        }
-    }
-    let mut out: Vec<Hit> = Vec::new();
-    let mut size = 16;
-    let mut pops = 0usize;
-    while let Some(e) = heap.pop() {
-        if exceeds_max_metres(e.lb, max_metres) {
+    let held = ctx.charge(0)?;
+    let mut iter = NearestIter::open(
+        ctx,
+        preds.to_vec(),
+        q,
+        graph.clone(),
+        dedup,
+        max_metres,
+        &mut |bytes| held.resize(bytes),
+    )?;
+    let mut hits = Vec::new();
+    while let Some(bound) = iter.next_chunk(ctx, &mut hits, &mut |bytes| held.resize(bytes))? {
+        if !sink(&hits, bound)? {
             break;
         }
-        pops += 1;
-        if pops.is_multiple_of(CHUNK) {
-            ctx.check()?;
-        }
-        match e.item {
-            Item::Node(n, src) => {
-                let Some(t) = &trees[src as usize] else {
-                    continue;
-                };
-                // a tree of one item has it as its root
-                let items: Vec<usize> = if t.is_item(n) {
-                    vec![n]
-                } else {
-                    st.nodes += 1;
-                    let mut items = Vec::new();
-                    for c in t.children(n) {
-                        if t.is_item(c) {
-                            items.push(c);
-                        } else {
-                            let child = Entry::node(&lb, t, c, src);
-                            if !exceeds_max_metres(child.lb, max_metres) {
-                                heap.push(child);
-                            }
-                        }
-                    }
-                    items
-                };
-                for c in items {
-                    let i = t.item(c);
-                    match src {
-                        Src::Base => {
-                            let r = &base.rows[i];
-                            if f.base_valid(r)
-                                && let Some(en) = base.column.base_entry(r.o)
-                            {
-                                let child = Entry::row(&lb, r, en.clone());
-                                if !exceeds_max_metres(child.lb, max_metres) {
-                                    heap.push(child);
-                                }
-                            }
-                        }
-                        Src::Overlay => {
-                            let r = &view.overlay.rows[i];
-                            if f.delta_row_unseen(&r.row) {
-                                let child = Entry::row(&lb, &r.row, r.entry.clone());
-                                if !exceeds_max_metres(child.lb, max_metres) {
-                                    heap.push(child);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Item::Row(r, entry) => {
-                // tail rows are checked here; tree rows were when their leaf was opened
-                if !f.emit(&r, e.from_tail) {
-                    continue;
-                }
-                out.push(Hit::new(&r, entry));
-                if out.len() >= size {
-                    let bound = heap.peek().map_or(f64::INFINITY, |e| e.lb);
-                    st.candidates += out.len() as u64;
-                    if !sink(&out, bound)? {
-                        return Ok(());
-                    }
-                    out.clear();
-                    size = (size * 2).min(CHUNK);
-                }
-            }
-        }
     }
-    if !out.is_empty() {
-        st.candidates += out.len() as u64;
-        sink(&out, f64::INFINITY)?;
-    }
+    st.candidates += iter.st.candidates;
+    st.rechecked += iter.st.rechecked;
+    st.nodes += iter.st.nodes;
+    st.fallback |= iter.st.fallback;
     Ok(())
 }
 
@@ -485,35 +318,21 @@ pub(crate) fn wgs84_lat(snap: &Snapshot) -> Option<Id> {
     super::wgs84::predicates(snap).map(|(lat, _)| lat)
 }
 
-/// The row checks of a search: predicate, graph, validity in the snapshot, duplicates.
+/// The row checks of a search: predicate, graph and validity in the snapshot.
 pub(crate) struct Filter<'a> {
     snap: &'a Snapshot,
     preds: &'a [Id],
     graph: &'a GraphFilter,
-    dedup: bool,
-    /// triples handed out (with `dedup`)
-    triples: FxHashSet<(u64, u64, u64)>,
-    /// overlay and tail quads handed out: a quad deleted and inserted again may have
-    /// two rows until the overlay is rebuilt
-    quads: FxHashSet<Row>,
     /// the column of the snapshot's base (W3C Basic Geo pairs)
     column: Option<&'a Column>,
 }
 
 impl<'a> Filter<'a> {
-    pub(crate) fn new(
-        snap: &'a Snapshot,
-        preds: &'a [Id],
-        graph: &'a GraphFilter,
-        dedup: bool,
-    ) -> Self {
+    pub(crate) fn new(snap: &'a Snapshot, preds: &'a [Id], graph: &'a GraphFilter) -> Self {
         Filter {
             snap,
             preds,
             graph,
-            dedup,
-            triples: FxHashSet::default(),
-            quads: FxHashSet::default(),
             column: snap
                 .geo
                 .as_deref()
@@ -534,17 +353,6 @@ impl<'a> Filter<'a> {
         self.graph.accepts(r.g) && self.preds.iter().any(|p| p.0 == r.p)
     }
 
-    #[inline]
-    pub(crate) fn unseen_triple(&mut self, r: &Row) -> bool {
-        !self.dedup || self.triples.insert((r.s, r.p, r.o))
-    }
-
-    /// A base row: valid unless the snapshot deleted its quad.
-    pub(crate) fn base_row(&mut self, r: &Row) -> bool {
-        self.base_valid(r) && self.unseen_triple(r)
-    }
-
-    /// [`Self::base_row`] without the triple check (done at emission).
     pub(crate) fn base_valid(&self, r: &Row) -> bool {
         if !self.wanted(r) {
             return false;
@@ -556,13 +364,6 @@ impl<'a> Filter<'a> {
         del.is_empty() || !del.contains(&r.pso())
     }
 
-    /// An overlay or tail row: valid if the snapshot inserted its quad.
-    pub(crate) fn delta_row(&mut self, r: &Row) -> bool {
-        self.delta_row_unseen(r) && self.unseen_triple(r)
-    }
-
-    /// Whether an overlay or tail row matches graph, predicate, and snapshot liveness,
-    /// without mutating `quads` duplicate suppression (which runs at emission).
     pub(crate) fn delta_valid(&self, r: &Row) -> bool {
         self.wanted(r)
             && if super::wgs84::is_pair(r.o) {
@@ -571,19 +372,6 @@ impl<'a> Filter<'a> {
                 self.snap.delta.ins[Perm::Pso.index()].contains(&r.pso())
             }
     }
-
-    /// [`Self::delta_row`] without the triple check (done at emission).
-    pub(crate) fn delta_row_unseen(&mut self, r: &Row) -> bool {
-        self.delta_valid(r) && self.quads.insert(*r)
-    }
-
-    /// Whether a row taken from the queue goes out: tail rows are checked now.
-    pub(crate) fn emit(&mut self, r: &Row, from_tail: bool) -> bool {
-        if from_tail && !self.delta_row_unseen(r) {
-            return false;
-        }
-        self.unseen_triple(r)
-    }
 }
 
 /// A lower bound of the distance from the query to a box: from the centre of the
@@ -591,7 +379,7 @@ impl<'a> Filter<'a> {
 struct Bound {
     c: [f64; 2],
     reach: f64,
-    /// True when the query or indexed dataset contains coordinates outside standard
+    /// True when the query contains coordinates outside standard
     /// WGS 84 bounds (`[-180, 180]` lon, `[-90, 90]` lat), so spherical lower bounds
     /// cannot safely prune geodesic distances that wrap modulo 360°.
     unbounded: bool,
@@ -631,7 +419,7 @@ impl Bound {
     }
 
     fn of_box(&self, b: [f32; 4]) -> f64 {
-        if self.unbounded {
+        if self.unbounded || !super::index::wgs84_box_in_bounds(b.map(f64::from)) {
             return 0.0;
         }
         (lower_bound_m(self.c, b.map(f64::from)) - self.reach).max(0.0)
@@ -690,6 +478,14 @@ impl Entry {
         }
     }
 
+    fn exception(row: &Row, entry: Arc<ColumnEntry>, from_tail: bool) -> Self {
+        Self {
+            lb: 0.0,
+            from_tail,
+            item: Item::Row(*row, entry),
+        }
+    }
+
     fn rechecked_row(b: &Bound, snap: &Snapshot, r: &Row, e: Arc<ColumnEntry>) -> Entry {
         Entry {
             lb: b.of_parsed_entry(snap, &e),
@@ -723,473 +519,6 @@ impl Ord for Entry {
         o.lb.total_cmp(&self.lb)
             .then_with(|| o.key().cmp(&self.key()))
     }
-}
-
-/// How the fallback reads a predicate's geometries: the column of the snapshot's view
-/// when it has one, else literals parsed here (once per search).
-struct Literals<'a> {
-    ctx: &'a Ctx,
-    cfg: Arc<GeoConfig>,
-    base: Option<&'a Arc<GeoBase>>,
-    memo: FxHashMap<u64, Slot>,
-    rechecked: Rechecked<'a>,
-    bytes: u64,
-    step: u64,
-    _charge: Charge<'a>,
-}
-
-impl<'a> Literals<'a> {
-    fn new(ctx: &'a Ctx) -> Result<Literals<'a>> {
-        let view = ctx.snap.geo.as_deref();
-        Ok(Literals {
-            ctx,
-            cfg: view.map_or_else(|| Arc::new(GeoConfig::default()), |v| v.config.clone()),
-            base: view.and_then(|v| v.base.as_ref()),
-            memo: FxHashMap::default(),
-            rechecked: Rechecked::new(ctx)?,
-            bytes: 0,
-            step: ctx.reservation_step(),
-            _charge: ctx.charge(0)?,
-        })
-    }
-
-    fn retained_bytes(&self) -> u64 {
-        (self.memo.capacity() as u64 * (size_of::<u64>() + size_of::<Slot>() + 1) as u64)
-            .saturating_add(self.rechecked.retained_bytes())
-    }
-
-    /// The geometry of literal `o`, and whether the index skipped it (a candidate
-    /// anyway, see [`Slot::rechecked`]).
-    fn entry_charged(
-        &mut self,
-        o: u64,
-        base: u64,
-        admit: &mut dyn FnMut(u64) -> Result<()>,
-    ) -> Result<Option<(Arc<ColumnEntry>, bool)>> {
-        if !matches!(Id(o).tag(), Tag::Vocab | Tag::Delta) {
-            return Ok(None);
-        }
-        let slot = match self.base.and_then(|b| b.column.get(o)) {
-            Some(s) => s,
-            None => {
-                if let Some(cached) = self.memo.get(&o) {
-                    cached.clone()
-                } else {
-                    if self.memo.len() == self.memo.capacity() {
-                        let memo_bytes = next_cap(self.memo.len(), self.memo.capacity(), 1) as u64
-                            * (size_of::<u64>() + size_of::<Slot>() + 1) as u64;
-                        admit(
-                            base.saturating_add(memo_bytes)
-                                .saturating_add(self.rechecked.retained_bytes()),
-                        )?;
-                    }
-                    let parse_charge = self.ctx.charge(0)?;
-                    let slot =
-                        classify_controlled(self.ctx, Id(o), &self.cfg, false, &parse_charge)?;
-                    let next = self.bytes.saturating_add(slot_bytes(&slot));
-                    self._charge.cover(next, self.step)?;
-                    self.bytes = next;
-                    self.memo.insert(o, slot.clone());
-                    drop(parse_charge);
-                    slot
-                }
-            }
-        };
-        match slot {
-            Slot::Geom(e) => Ok(Some((e, false))),
-            s if s.rechecked() => {
-                if self.rechecked.needs_growth(o) {
-                    let memo_bytes = self.memo.capacity() as u64
-                        * (size_of::<u64>() + size_of::<Slot>() + 1) as u64;
-                    admit(
-                        base.saturating_add(memo_bytes)
-                            .saturating_add(self.rechecked.projected_bytes_after_insert()),
-                    )?;
-                }
-                Ok(self.rechecked.entry(o)?.map(|e| (e, true)))
-            }
-            _ => Ok(None),
-        }
-    }
-}
-
-/// Every row of `preds` in `snap` with an indexable geometry (whose envelope meets one
-/// of `windows`, when given), by scanning the predicates. The graph scope of the
-/// snapshot's configuration applies, as it does to the index.
-fn scan_fallback(
-    ctx: &Ctx,
-    preds: &[Id],
-    windows: Option<&[[f64; 4]]>,
-    graph: &GraphFilter,
-    dedup: bool,
-    st: &mut SearchStats,
-    sink: &mut dyn FnMut(&[Hit]) -> Result<()>,
-) -> Result<()> {
-    scan_fallback_charged(ctx, preds, windows, graph, dedup, st, &mut |_| Ok(()), sink)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_fallback_charged(
-    ctx: &Ctx,
-    preds: &[Id],
-    windows: Option<&[[f64; 4]]>,
-    graph: &GraphFilter,
-    dedup: bool,
-    st: &mut SearchStats,
-    admit: &mut dyn FnMut(u64) -> Result<()>,
-    sink: &mut dyn FnMut(&[Hit]) -> Result<()>,
-) -> Result<()> {
-    st.fallback = true;
-    let snap = &*ctx.snap;
-    let view = snap.geo.as_deref();
-    let mut lits = Literals::new(ctx)?;
-    let mut triples: FxHashSet<(u64, u64, u64)> = FxHashSet::default();
-    let mut out: Vec<Hit> = Vec::new();
-    let mut n = 0usize;
-    let mut err: Option<crate::error::Error> = None;
-    let lat = wgs84_lat(snap);
-    let mut points = Points::default();
-    for &p in preds {
-        if Some(p) == lat {
-            let base = lits
-                .retained_bytes()
-                .saturating_add(
-                    triples.capacity() as u64 * (size_of::<(u64, u64, u64)>() + 1) as u64,
-                )
-                .saturating_add(out.capacity() as u64 * size_of::<Hit>() as u64);
-            points.scan_charged(
-                ctx,
-                p,
-                windows,
-                graph,
-                dedup,
-                st,
-                &mut out,
-                &mut |b| admit(base.saturating_add(b)),
-                sink,
-            )?;
-            continue;
-        }
-        let mut row = |k: [u64; 4]| -> Result<()> {
-            n += 1;
-            if n.is_multiple_of(CHUNK) {
-                ctx.check()?;
-            }
-            let r = Row {
-                s: k[1],
-                p: k[0],
-                o: k[2],
-                g: k[3],
-            };
-            if !graph.accepts(r.g) {
-                return Ok(());
-            }
-            if let Some(v) = view
-                && !v.lookup.graph(Id(r.g), snap, &v.config)
-            {
-                return Ok(());
-            }
-            let fixed = (triples.capacity() as u64 * (size_of::<(u64, u64, u64)>() + 1) as u64)
-                .saturating_add(out.capacity() as u64 * size_of::<Hit>() as u64);
-            let Some((e, skipped)) = lits.entry_charged(r.o, fixed, admit)? else {
-                return Ok(());
-            };
-            if let Some(ws) = windows
-                && !ws.iter().any(|w| intersects(&e.bbox(), w))
-            {
-                return Ok(());
-            }
-            if dedup {
-                if triples.len() == triples.capacity() && !triples.contains(&(r.s, r.p, r.o)) {
-                    let t_bytes = next_cap(triples.len(), triples.capacity(), 1) as u64
-                        * (size_of::<(u64, u64, u64)>() + 1) as u64;
-                    admit(
-                        lits.retained_bytes()
-                            .saturating_add(t_bytes)
-                            .saturating_add(out.capacity() as u64 * size_of::<Hit>() as u64),
-                    )?;
-                }
-                if !triples.insert((r.s, r.p, r.o)) {
-                    return Ok(());
-                }
-            }
-            if skipped {
-                st.rechecked += 1;
-            }
-            if out.len() == out.capacity() {
-                let out_bytes =
-                    next_cap(out.len(), out.capacity(), 1) as u64 * size_of::<Hit>() as u64;
-                let t_bytes = triples.capacity() as u64 * (size_of::<(u64, u64, u64)>() + 1) as u64;
-                admit(
-                    lits.retained_bytes()
-                        .saturating_add(t_bytes)
-                        .saturating_add(out_bytes),
-                )?;
-            }
-            out.push(Hit::new(&r, e));
-            if out.len() >= CHUNK {
-                st.candidates += out.len() as u64;
-                sink(&out)?;
-                out.clear();
-            }
-            Ok(())
-        };
-        snap.scan(Perm::Pso, &[p.0], |c| {
-            let r = match c {
-                Chunk::Block(b, s, e) => (s..e).try_for_each(|i| row(b.key(i))),
-                Chunk::Row(k) => row(k),
-            };
-            match r {
-                Ok(()) => Ok(true),
-                Err(e) => {
-                    err = Some(e);
-                    Ok(false)
-                }
-            }
-        })?;
-        if let Some(e) = err.take() {
-            return Err(e);
-        }
-    }
-    if !out.is_empty() {
-        st.candidates += out.len() as u64;
-        sink(&out)?;
-    }
-    Ok(())
-}
-
-/// The W3C Basic Geo points a scan finds (without the index), numbered per search.
-#[derive(Default)]
-struct Points {
-    ids: FxHashMap<[u64; 4], u64>,
-    values: FxHashMap<u64, Option<f64>>,
-}
-
-impl Points {
-    fn retained_bytes(&self) -> u64 {
-        (self.ids.capacity() as u64 * (size_of::<[u64; 4]>() + size_of::<u64>() + 1) as u64)
-            .saturating_add(
-                self.values.capacity() as u64
-                    * (size_of::<u64>() + size_of::<Option<f64>>() + 1) as u64,
-            )
-    }
-
-    /// Hand out (through `out`, flushed to `sink` in chunks) the points of the `lat`
-    /// predicate `lat` whose envelope meets one of `windows` (any, without windows).
-    #[allow(clippy::too_many_arguments)]
-    fn scan_charged(
-        &mut self,
-        ctx: &Ctx,
-        lat: Id,
-        windows: Option<&[[f64; 4]]>,
-        graph: &GraphFilter,
-        dedup: bool,
-        st: &mut SearchStats,
-        out: &mut Vec<Hit>,
-        admit: &mut dyn FnMut(u64) -> Result<()>,
-        sink: &mut dyn FnMut(&[Hit]) -> Result<()>,
-    ) -> Result<()> {
-        let snap = &*ctx.snap;
-        let Some(view) = snap.geo.as_deref() else {
-            return Ok(());
-        };
-        let Some((_, long)) = super::wgs84::predicates(snap) else {
-            return Ok(());
-        };
-        let mut triples: FxHashSet<(u64, u64)> = FxHashSet::default();
-        let mut lo = Some([lat.0, 0, 0, 0]);
-        let hi = [lat.0, u64::MAX, u64::MAX, u64::MAX];
-        let mut lats: Vec<[u64; 4]> = Vec::new();
-        while let Some(start) = lo {
-            ctx.check()?;
-            lats.clear();
-            let mut last_seen = None;
-            let mut stopped = false;
-            snap.scan_between(Perm::Pso, start, hi, |c| {
-                match c {
-                    Chunk::Block(b, s, e) => {
-                        for i in s..e {
-                            let k = b.key(i);
-                            last_seen = Some(k);
-                            lats.push(k);
-                            if lats.len() >= 256 {
-                                stopped = true;
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    Chunk::Row(k) => {
-                        last_seen = Some(k);
-                        lats.push(k);
-                        if lats.len() >= 256 {
-                            stopped = true;
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true)
-            })?;
-            lo = if stopped {
-                last_seen.and_then(next_key_after)
-            } else {
-                None
-            };
-            let lats_bytes = lats.capacity() as u64 * size_of::<[u64; 4]>() as u64;
-            for &k in &lats {
-                let (s, lat_o, g) = (k[1], k[2], k[3]);
-                if !graph.accepts(g) || !view.lookup.graph(Id(g), snap, &view.config) {
-                    continue;
-                }
-                let t_bytes = triples.capacity() as u64 * (size_of::<(u64, u64)>() + 1) as u64;
-                let out_bytes = out.capacity() as u64 * size_of::<Hit>() as u64;
-                let Some(y) = self.value_charged(
-                    snap,
-                    lat_o,
-                    lats_bytes.saturating_add(t_bytes).saturating_add(out_bytes),
-                    admit,
-                )?
-                else {
-                    continue;
-                };
-                for long_o in super::wgs84::objects(snap, s, long.0, g)? {
-                    let Some(x) = self.value_charged(
-                        snap,
-                        long_o,
-                        lats_bytes.saturating_add(t_bytes).saturating_add(out_bytes),
-                        admit,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let Some(e) = super::wgs84::point(y, x) else {
-                        continue;
-                    };
-                    if let Some(ws) = windows
-                        && !ws.iter().any(|w| intersects(&e.bbox(), w))
-                    {
-                        continue;
-                    }
-                    let id_key = [s, g, lat_o, long_o];
-                    if self.ids.len() == self.ids.capacity() && !self.ids.contains_key(&id_key) {
-                        let next_ids = next_cap(self.ids.len(), self.ids.capacity(), 1) as u64
-                            * (size_of::<[u64; 4]>() + size_of::<u64>() + 1) as u64;
-                        let val_bytes = self.values.capacity() as u64
-                            * (size_of::<u64>() + size_of::<Option<f64>>() + 1) as u64;
-                        admit(
-                            next_ids
-                                .saturating_add(val_bytes)
-                                .saturating_add(lats_bytes)
-                                .saturating_add(t_bytes)
-                                .saturating_add(out_bytes),
-                        )?;
-                    }
-                    let next = super::wgs84::pair_id(self.ids.len() as u64);
-                    let o = *self.ids.entry(id_key).or_insert(next);
-                    if dedup {
-                        if triples.len() == triples.capacity() && !triples.contains(&(s, o)) {
-                            let next_t = next_cap(triples.len(), triples.capacity(), 1) as u64
-                                * (size_of::<(u64, u64)>() + 1) as u64;
-                            admit(
-                                self.retained_bytes()
-                                    .saturating_add(lats_bytes)
-                                    .saturating_add(next_t)
-                                    .saturating_add(out_bytes),
-                            )?;
-                        }
-                        if !triples.insert((s, o)) {
-                            continue;
-                        }
-                    }
-                    if out.len() == out.capacity() {
-                        let next_out =
-                            next_cap(out.len(), out.capacity(), 1) as u64 * size_of::<Hit>() as u64;
-                        admit(
-                            self.retained_bytes()
-                                .saturating_add(lats_bytes)
-                                .saturating_add(
-                                    triples.capacity() as u64
-                                        * (size_of::<(u64, u64)>() + 1) as u64,
-                                )
-                                .saturating_add(next_out),
-                        )?;
-                    }
-                    out.push(Hit::new(&Row { s, p: lat.0, o, g }, e));
-                    if out.len() >= CHUNK {
-                        st.candidates += out.len() as u64;
-                        sink(out)?;
-                        out.clear();
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn value_charged(
-        &mut self,
-        snap: &Snapshot,
-        o: u64,
-        base: u64,
-        admit: &mut dyn FnMut(u64) -> Result<()>,
-    ) -> Result<Option<f64>> {
-        if let Some(&v) = self.values.get(&o) {
-            return Ok(v);
-        }
-        if self.values.len() == self.values.capacity() {
-            let ids_bytes =
-                self.ids.capacity() as u64 * (size_of::<[u64; 4]>() + size_of::<u64>() + 1) as u64;
-            let val_bytes = next_cap(self.values.len(), self.values.capacity(), 1) as u64
-                * (size_of::<u64>() + size_of::<Option<f64>>() + 1) as u64;
-            admit(base.saturating_add(ids_bytes).saturating_add(val_bytes))?;
-        }
-        let v = super::wgs84::number(snap, Id(o));
-        self.values.insert(o, v);
-        Ok(v)
-    }
-}
-
-/// [`nearest`] by scanning the predicates: every row, sorted by its bound.
-#[allow(clippy::too_many_arguments)]
-fn nearest_fallback(
-    ctx: &Ctx,
-    preds: &[Id],
-    lb: &Bound,
-    graph: &GraphFilter,
-    dedup: bool,
-    max_metres: Option<(f64, bool)>,
-    st: &mut SearchStats,
-    sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
-) -> Result<()> {
-    let mut all: Vec<(f64, Hit)> = Vec::new();
-    let mut scan = SearchStats::default();
-    scan_fallback(ctx, preds, None, graph, dedup, &mut scan, &mut |hits| {
-        all.extend(hits.iter().filter_map(|h| {
-            let b = lb.of_parsed_entry(&ctx.snap, &h.entry);
-            (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
-        }));
-        Ok(())
-    })?;
-    st.fallback = true;
-    st.rechecked += scan.rechecked;
-    all.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| (a.1.s, a.1.o, a.1.g).cmp(&(b.1.s, b.1.o, b.1.g)))
-    });
-    let mut i = 0;
-    let mut size = 16;
-    while i < all.len() {
-        ctx.check()?;
-        let j = (i + size).min(all.len());
-        let hits: Vec<Hit> = all[i..j].iter().map(|(_, h)| h.clone()).collect();
-        let bound = all.get(j).map_or(f64::INFINITY, |(b, _)| *b);
-        st.candidates += hits.len() as u64;
-        if !sink(&hits, bound)? {
-            return Ok(());
-        }
-        i = j;
-        size = (size * 2).min(CHUNK);
-    }
-    Ok(())
 }
 
 /// The smallest key strictly greater than `k`, or `None` at `[u64::MAX; 4]`.
@@ -1284,7 +613,7 @@ enum WindowMode {
         pending: std::collections::VecDeque<Hit>,
         memo: FxHashMap<u64, Slot>,
         rechecked: FxHashMap<u64, Option<Arc<ColumnEntry>>>,
-        triples: FxHashSet<(u64, u64, u64)>,
+        last_triple: Option<(u64, u64, u64)>,
         longitude: Option<LongitudeScan>,
         pair_at: u64,
         lat_done: bool,
@@ -1357,7 +686,7 @@ impl WindowIter {
                 pending: std::collections::VecDeque::new(),
                 memo: FxHashMap::default(),
                 rechecked: FxHashMap::default(),
-                triples: FxHashSet::default(),
+                last_triple: None,
                 longitude: None,
                 pair_at: 0,
                 lat_done: false,
@@ -1410,9 +739,8 @@ impl WindowIter {
                 pending,
                 memo,
                 rechecked,
-                triples,
                 ..
-            } => fallback_retained_bytes(pending, memo, rechecked, triples),
+            } => fallback_retained_bytes(pending, memo, rechecked),
         }
     }
 
@@ -1995,8 +1323,7 @@ impl WindowIter {
                 pending,
                 memo,
                 rechecked,
-                triples,
-
+                last_triple,
                 cfg,
                 lat,
                 longitude,
@@ -2028,15 +1355,15 @@ impl WindowIter {
                         return Ok(true);
                     }
                     let p = self.preds[*pred_at];
+                    if dedup && self.preds[..*pred_at].contains(&p) {
+                        *pred_at += 1;
+                        continue;
+                    }
                     if Some(p) == *lat {
                         if out.len() > start_len {
                             // Return ordinary entries before producing owned points.
-                            admit(fallback_retained_bytes(pending, memo, rechecked, triples))?;
+                            admit(fallback_retained_bytes(pending, memo, rechecked))?;
                             return Ok(false);
-                        }
-                        if dedup && self.preds[..*pred_at].contains(&p) {
-                            *pred_at += 1;
-                            continue;
                         }
                         let pair = view.zip(super::wgs84::predicates(snap));
                         let Some((v, (_, long))) = pair else {
@@ -2073,7 +1400,7 @@ impl WindowIter {
                         }
                         if let Some(scan) = longitude {
                             let (s, g, y) = (scan.subject, scan.graph, scan.latitude);
-                            let base = fallback_retained_bytes(pending, memo, rechecked, triples);
+                            let base = fallback_retained_bytes(pending, memo, rechecked);
                             let resume = super::wgs84::visit_objects(
                                 snap,
                                 scan.next,
@@ -2168,6 +1495,14 @@ impl WindowIter {
                         if !matches!(Id(r.o).tag(), Tag::Vocab | Tag::Delta) {
                             return Ok(true);
                         }
+                        // PSO keeps a triple's graph copies contiguous, even
+                        // across a resumed key range. Parsed entries own leases.
+                        if memo.len() >= 64 {
+                            memo.clear();
+                        }
+                        if rechecked.len() >= 64 {
+                            rechecked.clear();
+                        }
                         let slot = match base_opt.and_then(|b| b.column.get(r.o)) {
                             Some(s) => s,
                             None => {
@@ -2180,10 +1515,8 @@ impl WindowIter {
                                             as u64
                                             * (size_of::<u64>() + size_of::<Slot>() + 1) as u64;
                                         admit(
-                                            fallback_retained_bytes(
-                                                pending, memo, rechecked, triples,
-                                            )
-                                            .saturating_add(extra),
+                                            fallback_retained_bytes(pending, memo, rechecked)
+                                                .saturating_add(extra),
                                         )?;
                                     }
                                     let parse_charge = ctx.charge(0)?;
@@ -2213,7 +1546,7 @@ impl WindowIter {
                                             + size_of::<Option<Arc<ColumnEntry>>>()
                                             + 1) as u64;
                                     admit(
-                                        fallback_retained_bytes(pending, memo, rechecked, triples)
+                                        fallback_retained_bytes(pending, memo, rechecked)
                                             .saturating_add(extra),
                                     )?;
                                 }
@@ -2234,22 +1567,8 @@ impl WindowIter {
                         if !windows.iter().any(|w| intersects(&e.bbox(), w)) {
                             return Ok(true);
                         }
-                        if dedup {
-                            if triples.len() == triples.capacity()
-                                && !triples.contains(&(r.s, r.p, r.o))
-                            {
-                                let extra = (next_cap(triples.len(), triples.capacity(), 1)
-                                    - triples.capacity())
-                                    as u64
-                                    * (size_of::<(u64, u64, u64)>() + 1) as u64;
-                                admit(
-                                    fallback_retained_bytes(pending, memo, rechecked, triples)
-                                        .saturating_add(extra),
-                                )?;
-                            }
-                            if !triples.insert((r.s, r.p, r.o)) {
-                                return Ok(true);
-                            }
+                        if dedup && last_triple.replace((r.s, r.p, r.o)) == Some((r.s, r.p, r.o)) {
+                            return Ok(true);
                         }
                         if skipped {
                             self.st.rechecked += 1;
@@ -2260,7 +1579,7 @@ impl WindowIter {
                                 as u64
                                 * size_of::<Hit>() as u64;
                             admit(
-                                fallback_retained_bytes(pending, memo, rechecked, triples)
+                                fallback_retained_bytes(pending, memo, rechecked)
                                     .saturating_add(extra),
                             )?;
                         }
@@ -2309,7 +1628,7 @@ impl WindowIter {
                         *pred_at += 1;
                         *lo = None;
                     }
-                    let bytes = fallback_retained_bytes(pending, memo, rechecked, triples);
+                    let bytes = fallback_retained_bytes(pending, memo, rechecked);
                     admit(bytes)?;
                 }
             }
@@ -2321,7 +1640,6 @@ fn fallback_retained_bytes(
     pending: &std::collections::VecDeque<Hit>,
     memo: &FxHashMap<u64, Slot>,
     rechecked: &FxHashMap<u64, Option<Arc<ColumnEntry>>>,
-    triples: &FxHashSet<(u64, u64, u64)>,
 ) -> u64 {
     (pending.capacity() as u64 * size_of::<Hit>() as u64)
         .saturating_add(memo.capacity() as u64 * (size_of::<u64>() + size_of::<Slot>() + 1) as u64)
@@ -2329,11 +1647,10 @@ fn fallback_retained_bytes(
             rechecked.capacity() as u64
                 * (size_of::<u64>() + size_of::<Option<Arc<ColumnEntry>>>() + 1) as u64,
         )
-        .saturating_add(triples.capacity() as u64 * (size_of::<(u64, u64, u64)>() + 1) as u64)
 }
 
 /// Resumable, owned, `Send` nearest-first search over a snapshot's spatial index (or
-/// sorted predicate scan fallback).
+/// a predicate scan with zero lower bound until exhaustion).
 pub(crate) struct NearestIter {
     snap: Arc<Snapshot>,
     preds: Vec<Id>,
@@ -2355,6 +1672,12 @@ enum NearestMode {
         quads: FxHashSet<Row>,
         size: usize,
     },
+    Scan {
+        iter: Box<WindowIter>,
+        lb: Bound,
+        size: usize,
+    },
+    #[cfg(test)]
     Fallback {
         all: Vec<(f64, Hit)>,
         at: usize,
@@ -2374,7 +1697,7 @@ impl NearestIter {
     ) -> Result<Self> {
         let snap = ctx.snap.clone();
         let mut st = SearchStats::default();
-        let Some(mut lb) = Bound::of(q) else {
+        let Some(lb) = Bound::of(q) else {
             return Ok(Self {
                 snap,
                 preds,
@@ -2387,9 +1710,6 @@ impl NearestIter {
         };
         let mode = if let Some((_, base)) = indexed(&snap, &preds) {
             let view = snap.geo.clone().expect("indexed snapshot has geo view");
-            if !view.all_in_wgs84_bounds() {
-                lb.unbounded = true;
-            }
             let base = base.clone();
             let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
             let push_heap = |heap: &mut BinaryHeap<Entry>,
@@ -2424,7 +1744,42 @@ impl NearestIter {
                     admit,
                 )?;
             }
-            let f = Filter::new(&snap, &preds, &graph, dedup);
+            let f = Filter::new(&snap, &preds, &graph);
+            // An exceptional geometry may lie outside the envelope used by its
+            // ancestors. Seed it separately with a zero lower bound and omit it
+            // when the tree reaches the leaf. Clean trees need no row scan.
+            if !view.all_in_wgs84_bounds() {
+                if !base.column.base_all_in_wgs84_bounds() {
+                    for (i, r) in base.rows.iter().enumerate() {
+                        if i.is_multiple_of(CHUNK) {
+                            ctx.check()?;
+                        }
+                        if f.base_valid(r)
+                            && let Some(en) = base.column.base_entry(r.o)
+                            && !super::column::entry_all_coords_in_wgs84_bounds(en)
+                        {
+                            push_heap(&mut heap, Entry::exception(r, en.clone(), false), 0, admit)?;
+                        }
+                    }
+                }
+                if !view.overlay.all_in_wgs84_bounds {
+                    for (i, r) in view.overlay.rows.iter().enumerate() {
+                        if i.is_multiple_of(CHUNK) {
+                            ctx.check()?;
+                        }
+                        if f.delta_valid(&r.row)
+                            && !super::column::entry_all_coords_in_wgs84_bounds(&r.entry)
+                        {
+                            push_heap(
+                                &mut heap,
+                                Entry::exception(&r.row, r.entry.clone(), true),
+                                0,
+                                admit,
+                            )?;
+                        }
+                    }
+                }
+            }
             for (idx, r) in view.tail.iter().enumerate() {
                 if idx.is_multiple_of(CHUNK) {
                     ctx.check()?;
@@ -2432,7 +1787,11 @@ impl NearestIter {
                 if !f.delta_valid(&r.row) {
                     continue;
                 }
-                let mut e = Entry::row(&lb, &r.row, r.entry.clone());
+                let mut e = if super::column::entry_all_coords_in_wgs84_bounds(&r.entry) {
+                    Entry::row(&lb, &r.row, r.entry.clone())
+                } else {
+                    Entry::exception(&r.row, r.entry.clone(), true)
+                };
                 e.from_tail = true;
                 push_heap(&mut heap, e, 0, admit)?;
             }
@@ -2491,56 +1850,18 @@ impl NearestIter {
                 size: 16,
             }
         } else {
-            let mut all: Vec<(f64, Hit)> = Vec::new();
-            let mut scan = SearchStats::default();
-            let all_cap_bytes = std::cell::Cell::new(0u64);
-            let scan_scratch_bytes = std::cell::Cell::new(0u64);
-            let admit_cell = std::cell::RefCell::new(&mut *admit);
-            scan_fallback_charged(
-                ctx,
-                &preds,
-                None,
-                &graph,
-                dedup,
-                &mut scan,
-                &mut |scratch| {
-                    scan_scratch_bytes.set(scratch);
-                    (admit_cell.borrow_mut())(all_cap_bytes.get().saturating_add(scratch))
-                },
-                &mut |hits| {
-                    let kept = hits
-                        .iter()
-                        .filter(|h| {
-                            !exceeds_max_metres(lb.of_parsed_entry(&snap, &h.entry), max_metres)
-                        })
-                        .count();
-                    let needed = all.len().saturating_add(kept);
-                    if needed > all.capacity() {
-                        let next = next_cap(all.len(), all.capacity(), kept);
-                        let next_bytes = next as u64 * size_of::<(f64, Hit)>() as u64;
-                        (admit_cell.borrow_mut())(
-                            next_bytes.saturating_add(scan_scratch_bytes.get()),
-                        )?;
-                    }
-                    all.extend(hits.iter().filter_map(|h| {
-                        let b = lb.of_parsed_entry(&snap, &h.entry);
-                        (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
-                    }));
-                    all_cap_bytes.set(all.capacity() as u64 * size_of::<(f64, Hit)>() as u64);
-                    (admit_cell.borrow_mut())(
-                        all_cap_bytes.get().saturating_add(scan_scratch_bytes.get()),
-                    )
-                },
-            )?;
             st.fallback = true;
-            st.rechecked += scan.rechecked;
-            all.sort_by(|a, b| {
-                a.0.total_cmp(&b.0)
-                    .then_with(|| (a.1.s, a.1.o, a.1.g).cmp(&(b.1.s, b.1.o, b.1.g)))
-            });
-            NearestMode::Fallback {
-                all,
-                at: 0,
+            let world = [
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+            ];
+            let iter =
+                WindowIter::open(ctx, preds.clone(), vec![world], graph.clone(), dedup, admit)?;
+            NearestMode::Scan {
+                iter: Box::new(iter),
+                lb,
                 size: 16,
             }
         };
@@ -2597,6 +1918,8 @@ impl NearestIter {
                     triples.capacity() as u64 * (size_of::<(u64, u64, u64)>() + 1) as u64,
                 )
                 .saturating_add(quads.capacity() as u64 * (size_of::<Row>() + 1) as u64),
+            NearestMode::Scan { iter, .. } => iter.retained_bytes(),
+            #[cfg(test)]
             NearestMode::Fallback { all, .. } => (all.capacity() * size_of::<(f64, Hit)>()) as u64,
         }
     }
@@ -2613,6 +1936,8 @@ impl NearestIter {
         out.clear();
         let rows = match &self.mode {
             NearestMode::Empty => 0,
+            NearestMode::Scan { size, .. } => *size,
+            #[cfg(test)]
             NearestMode::Fallback { all, at, size } => (all.len() - *at).min(*size),
             NearestMode::Indexed { size, .. } => *size,
         };
@@ -2627,6 +1952,29 @@ impl NearestIter {
         admit(retained)?;
         match &mut self.mode {
             NearestMode::Empty => Ok(None),
+            NearestMode::Scan { iter, lb, size } => loop {
+                ctx.check()?;
+                let done = iter.next_hits(ctx, out, *size, &mut admit)?;
+                self.st.rechecked = iter.st.rechecked;
+                if self.max_metres.is_some() {
+                    out.retain(|h| {
+                        !exceeds_max_metres(
+                            lb.of_parsed_entry(&self.snap, &h.entry),
+                            self.max_metres,
+                        )
+                    });
+                }
+                if !out.is_empty() {
+                    *size = (*size * 2).min(CHUNK);
+                    self.st.candidates += out.len() as u64;
+                    // No distance ordering is assumed for the predicate scan.
+                    return Ok(Some(if done { f64::INFINITY } else { 0.0 }));
+                }
+                if done {
+                    return Ok(None);
+                }
+            },
+            #[cfg(test)]
             NearestMode::Fallback { all, at, size } => {
                 if *at >= all.len() || exceeds_max_metres(all[*at].0, self.max_metres) {
                     *at = all.len();
@@ -2741,6 +2089,10 @@ impl NearestIter {
                                         let r = &base.rows[i];
                                         if base_valid(r)
                                             && let Some(en) = base.column.base_entry(r.o)
+                                            && (base.column.base_all_in_wgs84_bounds()
+                                                || super::column::entry_all_coords_in_wgs84_bounds(
+                                                    en,
+                                                ))
                                         {
                                             let child = Entry::row(lb, r, en.clone());
                                             if exceeds_max_metres(child.lb, max_metres) {
@@ -2767,7 +2119,12 @@ impl NearestIter {
                                                 next_cap(quads.len(), quads.capacity(), 1),
                                             ))?;
                                         }
-                                        if delta_valid(&r.row, quads) {
+                                        if (view.overlay.all_in_wgs84_bounds
+                                            || super::column::entry_all_coords_in_wgs84_bounds(
+                                                &r.entry,
+                                            ))
+                                            && delta_valid(&r.row, quads)
+                                        {
                                             let child = Entry::row(lb, &r.row, r.entry.clone());
                                             if exceeds_max_metres(child.lb, max_metres) {
                                                 continue;

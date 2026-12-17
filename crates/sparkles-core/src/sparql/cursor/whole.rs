@@ -35,9 +35,6 @@ pub(super) fn eligible(node: &Node) -> bool {
         Kind::PathSearch(spec) => !node.children.is_empty() && spec.limit.is_some(),
         // Decision 2 of the X14 plan counts an algorithm call as bounded.
         Kind::AlgoCall(_) => !node.children.is_empty(),
-        // Per-row k-NN join reads left and right inputs whole, packs the right tree once,
-        // and runs bounded k-NN searches per distinct left geometry.
-        Kind::SpatialKnnJoin(_) => cfg!(feature = "geo") && node.children.len() == 2,
         // Federated bound join collects left input under the memory budget, deduplicates
         // keys, sends chunked VALUES queries, and serves the joined rows batch by batch.
         Kind::BoundService(_) => node.children.len() == 1,
@@ -59,10 +56,6 @@ pub(super) fn reads(node: &Node) -> &'static str {
 
 /// The bound on the answer of a whole-input operator, for its plan's reason.
 pub(super) fn bound(node: &Node) -> Option<String> {
-    let per_query = |var: bool, k: usize| match var {
-        true => format!("at most {k} rows per distinct query value"),
-        false => format!("at most {k} rows"),
-    };
     match &node.kind {
         Kind::VectorSearch(spec) => Some(format!(
             "at most {} ranked hits per query before rejoining input rows",
@@ -72,8 +65,7 @@ pub(super) fn bound(node: &Node) -> Option<String> {
             "at most {} rows per pair of query values",
             spec.limit
         )),
-        Kind::PathSearch(spec) => spec.limit.map(|k| per_query(false, k)),
-        Kind::SpatialKnnJoin(spec) => Some(per_query(true, spec.limit)),
+        Kind::PathSearch(spec) => spec.limit.map(|k| format!("at most {k} rows")),
         _ => None,
     }
 }
@@ -182,12 +174,6 @@ impl Whole {
                 let input = group.then(|| take(0));
                 let (t, c) = crate::sparql::algosvc::run(ctx, spec, input, edges, vars)?;
                 (t.table, c, t.lease)
-            }
-            #[cfg(feature = "geo")]
-            Kind::SpatialKnnJoin(spec) => {
-                let (l, r) = (take(0), take(1));
-                let (t, c) = crate::geo::knn::spatial_knn_join(ctx, spec, &l, &r, vars)?;
-                (t, c, None)
             }
             Kind::BoundService(spec) => {
                 let l = take(0);

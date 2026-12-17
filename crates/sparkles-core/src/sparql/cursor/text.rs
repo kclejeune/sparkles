@@ -1,26 +1,17 @@
-//! A text search with a constant query and no limit, read a page of hits at a time
-//! (item 829).
-//!
-//! The search's hits are bounded by the index's `maxHits`, so it is a leaf under
-//! decision 2 of the X14 plan. The operator holds the charged hit list that
-//! [`crate::text::Reader`] keeps, and decodes rows from it as batches are pulled, rather
-//! than a table of every row. A search with a limit keeps the bounded leaf it has, since
-//! whether a limit is above `maxHits` is known only once the index is read.
-//!
-//! Nothing happens before the first pull, because operators are also built only to see
-//! whether an EXISTS pattern streams. The checks, the search and its errors come at the
-//! first pull, as they come when an eager run reaches the node.
+//! Constant text searches resolve the index on first pull. A limit above the
+//! configured maximum uses the same overflow checks as an unlimited search.
+//! Both bounded and unlimited scans decode their ranked hits one page at a time.
 use super::Buffer;
 use crate::error::Result;
 use crate::sparql::ctx::Ctx;
 use crate::sparql::plan::{Kind, Node};
 use std::sync::Arc;
 
-/// Whether a plan node runs as a text reader: a search without a limit that reads no
+/// Whether a plan node runs as a text reader: a constant search that reads no
 /// input, in a build with full-text search.
 pub(super) fn eligible(node: &Node) -> bool {
     cfg!(feature = "text")
-        && matches!(&node.kind, Kind::TextSearch(spec) if spec.limit.is_none())
+        && matches!(&node.kind, Kind::TextSearch(spec) if !spec.needs_input())
         && node.children.is_empty()
 }
 
@@ -93,7 +84,7 @@ impl Text {
         // that an operator above may hold a copy of it.
         let row = self.node.vars.len().max(1) * 8;
         // what `Buffer::new` charges beside its rows
-        let buffer = self.node.vars.len() * 40 + 128;
+        let buffer = self.node.vars.len() * 40 + 128 + reader.decode_bytes();
         let within = ctx.rows_within_budget(self.node.vars.len());
         let remaining = reader.remaining();
         let rows = if remaining <= cap && remaining <= within.saturating_sub(buffer.div_ceil(row)) {

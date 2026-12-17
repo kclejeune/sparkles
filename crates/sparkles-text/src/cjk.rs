@@ -34,13 +34,10 @@ impl CjkTokenStream {
 }
 
 impl Tokenizer for CjkTokenizer {
-    type TokenStream<'a> = CjkTokenStream;
+    type TokenStream<'a> = Bigrams<'a>;
 
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> CjkTokenStream {
-        CjkTokenStream {
-            tokens: tokens(text).into_iter(),
-            token: Token::default(),
-        }
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        Bigrams::new(Input::Legacy(text.char_indices().peekable()))
     }
 }
 
@@ -74,13 +71,187 @@ impl TokenStream for CjkTokenStream {
 pub struct CjkLuceneTokenizer;
 
 impl Tokenizer for CjkLuceneTokenizer {
-    type TokenStream<'a> = CjkTokenStream;
+    type TokenStream<'a> = Bigrams<'a>;
 
-    fn token_stream<'a>(&'a mut self, text: &'a str) -> CjkTokenStream {
-        CjkTokenStream {
-            tokens: lucene_tokens(text).into_iter(),
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        Bigrams::new(Input::Lucene(super::standard::StandardTokenStream::new(
+            text, false,
+        )))
+    }
+}
+
+type Glyph = (char, usize, usize);
+
+enum Input<'a> {
+    Legacy(std::iter::Peekable<std::str::CharIndices<'a>>),
+    Lucene(super::standard::StandardTokenStream<'a>),
+}
+
+/// Keep one unpaired character across adjacent words. The Lucene scanner caps
+/// each word at 255 UTF-16 units. Legacy words grow only to the next delimiter.
+pub struct Bigrams<'a> {
+    input: Input<'a>,
+    folded: Vec<Glyph>,
+    at: usize,
+    last: Option<Glyph>,
+    paired: bool,
+    word: Option<Token>,
+    position: usize,
+    token: Token,
+}
+
+impl<'a> Bigrams<'a> {
+    fn new(input: Input<'a>) -> Self {
+        Self {
+            input,
+            folded: Vec::new(),
+            at: 0,
+            last: None,
+            paired: false,
+            word: None,
+            position: 0,
             token: Token::default(),
         }
+    }
+
+    /// Fill a single word or a run of folded characters. The byte ranges remain
+    /// those of the source, including a kana's combined voice mark.
+    fn refill(&mut self) -> bool {
+        self.folded.clear();
+        self.at = 0;
+        match &mut self.input {
+            Input::Legacy(chars) => {
+                while let Some((from, raw)) = chars.next() {
+                    let mut c = fold(raw);
+                    let mut to = from + raw.len_utf8();
+                    if is_cjk(c) {
+                        while let Some(&(at, mark)) = chars.peek() {
+                            let Some(joined) = voiced(c, fold(mark)) else {
+                                break;
+                            };
+                            chars.next();
+                            c = joined;
+                            to = at + mark.len_utf8();
+                        }
+                        self.folded.push((c, from, to));
+                        return true;
+                    }
+                    if c.is_alphanumeric() {
+                        let mut text = c.to_string();
+                        while let Some(&(at, raw)) = chars.peek() {
+                            let c = fold(raw);
+                            if !c.is_alphanumeric() || is_cjk(c) {
+                                break;
+                            }
+                            chars.next();
+                            text.push(c);
+                            to = at + raw.len_utf8();
+                        }
+                        self.word = Some(Token {
+                            text,
+                            offset_from: from,
+                            offset_to: to,
+                            ..Default::default()
+                        });
+                        return true;
+                    }
+                }
+                false
+            }
+            Input::Lucene(inner) => {
+                let Some(kind) = inner.advance_typed() else {
+                    return false;
+                };
+                let t = inner.token();
+                if kind == super::standard::Kind::Alphanum {
+                    self.word = Some(Token {
+                        text: fold_word(&t.text),
+                        offset_from: t.offset_from,
+                        offset_to: t.offset_to,
+                        ..Default::default()
+                    });
+                } else {
+                    let mut combined = false;
+                    for (i, c) in t.text.char_indices() {
+                        let from = t.offset_from + i;
+                        if matches!(c as u32, 0xFF9E | 0xFF9F)
+                            && let Some(last) = self.folded.last_mut()
+                            && let Some(v) = combine(last.0, c)
+                        {
+                            last.0 = v;
+                            combined = true;
+                        } else {
+                            self.folded.push((fold(c), from, from + c.len_utf8()));
+                        }
+                    }
+                    if combined {
+                        for g in &mut self.folded {
+                            g.1 = t.offset_from;
+                            g.2 = t.offset_to;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn emit(&mut self, a: Glyph, b: Option<Glyph>) {
+        self.token.text.clear();
+        self.token.text.push(a.0);
+        if let Some(b) = b {
+            self.token.text.push(b.0);
+        }
+        self.token.offset_from = a.1;
+        self.token.offset_to = b.unwrap_or(a).2;
+    }
+}
+
+impl TokenStream for Bigrams<'_> {
+    fn advance(&mut self) -> bool {
+        loop {
+            if self.at == self.folded.len() {
+                if self.word.is_none() {
+                    self.refill();
+                }
+                let adjacent = self
+                    .last
+                    .zip(self.folded.first().copied())
+                    .is_some_and(|(a, b)| a.2 == b.1);
+                if !adjacent
+                    && let Some(last) = self.last.take()
+                    && !self.paired
+                {
+                    self.emit(last, None);
+                    break;
+                }
+                if let Some(word) = self.word.take() {
+                    self.token = word;
+                    break;
+                }
+                if self.folded.is_empty() {
+                    return false;
+                }
+            }
+            let g = self.folded[self.at];
+            self.at += 1;
+            if let Some(last) = self.last.replace(g) {
+                self.paired = true;
+                self.emit(last, Some(g));
+                break;
+            }
+            self.paired = false;
+        }
+        self.token.position = self.position;
+        self.token.position_length = 1;
+        self.position += 1;
+        true
+    }
+    fn token(&self) -> &Token {
+        &self.token
+    }
+    fn token_mut(&mut self) -> &mut Token {
+        &mut self.token
     }
 }
 
@@ -158,6 +329,7 @@ pub fn fold_legacy(word: &str) -> String {
 }
 
 /// The tokens of `cjk-lucene`: see [`CjkLuceneTokenizer`].
+#[cfg(test)]
 fn lucene_tokens(text: &str) -> Vec<Token> {
     use super::standard::{Kind, typed_tokens};
     let mut out: Vec<Token> = Vec::new();
@@ -268,6 +440,7 @@ pub fn voiced(k: char, mark: char) -> Option<char> {
 }
 
 /// The tokens of `text`: bigrams of its CJK runs and its other words, in order.
+#[cfg(test)]
 fn tokens(text: &str) -> Vec<Token> {
     // the folded characters with the byte range each covers in `text`
     let mut chars: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
@@ -331,6 +504,25 @@ fn tokens(text: &str) -> Vec<Token> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_bigrams_match_every_eager_token_field() {
+        let input = "ｶﾞｰﾙ東京🇫🇷 A.B 한글 𠀀 ガ東に １２３ 3.14 😶‍🌫️ あ ごＡＢＣ ".repeat(512);
+        for (mut stream, reference) in [
+            (CjkTokenizer.token_stream(&input), tokens(&input)),
+            (
+                CjkLuceneTokenizer.token_stream(&input),
+                lucene_tokens(&input),
+            ),
+        ] {
+            for expected in reference {
+                assert!(stream.advance());
+                assert_eq!(stream.token(), &expected);
+                assert!(stream.folded.len() <= 255);
+            }
+            assert!(!stream.advance());
+        }
+    }
 
     fn texts(s: &str) -> Vec<String> {
         tokens(s).into_iter().map(|t| t.text).collect()

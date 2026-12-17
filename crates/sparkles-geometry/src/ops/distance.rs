@@ -480,11 +480,20 @@ fn nearest_pairs(
     pb: &[Coord<f64>],
     keep: usize,
 ) -> Vec<Cand> {
-    let mut out = Vec::with_capacity(pa.len() + pb.len());
-    nearest_to(pa, b, pb, true, &mut out);
-    nearest_to(pb, a, pa, false, &mut out);
-    out.sort_by(|x, y| x.d2.total_cmp(&y.d2));
-    out.truncate(keep);
+    // At most three candidates survive. Insert after all earlier ties, including
+    // those from the opposite direction, just as a stable sort of the stream would.
+    let mut out = Vec::with_capacity(keep);
+    let mut admit = |c: Cand| {
+        let i = out.partition_point(|x: &Cand| x.d2.total_cmp(&c.d2).is_le());
+        if i < keep {
+            if out.len() == keep {
+                out.pop();
+            }
+            out.insert(i, c);
+        }
+    };
+    nearest_to(pa, b, pb, true, &mut admit);
+    nearest_to(pb, a, pa, false, &mut admit);
     out
 }
 
@@ -494,7 +503,7 @@ fn nearest_to(
     s: &Shape,
     ps: &[Coord<f64>],
     a_vertex: bool,
-    out: &mut Vec<Cand>,
+    mut admit: impl FnMut(Cand),
 ) {
     let seg = |k: usize| {
         let [i, j] = s.segs[k];
@@ -513,7 +522,7 @@ fn nearest_to(
                     best = (d2, k, t);
                 }
             }
-            out.push(Cand {
+            admit(Cand {
                 d2: best.0,
                 a_vertex,
                 v: v as u32,
@@ -547,7 +556,7 @@ fn nearest_to(
         if let Some(&(k, d2)) = found.first() {
             let (s0, s1) = seg(k as usize);
             let (_, t) = point_segment(p, s0, s1);
-            out.push(Cand {
+            admit(Cand {
                 d2,
                 a_vertex,
                 v: v as u32,

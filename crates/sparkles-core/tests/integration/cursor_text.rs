@@ -352,23 +352,21 @@ fn the_hit_list_is_charged() {
     let none = "SELECT ?s ?sc ?lit { (?s ?sc ?lit) text:query (rdfs:label \"wolf\") }";
     // what the query holds besides the reader's charge
     let base = peak(&snap, none);
-    // 5000 hits in a list grown from 1024 to 8192 hits of 12 bytes, a page of 4096
-    // decoded hits at 192 bytes, and the set of 2500 triples reserved at once in 4096
-    // buckets of 25 bytes
-    let charged = 8192 * 12 + 4096 * 192 + (4096 * 25 + 16);
+    // Reserve for all 5,000 documents before emitting the 2,500 distinct
+    // triples. A page holds four term columns and transient ordinal scratch.
+    let charged = 5000 * 12 + 256 * (32 + 64) + (8192 * 25 + 16);
     let merged = peak(&snap, q);
     // the baseline holds a few bytes that need not be live at the peak
     assert!(
         merged + 4096 >= base + charged,
         "{merged} < {base} + {charged}"
     );
-    // With 50,000 hits, the list grown to 65,536 hits of 12 bytes and the page are the
-    // largest charge, above the 32,768 and 65,536 hits that the last growth holds.
+    // The final ordering reserves space for the heap and its ordered output.
     let s = store(25_000, TextConfig::default());
     let snap = s.snapshot();
     let ranked = "SELECT ?s ?sc ?g { (?s ?sc ?lit ?g) text:query (rdfs:label \"fox\") }";
     let base = peak(&snap, none);
-    let charged = 65_536 * 12 + 4096 * 192;
+    let charged = (65_536 + 50_000) * 12;
     let peak = peak(&snap, ranked);
     assert!(peak + 4096 >= base + charged, "{peak} < {base} + {charged}");
     assert!(
@@ -476,7 +474,7 @@ fn the_first_batch_fits_beside_the_hit_list() {
     let snap = s.snapshot();
     let q = "SELECT ?s ?sc ?lit { (?s ?sc ?lit) text:query (rdfs:label \"fox\") }";
     let budget = QueryOptions {
-        max_memory_bytes: Some(1100 << 10),
+        max_memory_bytes: Some(310 << 10),
         ..opts()
     };
     let (answer, sizes, _) = streamed(&snap, q, &budget, &strict(4096)).unwrap();
@@ -511,4 +509,52 @@ fn highlighting_one_row_per_pull_needs_no_map() {
     };
     let (answer, _, _) = streamed(&snap, q, &budget, &strict(1)).unwrap();
     assert_eq!(answer, eager(&snap, q, &opts()).unwrap());
+}
+
+#[test]
+fn bounded_ranks_resume_across_updates_and_rollback_and_check_the_cap() {
+    let s = store(
+        40,
+        TextConfig {
+            max_hits: 50,
+            ..Default::default()
+        },
+    );
+    let ranked = r#"SELECT ?s ?sc ?r { (?s ?sc ?lit ?g ?p ?r) text:query (rdfs:label "fox" 12) }"#;
+    let check = |snap: &Arc<Snapshot>| {
+        let expected = eager(snap, ranked, &opts()).unwrap();
+        assert_eq!(expected.len(), 12);
+        for n in [1, 7, 64] {
+            let (got, _, plan) = streamed(snap, ranked, &opts(), &strict(n)).unwrap();
+            assert_eq!(got, expected);
+            assert!(find(&plan, "TextSearch").unwrap().full_input_before_output);
+        }
+        expected
+    };
+    let before = check(&s.snapshot());
+    {
+        let mut tx = s.write();
+        let added = oxrdf::Quad::new(
+            oxrdf::NamedNode::new_unchecked("urn:extra"),
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
+            oxrdf::Literal::from("fox"),
+            oxrdf::NamedNode::new_unchecked("http://example.org/g1"),
+        );
+        let added = tx.encode_quad(&added, &mut Default::default()).unwrap();
+        assert!(tx.insert(added).unwrap());
+        let view = Arc::new(tx.view());
+        assert_ne!(before, check(&view));
+    }
+    assert_eq!(before, check(&s.snapshot()));
+    let large = ranked.replace("12)", "51)");
+    let snap = s.snapshot();
+    let mut cursor =
+        select_cursor(snap.clone(), &format!("{P}{large}"), &opts(), &strict(1)).unwrap();
+    assert!(
+        matches!(cursor.next_batch(), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows && b.limit == 50 && b.requested == 80)
+    );
+    let dedup = r#"SELECT ?s ?sc { (?s ?sc) text:query (rdfs:label "fox" 50) }"#;
+    let (got, _, _) = streamed(&snap, dedup, &opts(), &strict(1)).unwrap();
+    assert_eq!(got, eager(&snap, dedup, &opts()).unwrap());
+    assert_eq!(got.len(), 40);
 }

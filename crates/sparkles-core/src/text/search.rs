@@ -20,16 +20,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
-use tantivy::collector::{Collector, SegmentCollector, TopDocs};
 use tantivy::columnar::BytesColumn;
 use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, ConstScoreQuery, EnableScoring, Occur, Query, TermQuery,
     TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{
-    DocAddress, DocId, DocSet, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED, Term,
-};
+use tantivy::{DocAddress, DocId, DocSet, Score, Searcher, TERMINATED, Term};
 
 /// Evaluate a `text:query` call against the snapshot's text view.
 pub fn search(ctx: &Ctx, spec: &TextSpec, vars: &[VarId]) -> Result<Table> {
@@ -47,85 +44,23 @@ pub fn search_in(
     subjects: Option<&[Id]>,
     lenient: bool,
 ) -> Result<Table> {
-    let snap = &ctx.snap;
-    if let Some(base) = adjustment_base(snap) {
-        return search_adjusted(ctx, spec, vars, subjects, lenient, base);
+    let charge = ctx.charge(0)?;
+    let mut table = Table::new(vars.to_vec());
+    if let Some(mut reader) = Reader::open_in(ctx, spec, vars, subjects, lenient, &mut |n| {
+        charge.resize(n)
+    })? {
+        ctx.check_output(reader.remaining(), vars.len())?;
+        reader.next(ctx, usize::MAX, &mut table)?;
     }
-    let Some(Prepared {
-        sh,
-        resolved,
-        field,
-        matchers,
-        query,
-    }) = prepare(ctx, spec, subjects, lenient)?
-    else {
-        return Ok(Table::empty(vars.to_vec()));
-    };
-    let out = Outputs::new(spec, vars, resolved, &sh.ids, snap.mask.is_some());
-    let max = sh.config.max_hits;
-    // A limit within maxHits keeps that many of the best hits. Without a limit, or with
-    // one above maxHits, every hit is returned, and more than maxHits is an error.
-    let mut t = match spec.limit.filter(|&n| n <= max) {
-        Some(n) => {
-            // with dedup (a merged default graph) or documents filtered out against the
-            // snapshot, fetch more until enough hits remain
-            let mut fetch = if spec.dedup { n.saturating_mul(2) } else { n }.saturating_add(1);
-            loop {
-                let hits = resolved
-                    .searcher
-                    .search(&query, &TopDocs::with_limit(fetch).order_by_score())
-                    .map_err(text_err)?;
-                ctx.check()?;
-                let complete = hits.len() < fetch;
-                ctx.check_output(hits.len().min(n), vars.len())?;
-                let mut t = Table::new(vars.to_vec());
-                let terms = out.terms(ctx, resolved, &hits)?;
-                let mut st = RowState::default();
-                out.rows(ctx, resolved, &hits, &terms, 0, n, &mut t, &mut st)?;
-                st.finish();
-                if t.len() >= n || complete {
-                    break t;
-                }
-                fetch = fetch.saturating_mul(2);
-            }
-        }
-        None => {
-            let (total, mut hits) = resolved
-                .searcher
-                .search(&query, &AllHits { cap: max })
-                .map_err(text_err)?;
-            ctx.check()?;
-            if total > max as u64 {
-                // more hits than a search may return without a limit
-                return Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Rows,
-                    limit: max as u64,
-                    requested: total,
-                }));
-            }
-            ctx.check_output(hits.len(), vars.len())?;
-            // best first, as Tantivy's top-k orders them
-            sort_hits(&mut hits);
-            let mut t = Table::new(vars.to_vec());
-            let terms = out.terms(ctx, resolved, &hits)?;
-            let mut st = RowState::default();
-            out.rows(ctx, resolved, &hits, &terms, 0, usize::MAX, &mut t, &mut st)?;
-            st.finish();
-            t
-        }
-    };
-    if let (Some(opts), Some(c)) = (&spec.highlight, out.clit) {
-        highlight(
-            ctx,
-            resolved,
-            field,
-            opts,
-            &matchers,
-            &mut t.cols[c],
-            usize::MAX,
-        )?;
-    }
-    Ok(t)
+    Ok(table)
+}
+
+/// A query pins its private index and its credit together. A different snapshot,
+/// even at the same commit, can have different staged changes or a different mask.
+pub(crate) struct QueryOverlay {
+    revision: std::sync::Weak<Snapshot>,
+    searcher: Option<Searcher>,
+    _lease: crate::sparql::query_memory::QueryMemoryLease,
 }
 
 /// What a search needs once its call is checked against the view and its query parsed.
@@ -135,6 +70,7 @@ struct Prepared<'a> {
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
+    scorer_bitsets: usize,
 }
 
 /// Check a call against the snapshot's text view and parse its query, or `None` when
@@ -177,12 +113,20 @@ fn prepare<'a>(
     // a language with an analyzer searches its stemmed text; fuzzy terms expand against
     // the searcher's terms of that field
     let (field, analyzer) = sh.fields.text_for(spec.lang.as_deref());
-    let parsed = match super::lucene::parse(&spec.query, &resolved.searcher, field, analyzer) {
+    let (parsed, parsed_bitsets) = match super::lucene::parse_with_bitsets(
+        &spec.query,
+        &resolved.searcher,
+        field,
+        analyzer,
+        None,
+        None,
+    ) {
         Ok(p) => p,
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
     };
-    let Some(query) = scoped(snap, spec, &sh.fields, parsed.query, subjects) else {
+    let Some((query, scope_bitsets)) = scoped(snap, spec, &sh.fields, parsed.query, subjects)
+    else {
         return Ok(None);
     };
     Ok(Some(Prepared {
@@ -191,6 +135,9 @@ fn prepare<'a>(
         field,
         matchers: parsed.matchers,
         query,
+        scorer_bitsets: parsed_bitsets
+            .checked_add(scope_bitsets)
+            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
     }))
 }
 
@@ -206,11 +153,13 @@ fn adjustment_base(snap: &Snapshot) -> Option<&Snapshot> {
 /// overlay with one query and one set of BM25 statistics.
 struct Adjusted<'a> {
     pinned: bool,
+    dedup: bool,
     sh: &'a Arc<super::imp::Shared>,
     resolved: Resolved,
     field: Field,
     matchers: super::lucene::Matchers,
     query: Box<dyn Query>,
+    scorer_bitsets: usize,
 }
 
 fn prepare_adjusted<'a>(
@@ -245,7 +194,33 @@ fn prepare_adjusted<'a>(
     }
     let mut resolved = view.resolved()?.clone();
     if !pinned {
-        resolved.overlay = super::imp::build_overlay(ctx, base, sh, &resolved.searcher, charge)?;
+        let revision = Arc::downgrade(&ctx.snap);
+        if let Some(cached) = ctx
+            .text_overlay
+            .get()
+            .filter(|o| o.revision.ptr_eq(&revision))
+        {
+            resolved.overlay = cached.searcher.clone();
+        } else if ctx.text_overlay.get().is_none() {
+            let held = ctx.charge(0)?;
+            let mut bytes = 0;
+            let searcher =
+                super::imp::build_overlay(ctx, base, sh, &resolved.searcher, &mut |n| {
+                    held.resize(n)?;
+                    bytes = n;
+                    Ok(())
+                })?;
+            let overlay = Box::new(QueryOverlay {
+                revision,
+                searcher,
+                _lease: held.output_lease(bytes)?,
+            });
+            let cached = ctx.text_overlay.get_or_init(|| overlay);
+            resolved.overlay = cached.searcher.clone();
+        } else {
+            resolved.overlay =
+                super::imp::build_overlay(ctx, base, sh, &resolved.searcher, charge)?;
+        }
     }
     resolved.adjusted = true;
     resolved.uncertain = Arc::new(FxHashSet::default());
@@ -258,7 +233,7 @@ fn prepare_adjusted<'a>(
             message
         })
     };
-    let parsed = super::lucene::parse_adjusted(
+    let parsed = super::lucene::parse_with_bitsets(
         &spec.query,
         &resolved.searcher,
         field,
@@ -269,21 +244,26 @@ fn prepare_adjusted<'a>(
     if let Some(error) = stopped.into_inner() {
         return Err(error);
     }
-    let parsed = match parsed {
+    let (parsed, parsed_bitsets) = match parsed {
         Ok(p) => p,
         Err(_) if lenient => return Ok(None),
         Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
     };
-    let Some(query) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects) else {
+    let Some((query, scope_bitsets)) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects)
+    else {
         return Ok(None);
     };
     Ok(Some(Adjusted {
         pinned,
+        dedup: spec.dedup && spec.limit.is_some_and(|n| n <= sh.config.max_hits),
         sh,
         resolved,
         field,
         matchers: parsed.matchers,
         query,
+        scorer_bitsets: parsed_bitsets
+            .checked_add(scope_bitsets)
+            .ok_or_else(|| text_err("scorer bitset count overflow"))?,
     }))
 }
 
@@ -345,6 +325,7 @@ fn adjusted_hit_bytes(count: usize, bytes: u64) -> Result<u64> {
 
 #[cfg(test)]
 thread_local! {
+    static ADJUSTED_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ADJUSTED_SCORE_GATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ADJUSTED_VISIBILITY_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -354,6 +335,7 @@ struct AdjustedTopK<'a> {
     cap: usize,
     max: usize,
     total: u64,
+    refused: Option<Error>,
     hits: BinaryHeap<RankedHit>,
     charge: &'a mut dyn FnMut(u64) -> Result<()>,
 }
@@ -377,7 +359,7 @@ impl AdjustedTopK<'_> {
                 .total
                 .checked_add(1)
                 .ok_or_else(|| text_err("hit count overflow"))?;
-            if self.total > self.max as u64 {
+            if self.refused.is_some() || self.total > self.max as u64 {
                 return Ok(());
             }
         }
@@ -399,11 +381,79 @@ impl AdjustedTopK<'_> {
             let overlapping = old
                 .checked_add(new)
                 .ok_or_else(|| text_err("hit capacity overflow"))?;
-            (self.charge)(adjusted_hit_bytes(overlapping, HIT_BYTES)?)?;
+            if let Err(error) = (self.charge)(adjusted_hit_bytes(overlapping, HIT_BYTES)?) {
+                if self.top.is_some() {
+                    return Err(error);
+                }
+                // Preserve the exact count and the precedence of row limits.
+                self.hits = BinaryHeap::new();
+                (self.charge)(0)?;
+                self.refused = Some(error);
+                return Ok(());
+            }
             self.hits.reserve_exact(new - old);
             (self.charge)(adjusted_hit_bytes(self.hits.capacity(), HIT_BYTES)?)?;
         }
         self.hits.push(hit);
+        Ok(())
+    }
+}
+
+/// Only currently competitive triples need to be remembered. Once evicted,
+/// their old score can never beat the new threshold. Keep the best address of
+/// each duplicate, even when it appears in another segment.
+#[derive(Default)]
+struct DistinctHits {
+    by_triple: std::collections::BTreeMap<[Id; 3], RankedHit>,
+    order: std::collections::BTreeSet<(RankedHit, [Id; 3])>,
+}
+
+impl DistinctHits {
+    // During deduplication the heap is empty until the final transfer.
+    // Only visible triples contribute to the cutoff, with the same tie order.
+    fn rejects(&self, collector: &AdjustedTopK<'_>, candidate: RankedHit) -> bool {
+        collector.rejects(candidate)
+            || (collector.top.is_some()
+                && self.order.len() == collector.cap
+                && self
+                    .order
+                    .last()
+                    .is_some_and(|(worst, _)| candidate > *worst))
+    }
+
+    fn admit(
+        &mut self,
+        key: [Id; 3],
+        hit: RankedHit,
+        collector: &AdjustedTopK<'_>,
+        charge: &crate::sparql::ctx::Charge<'_>,
+    ) -> Result<()> {
+        if let Some(&old) = self.by_triple.get(&key) {
+            if old <= hit {
+                return Ok(());
+            }
+            self.order.remove(&(old, key));
+        } else if self.order.len() == collector.cap {
+            let Some(&(worst, victim)) = self.order.last() else {
+                return Ok(());
+            };
+            if hit >= worst {
+                return Ok(());
+            }
+            self.order.pop_last();
+            self.by_triple.remove(&victim);
+        } else {
+            // Two B-trees with at least five occupied slots per non-root node.
+            // Include both roots and room for a split before inserting.
+            let slots = self
+                .order
+                .len()
+                .checked_add(12)
+                .ok_or_else(|| text_err("hit count overflow"))?;
+            charge.resize(adjusted_hit_bytes(slots, 256)?)?;
+        }
+        self.order.insert((hit, key));
+        self.by_triple.insert(key, hit);
         Ok(())
     }
 }
@@ -420,11 +470,11 @@ impl Adjusted<'_> {
         charge: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Vec<(Score, DocAddress)>> {
         const CHECK_PAGE: usize = 128;
-        let _page_charge = ctx.charge(CHECK_PAGE as u64 * PAGE_HIT_BYTES)?;
+
         let resolved = &self.resolved;
         let snap = &ctx.snap;
         let stats = CommittedStats(&resolved.searcher);
-        let mut page = Vec::with_capacity(CHECK_PAGE);
+
         let max = self.sh.config.max_hits;
         let cap = top.unwrap_or(max);
         let mut collector = AdjustedTopK {
@@ -432,14 +482,29 @@ impl Adjusted<'_> {
             cap,
             max,
             total: 0,
+            refused: None,
             hits: BinaryHeap::new(),
             charge,
         };
+        let mut distinct = DistinctHits::default();
+        let distinct_charge = ctx.charge(0)?;
+        let check_visibility =
+            resolved.adjusted || snap.mask.is_some() || !resolved.uncertain.is_empty();
+        let page_len = if check_visibility || self.dedup {
+            CHECK_PAGE
+        } else {
+            0
+        };
+        let _page_charge = ctx.charge(adjusted_hit_bytes(page_len, HIT_BYTES)?)?;
+        let mut page = Vec::with_capacity(page_len);
         let flush = |page: &mut Vec<(Score, DocAddress)>,
                      committed: bool,
-                     collector: &mut AdjustedTopK<'_>|
+                     collector: &mut AdjustedTopK<'_>,
+                     distinct: &mut DistinctHits|
          -> Result<()> {
             ctx.check()?;
+            #[cfg(test)]
+            ADJUSTED_DECODED.with(|n| n.set(n.get() + page.len()));
             let terms = hit_terms(
                 ctx,
                 resolved,
@@ -456,7 +521,7 @@ impl Adjusted<'_> {
             for (i, &(score, address)) in page.iter().enumerate() {
                 ctx.check()?;
                 let candidate = RankedHit(score, address);
-                if collector.rejects(candidate) {
+                if distinct.rejects(collector, candidate) {
                     #[cfg(test)]
                     ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
                     continue;
@@ -465,8 +530,8 @@ impl Adjusted<'_> {
                 ADJUSTED_VISIBILITY_CHECKED.with(|n| n.set(n.get() + 1));
                 let quad = [terms.s[i], terms.p[i], terms.o[i], terms.g[i]];
                 if quad.contains(&Id::UNDEF)
-                    || (committed && !self.pinned && !base.contains(&quad)?)
-                    || !snap.contains(&quad)?
+                    || (resolved.adjusted && committed && !self.pinned && !base.contains(&quad)?)
+                    || (check_visibility && !snap.contains(&quad)?)
                     || snap
                         .mask
                         .as_ref()
@@ -474,7 +539,16 @@ impl Adjusted<'_> {
                 {
                     continue;
                 }
-                collector.admit(candidate)?;
+                if self.dedup {
+                    distinct.admit(
+                        [quad[0], quad[1], quad[2]],
+                        candidate,
+                        collector,
+                        &distinct_charge,
+                    )?;
+                } else {
+                    collector.admit(candidate)?;
+                }
             }
             page.clear();
             Ok(())
@@ -484,15 +558,23 @@ impl Adjusted<'_> {
             .chain(resolved.overlay.as_ref().map(|overlay| (overlay, false)))
         {
             ctx.check()?;
-            let weight = self
-                .query
-                .weight(EnableScoring::enabled_from_statistics_provider(
-                    &stats, searcher,
-                ))
-                .map_err(text_err)?;
+            let scoring = if resolved.adjusted {
+                EnableScoring::enabled_from_statistics_provider(&stats, searcher)
+            } else {
+                EnableScoring::enabled_from_searcher(searcher)
+            };
+            let weight = self.query.weight(scoring).map_err(text_err)?;
             for reader in searcher.segment_readers() {
                 ctx.check()?;
+                // Tantivy packs documents in 64-bit buckets, including deleted
+                // slots. Keep the charge until the segment scorer is dropped.
+                let words = u64::from(reader.max_doc()).div_ceil(64);
+                let _scorer_charge = ctx.charge(adjusted_hit_bytes(
+                    self.scorer_bitsets,
+                    words * size_of::<u64>() as u64,
+                )?)?;
                 let mut scorer = weight.scorer(reader, 1.0).map_err(text_err)?;
+                ctx.check()?;
                 let alive = reader.alive_bitset();
                 let mut doc = scorer.doc();
                 let mut visited = 0u64;
@@ -504,20 +586,22 @@ impl Adjusted<'_> {
                     if alive.is_none_or(|set| set.is_alive(doc)) {
                         let score = scorer.score();
                         let address = DocAddress::new(segment, doc);
-                        if collector.rejects(RankedHit(score, address)) {
+                        if !check_visibility && !self.dedup {
+                            collector.admit(RankedHit(score, address))?;
+                        } else if distinct.rejects(&collector, RankedHit(score, address)) {
                             #[cfg(test)]
                             ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
                         } else {
                             page.push((score, address));
                             if page.len() == CHECK_PAGE {
-                                flush(&mut page, committed, &mut collector)?;
+                                flush(&mut page, committed, &mut collector, &mut distinct)?;
                             }
                         }
                     }
                     doc = scorer.advance();
                 }
                 if !page.is_empty() {
-                    flush(&mut page, committed, &mut collector)?;
+                    flush(&mut page, committed, &mut collector, &mut distinct)?;
                 }
                 segment = segment
                     .checked_add(1)
@@ -525,9 +609,20 @@ impl Adjusted<'_> {
             }
         }
         ctx.check()?;
+        if self.dedup {
+            for (i, (hit, _)) in distinct.order.into_iter().enumerate() {
+                if i.is_multiple_of(CHECK_PAGE) {
+                    ctx.check()?;
+                }
+                collector.admit(hit)?;
+            }
+            drop(distinct.by_triple);
+            drop(distinct_charge);
+        }
         let AdjustedTopK {
             max,
             total,
+            refused,
             hits,
             charge,
             ..
@@ -539,122 +634,44 @@ impl Adjusted<'_> {
                 requested: total,
             }));
         }
+        if let Some(error) = refused {
+            ctx.check_output_rows(total as usize)?;
+            return Err(error);
+        }
         // Converting the retained heap to the reader's ordered list holds two buffers.
         let buffers = hits
             .capacity()
             .checked_add(hits.len())
             .ok_or_else(|| text_err("hit capacity overflow"))?;
         charge(adjusted_hit_bytes(buffers, HIT_BYTES)?)?;
-        let hits: Vec<_> = hits
-            .into_sorted_vec()
-            .into_iter()
-            .map(|h| (h.0, h.1))
-            .collect();
+        let mut heap = hits;
+        let mut hits = Vec::with_capacity(heap.len());
+        while let Some(RankedHit(score, address)) = heap.pop() {
+            if hits.len().is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            hits.push((score, address));
+        }
+        drop(heap);
+        hits.reverse();
         charge(adjusted_hit_bytes(hits.capacity(), HIT_BYTES)?)?;
         Ok(hits)
     }
 }
 
-fn search_adjusted(
-    ctx: &Ctx,
-    spec: &TextSpec,
-    vars: &[VarId],
-    subjects: Option<&[Id]>,
-    lenient: bool,
-    base: &Snapshot,
-) -> Result<Table> {
-    let overlay = ctx.charge(0)?;
-    let Some(prepared) = prepare_adjusted(ctx, spec, subjects, lenient, base, &mut |n| {
-        overlay.resize(n)
-    })?
-    else {
-        return Ok(Table::empty(vars.to_vec()));
-    };
-    let out = Outputs::new(
-        spec,
-        vars,
-        &prepared.resolved,
-        &prepared.sh.ids,
-        ctx.snap.mask.is_some(),
-    );
-    let max = prepared.sh.config.max_hits;
-    let limit = spec.limit.filter(|&n| n <= max);
-    let mut fetch = limit;
-    let mut table = loop {
-        let hit_charge = ctx.charge(0)?;
-        let hits = prepared.hits(ctx, base, fetch, &mut |n| hit_charge.resize(n))?;
-        let wanted = limit.unwrap_or(hits.len());
-        ctx.check_output(hits.len().min(wanted), vars.len())?;
-        let decode_count = if spec.dedup {
-            hits.len()
-        } else {
-            hits.len().min(wanted)
-        };
-        let _decode = ctx.charge(adjusted_hit_bytes(decode_count, PAGE_HIT_BYTES + 48)?)?;
-        let hits = &hits[..decode_count];
-        let terms = out.terms(ctx, &prepared.resolved, hits)?;
-        let mut table = Table::new(vars.to_vec());
-        let mut state = RowState::default();
-        out.rows(
-            ctx,
-            &prepared.resolved,
-            hits,
-            &terms,
-            0,
-            wanted,
-            &mut table,
-            &mut state,
-        )?;
-        state.finish();
-        if table.len() >= wanted || fetch.is_none_or(|fetch| hits.len() < fetch) {
-            break table;
-        }
-        fetch = fetch.and_then(|n| n.checked_mul(2));
-        if fetch.is_none() {
-            return Err(text_err("hit capacity overflow"));
-        }
-    };
-    if let (Some(opts), Some(c)) = (&spec.highlight, out.clit) {
-        highlight(
-            ctx,
-            &prepared.resolved,
-            prepared.field,
-            opts,
-            &prepared.matchers,
-            &mut table.cols[c],
-            usize::MAX,
-        )?;
-    }
-    Ok(table)
-}
-
-/// The hits a reader decodes at a time.
-const PAGE: usize = 4096;
-
-/// What decoding a page holds per hit at most at once: its four terms and hash (40
-/// bytes), its position in document order and its document (12, with growth), a
-/// column's ordinal per document and the distinct ordinals collected with growth (32),
-/// the values of those ordinals (16), and the id cache's lookup of the missing ones,
-/// their positions, ordinals, ids and the cached ids (48, with growth). The buffer that
-/// a term's key is decoded into is Tantivy's, outside this count (item 1191).
-const PAGE_HIT_BYTES: u64 = 192;
-
-/// The hits a reader's list first holds, and the least it grows by.
+/// Decode one bounded slice of ranked hits, regardless of the output row width.
+const PAGE: usize = 256;
+const DECODE_SCRATCH: usize = 2 * size_of::<u32>()
+    + size_of::<Option<u64>>()
+    + size_of::<u64>()
+    + 2 * size_of::<Id>()
+    + size_of::<usize>()
+    + size_of::<u64>();
 const GROW: usize = 1024;
-
-/// The bytes a hit list keeps per hit, a score and a document address.
 const HIT_BYTES: u64 = std::mem::size_of::<(Score, DocAddress)>() as u64;
 
-/// A text search without a limit, read a page of hits at a time (item 829).
-///
-/// Its hits are bounded by the index's `maxHits`, as an eager search's are, so it is a
-/// leaf under decision 2 of the X14 plan. The reader collects the scored hits in one
-/// pass, as an eager search does, into a list charged before each growth, and refuses
-/// more than `maxHits` with the error an eager search gives. It then holds the hit
-/// list, best first, and decodes the terms of one page of hits at a time into rows, so
-/// what it holds between pulls does not grow with the width of a row. The triples a merged
-/// default graph has seen are kept across pages, in a set reserved and charged for the
-/// whole hit list at the start.
+/// One global ranking across committed and private segments, with a resumable
+/// page decoder. No segment retains a separate vector of winners.
 pub(crate) struct Reader {
     spec: TextSpec,
     vars: Vec<VarId>,
@@ -672,168 +689,81 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    /// Run the search of a call without a limit and keep its hits, or `None` when nothing
-    /// can match. `charge` sets the bytes the reader holds, before it allocates them.
     pub(crate) fn open(
         ctx: &Ctx,
         spec: &TextSpec,
         vars: &[VarId],
         charge: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Option<Reader>> {
-        debug_assert!(
-            spec.limit.is_none(),
-            "a reader serves a search without a limit"
-        );
-        if let Some(base) = adjustment_base(&ctx.snap) {
-            return Self::open_adjusted(ctx, spec, vars, base, charge);
-        }
-        let Some(Prepared {
-            sh,
-            resolved,
-            field,
-            matchers,
-            query,
-        }) = prepare(ctx, spec, None, false)?
-        else {
-            return Ok(None);
-        };
-        let max = sh.config.max_hits;
-        let searcher = &resolved.searcher;
-        // One scored pass over the segments in order, as `Searcher::search` runs it on
-        // the index's single-thread executor: the same weight, scoring from the
-        // searcher's statistics, and only the documents that are alive. The list grows
-        // under a charge taken before each growth, for the old list and the new one
-        // while the hits move. Past `maxHits`, or once a charge is refused, the pass
-        // drops the list and its charge and only counts, so the errors come in eager's
-        // order. Cancellation is checked between segments, as an eager search checks it
-        // after its whole search.
-        let weight = query
-            .weight(EnableScoring::enabled_from_searcher(searcher))
-            .map_err(text_err)?;
-        let mut hits: Vec<(Score, DocAddress)> = Vec::new();
-        let mut total = 0u64;
-        let mut refused = None;
-        for (seg, reader) in searcher.segment_readers().iter().enumerate() {
-            let seg = seg as SegmentOrdinal;
-            let alive = reader.alive_bitset();
-            weight
-                .for_each(reader, &mut |doc, score| {
-                    if alive.is_some_and(|a| !a.is_alive(doc)) {
-                        return;
-                    }
-                    total += 1;
-                    if refused.is_some() || total > max as u64 {
-                        if hits.capacity() > 0 {
-                            // the list is dropped and its charge with it; a smaller
-                            // charge is never refused
-                            hits = Vec::new();
-                            let _ = charge(0);
-                        }
-                        return;
-                    }
-                    if hits.len() == hits.capacity() {
-                        // the list holds fewer than `maxHits` hits, so it can grow
-                        let old = hits.capacity();
-                        let new = old.saturating_mul(2).max(GROW).min(max);
-                        let grown = charge((old + new) as u64 * HIT_BYTES).map(|()| {
-                            hits.reserve_exact(new - old);
-                        });
-                        if let Err(e) =
-                            grown.and_then(|()| charge(hits.capacity() as u64 * HIT_BYTES))
-                        {
-                            refused = Some(e);
-                            hits = Vec::new();
-                            let _ = charge(0);
-                            return;
-                        }
-                    }
-                    hits.push((score, DocAddress::new(seg, doc)));
-                })
-                .map_err(text_err)?;
-            ctx.check()?;
-        }
-        if total > max as u64 {
-            return Err(Error::BudgetExceeded(crate::Budget {
-                kind: crate::BudgetKind::Rows,
-                limit: max as u64,
-                requested: total,
-            }));
-        }
-        // the row limits an eager search checks; the reader holds no table of the rows
-        ctx.check_output_rows(total as usize)?;
-        if let Some(e) = refused {
-            return Err(e);
-        }
-        let page = (total as usize).min(PAGE) as u64 * PAGE_HIT_BYTES;
-        let seen = if spec.dedup {
-            map_bytes(total as usize, std::mem::size_of::<(Id, Id, Id)>())
-        } else {
-            0
-        };
-        charge(
-            (hits.capacity() as u64 * HIT_BYTES)
-                .saturating_add(page)
-                .saturating_add(seen),
-        )?;
-        sort_hits(&mut hits);
-        let mut st = RowState::default();
-        if spec.dedup {
-            st.seen.reserve(hits.len());
-        }
-        Ok(Some(Reader {
-            spec: spec.clone(),
-            vars: vars.to_vec(),
-            resolved: resolved.clone(),
-            sh: sh.clone(),
-            field,
-            matchers,
-            hits,
-            page: None,
-            at: 0,
-            st,
-        }))
+        Self::open_in(ctx, spec, vars, None, false, charge)
     }
 
-    fn open_adjusted(
+    fn open_in(
         ctx: &Ctx,
         spec: &TextSpec,
         vars: &[VarId],
-        base: &Snapshot,
+        subjects: Option<&[Id]>,
+        lenient: bool,
         charge: &mut dyn FnMut(u64) -> Result<()>,
-    ) -> Result<Option<Reader>> {
+    ) -> Result<Option<Self>> {
         let mut overlay_bytes = 0;
-        let Some(prepared) = prepare_adjusted(ctx, spec, None, false, base, &mut |n| {
-            charge(n)?;
-            overlay_bytes = n;
-            Ok(())
-        })?
-        else {
-            return Ok(None);
+        let base = adjustment_base(&ctx.snap);
+        let prepared = if let Some(base) = base {
+            let Some(prepared) = prepare_adjusted(ctx, spec, subjects, lenient, base, &mut |n| {
+                charge(n)?;
+                overlay_bytes = n;
+                Ok(())
+            })?
+            else {
+                return Ok(None);
+            };
+            prepared
+        } else {
+            let Some(p) = prepare(ctx, spec, subjects, lenient)? else {
+                return Ok(None);
+            };
+            Adjusted {
+                pinned: false,
+                dedup: spec.dedup && spec.limit.is_some_and(|n| n <= p.sh.config.max_hits),
+                sh: p.sh,
+                resolved: p.resolved.clone(),
+                field: p.field,
+                matchers: p.matchers,
+                query: p.query,
+                scorer_bitsets: p.scorer_bitsets,
+            }
         };
-        let mut adjust_charge = |n: u64| {
+        let limit = spec.limit.filter(|&n| n <= prepared.sh.config.max_hits);
+        let hits = prepared.hits(ctx, base.unwrap_or(&ctx.snap), limit, &mut |n| {
             charge(
                 overlay_bytes
                     .checked_add(n)
-                    .ok_or_else(|| text_err("text memory size overflow"))?,
+                    .ok_or_else(|| text_err("hit size overflow"))?,
             )
-        };
-        let hits = prepared.hits(ctx, base, None, &mut adjust_charge)?;
+        })?;
         ctx.check_output_rows(hits.len())?;
-        let hit_bytes = adjusted_hit_bytes(hits.capacity(), HIT_BYTES)?;
-        let page = adjusted_hit_bytes(hits.len().min(PAGE), PAGE_HIT_BYTES)?;
-        let seen = if spec.dedup {
-            adjusted_hit_bytes(hits.len(), 64)?
-        } else {
-            0
-        };
-        let bytes = hit_bytes
-            .checked_add(page)
-            .and_then(|n| n.checked_add(seen))
-            .ok_or_else(|| text_err("text memory size overflow"))?;
-        adjust_charge(bytes)?;
+        // Unlimited searches count visible documents against maxHits before
+        // collapsing graph copies. A top-k search already collapsed them.
         let mut st = RowState::default();
-        if spec.dedup {
-            st.seen.reserve(hits.len());
+        if spec.dedup && !prepared.dedup && !hits.is_empty() {
+            let buckets = hits
+                .len()
+                .checked_mul(8)
+                .and_then(|n| (n / 7).max(4).checked_next_power_of_two())
+                .ok_or_else(|| text_err("triple set size overflow"))?;
+            let seen = adjusted_hit_bytes(buckets, size_of::<[Id; 3]>() as u64 + 1)?;
+            let retained = adjusted_hit_bytes(hits.capacity(), HIT_BYTES)?;
+            charge(
+                overlay_bytes
+                    .checked_add(retained)
+                    .and_then(|n| n.checked_add(seen))
+                    .and_then(|n| n.checked_add(16))
+                    .ok_or_else(|| text_err("text memory size overflow"))?,
+            )?;
+            st.seen = Some(FxHashSet::with_capacity_and_hasher(
+                hits.len(),
+                Default::default(),
+            ));
         }
         Ok(Some(Self {
             spec: spec.clone(),
@@ -847,6 +777,11 @@ impl Reader {
             at: 0,
             st,
         }))
+    }
+
+    /// Maximum transient room for the next page, including the hash column.
+    pub(crate) fn decode_bytes(&self) -> usize {
+        self.remaining().min(PAGE) * (4 * size_of::<Id>() + size_of::<u64>() + DECODE_SCRATCH)
     }
 
     /// The hits not read yet, which bound the rows still to come.
@@ -919,27 +854,6 @@ impl Drop for Reader {
         // the hits skipped before a consumer stopped early
         self.st.finish();
     }
-}
-
-/// The bytes of a hash table of `n` entries of `entry` bytes reserved at once, as
-/// `hashbrown` allocates it.
-fn map_bytes(n: usize, entry: usize) -> u64 {
-    if n == 0 {
-        return 0;
-    }
-    let buckets = if n < 4 {
-        4
-    } else if n < 8 {
-        8
-    } else {
-        (n.saturating_mul(8) / 7).next_power_of_two()
-    };
-    (buckets * (entry + 1) + 16) as u64
-}
-
-/// Order hits best first, as Tantivy's top-k orders them.
-fn sort_hits(hits: &mut [(Score, DocAddress)]) {
-    hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 }
 
 /// Jena's highlight: each literal of `col` becomes its highlighted fragments. A literal
@@ -1016,7 +930,7 @@ fn scoped(
     f: &super::imp::Fields,
     text: Box<dyn Query>,
     subjects: Option<&[Id]>,
-) -> Option<Box<dyn Query>> {
+) -> Option<(Box<dyn Query>, usize)> {
     let mut filters: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let str_terms = |field: Field, vals: &mut dyn Iterator<Item = String>| -> Box<dyn Query> {
         Box::new(TermSetQuery::new(
@@ -1087,8 +1001,14 @@ fn scoped(
         }
     }
     if filters.is_empty() {
-        return Some(text);
+        return Some((text, 0));
     }
+    // Each term set above targets one field. Its automaton scorer builds
+    // one bitset, even if another clause matches no documents.
+    let bitsets = filters
+        .iter()
+        .filter(|(_, q)| q.is::<TermSetQuery>())
+        .count();
     let mut must = vec![(Occur::Must, text)];
     let has_positive = filters.iter().any(|(o, _)| *o == Occur::Must);
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
@@ -1108,74 +1028,11 @@ fn scoped(
             )),
         ));
     }
-    Some(Box::new(BooleanQuery::new(must)))
-}
-
-/// Collects every hit with its score, keeping at most `cap` + 1 of them (more is an
-/// error, so only the count matters then). Unlike a top-k collector it keeps no heap:
-/// each hit is one push.
-struct AllHits {
-    cap: usize,
-}
-
-struct SegmentHits {
-    seg: SegmentOrdinal,
-    keep: usize,
-    total: u64,
-    hits: Vec<(Score, DocAddress)>,
-}
-
-impl Collector for AllHits {
-    /// the hits counted, and those kept
-    type Fruit = (u64, Vec<(Score, DocAddress)>);
-    type Child = SegmentHits;
-
-    fn for_segment(&self, seg: SegmentOrdinal, _: &SegmentReader) -> tantivy::Result<SegmentHits> {
-        Ok(SegmentHits {
-            seg,
-            keep: self.cap.saturating_add(1),
-            total: 0,
-            hits: Vec::new(),
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        true
-    }
-
-    fn merge_fruits(
-        &self,
-        fruits: Vec<(SegmentOrdinal, u64, Vec<(Score, DocAddress)>)>,
-    ) -> tantivy::Result<Self::Fruit> {
-        let total = fruits.iter().map(|(_, n, _)| n).sum();
-        let mut hits = Vec::with_capacity(fruits.iter().map(|(_, _, h)| h.len()).sum());
-        for (_, _, h) in fruits {
-            if total <= self.cap as u64 {
-                hits.extend(h);
-            }
-        }
-        Ok((total, hits))
-    }
-}
-
-impl SegmentCollector for SegmentHits {
-    type Fruit = (SegmentOrdinal, u64, Vec<(Score, DocAddress)>);
-
-    fn collect(&mut self, doc: DocId, score: Score) {
-        self.total += 1;
-        if self.hits.len() < self.keep {
-            self.hits.push((score, DocAddress::new(self.seg, doc)));
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        (self.seg, self.total, self.hits)
-    }
+    Some((Box::new(BooleanQuery::new(must)), bitsets))
 }
 
 /// Where a call's outputs go, and which of a hit's terms they need.
 struct Outputs<'a> {
-    spec: &'a TextSpec,
     vars: &'a [VarId],
     /// output columns of the subject, score, literal, graph slot, `GRAPH ?g` and property
     cs: Option<usize>,
@@ -1209,6 +1066,7 @@ struct HitTerms {
     g: Vec<Id>,
     /// see [`super::imp::doc_hash`] (only with `Need::hash`)
     hash: Vec<u64>,
+    _lease: Option<crate::sparql::query_memory::QueryMemoryLease>,
 }
 
 impl HitTerms {
@@ -1250,7 +1108,6 @@ impl<'a> Outputs<'a> {
             hash,
         };
         Outputs {
-            spec,
             vars,
             cs,
             cscore,
@@ -1292,12 +1149,12 @@ impl<'a> Outputs<'a> {
         let snap = &ctx.snap;
         let need = self.need;
         // a score interns to the same id at every call
-        let mut scores: FxHashMap<u32, Id> = Default::default();
+        let mut last_score = None;
         let mut row = vec![Id::UNDEF; self.vars.len()];
         let mut added = 0;
         let mut i = from;
         while i < hits.len() {
-            if (i - from) % 4096 == 4095 {
+            if (i - from).is_multiple_of(128) {
                 ctx.check()?;
             }
             if added >= want {
@@ -1328,7 +1185,7 @@ impl<'a> Outputs<'a> {
             {
                 continue;
             }
-            if self.spec.dedup && !st.dedup(s, p, o) {
+            if st.seen.as_mut().is_some_and(|seen| !seen.insert([s, p, o])) {
                 continue;
             }
             row.fill(Id::UNDEF);
@@ -1336,9 +1193,16 @@ impl<'a> Outputs<'a> {
                 row[c] = s;
             }
             if let Some(c) = self.cscore {
-                row[c] = *scores.entry(score.to_bits()).or_insert_with(|| {
-                    ctx.intern_value(&crate::sparql::value::Value::Float(score.into()))
-                });
+                let bits = score.to_bits();
+                row[c] = match last_score {
+                    Some((previous, id)) if previous == bits => id,
+                    _ => {
+                        let id =
+                            ctx.intern_value(&crate::sparql::value::Value::Float(score.into()));
+                        last_score = Some((bits, id));
+                        id
+                    }
+                };
             }
             if let Some(c) = self.clit {
                 row[c] = o;
@@ -1376,7 +1240,7 @@ impl<'a> Outputs<'a> {
 /// and the rows emitted so far.
 #[derive(Default)]
 struct RowState {
-    seen: FxHashSet<(Id, Id, Id)>,
+    seen: Option<FxHashSet<[Id; 3]>>,
     default_graph: Option<Id>,
     stale_hits: usize,
     /// the rank of the rows with the last score: tied rows share the first one's
@@ -1385,11 +1249,6 @@ struct RowState {
 }
 
 impl RowState {
-    /// Whether the triple is new.
-    fn dedup(&mut self, s: Id, p: Id, o: Id) -> bool {
-        self.seen.insert((s, p, o))
-    }
-
     /// Report the hits skipped because their terms are not in the snapshot.
     fn finish(&mut self) {
         let stale_hits = std::mem::take(&mut self.stale_hits);
@@ -1424,7 +1283,12 @@ fn hit_terms(
 ) -> Result<HitTerms> {
     let snap = &ctx.snap;
     let n = hits.len();
+    let term_bytes = adjusted_hit_bytes(
+        n,
+        (4 * size_of::<Id>() + usize::from(need.hash) * size_of::<u64>()) as u64,
+    )?;
     let mut out = HitTerms {
+        _lease: Some(ctx.memory_lease(term_bytes)?),
         s: vec![Id::UNDEF; n],
         p: vec![Id::UNDEF; n],
         o: vec![Id::UNDEF; n],
@@ -1434,10 +1298,14 @@ fn hit_terms(
     if !(need.s || need.p || need.o || need.g) {
         return Ok(out);
     }
+    // Keep scratch credit only during decoding. Each column is decoded in turn.
+    // The ordinal cache miss path simultaneously holds the result, missing positions,
+    // requested ordinals and their decoded ids.
+    let _scratch = ctx.charge(adjusted_hit_bytes(n, DECODE_SCRATCH as u64)?)?;
     // hit positions in (segment, doc) order
     let mut order: Vec<u32> = (0..n as u32).collect();
     order.sort_unstable_by_key(|&i| hits[i as usize].1);
-    let mut docs = Vec::new();
+    let mut docs = Vec::with_capacity(n);
     let mut start = 0;
     while start < n {
         ctx.check()?;
@@ -1551,7 +1419,8 @@ impl Ords {
     fn of(col: &BytesColumn, docs: &[DocId]) -> Ords {
         let mut of_doc = vec![None; docs.len()];
         col.ords().first_vals(docs, &mut of_doc);
-        let mut distinct: Vec<u64> = of_doc.iter().flatten().copied().collect();
+        let mut distinct = Vec::with_capacity(docs.len());
+        distinct.extend(of_doc.iter().flatten().copied());
         distinct.sort_unstable();
         distinct.dedup();
         Ords { distinct, of_doc }
@@ -1608,24 +1477,75 @@ impl Column {
     }
 }
 
-/// Entries the id cache holds at most (about 40 bytes each); it starts over beyond.
-const ID_CACHE_MAX: usize = 1 << 21;
+/// A page belongs to exactly one segment, column and aligned ordinal interval.
+/// Direct mapping evicts just one page on collision. The byte limit covers both
+/// the slot directory and every allocated page, including partially filled ones.
+type ColumnKey = (tantivy::index::SegmentId, Column);
+const ORDINALS: usize = 256;
+const ID_CACHE_BYTES: usize = 16 << 20;
+type PageSlot = Option<Box<OrdinalPage>>;
+struct OrdinalPage {
+    key: ColumnKey,
+    base: u64,
+    ids: [Id; ORDINALS],
+}
 
-/// The ids of subject and object terms found before, by segment and term ordinal, so
-/// that a term is looked up in the vocabulary once rather than at every search that hits
-/// it. Ids hold within one store generation (compaction renumbers them), and a
-/// generation's ids never change: a term is cached only once it is found, and a search
-/// sees a cached id only for a document whose terms its snapshot has, or that it checks
-/// against the snapshot.
 #[derive(Default)]
 pub(crate) struct IdCache(parking_lot::Mutex<IdCacheState>);
 
 #[derive(Default)]
 struct IdCacheState {
-    /// the generation (`Generation::uid`) of the ids
     generation: u64,
-    len: usize,
-    map: FxHashMap<(tantivy::index::SegmentId, Column), FxHashMap<u64, Id>>,
+    slots: Box<[PageSlot]>,
+}
+
+impl IdCacheState {
+    fn new(generation: u64, budget: usize) -> Self {
+        let count = budget / (size_of::<PageSlot>() + size_of::<OrdinalPage>());
+        Self {
+            generation,
+            slots: std::iter::repeat_with(|| None).take(count).collect(),
+        }
+    }
+
+    fn location(&self, key: ColumnKey, ord: u64) -> Option<(usize, u64, usize)> {
+        use std::hash::BuildHasher;
+        if self.slots.is_empty() {
+            return None;
+        }
+        let base = ord / ORDINALS as u64;
+        let hash = rustc_hash::FxBuildHasher.hash_one((key, base));
+        Some((
+            hash as usize % self.slots.len(),
+            base,
+            ord as usize % ORDINALS,
+        ))
+    }
+
+    fn get(&self, key: ColumnKey, ord: u64) -> Option<Id> {
+        let (slot, base, i) = self.location(key, ord)?;
+        let page = self.slots[slot].as_ref()?;
+        (page.key == key && page.base == base && page.ids[i] != Id::UNDEF).then_some(page.ids[i])
+    }
+
+    fn put(&mut self, key: ColumnKey, ord: u64, id: Id) {
+        let Some((slot, base, i)) = self.location(key, ord) else {
+            return;
+        };
+        let page = self.slots[slot].get_or_insert_with(|| {
+            Box::new(OrdinalPage {
+                key,
+                base,
+                ids: [Id::UNDEF; ORDINALS],
+            })
+        });
+        if page.key != key || page.base != base {
+            page.key = key;
+            page.base = base;
+            page.ids.fill(Id::UNDEF);
+        }
+        page.ids[i] = id;
+    }
 }
 
 impl IdCache {
@@ -1640,25 +1560,17 @@ impl IdCache {
         lookup: impl FnOnce(&[u64]) -> Result<Vec<Id>>,
     ) -> Result<Vec<Id>> {
         let mut out = vec![Id::UNDEF; ords.len()];
-        let mut missing = Vec::new();
+        let mut missing = Vec::with_capacity(ords.len());
         {
             let mut st = self.0.lock();
-            if st.generation != generation {
-                *st = IdCacheState {
-                    generation,
-                    ..Default::default()
-                };
+            if st.generation != generation || st.slots.is_empty() {
+                *st = IdCacheState::new(generation, ID_CACHE_BYTES);
             }
-            match st.map.get(&key) {
-                Some(m) => {
-                    for (i, o) in ords.iter().enumerate() {
-                        match m.get(o) {
-                            Some(&id) => out[i] = id,
-                            None => missing.push(i),
-                        }
-                    }
+            for (i, &o) in ords.iter().enumerate() {
+                match st.get(key, o) {
+                    Some(id) => out[i] = id,
+                    None => missing.push(i),
                 }
-                None => missing.extend(0..ords.len()),
             }
         }
         if missing.is_empty() {
@@ -1667,19 +1579,12 @@ impl IdCache {
         let want: Vec<u64> = missing.iter().map(|&i| ords[i]).collect();
         let found = lookup(&want)?;
         let mut st = self.0.lock();
-        if st.generation == generation && want.len() <= ID_CACHE_MAX {
-            if st.len + want.len() > ID_CACHE_MAX {
-                st.map.clear();
-                st.len = 0;
-            }
-            let mut added = 0;
-            let m = st.map.entry(key).or_default();
-            for (o, &id) in want.iter().zip(&found) {
-                if id != Id::UNDEF && m.insert(*o, id).is_none() {
-                    added += 1;
+        if st.generation == generation {
+            for (&o, &id) in want.iter().zip(&found) {
+                if id != Id::UNDEF {
+                    st.put(key, o, id);
                 }
             }
-            st.len += added;
         }
         drop(st);
         for (i, id) in missing.into_iter().zip(found) {
@@ -1857,6 +1762,206 @@ mod tests {
     }
 
     #[test]
+    fn scorer_admits_parsed_and_scoped_segment_bitsets_even_without_hits() {
+        use crate::io::{RdfFormat, Source};
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..1025)
+            .map(|i| format!("<urn:s{i}> <urn:label> \"fox\" .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.enable_text(TextConfig::default()).unwrap();
+        let snap = store.snapshot();
+        let ids = [snap.lookup_iri("urn:s0").unwrap()];
+        let ctx = Ctx::new(snap.clone());
+        let max_doc = prepare(&ctx, &text_spec("absent", Some(1)), None, false)
+            .unwrap()
+            .unwrap()
+            .resolved
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|r| r.max_doc())
+            .max()
+            .unwrap();
+        let one = u64::from(max_doc).div_ceil(64) * 8;
+        eprintln!("max_doc={max_doc} bytes_per_scorer_bitset={one}");
+        for (query, scoped, bitsets) in [
+            ("absent*", false, 1),
+            ("ab?ent", false, 1),
+            ("/absent.*/", false, 1),
+            ("[x TO z]", false, 1),
+            ("[x TO *]", false, 1),
+            (r#""absent"*"#, false, 1),
+            ("(absent* OR /missing.*/)^2 -[x TO z]", false, 3),
+            ("absent", true, 2),
+            ("absent* OR [x TO z]", true, 4),
+            ("absent", false, 0),
+            ("absent AND [* TO *]", false, 0),
+            (r#""absent word"*"#, false, 0),
+        ] {
+            let mut spec = text_spec(query, Some(1));
+            let subjects = scoped.then_some(ids.as_slice());
+            if scoped {
+                spec.predicates.push("urn:label".into());
+            }
+            let bytes = one * bitsets;
+            if bytes > 0 {
+                let mut ctx = Ctx::new(snap.clone());
+                ctx.mem_limit = bytes - 1;
+                let result = search_in(&ctx, &spec, &[0], subjects, false);
+                let Err(Error::BudgetExceeded(b)) = result else {
+                    panic!("{query} must reserve {bytes} bytes before visiting any hits");
+                };
+                assert_eq!(b.kind, crate::BudgetKind::Memory);
+                assert_eq!(b.requested, bytes, "{query}");
+                assert_eq!(ctx.live_bytes(), 0);
+            }
+            let mut ctx = Ctx::new(snap.clone());
+            ctx.mem_limit = bytes.max(1);
+            assert!(
+                search_in(&ctx, &spec, &[0], subjects, false)
+                    .unwrap()
+                    .is_empty(),
+                "{query}"
+            );
+            assert_eq!(ctx.live_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn ordinal_eviction_is_page_local_and_byte_bounded() {
+        let segment =
+            tantivy::index::SegmentId::from_uuid_string("a5c4dfcbdfe645089129e308e26d5523")
+                .unwrap();
+        let key = (segment, Column::S);
+        let bytes = size_of::<PageSlot>() + size_of::<OrdinalPage>();
+        let mut tiny = IdCacheState::new(1, bytes - 1);
+        tiny.put(key, 1, Id(10));
+        assert_eq!(tiny.get(key, 1), None);
+        let mut cache = IdCacheState::new(1, bytes);
+        cache.put(key, 1, Id(10));
+        cache.put(key, 2, Id(20));
+        assert_eq!(cache.get(key, 1), Some(Id(10)));
+        for page in 1..10000 {
+            let ord = page * ORDINALS as u64 + 2;
+            cache.put(key, ord, Id(page));
+            assert_eq!(cache.get(key, ord), Some(Id(page)));
+            assert_eq!(cache.get(key, ord - ORDINALS as u64), None);
+            assert_eq!(cache.get(key, 1), None);
+            assert_eq!(cache.get((segment, Column::O), ord), None);
+        }
+        assert_eq!(cache.slots.len(), 1);
+        eprintln!("ordinal cache bytes={bytes} page replacements=9999");
+        let shared = IdCache::default();
+        for generation in [1, 2, 1] {
+            let ids = shared
+                .ids(generation, key, &[1, 2], |_| {
+                    Ok(vec![Id(generation), Id::UNDEF])
+                })
+                .unwrap();
+            assert_eq!(ids, [Id(generation), Id::UNDEF]);
+            shared
+                .ids(generation, key, &[1, 2], |ords| {
+                    assert_eq!(ords, [2]);
+                    Ok(vec![Id(42)])
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn segment_ranking_bounds_overflow_and_checks_masks_and_duplicates_before_topk() {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .enable_text(TextConfig {
+                max_hits: 8,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut hidden = Vec::new();
+        for batch in 0..4 {
+            let mut tx = store.write();
+            for i in 0..128 {
+                let (subject, text) = if i == 0 {
+                    (format!("urn:hidden:{batch}"), "quokka quokka quokka quokka")
+                } else if i < 127 {
+                    ("urn:duplicate".into(), "quokka quokka")
+                } else {
+                    (format!("urn:other:{batch}"), "quokka and other words")
+                };
+                let q = oxrdf::Quad::new(
+                    oxrdf::NamedNode::new_unchecked(subject),
+                    oxrdf::NamedNode::new_unchecked("urn:label"),
+                    oxrdf::Literal::from(text),
+                    oxrdf::NamedNode::new_unchecked(format!("urn:g:{batch}:{i}")),
+                );
+                let quad = tx.encode_quad(&q, &mut Default::default()).unwrap();
+                if i == 0 {
+                    hidden.push(quad.map(|v| v.0));
+                }
+                assert!(tx.insert(quad).unwrap());
+            }
+            tx.commit().unwrap();
+            // Resolve each revision independently to preserve segment boundaries.
+            let ctx = Ctx::new(store.snapshot());
+            search(&ctx, &text_spec("quokka", Some(1)), &[0, 1, 2, 3]).unwrap();
+        }
+        let mut snap = (*store.snapshot()).clone();
+        snap.mask = Some(make_mask(42, hidden));
+        let ctx = Ctx::new(Arc::new(snap));
+        let mut peak = 0;
+        let mut track = |bytes| {
+            peak = peak.max(bytes);
+            Ok(())
+        };
+        let spec = text_spec("quokka", Some(9));
+        let segments = prepare(&ctx, &spec, None, false)
+            .unwrap()
+            .unwrap()
+            .resolved
+            .searcher
+            .segment_readers()
+            .len();
+        let result = Reader::open(&ctx, &spec, &[0, 1, 2, 3], &mut track);
+        assert!(
+            matches!(result,Err(Error::BudgetExceeded(b)) if b.limit == 8 && b.requested == 508)
+        );
+        assert!(peak <= 8 * HIT_BYTES);
+        eprintln!("segments={segments} raw=512 visible=508 cap=8 peak_hit_bytes={peak}");
+        let mut spec = spec;
+        spec.dedup = true;
+        spec.limit = Some(8);
+        let all = search(&ctx, &spec, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all.get(0, 0), ctx.snap.lookup_iri("urn:duplicate").unwrap());
+        spec.limit = Some(3);
+        let mut reader = Reader::open(&ctx, &spec, &[0, 1, 2, 3], &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let mut streamed = Table::new(vec![0, 1, 2, 3]);
+        for n in 1..=3 {
+            assert_eq!(reader.next(&ctx, n, &mut streamed).unwrap(), n == 3);
+            assert_eq!(streamed.row(n - 1), all.row(n - 1));
+        }
+        assert_eq!(streamed.get(1, 3), streamed.get(2, 3));
+        spec.limit = Some(1);
+        ADJUSTED_DECODED.with(|n| n.set(0));
+        ADJUSTED_SCORE_GATED.with(|n| n.set(0));
+        let best = search(&ctx, &spec, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(best.row(0), all.row(0));
+        assert!(ADJUSTED_SCORE_GATED.with(|n| n.get()) > 128);
+        let decoded = ADJUSTED_DECODED.with(|n| n.get());
+        eprintln!("deduplicated top-1 decoded {decoded} of 512 hits");
+        assert!(decoded < 256);
+    }
+
+    #[test]
     fn adjusted_topk_rejects_preserves_ties_and_unlimited_counting() {
         let mut charge = |_: u64| Ok(());
         let mut topk = AdjustedTopK {
@@ -1864,6 +1969,7 @@ mod tests {
             cap: 2,
             max: 10,
             total: 0,
+            refused: None,
             hits: BinaryHeap::new(),
             charge: &mut charge,
         };
@@ -1892,6 +1998,7 @@ mod tests {
             cap: 1,
             max: 1,
             total: 0,
+            refused: None,
             hits: BinaryHeap::new(),
             charge: &mut unlim_charge,
         };
@@ -2002,6 +2109,46 @@ mod tests {
         let prepared = prepare_adjusted(&ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
             .unwrap()
             .unwrap();
+        let mut wildcard = text_spec("quok*", Some(5));
+        wildcard.predicates.push("urn:label".into());
+        let scoped = prepare_adjusted(&ctx, &wildcard, None, false, &base_snap, &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.scorer_bitsets, 2);
+        assert_eq!(
+            scoped
+                .hits(&ctx, &base_snap, Some(5), &mut |_| Ok(()))
+                .unwrap(),
+            scoped.hits_exhaustive(&ctx, &base_snap, Some(5)).unwrap(),
+        );
+        let reused = prepare_adjusted(&ctx, &spec, None, false, &base_snap, &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prepared
+                .resolved
+                .overlay
+                .as_ref()
+                .unwrap()
+                .segment_reader(0)
+                .segment_id(),
+            reused
+                .resolved
+                .overlay
+                .as_ref()
+                .unwrap()
+                .segment_reader(0)
+                .segment_id()
+        );
+        let expected = search(&ctx, &spec, &[0, 1, 2, 3]).unwrap();
+        let mut reader = Reader::open(&ctx, &spec, &[0, 1, 2, 3], &mut |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let mut streamed = Table::new(vec![0, 1, 2, 3]);
+        for n in 1..=5 {
+            reader.next(&ctx, n, &mut streamed).unwrap();
+        }
+        assert_eq!(expected.cols, streamed.cols);
         for k in [0usize, 1, 2, 5, 12, 50, 200] {
             ADJUSTED_SCORE_GATED.with(|n| n.set(0));
             ADJUSTED_VISIBILITY_CHECKED.with(|n| n.set(0));

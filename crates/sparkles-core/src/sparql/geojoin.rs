@@ -465,18 +465,171 @@ mod on {
         }))
     }
 
+    /// Stratify the sample by predicate before applying the subject and graph
+    /// restrictions. Base rows follow configuration order. Recent rows can mix
+    /// predicates, so take a bounded sample of their physical positions directly.
+    const LAYER_SAMPLE: usize = 128;
+
+    fn layer_boxes(ctx: &Ctx, node: &Node, var: VarId) -> Result<Vec<[f64; 4]>> {
+        let mut boxes = Vec::with_capacity(LAYER_SAMPLE);
+        let Kind::Scan(scan) = &node.kind else {
+            return Ok(boxes);
+        };
+        let Some(shape) = ScanShape::of(scan).filter(|s| s.obj == var) else {
+            return Ok(boxes);
+        };
+        let Some(view) = ctx.snap.geo.as_deref() else {
+            return Ok(boxes);
+        };
+        let Some(base) = view.usable() else {
+            return Ok(boxes);
+        };
+        let Some(slot) = view.predicate_slot(shape.pred).map(usize::from) else {
+            return Ok(boxes);
+        };
+        let graph = shape.graph_filter(scan);
+        if !scope_covers(&view.config, &graph, ctx)? {
+            return Ok(boxes);
+        }
+        let filter =
+            crate::geo::search::Filter::new(&ctx.snap, std::slice::from_ref(&shape.pred), &graph);
+        let Some(prefix) = base.slot_rows.get(..slot) else {
+            return Ok(boxes);
+        };
+        let Some(start) = prefix
+            .iter()
+            .try_fold(0usize, |s, &n| s.checked_add(n as usize))
+        else {
+            return Ok(boxes);
+        };
+        let n = base.slot_rows.get(slot).copied().unwrap_or(0) as usize;
+        let recent = &view.overlay.rows;
+        let Some(total) = n
+            .checked_add(recent.len())
+            .and_then(|v| v.checked_add(view.tail.len()))
+        else {
+            return Ok(boxes);
+        };
+        let draws = total.min(SAMPLE);
+        let mut seen = 0usize;
+        for i in 0..draws {
+            if i.is_multiple_of(128) {
+                ctx.check()?;
+            }
+            let pos = ((i as u128 * total as u128) / draws as u128) as usize;
+            let (row, entry) = if pos < n {
+                let Some(r) = start.checked_add(pos).and_then(|at| base.rows.get(at)) else {
+                    continue;
+                };
+                if !filter.base_valid(r) {
+                    continue;
+                }
+                let Some(e) = base.column.base_entry(r.o) else {
+                    continue;
+                };
+                (r, e)
+            } else {
+                let j = pos - n;
+                let Some(t) = recent.get(j).or_else(|| view.tail.get(j - recent.len())) else {
+                    continue;
+                };
+                if !filter.delta_valid(&t.row) {
+                    continue;
+                }
+                (&t.row, &t.entry)
+            };
+            if matches!(shape.subj, Some(plan::PathEnd::Const(s)) if s.0 != row.s) {
+                continue;
+            }
+            // Deterministic reservoir sampling avoids bias toward a cluster
+            // sorted early by subject id.
+            seen += 1;
+            if seen <= LAYER_SAMPLE {
+                boxes.push(entry.bbox84());
+            } else {
+                use std::hash::BuildHasher;
+                let j = rustc_hash::FxBuildHasher.hash_one((row.s, row.o, i)) as usize % seen;
+                if j < LAYER_SAMPLE {
+                    boxes[j] = entry.bbox84();
+                }
+            }
+        }
+        Ok(boxes)
+    }
+
+    fn overlap_share(
+        ctx: &Ctx,
+        test: &JoinTest,
+        left: &[[f64; 4]],
+        right: &[[f64; 4]],
+    ) -> Result<Option<f64>> {
+        if left.is_empty() || right.is_empty() {
+            return Ok(None);
+        }
+        let mut pairs = 0usize;
+        for &b in left {
+            ctx.check()?;
+            let windows = match test {
+                JoinTest::Within { metres, .. } => radius_windows(b, *metres),
+                _ => vec![b],
+            };
+            for r in right {
+                if windows
+                    .iter()
+                    .any(|w| w[0] <= r[2] && r[0] <= w[2] && w[1] <= r[3] && r[1] <= w[3])
+                {
+                    pairs += 1;
+                }
+            }
+        }
+        Ok(Some(pairs as f64 / (left.len() * right.len()) as f64))
+    }
+
+    fn layer_share(
+        ctx: &Ctx,
+        test: &JoinTest,
+        left: (&Node, VarId),
+        right: (&Node, VarId),
+    ) -> Result<Option<f64>> {
+        if ctx.snap.geo.as_deref().and_then(GeoView::usable).is_none()
+            || !matches!(left.0.kind, Kind::Scan(_))
+            || !matches!(right.0.kind, Kind::Scan(_))
+        {
+            return Ok(None);
+        }
+        let scratch = ctx.charge(0)?;
+        if !scratch
+            .try_resize_optional((2 * LAYER_SAMPLE + 2) as u64 * size_of::<[f64; 4]>() as u64)
+        {
+            return Ok(None);
+        }
+        let a = layer_boxes(ctx, left.0, left.1)?;
+        let b = layer_boxes(ctx, right.0, right.1)?;
+        overlap_share(ctx, test, &a, &b)
+    }
+
     /// The share of the index's rows whose box a sample of its own boxes meets (within
     /// the distance of the test), or `None` without a tree.
-    fn sample_share(test: &JoinTest, ctx: &Ctx) -> Option<f64> {
-        let base = ctx.snap.geo.as_deref()?.usable()?;
-        let tree = base.tree.as_ref()?;
+    pub(super) fn sample_share(test: &JoinTest, ctx: &Ctx) -> Result<Option<f64>> {
+        let Some(tree) = ctx
+            .snap
+            .geo
+            .as_deref()
+            .and_then(GeoView::usable)
+            .and_then(|base| base.tree.as_ref())
+        else {
+            return Ok(None);
+        };
         let items = tree.tree().level_boxes(0);
         let total = items.len() / 4;
         if total == 0 {
-            return None;
+            return Ok(None);
         }
         let (mut sum, mut k) = (0.0, 0usize);
         for i in (0..total).step_by(total.div_ceil(SAMPLE).max(1)) {
+            if k.is_multiple_of(64) {
+                ctx.check()?;
+            }
             let b = [
                 f64::from(items[4 * i]),
                 f64::from(items[4 * i + 1]),
@@ -490,7 +643,7 @@ mod on {
             sum += tree.estimate(&windows);
             k += 1;
         }
-        Some((sum / k as f64 / total as f64).clamp(0.0, 1.0))
+        Ok(Some((sum / k as f64 / total as f64).clamp(0.0, 1.0)))
     }
 
     fn join_node(
@@ -502,9 +655,13 @@ mod on {
         ctx: &Ctx,
     ) -> Result<Node> {
         let (n, m) = (l.est, r.est);
-        // candidate pairs: as the index's own boxes meet each other, else each row of
-        // the larger side meeting about one of the smaller
-        let cands = match sample_share(&shape.test, ctx) {
+        // Prefer overlap of the queried layers. General subplans without a
+        // sample retain the index-wide prior.
+        let share = match layer_share(ctx, &shape.test, (&l, a), (&r, b))? {
+            Some(s) => Some(s),
+            None => sample_share(&shape.test, ctx)?,
+        };
+        let cands = match share {
             Some(s) => n * m * s,
             None => n.max(m),
         };
@@ -2248,6 +2405,54 @@ mod tests {
              BIND(geof:distance(?w, \"POINT({point})\"^^geo:wktLiteral, {unit}) AS ?d) \
              FILTER(BOUND(?d)) }} ORDER BY ?d LIMIT {k}"
         )
+    }
+
+    #[test]
+    fn clustered_layer_estimate_ignores_unrelated_self_overlap() {
+        let s = Store::in_memory(StoreOptions::default());
+        let mut data = String::new();
+        for i in 0..256 {
+            for (p, x) in [("west", -100), ("east", 100)] {
+                data.push_str(&format!("<urn:{p}{i}> <urn:{p}> \"POINT({x} 0)\"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .\n"));
+            }
+        }
+        s.load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        s.enable_geo(GeoConfig {
+            predicates: vec!["urn:west".into(), "urn:east".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let snap = s.snapshot();
+        let q =
+            "SELECT ?a ?b { ?a <urn:west> ?x . ?b <urn:east> ?y FILTER(geof:sfIntersects(?x,?y)) }";
+        let (ctx, root) = plan(&snap, q);
+        let join = find_node(&root, "SpatialJoin").unwrap();
+        let crate::sparql::plan::Kind::SpatialJoin(spec) = &join.kind else {
+            unreachable!()
+        };
+        let prior = super::on::sample_share(&spec.test, &ctx).unwrap().unwrap();
+        let exact = run(&snap, q, true);
+        let c = find(exact.plan(), "SpatialJoin")
+            .unwrap()
+            .counters
+            .as_ref()
+            .unwrap();
+        eprintln!(
+            "cluster pairs=65536 prior_candidates={} layer_estimate={} actual_candidates={} actual_rows={}",
+            prior * 65536.0,
+            join.est,
+            c["candidates"],
+            exact.table().len()
+        );
+        assert!(prior > 0.4);
+        assert_eq!(join.est, 1.0);
+        assert_eq!(exact.table().len(), 0);
+        assert_eq!(c["candidates"], 0);
     }
 
     #[test]

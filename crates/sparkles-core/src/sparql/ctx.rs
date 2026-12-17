@@ -1420,6 +1420,9 @@ pub struct Ctx {
     /// the I/O counters when the query began, taken only under a profile (see
     /// [`Ctx::io_stats`]); boxed, so that a context without a profile stays small
     io_start: Option<Box<crate::ioacct::IoSnapshot>>,
+    /// One private text index per immutable query revision, including its mask.
+    #[cfg(feature = "text")]
+    pub(crate) text_overlay: std::sync::OnceLock<Box<crate::text::QueryOverlay>>,
     /// parsed geometries of this query
     pub geo: crate::geo::memo::GeoMemo,
     /// notes for the plan's reader, without duplicates (see [`Ctx::warn`])
@@ -2090,6 +2093,8 @@ impl Ctx {
             aggregate_errors,
             io_start: crate::ioacct::profiling()
                 .then(|| Box::new(crate::ioacct::IoSnapshot::now())),
+            #[cfg(feature = "text")]
+            text_overlay: Default::default(),
             geo: Default::default(),
             warnings: Default::default(),
             algorithmic: AtomicBool::new(false),

@@ -1045,7 +1045,7 @@ fn value_heap_bytes(v: &Value) -> u64 {
     }
 }
 
-type KnnWinner = (Option<f64>, usize);
+pub(crate) type KnnWinner = (Option<f64>, usize);
 
 struct TopEntry<'ctx> {
     dist: Option<f64>,
@@ -1130,13 +1130,8 @@ impl<'a, 'ctx> TopNeed<'a, 'ctx> {
         match self.cutoff() {
             Cutoff::Open => true,
             Cutoff::ErrorOnly => false,
-            Cutoff::Finite(worst) => {
-                if self.rest_order.is_empty() {
-                    d_u < worst
-                } else {
-                    d_u <= worst
-                }
-            }
+            // Equal distances can still win by secondary key or source row.
+            Cutoff::Finite(worst) => d_u <= worst,
         }
     }
 
@@ -1293,7 +1288,6 @@ fn consider_row<'ctx>(
 ) -> Result<bool> {
     match dist_units {
         Some(d_u) if !top.can_beat_dist(d_u) => return Ok(false),
-        None if top.full_of_errors() && spec.rest_order.is_empty() => return Ok(false),
         _ => {}
     }
     if !passes_post_filters(spec, right, ri, dist_units, ctx)? {
@@ -1310,6 +1304,410 @@ fn consider_row<'ctx>(
         wcharge,
         extra_bytes,
     )
+}
+
+/// The right input is packed once, independently of the number of probe rows.
+/// Only geometries certified in the measurement frame participate in pruning.
+pub(crate) struct KnnBuild {
+    placed: Vec<RightItem>,
+    exceptional: Vec<RightItem>,
+    error_right_rows: Vec<usize>,
+    max_placed_vertices: u32,
+    tree: Option<PackedTree>,
+    _lease: crate::sparql::query_memory::QueryMemoryLease,
+}
+
+fn slots<T>(n: usize) -> Result<u64> {
+    n.checked_mul(size_of::<T>())
+        .map(|bytes| bytes as u64)
+        .ok_or_else(|| Error::invalid("nearest-neighbour scratch size overflow"))
+}
+
+pub(crate) struct Winners {
+    pub rows: Vec<KnnWinner>,
+    _lease: crate::sparql::query_memory::QueryMemoryLease,
+}
+
+impl KnnBuild {
+    pub(crate) fn new(
+        ctx: &Ctx,
+        spec: &SpatialKnnJoinSpec,
+        right: &Table,
+        col: usize,
+    ) -> Result<Self> {
+        let n = right.len();
+        let _order = ctx.charge(slots::<(Id, usize)>(n)?)?;
+        let mut order = Vec::with_capacity(n);
+        for (ri, &id) in right.cols[col].iter().enumerate() {
+            if ri.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            order.push((id, ri));
+        }
+        order.sort_unstable();
+        ctx.check()?;
+        let groups = order.chunk_by(|a, b| a.0 == b.0).count();
+        let bytes = slots::<RightItem>(groups)?
+            .checked_mul(2)
+            .and_then(|b| b.checked_add(slots::<usize>(n).ok()?.checked_mul(2)?))
+            .ok_or_else(|| Error::invalid("nearest-neighbour group size overflow"))?;
+        let scratch = ctx.charge(bytes)?;
+        let mut retained = bytes;
+        let mut placed = Vec::with_capacity(groups);
+        let mut exceptional = Vec::with_capacity(groups);
+        let mut error_right_rows = Vec::with_capacity(n);
+        let mut max_placed_vertices = 0;
+        for (i, group) in order.chunk_by(|a, b| a.0 == b.0).enumerate() {
+            if i.is_multiple_of(256) {
+                ctx.check()?;
+            }
+            let geom = super::memo::by_id_checked(ctx, group[0].0)?.filter(|g| !g.empty);
+            let mut rows = Vec::with_capacity(if geom.is_some() { group.len() } else { 0 });
+            for (j, &(_, ri)) in group.iter().enumerate() {
+                if j.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if geom.is_some() {
+                    rows.push(ri);
+                } else {
+                    error_right_rows.push(ri);
+                }
+            }
+            let Some(geom) = geom else { continue };
+            // The memo may decline or evict this entry while the build still
+            // owns its Arc. Cover each distinct payload for the build's lifetime.
+            retained = retained
+                .checked_add(geom.mem_size() as u64)
+                .ok_or_else(|| Error::invalid("nearest-neighbour geometry size overflow"))?;
+            scratch.resize(retained)?;
+            let bbox84 = geom.bbox84().unwrap_or([f64::NAN; 4]);
+            let bounded = (spec.left_first || geom.crs.known().is_some_and(|c| c.is_geographic()))
+                && super::column::geom_all_coords_in_wgs84_bounds(&geom);
+            let item = RightItem { geom, bbox84, rows };
+            if bounded {
+                max_placed_vertices = max_placed_vertices.max(item.geom.vertices);
+                placed.push(item);
+            } else {
+                exceptional.push(item);
+            }
+        }
+        drop(order);
+        drop(_order);
+        ctx.check()?;
+        scratch.add(PackedTree::estimate_bytes(placed.len()))?;
+        let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
+        let held = retained
+            .checked_sub(slots::<usize>(error_right_rows.len())?)
+            .and_then(|n| n.checked_add(tree.as_ref().map_or(0, PackedTree::bytes)))
+            .ok_or_else(|| Error::invalid("nearest-neighbour index size overflow"))?;
+        Ok(Self {
+            placed,
+            exceptional,
+            error_right_rows,
+            max_placed_vertices,
+            tree,
+            _lease: scratch.output_lease(held)?,
+        })
+    }
+
+    pub(crate) fn items(&self) -> u64 {
+        (self.placed.len() + self.exceptional.len()) as u64
+    }
+
+    pub(crate) fn winners(
+        &self,
+        ctx: &Ctx,
+        spec: &SpatialKnnJoinSpec,
+        right: &Table,
+        id: Id,
+    ) -> Result<(Winners, [u64; 3])> {
+        ctx.check()?;
+        let q = super::memo::by_id_checked(ctx, id)?;
+        let ((rows, charge), counts) = self.probe(ctx, spec, right, q.as_ref(), &|_, _| {})?;
+        let lease = charge.output_lease(slots::<KnnWinner>(rows.capacity())?)?;
+        Ok((
+            Winners {
+                rows,
+                _lease: lease,
+            },
+            counts,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn probe<'ctx>(
+        &self,
+        ctx: &'ctx Ctx,
+        spec: &SpatialKnnJoinSpec,
+        right: &Table,
+        q_opt: Option<&GeomRef>,
+        on_poll: &impl Fn(&'static str, usize),
+    ) -> Result<((Vec<KnnWinner>, Charge<'ctx>), [u64; 3])> {
+        let Self {
+            placed,
+            exceptional,
+            error_right_rows,
+            tree,
+            max_placed_vertices,
+            ..
+        } = self;
+        let max_placed_vertices = *max_placed_vertices;
+        let model = config(ctx).distance;
+        let op_vertices = ctx.geo.op_vertices();
+        let need = spec.offset.saturating_add(spec.limit).min(right.len());
+        let mut local_cands = 0u64;
+        let mut local_refined = 0u64;
+        let mut local_nodes = 0u64;
+        let wcharge = ctx.charge(0)?;
+        let mut top = TopNeed::new(need, &spec.rest_order);
+
+        let Some(q) = q_opt.filter(|g| !g.empty) else {
+            if !spec.drop_errors {
+                for ri in 0..right.len() {
+                    if ri.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
+                }
+            }
+            let out = top.into_winners_charged(spec.offset, ctx)?;
+            drop(wcharge);
+            return Ok((out, [0; 3]));
+        };
+
+        let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
+        let tree_eligible = q_geographic
+            && super::column::geom_all_coords_in_wgs84_bounds(q)
+            && tree.is_some()
+            && QueryBound::of(q).is_some();
+
+        if tree_eligible {
+            let bound = QueryBound::of(q).unwrap();
+            let tree_ref = tree.as_ref().unwrap();
+            let tr = tree_ref.tree();
+            let mut steps = 0usize;
+
+            // Error rows sort first when `drop_errors` is false.
+            if !spec.drop_errors {
+                for &ri in error_right_rows {
+                    steps += 1;
+                    if steps.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
+                }
+                if u64::from(q.vertices) + u64::from(max_placed_vertices) > op_vertices {
+                    for it in placed {
+                        steps += 1;
+                        if steps.is_multiple_of(256) {
+                            on_poll("oversized", steps);
+                            ctx.check()?;
+                        }
+                        if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
+                            for &ri in &it.rows {
+                                steps += 1;
+                                if steps.is_multiple_of(256) {
+                                    ctx.check()?;
+                                }
+                                consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !top.full_of_errors() {
+                let mut pq: BinaryHeap<Reverse<(Key, usize)>> = BinaryHeap::new();
+                let root = tr.root();
+                let pq_entry_bytes = std::mem::size_of::<Reverse<(Key, usize)>>() as u64;
+                push_pq(
+                    &mut pq,
+                    Reverse((Key(bound.of_box(tr.bbox(root))), root)),
+                    top.bytes_estimate(),
+                    &wcharge,
+                )?;
+
+                while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
+                    steps += 1;
+                    if steps.is_multiple_of(256) {
+                        on_poll("tree", steps);
+                        ctx.check()?;
+                    }
+                    if search::exceeds_max_metres(lb_m, spec.max_metres) {
+                        break;
+                    }
+                    match top.cutoff() {
+                        Cutoff::Open => {}
+                        Cutoff::ErrorOnly => break,
+                        Cutoff::Finite(worst_u) => {
+                            let cutoff_m = if spec.metres_per_unit == 1.0 {
+                                worst_u
+                            } else {
+                                (worst_u * spec.metres_per_unit).next_up().next_up()
+                            } + search::PRUNE_EPS_M;
+                            if lb_m > cutoff_m {
+                                break;
+                            }
+                        }
+                    }
+                    if tr.is_item(pos) {
+                        let idx = tr.item(pos);
+                        let it = &placed[idx];
+                        local_cands += 1;
+                        local_refined += 1;
+                        let Some(d_m) =
+                            exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices)
+                        else {
+                            continue;
+                        };
+                        if let Some((lim, incl)) = spec.max_metres
+                            && !(d_m < lim || (incl && d_m == lim))
+                        {
+                            continue;
+                        }
+                        let d_u = d_m / spec.metres_per_unit;
+                        if let Some((lim_u, incl_u)) = spec.max_units
+                            && !(d_u < lim_u || (incl_u && d_u == lim_u))
+                        {
+                            continue;
+                        }
+                        if !top.can_beat_dist(d_u) {
+                            continue;
+                        }
+                        let pq_bytes = (pq.capacity() as u64).saturating_mul(pq_entry_bytes);
+                        for &ri in &it.rows {
+                            steps += 1;
+                            if steps.is_multiple_of(256) {
+                                on_poll("tree", steps);
+                                ctx.check()?;
+                            }
+                            consider_row(
+                                &mut top,
+                                spec,
+                                right,
+                                ri,
+                                Some(d_u),
+                                ctx,
+                                &wcharge,
+                                pq_bytes,
+                            )?;
+                            if !top.can_beat_dist(d_u) {
+                                break;
+                            }
+                        }
+                    } else {
+                        local_nodes += 1;
+                        let cutoff_m = match top.cutoff() {
+                            Cutoff::Open => None,
+                            Cutoff::ErrorOnly => break,
+                            Cutoff::Finite(worst_u) => Some(
+                                if spec.metres_per_unit == 1.0 {
+                                    worst_u
+                                } else {
+                                    (worst_u * spec.metres_per_unit).next_up().next_up()
+                                } + search::PRUNE_EPS_M,
+                            ),
+                        };
+                        let top_bytes = top.bytes_estimate();
+                        for ch in tr.children(pos) {
+                            let clb = bound.of_box(tr.bbox(ch));
+                            if search::exceeds_max_metres(clb, spec.max_metres) {
+                                continue;
+                            }
+                            if let Some(cm) = cutoff_m
+                                && clb > cm
+                            {
+                                continue;
+                            }
+                            push_pq(&mut pq, Reverse((Key(clb), ch)), top_bytes, &wcharge)?;
+                        }
+                    }
+                }
+            }
+        }
+        // Exceptional rows have no safe bound. Refine those directly even
+        // when the regular tree was pruned. For an unbounded query every
+        // row is exceptional.
+        if !tree_eligible || !exceptional.is_empty() {
+            let mut steps = 0usize;
+            if !tree_eligible && !spec.drop_errors {
+                for &ri in error_right_rows {
+                    steps += 1;
+                    if steps.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
+                }
+            }
+            {
+                let linear = if tree_eligible { &[][..] } else { &placed[..] };
+                for it in linear.iter().chain(exceptional) {
+                    steps += 1;
+                    if steps.is_multiple_of(256) {
+                        on_poll("linear", steps);
+                        ctx.check()?;
+                    }
+                    local_cands += 1;
+                    local_refined += 1;
+                    match exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices) {
+                        Some(d_m) => {
+                            if let Some((lim, incl)) = spec.max_metres
+                                && !(d_m < lim || (incl && d_m == lim))
+                            {
+                                continue;
+                            }
+                            let d_u = d_m / spec.metres_per_unit;
+                            if let Some((lim_u, incl_u)) = spec.max_units
+                                && !(d_u < lim_u || (incl_u && d_u == lim_u))
+                            {
+                                continue;
+                            }
+                            if !top.can_beat_dist(d_u) {
+                                continue;
+                            }
+                            for &ri in &it.rows {
+                                steps += 1;
+                                if steps.is_multiple_of(256) {
+                                    on_poll("linear", steps);
+                                    ctx.check()?;
+                                }
+                                consider_row(
+                                    &mut top,
+                                    spec,
+                                    right,
+                                    ri,
+                                    Some(d_u),
+                                    ctx,
+                                    &wcharge,
+                                    0,
+                                )?;
+                                if !top.can_beat_dist(d_u) {
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            if !spec.drop_errors {
+                                for &ri in &it.rows {
+                                    steps += 1;
+                                    if steps.is_multiple_of(256) {
+                                        ctx.check()?;
+                                    }
+                                    consider_row(
+                                        &mut top, spec, right, ri, None, ctx, &wcharge, 0,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let out = top.into_winners_charged(spec.offset, ctx)?;
+        drop(wcharge);
+        Ok((out, [local_cands, local_refined, local_nodes]))
+    }
 }
 
 /// Execute a per-row [`SpatialKnnJoinSpec`]: pack distinct right geometries into an
@@ -1350,8 +1748,6 @@ fn spatial_knn_join_inner(
     let Some(rcol) = right.col_of(spec.right_geom_var) else {
         return Ok((Table::new(vars.to_vec()), c));
     };
-    let model = config(ctx).distance;
-    let op_vertices = ctx.geo.op_vertices();
     let scratch = ctx.charge(0)?;
     const GROUP_ENTRY_BYTES: u64 = (std::mem::size_of::<(Id, Vec<usize>)>() + 32) as u64;
 
@@ -1380,73 +1776,7 @@ fn spatial_knn_join_inner(
     }
     drop(left_index);
 
-    // 2. Group right rows by distinct geometry literal id and parse each once.
-    scratch.add((right.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
-    let mut right_index: FxHashMap<Id, usize> = FxHashMap::default();
-    let mut right_groups: Vec<(Id, Vec<usize>)> = Vec::new();
-    let mut charged_right_groups = 0usize;
-    for i in 0..right.len() {
-        if i.is_multiple_of(4096) {
-            ctx.check()?;
-        }
-        let id = right.cols[rcol][i];
-        if let Some(&idx) = right_index.get(&id) {
-            right_groups[idx].1.push(i);
-        } else {
-            let idx = right_groups.len();
-            if idx >= charged_right_groups {
-                let batch = 256usize.min(right.len().saturating_sub(idx)).max(1);
-                scratch.add((batch as u64).saturating_mul(GROUP_ENTRY_BYTES))?;
-                charged_right_groups = charged_right_groups.saturating_add(batch);
-            }
-            right_index.insert(id, idx);
-            right_groups.push((id, vec![i]));
-        }
-    }
-    drop(right_index);
-
-    scratch
-        .add((right_groups.len() as u64).saturating_mul(std::mem::size_of::<RightItem>() as u64))?;
-    let mut placed: Vec<RightItem> = Vec::new();
-    let mut unplaced: Vec<RightItem> = Vec::new();
-    let mut error_right_rows: Vec<usize> = Vec::new();
-    let mut max_placed_vertices: u32 = 0;
-    let mut all_placed_geographic = true;
-    let mut all_placed_in_wgs84_bounds = true;
-
-    for (i, (id, rows)) in right_groups.into_iter().enumerate() {
-        if i.is_multiple_of(1024) {
-            ctx.check()?;
-        }
-        match super::memo::by_id_checked(ctx, id)? {
-            Some(g) if !g.empty => {
-                if let Some(bbox84) = g.bbox84() {
-                    max_placed_vertices = max_placed_vertices.max(g.vertices);
-                    if !g.crs.known().is_some_and(|c| c.is_geographic()) {
-                        all_placed_geographic = false;
-                    }
-                    if !super::column::geom_all_coords_in_wgs84_bounds(&g) {
-                        all_placed_in_wgs84_bounds = false;
-                    }
-                    placed.push(RightItem {
-                        geom: g,
-                        bbox84,
-                        rows,
-                    });
-                } else {
-                    unplaced.push(RightItem {
-                        geom: g,
-                        bbox84: [f64::NAN; 4],
-                        rows,
-                    });
-                }
-            }
-            _ => error_right_rows.extend(rows),
-        }
-    }
-
-    scratch.add(PackedTree::estimate_bytes(placed.len()))?;
-    let tree = PackedTree::pack(placed.iter().map(|it| round_out(it.bbox84)));
+    let build = KnnBuild::new(ctx, spec, right, rcol)?;
 
     // Pre-parse distinct left geometries sequentially so any CRS / GML warnings and
     // memo charges run cleanly before parallel search.
@@ -1461,7 +1791,6 @@ fn spatial_knn_join_inner(
         left_geoms.push(super::memo::by_id_checked(ctx, *id)?);
     }
 
-    let need = spec.offset.saturating_add(spec.limit).min(right.len());
     let total_candidates = AtomicU64::new(0);
     let total_refined = AtomicU64::new(0);
     let total_nodes = AtomicU64::new(0);
@@ -1478,291 +1807,8 @@ fn spatial_knn_join_inner(
             if gi.is_multiple_of(64) {
                 ctx.check()?;
             }
-            let mut local_cands = 0u64;
-            let mut local_refined = 0u64;
-            let mut local_nodes = 0u64;
-            let wcharge = ctx.charge(0)?;
-            let mut top = TopNeed::new(need, &spec.rest_order);
-
-            let Some(q) = q_opt.as_ref().filter(|g| !g.empty) else {
-                if !spec.drop_errors {
-                    for ri in 0..right.len() {
-                        if ri.is_multiple_of(256) {
-                            ctx.check()?;
-                        }
-                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
-                        if top.full_of_errors() && spec.rest_order.is_empty() {
-                            break;
-                        }
-                    }
-                }
-                let out = top.into_winners_charged(spec.offset, ctx)?;
-                drop(wcharge);
-                return Ok(out);
-            };
-
-            let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
-            let tree_eligible = q_geographic
-                && (spec.left_first || all_placed_geographic)
-                && all_placed_in_wgs84_bounds
-                && super::column::geom_all_coords_in_wgs84_bounds(q)
-                && tree.is_some()
-                && QueryBound::of(q).is_some();
-
-            if tree_eligible {
-                let bound = QueryBound::of(q).unwrap();
-                let tree_ref = tree.as_ref().unwrap();
-                let tr = tree_ref.tree();
-                let mut steps = 0usize;
-
-                // Error rows sort first when `drop_errors` is false.
-                if !spec.drop_errors {
-                    for &ri in &error_right_rows {
-                        steps += 1;
-                        if steps.is_multiple_of(256) {
-                            ctx.check()?;
-                        }
-                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
-                        if top.full_of_errors() && spec.rest_order.is_empty() {
-                            break;
-                        }
-                    }
-                    if !(top.full_of_errors() && spec.rest_order.is_empty()) {
-                        'unplaced: for it in &unplaced {
-                            for &ri in &it.rows {
-                                steps += 1;
-                                if steps.is_multiple_of(256) {
-                                    on_poll("unplaced", steps);
-                                    ctx.check()?;
-                                }
-                                consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
-                                if top.full_of_errors() && spec.rest_order.is_empty() {
-                                    break 'unplaced;
-                                }
-                            }
-                        }
-                    }
-                    if !(top.full_of_errors() && spec.rest_order.is_empty())
-                        && u64::from(q.vertices) + u64::from(max_placed_vertices) > op_vertices
-                    {
-                        'oversized: for it in &placed {
-                            steps += 1;
-                            if steps.is_multiple_of(256) {
-                                on_poll("oversized", steps);
-                                ctx.check()?;
-                            }
-                            if u64::from(q.vertices) + u64::from(it.geom.vertices) > op_vertices {
-                                for &ri in &it.rows {
-                                    steps += 1;
-                                    if steps.is_multiple_of(256) {
-                                        ctx.check()?;
-                                    }
-                                    consider_row(
-                                        &mut top, spec, right, ri, None, ctx, &wcharge, 0,
-                                    )?;
-                                    if top.full_of_errors() && spec.rest_order.is_empty() {
-                                        break 'oversized;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !top.full_of_errors() {
-                    let mut pq: BinaryHeap<Reverse<(Key, usize)>> = BinaryHeap::new();
-                    let root = tr.root();
-                    let pq_entry_bytes = std::mem::size_of::<Reverse<(Key, usize)>>() as u64;
-                    push_pq(
-                        &mut pq,
-                        Reverse((Key(bound.of_box(tr.bbox(root))), root)),
-                        top.bytes_estimate(),
-                        &wcharge,
-                    )?;
-
-                    while let Some(Reverse((Key(lb_m), pos))) = pq.pop() {
-                        steps += 1;
-                        if steps.is_multiple_of(256) {
-                            on_poll("tree", steps);
-                            ctx.check()?;
-                        }
-                        if search::exceeds_max_metres(lb_m, spec.max_metres) {
-                            break;
-                        }
-                        match top.cutoff() {
-                            Cutoff::Open => {}
-                            Cutoff::ErrorOnly => break,
-                            Cutoff::Finite(worst_u) => {
-                                let cutoff_m = if spec.metres_per_unit == 1.0 {
-                                    worst_u
-                                } else {
-                                    (worst_u * spec.metres_per_unit).next_up().next_up()
-                                } + search::PRUNE_EPS_M;
-                                if lb_m > cutoff_m {
-                                    break;
-                                }
-                            }
-                        }
-                        if tr.is_item(pos) {
-                            let idx = tr.item(pos);
-                            let it = &placed[idx];
-                            local_cands += 1;
-                            local_refined += 1;
-                            let Some(d_m) =
-                                exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices)
-                            else {
-                                continue;
-                            };
-                            if let Some((lim, incl)) = spec.max_metres
-                                && !(d_m < lim || (incl && d_m == lim))
-                            {
-                                continue;
-                            }
-                            let d_u = d_m / spec.metres_per_unit;
-                            if let Some((lim_u, incl_u)) = spec.max_units
-                                && !(d_u < lim_u || (incl_u && d_u == lim_u))
-                            {
-                                continue;
-                            }
-                            if !top.can_beat_dist(d_u) {
-                                continue;
-                            }
-                            let pq_bytes = (pq.capacity() as u64).saturating_mul(pq_entry_bytes);
-                            for &ri in &it.rows {
-                                steps += 1;
-                                if steps.is_multiple_of(256) {
-                                    on_poll("tree", steps);
-                                    ctx.check()?;
-                                }
-                                consider_row(
-                                    &mut top,
-                                    spec,
-                                    right,
-                                    ri,
-                                    Some(d_u),
-                                    ctx,
-                                    &wcharge,
-                                    pq_bytes,
-                                )?;
-                                if !top.can_beat_dist(d_u) {
-                                    break;
-                                }
-                            }
-                        } else {
-                            local_nodes += 1;
-                            let cutoff_m = match top.cutoff() {
-                                Cutoff::Open => None,
-                                Cutoff::ErrorOnly => break,
-                                Cutoff::Finite(worst_u) => Some(
-                                    if spec.metres_per_unit == 1.0 {
-                                        worst_u
-                                    } else {
-                                        (worst_u * spec.metres_per_unit).next_up().next_up()
-                                    } + search::PRUNE_EPS_M,
-                                ),
-                            };
-                            let top_bytes = top.bytes_estimate();
-                            for ch in tr.children(pos) {
-                                let clb = bound.of_box(tr.bbox(ch));
-                                if search::exceeds_max_metres(clb, spec.max_metres) {
-                                    continue;
-                                }
-                                if let Some(cm) = cutoff_m
-                                    && clb > cm
-                                {
-                                    continue;
-                                }
-                                push_pq(&mut pq, Reverse((Key(clb), ch)), top_bytes, &wcharge)?;
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Non-geographic left geometry or mixed projected CRS with right-first:
-                // exact linear evaluation over right items with bounded `TopNeed` and
-                // periodic cancellation/budget checks.
-                let mut steps = 0usize;
-                if !spec.drop_errors {
-                    for &ri in &error_right_rows {
-                        steps += 1;
-                        if steps.is_multiple_of(256) {
-                            ctx.check()?;
-                        }
-                        consider_row(&mut top, spec, right, ri, None, ctx, &wcharge, 0)?;
-                        if top.full_of_errors() && spec.rest_order.is_empty() {
-                            break;
-                        }
-                    }
-                }
-                if !(top.full_of_errors() && spec.rest_order.is_empty()) {
-                    'linear: for it in placed.iter().chain(unplaced.iter()) {
-                        steps += 1;
-                        if steps.is_multiple_of(256) {
-                            on_poll("linear", steps);
-                            ctx.check()?;
-                        }
-                        local_cands += 1;
-                        local_refined += 1;
-                        match exact_dist_m(q, &it.geom, spec.left_first, model, op_vertices) {
-                            Some(d_m) => {
-                                if let Some((lim, incl)) = spec.max_metres
-                                    && !(d_m < lim || (incl && d_m == lim))
-                                {
-                                    continue;
-                                }
-                                let d_u = d_m / spec.metres_per_unit;
-                                if let Some((lim_u, incl_u)) = spec.max_units
-                                    && !(d_u < lim_u || (incl_u && d_u == lim_u))
-                                {
-                                    continue;
-                                }
-                                if !top.can_beat_dist(d_u) {
-                                    continue;
-                                }
-                                for &ri in &it.rows {
-                                    steps += 1;
-                                    if steps.is_multiple_of(256) {
-                                        on_poll("linear", steps);
-                                        ctx.check()?;
-                                    }
-                                    consider_row(
-                                        &mut top,
-                                        spec,
-                                        right,
-                                        ri,
-                                        Some(d_u),
-                                        ctx,
-                                        &wcharge,
-                                        0,
-                                    )?;
-                                    if !top.can_beat_dist(d_u) {
-                                        break;
-                                    }
-                                }
-                            }
-                            None => {
-                                if !spec.drop_errors {
-                                    for &ri in &it.rows {
-                                        steps += 1;
-                                        if steps.is_multiple_of(256) {
-                                            ctx.check()?;
-                                        }
-                                        consider_row(
-                                            &mut top, spec, right, ri, None, ctx, &wcharge, 0,
-                                        )?;
-                                        if top.full_of_errors() && spec.rest_order.is_empty() {
-                                            break 'linear;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let out = top.into_winners_charged(spec.offset, ctx)?;
-            drop(wcharge);
+            let (out, [local_cands, local_refined, local_nodes]) =
+                build.probe(ctx, spec, right, q_opt.as_ref(), &on_poll)?;
             total_candidates.fetch_add(local_cands, Ordering::Relaxed);
             total_refined.fetch_add(local_refined, Ordering::Relaxed);
             total_nodes.fetch_add(local_nodes, Ordering::Relaxed);
@@ -1858,10 +1904,7 @@ fn spatial_knn_join_inner(
     }
 
     c.insert("leftGroups".into(), (left_groups.len() as u64).into());
-    c.insert(
-        "rightItems".into(),
-        ((placed.len() + unplaced.len()) as u64).into(),
-    );
+    c.insert("rightItems".into(), build.items().into());
     c.insert(
         "candidates".into(),
         total_candidates.load(Ordering::Relaxed).into(),
@@ -1878,6 +1921,78 @@ fn spatial_knn_join_inner(
     c.insert("index".into(), state(ctx).to_string().into());
     c.insert("fallback".into(), false.into());
     Ok((out, c))
+}
+
+#[cfg(test)]
+#[test]
+fn knn_build_owns_unmemoized_geometry_payloads() {
+    use crate::io::{RdfFormat, Source};
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::{Literal, NamedNode, Term};
+    let store = Store::in_memory(StoreOptions::default());
+    let lines: Vec<_> = (1..=24)
+        .map(|i| format!("LINESTRING({}{i} 1)", "0 0,".repeat(1023)))
+        .collect();
+    let data: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            format!(
+                "<urn:s{i}> <urn:p> \"{line}\"^^<{}> .\n",
+                super::WKT_LITERAL
+            )
+        })
+        .collect();
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let mut right = Table::new(vec![1]);
+    for line in lines {
+        let id = snap
+            .lookup_term(&Term::Literal(Literal::new_typed_literal(
+                line,
+                NamedNode::new_unchecked(super::WKT_LITERAL),
+            )))
+            .unwrap();
+        right.push_row(&[id]);
+    }
+    let spec = SpatialKnnJoinSpec {
+        left_geom_var: 0,
+        right_geom_var: 1,
+        left_first: true,
+        metres_per_unit: 1.0,
+        bind_dist_var: None,
+        max_metres: None,
+        max_units: None,
+        drop_errors: true,
+        post_filters: vec![],
+        rest_order: vec![],
+        offset: 0,
+        limit: 1,
+        right_project: None,
+        key: 0,
+    };
+    let mut ctx = Ctx::new(snap);
+    ctx.geo = super::memo::GeoMemo::with_budget(0);
+    ctx.mem_limit = 128 << 10;
+    let result = KnnBuild::new(&ctx, &spec, &right, 0);
+    assert!(matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory));
+    assert_eq!(ctx.live_bytes_for_tests(), 0);
+    let mut ctx = Ctx::new(ctx.snap.clone());
+    ctx.geo = super::memo::GeoMemo::with_budget(0);
+    ctx.mem_limit = 1 << 20;
+    let build = KnnBuild::new(&ctx, &spec, &right, 0).unwrap();
+    assert_eq!(build.items(), 24);
+    let held = ctx.live_bytes_for_tests();
+    eprintln!("24 unindexed geometries, 24,576 vertices, {held} bytes held");
+    assert!(held >= 24 * 1024 * 16);
+    drop(build);
+    assert_eq!(ctx.live_bytes_for_tests(), 0);
 }
 
 #[cfg(test)]

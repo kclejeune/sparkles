@@ -3731,7 +3731,7 @@ enum State {
     /// A leaf ARQ property function (`Kind::PropertyFn` without plan inputs), streamed
     /// under the memory budget.
     PropertyFn(Box<propertyfn::PropertyFn>),
-    /// A text search without a limit, which holds its hits and decodes rows from them.
+    /// A constant text search, which holds its hits and decodes rows from them.
     Text(Box<text::Text>),
     /// A history query without a limit or input, read a page of whole commits at a time.
     History(Box<history::History>),
@@ -4404,7 +4404,7 @@ impl Operator {
         let service_reader = service::eligible(&node);
         // A leaf ARQ property function streams its rows under the memory budget.
         let propertyfn_reader = propertyfn::eligible(&node);
-        // A text search without a limit holds its hits and decodes rows as they are read.
+        // A constant text search holds its hits and decodes rows as they are read.
         let text_reader = text::eligible(&node);
         // A history query without a limit holds a page of its changes at a time.
         let history_reader = history::eligible(&node);
@@ -4807,7 +4807,9 @@ impl Operator {
                         node.operator()
                     )
                 } else if spatial_join {
-                    if spatial::join_full_input(&node) {
+                    if matches!(&node.kind, Kind::SpatialKnnJoin(_)) {
+                        "SpatialKnn packs its right input once and ranks neighbours for one left row at a time".to_string()
+                    } else if spatial::join_full_input(&node, &children) {
                         format!(
                             "{} builds a spatial index over its smaller input under the memory budget and streams its probe input",
                             node.operator()
@@ -5322,7 +5324,7 @@ impl Operator {
                     | State::VectorOrder(_)
                     | State::Text(_)
             )
-            || matches!(&self.state, State::SpatialJoin(_) if self.children.len() == 2)
+            || matches!(&self.state, State::SpatialJoin(join) if join.full_input(&self.children))
             || matches!(&self.state, State::PathSearch(_) if !self.children.is_empty())
             || matches!(&self.state, State::Service(service) if service.full_input_before_output())
     }

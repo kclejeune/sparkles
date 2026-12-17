@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn compute_metrics_matches_individual_functions() {
-        let mut cases: Vec<&str> = vec![
+        let cases: Vec<&str> = vec![
             "POINT(0 0)",
             "MULTIPOINT((0 0), (1 1))",
             "LINESTRING(0 0, 1 0, 1 1)",
@@ -538,7 +538,8 @@ mod tests {
             "<http://www.opengis.net/def/crs/EPSG/0/4326> POLYGON((0 0, 0 1, 1 1, 1 0, 0 0))",
         ];
         #[cfg(feature = "epsg")]
-        {
+        let cases = {
+            let mut cases = cases;
             // US survey feet projected CRS (linear_unit_m != 1.0) tests exact scaling order.
             cases.push(
                 "<http://www.opengis.net/def/crs/EPSG/0/2263> POLYGON((980000 190000, 981000 190000, 981000 191500, 980000 191500, 980000 190000))",
@@ -546,7 +547,8 @@ mod tests {
             cases.push(
                 "<http://www.opengis.net/def/crs/EPSG/0/2263> MULTIPOLYGON(((980000 190000, 981000 190000, 981000 191500, 980000 191500, 980000 190000)),((985000 195000, 986300 195000, 986300 196700, 985000 196700, 985000 195000)))",
             );
-        }
+            cases
+        };
         for wkt in cases {
             let geom = g(wkt);
             for model in [DistanceModel::Geodesic, DistanceModel::Haversine] {
