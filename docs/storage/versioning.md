@@ -49,6 +49,11 @@ Sparkles exposes commit deltas via diffs, change feeds, and SPARQL history queri
 - **Change feed:** `GET /{ds}/changes` and `Store::changes` stream JSON or RDF Patch pages with `wait=` long-polling and SSE `Last-Event-ID` resume.
 - **History queries:** `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad changes and RDF 1.2 reifiers over a compaction-safe S/P/O/G log honoring grants ([API.md](../API.md#history-queries)).
 
+A timeline reads up to 512 commit numbers at a time and checks cancellation
+between pages. Buckets span page boundaries. The request pays for the page,
+bucket estimates and snapshot counts. The work limit still covers the full
+requested range up to the head, including gaps in the metadata.
+
 Change feed subscribers share the response memory reserved for each encoded
 event. The reservation lasts until the cache and all readers release the
 frame. If a commit cannot fit or the wait for space exceeds the idle timeout,

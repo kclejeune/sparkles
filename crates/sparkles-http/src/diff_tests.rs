@@ -1727,6 +1727,52 @@ async fn diffs_keep_the_changes_of_some_terms() {
 }
 
 #[tokio::test]
+async fn timeline_refuses_an_unaffordable_page_before_returning_any_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::with_memory(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+        Some(4096),
+    )
+    .unwrap();
+    state.limits.query_memory_bytes = Some(1);
+    let state = Arc::new(state);
+    state.attach("tiny", DbType::Mem, None).unwrap();
+    let response = get(&router(state.clone()), "/$/commits/tiny/timeline").await;
+    assert_eq!(
+        response.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        response.text()
+    );
+    assert!(response.json().get("buckets").is_none());
+    assert_eq!(state.catalog.pool().unwrap().granted(), 0);
+}
+
+#[tokio::test]
+async fn timeline_pages_preserve_buckets_across_a_page_boundary() {
+    let s = server(|_| {}).await;
+    s.state.attach("m", DbType::Mem, None).unwrap();
+    for n in 1..=514 {
+        update(
+            &s.app,
+            "m",
+            &format!("INSERT DATA {{ <urn:s> <urn:p> {n} }}"),
+        )
+        .await;
+    }
+    let j = get(&s.app, "/$/commits/m/timeline?from=1&buckets=2")
+        .await
+        .json();
+    assert_eq!(j["commits"], 514, "{j}");
+    assert_eq!(j["bucketWidth"], 257);
+    assert_eq!(j["buckets"][1]["firstSeq"], 258);
+    assert_eq!(j["buckets"][1]["lastSeq"], 514);
+    assert_eq!(j["buckets"][1]["commits"], 257);
+}
+
+#[tokio::test]
 async fn the_timeline_buckets_the_commits() {
     let s = server(|_| {}).await;
     let list = get(&s.app, "/$/commits/h?limit=100").await.json();

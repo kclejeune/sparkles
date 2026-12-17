@@ -6562,6 +6562,23 @@ impl Store {
         }
     }
 
+    /// Visit the sequence numbers only, without materializing names, notes or
+    /// other snapshot metadata. The visitor runs under the history lock and
+    /// must not call into the store.
+    #[doc(hidden)]
+    pub fn visit_snapshot_sequences(&self, mut visit: impl FnMut(u64) -> Result<()>) -> Result<()> {
+        if let Some(history) = &self.history {
+            for pin in history.lock().pins.values() {
+                visit(pin.seq)?;
+            }
+        } else if let Some(history) = &self.mem_history {
+            for (pin, _) in history.lock().pins.values() {
+                visit(pin.seq)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The named snapshots, by commit then name.
     pub fn snapshots(&self) -> Vec<crate::history::NamedSnapshot> {
         let Some(hist) = &self.history else {

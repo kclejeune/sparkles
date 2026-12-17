@@ -626,6 +626,24 @@ fn a13_holds_keep_the_upstream_generation_until_the_branch_compacts() {
 }
 
 #[test]
+fn timeline_pages_read_the_correct_owner_across_a_fork() {
+    let (_dir, main) = setup();
+    main.create_branch("dev", &BranchOptions::default())
+        .unwrap();
+    let dev = main.branch("dev").unwrap();
+    apply(&dev, "+<urn:dev> <urn:p> <urn:x> .");
+    apply(&main, "+<urn:main> <urn:p> <urn:y> .");
+    let mut page = Vec::new();
+    main.timeline_page(&dev, 0, 1, &mut page).unwrap();
+    assert_eq!(page.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1]);
+    main.timeline_page(&dev, 2, 3, &mut page).unwrap();
+    assert_eq!(page.iter().map(|c| c.seq).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(page[1].timestamp_ms, dev.head_commit().timestamp_ms);
+    assert!(main.timeline_page(&dev, 0, 512, &mut page).is_err());
+    assert!(page.is_empty());
+}
+
+#[test]
 fn a14_reading_inherited_commits() {
     let (_dir, s) = setup();
     s.create_branch("dev", &BranchOptions::default()).unwrap();

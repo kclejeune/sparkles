@@ -5108,6 +5108,50 @@ impl Store {
         set.merge_bases(ca, cb)
     }
 
+    /// Fixed-width commit metadata for a timeline page. Resolve the pinned
+    /// branch by identity and omit annotations and merge descriptions.
+    #[doc(hidden)]
+    pub fn timeline_page(
+        &self,
+        branch: &Store,
+        first: u64,
+        through: u64,
+        out: &mut Vec<CommitInfo>,
+    ) -> Result<()> {
+        out.clear();
+        if through.saturating_sub(first) >= 512 {
+            return Err(Error::invalid(
+                "timeline pages hold at most 512 commit numbers",
+            ));
+        }
+        if self.owner_dataset_id() != branch.owner_dataset_id() {
+            return Err(Error::invalid(
+                "timeline branch belongs to a different dataset",
+            ));
+        }
+        let chain = self.owned_set()?.chain(CommitRef {
+            branch_id: branch.branch_id(),
+            seq: through,
+        });
+        for (id, after, end) in chain {
+            let start = first.max(if id == self.branch_id() {
+                0
+            } else {
+                after.saturating_add(1)
+            });
+            if start > end {
+                continue;
+            }
+            let owner = self.branch_by_id(id)?;
+            for seq in start..=end {
+                if let Some(c) = owner.commit(seq) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The commits of branch `name`: its own, then those of the history it shares with
     /// its upstream, newest first (oldest first for [`CommitRange::After`]). Each with
     /// the branch that made it and, for a merge commit, the commit it merged. Commits

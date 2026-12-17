@@ -8,7 +8,7 @@
 //! grants cover only some graphs gets no quad counts, which would count every graph.
 
 use super::*;
-use sparkles::commit::{CommitInfo, CommitKind, CommitRange};
+use sparkles::commit::{CommitInfo, CommitKind};
 use std::collections::{BTreeMap, HashMap};
 
 /// The buckets of a request without `buckets`.
@@ -16,8 +16,8 @@ const DEFAULT_BUCKETS: u64 = 200;
 /// The most buckets a request may ask for.
 const MAX_BUCKETS: u64 = 2_000;
 
-/// How many commits are bucketed between two looks at the cancel flag.
-const CHECK_EVERY: usize = 65_536;
+/// The page bounds scratch and the distance between cancellation checks.
+const PAGE: u64 = 512;
 
 /// One run of consecutive commits.
 struct Bucket {
@@ -89,8 +89,8 @@ fn bad(msg: impl Into<String>) -> ApiError {
 }
 
 /// The commit numbers from `lo` to `hi` (the head at most): how many commits a request
-/// reads, none when the range starts after the head, and a `400` beyond `max`, which the
-/// catalog's way of handing the commits over as one list makes the bound of a request's memory.
+/// reads, none when the range starts after the head. The work ceiling
+/// applies to the complete range even when some metadata is missing.
 fn range_len(lo: u64, hi: u64, max: u64) -> ApiResult<u64> {
     let wanted = if lo > hi {
         0
@@ -137,60 +137,98 @@ pub(super) async fn timeline(
     let wanted = range_len(lo, hi, st.limits.max_timeline_commits)?;
     let (cancel, _cancel_on_drop) = cancel_on_drop();
     let restricted = p.restricted(&ds.name);
-    let (width, first, last, count, out) = blocking({
+    let mut charge = sparkles_runtime::linked_data::MemoryCharge::new(
+        sparkles_runtime::server_memory::current_grant(),
+        st.limits.query_memory_bytes,
+    );
+    let page = PAGE.min(wanted);
+    // Bucket records include a small tree of counts and their JSON representation.
+    charge.charge(page * size_of::<CommitInfo>() as u64 + wanted.min(buckets) * 4096)?;
+    let (width, first, last, count, out, _charge) = blocking({
         let ds = ds.clone();
         move || {
-            let n = wanted as usize;
-            // only the range, newest first, from the catalog of the branch
-            let mut commits: Vec<CommitInfo> = if n == 0 {
-                Vec::new()
-            } else if ds.kind == DbType::Persistent {
-                let main = ds.main().unwrap_or_else(|| ds.clone());
-                let branch = ds.branch_name().to_string();
-                main.store
-                    .branch_commits(&branch, CommitRange::Before(hi + 1), n)?
-                    .into_iter()
-                    .map(|c| c.commit)
-                    .collect()
-            } else {
-                ds.dataset
-                    .history()
-                    .commits(CommitRange::Before(hi + 1), n)
-                    .commits
+            let main = ds.main().unwrap_or_else(|| ds.clone());
+            let mut commits = Vec::with_capacity(page as usize);
+            let read = |first, through, out: &mut Vec<CommitInfo>| -> sparkles::Result<()> {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(sparkles::Error::Cancelled);
+                }
+                if ds.kind == DbType::Persistent {
+                    main.store.timeline_page(&ds.store, first, through, out)?;
+                } else {
+                    out.clear();
+                    out.extend((first..=through).filter_map(|seq| ds.store.commit(seq)));
+                }
+                Ok(())
             };
-            // the catalog may skip commits, and a store that reads its own newer head can
-            // return more than was asked for
-            commits.retain(|c| c.seq >= lo && c.seq <= hi);
-            commits.reverse();
+            // Width depends on the actual endpoints, including when the
+            // first retained record is later than the requested lower bound.
+            let mut last = None;
+            let mut end = hi;
+            while end >= lo {
+                let start = lo.max(end.saturating_sub(PAGE - 1));
+                read(start, end, &mut commits)?;
+                if let Some(c) = commits.last() {
+                    last = Some(c.seq);
+                    break;
+                }
+                if start == lo {
+                    break;
+                }
+                end = start - 1;
+            }
+            let Some(last) = last else {
+                return Ok((1, 0, 0, 0, Vec::new(), charge));
+            };
             let mut snapshots: HashMap<u64, u64> = HashMap::new();
-            for s in ds.dataset.snapshots().list() {
-                *snapshots.entry(s.seq).or_default() += 1;
-            }
-            let first = commits.first().map_or(0, |c| c.seq);
-            let last = commits.last().map_or(0, |c| c.seq);
-            // buckets of equal width in commit numbers, so a slider maps a position to a number
-            let span = last.saturating_sub(first) + 1;
-            let width = span.div_ceil(buckets).max(1);
-            let mut out: Vec<Bucket> = Vec::new();
+            ds.store.visit_snapshot_sequences(|seq| {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(sparkles::Error::Cancelled);
+                }
+                if (lo..=last).contains(&seq) {
+                    if !snapshots.contains_key(&seq) {
+                        charge.charge(64)?;
+                    }
+                    *snapshots.entry(seq).or_default() += 1;
+                }
+                Ok(())
+            })?;
+            let mut first = None;
+            let mut width = 1;
+            let mut out = Vec::with_capacity(wanted.min(buckets) as usize);
             let mut current = None;
-            for (i, c) in commits.iter().enumerate() {
-                if i % CHECK_EVERY == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(sparkles::Error::Cancelled.into());
+            let mut count = 0u64;
+            let mut start = lo;
+            loop {
+                let end = last.min(start.saturating_add(PAGE - 1));
+                read(start, end, &mut commits)?;
+                for c in &commits {
+                    let base = *first.get_or_insert_with(|| {
+                        width = (last - c.seq).saturating_add(1).div_ceil(buckets);
+                        c.seq
+                    });
+                    let index = (c.seq - base) / width;
+                    if current != Some(index) {
+                        out.push(Bucket::new(c));
+                        current = Some(index);
+                    }
+                    out.last_mut()
+                        .unwrap()
+                        .add(c, snapshots.get(&c.seq).copied().unwrap_or(0));
+                    count += 1;
                 }
-                let index = (c.seq - first) / width;
-                if current != Some(index) {
-                    out.push(Bucket::new(c));
-                    current = Some(index);
+                if end == last {
+                    break;
                 }
-                if let Some(b) = out.last_mut() {
-                    b.add(c, snapshots.get(&c.seq).copied().unwrap_or(0));
-                }
+                start = end + 1;
             }
-            Ok((width, first, last, commits.len(), out))
+            Ok((width, first.unwrap_or(0), last, count, out, charge))
         }
     })
     .await?;
-    let (oldest, readable, _) = history::commit_list_extras(&ds, &[]);
+    let status = ds.dataset.history().status();
+    let oldest = status.oldest_reconstructable();
+    let readable = history::ranges(&status.reconstructable);
     Ok(Json(json!({
         "dataset": name,
         "datasetId": ds.store.owner_dataset_id(),
