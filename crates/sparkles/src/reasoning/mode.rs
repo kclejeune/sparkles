@@ -202,6 +202,9 @@ impl Dataset {
     ) -> Result<InferenceView> {
         let provider = match &mode {
             ReasoningMode::Demand(demand) | ReasoningMode::Auto(demand) => {
+                if demand.max_derived == Some(0) {
+                    return Err(crate::Error::invalid("maxDerived must be positive"));
+                }
                 let setting = self.query_reasoning();
                 let record = self.reasoning_record();
                 let request = match (

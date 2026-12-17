@@ -22,6 +22,7 @@ pub mod justify;
 #[cfg(feature = "reasoning")]
 pub(crate) mod memory;
 pub mod mode;
+pub mod policy;
 pub mod rdfs;
 #[cfg(feature = "reasoning")]
 pub mod run;

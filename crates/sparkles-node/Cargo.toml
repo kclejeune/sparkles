@@ -32,6 +32,10 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false }
 
+[dev-dependencies]
+# Rust unit tests run outside Node, which normally exports the Node-API symbols.
+napi = { version = "3", default-features = false, features = ["dyn-symbols"] }
+
 [build-dependencies]
 napi-build = "2"
 

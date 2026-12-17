@@ -20,6 +20,8 @@ use builders::{
 use http::Method;
 use serde_json::{Map, Value as J, json};
 
+const QUERY_REASONING_DESCRIPTION: &str = "Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read.";
+
 /// Authorization requirement for an OpenAPI route, decoupled from the server's auth types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteNeed {
@@ -743,19 +745,27 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
             "queryReasoning",
             "reasoning",
             string_enum(&["true", "false", "materialized", "demand", "auto"]),
-            "`true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off.",
+            QUERY_REASONING_DESCRIPTION,
+        ),
+        // Explain and stored queries originally advertised a boolean. Keep
+        // accepting both boolean values alongside the named query modes.
+        (
+            "queryReasoningCompat",
+            "reasoning",
+            json!({"type": ["boolean", "string"]}),
+            QUERY_REASONING_DESCRIPTION,
         ),
         (
             "reasoningProfile",
             "reasoningProfile",
             string_enum(&["auto", "rdfs", "rdfs-simple", "owl-rl", "owl-ql"]),
-            "The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization.",
+            "The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema.",
         ),
         (
             "maxDerived",
             "maxDerived",
             int1(),
-            "The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`.",
+            "A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget.",
         ),
         (
             "graphSel",

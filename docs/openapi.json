@@ -318,7 +318,7 @@
         }
       },
       "maxDerived": {
-        "description": "The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`.",
+        "description": "A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget.",
         "in": "query",
         "name": "maxDerived",
         "schema": {
@@ -448,7 +448,7 @@
         }
       },
       "queryReasoning": {
-        "description": "`true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off.",
+        "description": "Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read.",
         "in": "query",
         "name": "reasoning",
         "schema": {
@@ -462,6 +462,17 @@
           "type": "string"
         }
       },
+      "queryReasoningCompat": {
+        "description": "Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read.",
+        "in": "query",
+        "name": "reasoning",
+        "schema": {
+          "type": [
+            "boolean",
+            "string"
+          ]
+        }
+      },
       "reasoning": {
         "description": "Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off.",
         "in": "query",
@@ -471,7 +482,7 @@
         }
       },
       "reasoningProfile": {
-        "description": "The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization.",
+        "description": "The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema.",
         "in": "query",
         "name": "reasoningProfile",
         "schema": {
@@ -73902,10 +73913,22 @@
             "$ref": "#/components/parameters/at"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           },
           {
             "$ref": "#/components/parameters/nocache"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/aggregateErrors"
           },
           {
             "description": "The query.",
@@ -73964,10 +73987,22 @@
             "$ref": "#/components/parameters/at"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           },
           {
             "$ref": "#/components/parameters/nocache"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/aggregateErrors"
           }
         ],
         "requestBody": {
@@ -76549,7 +76584,13 @@
             "$ref": "#/components/parameters/format"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           },
           {
             "$ref": "#/components/parameters/nocache"
@@ -76737,7 +76778,13 @@
             "$ref": "#/components/parameters/format"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           },
           {
             "$ref": "#/components/parameters/nocache"

@@ -40,6 +40,8 @@ pub struct ResponseMeta {
     pub query_version: Option<u64>,
     /// `X-Request-Id`
     pub request_id: Option<String>,
+    /// The server's applied query-time reasoning summary.
+    pub reasoning: Option<String>,
     /// The `RateLimit` field.
     pub rate_limit: Option<RateLimit>,
 }
@@ -65,6 +67,7 @@ impl ResponseMeta {
             etag: s("etag"),
             query_version: n("sparkles-query-version"),
             request_id: s("x-request-id"),
+            reasoning: s("sparkles-reasoning"),
             rate_limit: retry::rate_limit(h),
         }
     }

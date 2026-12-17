@@ -46,6 +46,7 @@ import {
 } from './transport.js';
 export * from '@sparkles-rdf/common';
 export type { paths, components };
+export type InferencePolicy = components['schemas']['QueryReasoningSetting'];
 export type { UpdatePreview, UpdatePreviewOptions };
 
 export interface BatchOptions extends UpdateOptions {
@@ -189,6 +190,7 @@ function params(options: QueryOptions | UpdateOptions, sparkles: boolean): URLSe
   for (const key of [
     'at',
     'includeInferred',
+    'inference',
     'maxRows',
     'maxMemoryBytes',
     'maxRowsProduced',
@@ -220,7 +222,39 @@ function params(options: QueryOptions | UpdateOptions, sparkles: boolean): URLSe
           : 'commit:' + unsigned(q.at);
     p.set('at', at);
   }
-  if (q.includeInferred !== undefined) p.set('reasoning', String(q.includeInferred));
+  if (q.includeInferred !== undefined) {
+    if (typeof q.includeInferred !== 'boolean')
+      throw new InvalidInputError('includeInferred must be boolean');
+    p.set('reasoning', String(q.includeInferred));
+  }
+  if (q.inference !== undefined) {
+    if (
+      !q.inference ||
+      typeof q.inference !== 'object' ||
+      Array.isArray(q.inference) ||
+      Object.keys(q.inference).some((k) => !['mode', 'profile', 'maxDerived'].includes(k))
+    )
+      throw new InvalidInputError('Invalid inference options');
+    const { mode, profile, maxDerived } = q.inference;
+    if (mode !== undefined) {
+      if (q.includeInferred !== undefined)
+        throw new InvalidInputError('Choose either includeInferred or inference.mode');
+      if (!['off', 'materialized', 'demand', 'auto'].includes(mode))
+        throw new InvalidInputError('Invalid inference mode');
+      p.set('reasoning', mode === 'off' ? 'false' : mode);
+    }
+    if (
+      (mode === 'off' || mode === 'materialized' || q.includeInferred !== undefined) &&
+      (profile !== undefined || maxDerived !== undefined)
+    )
+      throw new InvalidInputError('profile and maxDerived require demand or auto reasoning');
+    if (profile !== undefined) {
+      if (!['auto', 'rdfs', 'rdfs-simple', 'owl-rl', 'owl-ql'].includes(profile))
+        throw new InvalidInputError('Invalid inference profile');
+      p.set('reasoningProfile', profile);
+    }
+    if (maxDerived !== undefined) p.set('maxDerived', positive(maxDerived, 'maxDerived'));
+  }
   if (q.maxRows !== undefined) p.set('max-rows', positive(q.maxRows, 'maxRows'));
   if (q.maxRowsProduced !== undefined)
     p.set('max-rows-produced', positive(q.maxRowsProduced, 'maxRowsProduced'));
@@ -518,6 +552,44 @@ export class RemoteDataset implements SparqlDataset {
     }
     return `/${encodeURIComponent(this.name)}/${endpoint}${this.branch ? '?branch=' + encodeURIComponent(this.branch) : ''}`;
   }
+  /** Explain the query with the same sparse overrides as a read. */
+  async explain(
+    text: string,
+    options: QueryOptions = {},
+  ): Promise<components['schemas']['Explain']> {
+    if (this.name === undefined)
+      throw new UnsupportedError('Plain endpoints do not support Explain');
+    for (const key of [
+      'execution',
+      'bindings',
+      'defaultGraph',
+      'namedGraphs',
+      'describe',
+      'maxRows',
+      'maxRowsProduced',
+      'maxMemoryBytes',
+    ] as const)
+      if (options[key] !== undefined) throw new UnsupportedError(`Explain does not support ${key}`);
+    const response = await this.client.request(
+      withParams(this.path('explain'), params(options, true)),
+      {
+        method: 'POST',
+        signal: operationSignal(options),
+        headers: { 'content-type': 'application/sparql-query', accept: 'application/json' },
+        body: prologue(text, options),
+      },
+      true,
+    );
+    const result = await response.json();
+    if (
+      typeof result?.algebra !== 'string' ||
+      !result.plan ||
+      typeof result.plan !== 'object' ||
+      Array.isArray(result.plan)
+    )
+      throw new InvalidInputError('Malformed Explain response');
+    return result;
+  }
   async query(text: string, options: QueryOptions = {}): Promise<QueryResult> {
     if (options.bindings !== undefined)
       throw new UnsupportedError('Remote pre-bound variables require stored-query parameters');
@@ -808,6 +880,7 @@ export class RemoteDataset implements SparqlDataset {
       'batchSize',
       'batchBytes',
       'includeInferred',
+      'inference',
       'maxRows',
       'maxRowsProduced',
       'maxMemoryBytes',

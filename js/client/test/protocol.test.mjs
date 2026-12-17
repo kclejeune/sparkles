@@ -814,3 +814,40 @@ test('Graph Store accepts streamed RDF request bodies in Node Fetch', async () =
   assert.equal(receipt.commit.seq, 1n);
   assert.equal(text, '<urn:s> <urn:p> "streamed" .');
 });
+
+test('queries and Explain share sparse inference overrides on historical reads', async () => {
+  const requests = [];
+  const ds = dataset(async (request) => {
+    const url = new URL(request.url);
+    requests.push(url.searchParams);
+    return url.pathname.endsWith('/explain') ? Response.json({ algebra: 'ask', plan: {} }) : ask();
+  });
+  for (const run of [ds.ask.bind(ds), ds.explain.bind(ds)]) {
+    await run('ASK {}', { at: 5, inference: { profile: 'owl-ql', maxDerived: 17 } });
+    const inherited = requests.at(-1);
+    assert.equal(inherited.get('at'), 'commit:5');
+    assert.equal(inherited.has('reasoning'), false);
+    assert.equal(inherited.get('reasoningProfile'), 'owl-ql');
+    assert.equal(inherited.get('maxDerived'), '17');
+    await run('ASK {}', { inference: { mode: 'off' } });
+    assert.equal(requests.at(-1).get('reasoning'), 'false');
+    await run('ASK {}', { inference: { mode: 'demand', profile: 'auto' } });
+    assert.equal(requests.at(-1).get('reasoning'), 'demand');
+    assert.equal(requests.at(-1).get('reasoningProfile'), 'auto');
+    const count = requests.length;
+    for (const inference of [
+      { mode: 'classify' },
+      { maxDerived: 0 },
+      { mode: 'off', profile: 'owl-ql' },
+      { mode: 'materialized', maxDerived: 1 },
+      { profile: 'unknown' },
+      { maxDerive: 1 },
+    ])
+      await assert.rejects(run('ASK {}', { inference }), InvalidInputError);
+    await assert.rejects(
+      run('ASK {}', { includeInferred: false, inference: { mode: 'auto' } }),
+      InvalidInputError,
+    );
+    assert.equal(requests.length, count);
+  }
+});

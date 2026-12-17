@@ -27,6 +27,8 @@ const QUERY_PARAMS: &[&str] = &[
     "named-graph-uri",
     "timeout",
     "reasoning",
+    "reasoningProfile",
+    "maxDerived",
     "at",
     "execution",
     "aggregate-errors",
@@ -59,6 +61,22 @@ macro_rules! op {
 // the SPARQL Protocol on a dataset (`query` itself goes in the URL of a GET and in the
 // form body of a POST)
 op!(
+    EXPLAIN,
+    "explainPost",
+    POST,
+    "/{ds}/explain",
+    &[
+        "at",
+        "reasoning",
+        "reasoningProfile",
+        "maxDerived",
+        "timeout",
+        "aggregate-errors"
+    ],
+    &[],
+    &["application/sparql-query"]
+);
+op!(
     SPARQL_GET,
     "sparqlQueryGet",
     GET,
@@ -69,6 +87,8 @@ op!(
         "named-graph-uri",
         "timeout",
         "reasoning",
+        "reasoningProfile",
+        "maxDerived",
         "at",
         "execution",
         "aggregate-errors"
@@ -172,7 +192,14 @@ op!(
     "runStoredQueryPost",
     POST,
     "/{ds}/queries/{name}",
-    &["timeout", "reasoning", "at", "version"],
+    &[
+        "timeout",
+        "reasoning",
+        "reasoningProfile",
+        "maxDerived",
+        "at",
+        "version"
+    ],
     &[],
     &["application/json"]
 );
@@ -322,6 +349,7 @@ op!(WHOAMI, "whoami", GET, "/$/whoami");
 /// Every operation above, for the contract test.
 #[cfg(test)]
 pub const ALL: &[&Op] = &[
+    &EXPLAIN,
     &SPARQL_GET,
     &SPARQL_POST,
     &UPDATE,

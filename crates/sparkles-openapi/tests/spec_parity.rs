@@ -189,3 +189,38 @@ fn evidence_schemas_match_document() {
         }
     }
 }
+
+#[test]
+fn query_and_explain_share_sparse_inference_parameters() {
+    let doc = checked_in_doc();
+    for path in ["/{ds}/sparql", "/{ds}/explain", "/{ds}/queries/{name}"] {
+        for method in ["get", "post"] {
+            let params = doc["paths"][path][method]["parameters"].as_array().unwrap();
+            let mode = if path == "/{ds}/sparql" {
+                "queryReasoning"
+            } else {
+                "queryReasoningCompat"
+            };
+            for key in [mode, "reasoningProfile", "maxDerived"] {
+                let reference = format!("#/components/parameters/{key}");
+                assert!(
+                    params.iter().any(|p| p["$ref"] == reference),
+                    "{method} {path} {key}"
+                );
+            }
+        }
+    }
+    let params = &doc["components"]["parameters"];
+    assert_eq!(
+        params["queryReasoningCompat"]["schema"]["type"],
+        serde_json::json!(["boolean", "string"])
+    );
+    assert_eq!(params["maxDerived"]["schema"]["minimum"], 1);
+    assert!(
+        params["reasoningProfile"]["schema"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "owl-ql")
+    );
+}

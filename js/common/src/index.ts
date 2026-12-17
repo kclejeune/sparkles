@@ -682,6 +682,12 @@ export interface OperationOptions {
   /** Optional latest-only progress callback for long-running operations. */
   onProgress?: (event: ProgressEvent) => void;
 }
+/** A historical read inherits today's policy. Profile selection is independent of query Auto. */
+export interface InferenceOverrides {
+  mode?: 'off' | 'materialized' | 'demand' | 'auto';
+  profile?: 'auto' | 'rdfs' | 'rdfs-simple' | 'owl-rl' | 'owl-ql';
+  maxDerived?: number;
+}
 export interface QueryOptions extends OperationOptions {
   /**
    * How the query runs. `auto`, the default, streams the plans that measured faster and
@@ -698,6 +704,8 @@ export interface QueryOptions extends OperationOptions {
   namedGraphs?: string[];
   /** Omit to inherit the dataset policy. False disables materialized and on-read inference. */
   includeInferred?: boolean;
+  /** Only demand and auto accept a profile or a positive fact limit. */
+  inference?: InferenceOverrides;
   at?: number | bigint | Date | string;
   maxRows?: number;
   maxMemoryBytes?: number;

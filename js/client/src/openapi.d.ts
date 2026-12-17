@@ -15649,7 +15649,7 @@ export interface components {
         limit: number;
         /** @description The local path appended to the hosted namespace IRI. */
         local: string;
-        /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+        /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
         maxDerived: number;
         /** @description A lower budget of the serialized result, in MiB. */
         maxResultMb: number;
@@ -15677,11 +15677,13 @@ export interface components {
         prefix: string;
         /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
         profile: "io";
-        /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+        /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
         queryReasoning: "true" | "false" | "materialized" | "demand" | "auto";
+        /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+        queryReasoningCompat: boolean | string;
         /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
         reasoning: boolean;
-        /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+        /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
         reasoningProfile: "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "owl-ql";
         /** @description Add a commit receipt to the body. */
         receipt: boolean;
@@ -30707,11 +30709,11 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
@@ -30923,11 +30925,11 @@ export interface operations {
                 "named-graph-uri"?: components["parameters"]["namedGraphUri"];
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
@@ -32022,10 +32024,18 @@ export interface operations {
             query: {
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
+                "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description The query. */
                 query: string;
             };
@@ -32059,10 +32069,18 @@ export interface operations {
             query?: {
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
+                "aggregate-errors"?: components["parameters"]["aggregateErrors"];
             };
             header?: never;
             path: {
@@ -33105,8 +33123,12 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -33178,8 +33200,12 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -33333,11 +33359,11 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
@@ -33421,11 +33447,11 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
@@ -33750,11 +33776,11 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
@@ -33838,11 +33864,11 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
-                /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
                 maxDerived?: components["parameters"]["maxDerived"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];

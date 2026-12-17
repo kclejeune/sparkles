@@ -761,7 +761,7 @@ pub(super) fn queries(p: &mut Paths) {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
             .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
-            .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
+            .params(&["format", "queryReasoningCompat", "reasoningProfile", "maxDerived", "nocache", "at", "send", "execution"])
             .q_int("version", "Run an older version.")
             .hdr_str("Sparkles-Query-Digest", "Run only the saved read with this digest. A mismatch or an update returns 412.")
             .hdr_str("Sparkles-Query-Owner", "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");

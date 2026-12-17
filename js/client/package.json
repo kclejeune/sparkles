@@ -21,6 +21,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "test": "pnpm --dir ../common build && npm run build && node --test test/*.test.mjs",
     "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/openapi.d.ts', 'dist/openapi.d.ts')\""
   },
   "dependencies": {

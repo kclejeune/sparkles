@@ -739,7 +739,15 @@ fn protocol(p: &mut Paths) {
         let mut o = op(m.clone(), "/{ds}/explain", id, "SPARQL", "Explain a query")
             .doc("The algebra and the plan, without running the query.")
             .see("explain")
-            .params(&["at", "reasoning", "nocache"]);
+            .params(&[
+                "at",
+                "queryReasoningCompat",
+                "reasoningProfile",
+                "maxDerived",
+                "nocache",
+                "timeout",
+                "aggregateErrors",
+            ]);
         o = if m == GET {
             o.q_req_str("query", "The query.")
         } else {

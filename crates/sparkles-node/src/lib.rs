@@ -10,8 +10,6 @@ mod admin;
 mod backups;
 mod catalog;
 mod environment;
-#[path = "../../sparkles-py/src/inference.rs"]
-mod inference;
 mod input;
 mod prepared;
 mod progress;
@@ -28,6 +26,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sparkles::embed::{GraphMatch, QuadPattern, TxnWorker};
 use sparkles::guard::WriteOptions;
+use sparkles::reasoning::policy as inference;
 use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::{Dataset, Error as EngineError};
 use std::collections::HashMap;
@@ -321,6 +320,15 @@ fn read_options(
     flag: Arc<AtomicBool>,
     write_view: bool,
 ) -> sparkles::Result<QueryOptions> {
+    resolved_read_options(ds, v, flag, write_view).map(|(opts, _)| opts)
+}
+
+fn resolved_read_options(
+    ds: &Dataset,
+    v: &Value,
+    flag: Arc<AtomicBool>,
+    write_view: bool,
+) -> sparkles::Result<(QueryOptions, Option<inference::Effective>)> {
     let mut opts = query_options(v, flag)?;
     let include = v
         .get("includeInferred")
@@ -331,7 +339,11 @@ fn read_options(
                 .ok_or_else(|| EngineError::invalid("includeInferred must be boolean"))
         })
         .transpose()?;
-    let mut policy = inference::Overrides::default();
+    let mut policy: inference::Overrides = match v.get("inference") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|e| EngineError::invalid(format!("invalid inference options: {e}")))?,
+        None => Default::default(),
+    };
     policy.inherit_materialized = true;
     if write_view {
         if !v["at"].is_null() {
@@ -340,10 +352,11 @@ fn read_options(
             ));
         }
         policy.apply_write(ds, include, &mut opts)?;
+        Ok((opts, None))
     } else {
-        policy.apply(ds, include, &mut opts)?;
+        let effective = policy.apply(ds, include, &mut opts)?;
+        Ok((opts, Some(effective)))
     }
-    Ok(opts)
 }
 
 fn query_snapshot(
@@ -2406,5 +2419,43 @@ mod history_error_tests {
             "wire-error close with buffered rows must record a terminal status, not open"
         );
         assert_eq!(parsed["sentRows"], 2);
+    }
+}
+
+#[cfg(all(test, feature = "reasoning"))]
+mod inference_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_query_and_explain_options_use_the_current_setting() {
+        let ds = Dataset::memory();
+        ds.set_query_reasoning(Some(
+            inference::setting(json!({
+                "default":"demand", "profile":"rdfs", "budget":{"maxDerived":17,"maxUnion":42}
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        let resolve = |v: Value| resolved_read_options(&ds, &v, Arc::default(), false);
+        let (opts, effective) =
+            resolve(json!({"at":"commit:0","inference":{"profile":"owl-ql"}})).unwrap();
+        let effective = json!(effective);
+        assert!(opts.reasoning.is_some());
+        assert_eq!(effective["mode"], "demand");
+        assert_eq!(effective["profile"], "owl-ql");
+        assert_eq!(effective["maxDerived"], 17);
+        assert_eq!(effective["maxUnion"], 42);
+        let (off, _) = resolve(json!({"inference":{"mode":"off"}})).unwrap();
+        assert!(
+            off.reasoning.is_none() && off.rdfs.is_none() && off.default_graph_extra.is_empty()
+        );
+        for v in [
+            json!({"inference":{"mode":"classify"}}),
+            json!({"inference":{"maxDerived":0}}),
+            json!({"inference":{"mode":"off","profile":"owl-ql"}}),
+            json!({"includeInferred":false,"inference":{"mode":"auto"}}),
+        ] {
+            assert!(resolve(v).is_err());
+        }
     }
 }

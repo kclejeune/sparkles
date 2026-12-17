@@ -978,9 +978,9 @@ fn run_admin(
             deadline: ctl.deadline,
         })?)?,
         "explain" => {
-            let opts = read_options(ds, v, flag, false)?;
+            let (opts, effective) = resolved_read_options(ds, v, flag, false)?;
             let (text, plan) = sparkles::sparql::explain(query_snapshot(ds, v, &opts)?, text(a, "query")?, &opts)?;
-            json!({ "text": text, "plan": plan })
+            json!({ "text": text, "plan": plan, "inference": effective })
         }
         "clearCache" => {
             ds.clear_cache();

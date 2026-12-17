@@ -205,6 +205,9 @@ impl Endpoint {
         let r = self.wait(self.inner.query_with(query, opts))?;
         Ok(QueryResults::wrap(r, &self.rt))
     }
+    pub fn explain(&self, query: &str, opts: &QueryOptions) -> Result<crate::Explanation> {
+        self.wait(self.inner.explain(query, opts))
+    }
     pub fn select(&self, query: &str) -> Result<Solutions> {
         self.query(query)?.into_solutions()
     }

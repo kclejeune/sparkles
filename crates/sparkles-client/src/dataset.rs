@@ -310,8 +310,8 @@ impl Dataset {
         if let Some(at) = &opts.at {
             r.param("at", at.to_string());
         }
-        if let Some(on) = opts.reasoning {
-            r.param("reasoning", on.to_string());
+        for (key, value) in opts.inference_params()? {
+            r.param(key, value);
         }
         if let Some(t) = opts.server_timeout {
             r.param("timeout", t.as_secs_f64().to_string());

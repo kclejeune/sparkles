@@ -39,6 +39,40 @@ pub enum QueryMethod {
     Post,
 }
 
+/// Query Auto chooses how to answer a pattern. It never requests classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceMode {
+    Off,
+    Materialized,
+    Demand,
+    Auto,
+}
+
+/// A rule profile override, independent of the query mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceProfile {
+    Auto,
+    Rdfs,
+    RdfsSimple,
+    OwlRl,
+    OwlQl,
+}
+
+/// Omitted fields inherit the dataset's current policy, also for a historical read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InferenceOverrides {
+    pub mode: Option<InferenceMode>,
+    pub profile: Option<InferenceProfile>,
+    pub max_derived: Option<std::num::NonZeroU64>,
+}
+
+/// The algebra and execution plan returned by Explain.
+#[derive(Debug, serde::Deserialize)]
+pub struct Explanation {
+    pub algebra: String,
+    pub plan: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Options of a query.
 #[derive(Clone, Debug, Default)]
 pub struct QueryOptions {
@@ -46,6 +80,7 @@ pub struct QueryOptions {
     pub(crate) execution: Option<Execution>,
     pub(crate) server_timeout: Option<Duration>,
     pub(crate) reasoning: Option<bool>,
+    inference: InferenceOverrides,
     pub(crate) aggregate_errors: Option<AggregateErrors>,
     pub(crate) default_graphs: Vec<String>,
     pub(crate) named_graphs: Vec<String>,
@@ -78,6 +113,58 @@ impl QueryOptions {
         self.reasoning = Some(on);
         self
     }
+    /// Set sparse inference overrides. A mode conflicts with the boolean reasoning option.
+    pub fn inference(mut self, overrides: InferenceOverrides) -> Self {
+        self.inference = overrides;
+        self
+    }
+
+    pub(crate) fn inference_params(&self) -> Result<Vec<(&'static str, String)>> {
+        let InferenceOverrides {
+            mode,
+            profile,
+            max_derived,
+        } = self.inference;
+        if mode.is_some() && self.reasoning.is_some() {
+            return Err(Error::config("choose either reasoning or inference.mode"));
+        }
+        if (self.reasoning.is_some()
+            || matches!(mode, Some(InferenceMode::Off | InferenceMode::Materialized)))
+            && (profile.is_some() || max_derived.is_some())
+        {
+            return Err(Error::config(
+                "profile and maxDerived require demand or auto reasoning",
+            ));
+        }
+        let mut params = Vec::new();
+        if let Some(on) = self.reasoning {
+            params.push(("reasoning", on.to_string()));
+        }
+        if let Some(mode) = mode {
+            let name = match mode {
+                InferenceMode::Off => "false",
+                InferenceMode::Materialized => "materialized",
+                InferenceMode::Demand => "demand",
+                InferenceMode::Auto => "auto",
+            };
+            params.push(("reasoning", name.into()));
+        }
+        if let Some(profile) = profile {
+            let name = match profile {
+                InferenceProfile::Auto => "auto",
+                InferenceProfile::Rdfs => "rdfs",
+                InferenceProfile::RdfsSimple => "rdfs-simple",
+                InferenceProfile::OwlRl => "owl-rl",
+                InferenceProfile::OwlQl => "owl-ql",
+            };
+            params.push(("reasoningProfile", name.into()));
+        }
+        if let Some(limit) = max_derived {
+            params.push(("maxDerived", limit.to_string()));
+        }
+        Ok(params)
+    }
+
     /// How the query's MIN, MAX, AVG and GROUP_CONCAT treat errors, over the dataset's
     /// setting (Sparkles only, the `aggregate-errors` parameter).
     pub fn aggregate_errors(mut self, reading: AggregateErrors) -> Self {
@@ -405,6 +492,37 @@ impl Endpoint {
         Quads::from_response(self.client.send(r).await?)
     }
 
+    /// Explain a Sparkles query without executing it.
+    pub async fn explain(&self, query: &str, opts: &QueryOptions) -> Result<Explanation> {
+        self.sparkles_only("explain")?;
+        if opts.execution.is_some()
+            || !opts.default_graphs.is_empty()
+            || !opts.named_graphs.is_empty()
+        {
+            return Err(Error::config(
+                "Explain does not support execution or graph selectors",
+            ));
+        }
+        let mut r = self.req(&routes::EXPLAIN, &self.query_url)?;
+        for (key, value) in opts.inference_params()? {
+            r.param(key, value);
+        }
+        if let Some(at) = &opts.at {
+            r.param("at", at.to_string());
+        }
+        if let Some(m) = opts.aggregate_errors {
+            r.param("aggregate-errors", m.as_str());
+        }
+        if let Some(t) = opts.server_timeout {
+            r.param("timeout", secs(t));
+        }
+        r.safe = true;
+        r.call = opts.call.clone();
+        r.accept = Some("application/json");
+        r.body(ReqBody::text("application/sparql-query", query));
+        crate::client::read_typed(self.client.send(r).await?).await
+    }
+
     fn query_req(&self, query: &str, opts: &QueryOptions, accept: &'static str) -> Result<Req> {
         // the protocol's parameters, and Sparkles' (in the URL either way)
         let mut protocol: Vec<(&str, String)> = vec![("query", query.to_string())];
@@ -423,9 +541,9 @@ impl Endpoint {
             self.sparkles_only("at")?;
             extra.push(("at", at.to_string()));
         }
-        if let Some(r) = opts.reasoning {
-            self.sparkles_only("reasoning")?;
-            extra.push(("reasoning", r.to_string()));
+        for pair in opts.inference_params()? {
+            self.sparkles_only(pair.0)?;
+            extra.push(pair);
         }
         if let Some(mode) = opts.execution {
             self.sparkles_only("execution")?;
@@ -1040,6 +1158,47 @@ mod tests {
         assert_eq!(message_header("fix labels"), "fix labels");
         assert_eq!(message_header("café"), "UTF-8''caf%C3%A9");
         assert_eq!(message_header("utf-8''x"), "UTF-8''utf%2D8%27%27x");
+    }
+
+    #[test]
+    fn inference_is_sparse_and_independent_of_execution() {
+        let ds = Client::new("http://localhost:3030")
+            .unwrap()
+            .dataset("example");
+        let opts = QueryOptions::new().at(4).inference(InferenceOverrides {
+            profile: Some(InferenceProfile::OwlQl),
+            max_derived: std::num::NonZeroU64::new(17),
+            ..Default::default()
+        });
+        for method in [QueryMethod::Get, QueryMethod::Post] {
+            let r = ds
+                .query_req("ASK {}", &opts.clone().method(method), QUERY_ACCEPT)
+                .unwrap();
+            assert!(!r.query.iter().any(|(k, _)| k == "reasoning"));
+            for (k, v) in [
+                ("at", "commit:4"),
+                ("reasoningProfile", "owl-ql"),
+                ("maxDerived", "17"),
+            ] {
+                assert!(r.query.contains(&(k.into(), v.into())));
+            }
+        }
+        assert!(opts.clone().reasoning(false).inference_params().is_err());
+        assert!(
+            Endpoint::new("https://example.org")
+                .unwrap()
+                .query_req("ASK {}", &opts, QUERY_ACCEPT)
+                .is_err()
+        );
+        let off = QueryOptions::new().inference(InferenceOverrides {
+            mode: Some(InferenceMode::Off),
+            ..Default::default()
+        });
+        assert_eq!(
+            off.inference_params().unwrap(),
+            [("reasoning", "false".into())]
+        );
+        assert!(off.reasoning(true).inference_params().is_err());
     }
 
     #[test]
