@@ -1212,6 +1212,94 @@ mod tests {
         assert_eq!(count(&reopened), 1);
     }
 
+    /// Compare single writes with and without the offline part of each build.
+    /// A sample counts only if the worker is still building when it finishes.
+    #[test]
+    #[ignore]
+    fn measure_writes_during_text_preparation() {
+        let _serial = serial();
+        for group_commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let store = Arc::new(
+                Store::open(
+                    root,
+                    StoreOptions {
+                        group_commit,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            use std::fmt::Write;
+            let mut data = String::new();
+            for i in 0..20_000 {
+                writeln!(&mut data, "<urn:s{i}> <urn:p> \"string {i}\" .").unwrap();
+            }
+            store
+                .load(&[Source::from_bytes(
+                    data.into_bytes(),
+                    RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+            let mut next = 0;
+            let mut sample = |phase, done: &AtomicBool| {
+                let mut times = Vec::new();
+                for _ in 0..31 {
+                    let u = format!("INSERT DATA {{ <urn:x{next}> <urn:p> \"fox\" }}");
+                    next += 1;
+                    let start = Instant::now();
+                    update(&store, &u);
+                    let elapsed = start.elapsed();
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    times.push(elapsed);
+                }
+                assert!(!times.is_empty(), "no overlapping writes for {phase}");
+                times.sort_unstable();
+                eprintln!(
+                    "group={group_commit} phase={phase} n={} median_us={}",
+                    times.len(),
+                    times[times.len() / 2].as_micros()
+                );
+            };
+            for (idle, phase, max_hits) in [
+                ("disabled", "enable", 1000),
+                ("active", "reconfigure", 2000),
+            ] {
+                sample(idle, &AtomicBool::new(false));
+                let mut admitted = Pause::new(root, "admitted");
+                let done = Arc::new(AtomicBool::new(false));
+                let key = (root.to_path_buf(), "built");
+                let finished = done.clone();
+                hooks().lock().insert(
+                    key.clone(),
+                    Arc::new(move || finished.store(true, Ordering::Release)),
+                );
+                let worker = store.clone();
+                let task = std::thread::spawn(move || {
+                    worker.enable_text(TextConfig {
+                        max_hits,
+                        ..Default::default()
+                    })
+                });
+                admitted.reached();
+                let start = Instant::now();
+                admitted.resume();
+                sample(phase, &done);
+                assert_eq!(task.join().unwrap().unwrap().state, "ready");
+                hooks().lock().remove(&key);
+                eprintln!(
+                    "group={group_commit} phase={phase} total_ms={}",
+                    start.elapsed().as_millis()
+                );
+            }
+            assert_eq!(count(&store), next);
+        }
+    }
+
     #[test]
     fn online_configuration_serves_the_active_index_and_catches_writes() {
         let _serial = serial();

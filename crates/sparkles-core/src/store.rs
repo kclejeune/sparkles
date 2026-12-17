@@ -9317,7 +9317,11 @@ impl Store {
             ));
         }
         let base = guard.staged.clone().unwrap_or_else(|| self.snapshot());
-        let mark = base.generation.dvocab.mark();
+        // Keep the predecessor's reservation boundary even if this transaction
+        // drains the group before admission. Abandoned terms beyond it remain
+        // addressable by existing transaction views and need a new reservation.
+        let reserved = guard.staged.as_ref().map_or(0, |s| s.dvocab_len);
+        let mark = base.generation.dvocab.mark_with_reserved_prefix(reserved);
         let start_bnode = guard.next_bnode;
         WriteTxn {
             _callback_owner: crate::sparql::extensions::WriterOwner::enter(self),
@@ -14147,14 +14151,17 @@ impl WriteTxn<'_> {
     }
 
     /// The pending dictionary and annotation records counted with a persistent commit.
-    fn pending_storage_bytes(&self, terms_from: u64, message: Option<&str>) -> (u64, u64) {
+    fn pending_storage_bytes(&self, terms_from: u64, message: Option<&str>) -> Result<(u64, u64)> {
         if self.store.root.is_none() {
-            return (0, 0);
+            return Ok((0, 0));
         }
-        (
-            self.base.generation.dvocab.key_bytes(terms_from),
+        Ok((
+            self.base
+                .generation
+                .dvocab
+                .key_bytes(terms_from, || self.opts.check())?,
             crate::annotations::record_len(message, self.store.commit_digests()),
-        )
+        ))
     }
 
     /// The most this commit may preallocate in the WAL past its records (see
@@ -15086,16 +15093,16 @@ fn sync_commit_reused(
 fn commit_direct(
     direct: &mut wal::DirectLog,
     at: u64,
-    data: &[u8],
+    data: &[std::io::IoSlice<'_>],
     dvocab: &DeltaVocab,
     worker: &mut crate::vocab::LazySync,
     upto: u64,
 ) -> Result<bool> {
     if !dvocab.needs_sync_to(upto) {
-        return Ok(direct.write(at, data)?);
+        return Ok(direct.write_frames(at, data)?);
     }
     let pending = dvocab.sync_on(worker, true, upto);
-    let written = direct.write(at, data);
+    let written = direct.write_frames(at, data);
     let vocab = match pending {
         Some(pending) => pending.wait(),
         None => dvocab.sync_direct_to(upto),
@@ -15371,18 +15378,21 @@ pub(crate) fn replay_wal(
                 // A newly allocated file may contain only zeros. A zero
                 // header followed by real data must still be refused.
                 let mut rest = [0; 8192];
-                loop {
-                    let n = reader.read(&mut rest)?;
-                    if n == 0 {
-                        return Ok(out);
-                    }
+                let mut pos = WAL_REC as u64;
+                while pos < extent {
+                    let n = (extent - pos).min(rest.len() as u64) as usize;
+                    reader.read_exact(&mut rest[..n])?;
                     if rest[..n].iter().any(|&b| b != 0) {
-                        return Err(Error::Corrupt(format!(
-                            "{}: zero WAL header before data",
-                            from.path.display()
-                        )));
+                        return Err(wal::zero_header_damage(from.path, extent));
                     }
+                    const STRIDE: u64 = 65_536 * WAL_REC as u64;
+                    let next = pos + n as u64;
+                    if next / STRIDE != pos / STRIDE {
+                        check(next / WAL_REC as u64, &out.delta)?;
+                    }
+                    pos = next;
                 }
+                return Ok(out);
             }
             wal_version = wal::version_at_start(rec, extent, from.path)?;
         }

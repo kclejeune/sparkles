@@ -327,7 +327,7 @@ impl Store {
         }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
         let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
-        let mut terms_from = txn.mark.entries();
+        let mut terms_from = txn.mark.unreserved_from;
         let mut wal_file = FileProjection {
             end: txn.guard.wal_len,
             alloc: txn.guard.tail.alloc(),
@@ -447,7 +447,7 @@ impl Store {
             // Only this step's WAL records plus its own marker, even on a zero-net step.
             let wal_bytes = txn.wal_bytes() - start as u64 * WAL_REC as u64;
             let (vocab_bytes, annotation) =
-                txn.pending_storage_bytes(terms_from, txn.opts.message.as_deref());
+                txn.pending_storage_bytes(terms_from, txn.opts.message.as_deref())?;
             let pending = wal_bytes
                 .saturating_add(vocab_bytes)
                 .saturating_add(annotation);

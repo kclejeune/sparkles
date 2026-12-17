@@ -40,9 +40,11 @@
 
 use super::*;
 
+#[cfg(test)]
+mod frames_tests;
 pub(super) mod probe;
 use crate::budgeted::{Control, Stride, Unlimited};
-use std::io::{BufReader, Seek, SeekFrom};
+use std::io::{BufReader, IoSlice, Seek, SeekFrom};
 
 /// The first eight bytes of a log's header record.
 pub const MAGIC: [u8; 8] = *b"\x89SPKWAL\n";
@@ -257,7 +259,7 @@ pub(crate) fn encode_txn(
     next_bnode: u64,
     seal: Seal,
 ) -> Result<Vec<u8>> {
-    encode_txn_with_control(ops, &[], configuration, next_bnode, seal)
+    encode_txn_with_control(ops, &[], configuration, next_bnode, seal, || Ok(()))
 }
 
 /// [`encode_txn`] with the encoded control `frame` of the transaction, when it is not
@@ -270,14 +272,24 @@ pub(crate) fn encode_txn_with_control(
     configuration: crate::history::ConfigurationBinding,
     next_bnode: u64,
     seal: Seal,
+    mut check: impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
+    check()?;
     let control_records = frame.len().div_ceil(crate::control::CHUNK);
-    let mut data = Vec::with_capacity(
-        (ops.len() + control_records + 1 + usize::from(configuration.configuration().is_some()))
-            * WAL_REC,
-    );
+    let bytes = ops
+        .len()
+        .checked_add(control_records)
+        .and_then(|n| n.checked_add(1 + usize::from(configuration.configuration().is_some())))
+        .and_then(|n| n.checked_mul(WAL_REC))
+        .ok_or_else(|| Error::invalid("WAL transaction size overflow"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(bytes)
+        .map_err(|_| Error::invalid("cannot allocate WAL transaction"))?;
     let mut rec = [0u8; WAL_REC];
-    for (op, q) in ops {
+    for (i, (op, q)) in ops.iter().enumerate() {
+        if i != 0 && i.is_multiple_of(4096) {
+            check()?;
+        }
         rec[0] = *op;
         for j in 0..4 {
             rec[1 + j * 8..9 + j * 8].copy_from_slice(&q[j].0.to_le_bytes());
@@ -286,7 +298,10 @@ pub(crate) fn encode_txn_with_control(
     }
     let mut control_flags = 0;
     if !frame.is_empty() {
-        for chunk in crate::control::chunks(frame) {
+        for (i, chunk) in crate::control::chunks(frame).enumerate() {
+            if i.is_multiple_of(4096) {
+                check()?;
+            }
             rec[0] = WAL_CONTROL;
             rec[1..].copy_from_slice(&chunk);
             data.extend_from_slice(&rec);
@@ -305,6 +320,7 @@ pub(crate) fn encode_txn_with_control(
         seal.unfenced,
         &data,
     );
+    check()?;
     data.extend_from_slice(&rec);
     Ok(data)
 }
@@ -399,6 +415,16 @@ pub(crate) fn header_version(rec: &[u8], path: &Path) -> Result<u32> {
 /// refuses with the dump-and-reload message (spec X16 Phase 1).
 pub(crate) const HEADERLESS_VERSION: u32 = 0;
 
+/// Opening and probing a WAL report the same damage for a zero header
+/// with data after it. The extent includes the header itself.
+pub(super) fn zero_header_damage(path: &Path, extent: u64) -> Error {
+    Error::Corrupt(format!(
+        "{}: the header record is zeros, but {} bytes follow it",
+        path.display(),
+        extent.saturating_sub(WAL_REC as u64)
+    ))
+}
+
 /// The version of a log whose first bytes are `first` and whose length is `total`. A
 /// log whose first record is not a header record is the pre-release headerless form,
 /// version 0, and is refused. A header that a crash at the log's creation tore before
@@ -416,10 +442,7 @@ pub(super) fn version_at_start(first: &[u8], total: u64, path: &Path) -> Result<
             if total <= WAL_REC as u64 {
                 Ok(PLAIN_VERSION)
             } else {
-                Err(Error::Corrupt(format!(
-                    "{}: the header record is zeros, but {total} bytes follow it",
-                    path.display()
-                )))
+                Err(zero_header_damage(path, total))
             }
         }
         Some(_) => {
@@ -506,7 +529,10 @@ pub(super) fn allocation_after_write(alloc: u64, end: u64, prealloc: u64) -> u64
         return alloc.max(end);
     }
     let step = alloc.max(PREALLOC_MIN).min(prealloc);
-    (end + step).next_multiple_of(4096).min(end + prealloc)
+    end.checked_add(step)
+        .and_then(|n| n.checked_next_multiple_of(4096))
+        .unwrap_or(u64::MAX)
+        .min(end.saturating_add(prealloc))
 }
 
 /// Write a transaction's records `data` at byte `at` of the log file, its logical end,
@@ -523,8 +549,69 @@ pub(crate) fn write_commit(
     data: &[u8],
     prealloc: u64,
 ) -> std::io::Result<()> {
-    let end = at + data.len() as u64;
+    let end = at
+        .checked_add(data.len() as u64)
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
     write_all_at(file, data, at)?;
+    pad_commit(file, end, alloc, prealloc)
+}
+
+/// The fence already owns each frame. Advance only the stack descriptors on
+/// a short write, leaving the queue and its byte charges intact until sync.
+#[cfg(any(target_os = "linux", test))]
+fn write_all_frames(
+    mut frames: &mut [IoSlice<'_>],
+    mut at: u64,
+    mut write: impl FnMut(&[IoSlice<'_>], u64) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    while !frames.is_empty() {
+        match write(frames, at) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                IoSlice::advance_slices(&mut frames, n);
+                at = at
+                    .checked_add(n as u64)
+                    .ok_or(std::io::ErrorKind::InvalidInput)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A sealed prefix consists of at most MAX_COMMITS nonempty frames. Pad
+/// only after the entire contiguous prefix has been written.
+pub(super) fn write_prefix(
+    file: &File,
+    at: u64,
+    alloc: &mut u64,
+    frames: &mut [IoSlice<'_>],
+    prealloc: u64,
+) -> std::io::Result<()> {
+    if let [one] = frames {
+        return write_commit(file, at, alloc, one, prealloc);
+    }
+    let end = frames
+        .iter()
+        .try_fold(at, |pos, frame| pos.checked_add(frame.len() as u64))
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    #[cfg(target_os = "linux")]
+    write_all_frames(frames, at, |bufs, offset| {
+        rustix::io::pwritev(file, bufs, offset).map_err(Into::into)
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut pos = at;
+        for frame in frames {
+            write_all_at(file, frame, pos)?;
+            pos += frame.len() as u64;
+        }
+    }
+    pad_commit(file, end, alloc, prealloc)
+}
+
+fn pad_commit(file: &File, end: u64, alloc: &mut u64, prealloc: u64) -> std::io::Result<()> {
     if end <= *alloc {
         return Ok(());
     }
@@ -533,14 +620,24 @@ pub(crate) fn write_commit(
         return Ok(());
     }
     let to = allocation_after_write(*alloc, end, prealloc);
-    let zeros = vec![0u8; ((to - end) as usize).min(1 << 20)];
-    let mut pos = end;
+    zero_range(file, end, to)?;
+    *alloc = to;
+    Ok(())
+}
+
+/// Both preallocation and vocabulary rollback can span large ranges. Keep
+/// scratch independent of the range length and leave synchronization to
+/// the owner of the fence. Once rollback starts it must finish or poison.
+pub(crate) fn zero_range(file: &File, mut pos: u64, to: u64) -> std::io::Result<()> {
+    static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+    if pos > to {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     while pos < to {
-        let n = (to - pos).min(zeros.len() as u64) as usize;
-        write_all_at(file, &zeros[..n], pos)?;
+        let n = (to - pos).min(ZEROS.len() as u64) as usize;
+        write_all_at(file, &ZEROS[..n], pos)?;
         pos += n as u64;
     }
-    *alloc = to;
     Ok(())
 }
 
@@ -644,8 +741,9 @@ impl DirectLog {
     /// (so the write changes no file size), and the write is at most `DIRECT_MAX` bytes.
     pub fn fits(at: u64, len: usize, alloc: u64) -> bool {
         let start = at - at % BLOCK;
-        let end = (at + len as u64).next_multiple_of(BLOCK);
-        end <= alloc && end - start <= DIRECT_MAX as u64
+        at.checked_add(len as u64)
+            .and_then(|end| end.checked_next_multiple_of(BLOCK))
+            .is_some_and(|end| end <= alloc && end - start <= DIRECT_MAX as u64)
     }
 
     /// Forget the copy of the last block: the file was written another way, and its
@@ -668,9 +766,26 @@ impl DirectLog {
     /// and syncs them. Any other error leaves the log in an unknown state, as a failed
     /// buffered write does.
     pub fn write(&mut self, at: u64, data: &[u8]) -> std::io::Result<bool> {
+        self.write_frames(at, &[IoSlice::new(data)])
+    }
+
+    /// Copy the sealed records straight into the existing aligned window.
+    pub(super) fn write_frames(
+        &mut self,
+        at: u64,
+        frames: &[IoSlice<'_>],
+    ) -> std::io::Result<bool> {
         let start = at - at % BLOCK;
-        let end = at + data.len() as u64;
-        let len = (end.next_multiple_of(BLOCK) - start) as usize;
+        let end = frames
+            .iter()
+            .try_fold(at, |pos, frame| pos.checked_add(frame.len() as u64))
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let len = end
+            .checked_next_multiple_of(BLOCK)
+            .filter(|n| *n - start <= DIRECT_MAX as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            - start;
+        let len = len as usize;
         let head = (at - start) as usize;
         let (off, block, cached) = (self.off, self.block, self.end);
         let win = &mut self.raw[off..off + DIRECT_MAX];
@@ -683,8 +798,12 @@ impl DirectLog {
                 return refused(e);
             }
         }
-        win[head..head + data.len()].copy_from_slice(data);
-        win[head + data.len()..len].fill(0);
+        let mut pos = head;
+        for frame in frames {
+            win[pos..pos + frame.len()].copy_from_slice(frame);
+            pos += frame.len();
+        }
+        win[pos..len].fill(0);
         self.block = start;
         if let Err(e) = write_all_at(&self.file, &win[..len], start) {
             return refused(e);
@@ -2194,7 +2313,13 @@ mod tests {
                 write_commit(&log, at, &mut alloc, &data, 64 << 10).unwrap();
                 log.sync_data().unwrap();
             } else {
-                assert!(direct.write(at, &data).unwrap(), "commit {i}");
+                let (a, b) = data.split_at(WAL_REC);
+                assert!(
+                    direct
+                        .write_frames(at, &[IoSlice::new(a), IoSlice::new(b)])
+                        .unwrap(),
+                    "commit {i}"
+                );
             }
             at += data.len() as u64;
             expect.extend_from_slice(&data);
@@ -2537,6 +2662,7 @@ mod tests {
             crate::history::ConfigurationBinding::LegacyUnbound,
             0,
             seal,
+            || Ok(()),
         )
         .unwrap();
         let mut alloc = WAL_REC as u64;

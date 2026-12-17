@@ -6,7 +6,7 @@
 //! keys is decoded, merged with the delta and encoded again into as few blocks as its
 //! rows need, of even size. Every other block is copied byte for byte, so the new
 //! permutation reads the same as a full build of the same quads would, block boundaries
-//! aside. The vocabulary is copied, so a delta that adds terms needs a full build: the
+//! aside. The vocabulary is shared, so a delta that adds terms needs a full build: the
 //! base vocabulary's ids follow the order of its terms, and a new term in the middle
 //! would change the id of every term after it. The statistics are updated from the delta
 //! and exact counts of the old generation, and the predicate patterns from the old
@@ -384,6 +384,10 @@ fn rewrite(
                     let mine = |k: &&Key| last.is_none_or(|l| **k <= l);
                     let block = idx.decode_block(b)?;
                     for i in 0..block.len() {
+                        // A run of deletions never reaches the emitter's poll.
+                        if i.is_multiple_of(4096) {
+                            interrupt()?;
+                        }
                         let k = block.key(i);
                         while let Some(n) = ins.next_if(|n| mine(n) && **n < k) {
                             emit(&mut w, *n)?;
@@ -422,7 +426,7 @@ fn rewrite(
 }
 
 /// Write the generation of `snap` (base and delta) to `dir` by `plan`: the vocabulary
-/// copied, the permutations rewritten where the delta touches them, the statistics
+/// shared, the permutations rewritten where the delta touches them, the statistics
 /// updated.
 pub(crate) fn write(
     snap: &Snapshot,
@@ -443,6 +447,10 @@ pub(crate) fn write(
             .ok_or_else(|| Error::invalid("the generation has no index files"))?,
     };
     std::fs::create_dir_all(dir)?;
+    // Only these immutable, generation-local files are identical in their
+    // entirety. Each directory owns its own name, so dropping either generation
+    // leaves the other readable. Never link the mutable delta vocabulary or WAL.
+    let mut reflink = true;
     for f in [
         "vocab.dat",
         "vocab.off",
@@ -450,11 +458,20 @@ pub(crate) fn write(
         crate::vocab::numeric::FILE,
         crate::vocab::fsst::FILE,
     ] {
-        match std::fs::copy(from.join(f), dir.join(f)) {
-            Ok(_) => File::open(dir.join(f))?.sync_all()?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        interrupt()?;
+        let src = from.join(f);
+        let meta = match src.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
-        }
+        };
+        // A relative symlink need not resolve in the new generation.
+        let mode = if meta.is_file() {
+            CloneMode::Link
+        } else {
+            CloneMode::Auto
+        };
+        super::clone::share_file(&src, &dir.join(f), meta.len(), mode, &mut reflink, None)?;
     }
     interrupt()?;
     // the permutations and the statistics, which read only the old generation

@@ -264,6 +264,9 @@ fn encode_chunk(out: &mut Vec<u8>, first: u64, keys: &[Arc<[u8]>], header: bool)
 #[derive(Clone, Copy, Debug)]
 pub struct VocabMark {
     entries: u64,
+    /// First term still needing admission, in generation-wide ID order.
+    /// This can precede `entries` after a transaction was abandoned.
+    pub(crate) unreserved_from: u64,
     /// the file's entries written to it, and where they end
     written: u64,
     end: u64,
@@ -922,11 +925,26 @@ impl DeltaVocab {
     /// The bytes that entries `from` onwards take in a chunk of the file, without the
     /// chunk's header: what a group commit's quota counts for its terms before its fence
     /// writes them.
-    pub(crate) fn key_bytes(&self, from: u64) -> u64 {
+    pub(crate) fn key_bytes(
+        &self,
+        from: u64,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<u64> {
         let v = self.inner.read();
-        v.keys
+        let keys = v
+            .keys
             .get(from as usize..)
-            .map_or(0, |k| k.iter().map(|k| 4 + k.len() as u64).sum())
+            .ok_or_else(|| Error::invalid("delta vocabulary reservation past the last term"))?;
+        let mut bytes = 0u64;
+        for (i, key) in keys.iter().enumerate() {
+            if i != 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
+            bytes = bytes
+                .checked_add(4 + key.len() as u64)
+                .ok_or_else(|| Error::invalid("delta vocabulary reservation overflow"))?;
+        }
+        Ok(bytes)
     }
 
     /// Framing added when a fence writes the keys from this step. The caller tracks
@@ -945,17 +963,25 @@ impl DeltaVocab {
 
     /// Where the vocabulary ends now, for a later [`rollback`](Self::rollback).
     pub fn mark(&self) -> VocabMark {
+        self.mark_with_reserved_prefix(0)
+    }
+
+    /// A queued predecessor owns a reservation through `reserved`, even
+    /// while its fence is writing. A linked file starts after its base.
+    pub(crate) fn mark_with_reserved_prefix(&self, reserved: u64) -> VocabMark {
         match &self.file {
             Some(f) => {
                 let f = f.lock();
                 VocabMark {
                     entries: self.len(),
+                    unreserved_from: reserved.max(f.base + f.written),
                     written: f.written,
                     end: f.end,
                 }
             }
             None => VocabMark {
                 entries: self.len(),
+                unreserved_from: 0,
                 written: 0,
                 end: 0,
             },
@@ -986,9 +1012,7 @@ impl DeltaVocab {
         }
         let to = m.end;
         f.forget_direct_block();
-        let zeros = vec![0u8; (f.end - to) as usize];
-        let cut = wal::write_commit(&f.file, to, &mut f.alloc, &zeros, 0)
-            .and_then(|_| f.file.sync_data());
+        let cut = wal::zero_range(&f.file, to, f.end).and_then(|_| f.file.sync_data());
         if let Err(e) = cut {
             f.failed = true;
             return Err(e.into());
@@ -1525,9 +1549,18 @@ mod tests {
         // a term of a transaction that committed nothing, still pending
         v.insert(b"<urn:kept>").unwrap();
         let mark = v.mark();
-        v.insert(b"<urn:dropped>").unwrap();
+        // Cross several zeroing windows and end part-way through the last.
+        v.insert(&vec![b'x'; (256 << 10) + 13]).unwrap();
         v.flush().unwrap();
+        let (end, _, alloc) = v.file_state();
+        assert!(end - mark.end > 256 << 10);
         v.rollback(&mark).unwrap();
+        assert_eq!(v.file_state(), (mark.end, mark.end, alloc));
+        assert!(
+            std::fs::read(&path).unwrap()[mark.end as usize..]
+                .iter()
+                .all(|&b| b == 0)
+        );
         assert_eq!(v.len(), 2);
         assert!(v.needs_sync());
         v.insert(b"<urn:next>").unwrap();

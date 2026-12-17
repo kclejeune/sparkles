@@ -21,6 +21,7 @@
 use super::*;
 use parking_lot::Condvar;
 use std::collections::VecDeque;
+use std::io::IoSlice;
 use std::sync::atomic::AtomicU8;
 use std::time::Duration;
 
@@ -807,22 +808,32 @@ impl Store {
         // would write over or past records that are not this prefix's.
         if io.end != at
             || batch.windows(2).any(|w| w[1].wal_start != w[0].wal_end)
-            || batch.iter().any(|p| !Arc::ptr_eq(&p.tail, tail))
+            || batch.iter().any(|p| {
+                !Arc::ptr_eq(&p.tail, tail)
+                    || p.wal_start.checked_add(p.data.len() as u64) != Some(p.wal_end)
+            })
         {
             return Err(Error::Corrupt(format!(
                 "a group commit fence would write at byte {at} of a log written up to byte {}",
                 io.end
             )));
         }
-        let joined;
-        let data: &[u8] = if batch.len() == 1 {
-            &first.data
+        let len = usize::try_from(last.wal_end - at)
+            .map_err(|_| Error::Corrupt("WAL prefix length overflow".into()))?;
+        let mut single;
+        let mut slots;
+        let frames = if batch.len() == 1 {
+            single = IoSlice::new(&first.data);
+            std::slice::from_mut(&mut single)
         } else {
-            joined = batch
-                .iter()
-                .flat_map(|p| p.data.iter().copied())
-                .collect::<Vec<u8>>();
-            &joined
+            slots = [IoSlice::new(&[]); MAX_COMMITS];
+            let frames = slots
+                .get_mut(..batch.len())
+                .ok_or_else(|| Error::Corrupt("oversized WAL fence".into()))?;
+            for (frame, pending) in frames.iter_mut().zip(batch) {
+                *frame = IoSlice::new(&pending.data);
+            }
+            frames
         };
         let path = generation
             .dir
@@ -857,13 +868,13 @@ impl Store {
         let measures = self.quota.measures();
         let (alloc_before, vocab_before) = (io.alloc, dvocab.allocated());
         let mut log_write = || -> Result<bool> {
-            if wal::DirectLog::fits(at, data.len(), io.alloc)
+            if wal::DirectLog::fits(at, len, io.alloc)
                 && let Some(direct) = io.direct.handle(path.as_deref(), &last.wal)
             {
                 let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
                 let direct_written = !(solo_sync.is_some()
                     && ordinary_sync_probe::skip_direct(self))
-                    && commit_direct(direct, at, data, dvocab, worker, upto)?;
+                    && commit_direct(direct, at, frames, dvocab, worker, upto)?;
                 if direct_written {
                     if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {
                         *slot = Some((SyncPath::Direct, t.elapsed()));
@@ -878,7 +889,7 @@ impl Store {
             if dvocab.needs_sync_to(upto) {
                 dvocab.flush_to(upto)?;
             }
-            wal::write_commit(&last.wal, at, &mut io.alloc, data, prealloc)?;
+            wal::write_prefix(&last.wal, at, &mut io.alloc, frames, prealloc)?;
             let t = solo_sync.as_ref().map(|_| std::time::Instant::now());
             let synced = sync_commit_reused(&last.wal, dvocab, worker, upto);
             if let Some((slot, t)) = solo_sync.as_deref_mut().zip(t) {
@@ -1036,14 +1047,26 @@ impl WriteTxn<'_> {
             None => None,
         };
         let bytes = self.wal_bytes();
-        // The commit's new terms stay in memory until its fence writes them with its
-        // records, so the quota and the free-space reserve count them with the records
-        // until the fence has written both. The commit reserves them before it checks,
+        // The fence also writes terms left in memory by abandoned writers.
+        // Reserve the entire unreserved suffix together with the records for
+        // both quota and free space. The commit reserves them before it checks,
         // so that the check of a racing fence's preallocation sees them, or this check
         // sees its promise (see `Quota::unwritten`).
-        let (vocab, annotation) =
-            self.pending_storage_bytes(self.mark.entries(), message.as_deref());
-        let need = bytes.saturating_add(vocab).saturating_add(annotation);
+        let need = self
+            .pending_storage_bytes(self.mark.unreserved_from, message.as_deref())
+            .and_then(|(vocab, annotation)| {
+                bytes
+                    .checked_add(vocab)
+                    .and_then(|n| n.checked_add(annotation))
+                    .ok_or_else(|| Error::invalid("commit storage reservation overflow"))
+            });
+        let need = match need {
+            Ok(need) => need,
+            Err(e) => {
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
+                return Err(e);
+            }
+        };
         let reserved = store.quota.reserve(need);
         let volume = match store.reserve_disk(need) {
             Ok(volume) => volume,
@@ -1114,13 +1137,17 @@ impl WriteTxn<'_> {
         let staged = text.as_ref().map_or(0, PendingText::bytes);
         #[cfg(not(feature = "text"))]
         let staged = 0;
+        let Some(queued_bytes) = bytes.checked_add(staged) else {
+            self.abort_pre_durable(staged_prefixes, fences, armed, true);
+            return Err(Error::invalid("staged commit size overflow"));
+        };
         // The commit record counts the commits before it that may not be durable yet
         // in one byte, which a full queue keeps far below its limit.
         if grouped {
             let full = if self.idle_group {
-                bytes + staged > MAX_BYTES
+                queued_bytes > MAX_BYTES
             } else {
-                group.full(bytes + staged) || self.unfenced(store) >= MAX_UNFENCED
+                group.full(queued_bytes) || self.unfenced(store) >= MAX_UNFENCED
             };
             if full {
                 self.drain_predecessors()?;
@@ -1156,6 +1183,11 @@ impl WriteTxn<'_> {
             self.configuration,
             self.guard.next_bnode,
             wal::Seal::of(&c, annotated, unfenced),
+            || {
+                #[cfg(test)]
+                store.failpoint("group-encoding-wal");
+                self.opts.check()
+            },
         ) {
             Ok(data) => data,
             Err(e) => {
@@ -1164,6 +1196,10 @@ impl WriteTxn<'_> {
             }
         };
         let data_len = data.len() as u64;
+        let Some(wal_end) = self.guard.wal_len.checked_add(data_len) else {
+            self.abort_pre_durable(staged_prefixes, fences, armed, true);
+            return Err(Error::invalid("WAL offset overflow"));
+        };
         if control_bytes.is_empty() {
             debug_assert_eq!(data_len, bytes, "the queued bytes are the records'");
         } else {
@@ -1232,7 +1268,7 @@ impl WriteTxn<'_> {
         // with the rest of its prefix (X09 item 446). From here on the commit holds its
         // number and its place in the log, and a failure poisons the writer.
         let wal_start = w.wal_len;
-        w.wal_len += data_len;
+        w.wal_len = wal_end;
         let snapshot = Arc::new(snapshot);
         let published_snapshot = snapshot.clone();
         // A compaction that is building carries this commit into its new generation. It
@@ -2622,6 +2658,48 @@ mod tests {
     }
 
     #[test]
+    fn failed_sync_after_a_vectored_prefix_recovers_complete_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    wal_direct_writes: false,
+                    ..options()
+                },
+            )
+            .unwrap(),
+        );
+        // Keep the leader in syncing after its own successful sync, so
+        // both waiting transactions must belong to the next fence.
+        let (hit, go) = pause(&s, "group-synced");
+        let start = |name: &'static str| {
+            let s = s.clone();
+            thread::spawn(move || insert(&s, name))
+        };
+        let first = start("prior");
+        hit.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = start("second");
+        queued(&s, 1);
+        let third = start("third");
+        queued(&s, 2);
+        s.snapshot().generation.dvocab.fail_next_sync();
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().commit.seq, 1);
+        assert!(second.join().unwrap().is_err());
+        assert!(third.join().unwrap().is_err());
+        assert_eq!(s.snapshot().commit, 1);
+        assert!(matches!(insert(&s, "refused"), Err(Error::Poisoned)));
+        drop(s);
+        // Both files were written before the injected vocabulary sync
+        // error. A reopen can recover these complete, unacknowledged records.
+        let reopened = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(reopened.snapshot().commit, 3);
+        assert_eq!(reopened.snapshot().len(), 3);
+        assert_eq!(insert(&reopened, "fourth").unwrap().commit.seq, 4);
+    }
+
+    #[test]
     fn failed_fence_poisoned_suffix_never_publishes_or_acknowledges() {
         let dir = tempfile::tempdir().unwrap();
         let s = Arc::new(Store::open(dir.path(), options()).unwrap());
@@ -2920,6 +2998,81 @@ mod tests {
         assert_eq!(s.snapshot().commit, 1);
     }
 
+    /// Cancel at the final encoder poll, after the writer has reserved its terms.
+    /// The next fence would flush both abandoned terms even for a tiny insert.
+    #[test]
+    fn cancelled_wal_terms_count_against_the_next_fence() {
+        const RESERVE: u64 = 1 << 20;
+        const ROOM: u64 = 96 << 10;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(
+            dir.path(),
+            StoreOptions {
+                min_free_disk_bytes: Some(RESERVE),
+                wal_prealloc_bytes: 0,
+                ..quota_options()
+            },
+        )
+        .unwrap();
+        insert(&s, "seed").unwrap();
+        let generation = s.snapshot().generation.clone();
+        let before = generation.dvocab.file_state();
+        for i in 0..2 {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut t = speculative(&s);
+            t.opts.cancel = Some(cancel.clone());
+            let q = Quad::new(
+                NamedNode::new(format!("urn:cancelled{i}{}", "x".repeat(64 << 10))).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new("urn:o").unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = t.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(t.insert(ids).unwrap());
+            let started = AtomicBool::new(false);
+            s.set_failpoint(
+                "group-encoding-wal",
+                Some(Arc::new(move |store| {
+                    assert!(store.quota.queued() >= 64 << 10);
+                    if started.swap(true, Ordering::Relaxed) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                })),
+            );
+            assert!(matches!(t.commit(), Err(Error::Cancelled)));
+            s.set_failpoint("group-encoding-wal", None);
+            assert_eq!(s.quota.queued(), 0);
+            assert_eq!(generation.dvocab.file_state(), before);
+        }
+        s.set_quota(Some(s.disk_usage() + ROOM)).unwrap();
+        let refused = insert(&s, "small");
+        assert!(
+            matches!(&refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::DatasetBytes),
+            "{refused:?}"
+        );
+        let mut opts = crate::sparql::QueryOptions::default();
+        opts.write.dry_run = Some(Default::default());
+        let preview = crate::preview::catch(crate::sparql::update::update(
+            &s,
+            "INSERT DATA { <urn:small> <urn:p> <urn:o> }",
+            &opts,
+        ))
+        .unwrap();
+        assert_eq!(preview.outcome(), crate::preview::Outcome::StorageRefused);
+        s.set_quota(None).unwrap();
+        let disk = crate::disk::fake::install(dir.path(), dir_size(dir.path()) + RESERVE + ROOM);
+        assert!(matches!(insert(&s, "small"), Err(Error::StorageFull(_))));
+        assert_eq!(generation.dvocab.file_state(), before);
+        assert_eq!(s.quota.queued(), 0);
+        assert_eq!(s.snapshot().commit, 1);
+        drop(disk);
+        assert_eq!(insert(&s, "small").unwrap().commit.seq, 2);
+        drop((s, generation));
+        let reopened = Store::open(dir.path(), quota_options()).unwrap();
+        assert_eq!(reopened.snapshot().len(), 2);
+        assert!(has(&reopened.snapshot(), "small"));
+    }
+
     /// The quota counts a queued commit's new terms as well as its records, though its
     /// fence writes both later. Commits of long new literals queued behind a running fence
     /// reach the quota while the fence still runs.
@@ -2976,11 +3129,7 @@ mod tests {
             matches!(&refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::DatasetBytes),
             "{refused:?}"
         );
-        assert!(
-            waiting.len() < 4,
-            "{} commits of 300 KiB fit in 1 MiB",
-            waiting.len()
-        );
+        assert_eq!(waiting.len(), 3, "each queued term must count exactly once");
         go.send(()).unwrap();
         first.join().unwrap().unwrap();
         for t in waiting {

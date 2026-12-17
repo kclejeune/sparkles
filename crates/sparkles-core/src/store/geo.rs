@@ -12,9 +12,9 @@
 //!   rebuild (or a compaction) builds it again.
 //! * **Compactions** build the new generation's base while they build the generation,
 //!   without the writer lock, from the new generation alone. The switch then adds only
-//!   the overlay of the commits carried over, so the lock is held for milliseconds
-//!   whatever the number of geometries. A compaction that finds the index reconfigured,
-//!   rebuilt or disabled meanwhile builds the base under the lock, as a bulk commit does.
+//!   the overlay of the commits carried over. A compaction retries a superseded
+//!   build once before catch-up. A later change of owner or epoch forces a fresh
+//!   build under the lock if the index is still enabled.
 //! * **Bulk commits** build the new generation's base under the writer lock before it is
 //!   published, keeping the epoch. In both cases, literals the previous generation's
 //!   column holds are taken from it (by their key), so only new literals are parsed.
@@ -428,6 +428,17 @@ impl Store {
         }
     }
 
+    /// A new owner can reuse an epoch after disable and re-enable. An
+    /// in-place rebuild can change the epoch while keeping the same owner.
+    #[cfg(feature = "geo")]
+    pub(super) fn geo_prebuild_current(&self, pre: &GeoPrebuilt) -> bool {
+        self.geo.load().as_ref().is_some_and(|idx| {
+            Arc::ptr_eq(idx, &pre.idx)
+                && !idx.retired.load(Ordering::SeqCst)
+                && idx.epoch() == pre.epoch
+        })
+    }
+
     /// At a compaction's switch, under the writer lock and before `new` is published:
     /// give `new` the spatial index base built before the switch, with an overlay of
     /// the commits carried over, or build the base now when there is none or it was
@@ -440,12 +451,8 @@ impl Store {
     ) {
         #[cfg(feature = "geo")]
         if let Some(p) = pre {
-            let current = self.geo.load_full().filter(|idx| {
-                Arc::ptr_eq(idx, &p.idx)
-                    && !idx.retired.load(Ordering::SeqCst)
-                    && idx.epoch() == p.epoch
-            });
-            if let Some(idx) = current {
+            if self.geo_prebuild_current(&p) {
+                let idx = p.idx;
                 prev.generation.geo.retire();
                 let (view, message, last) = finish_view(&idx, p.epoch, new, p.lookup, p.built);
                 new.geo = Some(Arc::new(view));

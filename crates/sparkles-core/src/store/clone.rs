@@ -1203,7 +1203,7 @@ fn share_generation(
 /// [`CloneMode::Link`] when the file system allows it, else a reflink (while
 /// `reflink` holds: the first refusal turns it off for the clone's other files), else a
 /// byte copy, which first checks that `reserve` bytes stay free.
-fn share_file(
+pub(super) fn share_file(
     from: &Path,
     to: &Path,
     len: u64,
