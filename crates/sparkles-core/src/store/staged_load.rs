@@ -362,11 +362,17 @@ fn stage_row_limit(head: &Snapshot) -> usize {
         .unwrap_or_else(crate::builder::staged_load_bytes);
     #[cfg(not(test))]
     let allowance = crate::builder::staged_load_bytes();
-    let old_keys = head.delta.ins[Perm::Spo.index()]
-        .len()
-        .saturating_mul(size_of::<Key>());
+    let old = head.delta.ins[Perm::Spo.index()].len();
     let per_row = 2 * size_of::<[Id; 4]>() + 2 * size_of::<Key>();
-    stage_max().min(allowance.saturating_sub(old_keys) / per_row)
+    // Smaller runs use persistent inserts. Only a run at least as large
+    // as the old one can require a packed merge buffer.
+    let sharing = old.saturating_sub(1).min(allowance / per_row);
+    let packed = old
+        .checked_mul(size_of::<Key>())
+        .and_then(|n| allowance.checked_sub(n))
+        .unwrap_or(0)
+        / per_row;
+    stage_max().min(sharing.max(packed))
 }
 
 /// Encodes parsed quads against a private fork of a generation's vocabulary, as
@@ -500,7 +506,7 @@ fn head_bytes(head: &Snapshot) -> u64 {
 struct Stage {
     /// The grant left for old and new heads after reserving both copies
     /// of the input, including translation maps and merge scratch.
-    head_room: Option<u64>,
+    head_room: u64,
     /// the head the quads were encoded against
     head: Arc<Snapshot>,
     commit: CommitInfo,
@@ -515,6 +521,19 @@ struct Stage {
     end_bnode: u64,
 }
 
+/// Reuse source order, including permutations with constant columns.
+fn order_keys(keys: &mut [Key], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    for (i, pair) in keys.windows(2).enumerate() {
+        if i.is_multiple_of(INTERRUPT_EVERY as usize) {
+            check()?;
+        }
+        if pair[0] > pair[1] {
+            return diff::sort_keys_checked_with(keys, check);
+        }
+    }
+    Ok(())
+}
+
 impl Stage {
     /// An empty stage on `head`, whose writer state is `commit` and `next_bnode`.
     fn on(head: Arc<Snapshot>, commit: CommitInfo, next_bnode: u64) -> (Stage, StageEncoder) {
@@ -525,7 +544,7 @@ impl Stage {
         let fork = Arc::new(fork);
         (
             Stage {
-                head_room: None,
+                head_room: 0,
                 head,
                 commit,
                 next_bnode,
@@ -567,59 +586,109 @@ impl Stage {
         let fork = &self.fork;
         let spo = Perm::Spo.index();
         let mut delta = self.head.delta.clone();
-        let mut fresh: Vec<[Id; 4]> = Vec::with_capacity(self.rows.len());
+        // Keep the original rows for rebasing and history. Probe the base once
+        // per distinct key, in segment order, even when sources overlap.
+        let mut fresh = Vec::with_capacity(self.rows.len());
+        for chunk in self.rows.chunks(INTERRUPT_EVERY as usize) {
+            check()?;
+            fresh.extend(chunk.iter().map(|q| Perm::Spo.to_key(q)));
+        }
+        order_keys(&mut fresh, check)?;
         let mut undeleted = 0u64;
-        for (i, q) in self.rows.iter().enumerate() {
-            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
+        let mut kept = 0;
+        let mut previous = None;
+        for i in 0..fresh.len() {
+            if i.is_multiple_of(INTERRUPT_EVERY as usize) {
                 check()?;
             }
-            let k = Perm::Spo.to_key(q);
+            let k = fresh[i];
+            if previous == Some(k) {
+                continue;
+            }
+            previous = Some(k);
             if delta.ins[spo].contains(&k) {
                 continue;
             }
+            let q = Perm::Spo.to_quad(&k);
             if delta.del[spo].contains(&k) {
-                apply(fork, &mut delta, q, true, true);
+                apply(fork, &mut delta, &q, true, true);
                 undeleted += 1;
                 continue;
             }
-            // a quad that names a delta term is not in the base (see `WriteTxn::in_base`)
-            let in_base = !q.iter().any(|id| id.tag() == Tag::Delta)
-                && self
-                    .head
-                    .perm(Perm::Spo)
-                    .contains(&self.head.cache, &Perm::Spo.to_key(q))?;
-            if !in_base {
-                fresh.push(*q);
+            fresh[kept] = k;
+            kept += 1;
+        }
+        fresh.truncate(kept);
+        kept = 0;
+        // WAL replay already pins one candidate segment across a bounded
+        // set of probes. Terms from the fork cannot occur in the base.
+        const PROBES: usize = INTERRUPT_EVERY as usize;
+        const { assert!(PROBES <= 64) };
+        for start in (0..fresh.len()).step_by(PROBES) {
+            check()?;
+            let end = (start + PROBES).min(fresh.len());
+            let mut probes = [[0; 4]; PROBES];
+            let mut count = 0;
+            let in_base = |k: &Key| !k.iter().any(|&raw| Id(raw).tag() == Tag::Delta);
+            for k in fresh[start..end].iter().filter(|k| in_base(k)) {
+                probes[count] = *k;
+                count += 1;
+            }
+            if count == 0 {
+                fresh.copy_within(start..end, kept);
+                kept += end - start;
+                continue;
+            }
+            let found = self
+                .head
+                .perm(Perm::Spo)
+                .replay_membership(&self.head.cache, &probes[..count])?;
+            let mut hits = found.into_iter();
+            for i in start..end {
+                if !in_base(&fresh[i]) || !hits.next().expect("one answer per probe") {
+                    fresh[kept] = fresh[i];
+                    kept += 1;
+                }
             }
         }
-        fresh.sort_unstable_by_key(|q| Perm::Spo.to_key(q));
-        fresh.dedup();
+        fresh.truncate(kept);
         let added = fresh.len() as u64;
-        if fresh.len() < 4096 {
+        // A packed rebuild copies every old key in all seven orders. Keep
+        // sharing the old tree when that copy would exceed the new run.
+        if fresh.len() < 4096 || delta.ins[spo].len() > fresh.len() {
             for (i, q) in fresh.iter().enumerate() {
                 if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
                     check()?;
                 }
-                apply(fork, &mut delta, q, true, false);
+                apply(fork, &mut delta, &Perm::Spo.to_quad(q), true, false);
             }
             return Ok((delta, added + undeleted));
         }
         // Many quads: each permutation's inserted keys are merged with the new ones in
         // order and the key set is built bottom-up, rather than by one insertion per key.
         let mut each = || check();
-        let mut keys: Vec<crate::index::Key> =
-            Vec::with_capacity(fresh.len() + delta.ins[spo].len());
+        let capacity = fresh
+            .len()
+            .checked_add(delta.ins[spo].len())
+            .ok_or_else(|| Error::invalid("staged key count overflow"))?;
+        let mut keys = Vec::with_capacity(capacity);
+        let mut new = Vec::with_capacity(fresh.len());
         for perm in Perm::ALL {
             check()?;
-            let mut new = Vec::with_capacity(fresh.len());
-            for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
-                check()?;
-                new.extend(chunk.iter().map(|q| perm.to_key(q)));
-            }
-            new.sort_unstable();
+            let ordered = if perm == Perm::Spo {
+                &fresh
+            } else {
+                new.clear();
+                for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
+                    check()?;
+                    new.extend(chunk.iter().map(|k| perm.to_key(&Perm::Spo.to_quad(k))));
+                }
+                order_keys(&mut new, check)?;
+                &new
+            };
             keys.clear();
             let mut old = delta.ins[perm.index()].iter().peekable();
-            let mut new = new.into_iter().peekable();
+            let mut new = ordered.iter().copied().peekable();
             loop {
                 if keys.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                     check()?;
@@ -635,10 +704,12 @@ impl Stage {
             delta.ins[perm.index()] = set;
         }
         drop(keys);
+        drop(new);
         for (i, q) in fresh.iter().enumerate() {
             if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
                 check()?;
             }
+            let q = Perm::Spo.to_quad(q);
             if let Some((hs, ho)) =
                 fork.is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)?
             {
@@ -666,9 +737,9 @@ impl Stage {
         // A concurrent commit can grow the existing side of the key merge.
         // Fall back before forking the new head or copying the staged rows.
         if self.rows.len() > stage_row_limit(&head)
-            || self
-                .head_room
-                .is_some_and(|room| head_bytes(&self.head).saturating_add(head_bytes(&head)) > room)
+            || head_bytes(&self.head)
+                .checked_add(head_bytes(&head))
+                .is_none_or(|n| n > self.head_room)
         {
             return Ok(None);
         }
@@ -790,7 +861,9 @@ impl Store {
             sources,
             captured,
             o,
-            stage_grant.as_ref().map(|g| g.bytes()),
+            stage_grant
+                .as_ref()
+                .map_or_else(|| crate::builder::staged_load_bytes() as u64, |g| g.bytes()),
         )?
         else {
             return Ok(None);
@@ -846,14 +919,14 @@ impl Store {
         sources: &[Source],
         (head, commit, next_bnode): (Arc<Snapshot>, CommitInfo, u64),
         o: &crate::guard::WriteOptions,
-        allowance: Option<u64>,
+        allowance: u64,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
         let max = stage_row_limit(&head);
-        let fork_bytes = allowance.map_or(0, |_| head_bytes(&head));
-        if max == 0 || allowance.is_some_and(|n| n <= fork_bytes) {
+        let fork_bytes = head_bytes(&head);
+        if max == 0 || allowance <= fork_bytes {
             return Ok(None);
         }
-        let mut remaining = allowance.map(|n| n - fork_bytes);
+        let mut remaining = allowance - fork_bytes;
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
         let mut over = false;
@@ -866,29 +939,29 @@ impl Store {
                     if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
                     }
-                    if let Some(left) = &mut remaining {
-                        // Allow for both forks, copied keys and the merge buffers.
-                        // Count repeated terms too, before interning any of them.
-                        let subject = match &q.subject {
-                            NamedOrBlankNode::NamedNode(n) => n.as_str(),
-                            NamedOrBlankNode::BlankNode(b) => b.as_str(),
-                        };
-                        let graph = match &q.graph_name {
-                            GraphName::NamedNode(n) => n.as_str(),
-                            GraphName::BlankNode(b) => b.as_str(),
-                            GraphName::DefaultGraph => "",
-                        };
-                        let width = crate::explain::term_bytes(&q.object)
-                            .saturating_add(subject.len())
-                            .saturating_add(q.predicate.as_str().len())
-                            .saturating_add(graph.len());
-                        let needed = (width as u64).saturating_mul(4).saturating_add(1024);
-                        if needed > *left {
-                            over = true;
-                            return Err(Error::Cancelled);
-                        }
-                        *left -= needed;
-                    }
+                    // Allow for both forks, copied keys and the merge buffers.
+                    // Count repeated terms too, before interning any of them.
+                    let subject = match &q.subject {
+                        NamedOrBlankNode::NamedNode(n) => n.as_str(),
+                        NamedOrBlankNode::BlankNode(b) => b.as_str(),
+                    };
+                    let graph = match &q.graph_name {
+                        GraphName::NamedNode(n) => n.as_str(),
+                        GraphName::BlankNode(b) => b.as_str(),
+                        GraphName::DefaultGraph => "",
+                    };
+                    let left = crate::explain::term_bytes(&q.object)
+                        .checked_add(subject.len())
+                        .and_then(|n| n.checked_add(q.predicate.as_str().len()))
+                        .and_then(|n| n.checked_add(graph.len()))
+                        .and_then(|n| (n as u64).checked_mul(4))
+                        .and_then(|n| n.checked_add(1024))
+                        .and_then(|n| remaining.checked_sub(n));
+                    let Some(left) = left else {
+                        over = true;
+                        return Err(Error::Cancelled);
+                    };
+                    remaining = left;
                     if stage.rows.len() >= max {
                         over = true;
                         return Err(Error::Cancelled);
@@ -926,7 +999,7 @@ impl Store {
             prefixes.extend(p);
         }
         stage.end_bnode = enc.next_bnode;
-        stage.head_room = remaining.map(|left| left + fork_bytes);
+        stage.head_room = remaining + fork_bytes;
         Ok(Some(Parsed {
             quads: stage.rows.len() as u64,
             stage,

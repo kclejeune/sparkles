@@ -2195,3 +2195,50 @@ fn skewed_hub_and_type_edges_match_a_fresh_build() {
         assert_eq!(counted.finish(), expected);
     }
 }
+
+#[test]
+fn small_edit_bounds_point_reads_and_old_column_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let s = partial_store(&root, 40_000, PartialMode::Always);
+    let before = s.snapshot();
+    let idx = before.perm(Perm::Spo);
+    let cache = BlockCache::new(1 << 20);
+    let key = idx.blocks[1].first;
+    assert!(idx.contains(&cache, &key).unwrap());
+    let cold = cache.misses();
+    assert!(cold <= 4);
+    assert!(cache.bytes() <= 32 * crate::index::SEG_ROWS as u64);
+    assert!(idx.contains(&cache, &key).unwrap());
+    assert_eq!(cache.misses(), cold);
+    let wal = s.wal_bytes();
+    upd(&s, "DELETE DATA { <urn:s6> <urn:q> 6 }");
+    let written = s.wal_bytes() - wal;
+    let edited = s.snapshot();
+    let plan = partial::plan(&edited).unwrap();
+    assert_eq!(plan.delta_quads, 1);
+    assert_eq!(plan.rewritten, Perm::ALL.len() as u64);
+    assert!(plan.rewritten_bytes < plan.column_bytes / 2);
+    assert!(written > 0 && written < 4096);
+    eprintln!(
+        "one deletion: decoded {} old compressed column bytes, copied {}, WAL {written} bytes, point misses cold {cold} warm 0, decoded point bytes {}",
+        plan.rewritten_bytes,
+        plan.column_bytes - plan.rewritten_bytes,
+        cache.bytes()
+    );
+    let q = [
+        before.lookup_iri("urn:s6").unwrap(),
+        before.lookup_iri("urn:q").unwrap(),
+        Id::from_i64(6).unwrap(),
+        Id::DEFAULT_GRAPH,
+    ];
+    assert!(before.contains(&q).unwrap());
+    assert!(!edited.contains(&q).unwrap());
+    let report = s.compact_with(&Default::default()).unwrap();
+    assert_eq!(report.blocks_rewritten, plan.rewritten);
+    assert!(before.contains(&q).unwrap());
+    drop((before, edited, s));
+    let reopened = Store::open(&root, Default::default()).unwrap();
+    assert_eq!(reopened.snapshot().len(), 119_999);
+    assert!(!reopened.snapshot().contains(&q).unwrap());
+}

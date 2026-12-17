@@ -1208,7 +1208,10 @@ fn sort_keys_checked(keys: &mut [Key], opts: &DiffOptions) -> Result<()> {
     sort_keys_checked_with(keys, || opts.check())
 }
 
-fn sort_keys_checked_with(keys: &mut [Key], mut check: impl FnMut() -> Result<()>) -> Result<()> {
+pub(super) fn sort_keys_checked_with(
+    keys: &mut [Key],
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
     check()?;
     let n = keys.len();
     if n <= 512 {

@@ -1668,3 +1668,46 @@ fn a_large_base_remap_cannot_escape_a_tight_staging_grant() {
     assert_eq!(store.snapshot().len(), 8193);
     assert!(has_subject(&store.snapshot(), "urn:new"));
 }
+
+#[test]
+fn staging_prices_wide_terms_and_probes_a_duplicate_run_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seeded(dir.path());
+    let snap = store.snapshot();
+    let capture = || {
+        (
+            snap.clone(),
+            store.head_commit(),
+            store.writer.lock().next_bnode,
+        )
+    };
+    let allowance = head_bytes(&snap) + 16 * 1024;
+    let wide = format!("<urn:s> <urn:p> \"{}\" .\n", "x".repeat(8192));
+    assert!(
+        store
+            .stage_sources(&[source(&wide)], capture(), &Default::default(), allowance)
+            .map_err(SparqlLoadError::into_inner)
+            .unwrap()
+            .is_none()
+    );
+    let row = "<urn:s1> <urn:p> \"v1\" .\n";
+    let staged = store
+        .stage_sources(
+            &[source(&row.repeat(256))],
+            capture(),
+            &Default::default(),
+            head_bytes(&snap) + (1 << 20),
+        )
+        .map_err(SparqlLoadError::into_inner)
+        .unwrap()
+        .unwrap();
+    let probes = || snap.cache.hits() + snap.cache.misses();
+    let before = probes();
+    let (_, added) = staged.stage.delta(&|| Ok(())).unwrap();
+    assert_eq!(added, 0);
+    assert_eq!(probes() - before, 4);
+    assert!(matches!(
+        staged.stage.delta(&|| Err(Error::Cancelled)),
+        Err(Error::Cancelled)
+    ));
+}

@@ -285,7 +285,7 @@ impl CompactionPolicy {
                 ),
             );
         }
-        if self.max_delta_mb > 0 && m.delta_bytes >= self.max_delta_mb << 20 {
+        if self.max_delta_mb > 0 && m.delta_bytes >> 20 >= self.max_delta_mb {
             return t(
                 TriggerKind::DeltaBytes,
                 format!(
@@ -295,7 +295,7 @@ impl CompactionPolicy {
                 ),
             );
         }
-        if self.max_wal_mb > 0 && m.wal_bytes >= self.max_wal_mb << 20 {
+        if self.max_wal_mb > 0 && m.wal_bytes >> 20 >= self.max_wal_mb {
             return t(
                 TriggerKind::WalBytes,
                 format!(
@@ -308,7 +308,7 @@ impl CompactionPolicy {
         let floor = delta >= self.min_delta_quads.max(1);
         if self.idle_seconds > 0
             && floor
-            && m.idle_ms.is_some_and(|i| i >= self.idle_seconds * 1000)
+            && m.idle_ms.is_some_and(|i| i / 1000 >= self.idle_seconds)
         {
             return t(
                 TriggerKind::Idle,
@@ -321,7 +321,7 @@ impl CompactionPolicy {
         if self.max_age_seconds > 0
             && m.head > m.base_seq
             && m.oldest_change_ms
-                .is_some_and(|a| a >= self.max_age_seconds * 1000)
+                .is_some_and(|a| a / 1000 >= self.max_age_seconds)
         {
             return t(
                 TriggerKind::Age,
@@ -1769,7 +1769,7 @@ impl Store {
             {
                 "the previous generation has no predicate patterns to update".into()
             }
-            _ => match partial::plan(snap) {
+            _ => match partial::plan_checked(snap, &*self.compaction_interrupt(o, dir))? {
                 Err(why) => why,
                 Ok(plan)
                     if let Some(why) = (mode == PartialMode::Auto)
@@ -1996,7 +1996,7 @@ impl Store {
         if mode != PartialMode::Off
             && bopts.vocab_codec == Some(codec)
             && patterns_ok
-            && let Ok(plan) = partial::plan(snap)
+            && let Ok(plan) = partial::plan_checked(snap, &**interrupt)?
             && (mode != PartialMode::Auto || plan.auto_refusal().is_none())
         {
             let meta = partial::write(
@@ -4807,6 +4807,23 @@ mod tests {
         x.wal_bytes = 0;
         x.delta_bytes = 512 << 20;
         assert_eq!(p.verdict(&x).unwrap().kind, TriggerKind::DeltaBytes);
+    }
+
+    #[test]
+    fn large_compaction_thresholds_do_not_wrap() {
+        let p = CompactionPolicy {
+            max_wal_mb: 1 << 44,
+            max_delta_mb: 1 << 44,
+            idle_seconds: u64::MAX,
+            max_age_seconds: u64::MAX,
+            ..Default::default()
+        };
+        let mut x = m(1_000_000, 10_000);
+        x.wal_bytes = u64::MAX;
+        x.delta_bytes = u64::MAX;
+        x.idle_ms = Some(u64::MAX);
+        x.oldest_change_ms = Some(u64::MAX);
+        assert_eq!(p.verdict(&x), None);
     }
 
     #[test]

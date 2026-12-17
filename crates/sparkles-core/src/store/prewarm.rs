@@ -35,8 +35,6 @@ pub const VERSION: u32 = crate::formats::PREWARM.writes;
 /// order, so that a store much larger than memory does not make every start read
 /// gigabytes it would evict again.
 pub const PAGE_LIMIT: u64 = 4 << 30;
-/// Decoded bytes of a whole block of four columns.
-const WHOLE_BLOCK: u64 = crate::index::BLOCK_ROWS as u64 * 8 * 4;
 /// Bytes read by one call when a prewarm waits for recorded pages.
 const READ_CHUNK: usize = 1 << 20;
 
@@ -208,26 +206,48 @@ impl Store {
                 if stopped() {
                     return finish(done, Some("stopped".into()));
                 }
-                // the cache's total, since a view's own share of a shared cache costs a
-                // walk over every entry to count, and room for one more whole block, since
-                // a full cache evicts as it takes more
-                if cache.total_bytes() + WHOLE_BLOCK > cache.capacity() {
-                    return finish(done, Some("the block cache is full".into()));
-                }
                 let b = b as usize;
                 let mask = mask as ColMask & crate::index::ALL_COLS;
                 if b >= idx.blocks.len() || mask == 0 {
                     return Err(bad(&path, format!("{name} block {b} is not in the index")));
                 }
-                if part == 0 {
-                    cache.get_cols(idx, b, mask)?;
+                let segment = part.checked_sub(1).map(|n| n as usize);
+                let rows = if let Some(s) = segment {
+                    if idx.segment_count(b).is_none_or(|n| s >= n) {
+                        return Err(bad(&path, format!("{name} block {b} has no segment {s}")));
+                    }
+                    let (start, end) = idx.segment_rows(b, s);
+                    (end - start) as u64
                 } else {
-                    let s = part as usize - 1;
-                    match idx.segment_count(b) {
-                        Some(n) if s < n => cache.prewarm_segment(idx, b, s, mask)?,
-                        _ => {
-                            return Err(bad(&path, format!("{name} block {b} has no segment {s}")));
+                    u64::from(idx.blocks[b].rows)
+                };
+                // A whole column can already serve a recorded segment.
+                // Leave that column in place without allocating a slice.
+                let mut missing = mask;
+                for c in 0..4 {
+                    let bit = 1 << c;
+                    if mask & bit != 0
+                        && match segment {
+                            Some(s) => cache.has_segment(idx, b, s, bit),
+                            None => cache.has_cols(idx, b, bit),
                         }
+                    {
+                        missing &= !bit;
+                    }
+                }
+                let fits = rows
+                    .checked_mul(8)
+                    .and_then(|n| n.checked_mul(u64::from(missing.count_ones())))
+                    .and_then(|n| cache.total_bytes().checked_add(n))
+                    .is_some_and(|n| n <= cache.capacity());
+                if !fits {
+                    return finish(done, Some("the block cache is full".into()));
+                }
+                if missing != 0 {
+                    if let Some(s) = segment {
+                        cache.prewarm_segment(idx, b, s, missing)?;
+                    } else {
+                        cache.get_cols(idx, b, missing)?;
                     }
                 }
                 done.parts += 1;
@@ -574,6 +594,30 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_charges_only_missing_segment_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store_with_data(tmp.path());
+        store.record_prewarm().unwrap().unwrap();
+        let path = store.prewarm_path().unwrap();
+        let mut list = parse(&path, &std::fs::read(&path).unwrap()).unwrap();
+        list.pages.clear();
+        list.columns = BTreeMap::from([("spo".into(), vec![[0, 1, 1], [0, 1, 3], [0, 0, 15]])]);
+        std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        drop(store);
+        let opts = StoreOptions {
+            cache_bytes: 6 * crate::index::SEG_ROWS as u64 * 8,
+            ..StoreOptions::default()
+        };
+        let store = Store::open(tmp.path(), opts).unwrap();
+        let done = store.prewarm(&|| false).unwrap();
+        assert_eq!(done.parts, 2);
+        assert_eq!(done.skipped.as_deref(), Some("the block cache is full"));
+        let snap = store.snapshot();
+        assert_eq!(snap.cache.misses(), 2);
+        assert!(snap.cache.has_segment(snap.perm(Perm::Spo), 0, 0, 3));
+    }
+
+    #[test]
     fn a_prewarm_stops_at_a_full_block_cache() {
         let tmp = tempfile::tempdir().unwrap();
         let store = store_with_data(tmp.path());
@@ -581,7 +625,7 @@ mod tests {
         store.record_prewarm().unwrap().unwrap();
         drop(store);
         let opts = StoreOptions {
-            cache_bytes: 64 << 10,
+            cache_bytes: 8 << 10,
             ..StoreOptions::default()
         };
         let store = Store::open(tmp.path(), opts).unwrap();

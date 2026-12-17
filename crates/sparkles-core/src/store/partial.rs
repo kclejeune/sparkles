@@ -74,8 +74,8 @@ impl PartialMode {
 /// What a permutation's new file is made of, in key order.
 #[derive(Debug)]
 enum Seg {
-    /// an old block, copied
-    Copy(usize),
+    /// Consecutive old blocks, copied without decoding.
+    Copy { lo: usize, hi: usize },
     /// old blocks `lo..hi` merged with their delta keys into `rows` rows (with no old
     /// blocks, the inserted keys alone)
     Run { lo: usize, hi: usize, rows: u64 },
@@ -87,6 +87,9 @@ pub(crate) struct PartialPlan {
     perms: Vec<Vec<Seg>>,
     /// old blocks rewritten
     pub rewritten: u64,
+    /// Compressed column bytes decoded, and all compressed column bytes.
+    pub rewritten_bytes: u64,
+    pub column_bytes: u64,
     /// old blocks in all
     pub blocks: u64,
     /// blocks the new permutations will have
@@ -112,8 +115,16 @@ impl PartialPlan {
 
     /// The estimated milliseconds of this partial compaction and of a full build.
     pub fn estimate_ms(&self) -> (f64, f64) {
+        // The copy component is I/O. Price it in average-sized blocks of
+        // this generation. Decode and encode work still scales with rows.
+        let copied = if self.column_bytes == 0 {
+            (self.blocks - self.rewritten) as f64
+        } else {
+            self.blocks as f64 * (self.column_bytes - self.rewritten_bytes) as f64
+                / self.column_bytes as f64
+        };
         let partial = self.rewritten as f64 * REWRITE_MS_PER_BLOCK
-            + (self.blocks - self.rewritten) as f64 * COPY_MS_PER_BLOCK
+            + copied * COPY_MS_PER_BLOCK
             + self.delta_quads as f64 * STATS_MS_PER_DELTA_QUAD;
         (partial, self.quads as f64 * FULL_MS_PER_QUAD)
     }
@@ -138,36 +149,60 @@ impl PartialPlan {
 }
 
 /// The plan of a partial compaction of `snap`, or why there can be none.
+#[cfg(test)]
 pub(crate) fn plan(snap: &Snapshot) -> std::result::Result<PartialPlan, String> {
+    plan_checked(snap, &|| Ok(())).unwrap()
+}
+
+pub(super) fn plan_checked(
+    snap: &Snapshot,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<PartialPlan, String>> {
     let g = &snap.generation;
     if g.dir.is_none() {
-        return Err("the generation has no index files".into());
+        return Ok(Err("the generation has no index files".into()));
     }
-    let new_terms = snap.delta.ins[Perm::Spo.index()]
-        .iter()
-        .filter(|k| k.iter().any(|&x| Id(x).tag() == Tag::Delta))
-        .count();
-    if new_terms > 0 {
-        return Err(format!(
-            "{new_terms} inserted quads use terms that are not in the vocabulary"
-        ));
+    for (i, k) in snap.delta.ins[Perm::Spo.index()].iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            check()?;
+        }
+        if k.iter().any(|&x| Id(x).tag() == Tag::Delta) {
+            return Ok(Err(
+                "inserted quads use terms that are not in the vocabulary".into(),
+            ));
+        }
     }
     let mut plan = PartialPlan {
         delta_quads: (snap.delta.inserts() + snap.delta.deletes()) as u64,
         ..Default::default()
     };
     for p in Perm::ALL {
+        check()?;
         let idx = g.perm(p);
-        let segs = plan_perm(idx, &snap.delta.ins[p.index()], &snap.delta.del[p.index()]);
+        let segs = plan_perm(
+            idx,
+            &snap.delta.ins[p.index()],
+            &snap.delta.del[p.index()],
+            check,
+        )?;
         let mut rows = 0;
-        for s in &segs {
-            match s {
-                Seg::Copy(b) => {
-                    plan.blocks_after += 1;
-                    rows += idx.blocks[*b].rows as u64;
+        plan.column_bytes += column_end(idx.blocks.last());
+        for (i, s) in segs.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                check()?;
+            }
+            match *s {
+                Seg::Copy { lo, hi } => {
+                    plan.blocks_after += (hi - lo) as u64;
+                    let last = &idx.blocks[hi - 1];
+                    rows += last.row_start + u64::from(last.rows) - idx.blocks[lo].row_start;
                 }
                 Seg::Run { lo, hi, rows: n } => {
                     plan.rewritten += (hi - lo) as u64;
+                    if hi > lo {
+                        plan.rewritten_bytes +=
+                            column_end(Some(&idx.blocks[hi - 1])) - idx.blocks[lo].offset;
+                    }
                     plan.blocks_after += n.div_ceil(BLOCK_ROWS as u64);
                     rows += n;
                 }
@@ -180,66 +215,86 @@ pub(crate) fn plan(snap: &Snapshot) -> std::result::Result<PartialPlan, String> 
         }
         plan.perms.push(segs);
     }
-    Ok(plan)
+    Ok(Ok(plan))
 }
 
-/// The block that delta key `k` belongs to, at or after block `b`.
-fn block_of(blocks: &[BlockMeta], mut b: usize, k: &Key) -> usize {
-    while b + 1 < blocks.len() && blocks[b].last < *k {
-        b += 1;
-    }
-    b
+fn column_end(block: Option<&BlockMeta>) -> u64 {
+    block.map_or(0, |b| {
+        b.offset + b.col_len.iter().copied().map(u64::from).sum::<u64>()
+    })
 }
 
-fn plan_perm(idx: &PermIndex, ins: &KeySet, del: &KeySet) -> Vec<Seg> {
+/// Walk both ordered delta runs together. Skip untouched ranges with a
+/// binary search and retain one descriptor per range, even on a huge base.
+fn plan_perm(
+    idx: &PermIndex,
+    ins: &KeySet,
+    del: &KeySet,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<Seg>> {
     let blocks = &idx.blocks;
     if blocks.is_empty() {
-        return match ins.len() {
+        return Ok(match ins.len() {
             0 => Vec::new(),
             n => vec![Seg::Run {
                 lo: 0,
                 hi: 0,
                 rows: n as u64,
             }],
-        };
-    }
-    // inserted minus deleted keys per touched block
-    let mut touched: Vec<Option<i64>> = vec![None; blocks.len()];
-    for (set, sign) in [(ins, 1i64), (del, -1)] {
-        let mut b = 0;
-        for k in set.iter() {
-            b = block_of(blocks, b, k);
-            *touched[b].get_or_insert(0) += sign;
-        }
-    }
-    let mut segs = Vec::new();
-    let mut run: Option<(usize, i64)> = None;
-    for (b, t) in touched.iter().enumerate() {
-        match t {
-            Some(d) => {
-                let r = run.get_or_insert((b, 0));
-                r.1 += blocks[b].rows as i64 + d;
-            }
-            None => {
-                if let Some((lo, rows)) = run.take() {
-                    segs.push(Seg::Run {
-                        lo,
-                        hi: b,
-                        rows: rows.max(0) as u64,
-                    });
-                }
-                segs.push(Seg::Copy(b));
-            }
-        }
-    }
-    if let Some((lo, rows)) = run {
-        segs.push(Seg::Run {
-            lo,
-            hi: blocks.len(),
-            rows: rows.max(0) as u64,
         });
     }
-    segs
+    let mut ins = ins.iter().peekable();
+    let mut del = del.iter().peekable();
+    let mut segs = Vec::new();
+    let mut next = 0;
+    let mut visited = 0usize;
+    loop {
+        let first = match (ins.peek(), del.peek()) {
+            (Some(i), Some(d)) => *i.min(d),
+            (Some(k), None) | (None, Some(k)) => *k,
+            (None, None) => break,
+        };
+        let b = next + blocks[next..blocks.len() - 1].partition_point(|m| m.last < *first);
+        if next < b {
+            segs.push(Seg::Copy { lo: next, hi: b });
+        }
+        next = b + 1;
+        let mut rows = i64::from(blocks[b].rows);
+        for (it, sign) in [(&mut ins, 1), (&mut del, -1)] {
+            while it
+                .next_if(|k| next == blocks.len() || **k <= blocks[b].last)
+                .is_some()
+            {
+                if visited.is_multiple_of(4096) {
+                    check()?;
+                }
+                visited += 1;
+                rows += sign;
+            }
+        }
+        let rows = u64::try_from(rows)
+            .map_err(|_| Error::Corrupt("negative rows in partial compaction".into()))?;
+        if let Some(Seg::Run {
+            hi, rows: total, ..
+        }) = segs.last_mut()
+        {
+            *hi = next;
+            *total += rows;
+        } else {
+            segs.push(Seg::Run {
+                lo: b,
+                hi: next,
+                rows,
+            });
+        }
+    }
+    if next < blocks.len() {
+        segs.push(Seg::Copy {
+            lo: next,
+            hi: blocks.len(),
+        });
+    }
+    Ok(segs)
 }
 
 /// Splits a run of `rows` rows into the fewest blocks of at most [`BLOCK_ROWS`] rows,
@@ -293,11 +348,21 @@ fn rewrite(
     let mut decoded = 0usize;
     for seg in segs {
         match *seg {
-            Seg::Copy(b) => w.push_block(idx, b)?,
+            Seg::Copy { lo, hi } => {
+                for b in lo..hi {
+                    if b.is_multiple_of(16) {
+                        interrupt()?;
+                    }
+                    w.push_block(idx, b)?;
+                }
+            }
             Seg::Run { lo, hi, rows } => {
                 let mut cuts = Cuts::new(rows);
                 let mut written = 0u64;
                 let mut emit = |w: &mut PermWriter, k: Key| -> Result<()> {
+                    if written.is_multiple_of(4096) {
+                        interrupt()?;
+                    }
                     w.push(k)?;
                     written += 1;
                     if cuts.row() {

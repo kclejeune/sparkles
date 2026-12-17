@@ -3280,7 +3280,7 @@ impl Snapshot {
         runs: &SortedQuadRuns,
         check: impl Fn() -> Result<()>,
     ) -> Result<GraphReplaceDiff> {
-        self.diff_graph_with_appends(graph, None, runs, check)
+        self.diff_graph_with_appends(graph, None, runs, check, |_, _| {})
             .map(|(diff, _)| diff)
     }
 
@@ -3292,6 +3292,7 @@ impl Snapshot {
         appends: Option<&SortedQuadRuns>,
         runs: &SortedQuadRuns,
         check: impl Fn() -> Result<()>,
+        mut edit: impl FnMut(bool, Key),
     ) -> Result<(GraphReplaceDiff, u64)> {
         if !runs.all_in_graph(graph) {
             return Err(Error::invalid(
@@ -3330,15 +3331,23 @@ impl Snapshot {
         let mut snapshot_overlap = 0u64;
         let mut visit_old = |key: Key, in_snapshot: bool| -> Result<()> {
             old_scanned += 1;
+            let mut deleted = in_snapshot;
             while let Some(nk) = next_new
                 && nk <= key
             {
                 if nk == key {
                     overlap += 1;
                     snapshot_overlap += u64::from(in_snapshot);
+                    deleted = false;
+                }
+                if nk != key || !in_snapshot {
+                    edit(true, nk);
                 }
                 next_new = new_iter.next().transpose()?;
                 new_seen += u64::from(next_new.is_some());
+            }
+            if deleted {
+                edit(false, key);
             }
             Ok(())
         };
@@ -3369,10 +3378,16 @@ impl Snapshot {
             visit_old(k, false)?;
             next_append = appended.next().transpose()?;
         }
+        // The lookahead is already counted. Keep the exact-length shortcut
+        // for long tails. A short edit buffer is usable only if complete.
+        if let Some(k) = next_new {
+            edit(true, k);
+        }
         let new_count = if let Some(exact) = runs.exact_len() {
             exact
         } else {
-            while new_iter.next().transpose()?.is_some() {
+            for k in new_iter {
+                edit(true, k?);
                 new_seen += 1;
             }
             runs.set_exact_len(new_seen);
@@ -13207,6 +13222,10 @@ impl WriteTxn<'_> {
     ) -> Result<GraphReplaceOutcome> {
         let already_dropped = self.bulk_drop_set.contains(&graph);
         let prev_bulk_runs = self.staged_appends(graph)?;
+        // Save small differences on the stack during the counting pass.
+        // Protected writes still replay unchanged rows for request checks.
+        let mut edits = [(false, [0u64; 4]); 32];
+        let mut saved = 0;
         let (diff, wal_edits) = if already_dropped {
             let prev_runs = self
                 .bulk_runs
@@ -13221,9 +13240,18 @@ impl WriteTxn<'_> {
             let view = (!self.log.is_empty()).then(|| self.view());
             view.as_ref()
                 .unwrap_or(&self.base)
-                .diff_graph_with_appends(graph, prev_bulk_runs.as_ref(), &runs, || {
-                    self.opts.check()
-                })?
+                .diff_graph_with_appends(
+                    graph,
+                    prev_bulk_runs.as_ref(),
+                    &runs,
+                    || self.opts.check(),
+                    |insert, k| {
+                        if let Some(slot) = edits.get_mut(saved) {
+                            *slot = (insert, k);
+                            saved += 1;
+                        }
+                    },
+                )?
         };
         // A plain append is invisible to per-quad edits. Even an identical
         // vector must move those rows into the WAL or an editable dropped graph.
@@ -13258,7 +13286,20 @@ impl WriteTxn<'_> {
             // Protected transactions must record the request even when
             // there are no edits. Reuse the rollback checkpoint on read errors.
             if (wal_edits != 0 || self.requested.is_some())
-                && let Err(e) = self.apply_graph_runs_wal(graph, &runs, diff.old_count)
+                && let Err(e) = if self.requested.is_none() && saved as u64 == wal_edits {
+                    edits[..saved].iter().try_for_each(|&(insert, key)| {
+                        self.opts.check()?;
+                        let q = Perm::Gspo.to_quad(&key);
+                        if insert {
+                            self.insert(q)?;
+                        } else {
+                            self.delete(q)?;
+                        }
+                        Ok(())
+                    })
+                } else {
+                    self.apply_graph_runs_wal(graph, &runs, diff.old_count)
+                }
             {
                 self.delta = saved_delta;
                 self.log.truncate(saved_log_len);

@@ -1516,3 +1516,38 @@ fn replacement_checks_protected_rows_even_when_unchanged() {
         }
     }
 }
+
+#[test]
+fn graph_edit_buffer_and_streaming_replay_have_the_same_wal_semantics() {
+    for removed in [31, 32, 33] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let store = seed_base_store(&root, 1000);
+        let mut w = store.write();
+        let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+        let p = w.intern(&iri("urn:p")).unwrap();
+        let s = w.intern(&iri("urn:s")).unwrap();
+        let row = |i| [s, p, Id::from_i64(i).unwrap(), g];
+        for i in 0..100 {
+            w.insert(row(i)).unwrap();
+        }
+        w.commit().unwrap();
+        let before = store.snapshot();
+        let mut w = store.write();
+        let rows: Vec<_> = (removed..100).map(row).collect();
+        let outcome = w
+            .replace_graph_runs(g, build_runs(&rows, 9, 3, dir.path()))
+            .unwrap();
+        assert_eq!(outcome.path, GraphReplacePath::WalDelta);
+        assert_eq!(outcome.removed, removed as u64);
+        let receipt = w.commit().unwrap();
+        assert_eq!(receipt.commit.deleted, removed as u64);
+        assert_eq!(before.count(Perm::Gspo, &[g.0]).unwrap(), 100);
+        drop((before, store));
+        let reopened = Store::open(&root, Default::default()).unwrap();
+        let snap = reopened.snapshot();
+        for i in 0..100 {
+            assert_eq!(snap.contains(&row(i)).unwrap(), i >= removed);
+        }
+    }
+}
