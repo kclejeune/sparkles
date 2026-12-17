@@ -2010,19 +2010,31 @@
 
   async function loadDetails(id: string) {
     const n = nodes[id];
+    const target = resourceTarget;
     const at = timeActive ? exAt : '';
+    const sourceGraph = graph;
     const key = `${id}|${at}|${graph ?? ''}`;
-    if (!n || n.term.type !== 'uri' || !ds || detailCache[key]) return;
+    if (!n || n.term.type !== 'uri' || !target || detailCache[key]) return;
+    const iri = n.iri;
     const gen = graphGen.current;
     // a newer read of properties supersedes this one, which stops on the server too
-    detailRuns.claim('entity');
+    const current = detailRuns.claim('entity');
+    // A graph reread recreates nodes, including the resource still in the panel.
+    const owns = () =>
+      current() &&
+      graphGen.isCurrent(gen) &&
+      nodes[id]?.iri === iri &&
+      target === resourceTarget &&
+      at === (timeActive ? exAt : '') &&
+      sourceGraph === graph;
     const signal = detailRuns.signal('entity');
     let d: ex.Details | { error: string };
     try {
-      d = await ex.details(resourceTarget!, n.iri, at || undefined, signal, graph);
+      d = await ex.details(target, iri, at || undefined, signal, sourceGraph);
+      if (!owns()) return;
       if (timeActive && at === exAt) strip?.accept();
     } catch (e) {
-      if (isAbort(e)) return;
+      if (!owns() || isAbort(e)) return;
       // a state the server can no longer read: the handle goes back to the last one it read
       const gone = at ? timeFailure(e) : null;
       if (gone) {
@@ -2037,7 +2049,7 @@
       }
       d = { error: api.errorMessage(e) };
     }
-    if (graphGen.isCurrent(gen) && nodes[id] === n) detailCache[key] = d;
+    detailCache[key] = d;
   }
 
   function removeNode(id: string) {

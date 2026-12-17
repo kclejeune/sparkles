@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { drawnGraph } from '../helpers/explore';
 
 test('a saved named-graph address restores its scope through text, schema and Describe', async ({
   page,
@@ -99,13 +100,33 @@ test('a text hit supersedes the earlier schema and graph changes reload focused 
     }
     return route.continue();
   });
-  await page.route('**/foaf/sparql**', (route) => {
+  let releaseDetails!: () => void;
+  const detailsPending = new Promise<void>((resolve) => (releaseDetails = resolve));
+  await page.route('**/foaf/sparql**', async (route) => {
     const query = route.request().postData() || '';
     const uri = (value: string) => ({ type: 'uri', value });
     const graph = new URL(route.request().url()).searchParams.get('default-graph-uri');
+    if (query.includes('SELECT ?p ?o (SAMPLE') && query.includes('<urn:hit>')) {
+      const label = graph ? 'Named neighbour' : 'Default neighbour';
+      return route.fulfill({
+        json: {
+          queryType: 'SELECT',
+          vars: ['p', 'o', 'label'],
+          rows: [
+            [
+              uri('urn:edge'),
+              uri(graph ? 'urn:named' : 'urn:default'),
+              { type: 'literal', value: label },
+            ],
+          ],
+        },
+      });
+    }
+    const properties = query.includes('SELECT ?p ?o WHERE { <urn:hit>');
+    if (properties && !graph) await detailsPending;
     const row = query.includes('text:query')
       ? { s: uri('urn:hit'), graph: uri('urn:source') }
-      : query.includes('SELECT ?p ?o WHERE { <urn:hit>')
+      : properties
         ? {
             p: uri('urn:prop'),
             o: { type: 'literal', value: graph ? 'named value' : 'default value' },
@@ -123,6 +144,8 @@ test('a text hit supersedes the earlier schema and graph changes reload focused 
     await page.getByRole('checkbox', { name: 'named graphs' }).check();
     await page.getByRole('textbox', { name: 'Full-text query' }).fill('hit');
     await page.getByTitle('Open urn:hit in the graph').click();
+    const labels = async () => (await drawnGraph(page)).nodes.map(([label]) => label);
+    await expect.poll(labels).toContain('Named neighbour');
     await expect(page.getByText('named value', { exact: false }).first()).toBeVisible();
     await page.getByRole('tab', { name: 'Schema', exact: true }).click();
     await expect.poll(() => graphs).toEqual(['default', 'urn:source']);
@@ -131,9 +154,14 @@ test('a text hit supersedes the earlier schema and graph changes reload focused 
     await expect(page.getByText(/stale schema/)).toHaveCount(0);
     await page.getByRole('combobox', { name: 'Graph', exact: true }).selectOption('default');
     await page.getByRole('tab', { name: 'Graph', exact: true }).click();
+    // The new neighbour proves the graph has replaced its node objects.
+    await expect.poll(labels).toContain('Default neighbour');
+    await expect(page.getByText('Loading properties…')).toBeVisible();
+    releaseDetails();
     await expect(page.getByText('default value', { exact: false }).first()).toBeVisible();
   } finally {
     release();
+    releaseDetails();
   }
 });
 
