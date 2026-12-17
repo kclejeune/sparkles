@@ -2556,3 +2556,66 @@ async fn numeric_triple_terms_filter_history_and_diff() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_feed_waits_for_encoding_credit_and_charges_shared_frames_until_last_drop() {
+    use futures_util::StreamExt;
+    let s = server(|_| {}).await;
+    let report = |key: &str| {
+        sparkles_runtime::server_memory::report(&s.state)["http"][key]
+            .as_u64()
+            .unwrap() as usize
+    };
+    let meter = s.state.admission.response_meter();
+    let capacity = report("capacityBytesPerClass");
+    let value = "x".repeat(128 << 10);
+    update(
+        &s.app,
+        "h",
+        &format!("INSERT DATA {{ <urn:wide> <urn:p> \"{value}\" }}"),
+    )
+    .await;
+    for format in ["json", "patch"] {
+        let uri = format!("/h/changes?after=4&format={format}");
+        let held = meter.reserve(capacity).unwrap();
+        let mut a = open_feed(&s.app, &uri).await;
+        let mut b = open_feed(&s.app, &uri).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), a.next())
+                .await
+                .is_err()
+        );
+        drop(held);
+        let first = tokio::time::timeout(Duration::from_secs(3), a.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = b.next().await.unwrap().unwrap();
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(
+            report("responseBytes"),
+            crate::changes::share_tests::charge(1, first.len())
+        );
+        let frame = std::str::from_utf8(&first).unwrap();
+        assert!(frame.starts_with("event: commit\nid: 5\ndata: "));
+        assert!(frame.contains(&value));
+        assert!(frame.ends_with("\n\n"));
+        drop((a, b, first));
+        // A receiver may keep a slice even after both subscribers and
+        // the one-second sharing window have gone away.
+        let tail = second.slice(second.len() - 2..);
+        let len = second.len();
+        drop(second);
+        eventually("the page expires", || {
+            !crate::changes::share_tests::retained(&s.state.get("h").unwrap())
+        })
+        .await;
+        assert_eq!(report("responseBytes"), len);
+        drop(tail);
+        eventually("all frame owners release credit", || {
+            report("responseBytes") == 0
+        })
+        .await;
+    }
+}

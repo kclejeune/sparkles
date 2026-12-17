@@ -85,10 +85,24 @@ impl std::fmt::Debug for Cancel {
     }
 }
 
-/// An immutable composition of cancellation flags owned by the caller.
+/// An immutable composition of cancellation sources owned by the caller.
 /// Checking it never changes any flag and needs no watcher thread.
-#[derive(Clone, Default, Debug)]
-pub struct Cancellation(Arc<[Arc<AtomicBool>]>);
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<[CancellationSource]>);
+
+#[derive(Clone)]
+enum CancellationSource {
+    Flag(Arc<AtomicBool>),
+    Check(Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
+impl std::fmt::Debug for Cancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancellation")
+            .field("sources", &self.0.len())
+            .finish()
+    }
+}
 
 impl sparkles_graph::CancelCheck for Cancellation {
     fn is_cancelled(&self) -> bool {
@@ -108,16 +122,36 @@ impl Cancellation {
                 unique.push(flag);
             }
         }
-        Self(unique.into())
+        Self(unique.into_iter().map(CancellationSource::Flag).collect())
+    }
+
+    /// Cancel when a live predicate returns true. Checks can run with the
+    /// store writer held, so the predicate must never acquire the writer.
+    #[doc(hidden)]
+    pub fn from_check(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new([CancellationSource::Check(Arc::new(check))]))
     }
 
     /// Intersect this cancellation source with another composition.
     pub fn combine(&self, other: &Self) -> Self {
-        Self::from_flags(self.0.iter().chain(other.0.iter()).cloned())
+        let mut sources = self.0.to_vec();
+        for source in other.0.iter() {
+            if !sources.iter().any(|s| match (s, source) {
+                (CancellationSource::Flag(a), CancellationSource::Flag(b)) => Arc::ptr_eq(a, b),
+                (CancellationSource::Check(a), CancellationSource::Check(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }) {
+                sources.push(source.clone());
+            }
+        }
+        Self(sources.into())
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.0.iter().any(|flag| flag.load(Ordering::Relaxed)) {
+        if self.0.iter().any(|source| match source {
+            CancellationSource::Flag(flag) => flag.load(Ordering::Relaxed),
+            CancellationSource::Check(check) => check(),
+        }) {
             Err(Error::Cancelled)
         } else {
             Ok(())

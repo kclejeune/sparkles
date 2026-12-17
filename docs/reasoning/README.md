@@ -70,7 +70,8 @@ writes through the maximum delay, the worker selects inputs under the writer.
 Rule evaluation and graph replacement share the writer transaction. The task
 reports its own transaction’s writer time in nanoseconds in `writerHoldNanos`.
 The worker rechecks authority and configuration before each import fetch
-and again inside the transaction that publishes that import.
+and again inside the transaction that publishes that import. Refreshes
+repeat the check after waiting for the writer and before opening the source.
 
 Status and `reasoning=auto` check every commit between materialization and the requested snapshot. A change to a watched named graph makes the materialization stale even if a later commit reverses it. Changes to unrelated graphs leave it fresh. If the store cannot verify the intervening history, it treats the materialization as stale.
 

@@ -1060,8 +1060,13 @@ impl Store {
             .build_interrupt(Some(o.clone()), &dir)
             .unwrap_or_else(|| Arc::new(|| Ok(())));
         let built = (|| -> Result<IndexMeta> {
-            if let Some((meta, how)) =
-                self.build_merged(&view, &dir, stage.end_bnode, &interrupt)?
+            // The partial and streaming compaction plans own independent
+            // budgets. In particular their base vocabulary remap can dwarf
+            // this stage's rows. When a process pool is bound, use its
+            // admitted builder before either merge can allocate scratch.
+            if self.bulk_pool().is_none()
+                && let Some((meta, how)) =
+                    self.build_merged(&view, &dir, stage.end_bnode, &interrupt)?
             {
                 kinds.push(how);
                 return Ok(meta);

@@ -113,7 +113,7 @@ pub const INFERRED_LIMIT: &str = "inferred-limit";
 /// Materialize the inferences of `req` into `ds`, then record the run: the data first,
 /// then the record, so a crash in between reads as stale.
 pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<ReasonOutcome> {
-    run_guarded(ds, req, ctl, &|| true)
+    run_guarded(ds, req, ctl, || true)
 }
 
 /// The server repeats its opening, configuration and authority checks
@@ -123,9 +123,10 @@ pub fn run_guarded(
     ds: &Dataset,
     req: &ReasonRequest,
     ctl: &Control,
-    current: &(dyn Fn() -> bool + Sync),
+    current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<ReasonOutcome> {
     ctl.check()?;
+    let current = Arc::new(current);
     let conflict = || {
         Error::Component(Box::new(ComponentError::new(
             "reasoner",
@@ -176,7 +177,7 @@ pub fn run_guarded(
             );
             // Import errors can become warnings. Use cancellation, which
             // stops traversal, and preserve the reason for the caller.
-            let revoked = AtomicBool::new(false);
+            let revoked = Arc::new(AtomicBool::new(false));
             let check_import = || {
                 ctl.check()?;
                 if !current() {
@@ -185,6 +186,24 @@ pub fn run_guarded(
                 }
                 Ok(())
             };
+            // A refresh runs DROP and LOAD in one transaction. The update
+            // checks cancellation after waiting for the writer and before
+            // each operation, including the LOAD that opens the source.
+            if req.refresh_imports {
+                let current = current.clone();
+                let revoked = revoked.clone();
+                let authority = crate::task::Cancellation::from_check(move || {
+                    if current() {
+                        return false;
+                    }
+                    revoked.store(true, Ordering::Release);
+                    true
+                });
+                qopts.cancellation = Some(match qopts.cancellation.take() {
+                    Some(other) => other.combine(&authority),
+                    None => authority,
+                });
+            }
             let (fetched, memory) = sparkles_reasoner::inputs::fetch_imports_with_names(
                 store,
                 &req.inputs,
@@ -1023,11 +1042,13 @@ mod tests {
                 .insert("urn:doc".into(), format!("file://{}", source.display()));
             let previous = ds.snapshot();
             let checks = AtomicUsize::new(0);
-            let allowed = AtomicBool::new(true);
-            let gate = Barrier::new(2);
+            let allowed = Arc::new(AtomicBool::new(true));
+            let gate = Arc::new(Barrier::new(2));
             std::thread::scope(|scope| {
                 let run = scope.spawn(|| {
-                    run_guarded(&ds, &req, &Control::none(), &|| {
+                    let allowed = allowed.clone();
+                    let gate = gate.clone();
+                    run_guarded(&ds, &req, &Control::none(), move || {
                         if checks.fetch_add(1, Ordering::Relaxed) + 1 == revoke_at {
                             gate.wait();
                             gate.wait();
@@ -1052,6 +1073,62 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_revoked_while_waiting_for_the_writer_never_opens_its_source() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("initial.ttl");
+        std::fs::write(&path, "<urn:original> <urn:p> <urn:o> .").unwrap();
+        let ds = Dataset::memory();
+        ds.update("INSERT DATA { <urn:o> <http://www.w3.org/2002/07/owl#imports> <urn:doc> }")
+            .unwrap();
+        let mut req = ReasonRequest::default();
+        req.inputs.imports = ImportMode::Fetch;
+        req.inputs
+            .location_mapping
+            .names
+            .insert("urn:doc".into(), format!("file://{}", path.display()));
+        ds.reasoning().run(&req).unwrap();
+        let before = ds.snapshot();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        req.refresh_imports = true;
+        req.load.outbound.allow_private = true;
+        req.load.outbound.timeout = Duration::from_secs(2);
+        req.inputs.location_mapping.names.insert(
+            "urn:doc".into(),
+            format!("http://{}/refresh.ttl", listener.local_addr().unwrap()),
+        );
+        let allowed = Arc::new(AtomicBool::new(true));
+        let writer = ds.store().write();
+        std::thread::scope(|scope| {
+            let current = allowed.clone();
+            let run = scope.spawn(|| {
+                run_guarded(&ds, &req, &Control::none(), move || {
+                    current.load(Ordering::Acquire)
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ds.store().writers_waiting() == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let waiting = ds.store().writers_waiting();
+            allowed.store(false, Ordering::Release);
+            drop(writer);
+            assert!(waiting > 0, "refresh must have reached the writer");
+            assert!(
+                matches!(run.join().unwrap(), Err(Error::Component(c)) if c.code == SUPERSEDED)
+            );
+        });
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(ds.snapshot().commit, before.commit);
+        assert_eq!(ds.snapshot().len(), before.len());
+    }
+
+    #[test]
     fn pinned_profile_scan_rejects_a_racing_edit_before_publication() {
         let ds = Dataset::memory();
         ds.update("INSERT DATA { <urn:a> a <urn:C> }").unwrap();
@@ -1061,9 +1138,10 @@ mod tests {
             ..Default::default()
         };
         let first = AtomicBool::new(true);
-        let run = run_guarded(&ds, &req, &Control::none(), &|| {
+        let writer = ds.clone();
+        let run = run_guarded(&ds, &req, &Control::none(), move || {
             if !first.swap(false, Ordering::Relaxed) {
-                ds.update("INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }").unwrap();
+                writer.update("INSERT DATA { <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }").unwrap();
             }
             true
         });
@@ -1091,7 +1169,7 @@ mod tests {
         ds.update("INSERT DATA { <urn:a> a <urn:C> }").unwrap();
         let before = ds.snapshot().commit;
         let checks = std::sync::atomic::AtomicUsize::new(0);
-        let refused = run_guarded(&ds, &Default::default(), &Control::none(), &|| {
+        let refused = run_guarded(&ds, &Default::default(), &Control::none(), move || {
             checks.fetch_add(1, Ordering::Relaxed) < 2
         });
         assert!(matches!(refused, Err(Error::Component(c)) if c.code == SUPERSEDED));

@@ -49,6 +49,12 @@ Sparkles exposes commit deltas via diffs, change feeds, and SPARQL history queri
 - **Change feed:** `GET /{ds}/changes` and `Store::changes` stream JSON or RDF Patch pages with `wait=` long-polling and SSE `Last-Event-ID` resume.
 - **History queries:** `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad changes and RDF 1.2 reifiers over a compaction-safe S/P/O/G log honoring grants ([API.md](../API.md#history-queries)).
 
+Change feed subscribers share the response memory reserved for each encoded
+event. The reservation lasts until the cache and all readers release the
+frame. If a commit cannot fit or the wait for space exceeds the idle timeout,
+the stream ends with an error. The last complete event ID remains the resume
+point.
+
 Per-entity history views page commits, expand diffs, and support single-commit revert.
 
 ![Entity history view for Professor with diff and revert button](../images/entity-history.png)

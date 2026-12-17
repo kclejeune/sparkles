@@ -70,6 +70,16 @@ impl CommitChanges {
             .filter_map(|(k, op)| key_quad(k).map(|q| (*op, q)))
     }
 
+    /// The largest decoded change estimate, before cloning or formatting
+    /// any of its terms. Nested triple keys include their expansion space.
+    #[doc(hidden)]
+    pub fn largest_change_bytes(&self) -> u64 {
+        self.keys()
+            .map(|(k, _)| super::changelog::quad_bytes(k))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The changes as vocabulary keys, in the order of [`iter`](Self::iter).
     pub(crate) fn keys(&self) -> impl Iterator<Item = (&QuadKey, DiffOp)> + '_ {
         self.changes.iter().flatten().map(|(k, op)| (k, *op))

@@ -21,8 +21,10 @@ reading sources. Parsing, vocabulary construction, sorting and statistics
 reuse that reservation in successive phases. The plan accounts for the host
 and cgroup limits and normally uses at most half of the pool. Each builder
 needs at least 128 MiB. A staged load reserves additional space for its rows
-and term keys and falls back to the streaming builder if staging cannot fit.
-The generation metadata records why optional predicate patterns were skipped.
+and term keys. With a shared pool, the admitted builder writes the generation
+even when staging succeeds. This avoids a separate compaction budget and
+a remap of the entire base vocabulary. If the stage cannot fit, the builder
+reads the input directly. The generation metadata records why optional predicate patterns were skipped.
 
 ### Indexes and vocabulary
 

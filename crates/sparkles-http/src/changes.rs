@@ -25,8 +25,9 @@
 use super::diff::{DiffFormat, selector};
 use super::*;
 use sparkles::history::At;
-use sparkles::store::{ChangePage, ChangesOptions, CommitChanges, DiffOp};
-use std::io::Write;
+use sparkles::store::{ChangePage, ChangesOptions, CommitChanges};
+use sparkles_runtime::server_memory::transfer::{Credit, Meter};
+use std::io::{self, Write};
 use std::time::Instant;
 
 /// The longest a request waits for a commit.
@@ -43,7 +44,7 @@ fn bad(msg: impl Into<String>) -> ApiError {
 /// The JSON of one commit of a page. For a caller whose grants cover only some graphs
 /// the commit has no quad counts, and a commit too large to list has no change counts,
 /// since both would count every graph.
-fn commit_json(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
+fn commit_header(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
     let note = ds.dataset.history().annotation(c.commit.seq);
     let commit = sparkles::commit::AnnotatedCommit {
         commit: &c.commit,
@@ -66,6 +67,11 @@ fn commit_json(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
         m.remove("added");
         m.remove("removed");
     }
+    j
+}
+
+fn commit_json(ds: &Dataset, c: &CommitChanges, restricted: bool) -> J {
+    let mut j = commit_header(ds, c, restricted);
     if c.complete() {
         j["changes"] = J::Array(
             c.iter()
@@ -84,18 +90,20 @@ fn write_patch<W: Write>(
 ) -> std::io::Result<()> {
     use sparkles::patch::commit_iri;
     let id = ds.store.dataset_id();
-    let changes: Vec<(DiffOp, oxrdf::Quad)> = c.iter().collect();
-    sparkles::patch::write_patch(
-        w,
-        &commit_iri(id, c.commit.seq),
-        Some(&commit_iri(id, c.commit.seq.saturating_sub(1))),
-        changes.iter().map(|(op, q)| (*op, q)),
-    )
+    w.header("id", &commit_iri(id, c.commit.seq))?;
+    w.header("prev", &commit_iri(id, c.commit.seq.saturating_sub(1)))?;
+    w.begin()?;
+    for (op, quad) in c.iter() {
+        w.change(op, &quad)?;
+    }
+    w.commit()
 }
 
 /// What a request asks of the feed.
 #[derive(Clone)]
 struct Ask {
+    meter: Meter,
+    idle: Duration,
     after: u64,
     limit: usize,
     max_quads: u64,
@@ -215,6 +223,8 @@ pub(super) async fn changes(
         }
     };
     let ask = Ask {
+        meter: st.admission.response_meter(),
+        idle: st.stream_idle_timeout,
         after,
         limit,
         max_quads: st.limits.max_rows as u64,
@@ -438,16 +448,21 @@ const FRAME_OVERHEAD: usize = std::mem::size_of::<Frame>() + 4 * std::mem::size_
 /// and the bytes on the wire.
 pub(super) struct Prepared {
     frames: Vec<Frame>,
+    // The frame table belongs to the page. Each payload has a separate
+    // reservation that also follows Bytes clones beyond the page lifetime.
+    _table: Credit,
     /// the bytes the page holds, which count against [`SHARE_BYTES`] while it is kept
     bytes: usize,
 }
 
 impl Prepared {
-    fn new(frames: Vec<Frame>) -> Prepared {
-        let bytes = std::mem::size_of::<Prepared>()
-            + frames.capacity() * FRAME_OVERHEAD
-            + frames.iter().map(|f| f.bytes.len()).sum::<usize>();
-        Prepared { frames, bytes }
+    fn new(frames: Vec<Frame>, table: Credit) -> Prepared {
+        let bytes = table.bytes() + frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+        Prepared {
+            frames,
+            _table: table,
+            bytes,
+        }
     }
 
     /// Whether a later subscriber may be sent the page: it lists commits, and does not
@@ -470,54 +485,152 @@ impl Prepared {
 /// A page, or the `error` event that ends the stream.
 pub(super) type Outcome = Result<Arc<Prepared>, Bytes>;
 
-/// Read and render the page `ask` names, on a blocking thread.
-fn prepare(ds: &Dataset, ask: &Ask, fmt: DiffFormat) -> ApiResult<Prepared> {
-    #[cfg(test)]
-    share_tests::started(ds, ask.after);
-    let o = ChangesOptions {
-        max_commits: ask.limit,
-        max_quads: ask.max_quads,
-        cancel: None,
-        deadline: None,
-        graphs: ask.graphs.clone(),
-    };
-    let p = ds.dataset.history().changes(ask.after, &o)?;
-    let restricted = ask.graphs.is_some();
+/// Encode one event directly into its charged allocation. Only one quad's
+/// formatting scratch is needed at a time. A refused growth leaves the current
+/// commit unsent, so a retry starts at exactly the same commit.
+struct EventWriter<'a> {
+    credit: &'a mut Credit,
+    scratch: usize,
+    needed: usize,
+    buf: Vec<u8>,
+}
+
+impl EventWriter<'_> {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let len = self.buf.len().saturating_add(bytes.len());
+        let required = self.scratch.saturating_add(len);
+        let held = self.credit.bytes();
+        if required > held {
+            let target = self
+                .scratch
+                .saturating_add(len.checked_next_power_of_two().unwrap_or(len));
+            if self.credit.grow(target - held).is_err() {
+                self.credit
+                    .grow(required - held)
+                    .inspect_err(|_| self.needed = required)?;
+            }
+        }
+        if len > self.buf.capacity() {
+            self.buf
+                .reserve_exact(self.credit.bytes() - self.scratch - self.buf.len());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn render(
+        &mut self,
+        ds: &Dataset,
+        c: &CommitChanges,
+        restricted: bool,
+        fmt: DiffFormat,
+    ) -> io::Result<()> {
+        self.append(format!("event: commit\nid: {}\ndata: ", c.commit.seq).as_bytes())?;
+        if fmt == DiffFormat::Json {
+            let mut header = serde_json::to_vec(&commit_header(ds, c, restricted))?;
+            if c.complete() {
+                header.pop();
+                self.append(&header)?;
+                self.append(b",\"changes\":[")?;
+                for (i, (op, quad)) in c.iter().enumerate() {
+                    if i > 0 {
+                        self.append(b",")?;
+                    }
+                    serde_json::to_writer(&mut *self, &super::diff::quad_json(op, &quad))?;
+                }
+                self.append(b"]}")?;
+            } else {
+                self.append(&header)?;
+            }
+        } else {
+            let mut w = sparkles::patch::PatchWriter::new(&mut *self, false);
+            write_patch(&mut w, ds, c)?;
+            // PatchWriter ends its final row with a newline.
+            self.buf.truncate(self.buf.len() - b"\ndata: ".len());
+        }
+        self.append(b"\n\n")
+    }
+}
+
+impl Write for EventWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for part in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+            self.append(part)?;
+            if matches!(part.last(), Some(b'\r' | b'\n')) {
+                self.append(b"data: ")?;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const EVENT_SCRATCH: usize = 16 << 10;
+
+fn prepare(
+    ds: &Dataset,
+    p: &ChangePage,
+    restricted: bool,
+    fmt: DiffFormat,
+    mut credit: Credit,
+) -> Result<Prepared, usize> {
+    let overhead = std::mem::size_of::<Prepared>() + p.commits.len() * FRAME_OVERHEAD;
+    if overhead > credit.bytes() {
+        credit
+            .grow(overhead - credit.bytes())
+            .map_err(|_| overhead)?;
+    }
+    let table = credit.split(overhead);
     let mut frames = Vec::with_capacity(p.commits.len());
+    let mut total = 0usize;
     for c in &p.commits {
         let seq = c.commit.seq;
-        if !c.complete() && fmt != DiffFormat::Json {
-            // a text patch cannot leave changes out
+        let last = !c.complete() && fmt != DiffFormat::Json;
+        // Include the current decoded quad, escaped term strings and the
+        // JSON or text patch row alongside the bounded commit metadata.
+        let scratch = EVENT_SCRATCH.saturating_add(
+            usize::try_from(c.largest_change_bytes())
+                .unwrap_or(usize::MAX)
+                .saturating_mul(12),
+        );
+        let mut out = EventWriter {
+            credit: &mut credit,
+            scratch,
+            needed: 0,
+            buf: Vec::new(),
+        };
+        let result = if last {
             let data = json!({
                 "error": format!("commit {seq} changes more quads than a page may list; read the state at commit:{seq} instead"),
                 "code": "changes-too-large",
                 "commit": seq,
             });
-            frames.push(Frame {
-                seq,
-                bytes: sse_frame("error", None, &data.to_string()),
-                last: true,
-            });
+            out.append(&sse_frame("error", None, &data.to_string()))
+        } else {
+            out.render(ds, c, restricted, fmt)
+        };
+        if result.is_err() {
+            if !frames.is_empty() {
+                break;
+            }
+            return Err(overhead.saturating_add(out.needed));
+        }
+        let bytes = Bytes::from(out.buf.into_boxed_slice());
+        total += bytes.len();
+        let bytes = credit.split(bytes.len()).attach(bytes);
+        frames.push(Frame { seq, bytes, last });
+        if last || total >= SHARE_PAGE_BYTES {
             break;
         }
-        let data = if fmt == DiffFormat::Json {
-            commit_json(ds, c, restricted).to_string()
-        } else {
-            let mut w = sparkles::patch::PatchWriter::new(Vec::new(), false);
-            let mut text = match write_patch(&mut w, ds, c) {
-                Ok(()) => String::from_utf8(w.into_inner()).unwrap_or_default(),
-                Err(e) => e.to_string(),
-            };
-            text.truncate(text.trim_end().len());
-            text
-        };
-        frames.push(Frame {
-            seq,
-            bytes: sse_frame("commit", Some(seq), &data),
-            last: false,
-        });
     }
-    Ok(Prepared::new(frames))
+    Ok(Prepared::new(frames, table))
+}
+
+fn expired() -> Bytes {
+    Bytes::from_static(b"event: error\ndata: {\"code\":\"over-budget\",\"error\":\"change page expired; resume from the last complete commit\"}\n\n")
 }
 
 /// The `error` event of a failed read.
@@ -526,20 +639,78 @@ fn internal_error_frame(msg: String) -> Bytes {
     sse_frame("error", None, &body.to_string())
 }
 
-/// Read and render a page off the runtime's threads.
+/// Wait without keeping partial reservations or occupying a blocking worker.
 async fn read_page(ds: Arc<Dataset>, ask: Ask, fmt: DiffFormat) -> Outcome {
-    #[cfg(test)]
-    let (id, after) = (Arc::as_ptr(&ds) as usize, ask.after);
-    let r = match tokio::task::spawn_blocking(move || prepare(&ds, &ask, fmt)).await {
-        Ok(Ok(p)) => Ok(Arc::new(p)),
-        Ok(Err(ApiError(_, body))) => Err(sse_frame("error", None, &body.to_string())),
-        Err(e) => Err(internal_error_frame(e.to_string())),
-    };
-    #[cfg(test)]
-    if r.as_ref().is_ok_and(|p| !p.frames.is_empty()) {
-        *share_tests::READS.lock().entry((id, after)).or_default() += 1;
+    let mut needed = EVENT_SCRATCH;
+    let mut remaining = ask.idle;
+    let mut page = None;
+    loop {
+        let mut credit = ask.meter.reserve(0).expect("empty reservation");
+        let began = Instant::now();
+        if !matches!(
+            tokio::time::timeout(remaining, credit.grow_wait(needed)).await,
+            Ok(Ok(()))
+        ) {
+            return Err(expired());
+        }
+        remaining = remaining.saturating_sub(began.elapsed());
+        let read_ds = ds.clone();
+        let request = ask.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let page = match page {
+                Some(page) => page,
+                None => {
+                    #[cfg(test)]
+                    share_tests::started(&read_ds, request.after);
+                    let opts = ChangesOptions {
+                        max_commits: request.limit,
+                        max_quads: request.max_quads,
+                        cancel: None,
+                        deadline: None,
+                        graphs: request.graphs.clone(),
+                    };
+                    match read_ds.dataset.history().changes(request.after, &opts) {
+                        Ok(page) => page,
+                        Err(e) => {
+                            let ApiError(_, body) = ApiError::from(e);
+                            let frame = sse_frame("error", None, &body.to_string());
+                            return Err(if frame.len() <= credit.bytes() {
+                                credit.attach(frame)
+                            } else {
+                                expired()
+                            });
+                        }
+                    }
+                }
+            };
+            Ok(
+                match prepare(&read_ds, &page, request.graphs.is_some(), fmt, credit) {
+                    Ok(prepared) => Ok(Arc::new(prepared)),
+                    Err(bytes) => Err((bytes, page)),
+                },
+            )
+        })
+        .await
+        .map_err(|e| internal_error_frame(e.to_string()))??;
+        match result {
+            Ok(prepared) => {
+                #[cfg(test)]
+                if !prepared.frames.is_empty() {
+                    let id = Arc::as_ptr(&ds) as usize;
+                    *share_tests::READS
+                        .lock()
+                        .entry((id, ask.after))
+                        .or_default() += 1;
+                }
+                return Ok(prepared);
+            }
+            Err((bytes, p)) if bytes > needed && !remaining.is_zero() => {
+                needed = bytes;
+                page = Some(p);
+            }
+            Err(_) => return Err(expired()),
+        }
     }
-    r
 }
 
 /// How long a page that was read stays shared with subscribers that ask for it later,
@@ -1093,6 +1264,12 @@ pub(super) mod share_tests {
         }
     }
 
+    pub(crate) fn retained(ds: &Arc<Dataset>) -> bool {
+        let mut shared = SHARED.lock();
+        shared.purge(Instant::now());
+        shared.slots(ds) != (0, 0)
+    }
+
     /// The pages with commits read so far for `ds` after `after`.
     pub(crate) fn reads(ds: &Arc<Dataset>, after: u64) -> usize {
         READS
@@ -1148,6 +1325,8 @@ pub(super) mod share_tests {
         max_quads: u64,
     ) -> Outcome {
         let ask = Ask {
+            meter: sparkles_runtime::server_memory::Admission::default().response_meter(),
+            idle: Duration::from_secs(30),
             after,
             limit,
             max_quads,
@@ -1185,6 +1364,10 @@ pub(super) mod share_tests {
         };
         let out: Outcome = Ok(Arc::new(Prepared {
             frames: vec![frame],
+            _table: sparkles_runtime::server_memory::Admission::default()
+                .response_meter()
+                .reserve(0)
+                .unwrap(),
             bytes,
         }));
         // a job that never ends, whose read the page stands for

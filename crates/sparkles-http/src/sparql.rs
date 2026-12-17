@@ -4,6 +4,26 @@ use super::*;
 
 pub(crate) mod parse_cache;
 
+/// A blocking parser can outlive the HTTP request. Keep the decoded body
+/// reservation with its text, including form, apply and preview payloads.
+pub(super) struct RequestText {
+    text: String,
+    _body: axum::body::Bytes,
+}
+
+impl RequestText {
+    fn new(text: String, body: axum::body::Bytes) -> Self {
+        Self { text, _body: body }
+    }
+}
+
+impl std::ops::Deref for RequestText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
 use sparkles::sparql::update::ParsedUpdate;
 use sparkles_runtime::http::dry_run::Mode as DryRunMode;
 
@@ -214,7 +234,17 @@ pub(super) async fn query_endpoint(
         return Err(err(StatusCode::BAD_REQUEST, "missing 'query' parameter"));
     }
     sparkles_runtime::obs::log_query_text(&query);
-    run_query(st, ds, p, uri, headers, params, query, Default::default()).await
+    run_query_text(
+        st,
+        ds,
+        p,
+        uri,
+        headers,
+        params,
+        RequestText::new(query, body),
+        Default::default(),
+    )
+    .await
 }
 
 /// The query of the startup warm-up ([`crate::warm`]) on `ds`, run as `/{ds}/sparql`
@@ -318,6 +348,30 @@ pub async fn run_query(
     query: String,
     bindings: sparkles::stored::Bindings,
 ) -> ApiResult {
+    run_query_text(
+        st,
+        ds,
+        p,
+        uri,
+        headers,
+        params,
+        RequestText::new(query, Default::default()),
+        bindings,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_query_text(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    uri: Uri,
+    headers: HeaderMap,
+    params: Params,
+    query: RequestText,
+    bindings: sparkles::stored::Bindings,
+) -> ApiResult {
     let io = io_profile(&params, &p)?;
     let requested = match params.get("execution") {
         None => None,
@@ -417,7 +471,7 @@ pub async fn run_query(
                     .join(",")
             ));
         }
-        inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", parts.join("\n")))
+        inline::QuickQueries::key(&ds.name, &format!("{}\n{}", &*query, parts.join("\n")))
     };
     let quick_key = inline::QuickQueries::scoped(
         quick_key,
@@ -475,7 +529,7 @@ pub async fn run_query(
     let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto {
         let auto_req = cursor::AutoRequest {
             timeouts: stream_timeouts(&st),
-            query,
+            query: query.text,
             options: opts,
             at,
             params: &params,
@@ -494,7 +548,7 @@ pub async fn run_query(
             inline::note_in_place(quick_key);
             cursor::run_in_place(ds.clone(), auto_req, formats).await?
         } else {
-            cursor::run_auto_pool(ds.clone(), auto_req, formats).await?
+            cursor::run_auto_pool(ds.clone(), auto_req, formats, query._body).await?
         };
         match outcome {
             cursor::AutoOutcome::Responded(resp) => return Ok(with_scope(resp)),
@@ -875,8 +929,15 @@ pub(super) async fn update_endpoint(
         DryRunMode::Optional
     };
     let mut reviewed_source = None;
-    let mut response =
-        execute_update_with_mode(st, ds, p, params, headers, update, dry_run, |opts| {
+    let mut response = execute_update_with_mode(
+        st,
+        ds,
+        p,
+        params,
+        headers,
+        RequestText::new(update, body),
+        dry_run,
+        |opts| {
             #[cfg(feature = "shacl")]
             {
                 opts.write.preview_focus = focus;
@@ -918,8 +979,9 @@ pub(super) async fn update_endpoint(
                 reviewed_source = branches::reviewed_write(&ds, &mut opts.write);
             }
             Ok(())
-        })
-        .await?;
+        },
+    )
+    .await?;
     if let Some(source) = reviewed_source {
         source.attach(&mut response);
     }
@@ -1114,7 +1176,7 @@ pub async fn execute_update(
         p,
         params,
         headers,
-        update,
+        RequestText::new(update, Default::default()),
         DryRunMode::Optional,
         adjust,
     )
@@ -1128,7 +1190,7 @@ async fn execute_update_with_mode(
     p: Principal,
     params: Params,
     headers: HeaderMap,
-    update: String,
+    update: RequestText,
     dry_run: DryRunMode,
     adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
 ) -> ApiResult {
@@ -1222,7 +1284,9 @@ async fn execute_update_with_mode(
         || !inline::available()
     {
         return blocking(move || {
-            let r = Parsed::parse(&update, &opts).and_then(|parsed| run(&ds, &parsed, &opts));
+            let parsed = Parsed::parse(&update, &opts);
+            drop(update);
+            let r = parsed.and_then(|parsed| run(&ds, &parsed, &opts));
             finish(&ds, r)
         })
         .await
@@ -1232,6 +1296,7 @@ async fn execute_update_with_mode(
         Ok(parsed) => parsed,
         Err(e) => return finish(&ds, Err(e)).map_err(|e| with_timeout(e, timeout)),
     };
+    drop(update);
     // a small update that only inserts or deletes data runs in place (see `inline`),
     // unless it would wait for another write or for write-time validation
     if parsed.update.data_only() && ds.store.guard().is_none() {
@@ -1315,6 +1380,7 @@ pub(super) async fn explain(
     query_reasoning(&st, &ds, &params, &mut opts)?;
     opts.aggregate_errors = aggregate_errors_param(&params)?.or(opts.aggregate_errors);
     let at = history::at_param(&params)?;
+    let query = RequestText::new(query, body);
     blocking(move || {
         let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
         let seq = snap.commit;

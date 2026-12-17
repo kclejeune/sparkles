@@ -1643,3 +1643,28 @@ fn bulk_refusals_report_the_build_request_without_other_owners() {
         assert_eq!(b.requested > b.limit, capacity < 128 << 20);
     }
 }
+
+#[test]
+fn a_large_base_remap_cannot_escape_a_tight_staging_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), options()).unwrap();
+    let mut base = String::new();
+    for i in 0..8192 {
+        base.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n"));
+    }
+    store.load(&[source(&base)]).unwrap();
+    store.compaction.settings.lock().partial = Some(PartialMode::Off);
+    let allowance = 32 << 10;
+    assert!(store.snapshot().generation.vocab.len() * 4 > allowance);
+    let pool = crate::sparql::pool::QueryPool::new((128 << 20) + allowance);
+    store.bind_bulk_pool(&pool);
+    last_staged();
+    store
+        .load(&[source(&"<urn:new> <urn:p> <urn:n> .\n".repeat(6))])
+        .unwrap();
+    let (kinds, _, _) = last_staged().expect("the input itself fits the staging grant");
+    assert_eq!(kinds, ["reference"]);
+    assert_eq!(pool.granted(), 0);
+    assert_eq!(store.snapshot().len(), 8193);
+    assert!(has_subject(&store.snapshot(), "urn:new"));
+}

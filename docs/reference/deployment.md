@@ -56,9 +56,10 @@ deployments reachable by untrusted callers.
 | `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `256`, off, none | Outbound `SERVICE` and `LOAD` controls (`serve` blocks private addresses unless `--outbound-allow-private` is set). |
 
 The memory report separates queued requests, decoder output, body buffers and
-encoded query responses under `http`. Each class has its own allowance of
+encoded responses under `http`. Each class has its own allowance of
 one sixteenth of available memory, bounded between 16 MiB and 256 MiB.
-When the queue fills, handlers read the remaining frames directly. Uploads
+When the queue fills, handlers read the remaining frames directly. A SPARQL
+parser keeps its decoded body reservation if the client disconnects. Uploads
 can spill to disk subject to disk quotas. A request that requires a single
 buffer larger than the allowance receives HTTP 413. Temporary contention
 before a response starts can return HTTP 503. After the first bytes, the

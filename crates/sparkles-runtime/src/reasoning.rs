@@ -406,15 +406,19 @@ pub fn start_checked(
             ),
         };
         ds.closure.set_max_triples(st2.reason_cache_triples);
-        let current = || {
-            st2.access_epoch() == epoch
-                && principal.as_ref().is_none_or(|p| st2.access_current(p))
-                && !ds.offline.load(std::sync::atomic::Ordering::Acquire)
-                && ds.dataset.query_config_revision() == revision
-                && st2.opening_current(&ds)
+        let current = {
+            let st2 = st2.clone();
+            let ds = ds.clone();
+            move || {
+                st2.access_epoch() == epoch
+                    && principal.as_ref().is_none_or(|p| st2.access_current(p))
+                    && !ds.offline.load(std::sync::atomic::Ordering::Acquire)
+                    && ds.dataset.query_config_revision() == revision
+                    && st2.opening_current(&ds)
+            }
         };
         let outcome =
-            match sparkles::reasoning::run::run_guarded(&ds.dataset, &req, &ctl, &current) {
+            match sparkles::reasoning::run::run_guarded(&ds.dataset, &req, &ctl, current) {
                 Ok(o) => o,
                 Err(sparkles::Error::Component(c))
                     if c.code == sparkles::reasoning::run::SUPERSEDED =>
@@ -976,10 +980,13 @@ mod refresh_tests {
             }),
             ..Control::none()
         };
-        let result =
-            sparkles::reasoning::run::run_guarded(&ds.dataset, &Default::default(), &ctl, &|| {
-                st.opening_current(&ds)
-            });
+        let opening = ds.clone();
+        let result = sparkles::reasoning::run::run_guarded(
+            &ds.dataset,
+            &Default::default(),
+            &ctl,
+            move || st.opening_current(&opening),
+        );
         assert!(
             matches!(result, Err(sparkles::Error::Component(c)) if c.code == sparkles::reasoning::run::SUPERSEDED)
         );

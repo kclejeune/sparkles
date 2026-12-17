@@ -27,7 +27,7 @@ use std::time::Instant;
 
 pub(super) struct Request {
     pub timeouts: stream::Timeouts,
-    pub query: String,
+    pub query: super::sparql::RequestText,
     pub options: QueryOptions,
     pub params: Params,
     pub uri: Uri,
@@ -623,6 +623,7 @@ pub(super) async fn run_auto_pool(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
     formats: Formats,
+    body: axum::body::Bytes,
 ) -> ApiResult<AutoOutcome> {
     let AutoRequest {
         timeouts,
@@ -671,6 +672,7 @@ pub(super) async fn run_auto_pool(
         /* early */ false,
         timeouts,
         move || {
+            let _decoded_body = body;
             let t = Instant::now();
             let t0 = sparkles_runtime::otel::start();
             let (snap, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;

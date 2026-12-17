@@ -881,3 +881,58 @@ fn a_busy_bulk_pool_is_retryable_only_when_the_builder_can_fit() {
         );
     }
 }
+
+// A current-thread runtime always sends the parser to the blocking
+// pool, even if the server would normally try a first query in place.
+#[tokio::test]
+async fn disconnected_sparql_parsers_hold_decoded_body_credit_through_blocking_handoff() {
+    use sparkles_runtime::http::probe::{CURRENT, Gate, Probe, Release};
+    let s = server(128, Duration::from_secs(2));
+    for (uri, content_type, text) in [
+        (
+            "/ds/update",
+            "application/sparql-update",
+            "INSERT DATA { <urn:new> <urn:p> 1 }",
+        ),
+        (
+            "/ds/update",
+            "application/x-www-form-urlencoded",
+            "update=INSERT+DATA+%7B+%7D",
+        ),
+        (
+            "/ds/sparql?execution=eager",
+            "application/sparql-query",
+            "ASK {}",
+        ),
+        (
+            "/ds/explain",
+            "application/sparql-query",
+            "SELECT * WHERE { ?s ?p ?o }",
+        ),
+    ] {
+        let body = format!(
+            "{text}{}",
+            " ".repeat(super::inline::QUICK_UPDATE_BYTES + 1)
+        );
+        let len = body.len();
+        let gate = Arc::new(Gate::default());
+        let probe = Probe {
+            blocking: Some(gate.clone()),
+            ..Default::default()
+        };
+        let request = Request::post(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let task = tokio::spawn(CURRENT.scope(probe, s.app.clone().oneshot(request)));
+        tokio::time::timeout(Duration::from_secs(4), gate.entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("parser never entered for {uri}"));
+        let release = Release(gate.clone());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(http_bytes(&s, "decodedBodyBytes"), len, "{uri}");
+        drop(release);
+        assert_eq!(http_bytes(&s, "decodedBodyBytes"), 0, "{uri}");
+    }
+}
