@@ -180,7 +180,7 @@ pub(super) async fn write(
         Spooled::File(f) => {
             f.persist(&path).map_err(|e| io(e.error))?;
         }
-        Spooled::Memory(b) => std::fs::write(&path, b).map_err(io)?,
+        Spooled::Memory(b, _credit) => std::fs::write(&path, b).map_err(io)?,
     }
     // a table named by the mapping keeps its extension; the body's media type decides
     // how it is read

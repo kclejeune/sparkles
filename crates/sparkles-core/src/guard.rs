@@ -183,6 +183,11 @@ pub struct WriteOptions {
 /// Metadata tied to the reserved sequence of a data commit.
 #[doc(hidden)]
 pub trait CommitIntent: Sync {
+    /// Check permission under the writer before persisting an intent and
+    /// again after its sync. A refusal after sync retires the intent.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
     /// Persist the metadata for `seq`. Once called, failure or unwind leaves the
     /// sequence unavailable until reopen.
     fn persist(&self, seq: u64) -> Result<()>;

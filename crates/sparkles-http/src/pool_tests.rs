@@ -750,3 +750,134 @@ async fn a_disconnected_upload_releases_its_queue_while_a_fast_response_is_held(
     drop(fast);
     assert_eq!(usage("responseBytes"), 0);
 }
+
+fn http_bytes(s: &Server, key: &str) -> usize {
+    sparkles_runtime::server_memory::report(&s.state)["http"][key]
+        .as_u64()
+        .unwrap() as usize
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn committed_stream_waits_for_credit_and_resumes_without_losing_bytes() {
+    use futures_util::StreamExt;
+    let s = server(128, Duration::from_secs(2));
+    let value = "x".repeat(3 << 20);
+    s.state
+        .get("ds")
+        .unwrap()
+        .store
+        .load(&[Source::from_bytes(
+            format!(r#"<urn:s> <urn:wide> "{value}" ."#).into_bytes(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let meter = s.state.admission.response_meter();
+    let held = meter
+        .reserve(http_bytes(&s, "capacityBytesPerClass") - super::stream::FIRST_BYTES_AFTER - 1)
+        .unwrap();
+    let response = s.app.clone().oneshot(Request::get(
+        "/ds/sparql?query=SELECT%20%3Fo%20WHERE%20%7B%3Fs%20%3Curn%3Awide%3E%20%3Fo%7D&format=tsv&execution=streaming"
+    ).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), body.next())
+            .await
+            .is_err()
+    );
+    drop(held);
+    let mut bytes = first.to_vec();
+    drop(first);
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        format!("?o\n\"{value}\"\n")
+    );
+    assert_eq!(http_bytes(&s, "responseBytes"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_whole_serializer_reserves_before_headers_and_charges_until_body_drop() {
+    let s = server(128, Duration::from_secs(2));
+    let meter = s.state.admission.response_meter();
+    for (uri, accept) in [
+        ("/ds/data?default", "application/n-triples"),
+        ("/ds/diff?from=0&quads=true", "application/json"),
+        ("/ds/changes?after=0", "application/json"),
+        (Q, "application/sparql-results+json"),
+        (
+            &format!("{Q}&execution=eager"),
+            "application/sparql-results+json",
+        ),
+        (
+            &format!("{Q}&execution=streaming"),
+            "application/sparql-results+json",
+        ),
+    ] {
+        let request = || {
+            s.app.clone().oneshot(
+                Request::get(uri)
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let held = meter
+            .reserve(http_bytes(&s, "capacityBytesPerClass"))
+            .unwrap();
+        let refused = request().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        drop(held);
+        let response = request().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert!(http_bytes(&s, "responseBytes") > 0, "{uri}");
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while http_bytes(&s, "responseBytes") != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_busy_bulk_pool_is_retryable_only_when_the_builder_can_fit() {
+    use axum::response::IntoResponse;
+    for (mb, status) in [
+        (64, StatusCode::INSUFFICIENT_STORAGE),
+        (256, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sparkles::store::Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source = || {
+            Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> .\n".repeat(300),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )
+        };
+        store.load(&[source()]).unwrap();
+        let pool = sparkles::sparql::pool::QueryPool::new(mb * MB);
+        store.bind_bulk_pool(&pool);
+        let _held = pool.work_parent().reserve(mb * MB).unwrap();
+        let response = super::ApiError::from(store.load(&[source()]).unwrap_err()).into_response();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers().contains_key(header::RETRY_AFTER),
+            mb == 256
+        );
+    }
+}

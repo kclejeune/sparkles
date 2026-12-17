@@ -856,7 +856,7 @@ pub(super) async fn upload(
             Spooled::File(f) => {
                 f.persist(&path).map_err(|e| io(e.error))?;
             }
-            Spooled::Memory(b) => std::fs::write(&path, b).map_err(io)?,
+            Spooled::Memory(b, _credit) => std::fs::write(&path, b).map_err(io)?,
         }
         files.push(path);
     }

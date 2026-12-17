@@ -357,6 +357,9 @@ impl From<Error> for ApiError {
                 StatusCode::BAD_REQUEST
             }
             Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Error::Timeout => StatusCode::REQUEST_TIMEOUT,
             Error::Cancelled => StatusCode::SERVICE_UNAVAILABLE,
             Error::BudgetExceeded(b) if b.kind == BudgetKind::DecompressedBytes => {

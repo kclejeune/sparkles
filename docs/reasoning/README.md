@@ -68,7 +68,9 @@ the automatic profile and checks explicit OWL RL inputs on a pinned snapshot.
 A changed snapshot invalidates that work. After three conflicts or sustained
 writes through the maximum delay, the worker selects inputs under the writer.
 Rule evaluation and graph replacement share the writer transaction. The task
-reports writer time in nanoseconds in `writerHoldNanos`.
+reports its own transaction’s writer time in nanoseconds in `writerHoldNanos`.
+The worker rechecks authority and configuration before each import fetch
+and again inside the transaction that publishes that import.
 
 Status and `reasoning=auto` check every commit between materialization and the requested snapshot. A change to a watched named graph makes the materialization stale even if a later commit reverses it. Changes to unrelated graphs leave it fresh. If the store cannot verify the intervening history, it treats the materialization as stale.
 

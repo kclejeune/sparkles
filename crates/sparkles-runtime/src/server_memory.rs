@@ -442,10 +442,7 @@ async fn admit_inner(
         };
     }
     let req = if has_body(&req) && st.catalog.pool().is_some() {
-        match read_ahead(req, limit.unwrap_or(BODY_AHEAD).min(BODY_AHEAD), queue).await {
-            Ok(req) => req,
-            Err(error) => return error.into_response(),
-        }
+        read_ahead(req, limit.unwrap_or(BODY_AHEAD).min(BODY_AHEAD), queue).await
     } else {
         req
     };
@@ -511,33 +508,37 @@ fn has_body(req: &Request) -> bool {
 /// Read up to `limit` bytes of the request's body, and give it back with the bytes read
 /// in front of the rest. A body that ends within `limit` is handed on whole. A read error
 /// is handed on after the bytes before it, so the handler answers it as before.
-async fn read_ahead(
-    req: Request,
-    limit: u64,
-    queue: transfer::Meter,
-) -> Result<Request, crate::http::ApiError> {
+async fn read_ahead(req: Request, limit: u64, queue: transfer::Meter) -> Request {
     use http_body::Body as _;
     use http_body_util::BodyExt;
     let (parts, mut body) = req.into_parts();
     // a declared length above the limit is refused by the handler without reading
     if body.size_hint().lower() > limit {
-        return Ok(Request::from_parts(parts, body));
+        return Request::from_parts(parts, body);
     }
     let mut credit = queue.reserve(0).expect("zero bytes");
     let mut buf: Vec<u8> = Vec::new();
     let mut error = None;
+    let mut overflow = None;
     loop {
         match body.frame().await {
             None => {
-                return Ok(Request::from_parts(
+                return Request::from_parts(
                     parts,
                     axum::body::Body::from(credit.attach(buf.into())),
-                ));
+                );
             }
             Some(Ok(frame)) => {
                 // trailers carry nothing a handler reads
                 if let Ok(data) = frame.into_data() {
-                    transfer::queue_bytes(&mut credit, data.len())?;
+                    // Read-ahead is optional. Hand the unconsumed frame
+                    // straight back to the handler when the queue is full.
+                    if data.len() as u64 > limit.saturating_sub(buf.len() as u64)
+                        || credit.grow(data.len()).is_err()
+                    {
+                        overflow = Some(data);
+                        break;
+                    }
                     buf.extend_from_slice(&data);
                 }
                 if buf.len() as u64 >= limit {
@@ -551,16 +552,18 @@ async fn read_ahead(
         }
     }
     let body = AheadBody {
+        overflow,
         ahead: Some(credit.attach(buf.into())).filter(|b| !b.is_empty()),
         rest: if error.is_some() { None } else { Some(body) },
         error,
     };
-    Ok(Request::from_parts(parts, axum::body::Body::new(body)))
+    Request::from_parts(parts, axum::body::Body::new(body))
 }
 
 /// A request body whose first bytes were read before admission: those bytes, then the
 /// read error that stopped the read or the rest of the body.
 struct AheadBody {
+    overflow: Option<axum::body::Bytes>,
     ahead: Option<axum::body::Bytes>,
     error: Option<axum::Error>,
     rest: Option<axum::body::Body>,
@@ -575,7 +578,7 @@ impl http_body::Body for AheadBody {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         use std::task::Poll;
-        if let Some(b) = self.ahead.take() {
+        if let Some(b) = self.ahead.take().or_else(|| self.overflow.take()) {
             return Poll::Ready(Some(Ok(http_body::Frame::data(b))));
         }
         if let Some(e) = self.error.take() {
@@ -589,12 +592,17 @@ impl http_body::Body for AheadBody {
 
     fn is_end_stream(&self) -> bool {
         self.ahead.is_none()
+            && self.overflow.is_none()
             && self.error.is_none()
             && self.rest.as_ref().is_none_or(|r| r.is_end_stream())
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        let ahead = self.ahead.as_ref().map_or(0, |b| b.len() as u64);
+        let ahead = self
+            .ahead
+            .as_ref()
+            .map_or(0, |b| b.len() as u64)
+            .saturating_add(self.overflow.as_ref().map_or(0, |b| b.len() as u64));
         let rest = self
             .rest
             .as_ref()

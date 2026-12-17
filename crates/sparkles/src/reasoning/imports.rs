@@ -523,7 +523,9 @@ impl crate::Dataset {
         iri: &str,
         update: &str,
         opts: &crate::sparql::QueryOptions,
+        check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<()> {
+        check()?;
         let state = self.state();
         // A replacement LOAD needs its own publication intent. Share an existing
         // IRI allocation, but reserve its link before the writer can commit.
@@ -572,7 +574,13 @@ impl crate::Dataset {
             }
             Ok(())
         };
-        let hooks = CommitHooks { persist, retire };
+        // Each LOAD publishes independently. A revoked import must be a
+        // clean refusal, even when revocation races the journal sync.
+        let hooks = CommitHooks {
+            check,
+            persist,
+            retire,
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::sparql::update::update_with_commit_hook(self.store(), update, opts, &hooks)
                 .map(|_| ())
@@ -608,17 +616,21 @@ impl crate::Dataset {
 }
 
 #[cfg(feature = "reasoning")]
-struct CommitHooks<P, R> {
+struct CommitHooks<'a, P, R> {
+    check: &'a (dyn Fn() -> Result<()> + Sync),
     persist: P,
     retire: R,
 }
 
 #[cfg(feature = "reasoning")]
-impl<P, R> crate::guard::CommitIntent for CommitHooks<P, R>
+impl<P, R> crate::guard::CommitIntent for CommitHooks<'_, P, R>
 where
     P: Fn(u64) -> Result<()> + Sync,
     R: Fn(u64) -> Result<()> + Sync,
 {
+    fn check(&self) -> Result<()> {
+        (self.check)()
+    }
     fn persist(&self, seq: u64) -> Result<()> {
         (self.persist)(seq)
     }

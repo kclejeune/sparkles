@@ -1558,3 +1558,88 @@ fn staged_bulk_load_refuses_a_full_server_pool_without_publishing() {
     assert!(store.snapshot().commit > before.commit);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn bulk_release_wakes_can_reenter_after_success_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(seeded(dir.path()));
+    let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+    store.bind_bulk_pool(&pool);
+    for valid in [true, false] {
+        let woke = Arc::new(AtomicBool::new(false));
+        let ticket = pool.enter(
+            pool.capacity(),
+            Some({
+                let store = store.clone();
+                let woke = woke.clone();
+                Arc::new(move || {
+                    assert!(
+                        store.try_lock_writer_mutex().is_some(),
+                        "wake inside the writer"
+                    );
+                    assert_eq!(store.head_commit().seq, store.snapshot().commit);
+                    woke.store(true, Ordering::Release);
+                })
+            }),
+        );
+        let mut text = load_text();
+        if !valid {
+            text.push_str("malformed");
+        }
+        unstaged(|| assert_eq!(store.load(&[source(&text)]).is_ok(), valid));
+        assert!(woke.load(Ordering::Acquire));
+        drop(ticket);
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn wide_delta_forks_must_fit_both_before_staging_and_on_rebase() {
+    for rebase in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(seeded(dir.path()));
+        let pool = crate::sparql::pool::QueryPool::new(129 << 20);
+        store.bind_bulk_pool(&pool);
+        let wide = "x".repeat(if rebase { 600_000 } else { 1_200_000 });
+        update(
+            &store,
+            &format!(r#"INSERT DATA {{ <urn:wide> <urn:p> "{wide}" }}"#),
+        );
+        let reached = Arc::new(AtomicBool::new(false));
+        staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {
+            let reached = reached.clone();
+            let writer = store.clone();
+            *f.borrow_mut() = Some(Box::new(move |attempt| {
+                assert_eq!(attempt, 0);
+                reached.store(true, Ordering::Release);
+                update(&writer, "INSERT DATA { <urn:raced> <urn:p> 42 }");
+            }));
+        });
+        last_staged();
+        let input = "<urn:new> <urn:p> <urn:value> .\n".repeat(6);
+        store.load(&[source(&input)]).unwrap();
+        staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| f.borrow_mut().take());
+        assert_eq!(reached.load(Ordering::Acquire), rebase);
+        assert!(last_staged().is_none(), "the fallback must publish");
+        assert!(has_subject(&store.snapshot(), "urn:new"));
+        assert_eq!(has_subject(&store.snapshot(), "urn:raced"), rebase);
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn bulk_refusals_report_the_build_request_without_other_owners() {
+    for capacity in [64 << 20, 256 << 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded(dir.path());
+        let pool = crate::sparql::pool::QueryPool::new(capacity);
+        store.bind_bulk_pool(&pool);
+        let _held = pool.work_parent().reserve(capacity).unwrap();
+        let Error::BudgetExceeded(b) = store.load(&[source(&load_text())]).unwrap_err() else {
+            panic!("a builder must have a reservation")
+        };
+        assert_eq!(b.limit, capacity);
+        assert_eq!(b.requested, 128 << 20);
+        assert_eq!(b.requested > b.limit, capacity < 128 << 20);
+    }
+}

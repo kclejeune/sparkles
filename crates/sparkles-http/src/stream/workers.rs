@@ -45,6 +45,10 @@ pub(super) fn spawn(f: impl FnOnce() + Send + 'static) {
     });
 }
 
+pub(super) fn release() {
+    SLOT.take();
+}
+
 pub(super) fn stalled<T>(wait: impl FnOnce() -> T) -> T {
     let owned = SLOT.take().is_some();
     let result = wait();

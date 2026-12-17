@@ -501,7 +501,7 @@ impl Builder {
             Error::BudgetExceeded(crate::error::Budget {
                 kind: crate::error::BudgetKind::ServerMemory,
                 limit: pool.capacity(),
-                requested: pool.granted().saturating_add(minimum),
+                requested: minimum,
             })
         })?;
         let plan = BuildPlan::for_bytes(&mut opts, minimum as usize)?;

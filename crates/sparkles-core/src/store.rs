@@ -3159,11 +3159,12 @@ impl Store {
         let Some(hook) = hook else {
             return Ok(ArmedCommitHook::none(w));
         };
+        hook.check()?;
         let prior_poisoned = w.poisoned;
         w.poisoned = true;
         hook.persist(seq)?;
         self.failpoint("commit-intent-persisted");
-        if let Err(refusal) = opts.check() {
+        if let Err(refusal) = opts.check().and_then(|()| hook.check()) {
             if hook.retire(seq).is_ok() {
                 w.poisoned = prior_poisoned;
             }
@@ -3819,6 +3820,7 @@ pub struct Store {
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     reasoning_writer_ns: AtomicU64,
+    reasoning_sample: Mutex<Option<Arc<AtomicU64>>>,
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
     /// the storage quota and the measured size of the directory (a branch store shares
@@ -4509,6 +4511,7 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -5279,6 +5282,7 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -9253,9 +9257,12 @@ impl Store {
         idle_group: bool,
     ) -> WriteTxn<'a> {
         if kind == CommitKind::Reason {
+            let sample = Arc::new(AtomicU64::new(0));
+            *self.reasoning_sample.lock() = Some(sample.clone());
             guard.timing = Some(ReasonWriterTime(
                 &self.reasoning_writer_ns,
                 std::time::Instant::now(),
+                sample,
             ));
         }
         let base = guard.staged.clone().unwrap_or_else(|| self.snapshot());
@@ -9551,39 +9558,43 @@ impl Store {
             .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
         if plan == LoadPlan::Bulk {
-            let mut hook = hook;
-            if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
-                return Ok(receipt);
-            }
-            let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
-            if w.poisoned {
-                return Err(SparqlLoadError::Store(Error::Poisoned));
-            }
-            let snap = self.snapshot();
-            let bulk = BulkCommit {
-                hook,
-                kind,
-                net_del: 0,
-                start_len: snap.len(),
-                default_graph: sources_reach_default_graph(sources),
-                admission: None,
-                skip_if_unchanged: entry == load_plan::Entry::SparqlLoad,
-                staged_prefixes: BTreeMap::new(),
-                required_prefixes: BTreeSet::new(),
-                drop_all: false,
-            };
-            let check = (None, o);
-            let (input, receipt, _) = self.rebuild_locked_classified(
-                &mut w,
-                &snap,
-                sources,
-                Vec::new(),
-                Vec::new(),
-                &[],
-                bulk,
-                check,
-            )?;
-            Ok((input, receipt))
+            // Staging, retries and rollback all release leases. A waiter may
+            // synchronously reenter this writer, so defer it past every guard.
+            crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+                let mut hook = hook;
+                if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
+                    return Ok(receipt);
+                }
+                let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+                if w.poisoned {
+                    return Err(SparqlLoadError::Store(Error::Poisoned));
+                }
+                let snap = self.snapshot();
+                let bulk = BulkCommit {
+                    hook,
+                    kind,
+                    net_del: 0,
+                    start_len: snap.len(),
+                    default_graph: sources_reach_default_graph(sources),
+                    admission: None,
+                    skip_if_unchanged: entry == load_plan::Entry::SparqlLoad,
+                    staged_prefixes: BTreeMap::new(),
+                    required_prefixes: BTreeSet::new(),
+                    drop_all: false,
+                };
+                let check = (None, o);
+                let (input, receipt, _) = self.rebuild_locked_classified(
+                    &mut w,
+                    &snap,
+                    sources,
+                    Vec::new(),
+                    Vec::new(),
+                    &[],
+                    bulk,
+                    check,
+                )?;
+                Ok((input, receipt))
+            })
         } else {
             self.load_transactional(sources, kind, o, hook)
         }
@@ -9878,7 +9889,9 @@ impl Store {
             }
         }
         if self.source_plan(load_plan::Entry::Replace, sources, o, false)? == LoadPlan::Bulk {
-            return self.replace_bulk(target, sources, kind, o, hook, declared_prefixes);
+            return crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+                self.replace_bulk(target, sources, kind, o, hook, declared_prefixes)
+            });
         }
         let mut parsed = Vec::with_capacity(sources.len());
         let mut prefixes = BTreeMap::new();
@@ -11864,16 +11877,27 @@ impl Drop for WriterLockGuard<'_> {
     }
 }
 
-struct ReasonWriterTime<'a>(&'a AtomicU64, std::time::Instant);
+struct ReasonWriterTime<'a>(&'a AtomicU64, std::time::Instant, Arc<AtomicU64>);
 
 impl Drop for ReasonWriterTime<'_> {
     fn drop(&mut self) {
         let ns = self.1.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.2.store(ns, Ordering::Release);
         self.0.fetch_add(ns, Ordering::Relaxed);
     }
 }
 
 impl Store {
+    /// Capture this transaction's timer during reasoning preparation, while
+    /// the caller owns the writer. Later writers cannot overwrite the sample.
+    #[doc(hidden)]
+    pub fn reasoning_writer_sample(&self) -> Arc<AtomicU64> {
+        self.reasoning_sample
+            .lock()
+            .clone()
+            .expect("reasoning writer active")
+    }
+
     /// Cumulative time inside reasoning transactions, excluding writer admission.
     pub fn reasoning_writer_ns(&self) -> u64 {
         self.reasoning_writer_ns.load(Ordering::Relaxed)
@@ -13482,7 +13506,18 @@ impl WriteTxn<'_> {
             store: self.store,
             sample: None,
         };
-        let r = self.commit_inner(&mut observation.sample, hook, required_prefixes);
+        // A bulk transaction owns the writer until commit_inner consumes
+        // it, including when the replacement generation is discarded.
+        let rebuilding = self.store.bulk_pool().is_some()
+            && !(self.bulk.is_empty()
+                && self.bulk_runs.is_empty()
+                && self.bulk_drop_graphs.is_empty());
+        let commit = || self.commit_inner(&mut observation.sample, hook, required_prefixes);
+        let r = if rebuilding {
+            crate::sparql::pool::QueryPool::with_deferred_release_wakes(commit)
+        } else {
+            commit()
+        };
         drop(observation);
         if let Ok((r, _)) = &r
             && r.committed

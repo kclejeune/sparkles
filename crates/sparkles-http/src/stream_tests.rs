@@ -590,3 +590,76 @@ async fn controlled_early_errors_preserve_budget_status_and_report() {
     assert_eq!(seen.len(), 1);
     assert!(matches!(seen[0].error, Some(Error::BudgetExceeded(_))));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_unread_bodies_leave_execution_and_blocking_slots_available() {
+    let (ended, mut completions) = mpsc::unbounded_channel();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stalled = Vec::new();
+        for _ in 0..130 {
+            let ended = ended.clone();
+            let response = serialize_inner_timed(
+                1,
+                false,
+                None,
+                None,
+                Some(Timeouts::default()),
+                |w| {
+                    w.write_all(b"ab")?;
+                    Ok(())
+                },
+                move |_| {
+                    ended.send(()).unwrap();
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.1));
+            assert!(matches!(response, Serialized::Timed { .. }));
+            stalled.push(response);
+        }
+        let fast = serialize_inner_timed(
+            5,
+            false,
+            None,
+            None,
+            Some(Timeouts::default()),
+            |w| {
+                w.write_all(b"fast")?;
+                Ok(())
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.1));
+        assert!(matches!(fast, Serialized::Whole { .. }));
+        assert!(completions.try_recv().is_err());
+        drop(stalled);
+        for _ in 0..130 {
+            completions.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("terminal waits cannot occupy producer slots");
+}
+
+#[test]
+fn wide_in_place_rows_cannot_allocate_past_their_response_credit() {
+    use sparkles_runtime::state::AppState;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+    let cap = sparkles_runtime::server_memory::report(&state)["http"]["capacityBytesPerClass"]
+        .as_u64()
+        .unwrap() as usize;
+    let meter = state.admission.response_meter();
+    let _held = meter.reserve(cap - CHUNK).unwrap();
+    let control = StreamControl::new(Default::default(), None, Default::default(), None);
+    let mut sw = SwitchWriter::new_in_place_cursor(CHUNK - 1, control);
+    sw.response = Some(meter.reserve(0).unwrap());
+    let error = sw.write_all(&vec![b'x'; CHUNK * 3]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    assert_eq!(sw.prefix.len(), 1);
+    assert_eq!(sw.buf.capacity(), 0);
+    assert!(meter.reserve(1).is_err());
+    drop(sw);
+    assert!(meter.reserve(CHUNK).is_ok());
+}

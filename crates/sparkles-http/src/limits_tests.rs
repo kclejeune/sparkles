@@ -572,8 +572,8 @@ async fn compressed_unknown_upload_respects_disk_reserve_and_releases_credit() {
 }
 
 #[tokio::test]
-async fn live_ceiling_counts_a_principal_across_datasets_even_before_the_first_poll() {
-    let (_dir, st, app) = server(|st| st.views_options.max_live_per_principal = 1);
+async fn live_local_ceiling_counts_across_datasets_even_before_the_first_poll() {
+    let (_dir, st, app) = server(|st| st.views_options.max_live = 1);
     st.attach("other", DbType::Mem, None).unwrap();
     let open = |name| {
         app.clone().oneshot(
@@ -590,4 +590,26 @@ async fn live_ceiling_counts_a_principal_across_datasets_even_before_the_first_p
     );
     drop(held);
     assert_eq!(open("other").await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn live_local_connections_can_exceed_the_authenticated_principal_limit() {
+    let (_dir, _st, app) = server(|st| {
+        st.views_options.max_live_per_principal = 20;
+        st.views_options.max_live = 24;
+    });
+    let mut connections = Vec::new();
+    for _ in 0..24 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/c/live?query=ASK%20%7B%3Fs%20%3Fp%20%3Fo%7D")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        connections.push(response);
+    }
 }

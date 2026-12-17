@@ -1,14 +1,22 @@
 //! Request body limits, bounded buffering, disk budgets, and spooling.
 
 use super::*;
+use crate::server_memory::transfer::{self, Credit};
 
 /// Request bodies up to this size are kept in memory; larger ones go to a temp file.
 pub const SPOOL_AFTER: usize = 16 << 20;
 
 /// A request body: in memory, or spooled to a temporary file that lives as long as this.
 pub enum Spooled {
-    Memory(Vec<u8>),
+    Memory(Vec<u8>, Option<Credit>),
     File(tempfile::NamedTempFile),
+}
+
+/// Keeps the backing file or the decoded memory reservation alive while
+/// the blocking worker parses the source.
+pub struct SourceGuard {
+    _file: Option<tempfile::NamedTempFile>,
+    _credit: Option<Credit>,
 }
 
 impl Spooled {
@@ -18,18 +26,30 @@ impl Spooled {
         format: impl Into<sparkles::io::RdfSyntax>,
         graph: Option<oxrdf::NamedNode>,
         max_decompressed: Option<u64>,
-    ) -> (Source, Option<tempfile::NamedTempFile>) {
+    ) -> (Source, SourceGuard) {
         match self {
-            Spooled::Memory(b) => {
+            Spooled::Memory(b, credit) => {
                 let mut s = Source::from_bytes(b, format, graph);
                 s.max_decompressed = max_decompressed;
-                (s, None)
+                (
+                    s,
+                    SourceGuard {
+                        _file: None,
+                        _credit: credit,
+                    },
+                )
             }
             Spooled::File(f) => {
                 let mut s = Source::from_bytes(Vec::new(), format, graph);
                 s.data = sparkles::io::SourceData::File(f.path().to_path_buf());
                 s.max_decompressed = max_decompressed;
-                (s, Some(f))
+                (
+                    s,
+                    SourceGuard {
+                        _file: Some(f),
+                        _credit: None,
+                    },
+                )
             }
         }
     }
@@ -81,6 +101,7 @@ pub async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -
     if body.size_hint().lower() > max {
         return Err(too_large());
     }
+    let mut credit = transfer::body_credit();
     let mut stream = body.into_data_stream();
     // A body that arrives in one frame, such as one the admission layer read ahead, is
     // kept as it is rather than copied, so that it is not held twice.
@@ -93,7 +114,7 @@ pub async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -
         if len > max {
             return Err(too_large());
         }
-        crate::server_memory::transfer::retain_body(chunk.len())?;
+        transfer::retain_body(&mut credit, chunk.len())?;
         if buf.is_empty() && first.is_none() {
             first = Some(chunk);
             continue;
@@ -103,7 +124,11 @@ pub async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(first.unwrap_or_else(|| buf.into()))
+    let data = first.unwrap_or_else(|| buf.into());
+    Ok(match credit {
+        Some(held) => held.attach(data),
+        None => data,
+    })
 }
 
 /// Read an admin request body capped at the smaller of the route's own `cap` and the
@@ -252,6 +277,7 @@ pub async fn spool_after(
     use std::io::Write;
     let io = |e: std::io::Error| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let tmp = std::env::temp_dir();
+    let mut credit = transfer::body_credit();
     let mut stream = body.into_data_stream();
     let mut buf = Vec::new();
     let mut file: Option<tempfile::NamedTempFile> = None;
@@ -265,8 +291,7 @@ pub async fn spool_after(
             }
             None => {
                 let next = buf.len().saturating_add(chunk.len());
-                if next > limit || crate::server_memory::transfer::retain_body(chunk.len()).is_err()
-                {
+                if next > limit || transfer::retain_body(&mut credit, chunk.len()).is_err() {
                     budget.disk(&tmp, next)?;
                     let mut f = tempfile::Builder::new()
                         .prefix("sparkles-body-")
@@ -275,7 +300,7 @@ pub async fn spool_after(
                     f.write_all(&buf).map_err(io)?;
                     f.write_all(&chunk).map_err(io)?;
                     buf = Vec::new();
-                    crate::server_memory::transfer::spooled();
+                    drop(credit.take());
                     file = Some(f);
                 } else {
                     buf.extend_from_slice(&chunk);
@@ -288,7 +313,7 @@ pub async fn spool_after(
             f.flush().map_err(io)?;
             Spooled::File(f)
         }
-        None => Spooled::Memory(buf),
+        None => Spooled::Memory(buf, credit),
     })
 }
 
@@ -325,7 +350,7 @@ mod spool_tests {
                     std::io::Write::write_all(&mut f, &body).unwrap();
                     Spooled::File(f)
                 } else {
-                    Spooled::Memory(body.clone())
+                    Spooled::Memory(body.clone(), None)
                 }
             };
             // the body is read as it is, with no copy of its N-Quads rewritten
@@ -360,7 +385,7 @@ mod spool_tests {
         else {
             panic!("spooling failed")
         };
-        assert!(matches!(&small, Spooled::Memory(b) if *b == data));
+        assert!(matches!(&small, Spooled::Memory(b, _) if *b == data));
         let mut budget = BodyBudget::new(&limits);
         let Ok(Spooled::File(f)) =
             spool_after(axum::body::Body::from(data.clone()), 100, &mut budget).await

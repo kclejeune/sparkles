@@ -9,6 +9,7 @@ use std::io;
 #[derive(Clone)]
 pub struct Meter {
     used: Arc<AtomicU64>,
+    released: Arc<tokio::sync::Notify>,
     limit: u64,
 }
 
@@ -16,6 +17,7 @@ impl Meter {
     fn new(limit: u64) -> Self {
         Self {
             used: Default::default(),
+            released: Default::default(),
             limit,
         }
     }
@@ -33,6 +35,29 @@ impl Meter {
 
     pub fn charge(&self, chunk: Bytes) -> io::Result<Bytes> {
         Ok(self.reserve(chunk.len())?.attach(chunk))
+    }
+
+    fn release(&self, bytes: u64) {
+        if bytes != 0 {
+            self.used.fetch_sub(bytes, Ordering::Release);
+            self.released.notify_waiters();
+        }
+    }
+
+    /// Register before checking available space. A caller retries its
+    /// reservation after waking because another producer can win the race.
+    pub async fn wait_for_room(&self, bytes: usize) -> bool {
+        if bytes as u64 > self.limit {
+            return false;
+        }
+        loop {
+            let mut released = std::pin::pin!(self.released.notified());
+            released.as_mut().enable();
+            if self.used.load(Ordering::Acquire) <= self.limit - bytes as u64 {
+                return true;
+            }
+            released.await;
+        }
     }
 
     fn used(&self) -> u64 {
@@ -60,6 +85,31 @@ impl Credit {
         Ok(())
     }
 
+    pub fn bytes(&self) -> usize {
+        self.bytes as usize
+    }
+
+    pub fn split(&mut self, bytes: usize) -> Self {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes as u64)
+            .expect("reserved before encoding");
+        Self {
+            meter: self.meter.clone(),
+            bytes: bytes as u64,
+        }
+    }
+
+    pub async fn grow_wait(&mut self, bytes: usize) -> io::Result<()> {
+        while let Err(error) = self.grow(bytes) {
+            if self.bytes.saturating_add(bytes as u64) > self.meter.limit {
+                return Err(error);
+            }
+            self.meter.wait_for_room(bytes).await;
+        }
+        Ok(())
+    }
+
     pub fn attach(mut self, data: Bytes) -> Bytes {
         struct Charged(Bytes, #[allow(dead_code)] Credit);
         impl AsRef<[u8]> for Charged {
@@ -71,7 +121,7 @@ impl Credit {
             .bytes
             .checked_sub(data.len() as u64)
             .expect("reserved before encoding");
-        self.meter.used.fetch_sub(unused, Ordering::Relaxed);
+        self.meter.release(unused);
         self.bytes -= unused;
         Bytes::from_owner(Charged(data, self))
     }
@@ -79,9 +129,7 @@ impl Credit {
 
 impl Drop for Credit {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.meter.used.fetch_sub(self.bytes, Ordering::Relaxed);
-        }
+        self.meter.release(self.bytes);
     }
 }
 
@@ -126,42 +174,35 @@ impl Admission {
 
 tokio::task_local! {
     static RESPONSE: Meter;
-    static INGRESS: parking_lot::Mutex<Credit>;
+    static INGRESS: Meter;
 }
 
-pub fn response_meter() -> Option<Meter> {
-    RESPONSE.try_with(Clone::clone).ok()
+pub fn response_credit() -> Option<Credit> {
+    RESPONSE
+        .try_with(|meter| meter.reserve(0).expect("zero bytes"))
+        .ok()
 }
 
-/// A complete query result retains its allowance until the last transport
-/// slice is dropped, just like a chunk of a streaming result.
-pub fn whole(body: Vec<u8>) -> Result<Bytes, ApiError> {
-    let bytes = Bytes::from(body);
-    match response_meter() {
-        Some(meter) => meter.charge(bytes).map_err(|_| busy()),
-        None => Ok(bytes),
-    }
-}
-
-fn busy() -> ApiError {
-    err(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "HTTP transfer memory exhausted",
-    )
-}
-
-pub(crate) fn retain_body(n: usize) -> Result<(), ApiError> {
+/// Each body owns its credit independently of the future that read it.
+pub(crate) fn body_credit() -> Option<Credit> {
     INGRESS
-        .try_with(|credit| credit.lock().grow(n).map_err(|_| busy()))
-        .unwrap_or(Ok(()))
+        .try_with(|meter| meter.reserve(0).expect("zero bytes"))
+        .ok()
 }
 
-pub(crate) fn spooled() {
-    let _ = INGRESS.try_with(|credit| {
-        let mut held = credit.lock();
-        held.meter.used.fetch_sub(held.bytes, Ordering::Relaxed);
-        held.bytes = 0;
-    });
+pub(crate) fn retain_body(credit: &mut Option<Credit>, n: usize) -> Result<(), ApiError> {
+    if let Some(credit) = credit {
+        if credit.bytes.saturating_add(n as u64) > credit.meter.limit {
+            return Err(err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request exceeds the server body buffer limit",
+            ));
+        }
+        credit
+            .grow(n)
+            .map_err(|_| err(StatusCode::SERVICE_UNAVAILABLE, "HTTP body buffers busy"))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -178,7 +219,7 @@ pub(super) async fn run(st: Arc<AppState>, mut req: Request, next: Next) -> Resp
     }
     // The queue owns raw frames only. Handler buffers are decoded bytes
     // even for identity encoding. They never contend for the queue grant.
-    let credit = meters.decoded.reserve(0).expect("zero bytes");
+    let decoded = meters.decoded.clone();
     let response = meters.response.clone();
     let queue = meters.queued.clone();
     let req = if has_body(&req) {
@@ -191,16 +232,9 @@ pub(super) async fn run(st: Arc<AppState>, mut req: Request, next: Next) -> Resp
     RESPONSE
         .scope(
             response,
-            INGRESS.scope(
-                parking_lot::Mutex::new(credit),
-                super::admit_inner(st, req, next, queue),
-            ),
+            INGRESS.scope(decoded, super::admit_inner(st, req, next, queue)),
         )
         .await
-}
-
-pub(super) fn queue_bytes(credit: &mut Credit, bytes: usize) -> Result<(), ApiError> {
-    credit.grow(bytes).map_err(|_| busy())
 }
 
 struct TimedBody {
@@ -319,6 +353,78 @@ mod tests {
         assert!(meter.reserve(6).is_err());
         assert!(meter.reserve(usize::MAX).is_err());
         drop(tail);
+        assert_eq!(meter.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_ahead_stops_at_queue_pressure_and_preserves_the_remaining_frames() {
+        use axum::body::{Body, to_bytes};
+        let queue = Meter::new(3);
+        let frames = ["abc", "defg", "hi"].map(Ok::<_, io::Error>);
+        let req = axum::extract::Request::post("/ds/update")
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap();
+        let req = super::super::read_ahead(req, 100, queue.clone()).await;
+        assert_eq!(queue.used(), 3);
+        assert_eq!(to_bytes(req.into_body(), 100).await.unwrap(), "abcdefghi");
+        assert_eq!(queue.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn update_larger_than_the_decoded_class_is_permanent_and_smaller_owners_keep_credit() {
+        use crate::http::read_body;
+        use axum::body::Body;
+        let meter = Meter::new(4);
+        let read = |text: &'static str| {
+            INGRESS.scope(
+                meter.clone(),
+                read_body(Body::from(text), Some(100), "update"),
+            )
+        };
+        assert_eq!(
+            read("INSERT DATA {}").await.unwrap_err().0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let bytes = read("abcd").await.unwrap_or_else(|e| panic!("{}", e.1));
+        let tail = bytes.slice(2..);
+        drop(bytes);
+        assert_eq!(meter.used(), 4);
+        assert_eq!(
+            read("a").await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(tail);
+        assert_eq!(meter.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_source_handoff_keeps_credit_until_the_worker_exits() {
+        use tokio::sync::oneshot;
+        let meter = Meter::new(8);
+        let (ready, started) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let request = tokio::spawn(INGRESS.scope(meter.clone(), async move {
+            let mut budget = crate::http::BodyBudget::new(&Default::default());
+            let body = crate::http::spool(axum::body::Body::from("abc"), &mut budget)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.1));
+            tokio::task::spawn_blocking(move || {
+                let source = body.into_source(oxrdfio::RdfFormat::NTriples, None, None);
+                ready.send(()).unwrap();
+                paused.blocking_recv().unwrap();
+                drop(source);
+                done.send(()).unwrap();
+            })
+            .await
+            .unwrap();
+        }));
+        started.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(meter.used(), 3);
+        resume.send(()).unwrap();
+        finished.await.unwrap();
         assert_eq!(meter.used(), 0);
     }
 }

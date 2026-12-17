@@ -480,8 +480,27 @@ impl StageEncoder {
     }
 }
 
+/// A fork rebuilds the append vocabulary, even for an input of one row.
+/// Allow for the growing key vector and hash index as well as the old
+/// permutation keys copied by the merge. Count the entire current vocabulary
+/// as an upper bound on the snapshot prefix copied by fork_memory.
+fn head_bytes(head: &Snapshot) -> u64 {
+    let vocab = head.generation.dvocab.with(|v| v.bytes() as u64);
+    vocab
+        .saturating_add(head.dvocab_len.saturating_mul(384))
+        .saturating_add(delta_bytes(&head.delta))
+        .saturating_add(
+            (head.delta.ins[Perm::Spo.index()].len() as u64)
+                .saturating_mul(size_of::<Key>() as u64),
+        )
+        .saturating_add(4096)
+}
+
 /// Quads staged against one head.
 struct Stage {
+    /// The grant left for old and new heads after reserving both copies
+    /// of the input, including translation maps and merge scratch.
+    head_room: Option<u64>,
     /// the head the quads were encoded against
     head: Arc<Snapshot>,
     commit: CommitInfo,
@@ -506,6 +525,7 @@ impl Stage {
         let fork = Arc::new(fork);
         (
             Stage {
+                head_room: None,
                 head,
                 commit,
                 next_bnode,
@@ -645,11 +665,16 @@ impl Stage {
     ) -> Result<Option<Stage>> {
         // A concurrent commit can grow the existing side of the key merge.
         // Fall back before forking the new head or copying the staged rows.
-        if self.rows.len() > stage_row_limit(&head) {
+        if self.rows.len() > stage_row_limit(&head)
+            || self
+                .head_room
+                .is_some_and(|room| head_bytes(&self.head).saturating_add(head_bytes(&head)) > room)
+        {
             return Ok(None);
         }
         let view = self.view(store, Delta::default());
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
+        stage.head_room = self.head_room;
         let mut labels = std::collections::HashMap::new();
         let mut ids: rustc_hash::FxHashMap<Id, Id> = Default::default();
         stage.rows.reserve_exact(self.rows.len());
@@ -824,12 +849,11 @@ impl Store {
         allowance: Option<u64>,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
         let max = stage_row_limit(&head);
-        let mut remaining = allowance.map(|n| {
-            n.saturating_sub((head.delta.ins[Perm::Spo.index()].len() * size_of::<Key>()) as u64)
-        });
-        if max == 0 {
+        let fork_bytes = allowance.map_or(0, |_| head_bytes(&head));
+        if max == 0 || allowance.is_some_and(|n| n <= fork_bytes) {
             return Ok(None);
         }
+        let mut remaining = allowance.map(|n| n - fork_bytes);
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
         let mut over = false;
@@ -902,6 +926,7 @@ impl Store {
             prefixes.extend(p);
         }
         stage.end_bnode = enc.next_bnode;
+        stage.head_room = remaining.map(|left| left + fork_bytes);
         Ok(Some(Parsed {
             quads: stage.rows.len() as u64,
             stage,

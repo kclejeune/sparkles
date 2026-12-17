@@ -186,7 +186,7 @@ impl Shared {
     }
 }
 
-/// Exists only on the blocking serializer thread. Owns and joins the one timer.
+/// The serializer transfers the owned timer to the asynchronous completion task.
 pub(super) struct Producer {
     shared: Arc<Shared>,
     task: Option<JoinHandle<()>>,
@@ -316,7 +316,15 @@ impl Producer {
     pub(super) fn record_error(&self, error: &sparkles::Error) {
         Shared::remember(&mut self.shared.state.lock(), error);
     }
+    #[cfg(test)]
     pub(super) fn finish(&mut self, result: sparkles::Result<()>) -> sparkles::Result<()> {
+        self.runtime.clone().block_on(self.finish_async(result))
+    }
+
+    pub(super) fn finish_async(
+        &mut self,
+        result: sparkles::Result<()>,
+    ) -> impl Future<Output = sparkles::Result<()>> + Send + 'static {
         {
             let mut state = self.shared.state.lock();
             if let Err(error) = &result {
@@ -332,30 +340,35 @@ impl Producer {
             }
         }
         self.shared.changed.notify_one();
-        let began = std::time::Instant::now();
-        if let Some(task) = self.task.take()
-            && let Err(error) = self.runtime.block_on(task)
-        {
-            let action = Shared::abort_locked(
-                &mut self.shared.state.lock(),
-                &sparkles::Error::Io(io::Error::other(format!(
-                    "response timer stopped unexpectedly: {error}"
-                ))),
-            );
-            self.shared.complete_abort(action);
+        let task = self.task.take();
+        let shared = self.shared.clone();
+        let wait_ns = self.wait_ns.clone();
+        async move {
+            let began = std::time::Instant::now();
+            if let Some(task) = task
+                && let Err(error) = task.await
+            {
+                let action = Shared::abort_locked(
+                    &mut shared.state.lock(),
+                    &sparkles::Error::Io(io::Error::other(format!(
+                        "response timer stopped unexpectedly: {error}"
+                    ))),
+                );
+                shared.complete_abort(action);
+            }
+            if let Some(wait_ns) = &wait_ns {
+                let ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let _ = wait_ns.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_add(ns))
+                });
+            }
+            shared
+                .state
+                .lock()
+                .failure
+                .as_ref()
+                .map_or(Ok(()), |e| Err(copy_error(e)))
         }
-        if let Some(wait_ns) = &self.wait_ns {
-            let ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            let _ = wait_ns.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_add(ns))
-            });
-        }
-        self.shared
-            .state
-            .lock()
-            .failure
-            .as_ref()
-            .map_or(Ok(()), |e| Err(copy_error(e)))
     }
     pub(super) fn disconnected(&self) -> bool {
         self.shared.state.lock().dropped
@@ -395,8 +408,8 @@ impl Drop for Producer {
             self.shared.complete_abort(action);
             self.shared.changed.notify_one();
             if let Some(task) = self.task.take() {
-                // This guard never leaves its blocking producer. Do not spawn a
-                // cleanup task or detach a still-running timer from Drop.
+                // Before the asynchronous handoff the blocking owner
+                // must join its timer even when serialization unwinds.
                 let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.runtime.block_on(task)
                 }));

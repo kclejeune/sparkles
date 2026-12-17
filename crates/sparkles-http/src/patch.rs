@@ -160,7 +160,7 @@ pub(super) async fn apply(
             binary,
         };
         let r = match &body {
-            super::Spooled::Memory(b) => ds.store.apply_patch(&b[..], &opts),
+            super::Spooled::Memory(b, _credit) => ds.store.apply_patch(&b[..], &opts),
             super::Spooled::File(f) => {
                 let file = std::fs::File::open(f.path())
                     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

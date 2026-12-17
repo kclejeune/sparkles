@@ -413,7 +413,6 @@ pub fn start_checked(
                 && ds.dataset.query_config_revision() == revision
                 && st2.opening_current(&ds)
         };
-        let before = ds.store.reasoning_writer_ns();
         let outcome =
             match sparkles::reasoning::run::run_guarded(&ds.dataset, &req, &ctl, &current) {
                 Ok(o) => o,
@@ -449,7 +448,7 @@ pub fn start_checked(
         let report = &outcome.report;
         let mut detail =
             serde_json::to_value(sparkles::reasoning::run_info(report)).unwrap_or(J::Null);
-        detail["writerHoldNanos"] = ds.store.reasoning_writer_ns().saturating_sub(before).into();
+        detail["writerHoldNanos"] = outcome.writer_hold_ns.into();
         detail["inferred"] = report.inferred.into();
         detail["millis"] = report.millis.into();
         detail["iterations"] = report.iterations.into();

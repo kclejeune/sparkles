@@ -98,6 +98,8 @@ impl Default for ReasonRequest {
 pub struct ReasonOutcome {
     pub report: ReasonReport,
     pub record: ReasoningRecord,
+    /// Writer hold time of this materialization, excluding competing runs.
+    pub writer_hold_ns: u64,
 }
 
 /// The error code of a run superseded by a later publication, a clear or a waiting write
@@ -172,14 +174,31 @@ pub fn run_guarded(
                     .names()
                     .filter(|name| !recorded.iter().any(|iri| iri == name)),
             );
+            // Import errors can become warnings. Use cancellation, which
+            // stops traversal, and preserve the reason for the caller.
+            let revoked = AtomicBool::new(false);
+            let check_import = || {
+                ctl.check()?;
+                if !current() {
+                    revoked.store(true, Ordering::Release);
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            };
             let (fetched, memory) = sparkles_reasoner::inputs::fetch_imports_with_names(
                 store,
                 &req.inputs,
                 refresh,
                 &qopts,
-                |iri, update, opts| ds.load_reasoning_import(iri, update, opts),
+                |iri, update, opts| ds.load_reasoning_import(iri, update, opts, &check_import),
             )
-            .map_err(|e| from_anyhow(e.context("fetching imports")))?;
+            .map_err(|e| {
+                if revoked.load(Ordering::Acquire) {
+                    conflict()
+                } else {
+                    from_anyhow(e.context("fetching imports"))
+                }
+            })?;
             (fetched, Some(memory), initial)
         } else {
             (Fetched::default(), None, state.recorded_reasoning())
@@ -327,7 +346,11 @@ pub fn run_guarded(
                     work,
                 )?;
                 drop(collecting);
-                prepared = Some((journal.prepare_run(), strings));
+                prepared = Some((
+                    journal.prepare_run(),
+                    strings,
+                    store.reasoning_writer_sample(),
+                ));
                 Ok(())
             },
         )
@@ -365,6 +388,7 @@ pub fn run_guarded(
             claims,
             _claim_memory,
         },
+        sample,
     ) = prepared.expect("materialization prepared its record before committing");
     let persisted_ceiling = if req.persist_promotion_ceiling {
         req.promotion_ceiling.clone()
@@ -394,6 +418,7 @@ pub fn run_guarded(
     Ok(ReasonOutcome {
         report,
         record: outcome,
+        writer_hold_ns: sample.load(Ordering::Acquire),
     })
 }
 
@@ -977,6 +1002,54 @@ pub(crate) fn diagnose_snapshot_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revocation_while_an_import_is_in_flight_aborts_its_own_commit() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("import.ttl");
+        std::fs::write(&source, "<urn:new> <urn:p> <urn:o> .").unwrap();
+        // Before fetching, under the writer before the intent, and
+        // immediately after the intent has been persisted.
+        for revoke_at in [2, 3, 4] {
+            let ds = Dataset::memory();
+            ds.update("INSERT DATA { <urn:o> <http://www.w3.org/2002/07/owl#imports> <urn:doc> }")
+                .unwrap();
+            let mut req = ReasonRequest::default();
+            req.inputs.imports = ImportMode::Fetch;
+            req.inputs
+                .location_mapping
+                .names
+                .insert("urn:doc".into(), format!("file://{}", source.display()));
+            let previous = ds.snapshot();
+            let checks = AtomicUsize::new(0);
+            let allowed = AtomicBool::new(true);
+            let gate = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let run = scope.spawn(|| {
+                    run_guarded(&ds, &req, &Control::none(), &|| {
+                        if checks.fetch_add(1, Ordering::Relaxed) + 1 == revoke_at {
+                            gate.wait();
+                            gate.wait();
+                        }
+                        allowed.load(Ordering::Acquire)
+                    })
+                });
+                gate.wait();
+                allowed.store(false, Ordering::Release);
+                gate.wait();
+                assert!(
+                    matches!(run.join().unwrap(), Err(Error::Component(c)) if c.code == SUPERSEDED)
+                );
+            });
+            assert_eq!(ds.snapshot().commit, previous.commit);
+            assert_eq!(ds.snapshot().len(), previous.len());
+            assert!(ds.reasoning().record().is_none());
+            let outcome = ds.reasoning().run(&req).unwrap();
+            assert_eq!(outcome.record.fetched_imports, ["urn:doc"]);
+            assert!(outcome.writer_hold_ns > 0);
+        }
+    }
 
     #[test]
     fn pinned_profile_scan_rejects_a_racing_edit_before_publication() {

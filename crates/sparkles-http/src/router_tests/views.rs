@@ -669,7 +669,7 @@ async fn live_wide_ordered_pages_pin_one_commit_and_reset_oversized_changes() {
 }
 
 #[tokio::test]
-async fn live_response_pressure_expires_without_acknowledging_a_partial_snapshot() {
+async fn live_response_pressure_waits_then_resumes_the_same_snapshot() {
     let s = server();
     let open = || {
         s.app.clone().oneshot(
@@ -692,17 +692,13 @@ async fn live_response_pressure_expires_without_acknowledging_a_partial_snapshot
         .unwrap();
     let mut body = response.into_body().into_data_stream();
     let mut buf = String::new();
-    let (kind, data, id) = next(&mut body, &mut buf).await;
-    assert_eq!(kind, "error");
-    assert_eq!(
-        serde_json::from_str::<J>(&data).unwrap()["code"],
-        "over-budget"
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), body.next())
+            .await
+            .is_err()
     );
-    assert_eq!(id, None);
-    assert!(body.next().await.is_none());
     drop(held);
-    let mut retry = open().await.unwrap().into_body().into_data_stream();
-    let (kind, data, id) = next(&mut retry, &mut buf).await;
+    let (kind, data, id) = next(&mut body, &mut buf).await;
     let event = serde_json::from_str::<J>(&data).unwrap();
     assert_eq!(kind, "reset");
     assert_eq!(event["more"], false);

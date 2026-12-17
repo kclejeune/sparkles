@@ -38,7 +38,9 @@ access again before sending each page. Pages normally hold up to 10,000 rows or
 grants and the 8 MiB row ceiling. A diff that cannot fit atomically triggers a
 reset. If the replacement cannot fit, the stream ends with an error and the
 client reconnects from its last complete answer. The server counts each
-principal's open subscriptions across datasets, including paused streams.
+authenticated principal's open subscriptions across datasets, including
+paused streams. With authentication disabled, connections share the overall
+live query limit.
 
 ## Maintained property paths and ordered windows
 

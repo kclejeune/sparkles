@@ -49,7 +49,7 @@ type Chunk = io::Result<Bytes>;
 /// A serialized response body.
 pub(super) enum Serialized {
     Whole {
-        body: Vec<u8>,
+        body: Bytes,
         serialize_ms: f64,
     },
     Streamed(axum::body::Body),
@@ -122,7 +122,7 @@ impl StreamEnd {
 }
 
 enum Outcome {
-    Whole(Vec<u8>),
+    Whole(Bytes),
     Stream(mpsc::Receiver<Chunk>),
     Timed(lifetime::Receiver),
     Failed(Error),
@@ -131,8 +131,10 @@ enum Outcome {
 
 /// The writer serializers write to: buffers until the threshold, then streams.
 pub struct SwitchWriter {
-    response: Option<transfer::Meter>,
+    response: Option<transfer::Credit>,
     buf: Vec<u8>,
+    /// Independent, fully charged chunks prepared before a cursor can yield.
+    prefix: Vec<Bytes>,
     threshold: usize,
     signal: Option<oneshot::Sender<Outcome>>,
     tx: Option<mpsc::Sender<Chunk>>,
@@ -259,6 +261,34 @@ fn gone() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected")
 }
 
+/// A credit wait ends on cancellation even if no other response frees
+/// space. The receiver's timer also enforces the total transfer deadline.
+async fn wait_for_credit(
+    credit: &mut transfer::Credit,
+    extra: usize,
+    tx: &mpsc::Sender<Chunk>,
+    idle: Duration,
+    control: Option<&StreamControl>,
+    producer: Option<&lifetime::Producer>,
+) -> io::Result<()> {
+    let wait = credit.grow_wait(extra);
+    let deadline = tokio::time::sleep(idle);
+    tokio::pin!(wait, deadline);
+    loop {
+        tokio::select! {
+            result = &mut wait => return result,
+            _ = tx.closed() => return Err(gone()),
+            _ = &mut deadline => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "response credit wait expired"));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                if let Some(control) = control { control.check_cancel()?; }
+                if let Some(producer) = producer { producer.check()?; }
+            }
+        }
+    }
+}
+
 impl SwitchWriter {
     /// Switch to streaming: hand the receiver to the handler, then send what is
     /// buffered. The initial chunk is capped at `threshold + 1` bytes so an in-place
@@ -285,32 +315,20 @@ impl SwitchWriter {
         if let Some(gate) = self.producer_gate.take() {
             gate.wait();
         }
-        let max_first = self.threshold.saturating_add(1);
-        let pending = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
-        if pending.len() <= max_first {
-            self.send_bytes(Bytes::from(pending))?;
-            #[cfg(test)]
-            if let Some(gate) = self.queued_producer_gate.take() {
-                gate.wait();
-            }
-            return Ok(());
-        }
-        // Copy overflow slices into independently owned `Bytes` so neither `first` nor
-        // subsequent chunks retain the oversized `pending` backing allocation.
-        let mut offset = max_first;
-        self.send_bytes(Bytes::copy_from_slice(&pending[..max_first]))?;
+        // In-place cursors seal the initial chunk and any full overflow
+        // chunks as they go. No second allocation or credit is needed.
+        let mut prefix = std::mem::take(&mut self.prefix).into_iter();
+        let first = prefix.next().unwrap_or_else(|| self.take_buffer());
+        self.send_bytes(first)?;
         #[cfg(test)]
         if let Some(gate) = self.queued_producer_gate.take() {
             gate.wait();
         }
-        while pending.len() - offset >= CHUNK {
-            let piece = Bytes::copy_from_slice(&pending[offset..offset + CHUNK]);
-            offset += CHUNK;
-            self.send_bytes(piece)?;
+        for chunk in prefix {
+            self.send_bytes(chunk)?;
         }
-        if offset < pending.len() {
-            self.buf.extend_from_slice(&pending[offset..]);
-        }
+        // An unfinished tail remains buffered until the writer resumes
+        // or finishes successfully, and has not counted as delivered.
         Ok(())
     }
 
@@ -330,8 +348,9 @@ impl SwitchWriter {
     /// stop at a row or batch boundary and move `self` to a blocking streaming task.
     pub(super) fn new_in_place_cursor(threshold: usize, control: StreamControl) -> Self {
         SwitchWriter {
-            response: transfer::response_meter(),
+            response: transfer::response_credit(),
             buf: Vec::new(),
+            prefix: Vec::new(),
             threshold,
             signal: None,
             tx: None,
@@ -365,9 +384,69 @@ impl SwitchWriter {
 
     /// Extract the completed buffered body after an in-place cursor finished whole,
     /// marking every copied row as delivered in its ledger.
-    pub(super) fn into_whole_body(self) -> Vec<u8> {
+    pub(super) fn into_whole_body(mut self) -> Bytes {
         self.ledger.handed_over(self.copied);
-        self.buf
+        self.take_buffer()
+    }
+
+    fn take_buffer(&mut self) -> Bytes {
+        let data = Bytes::from(std::mem::take(&mut self.buf).into_boxed_slice());
+        match self.response.as_mut() {
+            Some(credit) => credit.split(credit.bytes()).attach(data),
+            None => data,
+        }
+    }
+
+    /// Reserve before growing the buffer, including in-place cursor rows.
+    /// Once headers are committed, wait without holding an execution slot.
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        let needed = self.buf.len().saturating_add(data.len());
+        if let Some(credit) = &mut self.response
+            && needed > credit.bytes()
+        {
+            let held = credit.bytes();
+            if let Some(tx) = &self.tx {
+                // Reserve a full chunk to avoid a deadlock between
+                // producers each holding a partially filled buffer.
+                let extra = CHUNK - held;
+                if credit.grow(extra).is_err() {
+                    let began = Instant::now();
+                    let idle = self.timeouts.unwrap_or_default().idle;
+                    let waited = workers::stalled(|| {
+                        tokio::runtime::Handle::current().block_on(wait_for_credit(
+                            credit,
+                            extra,
+                            tx,
+                            idle,
+                            self.control.as_ref(),
+                            self.timed.as_ref(),
+                        ))
+                    });
+                    if let Some(control) = &self.control {
+                        control.wait_ns.fetch_add(
+                            began.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    waited?;
+                }
+            } else if !self.prefix.is_empty() {
+                // A partial handoff tail must have room to complete its
+                // chunk without waiting while it holds another reservation.
+                credit.grow(CHUNK - held)?;
+            } else {
+                let target = needed
+                    .max(4096)
+                    .checked_next_power_of_two()
+                    .unwrap_or(needed);
+                if credit.grow(target - held).is_err() {
+                    credit.grow(needed - held)?;
+                }
+            }
+            self.buf.reserve_exact(credit.bytes() - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
     }
 
     fn attach_for_handoff(
@@ -395,7 +474,7 @@ impl SwitchWriter {
     }
 
     fn switch_if_over_threshold(&mut self) -> io::Result<()> {
-        if self.tx.is_none() && self.buf.len() > self.threshold {
+        if self.tx.is_none() && (!self.prefix.is_empty() || self.buf.len() > self.threshold) {
             if let Some(control) = &self.control {
                 control.check()?;
             }
@@ -407,8 +486,9 @@ impl SwitchWriter {
     #[cfg(test)]
     fn new(threshold: usize, signal: Option<oneshot::Sender<Outcome>>) -> Self {
         SwitchWriter {
-            response: transfer::response_meter(),
+            response: transfer::response_credit(),
             buf: Vec::new(),
+            prefix: Vec::new(),
             threshold,
             signal,
             tx: None,
@@ -462,10 +542,6 @@ impl SwitchWriter {
             return Ok(());
         }
         let len = chunk.len();
-        let chunk = match &self.response {
-            Some(meter) => meter.charge(chunk)?,
-            None => chunk,
-        };
         if self.control.is_none() && self.timed.is_none() {
             workers::stalled(|| tx.blocking_send(Ok(chunk))).map_err(|_| gone())?;
             self.enqueued(len, Ok(()));
@@ -550,7 +626,7 @@ impl SwitchWriter {
         // Subsequent writes fill the chunk a piece at a time, so the send covers the
         // entire copied buffer.
         debug_assert!(self.buf.len() <= CHUNK);
-        let chunk = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
+        let chunk = self.take_buffer();
         self.send_bytes(chunk)
     }
 }
@@ -586,10 +662,20 @@ impl Write for SwitchWriter {
                     "response requires streaming",
                 ));
             }
-            self.buf.extend_from_slice(b);
-            self.copied += b.len() as u64;
+            let width = if self.prefix.is_empty() {
+                self.threshold.saturating_add(1)
+            } else {
+                CHUNK
+            };
+            let n = b.len().min(width - self.buf.len());
+            self.append(&b[..n])?;
+            if self.buf.len() == width {
+                let chunk = self.take_buffer();
+                self.prefix.push(chunk);
+            }
+            self.copied += n as u64;
             self.ledger.copied(self.copied);
-            return Ok(b.len());
+            return Ok(n);
         }
         // A serializer may hand us one enormous literal/body. Consume only the
         // prefix needed to switch, or to fill a streamed chunk, rather than
@@ -603,7 +689,7 @@ impl Write for SwitchWriter {
                 .saturating_add(1)
         };
         let n = b.len().min(room);
-        self.buf.extend_from_slice(&b[..n]);
+        self.append(&b[..n])?;
         self.copied += n as u64;
         self.ledger.copied(self.copied);
         if self.tx.is_none() && self.buf.len() > self.threshold {
@@ -633,7 +719,7 @@ impl Write for SwitchWriter {
 }
 
 /// Serialize a body with `write` on a blocking thread, under the result-size `limit`.
-/// `on_stream_end` runs on that thread when a *streamed* body ends (whole bodies are
+/// `on_stream_end` runs when a *streamed* body ends (whole bodies are
 /// reported by the caller). An error before the switch is returned as the response
 /// error.
 pub(super) async fn serialize_timed<F, D>(
@@ -759,7 +845,7 @@ where
         threshold
     };
     let t0 = Instant::now();
-    let response = transfer::response_meter();
+    let response = transfer::response_credit();
     workers::spawn(move || {
         sparkles_runtime::cpus::place_request();
         #[cfg(test)]
@@ -788,6 +874,7 @@ where
         let sw = SwitchWriter {
             response,
             buf: Vec::new(),
+            prefix: Vec::new(),
             threshold,
             signal: Some(signal),
             tx: None,
@@ -832,11 +919,19 @@ where
             &terminal,
             span,
             on_stream_end,
+            #[cfg(test)]
+            (
+                _completion,
+                _queued_completion,
+                _completion_only,
+                _after_write_completion,
+            ),
         );
     });
     receive_outcome(outcome, body_terminal, t0).await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_producer<D>(
     w: LimitedWriter<SwitchWriter>,
     result: sparkles::Result<()>,
@@ -845,8 +940,9 @@ fn finish_producer<D>(
     terminal: &Arc<std::sync::Mutex<Option<String>>>,
     span: tracing::span::EnteredSpan,
     on_stream_end: D,
+    #[cfg(test)] observers: impl Send + 'static,
 ) where
-    D: FnOnce(StreamEnd),
+    D: FnOnce(StreamEnd) + Send + 'static,
 {
     let result = result
         .map_err(|e| w.classify(e))
@@ -884,26 +980,36 @@ fn finish_producer<D>(
         // the producer is installed before the handoff, which can fail
         let committed = sw.tx.is_some();
         drop(sw.tx.take());
-        let result = producer.finish(result);
-        let serialize_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let disconnected = producer.disconnected();
-        producer.release_permit();
-        on_stream_end(StreamEnd {
-            bytes,
-            serialize_ms,
-            error: result.err(),
-            disconnected,
-            // a handoff that failed committed nothing, so no row reached a client
-            rows: committed.then(|| sw.ledger.delivered()).flatten(),
-            committed,
+        let joined = producer.finish_async(result);
+        let rows = committed.then(|| sw.ledger.delivered()).flatten();
+        let span = span.exit();
+        drop(sw);
+        // The response can sit unread after the entire result was queued.
+        // Only the completion future, connection permit and timer remain.
+        workers::release();
+        tokio::spawn(async move {
+            #[cfg(test)]
+            let _observers = observers;
+            let result = joined.await;
+            let serialize_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let disconnected = producer.disconnected();
+            producer.release_permit();
+            on_stream_end(StreamEnd {
+                bytes,
+                serialize_ms,
+                error: result.err(),
+                disconnected,
+                rows,
+                committed,
+            });
+            drop(span);
+            producer.publish();
         });
-        drop(span);
-        producer.publish();
         return;
     }
     match (sw.tx.take(), result) {
         (None, Ok(())) => {
-            let body = std::mem::take(&mut sw.buf);
+            let body = sw.take_buffer();
             if control.is_some() {
                 // a whole body delivers every row it holds
                 sw.ledger.handed_over(sw.copied);
@@ -1086,7 +1192,7 @@ where
     #[cfg(not(test))]
     let threshold = base_threshold;
     let t0 = Instant::now();
-    let response = transfer::response_meter();
+    let response = transfer::response_credit();
     workers::spawn(move || {
         #[cfg(test)]
         let _blocking_completion = probe.blocking.clone().map(super::algo::probe::Completion);
@@ -1157,6 +1263,7 @@ where
         let sw = SwitchWriter {
             response,
             buf: Vec::new(),
+            prefix: Vec::new(),
             threshold,
             signal: Some(signal),
             tx: None,
@@ -1189,7 +1296,22 @@ where
         if let Some(gate) = &probe.after_write {
             gate.wait();
         }
-        finish_producer(w, result, Some(&control), write_t0, &terminal, span, on_end);
+        finish_producer(
+            w,
+            result,
+            Some(&control),
+            write_t0,
+            &terminal,
+            span,
+            on_end,
+            #[cfg(test)]
+            (
+                _completion,
+                _queued_completion,
+                _completion_only,
+                _after_write_completion,
+            ),
+        );
     });
     match outcome.await {
         Ok(Outcome::EarlyReturn) => match open_slot.lock().take().expect("early return payload") {
@@ -1263,7 +1385,7 @@ where
     let held = sparkles_runtime::ratelimit::hold();
     #[cfg(test)]
     let probe = super::algo::probe::current();
-    let response = transfer::response_meter();
+    let response = transfer::response_credit();
     workers::spawn(move || {
         sparkles_runtime::cpus::place_request();
         #[cfg(test)]
@@ -1281,7 +1403,10 @@ where
             .clone()
             .map(super::algo::probe::Completion);
         let span = span.entered();
-        writer.get_mut().response = response;
+        // The credit already belongs to the serialized prefix.
+        if writer.get_ref().response.is_none() {
+            writer.get_mut().response = response;
+        }
         writer.get_mut().attach_for_handoff(
             signal,
             timeouts,
@@ -1312,7 +1437,22 @@ where
             gate.wait();
         }
         let w = writer_slot.expect("handoff writer preserved across unwind");
-        finish_producer(w, result, Some(&control), began, &terminal, span, on_end);
+        finish_producer(
+            w,
+            result,
+            Some(&control),
+            began,
+            &terminal,
+            span,
+            on_end,
+            #[cfg(test)]
+            (
+                _completion,
+                _queued_completion,
+                _completion_only,
+                _after_write_completion,
+            ),
+        );
     });
     receive_outcome(outcome, body_terminal, began).await
 }
@@ -1395,8 +1535,9 @@ where
     let t0 = Instant::now();
     // No signal: reaching the threshold aborts this bounded trial.
     let sw = SwitchWriter {
-        response: transfer::response_meter(),
+        response: transfer::response_credit(),
         buf: Vec::new(),
+        prefix: Vec::new(),
         threshold,
         signal: None,
         tx: None,
@@ -1423,7 +1564,7 @@ where
     }
     match result {
         Ok(()) => Ok(Some(Serialized::Whole {
-            body: w.into_inner().buf,
+            body: w.into_inner().into_whole_body(),
             serialize_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })),
         Err(e) => Err(ApiError::from(e)),

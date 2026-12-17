@@ -58,9 +58,12 @@ deployments reachable by untrusted callers.
 The memory report separates queued requests, decoder output, body buffers and
 encoded query responses under `http`. Each class has its own allowance of
 one sixteenth of available memory, bounded between 16 MiB and 256 MiB.
-Uploads can spill to disk when the decoded buffer allowance runs out. Disk
-quotas still apply. A stalled result keeps its encoded frames and connection
-permit while releasing its execution slot for other requests.
+When the queue fills, handlers read the remaining frames directly. Uploads
+can spill to disk subject to disk quotas. A request that requires a single
+buffer larger than the allowance receives HTTP 413. Temporary contention
+before a response starts can return HTTP 503. After the first bytes, the
+serializer waits for credit up to the idle timeout. A stalled result keeps
+its encoded frames and connection permit while releasing its execution slot.
 
 Additional flags configure `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`,
 `--otel`, `--load-dir`, `--git-sync-root`, `--backup-config`, `--mcp`, and inference

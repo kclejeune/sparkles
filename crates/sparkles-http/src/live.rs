@@ -54,7 +54,7 @@ fn row_json(r: &LiveRow) -> J {
 const PAGE_BYTES: usize = 1 << 20;
 const MAX_ROW_BYTES: usize = 8 << 20;
 
-fn row_bytes(row: &LiveRow, meter: &Meter) -> Option<Bytes> {
+fn row_bytes(row: &LiveRow, meter: &Meter, needed: &mut usize) -> Option<Bytes> {
     let width = row.terms.iter().try_fold(128usize, |n, term| {
         n.checked_add(256)?
             .checked_add(term.as_ref().map_or(0, sparkles::explain::term_bytes))
@@ -64,7 +64,11 @@ fn row_bytes(row: &LiveRow, meter: &Meter) -> Option<Bytes> {
     }
     // Escaped control characters can take six bytes. Cover the term JSON
     // and transient serialization buffers as well as the resulting bytes.
-    let credit = meter.reserve(width.checked_mul(10)?).ok()?;
+    let scratch = width.checked_mul(10)?;
+    let credit = meter
+        .reserve(scratch)
+        .inspect_err(|_| *needed = PAGE_BYTES + scratch)
+        .ok()?;
     let bytes = serde_json::to_vec(&row_json(row)).ok()?;
     if bytes.len() > MAX_ROW_BYTES {
         return None;
@@ -77,9 +81,13 @@ fn page(
     start: usize,
     checkpoint: Option<u64>,
     meter: &Meter,
+    needed: &mut usize,
 ) -> Option<(Bytes, Option<usize>)> {
     use std::io::Write;
-    let mut credit = meter.reserve(PAGE_BYTES).ok()?;
+    let mut credit = meter
+        .reserve(PAGE_BYTES)
+        .inspect_err(|_| *needed = PAGE_BYTES)
+        .ok()?;
     let mut out = Vec::new();
     let mut next = None;
     match &answer.event {
@@ -108,11 +116,16 @@ fn page(
                 let rows = rows.clone();
                 let mut accepted = 0;
                 let mut push = |row: &LiveRow| {
-                    let Some(bytes) = row_bytes(row, meter) else {
+                    let Some(bytes) = row_bytes(row, meter, needed) else {
                         return false;
                     };
                     let end = out.len() + bytes.len() + 80;
-                    if end > PAGE_BYTES && (accepted > 0 || credit.grow(end - PAGE_BYTES).is_err())
+                    if end > PAGE_BYTES
+                        && (accepted > 0
+                            || credit
+                                .grow(end - PAGE_BYTES)
+                                .inspect_err(|_| *needed = end + bytes.len())
+                                .is_err())
                     {
                         return false;
                     }
@@ -158,7 +171,7 @@ fn page(
             for (field, rows) in [("removed", removed), ("added", added)] {
                 write!(out, ",\"{field}\":[").ok()?;
                 for (i, row) in rows.iter().enumerate() {
-                    let bytes = row_bytes(row, meter)?;
+                    let bytes = row_bytes(row, meter, needed)?;
                     if out.len() + bytes.len() + 80 > PAGE_BYTES {
                         return None;
                     }
@@ -290,20 +303,45 @@ impl Stream {
             }
             if let Some((mut answer, start)) = self.sending.take() {
                 let meter = self.st.admission.response_meter();
-                let Some((bytes, next)) = page(&mut answer, start, self.checkpoint, &meter) else {
+                // A failure before accepting the first row leaves the pinned
+                // position untouched. Wait for other transfers to drain, but
+                // never spin on a row larger than the entire allowance.
+                let attempt = tokio::time::timeout(self.st.stream_idle_timeout, async {
+                    loop {
+                        let mut needed = 0;
+                        let result = page(&mut answer, start, self.checkpoint, &meter, &mut needed);
+                        if result.is_some() || needed == 0 || !meter.wait_for_room(needed).await {
+                            break result;
+                        }
+                        if !self.done && !self.access_current() {
+                            break None;
+                        }
+                    }
+                })
+                .await;
+                if !self.done && !self.access_current() {
+                    continue;
+                }
+                let Ok(Some((bytes, next))) = attempt else {
                     if matches!(answer.event, LiveEvent::Diff { .. }) {
-                        self.pending = None;
-                        self.live.request_reset();
-                        continue;
+                        if self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|e| matches!(e.event, LiveEvent::Error { .. }))
+                        {
+                            continue;
+                        }
+                        if attempt.is_ok() {
+                            self.pending = None;
+                            self.live.request_reset();
+                            continue;
+                        }
                     }
                     self.done = true;
                     self.live.close();
                     self.pending = None;
                     return Some((Ok(Bytes::from_static(b"event: error\ndata: {\"code\":\"over-budget\",\"error\":\"live page expired; reconnect for a new snapshot\"}\n\n")), self));
                 };
-                if !self.done && !self.access_current() {
-                    continue;
-                }
                 if let Some(at) = next {
                     self.sending = Some((answer, at));
                 } else if let Some(commit) = answer.event.commit() {
@@ -407,9 +445,14 @@ pub(super) async fn live(
         max_memory_bytes: None,
         principal: (!p.is_local()).then(|| p.rate_key()),
     };
-    let subscriber = st
-        .admission
-        .subscribe(p.rate_key(), st.views_options.max_live_per_principal)?;
+    let subscriber = st.admission.subscribe(
+        p.rate_key(),
+        if p.is_local() {
+            st.views_options.max_live
+        } else {
+            st.views_options.max_live_per_principal
+        },
+    )?;
     let ds2 = ds.clone();
     let (live, subscriber) =
         blocking(move || Ok((ds2.dataset.live_paged_as(&query, access, &o)?, subscriber))).await?;
@@ -448,4 +491,61 @@ pub(super) async fn live(
         header::HeaderValue::from_static("no-store"),
     );
     Ok(resp)
+}
+
+#[tokio::test]
+async fn an_oversized_diff_does_not_discard_a_coalesced_terminal_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let st =
+        Arc::new(AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap());
+    let ds = st.attach("c", DbType::Mem, None).unwrap();
+    let live = ds
+        .dataset
+        .live_paged_as(
+            "SELECT ?o WHERE { ?s ?p ?o }",
+            None,
+            &LiveOptions::default(),
+        )
+        .unwrap();
+    let mut answer = live.recv_leased().await.unwrap();
+    answer.event = LiveEvent::Diff {
+        from: 1,
+        commit: 2,
+        removed: Arc::new([]),
+        added: Arc::new([LiveRow {
+            terms: vec![Some(
+                oxrdf::Literal::new_simple_literal("x".repeat(PAGE_BYTES)).into(),
+            )],
+            count: 1,
+            position: None,
+        }]),
+    };
+    let principal = Principal::local();
+    let stream = Stream {
+        _subscriber: st
+            .admission
+            .subscribe(principal.rate_key(), 1)
+            .unwrap_or_else(|e| panic!("{}", e.1)),
+        st,
+        ds,
+        live: Arc::new(live),
+        coalesce: Duration::ZERO,
+        checkpoint: Some(1),
+        sending: Some((answer, 0)),
+        principal,
+        restricted: false,
+        managed_gen: 0,
+        evidence_key: None,
+        done: false,
+        pending: Some(QueuedEvent::error("stopped", "query terminated")),
+    };
+    let (event, stream) = stream.next().await.unwrap();
+    let frame = event.unwrap();
+    assert!(
+        std::str::from_utf8(&frame)
+            .unwrap()
+            .contains("\"code\":\"stopped\"")
+    );
+    assert_eq!(stream.checkpoint, Some(1));
+    assert!(stream.next().await.is_none());
 }
