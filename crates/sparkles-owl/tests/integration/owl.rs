@@ -2233,3 +2233,39 @@ fn deep_rule_predicates_are_rejected_before_signature_traversal() {
         }
     }
 }
+
+#[test]
+fn swrl_forward_limits_precede_shared_atom_expansion() {
+    use std::cell::Cell;
+    for (atoms, arguments) in [(257, 128), (128, 129)] {
+        let triples = ttl(&format!(
+            r#"@prefix s: <http://www.w3.org/2003/11/swrl#> .
+            [] a s:Imp ; s:body ( {} ) ; s:head () .
+            :call a s:BuiltinAtom ; s:builtin <http://www.w3.org/2003/11/swrlb#add> ;
+                  s:arguments ( {} ) ."#,
+            ":call ".repeat(atoms),
+            "1 ".repeat(arguments),
+        ));
+        // Admit the input index and small fixed parser state. Expanding
+        // even one shared argument list would exhaust this allowance.
+        let index = triples
+            .iter()
+            .map(|t| read::triple_payload(t) * 8 + 1024)
+            .sum::<usize>();
+        let left = Cell::new(index + 8192);
+        let result = read::swrl_admitted(&triples, &|n| {
+            let Some(rest) = left.get().checked_sub(n) else {
+                return false;
+            };
+            left.set(rest);
+            true
+        });
+        assert!(
+            matches!(
+                result,
+                Some(Err("SWRL rule exceeds the forward engine limit"))
+            ),
+            "{atoms} atoms, {arguments} arguments: {result:?}"
+        );
+    }
+}

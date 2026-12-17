@@ -185,6 +185,10 @@ fn refuses_unsafe_malformed_and_unknown_rules_without_committing() {
         let before = s.snapshot().commit;
         let error = materialize(&s, &Profile::OwlRl, &ReasonOptions::default()).unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert!(
+            !format!("{error:#}").contains("reading the input graphs"),
+            "{error:#}"
+        );
         assert_eq!(s.snapshot().commit, before);
         assert!(
             query(
@@ -241,7 +245,7 @@ fn budget_and_cancel_are_atomic() {
 }
 
 #[test]
-fn rule_graph_selection_and_removal_invalidate_results() {
+fn rule_graph_selection_removal_and_addition_invalidate_results() {
     use sparkles_core::sparql::update::update;
     use sparkles_reasoner::{Cache, Incremental, Method, materialize_incremental};
     let s = store(":wire a :Link ; :hasSource :source ; :hasTarget :target .");
@@ -302,7 +306,19 @@ fn rule_graph_selection_and_removal_invalidate_results() {
         &QueryOptions::default(),
     )
     .unwrap();
-    assert_eq!(run(Some(since)).method, Method::Incremental);
+    let report = run(Some(since));
+    assert_eq!(report.method, Method::Incremental);
+    let since = report.receipt.unwrap().commit.seq;
+    update(
+        &s,
+        "PREFIX s: <http://www.w3.org/2003/11/swrl#>
+         INSERT DATA { GRAPH <urn:rules> { <urn:ex:forward> a s:Imp . <urn:ex:back> a s:Imp } }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(run(Some(since)).method, Method::Full);
+    assert_eq!(count(&materialized), 1);
+    assert_eq!(count(&demand), 1);
 }
 
 #[test]
@@ -397,5 +413,70 @@ fn oversized_call_refuses_the_whole_program() {
             &demand()
         )
         .is_err()
+    );
+}
+
+#[test]
+fn swrl_prebound_demand_matches_only_the_computed_term() {
+    let input = r#"
+:in a swrl:Variable . :out a swrl:Variable .
+:one :input 2 .
+[] a swrl:Imp ;
+   swrl:body ( [ a swrl:DatavaluedPropertyAtom ; swrl:propertyPredicate :input ; swrl:argument1 :x ; swrl:argument2 :in ]
+               [ a swrl:BuiltinAtom ; swrl:builtin swrlb:add ; swrl:arguments ( :out :in 1 ) ] ) ;
+   swrl:head ( [ a swrl:DatavaluedPropertyAtom ; swrl:propertyPredicate :result ; swrl:argument1 :x ; swrl:argument2 :out ] ) .
+"#;
+    both(input, "?hit :result 3", &["<urn:ex:one>"]);
+    both(input, "?hit :result 3.0", &[]);
+    both(
+        input,
+        r#"?hit :result "3"^^<http://www.w3.org/2001/XMLSchema#double>"#,
+        &[],
+    );
+}
+
+#[test]
+fn swrl_ill_typed_literals_cannot_join_even_with_identical_ids() {
+    for arg in [":v", r#""bad"^^xsd:integer"#] {
+        let s = store(&format!(
+            r#"
+:v a swrl:Variable .
+:item :a "bad"^^xsd:integer ; :b "bad"^^xsd:integer .
+[] a swrl:Imp ;
+   swrl:body ( [ a swrl:DatavaluedPropertyAtom ; swrl:propertyPredicate :a ; swrl:argument1 :x ; swrl:argument2 :v ]
+               [ a swrl:DatavaluedPropertyAtom ; swrl:propertyPredicate :b ; swrl:argument1 :x ; swrl:argument2 {arg} ] ) ;
+   swrl:head ( [ a swrl:ClassAtom ; swrl:classPredicate :Hit ; swrl:argument1 :x ] ) .
+"#
+        ));
+        let before = s.snapshot().commit;
+        let err = materialize(&s, &Profile::OwlRl, &ReasonOptions::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("undecidable SWRL literal equality"),
+            "{err:#}"
+        );
+        assert_eq!(before, s.snapshot().commit);
+        assert!(
+            query(
+                s.snapshot(),
+                "SELECT * WHERE { ?s a <urn:ex:Hit> }",
+                &demand()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn swrl_symmetric_transitive_body_joins_both_directions() {
+    both(
+        r#"
+:near a owl:SymmetricProperty, owl:TransitiveProperty .
+:a :near :b . :c :near :b .
+[] a swrl:Imp ;
+   swrl:body ( [ a swrl:IndividualPropertyAtom ; swrl:propertyPredicate :near ; swrl:argument1 :a ; swrl:argument2 :x ] ) ;
+   swrl:head ( [ a swrl:ClassAtom ; swrl:classPredicate :Hit ; swrl:argument1 :x ] ) .
+"#,
+        "?hit a :Hit",
+        &["<urn:ex:a>", "<urn:ex:b>", "<urn:ex:c>"],
     );
 }

@@ -1130,7 +1130,7 @@ pub(crate) struct Eval<'a> {
     /// heads emitted so far ([`Mode::New`] and [`Mode::Existing`]), so that each goes
     /// out once
     seen: FxHashSet<Triple>,
-    /// the first error of a base-tier scan
+    /// the first error of this evaluation
     pub err: Option<anyhow::Error>,
     /// the instances matched and not yet told ([`Mode::Existing`])
     pub visits: u64,
@@ -1393,10 +1393,11 @@ impl<'a> Eval<'a> {
         limits
     }
 
-    pub(crate) fn check_swrl(&self) -> anyhow::Result<()> {
-        if self.abort.load(Ordering::Relaxed)
-            || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-        {
+    pub(crate) fn check_builtin(&self) -> anyhow::Result<()> {
+        if self.abort.load(Ordering::Relaxed) {
+            anyhow::bail!("another reasoning worker stopped");
+        }
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             anyhow::bail!("reasoning cancelled");
         }
         if self
@@ -1408,10 +1409,13 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
-    pub(crate) fn fail_swrl(&mut self, e: anyhow::Error) {
-        self.err.get_or_insert(e);
+    pub(crate) fn fail_builtin(&mut self, e: anyhow::Error) {
         self.stop = true;
-        self.abort.store(true, Ordering::Relaxed);
+        // A peer may already have exceeded an inferred or memory limit.
+        // Only the worker that initiated the stop reports a built-in error.
+        if !self.abort.swap(true, Ordering::Relaxed) {
+            self.err.get_or_insert(e);
+        }
     }
 
     /// Count a matched instance of [`Mode::Existing`], and tell the batch; false when
@@ -1503,7 +1507,8 @@ impl<'a> Eval<'a> {
         match g.try_holds_before(&mut self.bmemo, t, self.end) {
             Ok(yes) => yes,
             Err(e) => {
-                self.err.get_or_insert(e);
+                self.err
+                    .get_or_insert_with(|| e.context("reading the input graphs"));
                 self.stop = true;
                 self.abort.store(true, Ordering::Relaxed);
                 false
@@ -1968,7 +1973,8 @@ impl<'a> Eval<'a> {
             memo.scans += self.bmemo.scans;
             self.bmemo = memo;
             if let Err(e) = res {
-                self.err.get_or_insert(e);
+                self.err
+                    .get_or_insert_with(|| e.context("reading the input graphs"));
                 self.stop = true;
             }
             return;
@@ -2038,7 +2044,8 @@ impl<'a> Eval<'a> {
             }
             Ok(_) => {}
             Err(e) => {
-                self.err.get_or_insert(e);
+                self.err
+                    .get_or_insert_with(|| e.context("reading the input graphs"));
                 self.stop = true;
             }
         }
@@ -3782,8 +3789,8 @@ pub(crate) fn run_from_with_dirty(
                 );
             }
         }
-        // the first error in the order of the work items: a memory error as it is, with
-        // the iteration, and an error of a base-tier read with what was being read
+        // Preserve each worker's diagnostic. Only memory errors need the
+        // iteration number added here.
         let mut outs_held = Held::new(&limits.budget);
         let mut results: Vec<(usize, Vec<Triple>)> = {
             let mut ok = Vec::with_capacity(results.len());
@@ -3791,7 +3798,7 @@ pub(crate) fn run_from_with_dirty(
                 if let Some(e) = err {
                     return Err(match BudgetFailure::from_anyhow(&e) {
                         Some(m) => memory(m, iteration),
-                        None => e.context("reading the input graphs"),
+                        None => e,
                     });
                 }
                 outs_held.absorb(held);
@@ -4564,6 +4571,45 @@ pub(crate) fn reads_lists(r: &CRule) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swrl_peer_abort_does_not_replace_the_initiating_error() {
+        let graph = Graph::default();
+        let terms =
+            Terms::new(sparkles_core::store::Store::in_memory(Default::default()).snapshot());
+        let budget = Budget::unlimited();
+        let rule = CRule {
+            name: "swrl".into(),
+            atoms: vec![],
+            builtins: vec![],
+            head: vec![],
+            nvars: 0,
+        };
+        for peer_stopped in [false, true] {
+            let abort = AtomicBool::new(peer_stopped);
+            let cancel = AtomicBool::new(!peer_stopped);
+            let mut ev = Eval::new(
+                &graph,
+                &terms,
+                &rule,
+                &[],
+                0,
+                &abort,
+                Some(&cancel),
+                usize::MAX,
+                Mode::New,
+                &budget,
+            );
+            let error = ev.check_builtin().unwrap_err();
+            ev.fail_builtin(error);
+            assert!(ev.stop && abort.load(Ordering::Relaxed));
+            if peer_stopped {
+                assert!(ev.err.is_none());
+            } else {
+                assert_eq!(ev.err.take().unwrap().to_string(), "reasoning cancelled");
+            }
+        }
+    }
 
     /// Batches cut short in turn by bindings of many candidates hold only their own
     /// slots and charge: a thousand singleton batches of a reservation of 250 slots

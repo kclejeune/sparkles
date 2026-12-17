@@ -356,15 +356,26 @@ fn arith_value(t: &Terms, kind: BuiltinKind, a: u64, b: u64) -> Option<Value> {
     Some(r)
 }
 
-fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
-    if t.kind(v) != Kind::Literal {
-        return false;
+fn is_dtype(t: &Terms, v: u64, dt: u64) -> anyhow::Result<bool> {
+    if t.kind(v) != Kind::Literal || t.kind(dt) != Kind::Iri {
+        return Ok(false);
     }
-    let (Some(Term::Literal(l)), Some(Term::NamedNode(d))) = (t.term(v), t.term(dt)) else {
-        return false;
+    let budget = t.budget();
+    let (value, mut held) = t.term_admitted(v, &budget)?;
+    let (datatype, _datatype_held) = t.term_admitted(dt, &budget)?;
+    let (Some(Term::Literal(l)), Some(Term::NamedNode(d))) = (value, datatype) else {
+        return Ok(false);
     };
+    // Cover lexical validation and the temporary literal made for the
+    // fallback conversion, including a possibly long datatype IRI.
+    held.try_grow(crate::datavalue::canonical_scratch(&l))?;
+    held.try_grow(d.as_str().len())?;
+    Ok(matches_dtype(&l, &d))
+}
+
+fn matches_dtype(l: &Literal, d: &NamedNode) -> bool {
     // dt-type2 for the datatypes whose value spaces the data values decide
-    if let Some(member) = crate::datavalue::has_type(&l, &d) {
+    if let Some(member) = crate::datavalue::has_type(l, d) {
         return member;
     }
     if crate::diagnostics::decidable_range(d.as_str())
@@ -382,7 +393,7 @@ fn is_dtype(t: &Terms, v: u64, dt: u64) -> bool {
     // derived / compatible XSD types: `Value::from_literal` already checks lexical form
     // and XSD value-space bounds for every derived integer type (including beyond `i128`),
     // so matching the value families suffices.
-    let src = Value::from_literal(&l);
+    let src = Value::from_literal(l);
     let target = Value::from_literal(&Literal::new_typed_literal(
         l.value(),
         NamedNode::new_unchecked(d),
@@ -463,8 +474,8 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
             let mut named = t.kind(id) == Kind::Iri;
             if !named && let Some(members) = ev.g.equiv().and_then(|e| e.members(id)) {
                 for &member in members {
-                    if let Err(e) = ev.check_swrl() {
-                        ev.fail_swrl(e);
+                    if let Err(e) = ev.check_builtin() {
+                        ev.fail_builtin(e);
                         return;
                     }
                     if t.kind(member) == Kind::Iri {
@@ -480,32 +491,28 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
             if t.kind(x) != Kind::Literal || t.kind(y) != Kind::Literal {
                 return;
             }
-            if x == y {
-                true
-            } else {
-                match crate::swrl::same_value(t, x, y) {
-                    Ok(equal) => equal,
-                    Err(e) => {
-                        ev.fail_swrl(e);
-                        return;
-                    }
+            match crate::swrl::same_value(t, x, y) {
+                Ok(equal) => equal,
+                Err(e) => {
+                    ev.fail_builtin(e);
+                    return;
                 }
             }
         }
         SwrlTest | SwrlFunction => {
             use crate::swrl::Outcome;
-            match crate::swrl::evaluate(ev, &bi.args, b) {
+            match crate::swrl::evaluate(ev, &bi.args, b, bi.kind == SwrlFunction) {
                 Ok(Outcome::Test(pass)) => pass,
                 Ok(Outcome::Bind(id)) if bi.kind == SwrlFunction => {
                     ev.bind_term_and_continue(bi.args[1], id, k, b);
                     return;
                 }
                 Ok(_) => {
-                    ev.fail_swrl(anyhow::anyhow!("invalid SWRL result"));
+                    ev.fail_builtin(anyhow::anyhow!("invalid SWRL result"));
                     return;
                 }
                 Err(e) => {
-                    ev.fail_swrl(e);
+                    ev.fail_builtin(e);
                     return;
                 }
             }
@@ -531,16 +538,27 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
         NotBNode => t.kind(a(0)) != Kind::BNode,
         IsFunctor => false,
         NotFunctor => true,
-        IsDType => {
+        IsDType | NotDType => {
             let (v, dt) = (a(0), a(1));
-            if matches!(bi.args[1], Slot::Var(_))
-                && let Some(eq) = ev.g.equiv()
-                && let Some(ms) = eq.members(dt)
-            {
-                ms.iter().any(|&d| is_dtype(t, v, d))
-            } else {
-                is_dtype(t, v, dt)
+            let members = match bi.args[1] {
+                Slot::Var(_) => ev.g.equiv().and_then(|eq| eq.members(dt)),
+                _ => None,
+            };
+            let mut pass = false;
+            for &d in members.unwrap_or(std::slice::from_ref(&dt)) {
+                match ev.check_builtin().and_then(|()| is_dtype(t, v, d)) {
+                    Ok(found) if found == (bi.kind == IsDType) => {
+                        pass = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        ev.fail_builtin(e);
+                        return;
+                    }
+                }
             }
+            pass
         }
         InValueSpace => {
             let (v, dt) = (a(0), a(1));
@@ -550,17 +568,6 @@ pub(crate) fn eval(ev: &mut Eval<'_>, j: usize, k: usize, b: &mut [u64]) {
                     (Some(Term::Literal(l)), Some(Term::NamedNode(d)))
                         if crate::qlrewrite::in_value_space(&l, d.as_str())
                 )
-        }
-        NotDType => {
-            let (v, dt) = (a(0), a(1));
-            if matches!(bi.args[1], Slot::Var(_))
-                && let Some(eq) = ev.g.equiv()
-                && let Some(ms) = eq.members(dt)
-            {
-                ms.iter().any(|&d| !is_dtype(t, v, d))
-            } else {
-                !is_dtype(t, v, dt)
-            }
         }
         NoValue => {
             let opt = |i: usize| bi.args.get(i).map(|s| ev.val(*s, b)).filter(|&v| v != 0);
@@ -920,20 +927,21 @@ mod tests {
         let ulong_dt = dt("http://www.w3.org/2001/XMLSchema#unsignedLong");
         let dec_dt = dt(xsd::DECIMAL.as_str());
 
-        assert!(is_dtype(&t, pos_huge, pos_int));
-        assert!(is_dtype(&t, pos_huge, non_neg));
-        assert!(is_dtype(&t, pos_huge, dec_dt));
-        assert!(!is_dtype(&t, pos_huge, neg_int));
-        assert!(!is_dtype(&t, pos_huge, non_pos));
-        assert!(!is_dtype(&t, pos_huge, long_dt));
-        assert!(!is_dtype(&t, pos_huge, ulong_dt));
+        let matches = |v, d| is_dtype(&t, v, d).unwrap();
+        assert!(matches(pos_huge, pos_int));
+        assert!(matches(pos_huge, non_neg));
+        assert!(matches(pos_huge, dec_dt));
+        assert!(!matches(pos_huge, neg_int));
+        assert!(!matches(pos_huge, non_pos));
+        assert!(!matches(pos_huge, long_dt));
+        assert!(!matches(pos_huge, ulong_dt));
 
-        assert!(is_dtype(&t, neg_huge, neg_int));
-        assert!(is_dtype(&t, neg_huge, non_pos));
-        assert!(is_dtype(&t, neg_huge, dec_dt));
-        assert!(!is_dtype(&t, neg_huge, pos_int));
-        assert!(!is_dtype(&t, neg_huge, non_neg));
-        assert!(!is_dtype(&t, neg_huge, long_dt));
-        assert!(!is_dtype(&t, neg_huge, ulong_dt));
+        assert!(matches(neg_huge, neg_int));
+        assert!(matches(neg_huge, non_pos));
+        assert!(matches(neg_huge, dec_dt));
+        assert!(!matches(neg_huge, pos_int));
+        assert!(!matches(neg_huge, non_neg));
+        assert!(!matches(neg_huge, long_dt));
+        assert!(!matches(neg_huge, ulong_dt));
     }
 }

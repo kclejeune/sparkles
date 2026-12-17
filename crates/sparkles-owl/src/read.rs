@@ -801,6 +801,37 @@ pub fn read_admitted(
     read_inner(triples, graph_of, primary, opts, Scope::All, Some(admit))
 }
 
+/// Bound each structural list before copying any atoms. A repeated call
+/// can share one long argument list across every position in a rule.
+/// Leave malformed lists, including cycles, to the usual reader diagnostics.
+fn swrl_list_too_long<'a>(
+    idx: &Index<'a>,
+    mut head: TermRef<'a>,
+    limit: usize,
+    admit: &dyn Fn(usize) -> bool,
+) -> Option<bool> {
+    // Keep the indices of the rest arcs on the stack. If the list goes
+    // past the limit, one comparison with the prefix detects a cycle.
+    let mut prefix = [0; 256];
+    let mut arcs = prefix[..limit].iter_mut();
+    loop {
+        if !admit(0) {
+            return None;
+        }
+        if matches!(head, TermRef::NamedNode(n) if n.as_str() == v::RDF_NIL) {
+            return Some(false);
+        }
+        let Some((ri, rest)) = key_ref_of(head).and_then(|k| idx.one(k, v::RDF_REST)) else {
+            return Some(false);
+        };
+        let Some(slot) = arcs.next() else {
+            return Some(!prefix[..limit].contains(&ri));
+        };
+        *slot = ri;
+        head = rest.as_ref();
+    }
+}
+
 /// Read the rule subgraph selected by a forward reasoner. Its atom types
 /// determine the kinds of named predicates even without OWL declarations.
 /// Keep the same list, argument and DL-safety checks as a full ontology read.
@@ -828,6 +859,16 @@ pub fn swrl_admitted(
         if !p.admit(0) {
             return None;
         }
+        let limit = match t.predicate.as_str() {
+            v::SWRL_BODY | v::SWRL_HEAD => Some(256),
+            v::SWRL_ARGUMENTS => Some(128),
+            _ => None,
+        };
+        if let Some(limit) = limit
+            && swrl_list_too_long(&p.idx, t.object.as_ref(), limit, admit)?
+        {
+            return Some(Err("SWRL rule exceeds the forward engine limit"));
+        }
         let Term::NamedNode(n) = &t.object else {
             continue;
         };
@@ -849,12 +890,9 @@ pub fn swrl_admitted(
         };
         p.typing.infer(n.as_str(), kind);
     }
-    p.swrl_rules(true);
+    p.swrl_rules();
     if !p.admit(0) {
         return None;
-    }
-    if p.diags.iter().any(|d| d.code == "swrl-forward-limit") {
-        return Some(Err("SWRL rule exceeds the forward engine limit"));
     }
     if p.dropped != 0 || p.diags.iter().any(|d| d.code == "malformed-swrl-rule") {
         return Some(Err("malformed or unsupported SWRL rule"));
@@ -1424,7 +1462,7 @@ impl<'a> Parser<'a> {
         if self.refused.get() {
             return;
         }
-        self.swrl_rules(false);
+        self.swrl_rules();
         if self.refused.get() {
             return;
         }
@@ -3974,7 +4012,7 @@ impl<'a> Parser<'a> {
     }
 
     /// SWRL `swrl:Imp` rules in RDF (item 970).
-    fn swrl_rules(&mut self, forward: bool) {
+    fn swrl_rules(&mut self) {
         let mut var_triples: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
         let mut imps: Vec<(usize, KeyRef<'a>)> = Vec::new();
         for (index, &i) in self.idx.pred(v::RDF_TYPE).iter().enumerate() {
@@ -4049,23 +4087,6 @@ impl<'a> Parser<'a> {
                 );
                 continue;
             };
-            // Bound the safety check's repeated scans of dependent
-            // functions before compiling a rule for the forward engine.
-            if forward
-                && (body.len() > 256
-                    || head.len() > 256
-                    || body
-                        .iter()
-                        .chain(&head)
-                        .any(|a| matches!(a, SwrlAtom::BuiltInAtom(_, args) if args.len() > 128)))
-            {
-                self.warn(
-                    "swrl-forward-limit",
-                    "SWRL rule exceeds the forward engine limit".into(),
-                    vec![ti],
-                );
-                return;
-            }
             let rule = DlSafeRule { body, head };
             let dl_safe = rule.is_dl_safe();
             let (anns, ats) = self.take_annotations(xk);

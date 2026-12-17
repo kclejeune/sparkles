@@ -101,10 +101,15 @@ Inverse properties, transitive properties and property chains participate in
 the same fixpoint.
 
 Individual variables bind to IRIs, including a named alias of a blank node.
-Data properties bind literals. Repeated data variables and literal constants
-match by OWL value, including equal integer and decimal values. Built-ins use
-the DL classifier's comparisons, arithmetic and string operations. A function
-such as `swrlb:add` takes its result first. A data range tests a concrete value.
+The atom `owl:Thing(?x)` matches named individuals with an asserted or derived
+`rdf:type owl:Thing` triple. Data properties bind literals. Repeated data
+variables and literal constants match by OWL value, including equal integer
+and decimal values. The run refuses an equality test on an ill-typed literal
+even when both arguments have the same spelling.
+
+Built-ins use the DL classifier's comparisons, arithmetic and string operations.
+A function such as `swrlb:add` takes its result first. Queries for a computed
+result match its exact RDF term. A data range tests a concrete value.
 
 The forward program accepts named classes and datatypes, object and data
 properties, inverse object properties, same and different individuals, and

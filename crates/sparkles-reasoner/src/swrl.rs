@@ -491,6 +491,7 @@ pub(crate) fn evaluate(
     ev: &crate::engine::Eval<'_>,
     slots: &[crate::engine::Slot],
     binding: &[u64],
+    produces: bool,
 ) -> Result<Outcome> {
     use classify::SwrlResult;
     let terms = ev.terms;
@@ -507,8 +508,16 @@ pub(crate) fn evaluate(
         bail!("invalid SWRL built-in IRI")
     };
     let mut args = Vec::with_capacity(slots.len() - 1);
-    for &slot in &slots[1..] {
-        ev.check_swrl()?;
+    for (i, &slot) in slots[1..].iter().enumerate() {
+        ev.check_builtin()?;
+        // Demand can bind a producer's output through its magic predicate.
+        // Compute the same RDF term as materialization and let
+        // bind_term_and_continue check that binding by exact term identity.
+        // A result already bound in the source rule remains a value test.
+        if produces && i == 0 {
+            args.push(None);
+            continue;
+        }
         let id = ev.val(slot, binding);
         if id == 0 {
             args.push(None);
@@ -526,7 +535,7 @@ pub(crate) fn evaluate(
     let limits = ev.swrl_limits();
     let answer = classify::swrl_evaluate(name.as_str(), &args, &limits, &|peak| {
         if let Err(e) = ev
-            .check_swrl()
+            .check_builtin()
             .and_then(|()| Ok(scratch.borrow_mut().try_set(peak)?))
         {
             failure.replace(Some(e));
@@ -537,7 +546,7 @@ pub(crate) fn evaluate(
     if let Some(e) = failure.into_inner() {
         return Err(e);
     }
-    ev.check_swrl()?;
+    ev.check_builtin()?;
     let result = answer?.context("SWRL built-in work limit exceeded")?;
     // Intern the output before the classifier's scratch credit drops.
     match result {
@@ -610,6 +619,71 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert!(held.bytes() > 0);
         drop((rules, held));
+        assert_eq!(budget.used(), before);
+    }
+
+    #[test]
+    fn swrl_data_range_refuses_a_large_stored_literal_before_decode() {
+        use crate::budget::{BudgetFailure, WorkingWarnings};
+        use crate::engine::{self, Eval, Mode};
+        use crate::graph::Graph;
+        use std::sync::atomic::AtomicBool;
+
+        let store = Store::in_memory(Default::default());
+        let text = format!(
+            r#"
+            @prefix : <urn:example:> .
+            @prefix s: <http://www.w3.org/2003/11/swrl#> .
+            :v a s:Variable .
+            :item :data "{}" .
+            [] a s:Imp ;
+               s:body ( [ a s:DatavaluedPropertyAtom ; s:propertyPredicate :data ; s:argument1 :item ; s:argument2 :v ]
+                        [ a s:DataRangeAtom ; s:dataRange <http://www.w3.org/2001/XMLSchema#string> ; s:argument1 :v ] ) ;
+               s:head ( [ a s:ClassAtom ; s:classPredicate :Hit ; s:argument1 :item ] ) .
+        "#,
+            "x".repeat(512 * 1024)
+        );
+        store
+            .load(&[Source::from_bytes(
+                text.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let base = Arc::new(Base::new(store.snapshot(), &[Id::DEFAULT_GRAPH]).unwrap());
+        let budget = Budget::new(Some(8 << 20));
+        let terms = Terms::new_in(store.snapshot(), &budget).unwrap();
+        let (rules, _held) = read_rules(&base, &terms, &budget, &|| Ok(())).unwrap();
+        let compiled = engine::compile(&rules, &terms, &mut WorkingWarnings::new(&budget)).unwrap();
+        let r = &compiled[0];
+        let g = Graph::with_base(base);
+        let plan = engine::plan(r, &[(0, g.len())], Some(&g)).unwrap();
+        let abort = AtomicBool::new(false);
+        let evaluate = || {
+            let mut ev = Eval::new(
+                &g,
+                &terms,
+                r,
+                &plan,
+                g.len(),
+                &abort,
+                None,
+                usize::MAX,
+                Mode::New,
+                &budget,
+            );
+            ev.run(0, &mut vec![0; r.nvars], None);
+            (ev.err.take(), ev.out.len())
+        };
+        assert!(matches!(evaluate(), (None, 1)));
+        let _pressure = Held::try_new_exact(&budget, budget.available() - 64 * 1024).unwrap();
+        let before = budget.used();
+        let (err, count) = evaluate();
+        assert!(
+            err.as_ref().and_then(BudgetFailure::from_anyhow).is_some(),
+            "{err:?}, emitted {count}"
+        );
+        assert_eq!(count, 0);
         assert_eq!(budget.used(), before);
     }
 }
