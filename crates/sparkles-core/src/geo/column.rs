@@ -463,8 +463,13 @@ enum Source {
     Mapped {
         file: Arc<ColumnFile>,
         i: u32,
-        cell: OnceLock<Option<GeomRef>>,
+        cell: OnceLock<Decoded>,
     },
+}
+
+struct Decoded {
+    geom: GeomRef,
+    _lease: Option<sparkles_budget::MemoryLease>,
 }
 
 impl ColumnEntry {
@@ -518,13 +523,30 @@ impl ColumnEntry {
 
     /// The parsed geometry.
     pub fn geom(&self, snap: &Snapshot) -> Result<GeomRef, GeomError> {
-        let _ = snap;
         match &self.geom {
             Source::Parsed { geom: g, .. } => Ok(g.clone()),
-            Source::Mapped { file, i, cell } => cell
-                .get_or_init(|| file.decode(*i as usize))
-                .clone()
-                .ok_or_else(|| GeomError::new("damaged spatial index record")),
+            Source::Mapped { file, i, cell } => {
+                if let Some(hit) = cell.get() {
+                    return Ok(hit.geom.clone());
+                }
+                let geom = file
+                    .decode(*i as usize)
+                    .ok_or_else(|| GeomError::new("damaged spatial index record"))?;
+                let bytes = geom.mem_size() as u64;
+                let Ok(lease) = snap.cache.retained.reserve(bytes) else {
+                    // The geometry remains usable by this caller. A later hit
+                    // can retry retention after another owner releases credit.
+                    return Ok(geom);
+                };
+                let hit = cell.get_or_init(|| {
+                    file.decoded.fetch_add(bytes, Ordering::Relaxed);
+                    Decoded {
+                        geom,
+                        _lease: lease,
+                    }
+                });
+                Ok(hit.geom.clone())
+            }
         }
     }
 
@@ -876,11 +898,21 @@ impl Counts {
 /// The literals the commit path classified since the build.
 #[derive(Default)]
 struct Extra {
+    lease: Option<sparkles_budget::MemoryLease>,
     map: FxHashMap<u64, Slot>,
     counts: Counts,
     /// W3C Basic Geo points met by commits, and their ids by `[s, g, lat, long]`
     pairs: FxHashMap<u64, Pair>,
     pair_ids: FxHashMap<[u64; 4], u64>,
+}
+
+impl Extra {
+    fn admit(&mut self, snap: &Snapshot, bytes: u64) -> crate::Result<()> {
+        let held = self.lease.as_ref().map_or(0, |l| l.bytes());
+        snap.cache
+            .retained
+            .resize(&mut self.lease, held.saturating_add(bytes))
+    }
 }
 
 /// The geometry column of one build (one generation and configuration).
@@ -926,9 +958,8 @@ impl Column {
 
     /// Classify the distinct base-vocabulary ids `ids` (sorted) of `snap`'s generation
     /// in parallel blocks; a literal the previous generation's column holds (`reuse`)
-    /// is taken from it instead of being parsed again. `step` is told the number of
-    /// literals done after each block and returns an error to stop (budget,
-    /// cancellation).
+    /// is taken from it instead of being parsed again. `step` admits each
+    /// classified slot before the worker retains it for the shared base.
     pub fn build(
         snap: &Snapshot,
         ids: &[u64],
@@ -945,23 +976,28 @@ impl Column {
                 let payloads: Vec<u64> = chunk.iter().map(|&o| Id(o).payload()).collect();
                 let mut out = Vec::with_capacity(chunk.len());
                 let mut n = 0;
+                let mut result = Ok(());
                 vocab.get_sorted(&payloads, |pl, key| {
+                    if result.is_err() {
+                        return;
+                    }
                     let prev = reuse.and_then(|r| r.column.get(r.snap.lookup_key(key)?.0));
                     if prev.is_some() {
                         n += 1;
                     }
                     let slot = prev.unwrap_or_else(|| classify(key, cfg));
-                    out.push((Id::vocab(pl).0, slot));
+                    let bytes = slot_bytes(&slot)
+                        + match &slot {
+                            Slot::Geom(e) => e.bytes(),
+                            _ => 0,
+                        };
+                    result = step(1, bytes);
+                    if result.is_ok() {
+                        out.push((Id::vocab(pl).0, slot));
+                    }
                 });
+                result?;
                 reused.fetch_add(n, Ordering::Relaxed);
-                let bytes = out
-                    .iter()
-                    .map(|(_, s)| match s {
-                        Slot::Geom(e) => e.bytes(),
-                        _ => 0,
-                    })
-                    .sum();
-                step(chunk.len(), bytes)?;
                 Ok(out)
             })
             .collect::<crate::error::Result<_>>()?;
@@ -1002,12 +1038,12 @@ impl Column {
 
     /// The geometry of object `o` of `snap`, classified now (and remembered) if the
     /// column has not seen it.
-    pub fn get_or_classify(&self, o: Id, snap: &Snapshot, cfg: &GeoConfig) -> Slot {
+    pub fn get_or_classify(&self, o: Id, snap: &Snapshot, cfg: &GeoConfig) -> crate::Result<Slot> {
         if !matches!(o.tag(), Tag::Vocab | Tag::Delta) {
-            return Slot::Other;
+            return Ok(Slot::Other);
         }
         if let Some(s) = self.get(o.0) {
-            return s;
+            return Ok(s);
         }
         let s = match snap.key(o) {
             Some(k) => classify(&k, cfg),
@@ -1015,11 +1051,17 @@ impl Column {
         };
         let mut x = self.extra.write();
         if let Some(prev) = x.map.get(&o.0) {
-            return prev.clone();
+            return Ok(prev.clone());
         }
+        let bytes = slot_bytes(&s)
+            + match &s {
+                Slot::Geom(e) => e.bytes(),
+                _ => 0,
+            };
+        x.admit(snap, bytes)?;
         x.counts.add(&s);
         x.map.insert(o.0, s.clone());
-        s
+        Ok(s)
     }
 
     /// Add the W3C Basic Geo points of the base: their pairs, and their geometries
@@ -1055,27 +1097,32 @@ impl Column {
     /// its id and geometry, made by `make` the first time (`None`: not a point).
     pub fn commit_pair(
         &self,
+        snap: &Snapshot,
         key: [u64; 4],
         make: impl FnOnce() -> Option<(Pair, Arc<ColumnEntry>)>,
-    ) -> Option<(u64, Arc<ColumnEntry>)> {
+    ) -> crate::Result<Option<(u64, Arc<ColumnEntry>)>> {
         let entry = |x: &Extra, id: u64| match x.map.get(&id) {
             Some(Slot::Geom(e)) => Some((id, e.clone())),
             _ => None,
         };
         if let Some(&id) = self.extra.read().pair_ids.get(&key) {
-            return entry(&self.extra.read(), id);
+            return Ok(entry(&self.extra.read(), id));
         }
-        let (pair, e) = make()?;
+        let Some((pair, e)) = make() else {
+            return Ok(None);
+        };
         let mut x = self.extra.write();
         if let Some(&id) = x.pair_ids.get(&key) {
-            return entry(&x, id);
+            return Ok(entry(&x, id));
         }
         let id = wgs84::pair_id((self.pairs.len() + x.pairs.len()) as u64);
+        // The slot, id-to-pair and coordinate-to-id maps grow together.
+        x.admit(snap, e.bytes().saturating_add(192))?;
         x.counts.bytes += e.bytes();
         x.map.insert(id, Slot::Geom(e.clone()));
         x.pairs.insert(id, pair);
         x.pair_ids.insert(key, id);
-        Some((id, e))
+        Ok(Some((id, e)))
     }
 
     /// Counts over every literal classified so far.
@@ -1095,12 +1142,18 @@ impl Column {
 
     /// Estimated memory of the column (geometries decoded from its file included).
     pub fn bytes(&self) -> u64 {
-        let slots = (self.base.len() + self.extra.read().map.len()) as u64;
+        let extra = self.extra.read();
+        let slots = (self.base.len() + extra.map.len()) as u64;
         let decoded = self
             .file
             .as_ref()
             .map_or(0, |f| f.decoded.load(Ordering::Relaxed));
-        self.base_counts.bytes + self.extra.read().counts.bytes + slots * 32 + decoded
+        self.base_counts.bytes
+            + extra.counts.bytes
+            + slots * 64
+            + decoded
+            + self.pairs.len() as u64 * 64
+            + extra.pairs.len() as u64 * 128
     }
 
     /// Bytes of geometry records decoded from the mapped `column.spkg` file so far.
@@ -1425,8 +1478,6 @@ impl ColumnFile {
     /// Decode the geometry of entry `i`.
     fn decode(&self, i: usize) -> Option<GeomRef> {
         let g = persist::decode(self.record(i)?, self.crs_of(i))?;
-        self.decoded
-            .fetch_add(g.mem_size() as u64, Ordering::Relaxed);
         Some(Arc::new(g))
     }
 }

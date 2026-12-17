@@ -274,6 +274,14 @@ impl Store {
                 }));
                 let failure = match r {
                     Ok(Ok(())) => None,
+                    Ok(Err(crate::Error::BudgetExceeded(e))) => {
+                        idx.note(format!(
+                            "spatial column exceeds its {} byte allowance",
+                            e.limit
+                        ));
+                        snap.geo = Some(Arc::new(v.without_rows(ViewState::OverBudget)));
+                        return;
+                    }
                     Ok(Err(e)) => Some(e.to_string()),
                     Err(p) => Some(panic_message(&*p)),
                 };
@@ -796,12 +804,25 @@ fn finish_view(
     let overlay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         overlay_of(snap, &idx.config, &base, &lookup)
     }));
-    let Ok(overlay) = overlay else {
-        return (
-            pending(ViewState::Failed),
-            Some("build failed: the overlay could not be built".into()),
-            None,
-        );
+    let overlay = match overlay {
+        Ok(Ok(overlay)) => overlay,
+        Ok(Err(Error::BudgetExceeded(e))) => {
+            return (
+                pending(ViewState::OverBudget),
+                Some(format!(
+                    "spatial overlay exceeds its {} byte allowance",
+                    e.limit
+                )),
+                None,
+            );
+        }
+        _ => {
+            return (
+                pending(ViewState::Failed),
+                Some("build failed: the overlay could not be built".into()),
+                None,
+            );
+        }
     };
     let last = crate::geo::config::GeoBuild {
         at: crate::commit::rfc3339_ms(crate::commit::now_ms()),
@@ -890,7 +911,7 @@ fn index_commit(
         if !seen.insert(row) {
             continue;
         }
-        match base.column.get_or_classify(q[2], snap, &cfg) {
+        match base.column.get_or_classify(q[2], snap, &cfg)? {
             crate::geo::column::Slot::Geom(entry) => v.tail.push_back(TailRow { row, entry }),
             s if s.rechecked() => v.skipped.push_back(row),
             _ => {}
@@ -1243,6 +1264,102 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         let (rows, st, _) = window(ds.snapshot(), NEAR, GraphFilter::All);
         assert!(!st.fallback);
         assert_eq!(rows, names(&["gA", "g1", "g5", "g6"]));
+    }
+
+    #[test]
+    fn retained_geo_growth_refuses_before_insertion_and_decoding_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Store::open(dir.path(), opts()).unwrap();
+        ds.load_str(FIXTURE, RdfFormat::TriG).unwrap();
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(64 << 20, 4 << 20).unwrap();
+        ds.bind_bulk_pool(&pool);
+        assert_eq!(ds.enable_geo(GeoConfig::default()).unwrap().state, "ready");
+        let snap = ds.snapshot();
+        let base = snap.geo.as_ref().unwrap().usable().unwrap();
+        let entry = base.column.base_entry(base.rows[0].o).unwrap();
+        let stats = pool.domain_stats();
+        let busy = pool
+            .retained_parent()
+            .reserve(stats.retained_capacity - stats.retained_reserved)
+            .unwrap();
+        let before = base.column.bytes();
+        assert!(entry.geom(&snap).is_ok());
+        assert_eq!(base.column.decoded_bytes(), 0);
+        let point = || {
+            Some((
+                crate::geo::wgs84::Pair {
+                    lat_o: 1,
+                    long_o: 2,
+                    long_p: 3,
+                    lat_base: false,
+                    long_base: false,
+                },
+                crate::geo::wgs84::point(1., 2.)?,
+            ))
+        };
+        assert!(matches!(
+            base.column.commit_pair(&snap, [0; 4], point),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+        update(
+            &ds,
+            "INSERT",
+            r#"ex:new geo:asWKT "POINT(1 1)"^^geo:wktLiteral"#,
+        );
+        assert_eq!(ds.geo_status().unwrap().state, "over-budget");
+        assert_eq!(base.column.bytes(), before);
+        drop(busy);
+        assert!(entry.geom(&snap).is_ok());
+        assert!(base.column.decoded_bytes() > 0);
+        let used = pool.domain_stats().retained_reserved;
+        assert!(
+            base.column
+                .commit_pair(&snap, [0; 4], point)
+                .unwrap()
+                .is_some()
+        );
+        assert!(pool.domain_stats().retained_reserved > used);
+    }
+
+    #[test]
+    fn retained_geo_cross_product_polls_and_stops_at_the_shared_limit() {
+        let mut input = String::from("@prefix pos: <http://www.w3.org/2003/01/geo/wgs84_pos#> .\n");
+        for n in 0..64 {
+            input.push_str(&format!("<urn:s> pos:lat {n} ; pos:long {n} .\n"));
+        }
+        let ds = Store::in_memory(opts());
+        ds.load_str(&input, RdfFormat::Turtle).unwrap();
+        let snap = ds.snapshot();
+        let cfg = GeoConfig {
+            wgs84: true,
+            ..Default::default()
+        };
+        let lookup = Lookup::new(&snap, &cfg);
+        let polls = std::sync::atomic::AtomicU32::new(0);
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        let ctl = BuildCtl {
+            progress: &progress,
+            budget: 1 << 28,
+            cancel: &|| polls.fetch_add(1, Ordering::Relaxed) >= 24,
+        };
+        assert!(matches!(
+            build_base(&snap, &cfg, &lookup, &ctl, None),
+            Err(crate::Error::Cancelled)
+        ));
+        let pool =
+            crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 64 << 10).unwrap();
+        ds.bind_bulk_pool(&pool);
+        let ctl = BuildCtl {
+            cancel: &|| false,
+            ..ctl
+        };
+        let before = pool.domain_stats().retained_reserved;
+        assert!(matches!(
+            build_base(&snap, &cfg, &lookup, &ctl, None),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(pool.domain_stats().retained_reserved, before);
     }
 
     #[test]

@@ -718,14 +718,22 @@ pub(crate) fn build_base(
         set_progress(ctl.progress, 0.1 + 0.8 * (d as f32 / total));
         Ok(())
     })?;
-    base.lease = lease.into_inner();
     drop(objs);
     if cfg.wgs84 {
-        let (pair_rows, pairs) = base_pairs(snap, cfg, lookup, ctl)?;
+        let mut held = lease.lock();
+        let mut total = used.load(Ordering::Relaxed);
+        let (pair_rows, pairs) = base_pairs(snap, cfg, lookup, ctl, &mut |bytes| {
+            total = total.saturating_add(bytes);
+            if total > ctl.budget {
+                return Err(over_budget(ctl.budget, total));
+            }
+            retained.resize(&mut held, total)
+        })?;
         base.pair_rows = pair_rows.len() as u64;
         column.add_base_pairs(pairs);
         rows.extend(pair_rows);
     }
+    base.lease = lease.into_inner();
     let scratch = (rows.capacity() as u64)
         .saturating_mul(row_bytes + 16)
         .saturating_add(column.bytes());
@@ -819,6 +827,7 @@ fn base_pairs(
     cfg: &GeoConfig,
     lookup: &Lookup,
     ctl: &BuildCtl<'_>,
+    admit: &mut impl FnMut(u64) -> Result<()>,
 ) -> Result<(Vec<Row>, Vec<(u64, Pair, Option<Arc<ColumnEntry>>)>)> {
     let vocab = &snap.generation.vocab;
     let (Ok(lat), Ok(long)) = (
@@ -829,6 +838,11 @@ fn base_pairs(
     };
     let (lat_p, long_p) = (Id::vocab(lat).0, Id::vocab(long).0);
     let perm = snap.perm(Perm::Pso);
+    // Coordinate rows, sorted ids and the numeric lookup table.
+    let coordinates = perm
+        .count(&snap.cache, &[lat_p])?
+        .saturating_add(perm.count(&snap.cache, &[long_p])?);
+    admit(coordinates.saturating_mul(112))?;
     // `[s, g, o]` of a predicate's quads in scope, sorted
     let read = |p: u64| -> Result<Vec<[u64; 3]>> {
         let mut v = Vec::new();
@@ -872,6 +886,7 @@ fn base_pairs(
     let mut rows = Vec::new();
     let mut pairs = Vec::new();
     let (mut i, mut j) = (0, 0);
+    let mut visits = 0u64;
     while i < lats.len() && j < longs.len() {
         let (a, b) = ((lats[i][0], lats[i][1]), (longs[j][0], longs[j][1]));
         if a != b {
@@ -886,12 +901,19 @@ fn base_pairs(
         let je = j + longs[j..].iter().take_while(|x| (x[0], x[1]) == a).count();
         for la in &lats[i..ie] {
             for lo in &longs[j..je] {
+                if visits.is_multiple_of(32) && (ctl.cancel)() {
+                    return Err(Error::Cancelled);
+                }
+                visits += 1;
                 let (Some(&y), Some(&x)) = (values.get(&la[2]), values.get(&lo[2])) else {
                     continue;
                 };
                 let Some(e) = wgs84::point(y, x) else {
                     continue;
                 };
+                // Admit each valid point before growing either output. Allow
+                // for the row, pair, both maps and the staging vectors.
+                admit(e.bytes().saturating_add(320))?;
                 let id = wgs84::pair_id(pairs.len() as u64);
                 rows.push(Row {
                     s: a.0,
@@ -929,7 +951,7 @@ pub(crate) fn pair_rows(
     let mut out = Vec::new();
     for other in wgs84::objects(snap, q[0], if is_lat { long } else { lat }, q[3])? {
         let (lat_o, long_o) = if is_lat { (q[2], other) } else { (other, q[2]) };
-        let made = column.commit_pair([q[0], q[3], lat_o, long_o], || {
+        let made = column.commit_pair(snap, [q[0], q[3], lat_o, long_o], || {
             let e = wgs84::point(
                 wgs84::number(snap, Id(lat_o))?,
                 wgs84::number(snap, Id(long_o))?,
@@ -942,7 +964,7 @@ pub(crate) fn pair_rows(
                 long_base: in_base(long, long_o),
             };
             Some((pair, e))
-        });
+        })?;
         if let Some((id, entry)) = made {
             out.push(TailRow {
                 row: Row {
@@ -1034,13 +1056,13 @@ pub(crate) fn overlay_of(
     cfg: &GeoConfig,
     base: &GeoBase,
     lookup: &Lookup,
-) -> Overlay {
+) -> Result<Overlay> {
     lookup.resolve(snap, cfg);
     let ins = &snap.delta.ins[Perm::Pso.index()];
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
     if ins.is_empty() {
-        return Overlay::empty();
+        return Ok(Overlay::empty());
     }
     for (p, _) in lookup.indexed() {
         let lo = [p, 0, 0, 0];
@@ -1055,7 +1077,7 @@ pub(crate) fn overlay_of(
                 o: k[2],
                 g: k[3],
             };
-            match base.column.get_or_classify(Id(k[2]), snap, cfg) {
+            match base.column.get_or_classify(Id(k[2]), snap, cfg)? {
                 Slot::Geom(entry) => rows.push(TailRow { row, entry }),
                 s if s.rechecked() => skipped.push(row),
                 _ => {}
@@ -1068,16 +1090,19 @@ pub(crate) fn overlay_of(
     {
         for p in [lat.0, long.0] {
             for k in ins.range([p, 0, 0, 0]..=[p, u64::MAX, u64::MAX, u64::MAX]) {
-                if lookup.graph(Id(k[3]), snap, cfg)
-                    && let Ok(r) =
-                        pair_rows(snap, &base.column, [k[1], k[0], k[2], k[3]], lat.0, long.0)
-                {
-                    rows.extend(r);
+                if lookup.graph(Id(k[3]), snap, cfg) {
+                    rows.extend(pair_rows(
+                        snap,
+                        &base.column,
+                        [k[1], k[0], k[2], k[3]],
+                        lat.0,
+                        long.0,
+                    )?);
                 }
             }
         }
     }
-    Overlay::build(rows, skipped)
+    Ok(Overlay::build(rows, skipped))
 }
 
 /// The tail length past which the overlay tree is rebuilt.
