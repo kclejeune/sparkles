@@ -18,7 +18,7 @@ pub struct ViewsArgs {
     #[arg(long, global = true)]
     pub loc: Option<PathBuf>,
     /// text or json
-    #[arg(long, global = true, default_value = "text")]
+    #[arg(long, global = true, default_value = "text", value_parser = crate::cli::report::text_or_json)]
     pub format: String,
     /// A server to ask instead of a local database (with --dataset); changing views
     /// there needs admin on the dataset
@@ -334,23 +334,34 @@ fn row_text(r: &J) -> String {
     text
 }
 
-/// Print one event: JSON lines with `--results json`, else text blocks.
+/// Legacy JSON keeps the server fields at the top level. Versioned lines
+/// keep the event data separate from CLI metadata.
 #[cfg(feature = "auth")]
-fn print_event(event: &str, data: &J, json_lines: bool) {
-    if json_lines {
+fn print_event(out: &mut impl std::io::Write, event: &str, data: &J, fmt: &str) -> Result<()> {
+    if fmt == "jsonl" {
+        return crate::cli::report::line(
+            out,
+            &json!({
+                "version": crate::cli::report::VERSION, "type":"event", "event":event, "data":data
+            }),
+        );
+    }
+    if fmt == "json" {
         let mut d = data.clone();
-        d["event"] = event.into();
-        println!("{d}");
-        return;
+        d.as_object_mut()
+            .context("invalid live event data")?
+            .insert("event".into(), event.into());
+        return crate::cli::report::line(out, &d);
     }
     match event {
         "snapshot" | "reset" => {
             if let Some(v) = data.get("value") {
-                println!("# {event} at commit {}: {v}", data["commit"]);
-                return;
+                writeln!(out, "# {event} at commit {}: {v}", data["commit"])?;
+                return Ok(());
             }
             if data["more"] != true || !data["rows"].as_array().is_some_and(|r| r.is_empty()) {
-                println!(
+                writeln!(
+                    out,
                     "# {event} at commit {}: {}",
                     data["commit"],
                     data["vars"]
@@ -360,27 +371,28 @@ fn print_event(event: &str, data: &J, json_lines: bool) {
                         .map(|v| format!("?{}", v.as_str().unwrap_or("")))
                         .collect::<Vec<_>>()
                         .join("\t")
-                );
+                )?;
             }
             for r in data["rows"].as_array().into_iter().flatten() {
-                println!("{}", row_text(r));
+                writeln!(out, "{}", row_text(r))?;
             }
         }
         "diff" => {
-            println!("# commit {} (from {})", data["commit"], data["from"]);
+            writeln!(out, "# commit {} (from {})", data["commit"], data["from"])?;
             if let Some(v) = data.get("value") {
-                println!("{v}");
-                return;
+                writeln!(out, "{v}")?;
+                return Ok(());
             }
             for r in data["removed"].as_array().into_iter().flatten() {
-                println!("- {}", row_text(r));
+                writeln!(out, "- {}", row_text(r))?;
             }
             for r in data["added"].as_array().into_iter().flatten() {
-                println!("+ {}", row_text(r));
+                writeln!(out, "+ {}", row_text(r))?;
             }
         }
-        _ => println!("# {event}: {data}"),
+        _ => writeln!(out, "# {event}: {data}")?,
     }
+    Ok(())
 }
 
 /// Follow a live query on a server until the stream ends or the process is stopped.
@@ -398,33 +410,49 @@ pub fn live(target: crate::cli::target::RemoteTarget, query: &str, fmt: &str) ->
             .send(),
         Some(&dataset),
     )?;
-    let json_lines = fmt == "json";
-    let reader = std::io::BufReader::new(resp);
-    let (mut event, mut data) = (String::new(), String::new());
-    for line in reader.lines() {
-        let line = line.context("the live query's stream")?;
-        if line.is_empty() {
-            if !event.is_empty() {
-                let d: J = serde_json::from_str(&data).unwrap_or(J::String(data.clone()));
-                print_event(&event, &d, json_lines);
-                if event == "error" {
-                    bail!("{}", d["error"].as_str().unwrap_or("the live query ended"));
+    crate::cli::report::read_stdout(|out| {
+        let mut emitted = false;
+        let read = (|| -> Result<()> {
+            let reader = std::io::BufReader::new(resp);
+            let (mut event, mut data) = (String::new(), String::new());
+            for line in reader.lines() {
+                let line = line.context("the live query's stream")?;
+                if line.is_empty() {
+                    if !event.is_empty() {
+                        let d: J =
+                            serde_json::from_str(&data).context("invalid live event JSON")?;
+                        if event == "error" && fmt == "jsonl" {
+                            bail!("{}", d["error"].as_str().unwrap_or("the live query ended"));
+                        }
+                        print_event(out, &event, &d, fmt)?;
+                        emitted = true;
+                        if event == "error" {
+                            bail!("{}", d["error"].as_str().unwrap_or("the live query ended"));
+                        }
+                    }
+                    event.clear();
+                    data.clear();
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(v.strip_prefix(' ').unwrap_or(v));
                 }
             }
-            event.clear();
-            data.clear();
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("event:") {
-            event = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+            if fmt == "jsonl" && (!event.is_empty() || !data.is_empty()) {
+                bail!("incomplete live event");
             }
-            data.push_str(v.strip_prefix(' ').unwrap_or(v));
+            Ok(())
+        })();
+        if emitted && fmt == "jsonl" {
+            return read.context(crate::cli::report::Partial("partial live query".into()));
         }
-    }
-    Ok(())
+        read
+    })
 }
 
 #[cfg(test)]
@@ -514,10 +542,11 @@ mod tests {
     #[test]
     fn live_events_print() {
         let snap = json!({ "commit": 3, "vars": ["p"], "rows": [{ "values": [{ "type": "uri", "value": "urn:a" }] }], "more": false });
-        print_event("snapshot", &snap, false);
+        let mut out = Vec::new();
+        print_event(&mut out, "snapshot", &snap, "text").unwrap();
         let diff = json!({ "commit": 4, "from": 3, "removed": [], "added": [{ "values": [{ "type": "literal", "value": "x", "xml:lang": "en" }], "count": 2 }] });
-        print_event("diff", &diff, false);
-        print_event("diff", &diff, true);
+        print_event(&mut out, "diff", &diff, "text").unwrap();
+        print_event(&mut out, "diff", &diff, "json").unwrap();
         assert_eq!(row_text(&diff["added"][0]), "\"x\"@en\t(x2)");
     }
 }

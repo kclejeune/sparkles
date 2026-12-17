@@ -103,6 +103,10 @@ pub(crate) fn store_opts(cli: &Cli) -> StoreOptions {
 
 /// A write rejected by write-time validation exits with status 3, its findings on stderr.
 pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<super::report::Partial>() {
+        eprintln!("{e:#}");
+        std::process::exit(super::report::PARTIAL);
+    }
     if let Some(sparkles::Error::Rejected(r)) = e.downcast_ref::<sparkles::Error>() {
         eprintln!("{r}");
         if r.summary.guards.is_empty() {
@@ -116,7 +120,7 @@ pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
                 print_validation_findings(section);
             }
         }
-        std::process::exit(3);
+        std::process::exit(super::report::REFUSED);
     }
     e
 }

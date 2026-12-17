@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub struct PatchArgs {
     #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
+    /// Write a versioned local receipt to stdout for each completed write
+    #[arg(long, requires = "loc", value_parser = ["jsonl"])]
+    receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc")]
     create: bool,
@@ -83,19 +86,50 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
     };
     let store = crate::cli::common::open_for_write(&loc, opts, no_validate, a.create)?;
     let many = a.files.len() > 1;
+    let mut committed = 0;
     for path in &a.files {
         let t0 = std::time::Instant::now();
-        let o = store.apply_patch(
-            open(path)?,
-            &PatchOptions {
-                binary: binary_input(path, a.format.as_deref()),
-                write: sparkles::guard::WriteOptions {
-                    message: message.clone(),
-                    ..Default::default()
-                },
-            },
-        );
-        let o = o.map_err(|e| anyhow::anyhow!("{}: {e}", name(path)))?;
+        let o = open(path)
+            .and_then(|input| {
+                Ok(store.apply_patch(
+                    input,
+                    &PatchOptions {
+                        binary: binary_input(path, a.format.as_deref()),
+                        write: sparkles::guard::WriteOptions {
+                            message: message.clone(),
+                            ..Default::default()
+                        },
+                    },
+                )?)
+            })
+            .map_err(|e| {
+                if matches!(
+                    e.downcast_ref::<sparkles::Error>(),
+                    Some(sparkles::Error::Rejected(_))
+                ) {
+                    e
+                } else {
+                    anyhow::anyhow!("{}: {e}", name(path))
+                }
+            });
+        let o = match o {
+            Err(error) if committed > 0 => {
+                return Err(error.context(crate::cli::report::Partial(format!(
+                    "partial patch application after {committed} commit(s)"
+                ))));
+            }
+            other => other?,
+        };
+        committed += usize::from(o.receipt.committed);
+        if a.receipt.is_some() {
+            crate::cli::report::receipt(
+                &loc,
+                &store.branch_name(),
+                "patch",
+                &o.receipt,
+                o.aborted,
+            )?;
+        }
         let line = format!(
             "{} @ {} · {}",
             loc.display(),

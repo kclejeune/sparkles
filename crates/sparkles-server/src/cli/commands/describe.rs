@@ -22,7 +22,7 @@ pub struct DescribeArgs {
     #[arg(long)]
     pub default: bool,
     /// text or json
-    #[arg(long, default_value = "text")]
+    #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
     pub format: String,
     /// A server to ask instead of a local database (with --dataset); changing the
     /// setting there needs admin on the dataset

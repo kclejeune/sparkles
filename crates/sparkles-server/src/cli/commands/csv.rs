@@ -108,7 +108,7 @@ impl CsvArgs {
 
     /// Validate the same mapping options before either loading or converting a table.
     /// Return the engine kind for mappings handled outside the CSVW path.
-    fn validate_mapping(&self) -> Result<Option<MappingKind>> {
+    pub(super) fn validate_mapping(&self) -> Result<Option<MappingKind>> {
         let kind = self
             .mapping
             .as_deref()

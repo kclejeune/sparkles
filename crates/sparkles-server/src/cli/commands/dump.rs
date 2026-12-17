@@ -191,7 +191,9 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
     let bytes = std::rc::Rc::new(std::cell::Cell::new(0));
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let closed = std::rc::Rc::new(std::cell::Cell::new(false));
     let sink = Destination {
+        closed: closed.clone(),
         attempted: attempted.clone(),
         failed: failed.clone(),
         inner: sink,
@@ -217,6 +219,10 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         }
         Ok(())
     });
+    // A downstream reader may stop early. Network and file errors still fail.
+    if staged.is_none() && closed.get() {
+        return Ok(());
+    }
     if staged.is_none() && attempted.get() {
         result.with_context(|| {
             format!(
@@ -245,6 +251,7 @@ struct Destination<W> {
     inner: W,
     attempted: std::rc::Rc<std::cell::Cell<bool>>,
     failed: std::rc::Rc<std::cell::Cell<bool>>,
+    closed: std::rc::Rc<std::cell::Cell<bool>>,
     bytes: std::rc::Rc<std::cell::Cell<u64>>,
     limit: Option<u64>,
     cancelled: Arc<AtomicBool>,
@@ -264,10 +271,12 @@ impl<W: Write> Write for Destination<W> {
         if !buf.is_empty() {
             self.attempted.set(true);
         }
-        let n = self
-            .inner
-            .write(buf)
-            .inspect_err(|_| self.failed.set(true))?;
+        let n = self.inner.write(buf).inspect_err(|e| {
+            self.failed.set(true);
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                self.closed.set(true);
+            }
+        })?;
         if n == 0 && !buf.is_empty() {
             self.failed.set(true);
         }
@@ -277,7 +286,12 @@ impl<W: Write> Write for Destination<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         check_cancelled(&self.cancelled)?;
-        self.inner.flush().inspect_err(|_| self.failed.set(true))
+        self.inner.flush().inspect_err(|e| {
+            self.failed.set(true);
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                self.closed.set(true);
+            }
+        })
     }
 }
 
@@ -753,6 +767,7 @@ mod tests {
         }
         let mut output = Destination {
             inner: Full,
+            closed: Default::default(),
             attempted: Default::default(),
             failed: Default::default(),
             bytes: Default::default(),

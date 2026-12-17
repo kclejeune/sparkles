@@ -21,7 +21,7 @@ pub struct CompactionArgs {
     #[arg(long)]
     pub default: bool,
     /// text or json
-    #[arg(long, default_value = "text")]
+    #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
     pub format: String,
     /// A server to ask instead of a local database (with --dataset); changing the
     /// settings there needs admin on the dataset
@@ -36,10 +36,13 @@ pub struct CompactionArgs {
 }
 
 pub fn run(a: CompactionArgs, opts: StoreOptions) -> Result<()> {
-    let status = match &a.loc {
+    let mut status = match &a.loc {
         Some(loc) => local(loc, &a, opts)?,
         None => remote(&a)?,
     };
+    if let Some(object) = status.as_object_mut() {
+        object.insert("version".into(), crate::cli::report::VERSION.into());
+    }
     print(&status, &a.format)
 }
 
@@ -93,8 +96,7 @@ fn remote(_: &CompactionArgs) -> Result<J> {
 
 fn print(status: &J, format: &str) -> Result<()> {
     if format == "json" {
-        println!("{}", serde_json::to_string_pretty(status)?);
-        return Ok(());
+        return crate::cli::report::read_stdout(|out| crate::cli::report::line(out, status));
     }
     let m = &status["measures"];
     let p = &status["policy"];

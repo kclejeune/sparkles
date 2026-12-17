@@ -148,7 +148,7 @@ pub enum BranchCmd {
         #[command(flatten)]
         target: Target,
         /// text or json
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// Create a branch from a commit of another branch
@@ -175,7 +175,7 @@ pub enum BranchCmd {
         target: Target,
         name: String,
         /// text or json
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// Delete a branch: its commits, snapshots and storage

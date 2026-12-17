@@ -26,7 +26,7 @@ pub struct ValidationArgs {
     #[arg(long, conflicts_with_all = ["mode", "status"])]
     pub off: bool,
     /// text or json
-    #[arg(long, default_value = "text")]
+    #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
     pub format: String,
     #[command(flatten)]
     sources: GuardSourceArgs,
@@ -40,7 +40,7 @@ pub enum ValidationCmd {
         #[arg(long)]
         loc: PathBuf,
         /// text or json
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// Install a write-time guard

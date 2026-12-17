@@ -319,6 +319,7 @@ impl clap::Args for CheckTargets {
 impl clap::FromArgMatches for CheckTargets {
     fn from_arg_matches(root: &clap::ArgMatches) -> clap::error::Result<Self> {
         use clap::parser::ValueSource::CommandLine;
+        super::discovery::check(root)?;
         let Some((name, mut args)) = root.subcommand() else {
             return Ok(Self);
         };

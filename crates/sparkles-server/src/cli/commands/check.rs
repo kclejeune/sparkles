@@ -60,13 +60,24 @@ pub fn run(args: CheckArgs) -> Result<()> {
         }
         #[derive(serde::Serialize)]
         struct All<'a> {
+            version: u8,
             status: Status,
             datasets: Vec<Named<'a>>,
         }
         let json = if reports.len() == 1 && reports[0].0.is_none() {
-            serde_json::to_string_pretty(&reports[0].1)?
+            #[derive(serde::Serialize)]
+            struct Single<'a> {
+                version: u8,
+                #[serde(flatten)]
+                report: &'a CheckReport,
+            }
+            serde_json::to_string_pretty(&Single {
+                version: crate::cli::report::VERSION,
+                report: &reports[0].1,
+            })?
         } else {
             serde_json::to_string_pretty(&All {
+                version: crate::cli::report::VERSION,
                 status,
                 datasets: reports
                     .iter()

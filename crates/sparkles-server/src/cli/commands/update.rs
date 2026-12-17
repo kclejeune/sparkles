@@ -17,6 +17,9 @@ pub(crate) struct Args {
     /// Local database directory
     #[arg(long)]
     loc: Option<PathBuf>,
+    /// Write a versioned local receipt to stdout for each completed write
+    #[arg(long, requires = "loc", conflicts_with = "dry_run", value_parser = ["json", "jsonl"])]
+    receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc", conflicts_with = "dry_run")]
     create: bool,
@@ -293,7 +296,7 @@ impl Args {
             let mut out = io::stdout().lock();
             let branch = store.branch_name();
             if self.format.is_some() {
-                let doc = crate::http::preview_json(
+                let mut doc = crate::http::preview_json(
                     &loc.to_string_lossy(),
                     report.dataset_id,
                     &store,
@@ -301,6 +304,7 @@ impl Args {
                     changes,
                     false,
                 );
+                doc["version"] = crate::cli::report::VERSION.into();
                 serde_json::to_writer(&mut out, &doc)?;
                 writeln!(out)?;
             } else {
@@ -315,6 +319,13 @@ impl Args {
             });
         }
         let s = result?;
+        if self.receipt.is_some() {
+            let receipt = s
+                .commit
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("update returned no receipt"))?;
+            crate::cli::report::receipt(&loc, &store.branch_name(), "update", receipt, false)?;
+        }
         let commit = match &s.commit {
             Some(r) if r.committed => format!("commit {}", r.commit.seq),
             Some(r) => format!("no change · head {}", r.commit.seq),

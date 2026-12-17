@@ -17,6 +17,9 @@ use std::time::Instant;
 pub struct LoadArgs {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
+    /// Write a versioned local receipt to stdout for each completed write
+    #[arg(long, requires = "loc", value_parser = ["json", "jsonl"])]
+    receipt: Option<String>,
     /// Create the local database if it is missing (main branch only).
     #[arg(long, requires = "loc", conflicts_with = "lookup")]
     pub create: bool,
@@ -77,6 +80,7 @@ pub fn run(
     let LoadArgs {
         loc,
         create,
+        receipt,
         graph,
         files,
         csv,
@@ -112,6 +116,11 @@ pub fn run(
         .map(sparkles::annotations::validate_user_message)
         .transpose()?
         .flatten();
+    // With an explicit kind this check reads no files. Reject incompatible
+    // options before probing the input paths, just as csv convert does.
+    if csv.mapping_kind.is_some() {
+        csv.validate_mapping()?;
+    }
     // Table conversion and mapping detection open the originals before
     // codec probing sees any temporary files.
     for path in files.iter().chain(&csv.mapping).chain(&csv.template) {
@@ -213,6 +222,9 @@ pub fn run(
     };
     let (input, r) =
         store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts)?;
+    if receipt.is_some() {
+        crate::cli::report::receipt(&loc, &store.branch_name(), "load", &r, false)?;
+    }
     let added = if r.committed { r.commit.inserted } else { 0 };
     let after = store.snapshot().len();
     let secs = t.elapsed().as_secs_f64();

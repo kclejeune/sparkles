@@ -1,5 +1,6 @@
 //! `sparkles history`: recorded changes of a range of commits from the change log.
 
+use crate::cli::report;
 use anyhow::{Context, Result, bail};
 use sparkles::store::{DiffOp, HistoryBound, HistoryQuery, Store, StoreOptions};
 use std::io::Write;
@@ -38,8 +39,9 @@ pub struct HistoryArgs {
     /// newest commits first
     #[arg(long)]
     pub desc: bool,
-    /// text or json
-    #[arg(long, default_value = "text")]
+    /// Legacy json writes one change per line. jsonl also ends with a coverage summary
+    /// and exits 4 when the limit or missing records leave the answer partial.
+    #[arg(long, default_value = "text", value_parser = report::with_lines)]
     pub format: String,
 }
 
@@ -57,9 +59,6 @@ fn term_arg(v: &str) -> Result<oxrdf::Term> {
 }
 
 pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
-    if !matches!(a.format.as_str(), "text" | "json") {
-        bail!("unknown format {:?}: use text or json", a.format);
-    }
     let store = Store::open_existing(&a.loc, opts, None)?;
     let terms = |v: &[String]| v.iter().map(|t| term_arg(t)).collect::<Result<Vec<_>>>();
     let predicates = terms(&a.predicate)?
@@ -124,35 +123,57 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
             serde_json::to_value(u.reason)?.as_str().unwrap_or("")
         );
     }
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    for c in &r.changes {
-        if a.format == "json" {
-            let j = serde_json::json!({
-                "commit": c.commit.seq,
-                "timestamp": c.commit.timestamp(),
-                "kind": c.commit.kind.name(),
-                "author": c.commit.author.as_deref(),
-                "message": c.commit.message.as_deref(),
-                "op": match c.op { DiffOp::Add => "add", DiffOp::Remove => "remove" },
-                "quad": sparkles::annotations::nquads_line(&c.quad),
-            });
-            writeln!(out, "{j}")?;
-        } else {
-            let who = match (&c.commit.author, &c.commit.message) {
-                (Some(a), Some(m)) => format!("  # {a}: {m}"),
-                (Some(a), None) => format!("  # {a}"),
-                (None, Some(m)) => format!("  # {m}"),
-                (None, None) => String::new(),
-            };
-            writeln!(
-                out,
-                "{:>8}  {}  {} {}{who}",
-                c.commit.seq,
-                c.commit.timestamp(),
-                c.op.sign(),
-                sparkles::annotations::nquads_line(&c.quad)
-            )?;
+    report::read_stdout(|out| {
+        let mut out = std::io::BufWriter::new(out);
+        for c in &r.changes {
+            if a.format != "text" {
+                let j = serde_json::json!({
+                    "version": report::VERSION, "type": "change",
+                    "commit": c.commit.seq,
+                    "timestamp": c.commit.timestamp(),
+                    "kind": c.commit.kind.name(),
+                    "author": c.commit.author.as_deref(),
+                    "message": c.commit.message.as_deref(),
+                    "op": match c.op { DiffOp::Add => "add", DiffOp::Remove => "remove" },
+                    "quad": sparkles::annotations::nquads_line(&c.quad),
+                });
+                writeln!(out, "{j}")?;
+            } else {
+                let who = match (&c.commit.author, &c.commit.message) {
+                    (Some(a), Some(m)) => format!("  # {a}: {m}"),
+                    (Some(a), None) => format!("  # {a}"),
+                    (None, Some(m)) => format!("  # {m}"),
+                    (None, None) => String::new(),
+                };
+                writeln!(
+                    out,
+                    "{:>8}  {}  {} {}{who}",
+                    c.commit.seq,
+                    c.commit.timestamp(),
+                    c.op.sign(),
+                    sparkles::annotations::nquads_line(&c.quad)
+                )?;
+            }
         }
-    }
-    Ok(())
+        if a.format == "jsonl" {
+            let partial = r.truncated || !r.unrecorded.is_empty();
+            report::line(
+                &mut out,
+                &serde_json::json!({
+                    "version":report::VERSION, "type":"summary", "head":r.head,
+                    "from":r.from, "to":r.to, "count":r.changes.len(),
+                    "truncated":r.truncated, "unrecorded":r.unrecorded,
+                    "outcome": if partial { "partial" } else { "complete" }
+                }),
+            )?;
+            if partial {
+                out.flush()?;
+                return Err(
+                    report::Partial("partial history, see the coverage summary".into()).into(),
+                );
+            }
+        }
+        out.flush()?;
+        Ok(())
+    })
 }

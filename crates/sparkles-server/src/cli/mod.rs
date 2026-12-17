@@ -2,6 +2,8 @@
 
 pub(crate) mod commands;
 pub(crate) mod common;
+mod discovery;
+mod report;
 pub(crate) mod target;
 
 #[cfg(feature = "auth")]
@@ -152,6 +154,12 @@ fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
         .iter()
         .any(|p| p.len() <= path.len() && p.iter().zip(&path).all(|(a, b)| a == b));
     let branch = path[0] != "log";
+    let names = path.iter().map(String::as_str).collect::<Vec<_>>();
+    let cmd = if let Some(rule) = discovery::prompt(&names) {
+        cmd.after_help(rule.help())
+    } else {
+        cmd
+    };
     cmd.mut_args(|a| {
         if !a.is_global_set() {
             return a;
@@ -168,6 +176,29 @@ fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
     .mut_subcommands(|c| scope_global_args(c, &path))
 }
 
+/// The installed CLI accepts the same SPARQL media types as query. The
+/// memory handler takes the four corresponding short names.
+#[cfg(feature = "memory")]
+fn memory_options(cmd: clap::Command) -> clap::Command {
+    use sparkles::sparql::results::SolutionsFormat;
+    fn format(name: &str) -> Result<String, String> {
+        Ok(match SolutionsFormat::from_name(name) {
+            Some(SolutionsFormat::Json) => "json",
+            Some(SolutionsFormat::Csv) => "csv",
+            Some(SolutionsFormat::Tsv) => "tsv",
+            Some(SolutionsFormat::Xml) => "xml",
+            _ => return Err("expected json, csv, tsv, xml or a SPARQL results media type".into()),
+        }
+        .into())
+    }
+    cmd.mut_subcommand("query", |query| {
+        query.mut_arg("results", |arg| {
+            arg.value_parser(format)
+                .help("Results of --sparql: json, csv, tsv, xml or the corresponding media type")
+        })
+    })
+}
+
 #[derive(Parser)]
 #[command(
     name = "sparkles",
@@ -179,6 +210,10 @@ pub(crate) struct Cli {
     // Inspect argument origins before clap consumes the subcommand.
     #[command(flatten)]
     _targets: target::CheckTargets,
+    /// Refuse commands that would prompt, open an editor or start interactive login.
+    /// See `config commands` for the installed commands and their requirements.
+    #[arg(long, global = true)]
+    non_interactive: bool,
     /// Defaults for the cache sizes (and, with `serve`, the query memory limits): `default`
     /// or `small` for constrained hosts. A flag given on the command line overrides it.
     /// The `default` caches shrink, down to the `small` sizes, when they would take more
@@ -347,6 +382,7 @@ pub(crate) enum Cmd {
     /// Agent memory (C18 §10.1): import the memory and instruction files of coding agents,
     /// keep them in sync, and print the brief, recall, queries and facts
     #[cfg(feature = "memory")]
+    #[command(defer(memory_options))]
     Memory(memory_cmd::MemoryArgs),
     /// GraphRAG community reports (C22 §2.2): build or refresh a dataset's reports, and
     /// print their status and titles

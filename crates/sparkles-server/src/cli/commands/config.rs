@@ -23,6 +23,11 @@ enum Source {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
+    /// List the installed commands, aliases, flags, noninteractive requirements and exit codes
+    Commands {
+        #[arg(long, default_value = "json", value_parser = ["json", "jsonl"])]
+        format: String,
+    },
     /// Convert another server's configuration into a `serve` script, settings files and
     /// an auth configuration, and report what was converted, approximated or
     /// unsupported (exit status 1 when something important could not be converted, 2
@@ -77,6 +82,7 @@ struct Input {
 /// `sparkles config …`
 pub fn run(args: ConfigArgs) -> Result<()> {
     let (source, input, out) = match args.cmd {
+        ConfigCmd::Commands { format } => return crate::cli::discovery::run(format == "jsonl"),
         ConfigCmd::Import {
             source,
             input,

@@ -64,6 +64,7 @@ mod cli_query_targets;
 #[cfg(feature = "reasoning")]
 mod cli_reason;
 mod cli_reliable;
+mod cli_reports;
 #[cfg(feature = "shacl")]
 mod cli_schema;
 mod cli_server_settings;

@@ -19,7 +19,7 @@ pub enum QueriesCmd {
         #[arg(long)]
         loc: PathBuf,
         /// text or json
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// Print a stored query's definition
@@ -31,7 +31,7 @@ pub enum QueriesCmd {
         #[arg(long)]
         version: Option<u64>,
         /// text or json
-        #[arg(long, default_value = "text")]
+        #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// List the kept versions of a stored query

@@ -19,7 +19,7 @@ pub struct QuotaArgs {
     #[arg(long)]
     pub default: bool,
     /// text or json
-    #[arg(long, default_value = "text")]
+    #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
     pub format: String,
     /// A server to ask instead of a local database (with --dataset); changing a quota
     /// there needs server-admin
@@ -34,10 +34,13 @@ pub struct QuotaArgs {
 }
 
 pub fn run(a: QuotaArgs, opts: StoreOptions) -> Result<()> {
-    let status = match &a.loc {
+    let mut status = match &a.loc {
         Some(loc) => local(loc, &a, opts)?,
         None => remote(&a)?,
     };
+    if let Some(object) = status.as_object_mut() {
+        object.insert("version".into(), crate::cli::report::VERSION.into());
+    }
     print(&status, &a.format)
 }
 
@@ -71,8 +74,7 @@ fn remote(a: &QuotaArgs) -> Result<J> {
 
 fn print(status: &J, format: &str) -> Result<()> {
     if format == "json" {
-        println!("{}", serde_json::to_string_pretty(status)?);
-        return Ok(());
+        return crate::cli::report::read_stdout(|out| crate::cli::report::line(out, status));
     }
     let h = |v: &J| match v.as_u64() {
         Some(b) => sparkles::error::human_bytes(b),

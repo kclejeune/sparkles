@@ -4,15 +4,18 @@ use super::branch;
 #[cfg(feature = "auth")]
 use super::views as views_cmd;
 use crate::cli::common::open_or_load;
+use crate::cli::report;
 use crate::cli::target::{self as cli_target, QueryLocal, Selectors, Target};
 #[cfg(feature = "auth")]
 use crate::remote;
 use crate::{http, outbound, rdfs, tools};
 use anyhow::{Context, Result, bail};
+use serde_json::json;
+use sparkles::sparql::QueryExecution;
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::sparql::{QueryKind, QueryOptions};
 use sparkles::store::{Store, StoreOptions};
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,20 +31,24 @@ pub struct QueryArgs {
     /// File containing the query
     #[arg(long, visible_alias = "file", conflicts_with = "text")]
     pub query: Option<PathBuf>,
-    /// Output format: text, json, xml, csv, tsv, sparkles (graphs: ttl, nt, nq, trig, jsonld,
-    /// rdfxml, trix, rt, rpb, rj)
-    #[arg(long, default_value = "text")]
-    pub results: String,
-    /// Engine execution mode (streaming text output uses TSV). Without it, a local
-    /// query runs in `auto` mode, except for `text` output, whose table needs every row
-    /// first, and a remote query runs in the server's default mode
+    /// Output format: text, json, jsonl, xml, csv, tsv, sparkles (graphs: ttl, nt, nq,
+    /// trig, jsonld, rdfxml, trix, rt, rpb, rj). Local output defaults to a bounded
+    /// preview on a terminal and full TSV or Turtle when redirected. An explicit
+    /// format always prints the full answer. JSON Lines requires a local or live query.
+    #[arg(long)]
+    pub results: Option<String>,
+    /// Engine execution mode. Streaming text output uses TSV. The full text table
+    /// needs eager execution. Remote queries use the server default when omitted.
     #[arg(long, value_parser = ["eager", "streaming", "auto"])]
     pub execution: Option<String>,
     /// Print the query plan instead of executing
     #[arg(long)]
     pub explain: bool,
+    /// Local explanation format. JSON includes the CLI version and the engine plan.
+    #[arg(long, requires = "explain", value_parser = ["text", "json"])]
+    pub plan_format: Option<String>,
     /// Follow the query on --server as a live query: print the result, then the rows
-    /// each commit adds (+) and removes (-), or JSON lines with --results json
+    /// each commit adds (+) and removes (-), or versioned JSON Lines with --results jsonl (legacy: json)
     #[arg(long, conflicts_with_all = ["explain", "at"])]
     pub live: bool,
     /// Print the executed plan and timing after the results
@@ -124,7 +131,8 @@ pub fn run(
         loc,
         data,
         query,
-        results: fmt,
+        results,
+        plan_format,
         execution,
         explain,
         live,
@@ -149,6 +157,8 @@ pub fn run(
         describe_max_depth,
         outbound,
     } = args;
+    let implicit = results.is_none();
+    let fmt = results.unwrap_or_else(|| "text".to_owned());
     let target = cli_target::exit_on_usage(
         Selectors {
             loc: loc.as_deref(),
@@ -171,6 +181,12 @@ pub fn run(
         #[cfg(feature = "auth")]
         Target::Remote(target) => {
             cli_target::exit_on_usage(remote_query_flags.validate(live))?;
+            if plan_format.is_some() {
+                bail!("--plan-format requires a local query");
+            }
+            if live && !matches!(fmt.as_str(), "jsonl" | "json" | "text") {
+                bail!("--live requires --results text, json or jsonl");
+            }
             if live {
                 return views_cmd::live(target, &read_query()?, &fmt);
             }
@@ -284,136 +300,262 @@ pub fn run(
         }
         None => store.snapshot(),
     };
-    use sparkles::sparql::{ExecutionMode, QueryExecution};
-    // the text table measures every row before it prints one, and `--explain`
-    // prints the eager explanation
+    use sparkles::sparql::ExecutionMode;
     let mode = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
         requested: execution
             .as_deref()
-            .map(|name| ExecutionMode::parse(name).unwrap_or(ExecutionMode::Eager)),
-        exact_total: fmt == "text",
+            .map(|name| ExecutionMode::parse(name).unwrap()),
+        exact_total: !implicit && fmt == "text",
         plan: explain,
         ..Default::default()
     })?;
-    // the result of a default automatic run that stayed eager, printed as an eager
-    // query's is
-    let mut collected = None;
-    if mode != ExecutionMode::Eager {
-        let mut cursor =
-            sparkles::sparql::query_execution(snap.clone(), &q, &qopts, &Default::default(), mode)?;
-        if explain {
-            println!("{}", cursor.plan_json()?);
-            return Ok(());
-        }
-        if execution.is_none()
-            && let QueryExecution::Eager(result) = cursor
-        {
-            collected = Some(result.into_result());
-        } else {
-            let out = std::io::stdout();
-            let mut out = out.lock();
-            // the eager path ends a solutions answer with a newline, so a streamed one
-            // does too, while a graph answer ends as its serializer leaves it
-            let solutions = match &cursor {
-                QueryExecution::Select(_) | QueryExecution::Ask(_) => true,
-                QueryExecution::Eager(result) => {
-                    matches!(result.result().kind, QueryKind::Select | QueryKind::Ask)
-                }
-                QueryExecution::Graph(_) => false,
-            };
-            match &mut cursor {
-                QueryExecution::Eager(result) => {
-                    let result = result.result();
-                    match result.kind {
-                        QueryKind::Select | QueryKind::Ask => {
-                            let format = SolutionsFormat::from_name(if fmt == "text" {
-                                "tsv"
-                            } else {
-                                &fmt
-                            })
-                            .context("unknown result format")?;
-                            results::write_solutions(result, format, &mut out, None)?;
-                        }
-                        _ => write_graph(result, &fmt, store, &mut out)?,
-                    }
-                }
-                QueryExecution::Select(c) => {
-                    let format =
-                        SolutionsFormat::from_name(if fmt == "text" { "tsv" } else { &fmt })
-                            .context("unknown result format")?;
-                    results::write_cursor_solutions(c, format, &mut out, None)?;
-                }
-                QueryExecution::Ask(result) => {
-                    let format =
-                        SolutionsFormat::from_name(if fmt == "text" { "tsv" } else { &fmt })
-                            .context("unknown result format")?;
-                    results::write_solutions(result.result(), format, &mut out, None)?;
-                }
-                QueryExecution::Graph(c)
-                    if fmt == "sparkles" || fmt == SolutionsFormat::Sparkles.media_type() =>
-                {
-                    results::write_cursor_graph_native_json(c, &mut out, None, None)?;
-                }
-                QueryExecution::Graph(c) => {
-                    let format = graph_syntax(&fmt);
-                    if let Some(format) = format {
-                        let prefixes = store.prefixes().into_iter().collect::<Vec<_>>();
-                        sparkles::sparql::cursor::graph::write_cursor_graph(
-                            c, format, &mut out, None, &prefixes,
-                        )?;
-                    } else {
-                        let format = http::jena_formats::JenaFormat::from_name(&fmt)
-                            .context("unknown RDF format")?;
-                        results::write_cursor_jena_graph(c, format, &mut out, None)?;
-                    }
-                }
+    if explain && mode == ExecutionMode::Eager {
+        let (sse, plan) = sparkles::sparql::explain(snap, &q, &qopts)?;
+        return report::read_stdout(|out| {
+            if plan_format.as_deref() == Some("json") || (plan_format.is_none() && fmt == "json") {
+                write!(
+                    out,
+                    r#"{{"version":{},"type":"plan","execution":"eager","plan":"#,
+                    report::VERSION
+                )?;
+                serde_json::to_writer(&mut *out, &plan)?;
+                writeln!(out, "}}")?;
+            } else {
+                writeln!(out, "{sse}\n")?;
+                print_plan(&plan, out)?;
             }
-            if solutions {
-                writeln!(out)?;
+            Ok(())
+        });
+    }
+    if plan_format.as_deref() == Some("text") {
+        bail!("a text plan requires eager execution");
+    }
+    let preview = implicit && !explain && io::stdout().is_terminal();
+    let mut options = sparkles::sparql::cursor::CursorOptions::default();
+    if preview {
+        options.batch_rows = PREVIEW_LINES + 1;
+    }
+    let mut cursor = sparkles::sparql::query_execution(snap, &q, &qopts, &options, mode)?;
+    if explain {
+        let plan = cursor.plan_json()?;
+        return report::read_stdout(|out| {
+            if plan_format.is_some() || fmt == "json" {
+                writeln!(
+                    out,
+                    r#"{{"version":{},"type":"plan","execution":"cursor","plan":{plan}}}"#,
+                    report::VERSION
+                )?;
+            } else {
+                writeln!(out, "{plan}")?;
             }
-            out.flush()?;
-            if time {
-                let stats = cursor.stats();
+            Ok(())
+        });
+    }
+    report::read_stdout(|out| {
+        // ASK is a single value. Keep the legacy yes/no rendering when no
+        // execution or format was requested, even when stdout is redirected.
+        let table = fmt == "text"
+            && (mode == ExecutionMode::Eager && !implicit
+                || implicit
+                    && cursor.kind() == QueryKind::Ask
+                    && (execution.is_none() || mode == ExecutionMode::Eager));
+        if preview {
+            let mut bounded = Preview::new(out);
+            let result = write_answer(&mut cursor, &fmt, table, store, &mut bounded);
+            if bounded.truncated {
+                cursor.close();
                 eprintln!(
-                    "\nparse {:.2} ms · plan {:.2} ms · exec {:.2} ms · total {:.2} ms",
-                    stats.timing.parse_ms,
-                    stats.timing.plan_ms,
-                    stats.timing.exec_ms,
-                    stats.timing.total_ms
+                    "Preview truncated. Redirect stdout or specify --results for the full answer."
                 );
+                return Ok(());
+            }
+            result?;
+            bounded.out.write_all(&bounded.line)?;
+        } else {
+            write_answer(&mut cursor, &fmt, table, store, out)?;
+        }
+        if time {
+            let t = cursor.stats().timing;
+            eprintln!(
+                "\nparse {:.2} ms · plan {:.2} ms · exec {:.2} ms · total {:.2} ms",
+                t.parse_ms, t.plan_ms, t.exec_ms, t.total_ms
+            );
+            if let QueryExecution::Eager(r) = &cursor {
+                print_plan_stderr(r.result().plan());
+            } else {
                 eprintln!("{}", cursor.plan_json()?);
             }
-            return Ok(());
         }
+        Ok(())
+    })
+}
+
+fn write_answer(
+    cursor: &mut QueryExecution,
+    fmt: &str,
+    table: bool,
+    store: &Store,
+    out: &mut impl Write,
+) -> Result<()> {
+    if fmt == "jsonl" {
+        return write_lines(cursor, out);
     }
-    if explain {
-        let (sse, plan) = sparkles::sparql::explain(snap, &q, &qopts)?;
-        println!("{sse}\n");
-        print_plan(&plan);
-        return Ok(());
-    }
-    let r = match collected {
-        Some(r) => r,
-        None => sparkles::sparql::query(snap, &q, &qopts)?,
+    let solutions = matches!(cursor.kind(), QueryKind::Select | QueryKind::Ask);
+    let format = || {
+        SolutionsFormat::from_name(if fmt == "text" { "tsv" } else { fmt })
+            .context("unknown result format")
     };
-    let out = std::io::stdout();
-    let mut out = out.lock();
-    match r.kind {
-        QueryKind::Select | QueryKind::Ask if fmt == "text" => print_table(&r, store, &mut out)?,
-        QueryKind::Select | QueryKind::Ask => {
-            let f = SolutionsFormat::from_name(&fmt).context("unknown result format")?;
-            results::write_solutions(&r, f, &mut out, None)?;
-            writeln!(out)?;
+    match cursor {
+        QueryExecution::Eager(r) | QueryExecution::Ask(r) => {
+            let r = r.result();
+            if solutions && table {
+                return print_table(r, store, out);
+            } else if solutions {
+                results::write_solutions(r, format()?, &mut *out, None)?;
+            } else {
+                write_graph(r, fmt, store, out)?;
+            }
         }
-        _ => write_graph(&r, &fmt, store, &mut out)?,
+        QueryExecution::Select(c) => {
+            results::write_cursor_solutions(c, format()?, &mut *out, None)?;
+        }
+        QueryExecution::Graph(c) => {
+            if SolutionsFormat::from_name(fmt) == Some(SolutionsFormat::Sparkles) {
+                results::write_cursor_graph_native_json(c, &mut *out, None, None)?;
+            } else if let Some(format) = graph_syntax(fmt) {
+                let prefixes = store.prefixes().into_iter().collect::<Vec<_>>();
+                sparkles::sparql::cursor::graph::write_cursor_graph(
+                    c, format, &mut *out, None, &prefixes,
+                )?;
+            } else {
+                let format =
+                    http::jena_formats::JenaFormat::from_name(fmt).context("unknown RDF format")?;
+                results::write_cursor_jena_graph(c, format, &mut *out, None)?;
+            }
+        }
     }
-    out.flush()?;
-    if time {
-        eprintln!(
-            "\nparse {:.2} ms · plan {:.2} ms · exec {:.2} ms · total {:.2} ms",
-            r.timing.parse_ms, r.timing.plan_ms, r.timing.exec_ms, r.timing.total_ms
-        );
-        print_plan_stderr(r.plan());
+    if solutions {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+// Only complete UTF-8 lines reach the terminal. Refuse the next byte as soon
+// as either budget runs out so the serializer stops pulling cursor batches.
+const PREVIEW_LINES: usize = 21;
+const PREVIEW_BYTES: usize = 16 * 1024;
+struct Preview<W> {
+    out: W,
+    line: Vec<u8>,
+    bytes: usize,
+    lines: usize,
+    truncated: bool,
+}
+
+impl<W: Write> Preview<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            line: vec![],
+            bytes: 0,
+            lines: 0,
+            truncated: false,
+        }
+    }
+}
+impl<W: Write> Write for Preview<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for part in buf.split_inclusive(|&b| b == b'\n') {
+            if self.lines == PREVIEW_LINES && part == b"\n" && self.line.is_empty() {
+                // The solutions writer appends one blank line after its final record.
+                continue;
+            }
+            if self.lines == PREVIEW_LINES || part.len() > PREVIEW_BYTES - self.bytes {
+                self.truncated = true;
+                return Err(io::Error::other("preview limit"));
+            }
+            self.bytes += part.len();
+            self.line.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.out.write_all(&self.line)?;
+                self.line.clear();
+                self.lines += 1;
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn write_lines(cursor: &mut QueryExecution, out: &mut impl Write) -> Result<()> {
+    let mut count = 0u64;
+    let mut emit = |kind: &str, value: serde_json::Value| -> Result<()> {
+        report::line(
+            out,
+            &json!({"version": report::VERSION, "type": kind, "value": value}),
+        )?;
+        count += 1;
+        Ok(())
+    };
+    let binding = |vars: &[String], row: &[Option<oxrdf::Term>]| {
+        serde_json::Value::Object(
+            vars.iter()
+                .zip(row)
+                .filter_map(|(v, t)| t.as_ref().map(|term| (v.clone(), results::term_json(term))))
+                .collect(),
+        )
+    };
+    match cursor {
+        QueryExecution::Select(c) => {
+            while let Some(batch) = c.next_batch()? {
+                for i in 0..batch.len() {
+                    emit(
+                        "binding",
+                        binding(batch.variables(), batch.row(i)?.values()),
+                    )?;
+                }
+            }
+        }
+        QueryExecution::Graph(c) => {
+            while let Some(batch) = c.next_batch()? {
+                for quad in batch.quads() {
+                    emit("quad", json!(sparkles::annotations::nquads_line(quad)))?;
+                }
+            }
+        }
+        QueryExecution::Eager(r) | QueryExecution::Ask(r) => {
+            let r = r.result();
+            match r.kind {
+                QueryKind::Ask => emit("boolean", json!(r.boolean))?,
+                QueryKind::Select => {
+                    for i in 0..r.len() {
+                        emit("binding", binding(r.variables(), r.row(i)?.values()))?;
+                    }
+                }
+                _ => {
+                    for t in r.triples() {
+                        emit("quad", json!(format!("{t} .")))?;
+                    }
+                    for q in r.quads() {
+                        emit("quad", json!(sparkles::annotations::nquads_line(q)))?;
+                    }
+                }
+            }
+        }
+    }
+    let partial = cursor.stats().describe_truncated;
+    report::line(
+        out,
+        &json!({
+            "version": report::VERSION, "type": "summary", "count": count,
+            "outcome": if partial { "partial" } else { "complete" }
+        }),
+    )?;
+    if partial {
+        out.flush()?;
+        return Err(report::Partial("partial DESCRIBE result, limit reached".into()).into());
     }
     Ok(())
 }
@@ -457,17 +599,23 @@ fn plan_walk(
     }
 }
 
-fn print_plan(p: &sparkles::sparql::PlanInfo) {
+fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Result<()> {
+    let mut result = Ok(());
     plan_walk(p, |p, depth| {
-        println!(
+        if result.is_err() {
+            return;
+        }
+        result = writeln!(
+            out,
             "{}{} {}  [est {} rows, cost {}]",
             "  ".repeat(depth),
             p.operator,
             p.description,
             p.estimated_rows,
             p.estimated_cost
-        )
+        );
     });
+    result
 }
 
 fn print_plan_stderr(p: &sparkles::sparql::PlanInfo) {
@@ -564,5 +712,33 @@ fn query_reasoning_options(
                 .apply(&mut qopts);
             Ok(qopts)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_stops_at_complete_lines_even_when_a_scalar_spans_writes() {
+        let mut preview = Preview::new(Vec::new());
+        preview.write_all(b"a\n\xc3").unwrap();
+        assert_eq!(preview.out, b"a\n");
+        preview.write_all(b"\xa9\n").unwrap();
+        let remaining = PREVIEW_BYTES - preview.bytes;
+        preview.write_all(&vec![b'x'; remaining]).unwrap();
+        assert!(preview.write_all(b"\n").is_err());
+        assert!(preview.truncated);
+        assert_eq!(preview.out, "a\né\n".as_bytes());
+    }
+
+    #[test]
+    fn preview_stops_pulling_at_the_first_line_beyond_the_limit() {
+        let mut preview = Preview::new(Vec::new());
+        preview.write_all(&b"x\n".repeat(PREVIEW_LINES)).unwrap();
+        assert!(!preview.truncated);
+        assert!(preview.write_all(b"x").is_err());
+        assert!(preview.truncated);
+        assert_eq!(preview.out.len(), PREVIEW_LINES * 2);
     }
 }

@@ -1,7 +1,9 @@
 //! `sparkles log`: read `dataset.json` and `commits.bin` without taking the database lock.
 
 use super::branch;
+use crate::cli::report;
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -19,8 +21,8 @@ pub struct LogArgs {
     /// one commit: N, commit:N or head
     #[arg(long, conflicts_with_all = ["before", "after"])]
     pub at: Option<String>,
-    /// text or json
-    #[arg(long, default_value = "text")]
+    /// JSON and JSON Lines include the next exclusive --before or --after boundary.
+    #[arg(long, default_value = "text", value_parser = report::with_lines)]
     pub format: String,
 }
 
@@ -62,7 +64,7 @@ fn print_log(
     // commits a point-in-time read can still see
     let readable = sparkles::history::reconstructable_offline(loc, id).unwrap_or_default();
     let readable_at = |s: u64| readable.iter().any(|&(a, b)| a <= s && s <= b);
-    let pick: Vec<_> = if let Some(at) = at {
+    let eligible = if let Some(at) = at {
         let seq = match at {
             "head" => head,
             s => s
@@ -71,73 +73,103 @@ fn print_log(
                 .parse()
                 .with_context(|| format!("invalid commit reference '{s}'"))?,
         };
-        all.iter().filter(|c| c.seq == seq).copied().collect()
+        let start = all.partition_point(|c| c.seq < seq);
+        &all[start..all.partition_point(|c| c.seq <= seq)]
     } else if let Some(a) = after {
-        all.iter()
-            .filter(|c| c.seq > a)
-            .take(limit)
-            .copied()
-            .collect()
+        &all[all.partition_point(|c| c.seq <= a)..]
     } else {
-        let b = before.unwrap_or(u64::MAX);
-        all.iter()
-            .rev()
-            .filter(|c| c.seq < b)
-            .take(limit)
-            .copied()
-            .collect()
+        &all[..all.partition_point(|c| before.is_none_or(|b| c.seq < b))]
     };
-    if format == "json" {
-        let doc = serde_json::json!({
-            "datasetId": id,
-            "head": head,
-            "firstRetained": first,
-            "complete": true,
-            "reconstructable": readable
-                .iter()
-                .map(|(a, b)| serde_json::json!({ "from": a, "to": b }))
-                .collect::<Vec<_>>(),
-            "commits": pick
-                .iter()
-                .map(|c| sparkles::commit::AnnotatedCommit {
-                    commit: c,
-                    annotation: notes.get(&c.seq),
-                })
-                .collect::<Vec<_>>(),
-        });
-        println!("{}", serde_json::to_string_pretty(&doc)?);
-        return Ok(());
-    }
-    println!("dataset {id}  head {head}  (* readable with --at)");
-    println!(
-        "{:>7}  {:<24}  {:<12} {:>10} {:>10} {:>12}  generation  message",
-        "seq", "timestamp", "kind", "+inserted", "-deleted", "quads"
-    );
-    for c in pick {
-        let approx = if c.exact { "" } else { "~" };
-        let message = notes
-            .get(&c.seq)
-            .and_then(|a| a.message.as_deref())
-            .map(|m| format!("  {m}"))
-            .unwrap_or_default();
-        // a write that bypassed the dataset's write-time validation
-        let message = if c.unvalidated {
-            format!("  [unvalidated]{message}")
+    let take = if at.is_some() { 1 } else { limit };
+    let page = || {
+        (0..take.min(eligible.len())).map(|i| {
+            if after.is_some() {
+                &eligible[i]
+            } else {
+                &eligible[eligible.len() - 1 - i]
+            }
+        })
+    };
+    let more = eligible.len() > take;
+    let next = if more && take > 0 {
+        Some(if after.is_some() {
+            serde_json::json!({"after": eligible[take - 1].seq})
         } else {
-            message
-        };
-        let line = format!(
-            "{:>6}{}  {:<24}  {:<12} {:>10} {:>10} {:>12}  {:<10}{message}",
-            c.seq,
-            if readable_at(c.seq) { "*" } else { " " },
-            c.timestamp(),
-            c.kind.name(),
-            format!("{}{approx}", c.inserted),
-            format!("{}{approx}", c.deleted),
-            c.quads,
-            c.generation_name()
-        );
-        println!("{}", line.trim_end());
-    }
-    Ok(())
+            serde_json::json!({"before": eligible[eligible.len() - take].seq})
+        })
+    } else {
+        None
+    };
+    report::read_stdout(|out| {
+        if format == "jsonl" {
+            for c in page() {
+                report::line(
+                    out,
+                    &serde_json::json!({"type": "commit", "version": report::VERSION,
+                        "commit": sparkles::commit::AnnotatedCommit {commit:c, annotation: notes.get(&c.seq)}
+                    }),
+                )?;
+            }
+            return report::line(
+                out,
+                &serde_json::json!({"type":"summary","version":report::VERSION,
+            "datasetId":id,"head":head,"firstRetained":first,"more":more,"next":next}),
+            );
+        }
+        if format == "json" {
+            let doc = serde_json::json!({
+                "version": report::VERSION, "more": more, "next": next,
+                "datasetId": id,
+                "head": head,
+                "firstRetained": first,
+                "complete": true,
+                "reconstructable": readable
+                    .iter()
+                    .map(|(a, b)| serde_json::json!({ "from": a, "to": b }))
+                    .collect::<Vec<_>>(),
+                "commits": page()
+                    .map(|c| sparkles::commit::AnnotatedCommit {
+                        commit: c,
+                        annotation: notes.get(&c.seq),
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            serde_json::to_writer_pretty(&mut *out, &doc)?;
+            writeln!(out)?;
+            return Ok(());
+        }
+        writeln!(out, "dataset {id}  head {head}  (* readable with --at)")?;
+        writeln!(
+            out,
+            "{:>7}  {:<24}  {:<12} {:>10} {:>10} {:>12}  generation  message",
+            "seq", "timestamp", "kind", "+inserted", "-deleted", "quads"
+        )?;
+        for c in page() {
+            let approx = if c.exact { "" } else { "~" };
+            let message = notes
+                .get(&c.seq)
+                .and_then(|a| a.message.as_deref())
+                .map(|m| format!("  {m}"))
+                .unwrap_or_default();
+            // a write that bypassed the dataset's write-time validation
+            let message = if c.unvalidated {
+                format!("  [unvalidated]{message}")
+            } else {
+                message
+            };
+            let line = format!(
+                "{:>6}{}  {:<24}  {:<12} {:>10} {:>10} {:>12}  {:<10}{message}",
+                c.seq,
+                if readable_at(c.seq) { "*" } else { " " },
+                c.timestamp(),
+                c.kind.name(),
+                format!("{}{approx}", c.inserted),
+                format!("{}{approx}", c.deleted),
+                c.quads,
+                c.generation_name()
+            );
+            writeln!(out, "{}", line.trim_end())?;
+        }
+        Ok(())
+    })
 }
