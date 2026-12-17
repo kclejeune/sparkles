@@ -31,6 +31,8 @@ mod lines;
 mod memory;
 pub mod quad_runs;
 mod runs;
+pub(crate) mod stats_collector;
+use stats_collector::StatsCollector;
 mod vocabmerge;
 
 pub use labels::LabelScope;
@@ -972,11 +974,24 @@ impl Builder {
         let mut stats = Stats::default();
         let mut rows = 0;
         let mut patterns = None;
+        let mut stats_credit = Vec::new();
         for (perm, col, n) in built {
-            if let Some(col) = col
-                && let Some(p) = col.finish(&mut stats)
-            {
-                patterns = Some(p);
+            if let Some(col) = col {
+                let (scratch, retained) = col.finalization_bytes();
+                let _scratch = self
+                    .collector_pool
+                    .reserve(scratch)
+                    .map_err(memory::refused)?;
+                stats_credit.push(
+                    self.collector_pool
+                        .reserve(retained)
+                        .map_err(memory::refused)?,
+                );
+                let (collector, credit) = col.finish(&mut stats);
+                stats_credit.push(credit);
+                if let Some(p) = collector {
+                    patterns = Some(p);
+                }
             }
             if perm == Perm::Spo {
                 rows = n;
@@ -1356,7 +1371,13 @@ impl Builder {
                 handles.push(s.spawn(move || -> Result<Built> {
                     let mut w = PermWriter::create(dir, perm)?;
                     let mut col = has_stats(perm).then(|| {
-                        let mut c = StatsCollector::new(perm, rdf_type, &self.collector_pool);
+                        let mut c = StatsCollector::new(
+                            perm,
+                            rdf_type,
+                            self.collector_pool
+                                .reserve(0)
+                                .expect("zero-byte reservation"),
+                        );
                         if perm == Perm::Spo && self.opts.patterns {
                             c.patterns = Some(crate::patterns::PatternCollector::new(
                                 self.tmp.path(),
@@ -1391,7 +1412,7 @@ impl Builder {
                         }
                     }
                     if let Some(c) = &mut col {
-                        c.charset_done()?;
+                        c.flush()?;
                     }
                     let rows = w.finish(dir, perm)?;
                     Ok((perm, col, rows))
@@ -1453,7 +1474,11 @@ impl Builder {
 }
 
 /// A permutation written: its statistics (if it gathers any) and its rows.
-type Built = (Perm, Option<StatsCollector>, u64);
+type Built = (
+    Perm,
+    Option<StatsCollector<sparkles_budget::MemoryLease>>,
+    u64,
+);
 
 fn panicked() -> Error {
     Error::Corrupt("a thread of the index build panicked".into())
@@ -1466,7 +1491,7 @@ fn reorder(from: Perm, to: Perm, k: &Key) -> Key {
 }
 
 /// Whether the statistics read anything from permutation `perm`.
-fn has_stats(perm: Perm) -> bool {
+pub(crate) fn has_stats(perm: Perm) -> bool {
     matches!(
         perm,
         Perm::Spo | Perm::Osp | Perm::Pso | Perm::Pos | Perm::Gspo
@@ -2106,239 +2131,6 @@ impl Drop for Encoder<'_> {
         {
             self.b.flush_error.lock().get_or_insert(error);
         }
-    }
-}
-
-/// Collects planner statistics while a permutation is streamed in sorted order.
-struct StatsCollector {
-    perm: Perm,
-    rdf_type: Option<u64>,
-    prev: Option<Key>,
-    distinct0: u64,
-    /// whether `out` is kept
-    runs: bool,
-    // per col0 run
-    run_count: u64,
-    run_distinct1: u64,
-    out: Vec<(u64, u64, u64)>, // (col0, count, distinct col1)
-    // rdf:type classes in POS: (class, distinct subjects)
-    classes: Vec<(u64, u64)>,
-    class_cur: Option<(u64, u64, u64)>, // (class, n, last subject)
-    // characteristic sets in SPO: the current subject's (predicate, triples), and per
-    // set of predicates (subjects, triples per predicate)
-    cs_cur: Vec<(u64, u64)>,
-    cs_classes: Vec<(u64, u64)>,
-    cs_preds: Vec<u64>,
-    charsets: FxHashMap<Box<[u64]>, (u64, Vec<u64>)>,
-    cs_others: u64,
-    /// the subjects whose sets are not counted one by one, with their items
-    cs_rest: correlations::RestTally,
-    /// the predicate patterns, collected from SPO when the build makes them
-    patterns: Option<crate::patterns::PatternCollector>,
-    credit: sparkles_budget::MemoryLease,
-    charset_bytes: usize,
-}
-
-impl StatsCollector {
-    fn new(perm: Perm, rdf_type: Option<u64>, pool: &sparkles_budget::ParentHandle) -> Self {
-        StatsCollector {
-            perm,
-            rdf_type,
-            prev: None,
-            distinct0: 0,
-            runs: matches!(perm, Perm::Pso | Perm::Pos | Perm::Gspo),
-            run_count: 0,
-            run_distinct1: 0,
-            out: Vec::new(),
-            classes: Vec::new(),
-            class_cur: None,
-            cs_cur: Vec::new(),
-            cs_classes: Vec::new(),
-            cs_preds: Vec::new(),
-            charsets: FxHashMap::default(),
-            cs_others: 0,
-            cs_rest: Default::default(),
-            patterns: None,
-            credit: pool.reserve(0).expect("zero-byte reservation"),
-            charset_bytes: 0,
-        }
-    }
-
-    // Allow for hash table growth, the final sorted vectors and the
-    // predicate lookup used to combine PSO and POS. Charge only on growth.
-    fn charge(&mut self) -> Result<()> {
-        let need = self.charset_bytes
-            + 128 * self.cs_rest.items.len()
-            + 128 * self.out.capacity()
-            + 32 * self.classes.capacity()
-            + 64 * (self.cs_cur.capacity() + self.cs_classes.capacity());
-        if need as u64 > self.credit.bytes() {
-            self.credit
-                .try_grow(need as u64 - self.credit.bytes())
-                .map_err(memory::refused)?;
-        }
-        Ok(())
-    }
-
-    /// Count the finished subject's characteristic set.
-    fn charset_done(&mut self) -> Result<()> {
-        if self.cs_cur.is_empty() {
-            return Ok(());
-        }
-        // class items sort after every predicate
-        self.cs_cur.append(&mut self.cs_classes);
-        self.cs_preds.clear();
-        self.cs_preds.extend(self.cs_cur.iter().map(|&(p, _)| p));
-        let room = self.charsets.len() < MAX_CHARSETS_SEEN;
-        match self.charsets.get_mut(&self.cs_preds[..]) {
-            Some((n, t)) => {
-                *n += 1;
-                for (x, &(_, c)) in t.iter_mut().zip(&self.cs_cur) {
-                    *x += c;
-                }
-            }
-            None if room => {
-                self.charset_bytes += 192 + self.cs_preds.len() * 16;
-                self.charge()?;
-                self.charsets.insert(
-                    self.cs_preds.clone().into_boxed_slice(),
-                    (1, self.cs_cur.iter().map(|&(_, c)| c).collect()),
-                );
-            }
-            None => {
-                self.cs_others += 1;
-                let counts: Vec<u64> = self.cs_cur.iter().map(|&(_, c)| c).collect();
-                self.cs_rest.add(1, &self.cs_preds, &counts, 1);
-                self.charge()?;
-            }
-        }
-        self.cs_cur.clear();
-        Ok(())
-    }
-
-    #[inline]
-    fn push(&mut self, k: &Key) -> Result<()> {
-        let new0 = self.prev.is_none_or(|p| p[0] != k[0]);
-        if new0 {
-            // only the predicate and graph statistics read the runs: SPO and OSP would
-            // keep one per subject or object
-            if let Some(p) = self.prev
-                && self.runs
-            {
-                self.out.push((p[0], self.run_count, self.run_distinct1));
-                self.charge()?;
-            }
-            self.distinct0 += 1;
-            self.run_count = 0;
-            self.run_distinct1 = 0;
-        }
-        if new0 || self.prev.is_some_and(|p| p[1] != k[1]) {
-            self.run_distinct1 += 1;
-        }
-        self.run_count += 1;
-        if self.perm == Perm::Spo {
-            // key = (subject, predicate, object, graph)
-            if let Some(p) = &mut self.patterns {
-                p.push(k);
-            }
-            if new0 {
-                self.charset_done()?;
-            }
-            match self.cs_cur.last_mut() {
-                Some((p, c)) if *p == k[1] => *c += 1,
-                _ => self.cs_cur.push((k[1], 1)),
-            }
-            if Some(k[1]) == self.rdf_type
-                && let Some(item) = class_item(k[2])
-            {
-                match self.cs_classes.last_mut() {
-                    Some((x, c)) if *x == item => *c += 1,
-                    _ => self.cs_classes.push((item, 1)),
-                }
-            }
-        }
-        if self.perm == Perm::Pos && Some(k[0]) == self.rdf_type {
-            // key = (type, class, subject, g)
-            match &mut self.class_cur {
-                Some((c, n, last)) if *c == k[1] => {
-                    if *last != k[2] {
-                        *n += 1;
-                        *last = k[2];
-                    }
-                }
-                cur => {
-                    if let Some((c, n, _)) = cur.take() {
-                        self.classes.push((c, n));
-                    }
-                    *cur = Some((k[1], 1, k[2]));
-                }
-            }
-        }
-        self.prev = Some(*k);
-        if self.run_count.is_multiple_of(65_536) {
-            self.charge()?;
-        }
-        Ok(())
-    }
-
-    /// Add what was collected to `stats`, and hand over the pattern collector.
-    fn finish(mut self, stats: &mut Stats) -> Option<crate::patterns::PatternCollector> {
-        if let Some(p) = self.prev
-            && self.runs
-        {
-            self.out.push((p[0], self.run_count, self.run_distinct1));
-        }
-        if let Some((c, n, _)) = self.class_cur.take() {
-            self.classes.push((c, n));
-        }
-        match self.perm {
-            Perm::Spo => {
-                stats.distinct_subjects = self.distinct0;
-                let mut rest = std::mem::take(&mut self.cs_rest);
-                let sets = correlations::keep_top(
-                    std::mem::take(&mut self.charsets),
-                    MAX_CHARSETS,
-                    &mut rest,
-                );
-                stats.charsets = sets;
-                stats.charset_others = rest.n as u64;
-                debug_assert!(rest.n as u64 >= self.cs_others);
-                stats.correlations =
-                    correlations::CorrelationSlot::Present(Box::new(correlations::Correlations {
-                        version: correlations::VERSION,
-                        subject_rest: rest.finish(),
-                        ..Default::default()
-                    }));
-            }
-            Perm::Osp => stats.distinct_objects = self.distinct0,
-            Perm::Pso => {
-                stats.distinct_predicates = self.distinct0;
-                stats.predicates = self
-                    .out
-                    .iter()
-                    .map(|&(p, count, ds)| PredicateStat {
-                        p,
-                        count,
-                        distinct_subjects: ds,
-                        distinct_objects: 0,
-                    })
-                    .collect();
-            }
-            Perm::Pos => {
-                // PSO ran before POS (Perm::ALL order), so predicates are populated.
-                let m: FxHashMap<u64, u64> = self.out.iter().map(|&(p, _, d)| (p, d)).collect();
-                for ps in &mut stats.predicates {
-                    ps.distinct_objects = m.get(&ps.p).copied().unwrap_or(0);
-                }
-                self.classes.sort_by_key(|&(_, n)| Reverse(n));
-                stats.classes = self.classes;
-            }
-            Perm::Gspo => {
-                stats.graphs = self.out.iter().map(|&(g, n, _)| (g, n)).collect();
-            }
-            _ => {}
-        }
-        self.patterns.take()
     }
 }
 

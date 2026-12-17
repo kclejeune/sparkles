@@ -2010,3 +2010,75 @@ fn replay_keeps_toggle_order_across_probe_batches_and_an_allocated_tail() {
     assert_eq!(dump(&reopened), expected);
     assert_eq!(dump_at(&reopened, base), original);
 }
+
+#[test]
+fn skewed_hub_and_type_edges_match_a_fresh_build() {
+    use crate::builder::correlations::{RestTally, node_sets_seen};
+    let dir = tempfile::tempdir().unwrap();
+    let mut data = String::new();
+    // Both sides of the hub cross a block boundary. Each type edge adds
+    // a predicate, a class and an incoming item to the node statistics.
+    for i in 0..33_000 {
+        let class = if i % 100 == 0 { 1 + i / 100 } else { 0 };
+        data.push_str(&format!(
+            "<urn:s{i}> <urn:to> <urn:hub> ; a <urn:C{class}> .\n<urn:hub> <urn:to> <urn:s{i}> .\n"
+        ));
+    }
+    let store = Store::open(&dir.path().join("partial"), Default::default()).unwrap();
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    upd(&store, "DELETE DATA { <urn:hub> <urn:to> <urn:s5> . <urn:s6> <urn:to> <urn:hub> . <urn:s7> a <urn:C0> } ;
+        INSERT DATA { <urn:hub> <urn:to> <urn:hub> ; a <urn:C0>, <urn:C1> . <urn:s7> a <urn:C1> .
+        GRAPH <urn:hub> { <urn:hub> a <urn:C1> } }");
+    let mut bytes = Vec::new();
+    store.dump_nquads(&mut bytes).unwrap();
+    let fresh = Store::open(&dir.path().join("fresh"), Default::default()).unwrap();
+    fresh
+        .load(&[Source::from_bytes(bytes, RdfFormat::NQuads, None)])
+        .unwrap();
+    let report = store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Always),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.mode, "partial");
+    assert_eq!(stats_terms(&store), stats_terms(&fresh));
+
+    let snap = fresh.snapshot();
+    let g = &snap.generation;
+    let rdf_type = Id::vocab(
+        g.vocab
+            .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .unwrap(),
+    )
+    .0;
+    let full = g.stats.correlations.get().unwrap();
+    assert_eq!(full.node_rest.n, 0);
+    let mut expected = RestTally::default();
+    for set in &full.node_sets {
+        expected.add(set.subjects, &set.preds, &set.triples, 1);
+    }
+    let expected = expected.finish();
+    assert_eq!(
+        expected.items.iter().map(|item| item.2).sum::<u64>(),
+        2 * g.stats.quads + 33_003
+    );
+    for seen in [1, 4, 32] {
+        let (kept, rest) =
+            node_sets_seen(g.dir.as_ref().unwrap(), Some(rdf_type), 3, seen, &|| Ok(())).unwrap();
+        assert_eq!(kept.len(), seen);
+        assert_eq!(kept[0], full.node_sets[0]);
+        let mut counted = RestTally::of(&rest);
+        for set in kept {
+            assert!(full.node_sets.contains(&set));
+            counted.add(set.subjects, &set.preds, &set.triples, 1);
+        }
+        assert_eq!(counted.finish(), expected);
+    }
+}

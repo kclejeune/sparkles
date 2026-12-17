@@ -15,8 +15,9 @@
 //! The C13 spec (Phase 2) has the design and the cost model.
 
 use super::*;
-use crate::builder::correlations::{self, Rest, RestTally};
-use crate::builder::{CharSet, MAX_CHARSETS, PredicateStat, class_item};
+use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
+use crate::builder::stats_collector::{StatsCredit, incremental_pool};
+use crate::builder::{CharSet, MAX_CHARSETS, PredicateStat};
 use crate::index::{BLOCK_ROWS, BlockMeta, PermWriter};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -492,16 +493,36 @@ pub(crate) fn write(
 }
 
 /// Inserted and deleted delta keys per distinct prefix of `len` columns.
-fn groups(ins: &KeySet, del: &KeySet, len: usize) -> BTreeMap<Key, (u64, u64)> {
-    let mut m: BTreeMap<Key, (u64, u64)> = BTreeMap::new();
-    let prefix = |k: &Key| pad(&k[..len], 0);
-    for k in ins.iter() {
-        m.entry(prefix(k)).or_default().0 += 1;
-    }
-    for k in del.iter() {
-        m.entry(prefix(k)).or_default().1 += 1;
-    }
-    m
+fn groups<'a>(
+    ins: &'a KeySet,
+    del: &'a KeySet,
+    len: usize,
+) -> impl Iterator<Item = (Key, (u64, u64))> + 'a {
+    prefix_groups(ins.iter(), del.iter(), len)
+}
+
+// Both delta trees are sorted. Keep only the current prefix and its counts,
+// even when every edge of a high-degree node changed.
+fn prefix_groups<'a>(
+    ins: impl Iterator<Item = &'a Key>,
+    del: impl Iterator<Item = &'a Key>,
+    len: usize,
+) -> impl Iterator<Item = (Key, (u64, u64))> {
+    let mut ins = ins.peekable();
+    let mut del = del.peekable();
+    std::iter::from_fn(move || {
+        let first = ins.peek().into_iter().chain(del.peek()).min()?;
+        let key = pad(&first[..len], 0);
+        let same = |k: &&Key| k[..len] == key[..len];
+        let (mut added, mut removed) = (0, 0);
+        while ins.next_if(same).is_some() {
+            added += 1;
+        }
+        while del.next_if(same).is_some() {
+            removed += 1;
+        }
+        Some((key, (added, removed)))
+    })
 }
 
 /// The statistics of `snap`'s base merged with its delta, as a full build would count
@@ -520,28 +541,33 @@ pub(crate) fn update_stats(snap: &Snapshot) -> Result<Stats> {
     st.quads = old.quads + d.inserts() as u64 - d.deletes() as u64;
     // how many distinct prefixes appear and disappear: each changed one's old count
     // and its new
-    let distinct = |p: Perm, len: usize, keep: &dyn Fn(&Key) -> bool| -> Result<Vec<(Key, i64)>> {
-        let (i, x) = set(p);
-        let mut out = Vec::new();
-        for (k, (n_ins, n_del)) in groups(i, x, len) {
-            if !keep(&k) {
-                continue;
+    let distinct =
+        |p: Perm, len: usize, only: Option<u64>, visit: &mut dyn FnMut(Key, i64)| -> Result<i64> {
+            let (i, x) = set(p);
+            let mut change = 0;
+            for (k, (n_ins, n_del)) in groups(i, x, len) {
+                if only.is_some_and(|id| k[0] != id) {
+                    continue;
+                }
+                let before = g.perm(p).count(&cache, &k[..len])?;
+                let after = (before + n_ins).saturating_sub(n_del);
+                let by = i64::from(after > 0) - i64::from(before > 0);
+                if by != 0 {
+                    change += by;
+                    visit(k, by);
+                }
             }
-            let before = g.perm(p).count(&cache, &k[..len])?;
-            let after = (before + n_ins).saturating_sub(n_del);
-            match (before > 0, after > 0) {
-                (false, true) => out.push((k, 1)),
-                (true, false) => out.push((k, -1)),
-                _ => {}
-            }
-        }
-        Ok(out)
-    };
-    let all = |_: &Key| true;
-    let sum = |v: &[(Key, i64)]| v.iter().map(|(_, n)| n).sum::<i64>();
-    let add = |n: u64, by: i64| (n as i64 + by).max(0) as u64;
-    st.distinct_subjects = add(old.distinct_subjects, sum(&distinct(Perm::Spo, 1, &all)?));
-    st.distinct_objects = add(old.distinct_objects, sum(&distinct(Perm::Osp, 1, &all)?));
+            Ok(change)
+        };
+    let add = |n: u64, by: i64| n.saturating_add_signed(by);
+    st.distinct_subjects = add(
+        old.distinct_subjects,
+        distinct(Perm::Spo, 1, None, &mut |_, _| {})?,
+    );
+    st.distinct_objects = add(
+        old.distinct_objects,
+        distinct(Perm::Osp, 1, None, &mut |_, _| {})?,
+    );
     // predicates: quads, distinct subjects and objects
     let mut preds: BTreeMap<u64, PredicateStat> =
         old.predicates.iter().map(|p| (p.p, p.clone())).collect();
@@ -557,16 +583,16 @@ pub(crate) fn update_stats(snap: &Snapshot) -> Result<Stats> {
             e.count = (e.count + n_ins).saturating_sub(n_del);
         }
     }
-    for (k, by) in distinct(Perm::Pso, 2, &all)? {
+    distinct(Perm::Pso, 2, None, &mut |k, by| {
         if let Some(e) = preds.get_mut(&k[0]) {
             e.distinct_subjects = add(e.distinct_subjects, by);
         }
-    }
-    for (k, by) in distinct(Perm::Pos, 2, &all)? {
+    })?;
+    distinct(Perm::Pos, 2, None, &mut |k, by| {
         if let Some(e) = preds.get_mut(&k[0]) {
             e.distinct_objects = add(e.distinct_objects, by);
         }
-    }
+    })?;
     st.predicates = preds.into_values().filter(|p| p.count > 0).collect();
     st.distinct_predicates = st.predicates.len() as u64;
     // graphs
@@ -587,52 +613,16 @@ pub(crate) fn update_stats(snap: &Snapshot) -> Result<Stats> {
         .map(|i| Id::vocab(i).0);
     if let Some(t) = rdf_type {
         let mut classes: BTreeMap<u64, u64> = old.classes.iter().copied().collect();
-        for (k, by) in distinct(Perm::Pos, 3, &|k: &Key| k[0] == t)? {
+        distinct(Perm::Pos, 3, Some(t), &mut |k, by| {
             let e = classes.entry(k[1]).or_default();
             *e = add(*e, by);
-        }
+        })?;
         let mut v: Vec<(u64, u64)> = classes.into_iter().filter(|(_, n)| *n > 0).collect();
         v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         st.classes = v;
     }
     update_charsets(snap, &cache, rdf_type, &mut st)?;
     Ok(st)
-}
-
-/// The characteristic set of one subject's quads in SPO order, as the builder counts it.
-fn charset_of(rows: &[Key], rdf_type: Option<u64>) -> (Vec<u64>, Vec<u64>) {
-    let mut cur: Vec<(u64, u64)> = Vec::new();
-    let mut classes: Vec<(u64, u64)> = Vec::new();
-    for k in rows {
-        match cur.last_mut() {
-            Some((p, c)) if *p == k[1] => *c += 1,
-            _ => cur.push((k[1], 1)),
-        }
-        if Some(k[1]) == rdf_type
-            && let Some(item) = class_item(k[2])
-        {
-            match classes.last_mut() {
-                Some((x, c)) if *x == item => *c += 1,
-                _ => classes.push((item, 1)),
-            }
-        }
-    }
-    cur.append(&mut classes);
-    cur.into_iter().unzip()
-}
-
-fn update_charsets(
-    snap: &Snapshot,
-    cache: &BlockCache,
-    rdf_type: Option<u64>,
-    st: &mut Stats,
-) -> Result<()> {
-    let d = &snap.delta;
-    let (ins, del) = (&d.ins[Perm::Spo.index()], &d.del[Perm::Spo.index()]);
-    if !(ins.is_empty() && del.is_empty()) {
-        update_subject_sets(snap, cache, rdf_type, st)?;
-    }
-    update_node_sets(snap, cache, rdf_type, st)
 }
 
 /// How a partial compaction places a holder whose set is not kept. While the remainder
@@ -646,20 +636,55 @@ struct Placing {
     frozen: bool,
     /// subjects outside the kept sets, for statistics without a remainder
     others: u64,
+    credit: sparkles_budget::MemoryLease,
+    items: usize,
+    peak_sets: usize,
 }
 
 impl Placing {
-    fn new(sets: Vec<CharSet>, rest: Option<&Rest>, others: u64) -> Placing {
-        let rest = rest.map(RestTally::of);
-        Placing {
-            frozen: rest.as_ref().is_some_and(|r| r.n > 0),
-            sets: sets
-                .into_iter()
-                .map(|c| (c.preds.into_boxed_slice(), (c.subjects, c.triples)))
-                .collect(),
-            rest,
+    fn new(
+        sets: Vec<CharSet>,
+        rest: Option<&Rest>,
+        others: u64,
+        pool: &sparkles_budget::ParentHandle,
+    ) -> Result<Placing> {
+        let items = sets.iter().map(|c| c.preds.len()).sum();
+        let mut place = Placing {
+            frozen: rest.is_some_and(|r| r.n > 0),
+            sets: Default::default(),
+            rest: None,
             others,
+            credit: pool.reserve(0).expect("zero-byte reservation"),
+            items,
+            peak_sets: sets.len(),
+        };
+        place.admit(rest.map_or(0, |r| r.items.len()))?;
+        place.sets = sets
+            .into_iter()
+            .map(|c| (c.preds.into_boxed_slice(), (c.subjects, c.triples)))
+            .collect();
+        place.rest = rest.map(RestTally::of);
+        Ok(place)
+    }
+
+    // Include growth overlap in both maps, the final vectors and the two
+    // arrays per signature. A removed set frees its payload but the table
+    // retains its buckets, even when the last holder disappears.
+    fn admit(&mut self, extra_rest: usize) -> Result<()> {
+        let rest = self
+            .rest
+            .as_ref()
+            .map_or(0, |r| r.items.len())
+            .saturating_add(extra_rest);
+        let need = self
+            .peak_sets
+            .saturating_mul(256)
+            .saturating_add(self.items.saturating_mul(16))
+            .saturating_add(rest.saturating_mul(128)) as u64;
+        if need > self.credit.bytes() {
+            self.credit.try_admit(need - self.credit.bytes())?;
         }
+        Ok(())
     }
 
     fn remove(&mut self, items: &[u64], counts: &[u64]) {
@@ -674,6 +699,7 @@ impl Placing {
                 }
                 if *n == 0 {
                     self.sets.remove(items);
+                    self.items -= items.len();
                 }
             }
             None => match &mut self.rest {
@@ -683,9 +709,9 @@ impl Placing {
         }
     }
 
-    fn add(&mut self, items: &[u64], counts: &[u64]) {
+    fn add(&mut self, items: &[u64], counts: &[u64]) -> Result<()> {
         if items.is_empty() {
-            return;
+            return Ok(());
         }
         match self.sets.get_mut(items) {
             Some((n, t)) => {
@@ -695,21 +721,31 @@ impl Placing {
                 }
             }
             None if self.frozen => {
+                self.admit(items.len())?;
                 if let Some(r) = &mut self.rest {
                     r.add(1, items, counts, 1);
                 }
             }
             None => {
+                self.items += items.len();
+                self.peak_sets = self.peak_sets.max(self.sets.len() + 1);
+                self.admit(0)?;
                 self.sets
                     .insert(items.to_vec().into_boxed_slice(), (1, counts.to_vec()));
             }
         }
+        Ok(())
     }
 
     /// The kept sets, the remainder (when there is one) and the holders outside the kept
     /// sets.
-    fn finish(self, cap: usize) -> (Vec<CharSet>, Option<Rest>, u64) {
-        match self.rest {
+    fn finish(mut self, cap: usize) -> Result<(Vec<CharSet>, Option<Rest>, u64)> {
+        if self.rest.is_some() && self.sets.len() > cap {
+            let evicted = self.sets.len() - cap;
+            let widest = self.sets.keys().map(|set| set.len()).max().unwrap_or(0);
+            self.admit(self.items.min(evicted.saturating_mul(widest)))?;
+        }
+        Ok(match self.rest {
             Some(mut r) => {
                 let kept = correlations::keep_top(self.sets, cap, &mut r);
                 let r = r.finish();
@@ -735,101 +771,45 @@ impl Placing {
                 v.truncate(cap);
                 (v, None, others)
             }
-        }
+        })
     }
 }
 
-/// The rows of `perm`'s base with prefix `[x]`, and the same rows with the delta merged.
-fn rows_before_after(
-    snap: &Snapshot,
-    cache: &BlockCache,
-    perm: Perm,
-    x: u64,
-    rows: &mut Vec<Key>,
-    merged: &mut Vec<Key>,
-) -> Result<()> {
-    let d = &snap.delta;
-    let (ins, del) = (&d.ins[perm.index()], &d.del[perm.index()]);
-    rows.clear();
-    snap.generation
-        .perm(perm)
-        .for_each_range(cache, &[x], |b, lo, hi| {
-            rows.extend((lo..hi).map(|i| b.key(i)));
-            Ok(())
-        })?;
-    merged.clear();
-    let mut add = Delta::range(ins, &[x]).peekable();
-    let mut gone = Delta::range(del, &[x]).peekable();
-    for k in rows.iter() {
-        while let Some(n) = add.next_if(|n| *n < k) {
-            merged.push(*n);
-        }
-        if gone.next_if(|g| *g == k).is_none() {
-            merged.push(*k);
-        }
-    }
-    merged.extend(add.copied());
-    Ok(())
-}
-
-fn update_subject_sets(
-    snap: &Snapshot,
-    cache: &BlockCache,
-    rdf_type: Option<u64>,
-    st: &mut Stats,
-) -> Result<()> {
-    let d = &snap.delta;
-    let (ins, del) = (&d.ins[Perm::Spo.index()], &d.del[Perm::Spo.index()]);
-    let mut place = Placing::new(
-        std::mem::take(&mut st.charsets),
-        st.correlations.get().map(|c| &c.subject_rest),
-        st.charset_others,
-    );
-    let mut rows: Vec<Key> = Vec::new();
-    let mut merged: Vec<Key> = Vec::new();
-    for s in groups(ins, del, 1).into_keys() {
-        rows_before_after(snap, cache, Perm::Spo, s[0], &mut rows, &mut merged)?;
-        let (preds, counts) = charset_of(&rows, rdf_type);
-        place.remove(&preds, &counts);
-        let (preds, counts) = charset_of(&merged, rdf_type);
-        place.add(&preds, &counts);
-    }
-    let (kept, rest, others) = place.finish(MAX_CHARSETS);
-    st.charsets = kept;
-    st.charset_others = others;
-    if let (Some(c), Some(r)) = (st.correlations.get_mut(), rest) {
-        c.subject_rest = r;
+/// Two live tallies and one scratch signature. The charge per distinct item
+/// covers vector doubling, overlap during growth and the separate class list.
+/// Repeated edges of a hub require no additional space.
+const HUB_BYTES: usize = 64 << 20;
+fn admit_width(width: usize) -> Result<()> {
+    let requested = width.saturating_mul(256);
+    if requested > HUB_BYTES {
+        return Err(Error::BudgetExceeded(crate::Budget {
+            kind: crate::BudgetKind::Memory,
+            limit: HUB_BYTES as u64,
+            requested: requested as u64,
+        }));
     }
     Ok(())
 }
 
-/// The node set of `x` from its SPO rows `out` and the predicates of its OPS rows with
-/// their counts `inn`.
-fn node_set_of(out: &[Key], inn: &[(u64, u64)], rdf_type: Option<u64>) -> (Vec<u64>, Vec<u64>) {
-    let (mut items, mut counts) = (Vec::new(), Vec::new());
-    correlations::node_set(
-        out.iter().map(|k| (k[1], k[2])),
-        inn.iter().copied(),
-        rdf_type,
-        &mut items,
-        &mut counts,
-    );
-    (items, counts)
-}
-
-/// The predicates of the quads with object `x`, with the count of each, before and after
-/// the delta. Each predicate costs a seek and a count, so an object that many quads point
-/// at, such as a class, is not read row by row.
-fn in_counts(
+/// Seek to the next incoming predicate and count its whole prefix, even
+/// when millions of subjects point to the same object. Merge the delta
+/// counts as we go so neither a row list nor a predicate map is needed.
+fn incoming(
     snap: &Snapshot,
     cache: &BlockCache,
     x: u64,
-    before: &mut Vec<(u64, u64)>,
-    after: &mut Vec<(u64, u64)>,
+    old: &mut NodeTally,
+    new: &mut NodeTally,
 ) -> Result<()> {
     let ops = snap.generation.perm(Perm::Ops);
-    before.clear();
-    let mut p = 0u64;
+    let d = &snap.delta;
+    let mut delta = prefix_groups(
+        Delta::range(&d.ins[Perm::Ops.index()], &[x]),
+        Delta::range(&d.del[Perm::Ops.index()], &[x]),
+        2,
+    )
+    .peekable();
+    let mut p = 0;
     loop {
         let mut next = None;
         ops.for_each_key_range_until(
@@ -841,73 +821,121 @@ fn in_counts(
                 Ok(false)
             },
         )?;
-        let Some(q) = next else { break };
-        before.push((q, ops.count(cache, &[x, q])?));
-        match q.checked_add(1) {
-            Some(n) => p = n,
-            None => break,
+        while let Some((k, (added, removed))) =
+            delta.next_if(|(k, _)| next.is_none_or(|q| k[1] < q))
+        {
+            if added > removed {
+                new.inn(k[1], added - removed, admit_width)?;
+            }
         }
+        let Some(q) = next else { break };
+        let before = ops.count(cache, &[x, q])?;
+        let (ins, del) = delta.next_if(|(k, _)| k[1] == q).map_or((0, 0), |(_, n)| n);
+        let after = (before + ins).saturating_sub(del);
+        old.inn(q, before, admit_width)?;
+        if after != 0 {
+            new.inn(q, after, admit_width)?;
+        }
+        let Some(n) = q.checked_add(1) else { break };
+        p = n;
     }
-    let d = &snap.delta;
-    let (ins, del) = (&d.ins[Perm::Ops.index()], &d.del[Perm::Ops.index()]);
-    let mut m: BTreeMap<u64, i64> = before.iter().map(|&(p, n)| (p, n as i64)).collect();
-    for k in Delta::range(ins, &[x]) {
-        *m.entry(k[1]).or_default() += 1;
-    }
-    for k in Delta::range(del, &[x]) {
-        *m.entry(k[1]).or_default() -= 1;
-    }
-    after.clear();
-    after.extend(
-        m.into_iter()
-            .filter(|&(_, n)| n > 0)
-            .map(|(p, n)| (p, n as u64)),
-    );
     Ok(())
 }
 
-/// Update the node sets for the nodes whose quads the delta changes: the subjects of its
-/// SPO keys and the objects of its OPS keys, each read in both directions before and
-/// after the delta.
-fn update_node_sets(
+fn update_charsets(
     snap: &Snapshot,
     cache: &BlockCache,
     rdf_type: Option<u64>,
     st: &mut Stats,
 ) -> Result<()> {
-    let Some(c) = st.correlations.get_mut() else {
-        return Ok(());
-    };
     let d = &snap.delta;
-    let mut nodes: Vec<u64> = Vec::new();
-    for p in [Perm::Spo, Perm::Ops] {
-        let (ins, del) = (&d.ins[p.index()], &d.del[p.index()]);
-        nodes.extend(groups(ins, del, 1).into_keys().map(|k| k[0]));
-    }
-    if nodes.is_empty() {
+    if d.is_empty() {
         return Ok(());
     }
-    nodes.sort_unstable();
-    nodes.dedup();
-    let mut place = Placing::new(
-        std::mem::take(&mut c.node_sets),
-        Some(&c.node_rest),
-        c.node_rest.n,
-    );
-    let (mut out, mut out_new, mut inn, mut inn_new) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for x in nodes {
-        rows_before_after(snap, cache, Perm::Spo, x, &mut out, &mut out_new)?;
-        in_counts(snap, cache, x, &mut inn, &mut inn_new)?;
-        let (items, counts) = node_set_of(&out, &inn, rdf_type);
-        place.remove(&items, &counts);
-        let (items, counts) = node_set_of(&out_new, &inn_new, rdf_type);
-        place.add(&items, &counts);
+    let touched = |p: Perm| groups(&d.ins[p.index()], &d.del[p.index()], 1).map(|(k, _)| k[0]);
+    let mut subjects = touched(Perm::Spo).peekable();
+    let mut objects = touched(Perm::Ops).peekable();
+    let pool = incremental_pool()?;
+    let mut subject_sets = Placing::new(
+        std::mem::take(&mut st.charsets),
+        st.correlations.get().map(|c| &c.subject_rest),
+        st.charset_others,
+        &pool,
+    )?;
+    let mut node_sets = st
+        .correlations
+        .get_mut()
+        .map(|c| {
+            Placing::new(
+                std::mem::take(&mut c.node_sets),
+                Some(&c.node_rest),
+                c.node_rest.n,
+                &pool,
+            )
+        })
+        .transpose()?;
+    let (mut old, mut new) = (NodeTally::default(), NodeTally::default());
+    let (mut items, mut counts) = (Vec::new(), Vec::new());
+    // Merge the two ordered lists of touched ids. A node appearing in both
+    // directions, including a self-loop, has its outgoing rows scanned once.
+    loop {
+        let subject = subjects.peek().copied();
+        let object = node_sets.as_ref().and_then(|_| objects.peek().copied());
+        let Some(x) = subject.into_iter().chain(object).min() else {
+            break;
+        };
+        if subject == Some(x) {
+            subjects.next();
+        }
+        if object == Some(x) {
+            objects.next();
+        }
+        old.clear();
+        new.clear();
+        let mut add = Delta::range(&d.ins[Perm::Spo.index()], &[x]).peekable();
+        let mut gone = Delta::range(&d.del[Perm::Spo.index()], &[x]).peekable();
+        snap.generation
+            .perm(Perm::Spo)
+            .for_each_range(cache, &[x], |b, lo, hi| {
+                for i in lo..hi {
+                    let k = b.key(i);
+                    old.out(k[1], k[2], rdf_type, admit_width)?;
+                    while let Some(n) = add.next_if(|n| **n < k) {
+                        new.out(n[1], n[2], rdf_type, admit_width)?;
+                    }
+                    if gone.next_if(|g| **g == k).is_none() {
+                        new.out(k[1], k[2], rdf_type, admit_width)?;
+                    }
+                }
+                Ok(())
+            })?;
+        for k in add {
+            new.out(k[1], k[2], rdf_type, admit_width)?;
+        }
+        let mut replace = |place: &mut Placing, before: &NodeTally, after: &NodeTally| {
+            before.signature(&mut items, &mut counts);
+            place.remove(&items, &counts);
+            after.signature(&mut items, &mut counts);
+            place.add(&items, &counts)
+        };
+        if subject == Some(x) {
+            replace(&mut subject_sets, &old, &new)?;
+        }
+        if let Some(place) = &mut node_sets {
+            incoming(snap, cache, x, &mut old, &mut new)?;
+            replace(place, &old, &new)?;
+        }
     }
-    let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS);
-    c.node_sets = kept;
-    if let Some(r) = rest {
-        c.node_rest = r;
+    let (kept, rest, others) = subject_sets.finish(MAX_CHARSETS)?;
+    st.charsets = kept;
+    st.charset_others = others;
+    if let (Some(c), Some(r), Some(place)) = (st.correlations.get_mut(), rest, node_sets) {
+        c.subject_rest = r;
+        let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS)?;
+        c.node_sets = kept;
+        if let Some(r) = rest {
+            c.node_rest = r;
+        }
     }
     Ok(())
 }
@@ -926,6 +954,50 @@ mod tests {
             delta_quads: delta,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn incremental_maps_share_one_grant_and_release_it_after_refusal() {
+        let pool = incremental_pool().unwrap();
+        let mut a = Placing::new(Vec::new(), None, 0, &pool).unwrap();
+        let mut b = Placing::new(Vec::new(), None, 0, &pool).unwrap();
+        let Err(Error::BudgetExceeded(budget)) = a.credit.try_admit(u64::MAX) else {
+            panic!("expected a finite shared grant")
+        };
+        a.credit.try_admit(budget.limit).unwrap();
+        assert!(matches!(b.add(&[1], &[1]), Err(Error::BudgetExceeded(_))));
+        assert!(b.sets.is_empty());
+        drop((a, b));
+        assert!(pool.reserve(budget.limit).is_ok());
+    }
+
+    #[test]
+    fn degree_scratch_is_bounded_by_items_including_type_classes() {
+        let mut tally = NodeTally::default();
+        let p = Id::vocab(1).0;
+        let mut widths = Vec::new();
+        for i in 0..1_000_000 {
+            tally
+                .out(p, i, None, |width| {
+                    widths.push(width);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(widths, [1]);
+        let t = Id::vocab(2).0;
+        let mut admit = |width| {
+            widths.push(width);
+            admit_width(width)
+        };
+        tally.out(t, Id::vocab(3).0, Some(t), &mut admit).unwrap();
+        tally.inn(t, 1_000_000, &mut admit).unwrap();
+        assert_eq!(widths, [1, 2, 3, 4]);
+        assert!(admit_width(HUB_BYTES / 256).is_ok());
+        assert!(matches!(
+            admit_width(HUB_BYTES / 256 + 1),
+            Err(Error::BudgetExceeded(_))
+        ));
     }
 
     #[test]

@@ -2245,19 +2245,18 @@ pub(crate) fn read_settings(root: &Path) -> Result<CompactionSettings> {
 /// cleans up partial outputs and falls back cleanly to [`Store::build_compacted_reference`].
 mod streaming_full {
     use super::*;
-    use crate::builder::correlations::{self, RestTally};
+    use crate::builder::correlations;
+    use crate::builder::stats_collector::{
+        StatsCollector, StatsCredit, admit_vec_grow, round_pow2,
+    };
     use crate::builder::{
         BuildOptions, FEATURE_FSST_VOCAB, FORMAT_VERSION, INTERRUPT_EVERY, IndexMeta, InterruptFn,
-        MAX_CHARSETS, PredicateStat, Stats, VocabCodec, class_item, now_rfc3339,
+        Stats, VocabCodec, has_stats, now_rfc3339,
     };
     use crate::index::PermWriter;
     use crate::vocab::{FC_BLOCK, Vocab, VocabWriter, fsst};
     use rayon::prelude::*;
     use rustc_hash::{FxHashMap, FxHashSet};
-    use std::cmp::Reverse;
-
-    /// Distinct characteristic sets counted while streaming SPO, matching `builder.rs`.
-    const MAX_CHARSETS_SEEN: usize = 1 << 20;
     /// Blocks sampled per key kind for FSST table training.
     const FSST_TRAIN_BLOCKS: usize = 64;
     /// Live base vocab ids decoded per chunk during the vocabulary merge.
@@ -2867,30 +2866,6 @@ mod streaming_full {
         }
     }
 
-    /// Pre-admit `Vec<T>` growth (both old and new buffers live during reallocation) before
-    /// reserving capacity.
-    fn admit_vec_grow<T>(
-        vec: &mut Vec<T>,
-        cap_bytes: &mut u64,
-        admitted: &mut AdmitGuard<'_>,
-        add: usize,
-    ) -> std::result::Result<(), AdmitFailure> {
-        let old_cap = vec.capacity();
-        let len = vec.len();
-        if len.saturating_add(add) <= old_cap {
-            return Ok(());
-        }
-        let elem = std::mem::size_of::<T>();
-        let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, add, elem);
-        let next_bytes = (next_cap as u64).saturating_mul(elem as u64);
-        admitted.try_admit(next_bytes)?;
-        vec.reserve(add);
-        let old_bytes = *cap_bytes;
-        *cap_bytes = next_bytes;
-        admitted.release_some(old_bytes);
-        Ok(())
-    }
-
     /// Checked in-place sort polling `interrupt` every [`SORT_POLL_EVERY`] sift steps.
     fn sort_checked_interrupted<T: Ord>(values: &mut [T], interrupt: &InterruptFn) -> Result<()> {
         let mut steps = 0u64;
@@ -2921,15 +2896,6 @@ mod streaming_full {
     }
 
     #[inline]
-    fn round_pow2(n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            n.checked_next_power_of_two().unwrap_or(u64::MAX)
-        }
-    }
-
-    #[inline]
     fn bit_is_set(bits: &[u64], id: usize) -> bool {
         (bits[id >> 6] >> (id & 63)) & 1 != 0
     }
@@ -2939,431 +2905,17 @@ mod streaming_full {
         bits[id >> 6] |= 1u64 << (id & 63);
     }
 
-    fn has_stats(perm: Perm) -> bool {
-        matches!(
-            perm,
-            Perm::Spo | Perm::Osp | Perm::Pso | Perm::Pos | Perm::Gspo
-        )
-    }
+    type StreamingStatsCollector<'a> = StatsCollector<AdmitGuard<'a>>;
 
-    /// Collects planner statistics while a permutation is streamed in sorted order,
-    /// matching `builder::StatsCollector`, while charging dynamic growth to `mem`.
-    struct StreamingStatsCollector<'a> {
-        perm: Perm,
-        rdf_type: Option<u64>,
-        prev: Option<Key>,
-        distinct0: u64,
-        runs: bool,
-        run_count: u64,
-        run_distinct1: u64,
-        out: Vec<(u64, u64, u64)>,
-        out_cap_bytes: u64,
-        classes: Vec<(u64, u64)>,
-        classes_cap_bytes: u64,
-        class_cur: Option<(u64, u64, u64)>,
-        cs_cur: Vec<(u64, u64)>,
-        cs_cur_cap_bytes: u64,
-        cs_classes: Vec<(u64, u64)>,
-        cs_classes_cap_bytes: u64,
-        cs_preds: Vec<u64>,
-        cs_preds_cap_bytes: u64,
-        cs_counts: Vec<u64>,
-        cs_counts_cap_bytes: u64,
-        charsets: FxHashMap<Box<[u64]>, (u64, Vec<u64>)>,
-        charsets_table_bytes: u64,
-        cs_others: u64,
-        cs_rest: RestTally,
-        cs_rest_table_bytes: u64,
-        patterns: Option<crate::patterns::PatternCollector>,
-        pat_set_len: [usize; 2],
-        pat_set_cap: [usize; 2],
-        pat_last_p: [Option<u64>; 2],
-        admitted: AdmitGuard<'a>,
-    }
+    impl StatsCredit for AdmitGuard<'_> {
+        type Failure = AdmitFailure;
 
-    impl<'a> StreamingStatsCollector<'a> {
-        fn new(perm: Perm, rdf_type: Option<u64>, mem: &'a Mutex<StreamingMemory>) -> Self {
-            StreamingStatsCollector {
-                perm,
-                rdf_type,
-                prev: None,
-                distinct0: 0,
-                runs: matches!(perm, Perm::Pso | Perm::Pos | Perm::Gspo),
-                run_count: 0,
-                run_distinct1: 0,
-                out: Vec::new(),
-                out_cap_bytes: 0,
-                classes: Vec::new(),
-                classes_cap_bytes: 0,
-                class_cur: None,
-                cs_cur: Vec::new(),
-                cs_cur_cap_bytes: 0,
-                cs_classes: Vec::new(),
-                cs_classes_cap_bytes: 0,
-                cs_preds: Vec::new(),
-                cs_preds_cap_bytes: 0,
-                cs_counts: Vec::new(),
-                cs_counts_cap_bytes: 0,
-                charsets: FxHashMap::default(),
-                charsets_table_bytes: 0,
-                cs_others: 0,
-                cs_rest: Default::default(),
-                cs_rest_table_bytes: 0,
-                patterns: None,
-                pat_set_len: [0, 0],
-                pat_set_cap: [0, 0],
-                pat_last_p: [None, None],
-                admitted: AdmitGuard::new(mem),
-            }
+        fn try_admit(&mut self, bytes: u64) -> std::result::Result<(), AdmitFailure> {
+            self.try_admit(bytes)
         }
 
-        fn charset_done(&mut self) -> std::result::Result<(), AdmitFailure> {
-            if self.cs_cur.is_empty() {
-                return Ok(());
-            }
-            if !self.cs_classes.is_empty() {
-                admit_vec_grow(
-                    &mut self.cs_cur,
-                    &mut self.cs_cur_cap_bytes,
-                    &mut self.admitted,
-                    self.cs_classes.len(),
-                )?;
-                self.cs_cur.append(&mut self.cs_classes);
-            }
-            self.cs_preds.clear();
-            admit_vec_grow(
-                &mut self.cs_preds,
-                &mut self.cs_preds_cap_bytes,
-                &mut self.admitted,
-                self.cs_cur.len(),
-            )?;
-            self.cs_preds.extend(self.cs_cur.iter().map(|&(p, _)| p));
-            let room = self.charsets.len() < MAX_CHARSETS_SEEN;
-            match self.charsets.get_mut(&self.cs_preds[..]) {
-                Some((n, t)) => {
-                    *n += 1;
-                    for (x, &(_, c)) in t.iter_mut().zip(&self.cs_cur) {
-                        *x += c;
-                    }
-                }
-                None if room => {
-                    let entry_payload_bytes = (self.cs_preds.len() as u64).saturating_mul(16);
-                    self.admitted.try_admit(entry_payload_bytes)?;
-                    let old_cap = self.charsets.capacity();
-                    if self.charsets.len() == old_cap {
-                        let next_cap =
-                            sparkles_budget::sizes::table_grown(old_cap, self.charsets.len(), 1);
-                        let next_table_bytes = sparkles_budget::sizes::table_bytes_for::<(
-                            Box<[u64]>,
-                            (u64, Vec<u64>),
-                        )>(next_cap) as u64;
-                        self.admitted.try_admit(next_table_bytes)?;
-                        self.charsets.reserve(1);
-                        let old_table_bytes = self.charsets_table_bytes;
-                        self.charsets_table_bytes = next_table_bytes;
-                        self.admitted.release_some(old_table_bytes);
-                    }
-                    self.charsets.insert(
-                        self.cs_preds.clone().into_boxed_slice(),
-                        (1, self.cs_cur.iter().map(|&(_, c)| c).collect()),
-                    );
-                }
-                None => {
-                    self.cs_others += 1;
-                    self.cs_counts.clear();
-                    admit_vec_grow(
-                        &mut self.cs_counts,
-                        &mut self.cs_counts_cap_bytes,
-                        &mut self.admitted,
-                        self.cs_cur.len(),
-                    )?;
-                    self.cs_counts.extend(self.cs_cur.iter().map(|&(_, c)| c));
-                    let new_items = self
-                        .cs_preds
-                        .iter()
-                        .filter(|p| !self.cs_rest.items.contains_key(*p))
-                        .count();
-                    let old_cap = self.cs_rest.items.capacity();
-                    if self.cs_rest.items.len().saturating_add(new_items) > old_cap {
-                        let next_cap = sparkles_budget::sizes::table_grown(
-                            old_cap,
-                            self.cs_rest.items.len(),
-                            new_items,
-                        );
-                        let next_table_bytes =
-                            sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(next_cap)
-                                as u64;
-                        self.admitted.try_admit(next_table_bytes)?;
-                        self.cs_rest.items.reserve(new_items);
-                        let old_table_bytes = self.cs_rest_table_bytes;
-                        self.cs_rest_table_bytes = next_table_bytes;
-                        self.admitted.release_some(old_table_bytes);
-                    }
-                    self.cs_rest.add(1, &self.cs_preds, &self.cs_counts, 1);
-                }
-            }
-            self.cs_cur.clear();
-            Ok(())
-        }
-
-        #[inline]
-        fn push(&mut self, k: &Key) -> std::result::Result<(), AdmitFailure> {
-            let new0 = self.prev.is_none_or(|p| p[0] != k[0]);
-            if new0 {
-                if let Some(p) = self.prev
-                    && self.runs
-                {
-                    admit_vec_grow(
-                        &mut self.out,
-                        &mut self.out_cap_bytes,
-                        &mut self.admitted,
-                        1,
-                    )?;
-                    self.out.push((p[0], self.run_count, self.run_distinct1));
-                }
-                self.distinct0 += 1;
-                self.run_count = 0;
-                self.run_distinct1 = 0;
-            }
-            if new0 || self.prev.is_some_and(|p| p[1] != k[1]) {
-                self.run_distinct1 += 1;
-            }
-            self.run_count += 1;
-            if self.perm == Perm::Spo {
-                if let Some(p) = &mut self.patterns {
-                    if new0 && !p.is_skipped() {
-                        // Finish the previous subject first so if `pattern_bytes` trips `give_up`,
-                        // we skip admitting even an unallocated scope's initial 32-byte growth.
-                        p.subject_done();
-                        self.pat_set_len = [0, 0];
-                        self.pat_last_p = [None, None];
-                    }
-                    if !p.is_skipped() {
-                        let t = usize::from(k[3] != Id::DEFAULT_GRAPH.0);
-                        let will_push = self.pat_last_p[t] != Some(k[1]);
-                        let old_cap = self.pat_set_cap[t];
-                        let len = self.pat_set_len[t];
-                        let mut grew: Option<(usize, u64)> = None;
-                        if will_push && len == old_cap {
-                            let next_cap = sparkles_budget::sizes::vec_grown(old_cap, len, 1, 8);
-                            let next_bytes = (next_cap as u64).saturating_mul(8);
-                            self.admitted.try_admit(next_bytes)?;
-                            grew = Some((next_cap, (old_cap as u64).saturating_mul(8)));
-                        }
-                        p.push(k);
-                        if let Some((next_cap, old_bytes)) = grew {
-                            self.pat_set_cap[t] = next_cap;
-                            self.admitted.release_some(old_bytes);
-                        }
-                        if will_push {
-                            self.pat_set_len[t] += 1;
-                            self.pat_last_p[t] = Some(k[1]);
-                        }
-                    }
-                }
-                if new0 {
-                    self.charset_done()?;
-                }
-                match self.cs_cur.last_mut() {
-                    Some((p, c)) if *p == k[1] => *c += 1,
-                    _ => {
-                        admit_vec_grow(
-                            &mut self.cs_cur,
-                            &mut self.cs_cur_cap_bytes,
-                            &mut self.admitted,
-                            1,
-                        )?;
-                        self.cs_cur.push((k[1], 1));
-                    }
-                }
-                if Some(k[1]) == self.rdf_type
-                    && let Some(item) = class_item(k[2])
-                {
-                    match self.cs_classes.last_mut() {
-                        Some((x, c)) if *x == item => *c += 1,
-                        _ => {
-                            admit_vec_grow(
-                                &mut self.cs_classes,
-                                &mut self.cs_classes_cap_bytes,
-                                &mut self.admitted,
-                                1,
-                            )?;
-                            self.cs_classes.push((item, 1));
-                        }
-                    }
-                }
-            }
-            if self.perm == Perm::Pos && Some(k[0]) == self.rdf_type {
-                match &mut self.class_cur {
-                    Some((c, n, last)) if *c == k[1] => {
-                        if *last != k[2] {
-                            *n += 1;
-                            *last = k[2];
-                        }
-                    }
-                    cur => {
-                        if let Some((c, n, _)) = cur.take() {
-                            admit_vec_grow(
-                                &mut self.classes,
-                                &mut self.classes_cap_bytes,
-                                &mut self.admitted,
-                                1,
-                            )?;
-                            self.classes.push((c, n));
-                        }
-                        *cur = Some((k[1], 1, k[2]));
-                    }
-                }
-            }
-            self.prev = Some(*k);
-            Ok(())
-        }
-
-        fn flush(&mut self) -> std::result::Result<(), AdmitFailure> {
-            if let Some(p) = self.prev.take()
-                && self.runs
-            {
-                admit_vec_grow(
-                    &mut self.out,
-                    &mut self.out_cap_bytes,
-                    &mut self.admitted,
-                    1,
-                )?;
-                self.out.push((p[0], self.run_count, self.run_distinct1));
-            }
-            if let Some((c, n, _)) = self.class_cur.take() {
-                admit_vec_grow(
-                    &mut self.classes,
-                    &mut self.classes_cap_bytes,
-                    &mut self.admitted,
-                    1,
-                )?;
-                self.classes.push((c, n));
-            }
-            self.charset_done()
-        }
-
-        /// Conservative `(transient_scratch, retained_delta)` allocated during [`Self::finish`].
-        ///
-        /// `transient_scratch` covers temporary buffers dropped when `finish` returns;
-        /// `retained_delta` covers additional retained capacity kept inside `Stats` until
-        /// serialization finishes (such as 32 B `PredicateStat` records vs 24 B tuples, unshrunk
-        /// `keep_top` `Vec<CharSet>` capacity, and finalized `subject_rest` items).
-        fn finalization_bytes(&self) -> (u64, u64) {
-            match self.perm {
-                Perm::Spo => {
-                    let charset_vec_bytes = (self.charsets.len() as u64)
-                        .saturating_mul(std::mem::size_of::<crate::builder::CharSet>() as u64);
-                    // Zero-allocation upper bound on distinct items `keep_top` can evict into
-                    // `cs_rest`: bounded by both total widths and `evict_count * max_width`.
-                    let evict_new_items: usize = if self.charsets.len() > MAX_CHARSETS {
-                        let evict_count = self.charsets.len() - MAX_CHARSETS;
-                        let mut sum_widths = 0usize;
-                        let mut max_width = 0usize;
-                        for preds in self.charsets.keys() {
-                            let w = preds.len();
-                            sum_widths = sum_widths.saturating_add(w);
-                            max_width = max_width.max(w);
-                        }
-                        sum_widths.min(evict_count.saturating_mul(max_width))
-                    } else {
-                        0
-                    };
-                    let old_rest_cap = self.cs_rest.items.capacity();
-                    let next_rest_cap = sparkles_budget::sizes::table_grown(
-                        old_rest_cap,
-                        self.cs_rest.items.len(),
-                        evict_new_items,
-                    );
-                    let rest_map_grow = if next_rest_cap > old_rest_cap {
-                        sparkles_budget::sizes::table_bytes_for::<(u64, (i64, i64))>(next_rest_cap)
-                            as u64
-                    } else {
-                        0
-                    };
-                    let total_rest_items = (self.cs_rest.items.len() + evict_new_items) as u64;
-                    // `RestTally::finish` collects via `filter().collect()` (Vec doubling).
-                    let rest_vec_cap = round_pow2(total_rest_items).saturating_mul(24);
-                    let transient = rest_map_grow.saturating_add(rest_vec_cap.saturating_mul(2));
-                    let retained = charset_vec_bytes.saturating_add(rest_vec_cap);
-                    (transient, retained)
-                }
-                Perm::Pso => {
-                    let n = self.out.len() as u64;
-                    let in_bytes = n.saturating_mul(std::mem::size_of::<(u64, u64, u64)>() as u64);
-                    let out_bytes = n.saturating_mul(std::mem::size_of::<PredicateStat>() as u64);
-                    (in_bytes, out_bytes.saturating_sub(in_bytes))
-                }
-                Perm::Pos => {
-                    let map_bytes = if self.out.is_empty() {
-                        0
-                    } else {
-                        sparkles_budget::sizes::table_bytes_for::<(u64, u64)>(
-                            sparkles_budget::sizes::table_capacity(self.out.len()),
-                        ) as u64
-                    };
-                    (map_bytes, 0)
-                }
-                Perm::Gspo => ((self.out.len() as u64).saturating_mul(16), 0),
-                _ => (0, 0),
-            }
-        }
-
-        fn finish(
-            mut self,
-            stats: &mut Stats,
-            stats_guard: &mut AdmitGuard<'a>,
-        ) -> Option<crate::patterns::PatternCollector> {
-            match self.perm {
-                Perm::Spo => {
-                    stats.distinct_subjects = self.distinct0;
-                    let mut rest = std::mem::take(&mut self.cs_rest);
-                    let sets = correlations::keep_top(
-                        std::mem::take(&mut self.charsets),
-                        MAX_CHARSETS,
-                        &mut rest,
-                    );
-                    stats.charsets = sets;
-                    stats.charset_others = rest.n as u64;
-                    debug_assert!(rest.n as u64 >= self.cs_others);
-                    stats.correlations = correlations::CorrelationSlot::Present(Box::new(
-                        correlations::Correlations {
-                            version: correlations::VERSION,
-                            subject_rest: rest.finish(),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                Perm::Osp => stats.distinct_objects = self.distinct0,
-                Perm::Pso => {
-                    stats.distinct_predicates = self.distinct0;
-                    stats.predicates = self
-                        .out
-                        .iter()
-                        .map(|&(p, count, ds)| PredicateStat {
-                            p,
-                            count,
-                            distinct_subjects: ds,
-                            distinct_objects: 0,
-                        })
-                        .collect();
-                }
-                Perm::Pos => {
-                    let m: FxHashMap<u64, u64> = self.out.iter().map(|&(p, _, d)| (p, d)).collect();
-                    for ps in &mut stats.predicates {
-                        ps.distinct_objects = m.get(&ps.p).copied().unwrap_or(0);
-                    }
-                    self.classes.sort_by_key(|&(_, n)| Reverse(n));
-                    stats.classes = self.classes;
-                }
-                Perm::Gspo => {
-                    stats.graphs = self.out.iter().map(|&(g, n, _)| (g, n)).collect();
-                }
-                _ => {}
-            }
-            // Keep collector memory credit live in `stats_guard` while `stats` is retained.
-            self.admitted.transfer_to(stats_guard);
-            self.patterns.take()
+        fn release_some(&mut self, bytes: u64) {
+            self.release_some(bytes);
         }
     }
 
@@ -3660,7 +3212,7 @@ mod streaming_full {
             }
         }
         let mut col = has_stats(perm).then(|| {
-            let mut c = StreamingStatsCollector::new(perm, rdf_type, mem);
+            let mut c = StreamingStatsCollector::new(perm, rdf_type, AdmitGuard::new(mem));
             if perm == Perm::Spo && bopts.patterns {
                 c.patterns = Some(crate::patterns::PatternCollector::new(tmp, pattern_budget));
             }
@@ -4925,7 +4477,9 @@ mod streaming_full {
                 stats_guard.try_admit_binding_only(retained_delta)?;
                 let mut fin_guard = AdmitGuard::new(&mem);
                 fin_guard.try_admit_binding_only(transient_bytes)?;
-                if let Some(p) = col.finish(&mut stats, &mut stats_guard) {
+                let (collector, mut credit) = col.finish(&mut stats);
+                credit.transfer_to(&mut stats_guard);
+                if let Some(p) = collector {
                     patterns = Some(p);
                 }
                 drop(fin_guard);
@@ -4973,15 +4527,24 @@ mod streaming_full {
                     sparkles_budget::sizes::table_capacity(max_sig_width as usize),
                 ) as u64
             };
-            let per_thread_tally = round_pow2(max_sig_width).saturating_mul(48);
+            // Include class storage, the flattened signature, its counts,
+            // the cached ranking key and overlap while vectors grow.
+            let per_thread_tally = round_pow2(max_sig_width).saturating_mul(128);
             // Shared `Admitted` (`sigs` hashbrown table + `ranked` binary heap, holding 2 copies
             // of each signature) plus the insert-only merged `SetMap` and final `Vec<CharSet>`.
             // Apply the tombstone-doubling bound only to tables that can actually evict/prune
             // (`total_nodes > node_sets_seen`).
             let can_evict = total_nodes > bopts.node_sets_seen as u64;
-            let shared_sig_items = rows
-                .saturating_mul(2)
-                .min(admitted_cap.saturating_mul(max_sig_width));
+            // Every quad contributes an outgoing predicate and an incoming
+            // item. A type edge can also contribute its class.
+            let item_bound = rows.saturating_mul(2).saturating_add(
+                stats
+                    .predicates
+                    .iter()
+                    .find(|p| Some(p.p) == rdf_type)
+                    .map_or(0, |p| p.count),
+            );
+            let shared_sig_items = item_bound.min(admitted_cap.saturating_mul(max_sig_width));
             let admitted_cap_usize = usize::try_from(admitted_cap).unwrap_or(usize::MAX);
             let shared_sigs_bytes = if can_evict {
                 hash_table_tombstone_peak_bytes::<Box<[u64]>>(admitted_cap_usize)
@@ -5014,11 +4577,9 @@ mod streaming_full {
                 let pieces = t.saturating_mul(8).min(est_blocks.saturating_mul(2)).max(1);
                 // Each worker's `Piece::sets` hashbrown table can hold up to `2 * admitted_cap`
                 // entries before `prune`, with owned `(Box<[u64]>, Vec<u64>)` payloads bounded
-                // across all workers by total `(node, item)` occurrences (`2 * rows`).
+                // across all workers by total `(node, item)` occurrences, including classes.
                 let worker_cap = t.saturating_mul(admitted_cap.saturating_mul(2));
-                let worker_sig_items = rows
-                    .saturating_mul(2)
-                    .min(worker_cap.saturating_mul(max_sig_width));
+                let worker_sig_items = item_bound.min(worker_cap.saturating_mul(max_sig_width));
                 let worker_sets_bytes = t
                     .saturating_mul(per_worker_table_bytes)
                     .saturating_add(worker_sig_items.saturating_mul(16));

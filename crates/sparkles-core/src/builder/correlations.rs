@@ -346,74 +346,77 @@ fn set_member(c: &mut Correlations, k: &str, v: serde_json::Value) -> serde_json
     Ok(())
 }
 
-/// The node set of one node from its rows: `out` its SPO rows as (predicate, object),
-/// `inn` the predicates of its OPS rows with a count of rows each, both in index order.
-/// Returns the items with the triples of each.
-pub(crate) fn node_set(
-    out: impl Iterator<Item = (u64, u64)>,
-    inn: impl Iterator<Item = (u64, u64)>,
-    rdf_type: Option<u64>,
-    items: &mut Vec<u64>,
-    counts: &mut Vec<u64>,
-) {
-    let mut t = NodeTally::default();
-    for (p, o) in out {
-        t.out(p, o, rdf_type);
-    }
-    for (p, n) in inn {
-        t.inn(p, n);
-    }
-    t.finish(items, counts);
-}
-
 /// The items of one node counted row by row, so that a node with many rows holds one
 /// count per item and not its rows: its outgoing rows in SPO order, then its incoming
 /// rows in OPS order.
 #[derive(Default)]
-struct NodeTally {
+pub(crate) struct NodeTally {
     items: Vec<u64>,
     counts: Vec<u64>,
     classes: Vec<(u64, u64)>,
 }
 
 impl NodeTally {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.items.clear();
         self.counts.clear();
         self.classes.clear();
     }
 
-    fn bump(&mut self, item: u64, n: u64) {
+    fn bump(
+        &mut self,
+        item: u64,
+        n: u64,
+        admit: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         match self.items.last() {
             Some(&x) if x == item => *self.counts.last_mut().unwrap() += n,
             _ => {
+                admit(self.items.len() + self.classes.len() + 1)?;
                 self.items.push(item);
                 self.counts.push(n);
             }
         }
+        Ok(())
     }
 
-    fn out(&mut self, p: u64, o: u64, rdf_type: Option<u64>) {
-        self.bump(p, 1);
+    pub(crate) fn out(
+        &mut self,
+        p: u64,
+        o: u64,
+        rdf_type: Option<u64>,
+        mut admit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.bump(p, 1, &mut admit)?;
         if Some(p) == rdf_type
             && let Some(c) = class_item(o)
         {
             match self.classes.last_mut() {
                 Some((x, n)) if *x == c => *n += 1,
-                _ => self.classes.push((c, 1)),
+                _ => {
+                    admit(self.items.len() + self.classes.len() + 1)?;
+                    self.classes.push((c, 1));
+                }
             }
         }
+        Ok(())
     }
 
-    fn inn(&mut self, p: u64, n: u64) {
+    pub(crate) fn inn(
+        &mut self,
+        p: u64,
+        n: u64,
+        mut admit: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         if let Some(i) = in_item(p) {
-            self.bump(i, n);
+            self.bump(i, n, &mut admit)?;
         }
+        Ok(())
     }
 
     /// The items, sorted (predicates, then incoming items, then classes), with the
     /// triples of each.
-    fn finish(&mut self, items: &mut Vec<u64>, counts: &mut Vec<u64>) {
+    pub(crate) fn signature(&self, items: &mut Vec<u64>, counts: &mut Vec<u64>) {
         items.clear();
         counts.clear();
         items.extend_from_slice(&self.items);
@@ -422,7 +425,6 @@ impl NodeTally {
             items.push(c);
             counts.push(n);
         }
-        self.clear();
     }
 }
 
@@ -448,8 +450,7 @@ impl Piece {
 
     // A single node can have a very wide signature. Bound the scratch
     // vectors while visiting it, before the completed signature is ranked.
-    fn check_tally(&mut self, tally: &NodeTally) -> Result<()> {
-        let width = tally.items.len() + tally.classes.len();
+    fn check_tally(&mut self, width: usize) -> Result<()> {
         if width > self.tally_width {
             self.tally_width = width.next_multiple_of(1024);
             self.charge(0)?;
@@ -487,7 +488,10 @@ pub(crate) fn node_sets_seen(
     seen: usize,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest)> {
-    node_sets_budgeted(dir, rdf_type, threads, seen, usize::MAX, interrupted)
+    // Streaming compaction also reserves its binding parent allowance.
+    // Keep a local ceiling even when the caller supplies no parent.
+    let plan = memory::BuildPlan::new(&mut super::BuildOptions::default())?;
+    node_sets_budgeted(dir, rdf_type, threads, seen, plan.bytes, interrupted)
 }
 
 pub(super) fn node_sets_budgeted(
@@ -529,7 +533,13 @@ pub(super) fn node_sets_budgeted(
         .chain(ops.blocks.iter())
         .map(|m| m.rows as u64)
         .sum();
-    let sketch = Sketch::new(((rows / 4) as usize).clamp(1 << 10, 1 << 20));
+    let width = ((rows / 4) as usize)
+        .clamp(1 << 10, 1 << 20)
+        .next_power_of_two();
+    let _sketch_credit = pool
+        .reserve((width * Sketch::ROWS * size_of::<std::sync::atomic::AtomicU64>()) as u64)
+        .map_err(memory::refused)?;
+    let sketch = Sketch::new(width);
     let first = count_pass(
         &spo,
         &ops,
@@ -817,16 +827,15 @@ fn count_piece(
             _ => or[0],
         };
         while s_ok && sr[0] == node {
-            tally.out(sr[1], sr[2], rdf_type);
-            acc.check_tally(&tally)?;
+            tally.out(sr[1], sr[2], rdf_type, |width| acc.check_tally(width))?;
             s_ok = adv(&mut s, &mut sr)?;
         }
         while o_ok && or[0] == node {
-            tally.inn(or[1], 1);
-            acc.check_tally(&tally)?;
+            tally.inn(or[1], 1, |width| acc.check_tally(width))?;
             o_ok = adv(&mut o, &mut or)?;
         }
-        tally.finish(&mut items, &mut counts);
+        tally.signature(&mut items, &mut counts);
+        tally.clear();
         if items.is_empty() {
             continue;
         }
@@ -1161,6 +1170,28 @@ mod tests {
                     cols.decode_col(block, column).unwrap()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sketch_error_on_skew_stays_below_one_percent_of_the_population() {
+        let sketch = Sketch::new(1024);
+        let mut population = 0;
+        let exact: Vec<_> = (1..=4096u64)
+            .map(|i| {
+                let hash = sig_hash(&[1, i + 1, in_item(Id::vocab(i).0).unwrap()]);
+                let count = 10000 / i;
+                population += count;
+                for _ in 0..count {
+                    sketch.add(hash);
+                }
+                (hash, count)
+            })
+            .collect();
+        for (hash, count) in exact {
+            let estimated = sketch.estimate(hash);
+            assert!(estimated >= count);
+            assert!((estimated - count) * 100 < population);
         }
     }
 
