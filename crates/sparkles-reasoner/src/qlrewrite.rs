@@ -2072,11 +2072,20 @@ struct Bgp<'a> {
     consts: Vec<Term>,
     /// the values of the variables of the query's initial bindings
     values: FxHashMap<u32, Term>,
+    /// The stored subquery projects only its own variables. Explicit calls
+    /// can introduce further variables after duplicate suppression.
+    stored_vars: usize,
+    calls: Vec<RegisteredCall<'a>>,
+}
+
+struct RegisteredCall<'a> {
+    pattern: &'a TriplePattern,
+    /// A shared blank node needs the same fresh name on both sides of the join.
+    blanks: [Option<usize>; 2],
 }
 
 impl Bgp<'_> {
-    /// Application calls are opaque to schema expansion. An explicit call
-    /// has a symbol outside the TBox, so it remains a constant predicate.
+    /// Never introduce an application callback through a schema inclusion.
     fn registered(&self, p: u32) -> bool {
         self.extensions.is_some_and(|ext| {
             self.tbox
@@ -2085,6 +2094,92 @@ impl Bgp<'_> {
                 .and_then(Option::as_deref)
                 .is_some_and(|iri| ext.property(iri).is_some())
         })
+    }
+
+    fn registered_type(&self) -> bool {
+        self.extensions
+            .is_some_and(|ext| ext.property(oxrdf::vocab::rdf::TYPE.as_str()).is_some())
+    }
+
+    /// Suppress duplicate proofs before invoking application callbacks. Their
+    /// streams are bags, even when several rows have identical bindings.
+    fn project_matches(
+        &self,
+        inner: GraphPattern,
+        mut names: Vec<Variable>,
+        held: &mut crate::budget::Held,
+        stop: &dyn Fn() -> Result<()>,
+    ) -> Result<GraphPattern> {
+        let memory = |e| crate::query::memory_error(e, "the OWL 2 QL rewriting");
+        let overflow = || sparkles_core::Error::invalid("OWL 2 QL projection size overflow");
+        let mut calls = Vec::new();
+        if !self.calls.is_empty() {
+            // Original term payloads are covered by the query algebra reservation.
+            let bytes = self
+                .calls
+                .len()
+                .checked_mul(size_of::<TriplePattern>() + 2 * FRESH_NAME_BYTES)
+                .and_then(|n| n.checked_add(2 * size_of::<GraphPattern>()))
+                .ok_or_else(overflow)?;
+            held.try_grow(bytes).map_err(memory)?;
+            calls.reserve_exact(self.calls.len());
+            for (i, call) in self.calls.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    stop()?;
+                }
+                let mut pattern = call.pattern.clone();
+                for (arg, blank) in [&mut pattern.subject, &mut pattern.object]
+                    .into_iter()
+                    .zip(call.blanks)
+                {
+                    if let Some(ix) = blank {
+                        *arg = TermPattern::Variable(names[ix].clone());
+                    }
+                }
+                calls.push(pattern);
+            }
+            names.truncate(self.stored_vars);
+        }
+        let mut gp = GraphPattern::Distinct {
+            inner: Box::new(GraphPattern::Project {
+                inner: Box::new(inner),
+                variables: names,
+            }),
+        };
+        if !calls.is_empty() {
+            gp = GraphPattern::Join {
+                left: Box::new(gp),
+                right: Box::new(GraphPattern::Bgp { patterns: calls }),
+            };
+        }
+        // Hide query blank nodes only after callbacks have read their bindings.
+        let mut count = 0;
+        let mut bytes = 0usize;
+        for (i, (term, _)) in self.vars.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(256) {
+                stop()?;
+            }
+            if let TermPattern::Variable(v) = term {
+                count += 1;
+                bytes = bytes
+                    .checked_add(size_of::<Variable>())
+                    .and_then(|n| n.checked_add(v.as_str().len()))
+                    .ok_or_else(overflow)?;
+            }
+        }
+        if count < self.vars.len() {
+            held.try_grow(bytes).map_err(memory)?;
+            let mut visible = Vec::with_capacity(count);
+            visible.extend(self.vars.iter().filter_map(|(term, _)| match term {
+                TermPattern::Variable(v) => Some(v.clone()),
+                _ => None,
+            }));
+            gp = GraphPattern::Project {
+                inner: Box::new(gp),
+                variables: visible,
+            };
+        }
+        Ok(gp)
     }
 
     /// Atoms and bindings sorted and each once. A variable keeps its name, so a branch
@@ -2426,7 +2521,9 @@ impl Bgp<'_> {
                 self.implied(q.atoms[i], &unbound, &mut implied);
                 for &a in &implied {
                     attempt()?;
-                    if matches!(a, Atom::R(p, ..) | Atom::Rd(p, ..) if self.registered(p)) {
+                    if matches!(a, Atom::R(p, ..) | Atom::Rd(p, ..) if self.registered(p))
+                        || matches!(a, Atom::C(..) if self.registered_type())
+                    {
                         continue;
                     }
                     let mut atoms = q.atoms.clone();
@@ -4060,8 +4157,11 @@ impl Rewriter<'_> {
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed) -> Result<Outcome> {
         let t0 = std::time::Instant::now();
         let tbox = self.tbox;
+        let mut call_held = crate::budget::Held::new(&self.budget);
         let mut bgp = Bgp {
             extensions: self.extensions,
+            calls: Vec::new(),
+            stored_vars: 0,
             tbox,
             vars: Vec::new(),
             consts: Vec::new(),
@@ -4105,7 +4205,29 @@ impl Rewriter<'_> {
         };
         let mut atoms = Vec::with_capacity(patterns.len());
         let mut affected = false;
-        for t in patterns {
+        // Check registration before interpreting even rdf:type as a class atom.
+        let registered = |t: &TriplePattern| {
+            matches!(&t.predicate,
+            NamedNodePattern::NamedNode(p) if self.extensions.is_some_and(|ext| ext.property(p.as_str()).is_some()))
+        };
+        let mut calls = Vec::new();
+        let mut charged = 0;
+        for (i, t) in patterns.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(256) {
+                (self.stop)()?;
+            }
+            if registered(t) {
+                admit_vec_push(
+                    &mut calls,
+                    RegisteredCall {
+                        pattern: t,
+                        blanks: [None; 2],
+                    },
+                    &mut call_held,
+                    &mut charged,
+                )?;
+                continue;
+            }
             let NamedNodePattern::NamedNode(p) = &t.predicate else {
                 return Ok(Outcome::Derive("a pattern has a variable predicate".into()));
             };
@@ -4134,7 +4256,7 @@ impl Rewriter<'_> {
                         p.as_str()
                     )));
                 }
-                let sym = tbox.lookup(p.as_str()).filter(|&id| !bgp.registered(id));
+                let sym = tbox.lookup(p.as_str());
                 affected |= sym.is_some_and(|r| tbox.affects_role(r));
                 atoms.push(Atom::R(sym.unwrap_or(u32::MAX), s, o));
             }
@@ -4142,6 +4264,25 @@ impl Rewriter<'_> {
         if !affected {
             return Ok(Outcome::Unchanged);
         }
+        bgp.stored_vars = bgp.vars.len();
+        for (i, call) in calls.iter_mut().enumerate() {
+            if i.is_multiple_of(256) {
+                (self.stop)()?;
+            }
+            let args = [&call.pattern.subject, &call.pattern.object];
+            for (arg, blank) in args.into_iter().zip(&mut call.blanks) {
+                if matches!(arg, TermPattern::Variable(_) | TermPattern::BlankNode(_))
+                    && let Some(T::Var(v)) = term(arg, &mut bgp)
+                {
+                    // Even unprojected callback inputs need actual bindings.
+                    bgp.vars[v as usize].1 = true;
+                    if matches!(arg, TermPattern::BlankNode(_)) {
+                        *blank = Some(v as usize);
+                    }
+                }
+            }
+        }
+        bgp.calls = calls;
         for (i, (x, _)) in bgp.vars.iter().enumerate() {
             if let TermPattern::Variable(v) = x
                 && let Some(value) = self.bound.get(v.as_str())
@@ -4153,7 +4294,8 @@ impl Rewriter<'_> {
         let mut unknown: FxHashMap<NamedNode, u32> = FxHashMap::default();
         let mut extra: Vec<NamedNode> = Vec::new();
         let base = tbox.names.len() as u32;
-        for (a, t) in atoms.iter_mut().zip(patterns) {
+        let stored = patterns.iter().filter(|t| !registered(t));
+        for (a, t) in atoms.iter_mut().zip(stored) {
             let iri = match a {
                 Atom::C(c, _) if *c == u32::MAX => match &t.object {
                     TermPattern::NamedNode(n) => n.clone(),
@@ -4233,16 +4375,9 @@ impl Rewriter<'_> {
         let mut names_held = crate::budget::Held::try_new(&self.budget, names_bytes)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         let mut names = Vec::with_capacity(bgp.vars.len());
-        let mut visible_len = 0;
-        let mut visible_bytes = 0usize;
         for (x, _) in &bgp.vars {
             names.push(match x {
-                TermPattern::Variable(v) => {
-                    visible_len += 1;
-                    visible_bytes =
-                        visible_bytes.saturating_add(size_of::<Variable>() + v.as_str().len());
-                    v.clone()
-                }
+                TermPattern::Variable(v) => v.clone(),
                 _ => self.fresh_var(),
             });
         }
@@ -4540,28 +4675,7 @@ impl Rewriter<'_> {
             .try_merge(&mut names_held)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         drop(names_held);
-        // each solution of the pattern's variables and blank nodes once, as matching the
-        // stored and derived facts gives it, with the blank nodes then left out
-        let mut gp = GraphPattern::Distinct {
-            inner: Box::new(GraphPattern::Project {
-                inner: Box::new(union),
-                variables: names,
-            }),
-        };
-        if visible_len < bgp.vars.len() {
-            bgp_emitted
-                .try_grow(visible_bytes)
-                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-            let mut visible = Vec::with_capacity(visible_len);
-            visible.extend(bgp.vars.iter().filter_map(|(term, _)| match term {
-                TermPattern::Variable(v) => Some(v.clone()),
-                _ => None,
-            }));
-            gp = GraphPattern::Project {
-                inner: Box::new(gp),
-                variables: visible,
-            };
-        }
+        let gp = bgp.project_matches(union, names, &mut bgp_emitted, self.stop)?;
         self.emitted_held
             .try_merge(&mut bgp_emitted)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;

@@ -176,7 +176,9 @@ impl<'a> OneAtomMemo<'a> {
             if (*steps).is_multiple_of(256) {
                 stop()?;
             }
-            if matches!(a, TAtom::R(p, ..) | TAtom::Rd(p, ..) if bgp.registered(p)) {
+            if matches!(a, TAtom::R(p, ..) | TAtom::Rd(p, ..) if bgp.registered(p))
+                || matches!(a, TAtom::C(..) if bgp.registered_type())
+            {
                 return Ok(());
             }
             if admit_hashset_insert(seen, a, held, seen_charged)? {
@@ -3131,16 +3133,9 @@ pub(super) fn rewrite_bgp_factored(
     let mut names_held = crate::budget::Held::try_new(&rw.budget, names_bytes)
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     let mut names = Vec::with_capacity(bgp.vars.len());
-    let mut visible_len = 0usize;
-    let mut visible_bytes = 0usize;
     for (x, _) in &bgp.vars {
         names.push(match x {
-            TermPattern::Variable(v) => {
-                visible_len += 1;
-                visible_bytes =
-                    visible_bytes.saturating_add(size_of::<Variable>() + v.as_str().len());
-                v.clone()
-            }
+            TermPattern::Variable(v) => v.clone(),
             _ => rw.fresh_var(),
         });
     }
@@ -3305,26 +3300,7 @@ pub(super) fn rewrite_bgp_factored(
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     drop(names_held);
 
-    let mut gp = GraphPattern::Distinct {
-        inner: Box::new(GraphPattern::Project {
-            inner: Box::new(joined),
-            variables: names,
-        }),
-    };
-    if visible_len < bgp.vars.len() {
-        bgp_emitted
-            .try_grow(visible_bytes)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        let mut visible = Vec::with_capacity(visible_len);
-        visible.extend(bgp.vars.iter().filter_map(|(term, _)| match term {
-            TermPattern::Variable(v) => Some(v.clone()),
-            _ => None,
-        }));
-        gp = GraphPattern::Project {
-            inner: Box::new(gp),
-            variables: visible,
-        };
-    }
+    let gp = bgp.project_matches(joined, names, &mut bgp_emitted, rw.stop)?;
 
     // Transfer candidate BGP reservation to `rw.emitted_held` only after successful lowering.
     rw.emitted_held

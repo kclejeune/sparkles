@@ -1819,6 +1819,8 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
     let base = t.names.len() as u32;
     let bgp = Bgp {
         extensions: None,
+        calls: Vec::new(),
+        stored_vars: 3,
         tbox: &t,
         vars: vec![
             (TermPattern::Variable(Variable::new_unchecked("x")), true),
@@ -1974,6 +1976,108 @@ fn exists_closure_empty_role_lookups_poll_stop_boundedly() {
     assert_eq!(budget.used(), 0);
     drop(budget);
     assert_eq!(pool.granted(), 0);
+}
+
+/// The callback binds the same object twice for every bound subject.
+fn repeated_property(iri: &str, max_union: usize) -> sparkles_core::sparql::QueryOptions {
+    use sparkles_core::sparql::extensions::{
+        ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
+        PropertyInput, PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+    };
+
+    struct Repeated;
+    struct Rows(u8);
+    impl PropertyStream for Rows {
+        fn next(
+            &mut self,
+            _: &PropertyContext<'_>,
+        ) -> std::result::Result<Option<PropertyRow>, ScalarError> {
+            if self.0 == 0 {
+                return Ok(None);
+            }
+            self.0 -= 1;
+            Ok(Some(PropertyRow {
+                subject: vec![None],
+                object: vec![Some(Term::NamedNode(NamedNode::new_unchecked(format!(
+                    "{EX}B"
+                ))))],
+            }))
+        }
+    }
+    impl PropertyFunction for Repeated {
+        fn open<'q>(
+            &self,
+            _: PropertyContext<'q>,
+            input: PropertyInput,
+        ) -> std::result::Result<Box<dyn PropertyStream + 'q>, ScalarError> {
+            assert!(input.subject[0].is_some());
+            Ok(Box::new(Rows(2)))
+        }
+    }
+    let mut registry = ExtensionRegistry::builder();
+    registry
+        .register_property(
+            PropertyDescriptor::new(
+                iri,
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![PropertyPosition::Subject(0)],
+                vec![PropertyPosition::Object(0)],
+                Repeated,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut opts = ql_opts(max_union);
+    opts.extensions = Some(registry.build());
+    opts
+}
+
+#[test]
+fn registered_rdf_type_does_not_expand_classes_or_domains() {
+    let store = test_store(
+        "ex:A a owl:Class . ex:B a owl:Class ; rdfs:subClassOf ex:A .
+         ex:p a owl:ObjectProperty ; rdfs:domain ex:A . ex:bob ex:p ex:object .",
+    );
+    let opts = repeated_property(oxrdf::vocab::rdf::TYPE.as_str(), 64);
+    let direct = run_sparql(&store, "SELECT ?v { ex:bob a ?v }", &opts);
+    assert_eq!(sorted_rows(&direct), vec![format!("<{EX}B>"); 2]);
+    let result = run_sparql(
+        &store,
+        "SELECT ?v { ex:bob a ex:A . ex:bob ex:p ?v }",
+        &opts,
+    );
+    assert!(
+        sorted_rows(&result).is_empty(),
+        "{:?}",
+        sorted_rows(&result)
+    );
+    assert_eq!(result.reasoning().unwrap().report.tables, 0);
+}
+
+#[test]
+fn registered_callback_keeps_duplicate_rows_after_class_rewriting() {
+    let store = test_store(
+        "ex:A a owl:Class . ex:B a owl:Class ; rdfs:subClassOf ex:A .
+         ex:bob a ex:A, ex:B ; ex:label ex:one . ex:alice a ex:B ; ex:label ex:two .",
+    );
+    // Bob has two proofs of A. Each distinct subject supplies exactly two rows.
+    for cap in [1, 64] {
+        let opts = repeated_property("http://ex.org/repeat", cap);
+        for query in [
+            "SELECT ?v { ?x a ex:A . ?x ex:repeat ?v }",
+            "SELECT ?v { _:x ex:repeat ?v . _:x a ex:A }",
+            "SELECT ?v { ?x ex:repeat ?v . ?x a ex:A . ?x ex:label ?label }",
+        ] {
+            let result = run_sparql(&store, query, &opts);
+            assert_eq!(
+                sorted_rows(&result),
+                vec![format!("<{EX}B>"); 4],
+                "{query} at cap {cap}"
+            );
+            assert_eq!(result.reasoning().unwrap().report.tables, 0);
+        }
+    }
 }
 
 #[test]
