@@ -7015,7 +7015,7 @@ runtime, which has its own statuses, and the reasoner's `reasoning-budget` and
 
 ## Python
 
-[Async cursors](#async-datasets-and-cursors) · [Loading](#datasets-loading-and-queries) · [Terms](#terms) · [Transactions](#quads-and-transactions) · [Catalog](#catalog-and-administration-handles) · [History](#history-snapshots-and-clones) · [Indexes](#search-indexes-and-write-time-validation) · [Query builder](#query-builder) · [rdflib](#rdflib) · [Errors](#errors-and-threads)
+[HTTP datasets](#python-http-datasets) · [Async cursors](#async-datasets-and-cursors) · [Loading](#datasets-loading-and-queries) · [Terms](#terms) · [Transactions](#quads-and-transactions) · [Catalog](#catalog-and-administration-handles) · [History](#history-snapshots-and-clones) · [Indexes](#search-indexes-and-write-time-validation) · [Query builder](#query-builder) · [rdflib](#rdflib) · [Errors](#errors-and-threads)
 
 The `sparkles` Python package embeds the same engine. It is built from
 `crates/sparkles-py` with PyO3 and maturin into an abi3 wheel, which works on CPython
@@ -7035,6 +7035,45 @@ nix build .#sparkles-py                            # or the flake's package for 
 The API stubs for the [Python bindings](specs/P01-python-bindings.md) are in
 `crates/sparkles-py/python/sparkles/_sparkles.pyi`. Editors and type checkers use
 these signatures.
+
+### Python HTTP datasets
+
+`sparkles.http.Dataset` and `sparkles.http.AsyncDataset` use the server base URL,
+dataset name and optional `branch`. A bearer `token` requires HTTPS outside
+loopback. The [notebook](../crates/sparkles-py/examples/http.ipynb) runs the same
+query locally and over HTTP. It reads the server address from `SPARKLES_URL`
+and enables writes only with `SPARKLES_EXAMPLE_WRITE=1`. Set `SPARKLES_EXAMPLE_LIMIT=1`
+to exercise a query that exceeds the server's row budget.
+
+```python
+from sparkles.http import Dataset, QueryOptions
+
+with Dataset("http://127.0.0.1:3030", "demo") as remote:
+    caps = remote.capabilities()
+    options = QueryOptions(streaming="execution" in caps.query_options)
+    with remote.select("SELECT ?s { ?s ?p ?o }", options=options) as rows:
+        print(next(rows, None))
+    if caps.update_preview:
+        preview = remote.preview_update("INSERT DATA { <urn:s> <urn:p> 1 }")
+        print(preview.head, preview.outcome)
+```
+
+Async calls take the same arguments. Use `async with await remote.select(query) as rows`
+and `async for row in rows` for incremental results. Early exit closes the response
+on context exit. A broken stream raises during iteration, even after earlier rows
+were delivered. The server's OpenAPI document determines which query options and
+preview requests the client can send. `preview_upload` requires the server to
+advertise both the dry-run parameter and header. Dataset administration uses
+the owning dataset. Unsupported options raise `UnsupportedError`.
+
+`update` and `upload` request verified receipts. Uploads take a byte string and
+an optional filename whose extension selects the RDF format. Clients never follow
+redirects. A missing or contradictory receipt raises `UnknownWriteOutcome`.
+Check the branch history before issuing another write. Retries default to zero.
+A positive `write_retries` permits replay only after an explicit retryable refusal
+with a bounded `Retry-After` delay. Quota changes are always sent at most once.
+The [generator](../crates/sparkles-py/generate_http.py) derives the routes from
+OpenAPI and emits both interfaces from the same operation signatures.
 
 ### Async datasets and cursors
 

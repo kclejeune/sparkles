@@ -53,7 +53,7 @@ def test_async_consumer_types(tmp_path: Path) -> None:
     source = tmp_path / "async_consumer.py"
     source.write_text(
         "from sparkles import QuerySolutions, QuerySolution, Quad, UpdateStats, aio\n"
-        "from sparkles import administration as admin\n"
+        "from sparkles import administration as admin, http\n"
         "async def consume() -> None:\n"
         "    async with aio.Dataset() as ds:\n"
         "        rows: QuerySolutions = await ds.select('SELECT * {}')\n"
@@ -77,6 +77,9 @@ def test_async_consumer_types(tmp_path: Path) -> None:
         "        quota: admin.QuotaStatus = await ds.settings.quota.get()\n"
         "        async with await ds.quad_cursor() as scan:\n"
         "            found: Quad = await anext(scan)\n"
+        "    async with http.AsyncDataset('https://example.org', 'demo') as client:\n"
+        "        receipt: http.Receipt = await client.update('INSERT DATA {}')\n"
+        "        preview: http.Preview = await client.preview_update('INSERT DATA {}')\n"
     )
     env = dict(
         os.environ,

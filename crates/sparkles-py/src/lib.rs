@@ -21,6 +21,7 @@ mod export;
 mod forms;
 mod graphql;
 mod handles;
+mod http_results;
 mod indexes;
 mod inference;
 mod interrupt;
@@ -93,6 +94,7 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     evidence::register(m)?;
     rdflib_nodes::register(m)?;
     m.add_class::<dataset::PyDataset>()?;
+    m.add_class::<http_results::HttpRows>()?;
     m.add_class::<txn::PyTransaction>()?;
     m.add_class::<interrupt::PyCancelToken>()?;
     m.add("INFERRED_GRAPH", dataset::INFERRED_GRAPH)?;
