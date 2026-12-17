@@ -202,7 +202,7 @@ impl Repository {
         let mut m = m;
         m.files = manifest::restored_files(&m);
         let keep = identity_rule(&m, o)?;
-        check_free_space(
+        let space = reserve_restore_space(
             tmp,
             manifest::logical_size(&m),
             o.store_opts.min_free_disk_bytes.unwrap_or(0),
@@ -210,6 +210,7 @@ impl Repository {
         )?;
         o.ctl.report(0.02, "downloading");
         self.download(&m, tmp, &o.ctl, &security, lock).await?;
+        drop(space);
         o.ctl.check()?;
 
         let source = ForkedFrom {
@@ -741,26 +742,27 @@ fn write_at(f: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
 /// the restored store keeps, `--min-free-disk-mb`) left free afterwards. `what` starts
 /// the message ("restoring nightly-2026…").
 pub fn check_free_space(dir: &Path, logical: u64, reserve: u64, what: &str) -> Result<()> {
+    reserve_restore_space(dir, logical, reserve, what).map(drop)
+}
+
+fn reserve_restore_space(
+    dir: &Path,
+    logical: u64,
+    reserve: u64,
+    what: &str,
+) -> Result<sparkles_core::disk::Reservation> {
     let need = logical.saturating_add(logical / 10);
-    let free = sparkles_core::disk::free_bytes(dir)?;
-    if free >= need.saturating_add(reserve) {
-        return Ok(());
-    }
-    let h = sparkles_core::error::human_bytes;
-    Err(BackupError::new(
-        Code::InsufficientStorage,
-        format!(
-            "{what} needs {} of free disk space{}; {} has {}",
-            h(need),
-            if reserve > 0 {
-                format!(" and {} kept free (--min-free-disk-mb)", h(reserve))
-            } else {
-                String::new()
-            },
-            dir.display(),
-            h(free)
+    sparkles_core::disk::Reservation::new(dir, reserve, need).map_err(|e| match e {
+        sparkles_core::Error::StorageFull(msg) => BackupError::new(
+            Code::InsufficientStorage,
+            format!(
+                "{what} needs {} of free disk space at {}: {msg} (--min-free-disk-mb)",
+                sparkles_core::error::human_bytes(need),
+                dir.display()
+            ),
         ),
-    ))
+        other => other.into(),
+    })
 }
 
 /// Replace the database directory `target` with the restored directory `restored` (a

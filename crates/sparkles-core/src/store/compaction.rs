@@ -1317,6 +1317,11 @@ impl Store {
                 tmp,
             )
         };
+        let _volume = if relink.is_none() {
+            self.reserve_disk(self.compaction_disk_need(&snap0))?
+        } else {
+            None
+        };
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
             self.check_branch_writable()?;

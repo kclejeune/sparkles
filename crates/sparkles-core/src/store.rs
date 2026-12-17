@@ -9161,6 +9161,14 @@ impl Store {
         }))
     }
 
+    fn reserve_disk(&self, need: u64) -> Result<Option<crate::disk::Reservation>> {
+        self.root
+            .as_ref()
+            .zip(self.opts.min_free_disk_bytes)
+            .map(|(root, floor)| crate::disk::Reservation::new(root, floor, need))
+            .transpose()
+    }
+
     /// Persistent stores keep [`StoreOptions::min_free_disk_bytes`] free: `StorageFull`
     /// when writing `need` more bytes would go below it.
     fn check_disk(&self, need: u64) -> Result<()> {

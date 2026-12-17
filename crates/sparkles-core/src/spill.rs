@@ -233,24 +233,6 @@ fn try_lock(_file: &File) -> bool {
     false
 }
 
-/// The free bytes of the file system that holds `dir`.
-#[cfg(unix)]
-fn free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs fills the zeroed struct for a valid NUL-terminated path.
-    unsafe {
-        let mut stat: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(path.as_ptr(), &mut stat) == 0)
-            .then(|| (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
-    }
-}
-
-#[cfg(not(unix))]
-fn free_bytes(_dir: &Path) -> Option<u64> {
-    None
-}
-
 /// Create the spill directory `dir` with mode 0700 where it does not exist, and check
 /// that it is a directory this process's user owns and that no other user may write,
 /// so that no one else can place or swap entries in it. A symbolic link is resolved
@@ -455,7 +437,9 @@ impl Spill {
         }
         let mut current = self.reserved.load(Ordering::Acquire);
         loop {
-            let next = current.saturating_add(EXTENT);
+            let next = current
+                .checked_add(EXTENT)
+                .ok_or_else(|| refused(self.max_bytes, u64::MAX))?;
             if next > self.max_bytes {
                 return Err(refused(self.max_bytes, next));
             }
@@ -468,13 +452,6 @@ impl Spill {
                 Ok(_) => break,
                 Err(seen) => current = seen,
             }
-        }
-        if self.min_free_bytes > 0
-            && let Some(free) = free_bytes(&self.dir)
-            && free < self.min_free_bytes.saturating_add(EXTENT)
-        {
-            self.reserved.fetch_sub(EXTENT, Ordering::AcqRel);
-            return Err(refused(free.saturating_sub(self.min_free_bytes), EXTENT));
         }
         Ok(())
     }
@@ -618,9 +595,33 @@ struct QueryState {
     used: u64,
     /// The extents the query holds of the server's reservation.
     reserved: u64,
+    // Unwritten extent tails and concurrent writes on this volume.
+    disk: Option<crate::disk::Reservation>,
+    pending: u64,
     /// The bytes the query has written, and its files.
     written: u64,
     files: u64,
+}
+
+impl QueryState {
+    fn trim_disk(&mut self) {
+        if self.reserved == 0 && self.pending == 0 {
+            self.disk = None;
+        } else if let Some(lease) = &mut self.disk {
+            let need = self.reserved - self.used.saturating_sub(self.pending);
+            lease.shrink(lease.bytes().saturating_sub(need));
+        }
+    }
+}
+
+struct PendingWrite<'a>(&'a QuerySpill, u64);
+
+impl Drop for PendingWrite<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.pending -= self.1;
+        state.trim_disk();
+    }
 }
 
 /// One query's reservation of spill disk. Dropping it gives its extents back.
@@ -655,25 +656,60 @@ impl QuerySpill {
         self.limit
     }
 
-    fn reserve(&self, bytes: u64) -> Result<()> {
+    fn reserve(&self, bytes: u64) -> Result<PendingWrite<'_>> {
         let mut state = self.state.lock();
-        let used = state.used.saturating_add(bytes);
+        let used = state
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| refused(self.limit, u64::MAX))?;
         if used > self.limit {
             return Err(refused(self.limit, used));
         }
-        while used > state.reserved {
-            self.spill.take_extent()?;
-            state.reserved += EXTENT;
+        let target = used
+            .div_ceil(EXTENT)
+            .checked_mul(EXTENT)
+            .ok_or_else(|| refused(self.limit, u64::MAX))?;
+        let mut reserved = state.reserved;
+        let result = (|| {
+            while reserved < target {
+                self.spill.take_extent()?;
+                reserved += EXTENT;
+            }
+            // Completed bytes already reduce statvfs free space. Keep credit
+            // only for the unused tail and the writes still in flight.
+            let outstanding = target - state.used.saturating_sub(state.pending);
+            let dir = &self.spill.dir;
+            match &mut state.disk {
+                Some(lease) if lease.bytes() < outstanding => lease.resize(dir, outstanding)?,
+                None => {
+                    state.disk = Some(crate::disk::Reservation::new(
+                        dir,
+                        self.spill.min_free_bytes,
+                        outstanding,
+                    )?)
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.spill
+                .reserved
+                .fetch_sub(reserved - state.reserved, Ordering::AcqRel);
+            return Err(match e {
+                Error::StorageFull(_) => refused(self.limit, used),
+                e => e,
+            });
         }
+        state.reserved = target;
+        state.pending += bytes;
         state.used = used;
         state.written = state.written.saturating_add(bytes);
         drop(state);
         self.spill.written.fetch_add(bytes, Ordering::Relaxed);
-        Ok(())
+        Ok(PendingWrite(self, bytes))
     }
 
-    /// Free `bytes` of the query's files, and give the server back the extents the
-    /// files still open no longer need.
     fn release(&self, bytes: u64) {
         let mut state = self.state.lock();
         state.used = state.used.saturating_sub(bytes);
@@ -683,6 +719,7 @@ impl QuerySpill {
             state.reserved = needed;
             self.spill.reserved.fetch_sub(spare, Ordering::AcqRel);
         }
+        state.trim_disk();
     }
 
     /// The file keeps the key allocation and the native AES-GCM context
@@ -722,7 +759,7 @@ impl QuerySpill {
     pub fn create(self: &Arc<Self>, kind: SpillKind, columns: usize) -> Result<SpillWriter> {
         let columns_u32 =
             u32::try_from(columns).map_err(|_| Error::invalid("too many spill columns"))?;
-        self.reserve(HEADER_BYTES as u64)?;
+        let _pending = self.reserve(HEADER_BYTES as u64)?;
         let key = if self.spill.encrypted {
             match FrameKey::generate() {
                 Ok(key) => Some(Arc::new(key)),
@@ -888,7 +925,8 @@ impl SpillWriter {
         let crc = frame_crc(&header, &payload);
         header[8..12].copy_from_slice(&crc.to_le_bytes());
         let total = (FRAME_HEADER_BYTES + payload.len()) as u64;
-        self.query.reserve(total)?;
+        let query = self.query.clone();
+        let _pending = query.reserve(total)?;
         self.bytes += total;
         if self.query.spill.faulted(Fault::Write) {
             self.buffer = payload;
@@ -1487,6 +1525,27 @@ mod tests {
         spill.inject_fault(Fault::Read, 1);
         let mut reader = run.reader().unwrap();
         assert!(matches!(reader.next_frame(), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn spill_and_storage_compete_and_partial_extent_failure_returns_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = spill(dir.path(), EXTENT, EXTENT * 2);
+        let query = Arc::new(spill.query(None));
+        assert!(query.reserve(EXTENT + 1).is_err());
+        assert_eq!(spill.reserved_bytes(), 0);
+        let capacity = crate::store::dir_size(dir.path()) + EXTENT;
+        let _disk = crate::disk::fake::install(dir.path(), capacity);
+        let store = crate::disk::Reservation::new(dir.path(), 0, 1).unwrap();
+        assert!(
+            matches!(query.create(SpillKind::SortRun, 1), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Spill)
+        );
+        assert_eq!(spill.reserved_bytes(), 0);
+        drop(store);
+        let writer = query.create(SpillKind::SortRun, 1).unwrap();
+        assert!(crate::disk::Reservation::new(dir.path(), 0, HEADER_BYTES as u64 + 1).is_err());
+        drop(writer);
+        assert!(crate::disk::Reservation::new(dir.path(), 0, EXTENT).is_ok());
     }
 
     #[test]

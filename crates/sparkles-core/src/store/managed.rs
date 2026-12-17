@@ -783,14 +783,14 @@ impl Store {
                     })
                     .ok_or_else(|| Error::invalid("configuration disk size overflow"))?;
                 let reservation = self.quota.reserve(additional);
-                self.check_disk(self.quota.unwritten())?;
+                let volume = self.reserve_disk(additional)?;
                 self.quota.check_commit(self.quota.unwritten())?;
                 self.quota.invalidate();
                 let persisted = super::managed_history::persist(root, prepared, preparation);
                 self.quota.invalidate();
                 persisted?;
                 self.failpoint("managed-history-written");
-                Some(reservation)
+                Some((reservation, volume))
             } else {
                 None
             };

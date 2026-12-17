@@ -1,6 +1,9 @@
 //! Free disk space, for the reserve a store keeps free
 //! ([`StoreOptions::min_free_disk_bytes`](crate::store::StoreOptions::min_free_disk_bytes)).
 
+mod volume;
+pub use volume::Reservation;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -148,7 +151,7 @@ pub fn check_reserve(dir: &Path, reserve: u64, need: u64, cached: bool) -> crate
     } else {
         free_bytes(dir)?
     };
-    if free < reserve.saturating_add(need) {
+    if free.checked_sub(reserve).is_none_or(|n| n < need) {
         let h = crate::error::human_bytes;
         return Err(crate::Error::StorageFull(format!(
             "not enough free disk space: {} free, {} must stay free{}",
@@ -439,7 +442,7 @@ pub(crate) mod fake {
 
     #[derive(Clone)]
     pub(super) struct FakeDisk {
-        root: PathBuf,
+        pub(super) root: PathBuf,
         capacity: u64,
         pub(super) cached: bool,
     }

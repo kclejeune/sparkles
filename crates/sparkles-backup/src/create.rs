@@ -821,8 +821,24 @@ impl Repository {
         let p2 = plain.clone();
         let payload = blocking(move || security.encode(p2)).await?;
         let stored = payload.content_length() as u64;
-        self.check_space(stored, options.min_free_disk_bytes, true)?;
         self.upload.take(stored, ctl).await?;
+        let _reservation = match (self.config.kind, self.config.path.as_deref()) {
+            (RepoType::Fs, Some(path)) => Some(
+                sparkles_core::disk::Reservation::new(
+                    std::path::Path::new(path),
+                    options.min_free_disk_bytes.unwrap_or(0),
+                    stored,
+                )
+                .map_err(|e| match e {
+                    sparkles_core::Error::StorageFull(msg) => BackupError::new(
+                        Code::InsufficientStorage,
+                        format!("repository {}: {msg}", self.config.name),
+                    ),
+                    other => other.into(),
+                })?,
+            ),
+            _ => None,
+        };
         ctl.check()?;
         if self.marker.s3_policy.is_some() {
             return Ok(done(

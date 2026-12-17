@@ -86,6 +86,7 @@ pub(super) struct Pending {
     /// what the quota counts for the commit until its fence writes it: its records and
     /// its new terms, released when the commit is dropped unwritten
     pub reserved: quota::Reservation,
+    _volume: Option<crate::disk::Reservation>,
     /// While the commit is queued, its ticket has exactly two holders, this entry and
     /// its committer, which keeps its own until its `wait` returns. A ticket that only
     /// the queue holds belongs to a committer that unwound after enqueueing, and
@@ -837,7 +838,11 @@ impl Store {
             self.quota
                 .promise(preallocation_promise(last.prealloc, !anns.is_empty()))
         });
-        let promise = promise.filter(|_| self.check_disk(self.quota.unwritten()).is_ok());
+        let promise = promise.and_then(|promise| {
+            self.reserve_disk(preallocation_promise(last.prealloc, !anns.is_empty()))
+                .ok()
+                .map(|lease| (promise, lease))
+        });
         let prealloc = if promise.is_some() { last.prealloc } else { 0 };
         let ann_prealloc = if promise.is_some() { ann_prealloc } else { 0 };
         dvocab.set_prealloc(prealloc);
@@ -1031,9 +1036,15 @@ impl WriteTxn<'_> {
         // sees its promise (see `Quota::unwritten`).
         let (vocab, annotation) =
             self.pending_storage_bytes(self.mark.entries(), message.as_deref());
-        let reserved = store
-            .quota
-            .reserve(bytes.saturating_add(vocab).saturating_add(annotation));
+        let need = bytes.saturating_add(vocab).saturating_add(annotation);
+        let reserved = store.quota.reserve(need);
+        let volume = match store.reserve_disk(need) {
+            Ok(volume) => volume,
+            Err(error) => {
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
+                return Err(error);
+            }
+        };
         if let Err(e) = self.check_storage_for(self.net_ins > 0, 0, 0) {
             self.abort_pre_durable(staged_prefixes, fences, armed, true);
             return Err(e);
@@ -1252,6 +1263,7 @@ impl WriteTxn<'_> {
             prealloc,
             bytes: data_len + staged,
             reserved,
+            _volume: volume,
             ticket: ticket.clone(),
             validation: validation.clone(),
             annotation: annotation.clone(),

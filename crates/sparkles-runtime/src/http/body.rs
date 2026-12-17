@@ -199,6 +199,7 @@ pub struct BodyBudget {
     read: u64,
     /// bytes written since the last free-space check (`None`: not checked yet)
     unchecked: Option<u64>,
+    window: Option<(std::path::PathBuf, sparkles::disk::Reservation)>,
 }
 
 impl BodyBudget {
@@ -208,6 +209,7 @@ impl BodyBudget {
             reserve: limits.min_free_disk_bytes,
             read: 0,
             unchecked: None,
+            window: None,
         }
     }
 
@@ -235,24 +237,19 @@ impl BodyBudget {
         };
         let n = n as u64;
         if let Some(u) = self.unchecked
-            && u + n < DISK_CHECK_EVERY
+            && self.window.as_ref().is_some_and(|(path, _)| path == dir)
+            && u.saturating_add(n) < DISK_CHECK_EVERY
         {
             self.unchecked = Some(u + n);
             return Ok(());
         }
-        let free = free_disk_bytes(dir)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if free < reserve.saturating_add(n).saturating_add(DISK_CHECK_EVERY) {
-            let h = sparkles::error::human_bytes;
-            return Err(err(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "not enough free disk space to receive the request body ({} free, {} kept free by --min-free-disk-mb)",
-                    h(free),
-                    h(reserve)
-                ),
-            ));
-        }
+        // The previous window has been written. Never lend its remaining
+        // headroom to a different volume.
+        self.window = None;
+        let lease = sparkles::disk::Reservation::new(dir, reserve, n.saturating_add(DISK_CHECK_EVERY))
+            .map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE,
+                format!("not enough free disk space to receive the request body (--min-free-disk-mb): {e}")))?;
+        self.window = Some((dir.to_owned(), lease));
         self.unchecked = Some(n);
         Ok(())
     }

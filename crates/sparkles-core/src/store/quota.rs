@@ -667,9 +667,11 @@ impl Store {
                 return Err(Quota::exceeded(limit, projected));
             }
         }
-        if let Some(reserve) = self.opts.min_free_disk_bytes {
-            crate::disk::check_reserve(dir, reserve, quota.unwritten(), false)?;
-        }
+        let _volume = self
+            .opts
+            .min_free_disk_bytes
+            .map(|floor| crate::disk::Reservation::new(dir, floor, bytes.len() as u64))
+            .transpose()?;
         // No directory walk can see a partial transfer from queued to physical bytes.
         let written = file.write(bytes)?;
         measured.physical_bytes = measured.physical_bytes.saturating_add(written as u64);

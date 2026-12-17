@@ -1226,9 +1226,9 @@ fn share_file(
         }
         *reflink = false;
     }
-    if let Some((dir, r)) = reserve {
-        crate::disk::check_reserve(dir, r, len, false)?;
-    }
+    let _volume = reserve
+        .map(|(dir, r)| crate::disk::Reservation::new(dir, r, len))
+        .transpose()?;
     std::fs::copy(from, to)?;
     OpenOptions::new().write(true).open(to)?.sync_all()?;
     Ok(CloneMethod::Copy)

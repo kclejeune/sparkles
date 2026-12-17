@@ -421,7 +421,7 @@ impl Store {
         let bytes = frame.encode()?;
         if let Some(log) = w.control_log.as_mut() {
             let record = control::log_record(&bytes);
-            self.check_disk(record.len() as u64)?;
+            let _volume = self.reserve_disk(record.len() as u64)?;
             w.poisoned = true;
             self.failpoint("control-before-append");
             wal::write_all_at(&log.file, &record, log.len)?;
