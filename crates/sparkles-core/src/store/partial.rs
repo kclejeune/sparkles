@@ -16,12 +16,13 @@
 
 use super::*;
 use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
-use crate::builder::stats_collector::{StatsCredit, incremental_pool};
+use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool};
 use crate::builder::{CharSet, MAX_CHARSETS, PredicateStat};
 use crate::index::{BLOCK_ROWS, BlockMeta, PermWriter};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use sparkles_budget::{MemoryLease, ParentHandle};
 
 /// The block cache of the statistics update.
 const STATS_CACHE_BYTES: u64 = 64 << 20;
@@ -415,7 +416,7 @@ pub(crate) fn write(
         || {
             rayon::join(
                 || {
-                    let r = update_stats(snap);
+                    let r = update_stats(snap, &incremental_pool()?);
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: statistics updated in {:?}",
@@ -450,10 +451,10 @@ pub(crate) fn write(
         )));
     }
     interrupt()?;
-    if stats.quads != quads {
+    if stats.value.quads != quads {
         return Err(Error::Corrupt(format!(
             "the statistics count {} quads, the permutations {quads}",
-            stats.quads
+            stats.value.quads
         )));
     }
     let rdf_reifies = g
@@ -480,10 +481,7 @@ pub(crate) fn write(
         patterns: Some(patterns),
         reifiers: Some(reifiers),
     };
-    write_synced(
-        &dir.join("stats.json"),
-        &serde_json::to_vec(&stats).unwrap(),
-    )?;
+    stats.write(&dir.join("stats.json"))?;
     write_synced(
         &dir.join("meta.json"),
         &serde_json::to_vec_pretty(&meta).unwrap(),
@@ -525,86 +523,151 @@ fn prefix_groups<'a>(
     })
 }
 
+/// The arrays and their credit cross the join together. Drop the arrays first.
+struct ChargedStats {
+    value: Stats,
+    credit: MemoryLease,
+}
+
+impl ChargedStats {
+    fn copy_from(old: &Stats, pool: &ParentHandle) -> Result<Self> {
+        let mut credit = pool.reserve(0).expect("zero-byte reservation");
+        credit.try_admit(old.heap_bytes())?;
+        Ok(Self {
+            value: old.clone(),
+            credit,
+        })
+    }
+
+    fn write(mut self, path: &Path) -> Result<()> {
+        // Avoid another full copy of the statistics in JSON form.
+        const BUFFER: usize = 64 << 10;
+        self.credit.try_admit(BUFFER as u64)?;
+        let mut writer = BufWriter::with_capacity(BUFFER, File::create(path)?);
+        serde_json::to_writer(&mut writer, &self.value).map_err(std::io::Error::from)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    }
+}
+
+// The original prefix is sorted by id. Changes also arrive in id order, so
+// only the last appended id can recur. Grow the result directly, keeping the
+// old allocation charged until the replacement has been admitted.
+fn count_entry<'a, T>(
+    rows: &'a mut Vec<T>,
+    original: usize,
+    new: T,
+    id: impl Fn(&T) -> u64,
+    credit: &mut MemoryLease,
+) -> Result<&'a mut T> {
+    let key = id(&new);
+    let i = if rows.last().is_some_and(|row| id(row) == key) {
+        rows.len() - 1
+    } else if let Ok(i) = rows[..original].binary_search_by_key(&key, id) {
+        i
+    } else {
+        let mut bytes = (rows.capacity() * size_of::<T>()) as u64;
+        admit_vec_grow(rows, &mut bytes, credit, 1)?;
+        rows.push(new);
+        rows.len() - 1
+    };
+    Ok(&mut rows[i])
+}
+
 /// The statistics of `snap`'s base merged with its delta, as a full build would count
 /// them. The characteristic sets beyond [`MAX_CHARSETS`] are the exception: a full build
 /// keeps the most common sets among those it sees, and this keeps the most common among
 /// the old ones and those the delta makes.
-pub(crate) fn update_stats(snap: &Snapshot) -> Result<Stats> {
+fn update_stats(snap: &Snapshot, pool: &ParentHandle) -> Result<ChargedStats> {
     let g = &snap.generation;
     let old = &g.stats;
+    let mut result = ChargedStats::copy_from(old, pool)?;
+    let ChargedStats { value: st, credit } = &mut result;
     // probes come in key order: a small cache of its own decodes each block once, and
     // keeps the old generation's blocks out of the store's cache
     let cache = BlockCache::new(STATS_CACHE_BYTES);
     let d = &snap.delta;
     let set = |p: Perm| (&d.ins[p.index()], &d.del[p.index()]);
-    let mut st = old.clone();
     st.quads = old.quads + d.inserts() as u64 - d.deletes() as u64;
     // how many distinct prefixes appear and disappear: each changed one's old count
     // and its new
-    let distinct =
-        |p: Perm, len: usize, only: Option<u64>, visit: &mut dyn FnMut(Key, i64)| -> Result<i64> {
-            let (i, x) = set(p);
-            let mut change = 0;
-            for (k, (n_ins, n_del)) in groups(i, x, len) {
-                if only.is_some_and(|id| k[0] != id) {
-                    continue;
-                }
-                let before = g.perm(p).count(&cache, &k[..len])?;
-                let after = (before + n_ins).saturating_sub(n_del);
-                let by = i64::from(after > 0) - i64::from(before > 0);
-                if by != 0 {
-                    change += by;
-                    visit(k, by);
-                }
+    let distinct = |p: Perm,
+                    len: usize,
+                    only: Option<u64>,
+                    visit: &mut dyn FnMut(Key, i64) -> Result<()>|
+     -> Result<i64> {
+        let (i, x) = set(p);
+        let mut change = 0;
+        for (k, (n_ins, n_del)) in groups(i, x, len) {
+            if only.is_some_and(|id| k[0] != id) {
+                continue;
             }
-            Ok(change)
-        };
+            let before = g.perm(p).count(&cache, &k[..len])?;
+            let after = (before + n_ins).saturating_sub(n_del);
+            let by = i64::from(after > 0) - i64::from(before > 0);
+            if by != 0 {
+                change += by;
+                visit(k, by)?;
+            }
+        }
+        Ok(change)
+    };
     let add = |n: u64, by: i64| n.saturating_add_signed(by);
     st.distinct_subjects = add(
         old.distinct_subjects,
-        distinct(Perm::Spo, 1, None, &mut |_, _| {})?,
+        distinct(Perm::Spo, 1, None, &mut |_, _| Ok(()))?,
     );
     st.distinct_objects = add(
         old.distinct_objects,
-        distinct(Perm::Osp, 1, None, &mut |_, _| {})?,
+        distinct(Perm::Osp, 1, None, &mut |_, _| Ok(()))?,
     );
     // predicates: quads, distinct subjects and objects
-    let mut preds: BTreeMap<u64, PredicateStat> =
-        old.predicates.iter().map(|p| (p.p, p.clone())).collect();
-    {
-        let (i, x) = set(Perm::Pso);
-        for (k, (n_ins, n_del)) in groups(i, x, 1) {
-            let e = preds.entry(k[0]).or_insert(PredicateStat {
+    let preds = &mut st.predicates;
+    let original = preds.len();
+    let (i, x) = set(Perm::Pso);
+    for (k, (n_ins, n_del)) in groups(i, x, 1) {
+        let e = count_entry(
+            preds,
+            original,
+            PredicateStat {
                 p: k[0],
-                count: 0,
-                distinct_subjects: 0,
-                distinct_objects: 0,
-            });
-            e.count = (e.count + n_ins).saturating_sub(n_del);
-        }
+                ..Default::default()
+            },
+            |p| p.p,
+            credit,
+        )?;
+        e.count = (e.count + n_ins).saturating_sub(n_del);
     }
+    if preds.len() != original {
+        preds.sort_unstable_by_key(|p| p.p);
+    }
+    preds.retain(|p| p.count > 0);
+    st.distinct_predicates = preds.len() as u64;
     distinct(Perm::Pso, 2, None, &mut |k, by| {
-        if let Some(e) = preds.get_mut(&k[0]) {
-            e.distinct_subjects = add(e.distinct_subjects, by);
+        if let Ok(i) = preds.binary_search_by_key(&k[0], |p| p.p) {
+            preds[i].distinct_subjects = add(preds[i].distinct_subjects, by);
         }
+        Ok(())
     })?;
     distinct(Perm::Pos, 2, None, &mut |k, by| {
-        if let Some(e) = preds.get_mut(&k[0]) {
-            e.distinct_objects = add(e.distinct_objects, by);
+        if let Ok(i) = preds.binary_search_by_key(&k[0], |p| p.p) {
+            preds[i].distinct_objects = add(preds[i].distinct_objects, by);
         }
+        Ok(())
     })?;
-    st.predicates = preds.into_values().filter(|p| p.count > 0).collect();
-    st.distinct_predicates = st.predicates.len() as u64;
     // graphs
-    let mut graphs: BTreeMap<u64, u64> = old.graphs.iter().copied().collect();
-    {
-        let (i, x) = set(Perm::Gspo);
-        for (k, (n_ins, n_del)) in groups(i, x, 1) {
-            let e = graphs.entry(k[0]).or_default();
-            *e = (*e + n_ins).saturating_sub(n_del);
-        }
+    let graphs = &mut st.graphs;
+    let original = graphs.len();
+    let (i, x) = set(Perm::Gspo);
+    for (k, (n_ins, n_del)) in groups(i, x, 1) {
+        let e = count_entry(graphs, original, (k[0], 0), |g| g.0, credit)?;
+        e.1 = (e.1 + n_ins).saturating_sub(n_del);
     }
-    st.graphs = graphs.into_iter().filter(|(_, n)| *n > 0).collect();
+    if graphs.len() != original {
+        graphs.sort_unstable_by_key(|g| g.0);
+    }
+    graphs.retain(|&(_, n)| n > 0);
     // classes: distinct instances by rdf:type
     let rdf_type = g
         .vocab
@@ -612,17 +675,19 @@ pub(crate) fn update_stats(snap: &Snapshot) -> Result<Stats> {
         .ok()
         .map(|i| Id::vocab(i).0);
     if let Some(t) = rdf_type {
-        let mut classes: BTreeMap<u64, u64> = old.classes.iter().copied().collect();
+        let classes = &mut st.classes;
+        let original = classes.len();
+        classes.sort_unstable_by_key(|c| c.0);
         distinct(Perm::Pos, 3, Some(t), &mut |k, by| {
-            let e = classes.entry(k[1]).or_default();
-            *e = add(*e, by);
+            let e = count_entry(classes, original, (k[1], 0), |c| c.0, credit)?;
+            e.1 = add(e.1, by);
+            Ok(())
         })?;
-        let mut v: Vec<(u64, u64)> = classes.into_iter().filter(|(_, n)| *n > 0).collect();
-        v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        st.classes = v;
+        classes.retain(|&(_, n)| n > 0);
+        classes.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
     }
-    update_charsets(snap, &cache, rdf_type, &mut st)?;
-    Ok(st)
+    update_charsets(snap, &cache, rdf_type, st, pool, credit)?;
+    Ok(result)
 }
 
 /// How a partial compaction places a holder whose set is not kept. While the remainder
@@ -739,12 +804,21 @@ impl Placing {
 
     /// The kept sets, the remainder (when there is one) and the holders outside the kept
     /// sets.
-    fn finish(mut self, cap: usize) -> Result<(Vec<CharSet>, Option<Rest>, u64)> {
+    fn finish(
+        mut self,
+        cap: usize,
+        retained: &mut MemoryLease,
+    ) -> Result<(Vec<CharSet>, Option<Rest>, u64)> {
         if self.rest.is_some() && self.sets.len() > cap {
             let evicted = self.sets.len() - cap;
             let widest = self.sets.keys().map(|set| set.len()).max().unwrap_or(0);
             self.admit(self.items.min(evicted.saturating_mul(widest)))?;
         }
+        // Transfer the grant without a release/reacquire gap. Subject
+        // arrays remain live while the node remainder is still growing.
+        retained
+            .try_merge(&mut self.credit)
+            .expect("same statistics pool");
         Ok(match self.rest {
             Some(mut r) => {
                 let kept = correlations::keep_top(self.sets, cap, &mut r);
@@ -847,6 +921,8 @@ fn update_charsets(
     cache: &BlockCache,
     rdf_type: Option<u64>,
     st: &mut Stats,
+    pool: &ParentHandle,
+    retained: &mut MemoryLease,
 ) -> Result<()> {
     let d = &snap.delta;
     if d.is_empty() {
@@ -855,12 +931,11 @@ fn update_charsets(
     let touched = |p: Perm| groups(&d.ins[p.index()], &d.del[p.index()], 1).map(|(k, _)| k[0]);
     let mut subjects = touched(Perm::Spo).peekable();
     let mut objects = touched(Perm::Ops).peekable();
-    let pool = incremental_pool()?;
     let mut subject_sets = Placing::new(
         std::mem::take(&mut st.charsets),
         st.correlations.get().map(|c| &c.subject_rest),
         st.charset_others,
-        &pool,
+        pool,
     )?;
     let mut node_sets = st
         .correlations
@@ -870,7 +945,7 @@ fn update_charsets(
                 std::mem::take(&mut c.node_sets),
                 Some(&c.node_rest),
                 c.node_rest.n,
-                &pool,
+                pool,
             )
         })
         .transpose()?;
@@ -926,12 +1001,12 @@ fn update_charsets(
             replace(place, &old, &new)?;
         }
     }
-    let (kept, rest, others) = subject_sets.finish(MAX_CHARSETS)?;
+    let (kept, rest, others) = subject_sets.finish(MAX_CHARSETS, retained)?;
     st.charsets = kept;
     st.charset_others = others;
     if let (Some(c), Some(r), Some(place)) = (st.correlations.get_mut(), rest, node_sets) {
         c.subject_rest = r;
-        let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS)?;
+        let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS, retained)?;
         c.node_sets = kept;
         if let Some(r) = rest {
             c.node_rest = r;
@@ -954,6 +1029,67 @@ mod tests {
             delta_quads: delta,
             ..Default::default()
         }
+    }
+
+    // Leave exactly `bytes` free in the real collector pool.
+    fn tight_pool(bytes: u64) -> (ParentHandle, MemoryLease) {
+        let pool = incremental_pool().unwrap();
+        let Err(sparkles_budget::ParentRefused::Limit { limit, .. }) = pool.reserve(u64::MAX)
+        else {
+            panic!("expected a finite shared grant")
+        };
+        let other = pool.reserve(limit - bytes).unwrap();
+        (pool, other)
+    }
+
+    #[test]
+    fn incremental_copy_and_growth_are_admitted_before_allocation() {
+        let base = Stats {
+            predicates: vec![PredicateStat {
+                p: 1,
+                ..Default::default()
+            }],
+            graphs: vec![(2, 1)],
+            classes: vec![(3, 1)],
+            charsets: vec![CharSet {
+                preds: vec![1],
+                subjects: 1,
+                triples: vec![1],
+            }],
+            ..Default::default()
+        };
+        let bytes = base.heap_bytes();
+        let (pool, _other) = tight_pool(bytes);
+        let last_byte = pool.reserve(1).unwrap();
+        assert!(matches!(
+            ChargedStats::copy_from(&base, &pool),
+            Err(Error::BudgetExceeded(_))
+        ));
+        drop(last_byte);
+        let mut result = ChargedStats::copy_from(&base, &pool).unwrap();
+        let rows = &mut result.value.graphs;
+        let before = rows.capacity();
+        assert!(matches!(
+            count_entry(rows, 1, (4, 0), |g| g.0, &mut result.credit),
+            Err(Error::BudgetExceeded(_))
+        ));
+        assert_eq!(rows.capacity(), before);
+        assert_eq!(*rows, base.graphs);
+        drop(result);
+        assert!(pool.reserve(bytes).is_ok());
+    }
+
+    #[test]
+    fn finished_sets_retain_credit_until_consumed() {
+        let (pool, _other) = tight_pool(272);
+        let mut place = Placing::new(Vec::new(), None, 0, &pool).unwrap();
+        place.add(&[1], &[1]).unwrap();
+        let mut result = ChargedStats::copy_from(&Stats::default(), &pool).unwrap();
+        let (kept, _, _) = place.finish(1, &mut result.credit).unwrap();
+        result.value.charsets = kept;
+        assert!(pool.reserve(1).is_err());
+        drop(result);
+        assert!(pool.reserve(1).is_ok());
     }
 
     #[test]

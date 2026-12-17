@@ -623,23 +623,9 @@ impl Builder {
         &self,
         sources: &[Source],
     ) -> std::result::Result<(), (usize, AddSourceError)> {
-        use crate::io::{ParseMode, SourceData};
         let mut start = 0;
         while start < sources.len() {
-            let window = sources[start..]
-                .iter()
-                .take(self.memory.workers)
-                .take_while(|s| {
-                    s.parse_mode != ParseMode::Buffered
-                        && s.format.rdf().is_some()
-                        && match &s.data {
-                            SourceData::Bytes(_) => true,
-                            // Never open a FIFO ahead of its turn.
-                            SourceData::File(path) => path.is_file(),
-                            SourceData::Reader(_) => false,
-                        }
-                })
-                .count();
+            let window = lines::document_window(&sources[start..], self.memory);
             if window < 2 {
                 self.add_source_classified(&sources[start])
                     .map_err(|e| (start, e))?;

@@ -30,8 +30,8 @@ impl StatsCredit for sparkles_budget::MemoryLease {
     }
 }
 
-/// Incremental subject and node maps share the builder's collector
-/// allowance. Each keeps the high-water charge for its hash table.
+/// Incremental arrays and both signature maps share the builder's
+/// collector allowance through serialization.
 pub(crate) fn incremental_pool() -> Result<sparkles_budget::ParentHandle, Error> {
     let plan = memory::BuildPlan::new(&mut super::BuildOptions::default())?;
     Ok(memory::pool(plan.share(512)))
@@ -475,7 +475,8 @@ impl<C: StatsCredit> StatsCollector<C> {
                 for ps in &mut stats.predicates {
                     ps.distinct_objects = m.get(&ps.p).copied().unwrap_or(0);
                 }
-                self.classes.sort_by_key(|&(_, n)| Reverse(n));
+                self.classes
+                    .sort_unstable_by_key(|&(class, n)| (Reverse(n), class));
                 stats.classes = self.classes;
             }
             Perm::Gspo => {
@@ -491,6 +492,16 @@ impl<C: StatsCredit> StatsCollector<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_ranking_breaks_ties_by_id() {
+        let pool = memory::pool(1024);
+        let mut col = StatsCollector::new(Perm::Pos, None, pool.reserve(0).unwrap());
+        col.classes = vec![(9, 2), (3, 1), (4, 2), (8, 3)];
+        let mut stats = Stats::default();
+        let _credit = col.finish(&mut stats);
+        assert_eq!(stats.classes, [(8, 3), (4, 2), (9, 2), (3, 1)]);
+    }
 
     #[test]
     fn type_class_growth_is_admitted_before_allocation_and_released_on_failure() {

@@ -7,6 +7,52 @@ use crate::io::{QuadSink, RdfFormat, SinkAdapter, Source, SourceData};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
+fn record_limit(plan: BuildPlan) -> usize {
+    (plan.key_bytes / 2).min(16 * MIB)
+}
+
+// The inline sparkles-io line splitter grows in 2 MiB chunks *before*
+// calling Lines::read. Allow a trailing CR, one more chunk to find the
+// boundary, and both allocations while growing or replacing a buffer.
+fn line_slot(plan: BuildPlan) -> usize {
+    2 * (record_limit(plan) + 1 + 2 * MIB)
+}
+
+fn line_based(src: &Source) -> bool {
+    matches!(
+        src.format.rdf(),
+        Some(RdfFormat::NTriples | RdfFormat::NQuads)
+    )
+}
+
+/// Reserve equal shares before scheduling the window. Narrow a window
+/// containing line streams rather than lowering the legal record length.
+pub(super) fn document_window(sources: &[Source], plan: BuildPlan) -> usize {
+    let mut slots = plan.workers;
+    let mut count = 0;
+    for src in sources.iter().take(plan.workers) {
+        if src.parse_mode == crate::io::ParseMode::Buffered
+            || src.format.rdf().is_none()
+            || !match &src.data {
+                SourceData::Bytes(_) => true,
+                // Never open a FIFO ahead of its turn.
+                SourceData::File(path) => path.is_file(),
+                SourceData::Reader(_) => false,
+            }
+        {
+            break;
+        }
+        if line_based(src) {
+            slots = slots.min(plan.share(128) / line_slot(plan));
+        }
+        if count >= slots {
+            break;
+        }
+        count += 1;
+    }
+    count.max(1)
+}
+
 pub(super) fn parse<S: QuadSink>(
     src: &Source,
     plan: BuildPlan,
@@ -19,11 +65,19 @@ pub(super) fn parse<S: QuadSink>(
         // Do not multiply the default Turtle/TriG probe by the number
         // of sources. A smaller explicit source allowance still wins.
         let share = plan.share(128) / documents;
+        if line_based(src) && line_slot(plan) > share {
+            return Err(exceeded(
+                plan.share(128),
+                line_slot(plan).saturating_mul(documents),
+            ));
+        }
         let default = match src.format.rdf() {
             Some(RdfFormat::Turtle | RdfFormat::TriG) => 128 * MIB,
             _ => 8 * MIB,
         };
-        input.auto_buffer_bytes = Some(src.auto_buffer_bytes.unwrap_or(default).min(share));
+        // The probe may own both allocations during growth, plus its read block.
+        let probe = share.saturating_sub(128 << 10) / 2;
+        input.auto_buffer_bytes = Some(src.auto_buffer_bytes.unwrap_or(default).min(probe));
     }
     let Some(limit) = stream_limit(src, plan)? else {
         return sparkles_io::io::parse_source_ref(&input, workers, || SinkAdapter(make_sink()));
@@ -37,13 +91,10 @@ pub(super) fn parse<S: QuadSink>(
 }
 
 fn stream_limit(src: &Source, plan: BuildPlan) -> Result<Option<usize>> {
-    if !matches!(
-        src.format.rdf(),
-        Some(RdfFormat::NTriples | RdfFormat::NQuads)
-    ) {
+    if !line_based(src) {
         return Ok(None);
     }
-    let limit = (plan.key_bytes / 2).min(16 * MIB);
+    let limit = record_limit(plan);
     // A small plain slice cannot contain an oversized line. Keep the
     // mapped parser for these files and its up-front input budget check.
     if src.codec()? == Codec::None {
@@ -561,8 +612,8 @@ mod tests {
         for i in 0..8 {
             let path = dir.path().join(format!("part-{i}.nt.gz"));
             let data = match i {
-                5 => format!("{}broken\n", "<urn:s> <urn:p> <urn:o> .\n".repeat(10000)),
-                6 => "broken right away\n".to_string(),
+                4 => format!("{}broken\n", "<urn:s> <urn:p> <urn:o> .\n".repeat(10000)),
+                5 => "broken right away\n".to_string(),
                 _ => format!("<urn:s{i}> <urn:p> <urn:o> .\n"),
             };
             std::fs::write(&path, gzip(data.as_bytes())).unwrap();
@@ -578,16 +629,47 @@ mod tests {
         });
         let err = store.load(&inputs).unwrap_err();
         assert!(
-            matches!(&err, Error::RdfParse(s) if s.contains("part-5.nt.gz")),
+            matches!(&err, Error::RdfParse(s) if s.contains("part-4.nt.gz")),
             "{err}"
         );
         assert_eq!(store.head_commit().seq, 0);
         let mut damaged = gzip(&b"<urn:s> <urn:p> <urn:o> .\r\n".repeat(10000));
         damaged.truncate(damaged.len() - 5);
-        std::fs::write(dir.path().join("part-5.nt.gz"), damaged).unwrap();
-        assert!(store.load(&inputs[..6]).is_err());
+        std::fs::write(dir.path().join("part-4.nt.gz"), damaged).unwrap();
+        assert!(store.load(&inputs[..5]).is_err());
         assert!(store.snapshot().is_empty());
-        assert_eq!(store.load(&inputs[..5]).unwrap(), 5);
+        assert_eq!(store.load(&inputs[..4]).unwrap(), 4);
+    }
+
+    #[test]
+    fn concurrent_line_records_require_admission_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions {
+            threads: 12,
+            ..Default::default()
+        };
+        let plan = BuildPlan::for_capacity(&mut opts, None).unwrap();
+        let builder = Builder::with_plan(dir.path(), opts, plan).unwrap();
+        let data = gzip(format!("#{}\r\n", "x".repeat(15 * MIB)).as_bytes());
+        let sources: Vec<_> = [RdfFormat::NTriples, RdfFormat::NQuads]
+            .into_iter()
+            .cycle()
+            .take(12)
+            .map(|format| Source::from_bytes(data.clone(), format, None))
+            .collect();
+        let window = document_window(&sources, plan);
+        assert!(window > 1 && window * line_slot(plan) <= plan.share(128));
+        assert!((window + 1) * line_slot(plan) > plan.share(128));
+        builder
+            .add_sources_classified(&sources)
+            .map_err(|(_, e)| e.into_inner())
+            .unwrap();
+        for src in &sources[..2] {
+            assert!(matches!(
+                builder.parse_document(src, 12),
+                Err(AddSourceError::Source(Error::BudgetExceeded(_)))
+            ));
+        }
     }
 
     #[test]
