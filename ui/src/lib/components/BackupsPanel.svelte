@@ -61,6 +61,17 @@
 
   $effect(() => {
     void name;
+    void branch;
+    loaded = null;
+    error = null;
+    backupFor = null;
+    repositories = [];
+    showAll = false;
+    return () => runs.abortAll();
+  });
+
+  $effect(() => {
+    void branch;
     void refreshKey;
     void load();
   });
@@ -81,21 +92,31 @@
   );
 
   async function backupNow() {
+    const owns = runs.claim('backup-now');
+    const dataset = name;
     try {
-      repositories = await b.listRepositories();
+      const list = await b.listRepositories();
+      if (owns()) repositories = list;
     } catch {
-      repositories = [];
+      if (owns()) repositories = [];
     }
-    backupFor = name;
+    if (owns()) backupFor = dataset;
   }
 
   $effect(() => {
     // the repository list decides which delete buttons show
-    if (admin && loaded?.kind === 'ok')
+    if (admin && loaded?.kind === 'ok') {
+      let current = true;
       b.listRepositories().then(
-        (r) => (repositories = r),
+        (r) => {
+          if (current) repositories = r;
+        },
         () => {},
       );
+      return () => {
+        current = false;
+      };
+    }
   });
 </script>
 

@@ -7,6 +7,8 @@
   import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtDuration, fmtInt, fmtTime } from '$lib/format';
   import { fmtSeconds, hitRatio, requestRows, type RequestRow } from '$lib/metrics';
+  import { connectionStatus } from '$lib/shell';
+  import { LatestRun } from '$lib/supersede';
   import { poll, type PollRetry } from '$lib/poll';
   import Icon from '$components/Icon.svelte';
   import ModelsSettings from '$components/ModelsSettings.svelte';
@@ -34,12 +36,23 @@
   let busy = $state<Record<string, boolean>>({});
   let taskRefresh = $state(0);
 
+  const runs = new LatestRun();
+  let readyAt = $state(0);
+  let metricsAt = $state(0);
+  let interval = $state(0);
+  const freshness = (at: number, error: string | null) =>
+    !at
+      ? 'No sample'
+      : `${error || now - at > 2 * STATUS_POLL_MS ? 'Stale · last success' : 'Checked'} ${fmtTime(new Date(at).toISOString())}`;
+
   let infoJson = '';
 
   /** Loads the server document; true when something besides the uptime changed. */
   async function load(retry?: PollRetry): Promise<boolean> {
+    const owns = runs.claim('info');
     try {
       const next = await api.serverInfo(retry);
+      if (!owns()) return false;
       info = next;
       fetchedAt = Date.now();
       error = null;
@@ -48,34 +61,46 @@
       infoJson = json;
       return changed;
     } catch (e) {
-      error = api.errorMessage(e);
+      if (owns()) error = api.errorMessage(e);
       return false;
     }
   }
 
   async function loadStatus(retry?: PollRetry) {
+    const owns = runs.claim('status');
     await auth.ensure();
-    const [r, m] = await Promise.allSettled([
-      api.ready(),
-      auth.hasServer('metrics')
+    if (!owns()) return;
+    await Promise.all([
+      api.ready().then(
+        (value) => {
+          if (!owns()) return;
+          readiness = value;
+          readyAt = Date.now();
+          readyError = null;
+        },
+        (e) => {
+          if (owns()) readyError = api.errorMessage(e);
+        },
+      ),
+      (auth.hasServer('metrics')
         ? api.metricsSnapshot(undefined, retry)
-        : Promise.reject(new Error('requires the metrics permission')),
+        : Promise.reject(new Error('requires the metrics permission'))
+      ).then(
+        (value) => {
+          if (!owns()) return;
+          const at = performance.now();
+          interval = prev ? (at - prev.at) / 1000 : 0;
+          rows = requestRows(value, prev?.snap ?? null, interval);
+          prev = { snap: value, at };
+          snap = value;
+          metricsAt = Date.now();
+          metricsError = null;
+        },
+        (e) => {
+          if (owns()) metricsError = api.errorMessage(e);
+        },
+      ),
     ]);
-    if (r.status === 'fulfilled') {
-      readiness = r.value;
-      readyError = null;
-    } else {
-      readyError = api.errorMessage(r.reason);
-    }
-    if (m.status === 'fulfilled') {
-      const at = performance.now();
-      rows = requestRows(m.value, prev?.snap ?? null, prev ? (at - prev.at) / 1000 : 0);
-      prev = { snap: m.value, at };
-      snap = m.value;
-      metricsError = null;
-    } else {
-      metricsError = api.errorMessage(m.reason);
-    }
   }
 
   onMount(() => {
@@ -87,6 +112,7 @@
     const infoPoller = poll(load, { interval: INFO_POLL_MS, maxIdle: INFO_MAX_POLL_MS });
     const statusPoller = poll(loadStatus, { interval: STATUS_POLL_MS });
     return () => {
+      runs.abortAll();
       clearInterval(tick);
       infoPoller.stop();
       statusPoller.stop();
@@ -164,6 +190,7 @@
   );
   const limits = $derived(snap?.limits ?? info?.limits ?? null);
 
+  const connection = $derived(connectionStatus(app.online, app.checkedAt, now, app.lastPingMs));
   const uptime = $derived(info ? info.uptimeSeconds + (now - fetchedAt) / 1000 : 0);
   const totalQuads = $derived(info?.datasets.reduce((a, d) => a + d.quads, 0) ?? 0);
   const origin = typeof location !== 'undefined' ? location.origin : '';
@@ -207,22 +234,25 @@
   {/if}
 
   <section class="panel status">
-    <div class="pulse" class:on={app.online} class:off={app.online === false}></div>
+    <div class="pulse" class:on={connection.online} class:off={connection.online === false}></div>
     <div class="grow">
       <div class="big">
-        {#if app.online === null}Checking…{:else if app.online}Up for {fmtDuration(
+        {#if connection.online === null}{connection.label}{:else if connection.online && info}Up for {fmtDuration(
             uptime,
-          )}{:else}Unreachable{/if}
+          )}{:else if connection.online}Connected{:else}Unreachable{/if}
       </div>
       <div class="muted">
         {[
           info ? `Started ${fmtTime(info.startedAt)}` : '',
-          app.lastPingMs != null ? `ping ${app.lastPingMs.toFixed(0)} ms` : '',
+          connection.online && app.lastPingMs != null ? `ping ${app.lastPingMs.toFixed(0)} ms` : '',
         ]
           .filter(Boolean)
           .join(', ')}
       </div>
     </div>
+    {#if info && (error || now - fetchedAt > INFO_MAX_POLL_MS * 2)}<span class="badge warn"
+        >Stale · last success {fmtTime(new Date(fetchedAt).toISOString())}</span
+      >{/if}
     {#if info}
       <dl class="stats">
         <div>
@@ -241,8 +271,15 @@
   <section class="panel">
     <div class="panel-head">
       <h2>Readiness</h2>
+      <span class="muted small">{freshness(readyAt, readyError)}</span>
       {#if readiness}
-        <span class="badge {readiness.ready ? 'ok' : 'danger'}">{readiness.status}</span>
+        <span
+          class="badge {readyError || now - readyAt > 2 * STATUS_POLL_MS
+            ? 'warn'
+            : readiness.ready
+              ? 'ok'
+              : 'danger'}">{readiness.status}</span
+        >
       {/if}
     </div>
     {#if readyError}
@@ -291,8 +328,9 @@
   <section class="panel" hidden={!auth.hasServer('metrics')}>
     <div class="panel-head">
       <h2>Requests</h2>
+      <span class="muted small">{freshness(metricsAt, metricsError)}</span>
       <span class="spacer"></span>
-      {#if snap}<span class="muted small">In flight: {inFlight}</span>{/if}
+      {#if snap && !metricsError}<span class="muted small">In flight: {inFlight}</span>{/if}
     </div>
     {#if metricsError}
       <div class="panel-body faint">Metrics are not available: {metricsError}</div>
@@ -303,7 +341,7 @@
             <tr>
               <th>Dataset</th><th>Operation</th><th class="num">Rate</th>
               <th class="num">Requests</th><th class="num">Failed</th>
-              <th class="num">p50</th><th class="num">p95</th>
+              <th class="num">p50</th><th class="num">p95</th><th>Latency window</th>
             </tr>
           </thead>
           <tbody>
@@ -321,18 +359,17 @@
                 >
                 <td class="num" title={r.windowed ? 'Last polling interval' : 'Since start'}
                   >{fmtSeconds(r.p95)}</td
-                >
+                ><td>{r.windowed ? `Last ${fmtSeconds(interval)}` : 'Since start or reset'}</td>
               </tr>
             {:else}
-              <tr><td colspan="7" class="faint">No requests yet.</td></tr>
+              <tr><td colspan="8" class="faint">No requests yet.</td></tr>
             {/each}
           </tbody>
         </table>
       </div>
       <p class="note faint">
-        Rates cover the last {STATUS_POLL_MS / 1000} s. Latency percentiles cover the same window when
-        it had traffic, and otherwise the time since the server started. Health checks, metrics and the
-        UI's own files are not counted.
+        Rates cover the time between comparable samples. A dash indicates no baseline. Health
+        checks, metrics and the UI's own files are not counted.
       </p>
     {:else}
       <div class="panel-body faint">Loading…</div>
@@ -343,7 +380,8 @@
     <div class="panel-head">
       <h2>Memory and caches</h2>
       <span class="spacer"></span>
-      {#if snap?.processResidentBytes != null}
+      <span class="muted small">{freshness(metricsAt, metricsError)}</span
+      >{#if snap?.processResidentBytes != null}
         <span class="muted small"
           >Process memory <strong>{fmtBytes(snap.processResidentBytes)}</strong></span
         >

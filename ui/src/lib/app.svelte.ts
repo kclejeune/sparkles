@@ -118,19 +118,23 @@ class AppState {
     return this.vocab[ds];
   }
 
+  #pingRequest = 0;
   async ping(retry?: PollRetry) {
+    const request = ++this.#pingRequest;
     const t0 = performance.now();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
       await api.ping(ctrl.signal, retry);
+      if (request !== this.#pingRequest) return;
       this.online = true;
       this.lastPingMs = performance.now() - t0;
     } catch {
+      if (request !== this.#pingRequest) return;
       this.online = false;
       this.lastPingMs = null;
     } finally {
-      this.checkedAt = Date.now();
+      if (request === this.#pingRequest) this.checkedAt = Date.now();
       clearTimeout(timer);
     }
   }

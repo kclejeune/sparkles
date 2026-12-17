@@ -25,17 +25,20 @@
   let expanded = $state<Record<string, boolean>>({});
   let shown = $state(30);
 
+  let request = 0;
   async function loadRuns() {
+    const id = ++request;
     if (!admin) return;
     try {
       const policies = await b.listPolicies();
       const lists = await Promise.all(policies.map((p) => b.policyRuns(p.name, 50)));
+      if (id !== request || !admin) return;
       runs = lists.flat().sort((x, y) => y.started.localeCompare(x.started));
       runsError = null;
     } catch (e) {
-      runsError = api.errorMessage(e);
+      if (id === request) runsError = api.errorMessage(e);
     } finally {
-      runsLoaded = true;
+      if (id === request) runsLoaded = true;
     }
   }
 

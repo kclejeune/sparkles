@@ -14,6 +14,7 @@
   let {
     repositories,
     admin,
+    fallback = false,
     readOnly = false,
     dataset = $bindable(''),
     refreshKey = 0,
@@ -21,6 +22,7 @@
     repositories: (b.Repository | b.RepositoryBrief)[];
     /** Server admin: every repository's listing; others see their datasets' backups. */
     admin: boolean;
+    fallback?: boolean;
     readOnly?: boolean;
     /** The dataset filter (kept in the URL by the page). */
     dataset?: string;
@@ -45,48 +47,49 @@
     const owns = runs.claim('backups');
     loading = true;
     const errors: string[] = [];
-    let all: b.BackupSummary[] = [];
-    if (admin) {
-      const repos = repositories.filter(b.isFull);
-      for (const r of repos.filter((r) => !r.status.reachable))
-        errors.push(`${r.name} is unreachable${r.status.error ? `: ${r.status.error}` : ''}`);
-      const got = await Promise.allSettled(
-        repos.filter((r) => r.status.reachable).map((r) => b.allRepositoryBackups(r.name)),
-      );
-      got.forEach((g, i) => {
-        if (g.status === 'fulfilled') all.push(...g.value);
-        else errors.push(`${repos[i].name}: ${api.errorMessage(g.reason)}`);
-      });
+    const all = new Map<string, b.BackupSummary>();
+    const sources: { name: string; read: () => Promise<b.BackupSummary[]> }[] = [];
+    if (admin && !fallback) {
+      for (const r of repositories.filter(b.isFull)) {
+        if (!r.status.reachable)
+          errors.push(`${r.name} is unreachable${r.status.error ? ': ' + r.status.error : ''}`);
+        else sources.push({ name: r.name, read: () => b.allRepositoryBackups(r.name) });
+      }
     } else {
-      const mine = app.datasets.filter((d) => auth.can(d.name, 'admin')).map((d) => d.name);
-      const got = await Promise.allSettled(mine.map((ds) => b.datasetBackups(ds)));
-      const seen = new Set<string>();
-      got.forEach((g, i) => {
-        if (g.status === 'rejected') errors.push(`${mine[i]}: ${api.errorMessage(g.reason)}`);
-        else
-          for (const x of g.value.backups) {
-            const key = `${x.repository}/${x.name}`;
-            if (!seen.has(key)) all.push(x);
-            seen.add(key);
-          }
-      });
+      for (const name of mine)
+        sources.push({ name, read: async () => (await b.datasetBackups(name)).backups });
     }
+    backups = [];
+    problems = [...errors];
+    await Promise.all(
+      sources.map(async ({ name, read }) => {
+        try {
+          const rows = await read();
+          if (!owns()) return;
+          for (const x of rows) all.set(JSON.stringify([x.repository, x.name]), x);
+          backups = [...all.values()].sort((x, y) => y.completed.localeCompare(x.completed));
+        } catch (e) {
+          if (owns()) problems = [...problems, `${name}: ${api.errorMessage(e)}`];
+        }
+      }),
+    );
     if (!owns()) return;
-    all = all.sort((x, y) => y.completed.localeCompare(x.completed));
-    backups = all;
-    problems = errors;
     loading = false;
     loaded = true;
     now = Date.now();
   }
 
-  // reload when asked, or when a repository comes, goes or changes reachability (not on
-  // every poll of the repository list)
-  const repoKey = $derived(repositories.map((r) => `${r.name}:${b.reachable(r)}`).join());
+  const mine = $derived(app.datasets.filter((d) => auth.can(d.name, 'admin')).map((d) => d.name));
+  const inventory = $derived(
+    JSON.stringify(admin && !fallback ? repositories.map((r) => [r.name, b.reachable(r)]) : mine),
+  );
   $effect(() => {
     void refreshKey;
-    void repoKey;
+    void inventory;
+    void admin;
+    void fallback;
     untrack(() => void load());
+    return () => runs.abortAll();
   });
 
   onMount(() => {

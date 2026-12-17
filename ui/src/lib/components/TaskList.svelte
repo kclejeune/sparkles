@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
@@ -30,11 +31,45 @@
 
   let now = $state(Date.now());
 
-  const shown = $derived(
-    taskFeed.tasks
-      .filter((t) => (!dataset || t.dataset === dataset) && (!filter || filter(t)))
-      .slice(0, limit),
-  );
+  const taskId = $derived(page.url.searchParams.get('task'));
+  const matches = (t: api.Task) => (!dataset || t.dataset === dataset) && (!filter || filter(t));
+  function taskLink(id: string | null) {
+    const url = new URL(page.url);
+    if (id) url.searchParams.set('task', id);
+    else url.searchParams.delete('task');
+    url.hash = 'tasks';
+    return url.pathname + url.search + url.hash;
+  }
+  let detail = $state<api.Task | null>(null);
+  let detailError = $state('');
+  const listed = $derived(taskFeed.tasks.find((t) => t.id === taskId && matches(t)));
+  $effect(() => {
+    const id = taskId;
+    const scope = dataset;
+    const path = page.url.href;
+    const current = listed;
+    void refreshKey;
+    detail = current ?? null;
+    detailError = '';
+    if (!id || current) return;
+    let retired = false;
+    const owns = () => !retired && dataset === scope && id === taskId && path === page.url.href;
+    api.getTask(id).then(
+      (t) => {
+        if (!owns()) return;
+        if (t.id === id && matches(t)) detail = t;
+        else detailError = 'This task belongs to a different target.';
+      },
+      (e) => {
+        if (owns()) detailError = api.errorMessage(e);
+      },
+    );
+    return () => {
+      retired = true;
+    };
+  });
+
+  const shown = $derived(taskFeed.tasks.filter(matches).slice(0, limit));
   const active = taskActive;
   /** Cancelling needs admin on the task's dataset, or server-admin for server tasks. */
   const mayCancel = (t: api.Task) =>
@@ -65,20 +100,39 @@
     void taskFeed.refresh();
   });
 
+  $effect(() => {
+    void dataset;
+    void filter;
+    return untrack(() => followTasks((t) => ondone?.(t), matches));
+  });
+
   onMount(() => {
-    const unfollow = followTasks(
-      (t) => ondone?.(t),
-      (t) => !dataset || t.dataset === dataset,
-    );
     // relative times only: no request
     const tick = setInterval(() => (now = Date.now()), 15_000);
     return () => {
-      unfollow();
       clearInterval(tick);
     };
   });
 </script>
 
+<div id="tasks">
+  {#if taskId}
+    <section aria-label="Selected task">
+      <a href={taskLink(null)}>Close task</a>
+      <p class="mono">Task {taskId}</p>
+      {#if detailError}<p class="error-box">{detailError}</p>
+      {:else if detail}
+        <p>
+          {detail.kind} · {detail.dataset || 'server'}
+          {detail.target ? '→ ' + detail.target : ''} · {detail.state} · {detail.startedAt}
+          {detail.finishedAt ?? ''}
+        </p>
+        <p>{detail.message ?? ''}</p>
+        {#if detail.detail != null}<pre>{JSON.stringify(detail.detail, null, 2)}</pre>{/if}
+      {:else}Loading task…{/if}
+    </section>
+  {/if}
+</div>
 {#if taskFeed.error}
   <div class="error-box">
     <strong>Could not load tasks.</strong> <span class="muted">{taskFeed.error}</span>
@@ -90,7 +144,7 @@
     {#each shown as t (t.id)}
       <li class={t.state}>
         <span class="state" title={t.state}></span>
-        <span class="kind" title={t.kind}>{t.kind}</span>
+        <a class="kind" href={taskLink(t.id)} title="Task {t.id}">{t.kind}</a>
         {#if !dataset}
           <span class="ds mono" title={t.dataset ? t.target : 'Server task'}
             >{t.dataset || t.target || 'server'}</span
@@ -137,6 +191,12 @@
 {/if}
 
 <style>
+  #tasks {
+    overflow-wrap: anywhere;
+  }
+  pre {
+    white-space: pre-wrap;
+  }
   .none {
     padding: 4px 0;
     font-size: var(--fs-sm);

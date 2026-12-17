@@ -56,13 +56,21 @@ export function requestRows(
   seconds: number,
 ): RequestRow[] {
   const key = (r: RequestSeries) => `${r.dataset}\u0000${r.operation}`;
+  if (
+    prev &&
+    (cur.uptimeSeconds < prev.uptimeSeconds ||
+      cur.bucketBounds.length !== prev.bucketBounds.length ||
+      cur.bucketBounds.some((bound, i) => bound !== prev!.bucketBounds[i]))
+  )
+    prev = null;
   const before = new Map((prev?.requests ?? []).map((r) => [key(r), r]));
   return cur.requests
     .filter((r) => r.count > 0)
     .map((r) => {
       const old = before.get(key(r));
       const window = bucketDelta(r.buckets, old?.buckets);
-      const recent = window[window.length - 1] > 0 && old !== undefined;
+      const comparable = old && r.count >= old.count && window !== r.buckets && seconds > 0;
+      const recent = !!comparable && window[window.length - 1] > 0;
       const hist = recent ? window : r.buckets;
       const delta = old && r.count >= old.count ? r.count - old.count : r.count;
       return {
@@ -70,7 +78,7 @@ export function requestRows(
         dataset: r.dataset,
         operation: r.operation,
         count: r.count,
-        rate: prev && seconds > 0 ? delta / seconds : null,
+        rate: comparable ? delta / seconds : null,
         failedPct: r.count ? (100 * (r.count - (r.outcomes.ok ?? 0))) / r.count : 0,
         outcomes: r.outcomes,
         p50: histogramQuantile(0.5, cur.bucketBounds, hist),

@@ -20,6 +20,7 @@ class TaskFeed {
   error = $state<string | null>(null);
   loaded = $state(false);
   #listeners = new Set<Listener>();
+  #request = 0;
   #poller: Poller | null = null;
 
   /**
@@ -38,6 +39,7 @@ class TaskFeed {
     return () => {
       this.#listeners.delete(fn);
       if (this.#listeners.size === 0) {
+        this.#request++;
         this.#poller?.stop();
         this.#poller = null;
       }
@@ -50,15 +52,19 @@ class TaskFeed {
   }
 
   async #load(retry: PollRetry): Promise<boolean> {
+    const request = ++this.#request;
     try {
       const list = await api.listTasks(retry);
+      if (request !== this.#request) return false;
       list.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
       this.tasks = list;
       this.error = null;
     } catch (e) {
+      if (request !== this.#request) return false;
       this.error = api.errorMessage(e);
+      return false;
     } finally {
-      this.loaded = true;
+      if (request === this.#request) this.loaded = true;
     }
     for (const fn of this.#listeners) fn(this.tasks);
     return this.tasks.some(taskActive);
@@ -80,8 +86,9 @@ export function followTasks(
   let first = true;
   return taskFeed.subscribe((list) => {
     for (const t of list) {
+      if (!mine(t)) continue;
       if (taskActive(t)) running.add(t.id);
-      else if (running.has(t.id) || (!first && !seen.has(t.id) && mine(t))) {
+      else if (running.has(t.id) || (!first && !seen.has(t.id))) {
         running.delete(t.id);
         ondone(t);
       }

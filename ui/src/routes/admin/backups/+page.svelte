@@ -40,20 +40,26 @@
     error instanceof api.ApiError && (error.status === 404 || error.status === 501),
   );
 
+  let request = 0;
   async function loadRepositories() {
+    const id = ++request;
     try {
-      repositories = await b.listRepositories();
+      const next = await b.listRepositories();
+      if (id !== request) return;
+      repositories = next;
       error = null;
       // repositories and policies share one namespace; the count shows on the tab
       if (admin)
         b.listPolicies().then(
-          (p) => (policyNames = p.map((x) => x.name)),
+          (p) => {
+            if (id === request) policyNames = p.map((x) => x.name);
+          },
           () => {},
         );
     } catch (e) {
-      error = e as Error;
+      if (id === request) error = e as Error;
     } finally {
-      loaded = true;
+      if (id === request) loaded = true;
     }
   }
 
@@ -97,7 +103,11 @@
     // Repositories, policies and backups change through this page or through backup
     // tasks (scheduled policy runs included), so there is no timer of their own: the
     // page reloads when a backup task finishes, which the shared task poller reports.
-    return followTasks(reload, b.isBackupTask);
+    const stop = followTasks(reload, b.isBackupTask);
+    return () => {
+      request++;
+      stop();
+    };
   });
 
   const reachableCount = $derived(repositories.filter(b.reachable).length);
@@ -157,7 +167,14 @@
     <div class="tabpanel" role="tabpanel" id="panel-{tab}" aria-labelledby="tab-{tab}">
       {#if tab === 'backups'}
         {#if loaded}
-          <BackupsTable {repositories} {admin} {readOnly} bind:dataset refreshKey={kick} />
+          <BackupsTable
+            {repositories}
+            fallback={!!error}
+            {admin}
+            {readOnly}
+            bind:dataset
+            refreshKey={kick}
+          />
         {/if}
       {:else if tab === 'repositories'}
         <RepositoriesTab {repositories} {admin} {readOnly} {policyNames} onchanged={reload} />

@@ -2938,7 +2938,16 @@ const server = http.createServer(async (req, res) => {
         }
         case 'stats':
           if (!ds) return fail(res, 404, `No such dataset: ${name}`);
-          return send(res, 200, stats(ds));
+          {
+            const at = resolveAt(ds, url.searchParams.get('at'));
+            if (at.error) return send(res, ...at.error);
+            const view = at.store ? pastView(ds, at.store) : ds;
+            return send(res, 200, {
+              ...stats(view),
+              commit: at.seq,
+              at: at.headers['Sparkles-At'] ?? null,
+            });
+          }
         case 'schema': {
           if (!ds) return fail(res, 404, `No such dataset: ${name}`);
           const limit = Number(url.searchParams.get('limit') ?? 1000);

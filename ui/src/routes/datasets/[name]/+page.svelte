@@ -200,7 +200,7 @@
 
   /** Show another branch. The choice lives in the URL, so a link opens the same branch. */
   function selectBranch(b: string) {
-    goto(withParams({ branch: b === MAIN ? null : b }), {
+    goto(withParams({ branch: b === MAIN ? null : b, at: null, task: null }), {
       keepFocus: true,
       noScroll: true,
     });
@@ -219,7 +219,7 @@
     { id: 'settings', label: 'Settings', icon: 'filter' },
   ];
   function setTab(t: Tab) {
-    goto(withParams({ tab: t === 'overview' ? null : t }), {
+    goto(withParams({ tab: t === 'overview' ? null : t, at: null, task: null }), {
       // a tab is a step that Back returns to (ROADMAP item 633)
       keepFocus: true,
       noScroll: true,
@@ -257,6 +257,11 @@
   let stats = $state<api.DatasetStats | null>(null);
   let statsError = $state<api.ApiError | Error | null>(null);
   /** The state the figures describe (`at=`): empty for the head. */
+  const requestedAt = $derived(tab === 'overview' ? (page.url.searchParams.get('at') ?? '') : '');
+  const revision = $derived(validAt(requestedAt) ? (normalizeAt(requestedAt) ?? '') : requestedAt);
+  const statsScope = $derived({ target, revision, session: branchSession });
+  const readAt = $derived(revision && stats?.commit != null ? `commit:${stats.commit}` : revision);
+  let statsRequest = 0;
   let statsAt = $state('');
   const statsAtOk = $derived(validAt(statsAt));
   let loading = $state(false);
@@ -276,26 +281,46 @@
   });
 
   async function loadStats() {
+    const scope = statsScope;
+    const request = ++statsRequest;
+    const current = () => request === statsRequest && scope === statsScope;
     loading = true;
     try {
-      const at = statsAtOk ? (normalizeAt(statsAt) ?? undefined) : undefined;
-      stats = await api.datasetStats(target, at);
+      const at = normalizeAt(scope.revision) ?? undefined;
+      const result = await api.datasetStats(scope.target, at);
+      if (!current()) return;
+      if (
+        at &&
+        (result.at !== at ||
+          result.commit == null ||
+          (at.startsWith('commit:') && Number(at.slice(7)) !== result.commit))
+      )
+        throw new Error('The server did not confirm the requested revision.');
+      stats = result;
       statsError = null;
     } catch (e) {
-      statsError = e as Error;
+      if (current()) statsError = e as Error;
     } finally {
-      loading = false;
+      if (current()) loading = false;
     }
   }
 
-  // only a new name or branch resets the page: reloading the prefixes (refreshAll) must
+  function showStats(value: string) {
+    if (!validAt(value)) return;
+    const at = normalizeAt(value) ?? '';
+    if (at === revision) void loadStats();
+    else void goto(withParams({ at: at || null, task: null }), { keepFocus: true, noScroll: true });
+  }
+
+  // Only a new target or revision resets the page. Reloading the prefixes must
   // not unmount the panels and their open dialogs
   $effect(() => {
     if (!name) return;
-    const ds = target;
+    const { target: ds, revision: at } = statsScope;
     untrack(() => {
       stats = null;
-      statsAt = '';
+      statsError = null;
+      statsAt = at;
       void app.loadPrefixes(ds);
       void loadStats();
     });
@@ -707,11 +732,11 @@ ex:PersonShape a sh:NodeShape ;
   function openQuery() {
     app.setDataset(name);
     app.queryBranch = branch ?? '';
-    app.queryAt = '';
+    app.queryAt = readAt;
     goto(resolve('/query'));
   }
   const explore = (iri: string) =>
-    `${resolve('/explore')}?ds=${encodeURIComponent(name)}&iri=${encodeURIComponent(iri)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`;
+    `${resolve('/explore')}?ds=${encodeURIComponent(name)}&iri=${encodeURIComponent(iri)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}${readAt ? `&at=${encodeURIComponent(readAt)}` : ''}`;
 </script>
 
 <svelte:window
@@ -860,7 +885,7 @@ ex:PersonShape a sh:NodeShape ;
         ><Icon name="query" size={14} /> Query</button
       >
       <a class="btn" data-primary href={explore('')}><Icon name="explore" size={14} /> Explore</a>
-      {#if auth.can(name, 'admin')}
+      {#if !revision && auth.can(name, 'admin')}
         <button
           class="btn"
           aria-label="Clone"
@@ -884,7 +909,7 @@ ex:PersonShape a sh:NodeShape ;
   </header>
 
   <!-- the state the page shows: a branch, and a past state of the figures -->
-  {#if (hasBranches && branchList) || (tab === 'overview' && stats)}
+  {#if (hasBranches && branchList) || (tab === 'overview' && (stats || revision))}
     <div class="page-context">
       {#if hasBranches && branchList}
         <label class="form-row" title="The branch this page shows">
@@ -901,13 +926,13 @@ ex:PersonShape a sh:NodeShape ;
           </select>
         </label>
       {/if}
-      {#if tab === 'overview' && stats}
+      {#if tab === 'overview' && (stats || revision)}
         <!-- the state the figures describe -->
         <form
           class="stats-at"
           onsubmit={(e) => {
             e.preventDefault();
-            void loadStats();
+            showStats(statsAt);
           }}
         >
           <label
@@ -924,16 +949,15 @@ ex:PersonShape a sh:NodeShape ;
             />
           </label>
           <button class="btn" disabled={!statsAtOk || loading}>Show</button>
-          {#if stats.at}
-            <span class="badge past" title="These figures describe a past state ({stats.at})"
-              >commit {stats.commit}</span
+          {#if revision}
+            <span class="badge past" title="Historical statistics. Return to head for live actions."
+              >Historical · {stats ? `commit ${stats.commit}` : revision}</span
             >
             <button
               type="button"
               class="btn ghost sm"
               onclick={() => {
-                statsAt = '';
-                void loadStats();
+                showStats('');
               }}>Back to head</button
             >
           {/if}
@@ -1036,401 +1060,409 @@ ex:PersonShape a sh:NodeShape ;
             value: fmtInt(stats.classes.length) + (stats.classes.length >= 100 ? '+' : ''),
             label: stats.classes.length === 1 ? 'class' : 'classes',
           },
-          info?.type === 'mem'
-            ? { key: 'disk', value: 'In memory', label: '' }
-            : {
-                key: 'disk',
-                value: fmtBytes(stats.diskBytes),
-                label: stats.quota?.maxBytes
-                  ? `of ${fmtBytes(stats.quota.maxBytes)} on disk`
-                  : 'on disk',
-              },
+          ...(revision
+            ? []
+            : [
+                info?.type === 'mem'
+                  ? { key: 'disk', value: 'In memory', label: '' }
+                  : {
+                      key: 'disk',
+                      value: fmtBytes(stats.diskBytes),
+                      label: stats.quota?.maxBytes
+                        ? `of ${fmtBytes(stats.quota.maxBytes)} on disk`
+                        : 'on disk',
+                    },
+              ]),
         ]}
       />
     </div>
 
     <div class="cols">
       <div class="col">
-        <!-- storage: base vs delta -->
-        <section class="panel">
-          <div class="panel-head">
-            <h2>Storage</h2>
-            <span class="spacer"></span>
-            {#if auth.can(name, 'admin')}
-              <button
-                class="btn sm"
-                onclick={() => startTask('Compaction', () => api.compact(target))}
-                disabled={acting != null || !delta?.dirty}
-                title={delta?.dirty
-                  ? 'Merge pending updates into a freshly sorted base index'
-                  : 'Nothing to compact'}
-              >
-                <Icon name="layers" size={13} /> Compact
-              </button>
-              <button
-                class="btn sm"
-                onclick={() => startTask('Dump', () => api.backup(name))}
-                disabled={acting != null || branch != null}
-                title={branch
-                  ? 'Dumps cover main. Open main to write one.'
-                  : "Write a zstd-compressed N-Quads dump (.nq.zst) into the server's backup directory"}
-              >
-                <Icon name="download" size={13} /> Server dump
-              </button>
-            {/if}
-          </div>
-          <div class="panel-body storage">
-            {#if delta}
-              <div
-                class="stack"
-                role="img"
-                aria-label="Base {stats.baseQuads} quads, {stats.deltaInserts} inserted, {stats.deltaDeletes} deleted"
-              >
-                <span class="base" style:width="{delta.base}%"></span>
-                <span class="del" style:width="{delta.del}%"></span>
-                <span class="ins" style:width="{delta.ins}%"></span>
-              </div>
-              <div class="stack-legend">
-                <span
-                  ><i class="base"></i>Base index <strong>{fmtInt(stats.baseQuads)}</strong></span
+        {#if !revision}
+          <!-- storage: base vs delta -->
+          <section class="panel">
+            <div class="panel-head">
+              <h2>Storage</h2>
+              <span class="spacer"></span>
+              {#if auth.can(name, 'admin')}
+                <button
+                  class="btn sm"
+                  onclick={() => startTask('Compaction', () => api.compact(target))}
+                  disabled={acting != null || !delta?.dirty}
+                  title={delta?.dirty
+                    ? 'Merge pending updates into a freshly sorted base index'
+                    : 'Nothing to compact'}
                 >
-                <span
-                  ><i class="ins"></i>Inserted since compaction
-                  <strong>+{fmtInt(stats.deltaInserts)}</strong></span
+                  <Icon name="layers" size={13} /> Compact
+                </button>
+                <button
+                  class="btn sm"
+                  onclick={() => startTask('Dump', () => api.backup(name))}
+                  disabled={acting != null || branch != null}
+                  title={branch
+                    ? 'Dumps cover main. Open main to write one.'
+                    : "Write a zstd-compressed N-Quads dump (.nq.zst) into the server's backup directory"}
                 >
-                <span
-                  ><i class="del"></i>Deleted <strong>−{fmtInt(stats.deltaDeletes)}</strong></span
-                >
-              </div>
-              <p class="faint note">
-                {delta.dirty
-                  ? 'Recent updates are kept apart from the sorted base index. Compacting merges them into the base.'
-                  : 'Everything is in the sorted base index. Nothing to compact.'}
-              </p>
-            {/if}
-            <div class="caches">
-              {#if stats.compaction && !stats.at}
-                {@const c = stats.compaction}
-                {@const sum = compactionSummary(c)}
-                {@const last = lastCompaction(c)}
-                <div class="cache" data-testid="auto-compaction">
-                  <span class="cname">Auto-compaction</span>
-                  <span><strong>{sum.label}</strong></span>
-                  <span class="faint">{sum.detail}</span>
-                  {#if last}<span class="faint">{last}</span>{/if}
-                  <span class="spacer"></span>
-                  {#if auth.can(name, 'admin') && !readOnly && c.serverEnabled}
-                    <button
-                      class="btn sm"
-                      onclick={() => toggleAutoCompaction(c)}
-                      disabled={acting != null}
-                      title={c.policy.enabled
-                        ? 'Stop compacting this dataset automatically'
-                        : 'Compact this dataset automatically when its delta grows'}
-                    >
-                      {c.policy.enabled ? 'Turn off' : 'Turn on'}
-                    </button>
-                  {/if}
-                </div>
+                  <Icon name="download" size={13} /> Server dump
+                </button>
               {/if}
-              {#if stats.resultCache}
-                {@const rc = stats.resultCache}
+            </div>
+            <div class="panel-body storage">
+              {#if delta}
+                <div
+                  class="stack"
+                  role="img"
+                  aria-label="Base {stats.baseQuads} quads, {stats.deltaInserts} inserted, {stats.deltaDeletes} deleted"
+                >
+                  <span class="base" style:width="{delta.base}%"></span>
+                  <span class="del" style:width="{delta.del}%"></span>
+                  <span class="ins" style:width="{delta.ins}%"></span>
+                </div>
+                <div class="stack-legend">
+                  <span
+                    ><i class="base"></i>Base index <strong>{fmtInt(stats.baseQuads)}</strong></span
+                  >
+                  <span
+                    ><i class="ins"></i>Inserted since compaction
+                    <strong>+{fmtInt(stats.deltaInserts)}</strong></span
+                  >
+                  <span
+                    ><i class="del"></i>Deleted <strong>−{fmtInt(stats.deltaDeletes)}</strong></span
+                  >
+                </div>
+                <p class="faint note">
+                  {delta.dirty
+                    ? 'Recent updates are kept apart from the sorted base index. Compacting merges them into the base.'
+                    : 'Everything is in the sorted base index. Nothing to compact.'}
+                </p>
+              {/if}
+              <div class="caches">
+                {#if stats.compaction && !stats.at}
+                  {@const c = stats.compaction}
+                  {@const sum = compactionSummary(c)}
+                  {@const last = lastCompaction(c)}
+                  <div class="cache" data-testid="auto-compaction">
+                    <span class="cname">Auto-compaction</span>
+                    <span><strong>{sum.label}</strong></span>
+                    <span class="faint">{sum.detail}</span>
+                    {#if last}<span class="faint">{last}</span>{/if}
+                    <span class="spacer"></span>
+                    {#if auth.can(name, 'admin') && !readOnly && c.serverEnabled}
+                      <button
+                        class="btn sm"
+                        onclick={() => toggleAutoCompaction(c)}
+                        disabled={acting != null}
+                        title={c.policy.enabled
+                          ? 'Stop compacting this dataset automatically'
+                          : 'Compact this dataset automatically when its delta grows'}
+                      >
+                        {c.policy.enabled ? 'Turn off' : 'Turn on'}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+                {#if stats.resultCache}
+                  {@const rc = stats.resultCache}
+                  <div class="cache">
+                    <span class="cname">Result cache</span>
+                    {#if rc.enabled}
+                      <span
+                        ><strong>{fmtInt(rc.entries)}</strong> entries, {fmtBytes(rc.bytes)}</span
+                      >
+                      <span
+                        ><span class="faint">hit rate</span> <strong>{rate(rc)}</strong>
+                        <span class="faint"
+                          >({fmtInt(rc.hits)} hits, {fmtInt(rc.misses)} misses)</span
+                        ></span
+                      >
+                    {:else}
+                      <span class="faint"
+                        >disabled (<span class="mono">--result-cache-mb 0</span>)</span
+                      >
+                    {/if}
+                    <span class="spacer"></span>
+                    {#if auth.can(name, 'admin')}
+                      <button
+                        class="btn sm"
+                        onclick={clearCache}
+                        disabled={clearingCache || !rc.enabled || rc.entries === 0}
+                        title="Drop cached query results for this dataset"
+                      >
+                        {#if clearingCache}<span class="spinner"></span>{:else}<Icon
+                            name="trash"
+                            size={12}
+                          />{/if} Clear cache
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
                 <div class="cache">
-                  <span class="cname">Result cache</span>
-                  {#if rc.enabled}
-                    <span><strong>{fmtInt(rc.entries)}</strong> entries, {fmtBytes(rc.bytes)}</span>
-                    <span
-                      ><span class="faint">hit rate</span> <strong>{rate(rc)}</strong>
-                      <span class="faint">({fmtInt(rc.hits)} hits, {fmtInt(rc.misses)} misses)</span
-                      ></span
-                    >
-                  {:else}
+                  <span class="cname">Block cache</span>
+                  <span
+                    ><strong>{fmtInt(stats.cache.entries)}</strong> blocks, {fmtBytes(
+                      stats.cache.bytes,
+                    )}</span
+                  >
+                  <span
+                    ><span class="faint">hit rate</span> <strong>{rate(stats.cache)}</strong>
                     <span class="faint"
-                      >disabled (<span class="mono">--result-cache-mb 0</span>)</span
-                    >
-                  {/if}
-                  <span class="spacer"></span>
-                  {#if auth.can(name, 'admin')}
-                    <button
-                      class="btn sm"
-                      onclick={clearCache}
-                      disabled={clearingCache || !rc.enabled || rc.entries === 0}
-                      title="Drop cached query results for this dataset"
-                    >
-                      {#if clearingCache}<span class="spinner"></span>{:else}<Icon
-                          name="trash"
-                          size={12}
-                        />{/if} Clear cache
-                    </button>
-                  {/if}
+                      >({fmtInt(stats.cache.hits)} hits, {fmtInt(stats.cache.misses)} misses)</span
+                    ></span
+                  >
                 </div>
-              {/if}
-              <div class="cache">
-                <span class="cname">Block cache</span>
-                <span
-                  ><strong>{fmtInt(stats.cache.entries)}</strong> blocks, {fmtBytes(
-                    stats.cache.bytes,
-                  )}</span
-                >
-                <span
-                  ><span class="faint">hit rate</span> <strong>{rate(stats.cache)}</strong>
-                  <span class="faint"
-                    >({fmtInt(stats.cache.hits)} hits, {fmtInt(stats.cache.misses)} misses)</span
-                  ></span
-                >
               </div>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <!-- branches and merges -->
-        {#if !branchesUnsupported}
-          <BranchesPanel
-            {name}
-            list={branchList}
-            error={branchesError}
-            loading={branchesLoading}
-            current={branch ?? MAIN}
-            canEdit={auth.can(name, 'admin') && !readOnly}
-            canMerge={auth.can(name, 'write') && !readOnly}
-            onreload={loadBranches}
-            onchange={refreshAll}
-            onselect={selectBranch}
-          />
-        {/if}
-
-        <!-- commit history -->
-        <div id="history">
-          <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} />
-        </div>
-
-        <!-- named snapshots and retention -->
-        <SnapshotsPanel
-          {name}
-          {branch}
-          canEdit={auth.can(name, 'admin') && !readOnly}
-          refreshKey={refreshKick}
-          onchange={() => refreshKick++}
-        />
-
-        <!-- SHACL validation -->
-        <section class="panel" id="validate" bind:this={validateSection}>
-          <div class="panel-head">
-            <h2>Validate</h2>
-            {#if info?.endpoints?.shex}
-              <div class="segmented" role="group" aria-label="Validation language">
-                {#each [['shacl', 'SHACL'], ['shex', 'ShEx']] as const as [l, title] (l)}
-                  <button aria-pressed={lang === l} onclick={() => setLang(l)}>{title}</button>
-                {/each}
-              </div>
-            {/if}
-            <span class="spacer"></span>
-            {#if lang === 'shex'}
-              {#if shexConforms != null}
-                <span class="badge {shexConforms ? 'ok' : 'danger'}">
-                  <Icon name={shexConforms ? 'check' : 'alert'} size={12} />
-                  {shexConforms ? 'Conforms' : 'Does not conform'}
-                </span>
-              {/if}
-            {:else if report && matches}
-              <span class="badge {report.conforms ? 'ok' : 'danger'}">
-                <Icon name={report.conforms ? 'check' : 'alert'} size={12} />
-                {report.conforms ? 'Conforms' : 'Does not conform'}
-              </span>
-            {/if}
-            {#if lang === 'shacl'}<a class="btn ghost" href={routes.shapes(name, { branch })}
-                >Visual shape editor</a
-              >{/if}
-          </div>
-          {#if lang === 'shex'}
-            <ShexPanel
+          <!-- branches and merges -->
+          {#if !branchesUnsupported}
+            <BranchesPanel
               {name}
-              {branch}
-              {info}
-              {prefixes}
-              {namedGraphs}
-              {explore}
-              bind:conforms={shexConforms}
+              list={branchList}
+              error={branchesError}
+              loading={branchesLoading}
+              current={branch ?? MAIN}
+              canEdit={auth.can(name, 'admin') && !readOnly}
+              canMerge={auth.can(name, 'write') && !readOnly}
+              onreload={loadBranches}
+              onchange={refreshAll}
+              onselect={selectBranch}
             />
           {/if}
-          <div class="panel-body shacl" hidden={lang === 'shex'}>
-            <TurtleEditor
-              bind:this={shapesEditor}
-              value={shapes}
-              onchange={(v) => (shapes = v)}
-              onformat={() => void formatShapes()}
-              label={shapesLabel(shapesSyntax)}
-            />
-            <div class="row shacl-opts">
-              <label class="inline">
-                <span class="faint">Syntax</span>
-                <select
-                  class="select"
-                  value={shapesSyntax}
-                  onchange={(e) => setShapesSyntax(readShaclSyntax(e.currentTarget.value))}
-                  aria-label="Shapes syntax"
-                >
-                  <option value="turtle">Turtle</option>
-                  <option value="shaclc">SHACLC</option>
-                </select>
-              </label>
-              <button
-                class="btn"
-                onclick={() => formatShapes()}
-                disabled={formattingShapes || !shapes.trim()}
-                title="Format (Shift+Alt+F)"
-              >
-                {#if formattingShapes}<span class="spinner"></span>{:else}<Icon
-                    name="wand"
-                    size={13}
-                  />{/if} Format
-              </button>
-              {#if shapesLint.length}
-                <span
-                  class="lint-status"
-                  class:error={shapesLintCount.error > 0}
-                  class:warning={shapesLintCount.error === 0 && shapesLintCount.warning > 0}
-                  role="status"
-                  title={shapesLint
-                    .map((d) => `${d.line}:${d.column} ${d.message} [${d.rule}]`)
-                    .join('\n')}
-                >
-                  <Icon
-                    name={shapesLintCount.error || shapesLintCount.warning ? 'alert' : 'info'}
-                    size={12}
-                  />
-                  {lintSummary(shapesLint)}
-                </span>
-              {/if}
-              <label class="inline">
-                <span class="faint">Data graph</span>
-                <select class="select" bind:value={shaclGraph} aria-label="Data graph">
-                  <option value="default">Default graph</option>
-                  <option value="union">Union of all graphs</option>
-                  {#each namedGraphs as g (g)}
-                    <option value={g}>{displayIri(g, prefixes)}</option>
+
+          <!-- commit history -->
+          <div id="history">
+            <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} />
+          </div>
+
+          <!-- named snapshots and retention -->
+          <SnapshotsPanel
+            {name}
+            {branch}
+            canEdit={auth.can(name, 'admin') && !readOnly}
+            refreshKey={refreshKick}
+            onchange={() => refreshKick++}
+          />
+
+          <!-- SHACL validation -->
+          <section class="panel" id="validate" bind:this={validateSection}>
+            <div class="panel-head">
+              <h2>Validate</h2>
+              {#if info?.endpoints?.shex}
+                <div class="segmented" role="group" aria-label="Validation language">
+                  {#each [['shacl', 'SHACL'], ['shex', 'ShEx']] as const as [l, title] (l)}
+                    <button aria-pressed={lang === l} onclick={() => setLang(l)}>{title}</button>
                   {/each}
-                </select>
-              </label>
-              {#if info?.reasoning}
-                <label
-                  class="inline check"
-                  title="Validate the data together with the materialized inferences"
-                >
-                  <input type="checkbox" bind:checked={useInferences} /> Use inferences
-                </label>
+                </div>
               {/if}
               <span class="spacer"></span>
-              <button
-                class="btn"
-                onclick={downloadReport}
-                disabled={downloadingReport || !shapes.trim()}
-                title="Validate and download the report as Turtle"
-              >
-                {#if downloadingReport}<span class="spinner"></span>{:else}<Icon
-                    name="download"
-                    size={13}
-                  />{/if} Revalidate and download (.ttl)
-              </button>
-              {#if validating}
-                <button class="btn" onclick={() => shaclCtl?.abort()}>Cancel</button>
-              {/if}
-              <button
-                class="btn primary"
-                onclick={validate}
-                disabled={validating || !shapes.trim()}
-              >
-                {#if validating}<span class="spinner"></span>{:else}<Icon
-                    name="check"
-                    size={14}
-                  />{/if} Validate
-              </button>
-            </div>
-            {#if shaclError}<div class="error-box">
-                <strong>Validation failed.</strong>
-                {shaclError}
-              </div>{/if}
-            <ReportHistory runs={historyRuns} bind:selected={selectedRun} {matches} />
-            {#if report}
-              <p class="faint note">
-                {#if report.conforms}
-                  The submitted data graph conformed to the shapes ({fmtMs(savedRun.elapsed)}).
-                {:else}
-                  {fmtInt(report.results.length)} result{report.results.length === 1 ? '' : 's'}: {severityCounts}
-                  ({fmtMs(savedRun.elapsed)}).
+              {#if lang === 'shex'}
+                {#if shexConforms != null}
+                  <span class="badge {shexConforms ? 'ok' : 'danger'}">
+                    <Icon name={shexConforms ? 'check' : 'alert'} size={12} />
+                    {shexConforms ? 'Conforms' : 'Does not conform'}
+                  </span>
                 {/if}
-              </p>
+              {:else if report && matches}
+                <span class="badge {report.conforms ? 'ok' : 'danger'}">
+                  <Icon name={report.conforms ? 'check' : 'alert'} size={12} />
+                  {report.conforms ? 'Conforms' : 'Does not conform'}
+                </span>
+              {/if}
+              {#if lang === 'shacl'}<a class="btn ghost" href={routes.shapes(name, { branch })}
+                  >Visual shape editor</a
+                >{/if}
+            </div>
+            {#if lang === 'shex'}
+              <ShexPanel
+                {name}
+                {branch}
+                {info}
+                {prefixes}
+                {namedGraphs}
+                {explore}
+                bind:conforms={shexConforms}
+              />
             {/if}
-          </div>
-          {#if lang === 'shacl' && report && report.results.length}
-            <ValidationQueue items={report.results} text={findingText} label="SHACL findings"
-              >{#snippet children(visible)}<div class="shacl-results">
-                  <table class="data">
-                    <thead>
-                      <tr
-                        ><th>Focus node</th><th>Path</th><th>Value</th><th>Constraint</th><th
-                          >Severity</th
-                        ><th>Message</th></tr
-                      >
-                    </thead>
-                    <tbody>
-                      {#each visible as r, i (i)}
-                        <tr>
-                          <td class="mono cell">
-                            {#if r.focusNode.type === 'uri'}
-                              {@const iri = r.focusNode.value}
-                              <a
-                                class="focus t-iri"
-                                href={explore(iri)}
-                                title="{iri}  (open in Explore)">{focusLabel(iri)}</a
-                              >
-                            {:else}
-                              <TermView term={r.focusNode} prefixes={reportPrefixes} />
-                            {/if}
-                          </td>
-                          <td class="mono cell">
-                            {#if r.resultPath?.type === 'path'}<span class="t-iri"
-                                >{r.resultPath.value}</span
-                              >{:else}<TermView
-                                term={r.resultPath}
-                                prefixes={reportPrefixes}
-                              />{/if}
-                          </td>
-                          <td class="mono cell"
-                            ><TermView term={r.value} prefixes={reportPrefixes} /></td
-                          >
-                          <td class="cell" title={termText(r.sourceConstraintComponent)}
-                            >{componentName(r.sourceConstraintComponent)}</td
-                          >
-                          <td
-                            ><span class="badge {severityClass(r.severity)}"
-                              >{shName(r.severity)}</span
-                            ></td
-                          >
-                          <td class="cell msg" title={r.messages.join('\n')}
-                            >{r.messages[0] ?? ''}</td
-                          >
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                </div>{/snippet}</ValidationQueue
-            >
-          {/if}
-        </section>
+            <div class="panel-body shacl" hidden={lang === 'shex'}>
+              <TurtleEditor
+                bind:this={shapesEditor}
+                value={shapes}
+                onchange={(v) => (shapes = v)}
+                onformat={() => void formatShapes()}
+                label={shapesLabel(shapesSyntax)}
+              />
+              <div class="row shacl-opts">
+                <label class="inline">
+                  <span class="faint">Syntax</span>
+                  <select
+                    class="select"
+                    value={shapesSyntax}
+                    onchange={(e) => setShapesSyntax(readShaclSyntax(e.currentTarget.value))}
+                    aria-label="Shapes syntax"
+                  >
+                    <option value="turtle">Turtle</option>
+                    <option value="shaclc">SHACLC</option>
+                  </select>
+                </label>
+                <button
+                  class="btn"
+                  onclick={() => formatShapes()}
+                  disabled={formattingShapes || !shapes.trim()}
+                  title="Format (Shift+Alt+F)"
+                >
+                  {#if formattingShapes}<span class="spinner"></span>{:else}<Icon
+                      name="wand"
+                      size={13}
+                    />{/if} Format
+                </button>
+                {#if shapesLint.length}
+                  <span
+                    class="lint-status"
+                    class:error={shapesLintCount.error > 0}
+                    class:warning={shapesLintCount.error === 0 && shapesLintCount.warning > 0}
+                    role="status"
+                    title={shapesLint
+                      .map((d) => `${d.line}:${d.column} ${d.message} [${d.rule}]`)
+                      .join('\n')}
+                  >
+                    <Icon
+                      name={shapesLintCount.error || shapesLintCount.warning ? 'alert' : 'info'}
+                      size={12}
+                    />
+                    {lintSummary(shapesLint)}
+                  </span>
+                {/if}
+                <label class="inline">
+                  <span class="faint">Data graph</span>
+                  <select class="select" bind:value={shaclGraph} aria-label="Data graph">
+                    <option value="default">Default graph</option>
+                    <option value="union">Union of all graphs</option>
+                    {#each namedGraphs as g (g)}
+                      <option value={g}>{displayIri(g, prefixes)}</option>
+                    {/each}
+                  </select>
+                </label>
+                {#if info?.reasoning}
+                  <label
+                    class="inline check"
+                    title="Validate the data together with the materialized inferences"
+                  >
+                    <input type="checkbox" bind:checked={useInferences} /> Use inferences
+                  </label>
+                {/if}
+                <span class="spacer"></span>
+                <button
+                  class="btn"
+                  onclick={downloadReport}
+                  disabled={downloadingReport || !shapes.trim()}
+                  title="Validate and download the report as Turtle"
+                >
+                  {#if downloadingReport}<span class="spinner"></span>{:else}<Icon
+                      name="download"
+                      size={13}
+                    />{/if} Revalidate and download (.ttl)
+                </button>
+                {#if validating}
+                  <button class="btn" onclick={() => shaclCtl?.abort()}>Cancel</button>
+                {/if}
+                <button
+                  class="btn primary"
+                  onclick={validate}
+                  disabled={validating || !shapes.trim()}
+                >
+                  {#if validating}<span class="spinner"></span>{:else}<Icon
+                      name="check"
+                      size={14}
+                    />{/if} Validate
+                </button>
+              </div>
+              {#if shaclError}<div class="error-box">
+                  <strong>Validation failed.</strong>
+                  {shaclError}
+                </div>{/if}
+              <ReportHistory runs={historyRuns} bind:selected={selectedRun} {matches} />
+              {#if report}
+                <p class="faint note">
+                  {#if report.conforms}
+                    The submitted data graph conformed to the shapes ({fmtMs(savedRun.elapsed)}).
+                  {:else}
+                    {fmtInt(report.results.length)} result{report.results.length === 1 ? '' : 's'}: {severityCounts}
+                    ({fmtMs(savedRun.elapsed)}).
+                  {/if}
+                </p>
+              {/if}
+            </div>
+            {#if lang === 'shacl' && report && report.results.length}
+              <ValidationQueue items={report.results} text={findingText} label="SHACL findings"
+                >{#snippet children(visible)}<div class="shacl-results">
+                    <table class="data">
+                      <thead>
+                        <tr
+                          ><th>Focus node</th><th>Path</th><th>Value</th><th>Constraint</th><th
+                            >Severity</th
+                          ><th>Message</th></tr
+                        >
+                      </thead>
+                      <tbody>
+                        {#each visible as r, i (i)}
+                          <tr>
+                            <td class="mono cell">
+                              {#if r.focusNode.type === 'uri'}
+                                {@const iri = r.focusNode.value}
+                                <a
+                                  class="focus t-iri"
+                                  href={explore(iri)}
+                                  title="{iri}  (open in Explore)">{focusLabel(iri)}</a
+                                >
+                              {:else}
+                                <TermView term={r.focusNode} prefixes={reportPrefixes} />
+                              {/if}
+                            </td>
+                            <td class="mono cell">
+                              {#if r.resultPath?.type === 'path'}<span class="t-iri"
+                                  >{r.resultPath.value}</span
+                                >{:else}<TermView
+                                  term={r.resultPath}
+                                  prefixes={reportPrefixes}
+                                />{/if}
+                            </td>
+                            <td class="mono cell"
+                              ><TermView term={r.value} prefixes={reportPrefixes} /></td
+                            >
+                            <td class="cell" title={termText(r.sourceConstraintComponent)}
+                              >{componentName(r.sourceConstraintComponent)}</td
+                            >
+                            <td
+                              ><span class="badge {severityClass(r.severity)}"
+                                >{shName(r.severity)}</span
+                              ></td
+                            >
+                            <td class="cell msg" title={r.messages.join('\n')}
+                              >{r.messages[0] ?? ''}</td
+                            >
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>{/snippet}</ValidationQueue
+              >
+            {/if}
+          </section>
 
-        <!-- write-time validation -->
-        <WriteValidationPanel
-          {name}
-          {branch}
-          {prefixes}
-          refreshKey={refreshKick}
-          canEdit={auth.can(name, 'admin') && !readOnly}
-        />
+          <!-- write-time validation -->
+          <WriteValidationPanel
+            {name}
+            {branch}
+            {prefixes}
+            refreshKey={refreshKick}
+            canEdit={auth.can(name, 'admin') && !readOnly}
+          />
 
-        <!-- how DESCRIBE describes a resource -->
-        <DescribePanel {name} {branch} canEdit={auth.can(name, 'admin') && !readOnly} />
-
+          <!-- how DESCRIBE describes a resource -->
+          <DescribePanel {name} {branch} canEdit={auth.can(name, 'admin') && !readOnly} />
+        {/if}
         <!-- predicates -->
         <section class="panel">
           <div class="panel-head">
@@ -1439,8 +1471,9 @@ ex:PersonShape a sh:NodeShape ;
           </div>
           {#if stats.predicates.length === 0}
             <p class="empty">
-              No triples yet. {#if canUpload}<a href="#upload">Upload data</a>{:else}Ask a dataset
-                administrator for write access to import data.{/if}
+              No triples yet. {#if revision}This revision is empty.{:else if canUpload}<a
+                  href="#upload">Upload data</a
+                >{:else}Ask a dataset administrator for write access to import data.{/if}
             </p>
           {:else}
             <table class="data bars">
@@ -1520,418 +1553,424 @@ ex:PersonShape a sh:NodeShape ;
       </div>
 
       <div class="col">
-        <!-- upload -->
-        {#if uploadDraft && uploadIdentity && canUpload}
-          {#key uploadDraft}
-            {@const draft = uploadDraft}
-            {@const destination = uploadIdentity}
-            {@const unsupported = destination !== 'unreviewed' && !destination.supported}
-            {@const { name: uploadName, branch: uploadBranch } = splitTarget(draft.target)}
-            {@const files = draft.files}
-            {@const uploading = draft.stage != null}
-            {@const tableIssue = tableProblem(files, draft.tables)}
-            {@const outcome = draft.outcome}
-            <section class="panel" id="upload" tabindex="-1" use:importTarget>
-              <div class="panel-head"><h2>Upload data</h2></div>
-              <div class="panel-body upload">
-                {#if previousUpload}
-                  <p class="warn">
-                    The destination changed. The previous upload is kept with its original
-                    destination.
-                    {#if previousUpload.outcome?.kind === 'unknown'}Its outcome is unknown.{/if}
-                    Review this destination before choosing files again.
-                  </p>
-                {/if}
-                <div
-                  class="drop"
-                  class:over={draft.dragging}
-                  role="button"
-                  tabindex="0"
-                  aria-label="Drop RDF files here or press to choose files"
-                  ondragover={(e) => {
-                    e.preventDefault();
-                    draft.dragging = true;
-                  }}
-                  ondragleave={() => (draft.dragging = false)}
-                  ondrop={(e) => {
-                    e.preventDefault();
-                    draft.dragging = false;
-                    addFiles(draft, e.dataTransfer?.files);
-                  }}
-                  onclick={() => fileInput?.click()}
-                  onkeydown={(e) => {
-                    if (e.key !== 'Enter' && e.key !== ' ') return;
-                    e.preventDefault();
-                    fileInput?.click();
-                  }}
-                >
-                  <Icon name="upload" size={20} />
-                  <span><strong>Drop RDF files</strong> or click to choose</span>
-                  {#if uploading}<span>New files will wait for the next upload.</span>{/if}
-                  <span class="faint"
-                    >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift,
-                    RDF Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file
-                    extension.</span
+        {#if !revision}
+          <!-- upload -->
+          {#if uploadDraft && uploadIdentity && canUpload}
+            {#key uploadDraft}
+              {@const draft = uploadDraft}
+              {@const destination = uploadIdentity}
+              {@const unsupported = destination !== 'unreviewed' && !destination.supported}
+              {@const { name: uploadName, branch: uploadBranch } = splitTarget(draft.target)}
+              {@const files = draft.files}
+              {@const uploading = draft.stage != null}
+              {@const tableIssue = tableProblem(files, draft.tables)}
+              {@const outcome = draft.outcome}
+              <section class="panel" id="upload" tabindex="-1" use:importTarget>
+                <div class="panel-head"><h2>Upload data</h2></div>
+                <div class="panel-body upload">
+                  {#if previousUpload}
+                    <p class="warn">
+                      The destination changed. The previous upload is kept with its original
+                      destination.
+                      {#if previousUpload.outcome?.kind === 'unknown'}Its outcome is unknown.{/if}
+                      Review this destination before choosing files again.
+                    </p>
+                  {/if}
+                  <div
+                    class="drop"
+                    class:over={draft.dragging}
+                    role="button"
+                    tabindex="0"
+                    aria-label="Drop RDF files here or press to choose files"
+                    ondragover={(e) => {
+                      e.preventDefault();
+                      draft.dragging = true;
+                    }}
+                    ondragleave={() => (draft.dragging = false)}
+                    ondrop={(e) => {
+                      e.preventDefault();
+                      draft.dragging = false;
+                      addFiles(draft, e.dataTransfer?.files);
+                    }}
+                    onclick={() => fileInput?.click()}
+                    onkeydown={(e) => {
+                      if (e.key !== 'Enter' && e.key !== ' ') return;
+                      e.preventDefault();
+                      fileInput?.click();
+                    }}
                   >
-                </div>
-                <input
-                  bind:this={fileInput}
-                  type="file"
-                  multiple
-                  accept={UPLOAD_ACCEPT}
-                  hidden
-                  onchange={(e) => {
-                    addFiles(draft, e.currentTarget.files);
-                    e.currentTarget.value = '';
-                  }}
-                />
-                {#if draft.queue.length}
-                  <ul class="files">
-                    {#each draft.queue as entry (entry.id)}
-                      <li>
-                        <div class="row file-details">
-                          <span class="mono" title={entry.file.name}>{entry.file.name}</span>
-                          <span class="faint">{fmtBytes(entry.file.size)}</span>
-                          <button
-                            class="btn ghost icon sm"
-                            aria-label="Remove {entry.file.name}"
-                            disabled={uploading}
-                            onclick={() =>
-                              (draft.queue = draft.queue.filter(({ id }) => id !== entry.id))}
-                          >
-                            <Icon name="x" size={12} />
-                          </button>
+                    <Icon name="upload" size={20} />
+                    <span><strong>Drop RDF files</strong> or click to choose</span>
+                    {#if uploading}<span>New files will wait for the next upload.</span>{/if}
+                    <span class="faint"
+                      >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift,
+                      RDF Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file
+                      extension.</span
+                    >
+                  </div>
+                  <input
+                    bind:this={fileInput}
+                    type="file"
+                    multiple
+                    accept={UPLOAD_ACCEPT}
+                    hidden
+                    onchange={(e) => {
+                      addFiles(draft, e.currentTarget.files);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                  {#if draft.queue.length}
+                    <ul class="files">
+                      {#each draft.queue as entry (entry.id)}
+                        <li>
+                          <div class="row file-details">
+                            <span class="mono" title={entry.file.name}>{entry.file.name}</span>
+                            <span class="faint">{fmtBytes(entry.file.size)}</span>
+                            <button
+                              class="btn ghost icon sm"
+                              aria-label="Remove {entry.file.name}"
+                              disabled={uploading}
+                              onclick={() =>
+                                (draft.queue = draft.queue.filter(({ id }) => id !== entry.id))}
+                            >
+                              <Icon name="x" size={12} />
+                            </button>
+                          </div>
+                          {#if entry.decision === 'review'}
+                            <div class="row duplicate">
+                              <span>Possible duplicate</span>
+                              <button
+                                class="btn sm"
+                                disabled={uploading}
+                                onclick={(e) =>
+                                  setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
+                                >Keep both</button
+                              >
+                              <button
+                                class="btn ghost sm"
+                                disabled={uploading}
+                                onclick={(e) =>
+                                  setFileDecision(draft, entry.id, 'skip', e.currentTarget)}
+                                >Skip</button
+                              >
+                            </div>
+                          {:else if entry.decision === 'keep'}
+                            <span class="faint">Kept</span>
+                          {:else if entry.decision === 'skip'}
+                            <div class="row duplicate">
+                              <span class="faint">Skipped</span>
+                              <button
+                                class="btn ghost sm"
+                                disabled={uploading}
+                                onclick={(e) =>
+                                  setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
+                                >Keep file</button
+                              >
+                            </div>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                  {#if files.some((file) => tableKind(file.name))}
+                    <fieldset class="tables" disabled={uploading}>
+                      <legend>CSV and TSV tables</legend>
+                      <label class="field">
+                        Base IRI <span class="faint"
+                          >(the namespace of the rows and columns; optional with a mapping or
+                          template)</span
+                        >
+                        <input
+                          class="input mono"
+                          bind:value={draft.base}
+                          placeholder="http://example.org/people/"
+                        />
+                      </label>
+                      <label class="field">
+                        Key column <span class="faint"
+                          >(optional; names each row, otherwise rows are numbered)</span
+                        >
+                        <input
+                          class="input mono"
+                          bind:value={draft.key}
+                          placeholder="id"
+                          disabled={draft.mapping != null}
+                        />
+                      </label>
+                      <div class="field">
+                        <span
+                          >Mapping or template <span class="faint"
+                            >(optional; CSVW metadata in JSON, or a CONSTRUCT query in a .rq file)</span
+                          ></span
+                        >
+                        <div class="row">
+                          {#if draft.mapping}
+                            <span class="mono">{draft.mapping.name}</span>
+                            <button
+                              class="btn ghost icon sm"
+                              aria-label="Remove {draft.mapping.name}"
+                              disabled={uploading}
+                              onclick={() => (draft.mapping = null)}
+                            >
+                              <Icon name="x" size={12} />
+                            </button>
+                          {:else}
+                            <button class="btn sm" onclick={() => mappingInput?.click()}>
+                              Choose a file
+                            </button>
+                          {/if}
                         </div>
-                        {#if entry.decision === 'review'}
-                          <div class="row duplicate">
-                            <span>Possible duplicate</span>
-                            <button
-                              class="btn sm"
-                              disabled={uploading}
-                              onclick={(e) =>
-                                setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
-                              >Keep both</button
-                            >
-                            <button
-                              class="btn ghost sm"
-                              disabled={uploading}
-                              onclick={(e) =>
-                                setFileDecision(draft, entry.id, 'skip', e.currentTarget)}
-                              >Skip</button
-                            >
-                          </div>
-                        {:else if entry.decision === 'keep'}
-                          <span class="faint">Kept</span>
-                        {:else if entry.decision === 'skip'}
-                          <div class="row duplicate">
-                            <span class="faint">Skipped</span>
-                            <button
-                              class="btn ghost sm"
-                              disabled={uploading}
-                              onclick={(e) =>
-                                setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
-                              >Keep file</button
-                            >
-                          </div>
-                        {/if}
-                      </li>
-                    {/each}
-                  </ul>
-                {/if}
-                {#if files.some((file) => tableKind(file.name))}
-                  <fieldset class="tables" disabled={uploading}>
-                    <legend>CSV and TSV tables</legend>
-                    <label class="field">
-                      Base IRI <span class="faint"
-                        >(the namespace of the rows and columns; optional with a mapping or
-                        template)</span
-                      >
-                      <input
-                        class="input mono"
-                        bind:value={draft.base}
-                        placeholder="http://example.org/people/"
-                      />
-                    </label>
-                    <label class="field">
-                      Key column <span class="faint"
-                        >(optional; names each row, otherwise rows are numbered)</span
-                      >
-                      <input
-                        class="input mono"
-                        bind:value={draft.key}
-                        placeholder="id"
-                        disabled={draft.mapping != null}
-                      />
-                    </label>
-                    <div class="field">
-                      <span
-                        >Mapping or template <span class="faint"
-                          >(optional; CSVW metadata in JSON, or a CONSTRUCT query in a .rq file)</span
-                        ></span
-                      >
-                      <div class="row">
-                        {#if draft.mapping}
-                          <span class="mono">{draft.mapping.name}</span>
-                          <button
-                            class="btn ghost icon sm"
-                            aria-label="Remove {draft.mapping.name}"
-                            disabled={uploading}
-                            onclick={() => (draft.mapping = null)}
+                        <input
+                          bind:this={mappingInput}
+                          type="file"
+                          accept=".json,.jsonld,.rq,.sparql"
+                          aria-label="Mapping or template file"
+                          hidden
+                          onchange={(e) => {
+                            if (!draft.stage && draft === uploadDraft)
+                              draft.mapping = e.currentTarget.files?.[0] ?? null;
+                            e.currentTarget.value = '';
+                          }}
+                        />
+                      </div>
+                      {#if tableIssue}<p class="faint warn">{tableIssue}</p>
+                      {:else}
+                        {#each files.filter((f) => tableKind(f.name)).slice(0, 1) as file}
+                          <TableSample
+                            {file}
+                            base={draft.base}
+                            key={draft.key}
+                            mapped={!!draft.mapping}
+                          />
+                        {/each}
+                      {/if}
+                    </fieldset>
+                  {/if}
+                  <label class="field">
+                    Target graph <span class="faint"
+                      >(optional; default graph when empty, ignored for quad formats)</span
+                    >
+                    <input
+                      class="input mono"
+                      bind:value={draft.graph}
+                      disabled={uploading}
+                      placeholder="http://example.org/graph/…"
+                    />
+                  </label>
+                  <span role="status" class="sr-only">
+                    {#if draft.stage}
+                      {uploadStatus(draft.stage)}
+                    {:else if outcome?.kind === 'accepted'}
+                      Uploaded {fmtCount(outcome.count, 'file')}. {outcome.summary}
+                    {:else if outcome?.kind === 'unknown'}
+                      Upload outcome unknown. Review branch history before retrying.
+                    {:else if outcome?.kind === 'rejected'}
+                      Upload failed. {outcome.message}
+                    {/if}
+                  </span>
+                  {@render transferControls(false)}
+                  {#if outcome?.kind === 'rejected'}
+                    <div class="error-box">
+                      <strong>Upload failed.</strong>
+                      {outcome.message}
+                    </div>
+                  {:else if outcome?.kind === 'unknown'}
+                    <div class="error-box">
+                      <strong>Upload outcome unknown</strong>
+                      <p>
+                        {outcome.message} The server may have committed this batch.
+                      </p>
+                      {#if outcome.graph}<p>
+                          Target graph <span class="mono">{outcome.graph}</span>
+                        </p>{/if}
+                      <p class="interrupted-files mono">{outcome.files.join(', ')}</p>
+                      <div class="row duplicate">
+                        <a
+                          class="btn sm"
+                          bind:this={reviewHistory}
+                          href={withParams({ tab: null }) + '#history'}
+                          onclick={() => refreshKick++}>Review branch history</a
+                        >
+                        {#if !draft.retryAcknowledged}
+                          <button class="btn sm" onclick={() => acknowledgeUpload(draft)}
+                            >I checked history</button
                           >
-                            <Icon name="x" size={12} />
-                          </button>
-                        {:else}
-                          <button class="btn sm" onclick={() => mappingInput?.click()}>
-                            Choose a file
-                          </button>
                         {/if}
                       </div>
-                      <input
-                        bind:this={mappingInput}
-                        type="file"
-                        accept=".json,.jsonld,.rq,.sparql"
-                        aria-label="Mapping or template file"
-                        hidden
-                        onchange={(e) => {
-                          if (!draft.stage && draft === uploadDraft)
-                            draft.mapping = e.currentTarget.files?.[0] ?? null;
-                          e.currentTarget.value = '';
-                        }}
-                      />
                     </div>
-                    {#if tableIssue}<p class="faint warn">{tableIssue}</p>
-                    {:else}
-                      {#each files.filter((f) => tableKind(f.name)).slice(0, 1) as file}
-                        <TableSample
-                          {file}
-                          base={draft.base}
-                          key={draft.key}
-                          mapped={!!draft.mapping}
-                        />
-                      {/each}
-                    {/if}
-                  </fieldset>
-                {/if}
-                <label class="field">
-                  Target graph <span class="faint"
-                    >(optional; default graph when empty, ignored for quad formats)</span
-                  >
-                  <input
-                    class="input mono"
-                    bind:value={draft.graph}
-                    disabled={uploading}
-                    placeholder="http://example.org/graph/…"
-                  />
-                </label>
-                <span role="status" class="sr-only">
-                  {#if draft.stage}
-                    {uploadStatus(draft.stage)}
                   {:else if outcome?.kind === 'accepted'}
-                    Uploaded {fmtCount(outcome.count, 'file')}. {outcome.summary}
-                  {:else if outcome?.kind === 'unknown'}
-                    Upload outcome unknown. Review branch history before retrying.
-                  {:else if outcome?.kind === 'rejected'}
-                    Upload failed. {outcome.message}
-                  {/if}
-                </span>
-                {@render transferControls(false)}
-                {#if outcome?.kind === 'rejected'}
-                  <div class="error-box">
-                    <strong>Upload failed.</strong>
-                    {outcome.message}
-                  </div>
-                {:else if outcome?.kind === 'unknown'}
-                  <div class="error-box">
-                    <strong>Upload outcome unknown</strong>
-                    <p>
-                      {outcome.message} The server may have committed this batch.
-                    </p>
-                    {#if outcome.graph}<p>
-                        Target graph <span class="mono">{outcome.graph}</span>
-                      </p>{/if}
-                    <p class="interrupted-files mono">{outcome.files.join(', ')}</p>
-                    <div class="row duplicate">
-                      <a
-                        class="btn sm"
-                        bind:this={reviewHistory}
-                        href={withParams({ tab: null }) + '#history'}
-                        onclick={() => refreshKick++}>Review branch history</a
-                      >
-                      {#if !draft.retryAcknowledged}
-                        <button class="btn sm" onclick={() => acknowledgeUpload(draft)}
-                          >I checked history</button
+                    {@const commit = outcome.receipt?.committed ? outcome.receipt.commit : null}
+                    {@const parent = commit ? commitParent(commit) : null}
+                    <div class="receipt" class:none={outcome.receipt?.committed === false}>
+                      <Icon
+                        name={outcome.receipt?.committed === false ? 'info' : 'check'}
+                        size={13}
+                      />
+                      <span>
+                        Uploaded {fmtCount(outcome.count, 'file')}{outcome.summary
+                          ? ' · ' + outcome.summary
+                          : ''}{commit?.quads != null
+                          ? ` (${fmtInt(commit.quads)} quads after)`
+                          : ''}
+                      </span>
+                      {#if commit && parent != null}
+                        <a
+                          class="btn ghost sm"
+                          title="Draw what this upload changed as a graph"
+                          onclick={(event) => {
+                            if (draft !== uploadDraft) event.preventDefault();
+                          }}
+                          href={diffGraphHref(
+                            resolve('/explore'),
+                            uploadName,
+                            `commit:${commit.seq}`,
+                            `commit:${parent}`,
+                            { branch: uploadBranch },
+                          )}><Icon name="graph" size={12} /> Show on graph</a
                         >
                       {/if}
                     </div>
-                  </div>
-                {:else if outcome?.kind === 'accepted'}
-                  {@const commit = outcome.receipt?.committed ? outcome.receipt.commit : null}
-                  {@const parent = commit ? commitParent(commit) : null}
-                  <div class="receipt" class:none={outcome.receipt?.committed === false}>
-                    <Icon
-                      name={outcome.receipt?.committed === false ? 'info' : 'check'}
-                      size={13}
-                    />
-                    <span>
-                      Uploaded {fmtCount(outcome.count, 'file')}{outcome.summary
-                        ? ' · ' + outcome.summary
-                        : ''}{commit?.quads != null ? ` (${fmtInt(commit.quads)} quads after)` : ''}
-                    </span>
-                    {#if commit && parent != null}
-                      <a
-                        class="btn ghost sm"
-                        title="Draw what this upload changed as a graph"
-                        onclick={(event) => {
-                          if (draft !== uploadDraft) event.preventDefault();
-                        }}
-                        href={diffGraphHref(
-                          resolve('/explore'),
-                          uploadName,
-                          `commit:${commit.seq}`,
-                          `commit:${parent}`,
-                          { branch: uploadBranch },
-                        )}><Icon name="graph" size={12} /> Show on graph</a
-                      >
-                    {/if}
-                  </div>
-                {/if}
-                {#if unsupported || draft.needsCheck}
-                  <div class="row">
-                    {#if unsupported}
+                  {/if}
+                  {#if unsupported || draft.needsCheck}
+                    <div class="row">
+                      {#if unsupported}
+                        <span class="warn"
+                          >The server has not confirmed support for conditional uploads.</span
+                        >
+                      {/if}
+                      <button class="btn sm" onclick={loadBranches}>Retry destination check</button>
+                    </div>
+                  {:else if destination !== 'unreviewed' && draft.needsReview(destination) && !uploading}
+                    <div class="row">
                       <span class="warn"
-                        >The server has not confirmed support for conditional uploads.</span
+                        >Review the current head before submitting these files.</span
                       >
-                    {/if}
-                    <button class="btn sm" onclick={loadBranches}>Retry destination check</button>
-                  </div>
-                {:else if destination !== 'unreviewed' && draft.needsReview(destination) && !uploading}
-                  <div class="row">
-                    <span class="warn">Review the current head before submitting these files.</span>
-                    <button
-                      class="btn sm"
-                      onclick={() => {
-                        if (draft === uploadDraft && destination === uploadIdentity) {
-                          draft.reviewedHead = destination.head;
-                          if (draft.outcome?.kind === 'rejected') draft.outcome = null;
-                        }
-                      }}>Review head {destination.head}</button
+                      <button
+                        class="btn sm"
+                        onclick={() => {
+                          if (draft === uploadDraft && destination === uploadIdentity) {
+                            draft.reviewedHead = destination.head;
+                            if (draft.outcome?.kind === 'rejected') draft.outcome = null;
+                          }
+                        }}>Review head {destination.head}</button
+                      >
+                    </div>
+                  {/if}
+                  <div class="row upload-submit">
+                    <span id="upload-target" class="faint"
+                      >Dataset <strong>{uploadName}</strong> · Branch
+                      <strong>{uploadBranch}</strong>
+                      ·
+                      {#if destination === 'unreviewed'}Unreviewed legacy upload. The server cannot
+                        check the branch or head.{:else}Head {destination.head}{/if}</span
                     >
+                    <span class="spacer"></span>
+                    <button
+                      class="btn primary"
+                      bind:this={uploadSubmit}
+                      aria-describedby="upload-target"
+                      disabled={!files.length ||
+                        activeTransfer != null ||
+                        readOnly ||
+                        tableIssue != null ||
+                        draft.pendingDecisions ||
+                        unsupported ||
+                        draft.needsCheck ||
+                        draft.needsReview(destination) ||
+                        draft.blocked}
+                      onclick={() => {
+                        if (draft === uploadDraft && destination === uploadIdentity && !readOnly)
+                          void uploads().submit(draft, destination);
+                      }}
+                    >
+                      <Icon name="upload" size={14} /> Upload{files.length
+                        ? ' ' + fmtCount(files.length, 'file')
+                        : ''}{destination === 'unreviewed' ? ' unreviewed' : ''}
+                    </button>
                   </div>
-                {/if}
-                <div class="row upload-submit">
-                  <span id="upload-target" class="faint"
-                    >Dataset <strong>{uploadName}</strong> · Branch <strong>{uploadBranch}</strong>
-                    ·
-                    {#if destination === 'unreviewed'}Unreviewed legacy upload. The server cannot
-                      check the branch or head.{:else}Head {destination.head}{/if}</span
-                  >
-                  <span class="spacer"></span>
-                  <button
-                    class="btn primary"
-                    bind:this={uploadSubmit}
-                    aria-describedby="upload-target"
-                    disabled={!files.length ||
-                      activeTransfer != null ||
-                      readOnly ||
-                      tableIssue != null ||
-                      draft.pendingDecisions ||
-                      unsupported ||
-                      draft.needsCheck ||
-                      draft.needsReview(destination) ||
-                      draft.blocked}
-                    onclick={() => {
-                      if (draft === uploadDraft && destination === uploadIdentity && !readOnly)
-                        void uploads().submit(draft, destination);
-                    }}
-                  >
-                    <Icon name="upload" size={14} /> Upload{files.length
-                      ? ' ' + fmtCount(files.length, 'file')
-                      : ''}{destination === 'unreviewed' ? ' unreviewed' : ''}
-                  </button>
                 </div>
-              </div>
-            </section>
+              </section>
+            {/key}
+          {:else if activeTransfer || canUpload}
+            {@render uploadCheck()}
+          {/if}
+
+          <!-- ingest (C18 §7.10) -->
+          {#key name}
+            <IngestPanel
+              ds={name}
+              canWrite={auth.can(name, 'write') && !readOnly}
+              canAdmin={auth.can(name, 'admin')}
+            />
           {/key}
-        {:else if activeTransfer || canUpload}
-          {@render uploadCheck()}
-        {/if}
 
-        <!-- ingest (C18 §7.10) -->
-        {#key name}
-          <IngestPanel
-            ds={name}
+          <!-- reasoning -->
+          <ReasoningPanel
+            {name}
+            {branch}
             canWrite={auth.can(name, 'write') && !readOnly}
-            canAdmin={auth.can(name, 'admin')}
+            {info}
+            {prefixes}
+            {explore}
+            readOnly={readOnly || !auth.can(name, 'admin')}
+            busy={acting != null}
+            onstart={startTask}
+            onchanged={refreshAll}
           />
-        {/key}
 
-        <!-- reasoning -->
-        <ReasoningPanel
-          {name}
-          {branch}
-          canWrite={auth.can(name, 'write') && !readOnly}
-          {info}
-          {prefixes}
-          {explore}
-          readOnly={readOnly || !auth.can(name, 'admin')}
-          busy={acting != null}
-          onstart={startTask}
-          onchanged={refreshAll}
-        />
+          <!-- full-text search -->
+          <FullTextPanel
+            {name}
+            {branch}
+            {prefixes}
+            predicates={stats.predicates.map((p) => p.iri)}
+            readOnly={readOnly || !auth.can(name, 'admin')}
+            busy={acting != null}
+            refreshKey={refreshKick}
+            onstart={startTask}
+            onstarted={() => taskKick++}
+            onchanged={refreshAll}
+          />
 
-        <!-- full-text search -->
-        <FullTextPanel
-          {name}
-          {branch}
-          {prefixes}
-          predicates={stats.predicates.map((p) => p.iri)}
-          readOnly={readOnly || !auth.can(name, 'admin')}
-          busy={acting != null}
-          refreshKey={refreshKick}
-          onstart={startTask}
-          onstarted={() => taskKick++}
-          onchanged={refreshAll}
-        />
+          <!-- spatial index -->
+          <SpatialIndexPanel
+            {name}
+            {branch}
+            {prefixes}
+            readOnly={readOnly || !auth.can(name, 'admin')}
+            busy={acting != null}
+            refreshKey={refreshKick}
+            onstart={startTask}
+            onstarted={() => taskKick++}
+            onchanged={refreshAll}
+          />
 
-        <!-- spatial index -->
-        <SpatialIndexPanel
-          {name}
-          {branch}
-          {prefixes}
-          readOnly={readOnly || !auth.can(name, 'admin')}
-          busy={acting != null}
-          refreshKey={refreshKick}
-          onstart={startTask}
-          onstarted={() => taskKick++}
-          onchanged={refreshAll}
-        />
+          <!-- vector indexes -->
+          <VectorIndexPanel
+            {name}
+            {branch}
+            {prefixes}
+            predicates={stats.predicates.map((p) => p.iri)}
+            canAdmin={auth.can(name, 'admin')}
+            {readOnly}
+            busy={acting != null}
+            refreshKey={refreshKick}
+            onstart={startTask}
+            onstarted={() => taskKick++}
+            onchanged={refreshAll}
+          />
 
-        <!-- vector indexes -->
-        <VectorIndexPanel
-          {name}
-          {branch}
-          {prefixes}
-          predicates={stats.predicates.map((p) => p.iri)}
-          canAdmin={auth.can(name, 'admin')}
-          {readOnly}
-          busy={acting != null}
-          refreshKey={refreshKick}
-          onstart={startTask}
-          onstarted={() => taskKick++}
-          onchanged={refreshAll}
-        />
-
-        <!-- backups in repositories -->
-        <BackupsPanel
-          {name}
-          {branch}
-          {info}
-          {readOnly}
-          refreshKey={refreshKick}
-          onstarted={() => taskKick++}
-          onchanged={refreshAll}
-        />
-
+          <!-- backups in repositories -->
+          <BackupsPanel
+            {name}
+            {branch}
+            {info}
+            {readOnly}
+            refreshKey={refreshKick}
+            onstarted={() => taskKick++}
+            onchanged={refreshAll}
+          />
+        {/if}
         <!-- graphs -->
         <section class="panel">
           <div class="panel-head">
@@ -1939,7 +1978,11 @@ ex:PersonShape a sh:NodeShape ;
             <span class="faint">{stats.graphs.length}</span>
           </div>
           <table class="data">
-            <thead><tr><th>Graph</th><th class="num">Quads</th><th>Download</th></tr></thead>
+            <thead
+              ><tr
+                ><th>Graph</th><th class="num">Quads</th>{#if !revision}<th>Download</th>{/if}</tr
+              ></thead
+            >
             <tbody>
               {#each stats.graphs as g (g.name ?? '')}
                 <tr>
@@ -1949,51 +1992,51 @@ ex:PersonShape a sh:NodeShape ;
                       >{/if}
                   </td>
                   <td class="num">{fmtInt(g.quads)}</td>
-                  <td
-                    ><a
-                      download
-                      href={headUrl(target, g.name)}
-                      aria-label={'Download ' + (g.name ?? 'default graph')}>Download graph</a
-                    ></td
-                  >
+                  {#if !revision}<td
+                      ><a
+                        download
+                        href={headUrl(target, g.name)}
+                        aria-label={'Download ' + (g.name ?? 'default graph')}>Download graph</a
+                      ></td
+                    >{/if}
                 </tr>
               {/each}
             </tbody>
           </table>
         </section>
 
-        <!-- tasks -->
-        <section class="panel">
-          <div class="panel-head"><h2>Tasks</h2></div>
-          <div class="panel-body">
-            <TaskList
-              dataset={name}
-              refreshKey={taskKick}
-              ondone={(t) => {
-                if (t.state === 'failed') toasts.push('error', `${t.kind} failed`, t.message);
-                else if (t.state === 'cancelled')
-                  toasts.push('info', `${t.kind} cancelled`, t.message);
-                else if (t.kind === 'clone' && t.target) {
-                  const d = cloneDetail(t);
-                  clonedHow = d ? cloneMethodText(d) : null;
-                  toasts.push(
-                    'success',
-                    `Cloned into /${t.target}`,
-                    [t.message, clonedHow].filter(Boolean).join('; '),
-                  );
-                  cloned = t.target;
-                } else if (t.kind === 'text-rebuild')
-                  toasts.push('success', 'Full-text index built', t.message);
-                else if (t.kind === 'geo-index')
-                  toasts.push('success', 'Spatial index built', t.message);
-                else if (t.kind === 'vector-index')
-                  toasts.push('success', 'Vector index built', t.message);
-                else toasts.push('success', `${t.kind} finished`, t.message);
-                refreshAll();
-              }}
-            />
-          </div>
-        </section>
+        {#if !revision}<!-- tasks -->
+          <section class="panel">
+            <div class="panel-head"><h2>Tasks</h2></div>
+            <div class="panel-body">
+              <TaskList
+                dataset={target}
+                refreshKey={taskKick}
+                ondone={(t) => {
+                  if (t.state === 'failed') toasts.push('error', `${t.kind} failed`, t.message);
+                  else if (t.state === 'cancelled')
+                    toasts.push('info', `${t.kind} cancelled`, t.message);
+                  else if (t.kind === 'clone' && t.target) {
+                    const d = cloneDetail(t);
+                    clonedHow = d ? cloneMethodText(d) : null;
+                    toasts.push(
+                      'success',
+                      `Cloned into /${t.target}`,
+                      [t.message, clonedHow].filter(Boolean).join('; '),
+                    );
+                    cloned = t.target;
+                  } else if (t.kind === 'text-rebuild')
+                    toasts.push('success', 'Full-text index built', t.message);
+                  else if (t.kind === 'geo-index')
+                    toasts.push('success', 'Spatial index built', t.message);
+                  else if (t.kind === 'vector-index')
+                    toasts.push('success', 'Vector index built', t.message);
+                  else toasts.push('success', `${t.kind} finished`, t.message);
+                  refreshAll();
+                }}
+              />
+            </div>
+          </section>{/if}
       </div>
     </div>
   {:else}
