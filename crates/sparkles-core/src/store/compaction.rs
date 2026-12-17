@@ -3032,6 +3032,7 @@ mod streaming_full {
         base_vocab_len: usize,
         delta_entries: &[(Vec<u8>, u64)],
         mem: &Mutex<StreamingMemory>,
+        read_ahead: bool,
         interrupt: &InterruptFn,
     ) -> std::result::Result<fsst::Encoder, MergeAbort> {
         let mut scratch_guard = AdmitGuard::new(mem);
@@ -3076,8 +3077,10 @@ mod streaming_full {
             let mut count_in_group = 0usize;
             let mut decoder_guard = AdmitGuard::new(mem);
             let mut decoder_admitted = 0u64;
-            vocab.get_sorted_checked(
+            vocab.get_sorted_checked_in(
                 &ids,
+                &mut Vec::new(),
+                read_ahead,
                 |new_cap| -> std::result::Result<(), MergeAbort> {
                     let target = new_cap as u64;
                     if target > decoder_admitted {
@@ -3901,6 +3904,9 @@ mod streaming_full {
         }
         interrupt()?;
 
+        // Neither FSST training nor the merge reserves the block list for
+        // sparse read-ahead. Skip speculative hints in both under a binding limit.
+        let read_ahead = !mem.lock().has_binding();
         let mut vw = match codec {
             VocabCodec::Front => VocabWriter::create(dir)?,
             VocabCodec::Fsst => {
@@ -3910,6 +3916,7 @@ mod streaming_full {
                     base_vocab_len,
                     &delta_entries,
                     &mem,
+                    read_ahead,
                     interrupt,
                 ) {
                     Ok(enc) => enc,
@@ -4253,9 +4260,6 @@ mod streaming_full {
         let mut decoder_guard = AdmitGuard::new(&mem);
         let mut decoder_admitted = 0u64;
         let mut decoder_key = Vec::new();
-        // Sparse hints build a block list while the decoder retains its key.
-        // A binding merge reserves the key only, so omit speculative hints.
-        let read_ahead = !mem.lock().has_binding();
         let mut process_chunk = |chunk: &[u64]| -> Result<Option<&'static str>> {
             interrupt()?;
             let res = g.vocab.get_sorted_checked_in(
@@ -5722,6 +5726,16 @@ mod tests {
 
     #[test]
     fn binding_merge_skips_unadmitted_sparse_prefetch() {
+        check_binding_sparse_prefetch(crate::builder::VocabCodec::Front, 4 << 20);
+    }
+
+    #[test]
+    fn binding_fsst_training_skips_unadmitted_sparse_prefetch() {
+        // Allow the extra FSST training scratch alongside the vocabulary writer.
+        check_binding_sparse_prefetch(crate::builder::VocabCodec::Fsst, 8 << 20);
+    }
+
+    fn check_binding_sparse_prefetch(codec: crate::builder::VocabCodec, limit: u64) {
         if !crate::index::io_hints() {
             return;
         }
@@ -5731,7 +5745,7 @@ mod tests {
             StoreOptions {
                 bulk_threshold: 0,
                 build: crate::builder::BuildOptions {
-                    vocab_codec: Some(crate::builder::VocabCodec::Front),
+                    vocab_codec: Some(codec),
                     threads: 1,
                     ..Default::default()
                 },
@@ -5758,13 +5772,31 @@ mod tests {
         let old = store.snapshot();
         let vocab = &old.generation.vocab;
         assert!(!vocab.prefetch_would_skip([0].into_iter()));
+        let trained = Arc::new(AtomicBool::new(false));
+        store.set_failpoint(
+            "streaming-full-after-fsst-train",
+            Some(Arc::new({
+                let trained = trained.clone();
+                let vocab = vocab.clone();
+                move |_| {
+                    assert!(
+                        !vocab.prefetch_would_skip([0].into_iter()),
+                        "unadmitted sparse prefetch during FSST training"
+                    );
+                    trained.store(true, Ordering::SeqCst);
+                }
+            })),
+        );
         let report = store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
-                max_memory_bytes: Some(4 << 20),
+                max_memory_bytes: Some(limit),
                 ..Default::default()
             })
             .unwrap();
+        let fsst = codec == crate::builder::VocabCodec::Fsst;
+        assert_eq!(trained.load(Ordering::SeqCst), fsst);
+        assert_eq!(store.snapshot().generation.vocab.is_fsst(), fsst);
         assert_eq!(report.quads, 1);
         assert_eq!(store.snapshot().generation.vocab.len(), 3);
         assert!(
