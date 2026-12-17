@@ -100,9 +100,6 @@ pub struct PackedStatus {
 
 /// A configured index as built for one generation.
 pub struct Built {
-    /// Metadata-only replacements and partially published builds share the
-    /// resident data. Old generations keep credit until their last reader exits.
-    pub(crate) lease: Arc<Mutex<Option<sparkles_budget::MemoryLease>>>,
     /// unique monotonic identifier of this built instance (prevents cache ABA)
     pub(crate) build_id: u64,
     pub name: String,
@@ -130,6 +127,9 @@ pub struct Built {
     /// graph membership of the frozen nodes per graph scope, reused across filtered
     /// searches of every snapshot of the generation ([`MembershipCache`])
     pub(crate) membership: MembershipCache,
+    /// Metadata-only replacements and partial publications share credit.
+    /// Drop the last lease after the graph and its heap tables.
+    pub(crate) lease: Arc<Mutex<Option<sparkles_budget::MemoryLease>>>,
 }
 
 /// Graph scopes a build keeps frozen-node membership for, most recently used last.
@@ -2203,22 +2203,7 @@ pub(crate) fn build_index(
                     ctl.budget
                         .saturating_sub(used_now.saturating_add(b.bytes())),
                 );
-                // The mapping's separate heap table came from the owned
-                // graph. Transfer its existing credit without releasing it
-                // to competing builds or charging a second copy. The partial
-                // publication continues to own its segment lease.
-                let shared = b
-                    .graph
-                    .as_ref()
-                    .and_then(|g| g.quant.as_deref())
-                    .map_or(0, QuantTable::heap_bytes);
-                if shared != 0
-                    && let Some(src) = built.lease.lock().as_mut()
-                {
-                    *b.lease.lock() =
-                        Some(src.split(shared).expect("admitted heap quantization table"));
-                }
-                if let Err(e) = snap.cache.retained.resize(&mut b.lease.lock(), b.bytes()) {
+                if let Err(e) = admit_reopened_mapping(&built, &b, &snap.cache.retained) {
                     return Ok(Outcome::OverBudget(e.to_string()));
                 }
                 return Ok(Outcome::Ready(Arc::from(b)));
@@ -2264,6 +2249,40 @@ pub(crate) fn build_index(
     }
     credit.bytes = None;
     Ok(Outcome::Ready(Arc::new(built)))
+}
+
+/// Admit the mapping while the owned graph still backs the shared SQ8
+/// table. A refusal must leave the original lease intact until that graph
+/// drops, even when the mapping is discarded first.
+fn admit_reopened_mapping(
+    built: &Built,
+    mapped: &Built,
+    retained: &crate::store::caches::Retained,
+) -> Result<()> {
+    let resident = mapped.bytes();
+    let shared = mapped
+        .graph
+        .as_ref()
+        .and_then(|g| g.quant.as_deref())
+        .map_or(0, QuantTable::heap_bytes);
+    let mut source = built.lease.lock();
+    let Some(lease) = source.as_ref().filter(|_| shared != 0) else {
+        return retained.resize(&mut mapped.lease.lock(), resident);
+    };
+    // Grow by the incremental cost, then split off the full mapping.
+    // The owned graph keeps all non-shared credit for partial readers.
+    let peak = lease
+        .bytes()
+        .checked_sub(shared)
+        .and_then(|owned| owned.checked_add(resident))
+        .ok_or_else(|| Error::invalid("invalid shared quantization credit"))?;
+    retained.resize(&mut source, peak)?;
+    *mapped.lease.lock() = source
+        .as_mut()
+        .map(|lease| lease.split(resident))
+        .transpose()
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    Ok(())
 }
 
 /// Drop any separately heap-allocated quantization table on `b` (an SQ8 table, a mapped
@@ -2915,6 +2934,57 @@ mod tests {
         assert_eq!(b.graph.as_ref().unwrap().nodes, 2048);
         assert!(b.graph.as_ref().unwrap().check());
         assert_eq!(b.lease.lock().as_ref().unwrap().bytes(), b.bytes());
+    }
+
+    #[test]
+    fn refused_mapping_keeps_sq8_credit_with_owned_graph() {
+        let (store, mut cfg) = review_fixture(64, 128, 0);
+        cfg.quantization = Quantization::Sq8;
+        let cap = 4 << 20;
+        let pool = crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, cap).unwrap();
+        store.bind_bulk_pool(&pool);
+        let snap = store.snapshot();
+        let Outcome::Ready(built) =
+            build_index(&snap, "emb", &cfg, &review_ctl(), &|_| {}).unwrap()
+        else {
+            panic!("owned graph")
+        };
+        let owned = built.bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist::file_of(dir.path(), "emb");
+        let ident = Identity {
+            config_hash: cfg.build_hash(),
+            base_seq: 1,
+            quads: 64,
+            terms: 64,
+        };
+        write_file(&path, &ident, &built).unwrap_or_else(|_| panic!("write SQ8 fixture"));
+        let mut mapped = read_file(&path, &ident, "emb", &cfg, built.pred).unwrap();
+        let incremental = mapped.bytes();
+        let table = built.graph.as_ref().unwrap().quant.as_ref().unwrap();
+        assert!(matches!(table.as_ref(), QuantTable::Sq8(_)));
+        Arc::get_mut(mapped.graph.as_mut().unwrap()).unwrap().quant = Some(table.clone());
+
+        let table = Arc::downgrade(table);
+        // Leave the mapping one byte short and reproduce the failure exit
+        // order. The owned graph must still cover the table after unmapping.
+        let free = cap - pool.domain_stats().retained_reserved;
+        let _held = pool
+            .retained_parent()
+            .reserve(free - incremental + 1)
+            .unwrap();
+        let before = pool.domain_stats().retained_reserved;
+        assert!(matches!(
+            admit_reopened_mapping(&built, &mapped, &snap.cache.retained),
+            Err(Error::BudgetExceeded(_))
+        ));
+        drop(mapped);
+        assert_eq!(table.strong_count(), 1);
+        assert_eq!(built.lease.lock().as_ref().unwrap().bytes(), owned);
+        assert_eq!(pool.domain_stats().retained_reserved, before);
+        drop(built);
+        assert_eq!(table.strong_count(), 0);
+        assert_eq!(pool.domain_stats().retained_reserved, before - owned);
     }
 
     #[test]
