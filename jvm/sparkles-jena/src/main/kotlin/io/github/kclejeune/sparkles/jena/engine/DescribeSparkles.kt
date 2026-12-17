@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena.engine
 
+import io.github.kclejeune.sparkles.jena.internal.ffi.nextBatch
 import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles
 import io.github.kclejeune.sparkles.jena.Sparkles
 import io.github.kclejeune.sparkles.jena.internal.CancelWatcher

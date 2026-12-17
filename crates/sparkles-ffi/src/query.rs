@@ -1,5 +1,6 @@
 //! Prepared queries and their results (`FfiQuery`).
 
+use crate::Delivery;
 use crate::encode::{self, GraphKey, Item, MAX_BATCH_BYTES, Reader, RowWriter, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
@@ -325,21 +326,21 @@ impl FfiQuery {
     }
 
     /// The execution of a materialized result, with its first `first_rows` rows.
-    fn finish(&self, r: QueryResult, first_rows: u32) -> FfiResult<Execution> {
+    fn finish(&self, r: QueryResult, first_rows: u32) -> FfiResult<Delivery<Execution>> {
         let timing = Timing::from(&r.timing);
         let kind = FfiQueryKind::from(r.kind);
         let variables = r.variables().to_vec();
         let boolean = r.boolean;
         let rows = match r.kind {
             QueryKind::Ask => {
-                return Ok(Execution {
+                return Ok(Delivery::plain(Execution {
                     kind,
                     variables,
                     boolean,
                     batch: encode::empty_batch(0),
                     done: true,
                     timing,
-                });
+                }));
             }
             QueryKind::Select => Rows::Select(Box::new(r), TermTable::shared(&self.term_cache)),
             // the batches read the result's graph in place, and copy a term only the
@@ -354,17 +355,17 @@ impl FfiQuery {
         if !done {
             *self.state.lock() = Some(st);
         }
-        Ok(Execution {
+        Ok(batch.map(|batch| Execution {
             kind,
             variables,
             boolean,
             batch,
             done,
             timing,
-        })
+        }))
     }
 
-    fn batch(&self, st: &mut State, max: u32) -> FfiResult<Vec<u8>> {
+    fn batch(&self, st: &mut State, max: u32) -> FfiResult<Delivery<Vec<u8>>> {
         let max = max.clamp(1, MAX_ROWS) as usize;
         self.labels.with(|_, label| match &mut st.rows {
             Rows::Select(r, table) => {
@@ -377,26 +378,23 @@ impl FfiQuery {
                         "too many columns for the JVM row encoding",
                     )
                 })?;
-                let mut w = RowWriter::new(table, width);
-                let mut row = vec![0u32; cols];
-                // A decoding refusal, such as the result's memory budget or its
-                // cancellation, ends the batch with that error.
-                while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                let mut w = encode::SelectWriter::new(table, width);
+                w.admit(r.output_budget())?;
+                while st.pos < n && !w.full(max as u32) {
                     if self.cancel.load(Ordering::Relaxed) {
                         return Err(sparkles::Error::Cancelled.into());
                     }
-                    for (c, cell) in row.iter_mut().enumerate() {
-                        let id = view.get(st.pos, c)?;
-                        *cell = if id.is_undef() {
-                            0
-                        } else {
-                            w.query_cell(id.0, || r.term(id), label)?
-                        };
-                    }
-                    w.push_row(&row);
+                    w.row(
+                        |column| {
+                            let id = view.get(st.pos, column)?;
+                            Ok((!id.is_undef()).then_some(id.0))
+                        },
+                        |_, key| r.term(sparkles::id::Id(key)),
+                        label,
+                    )?;
                     st.pos += 1;
                 }
-                Ok(w.finish())
+                Ok(w.finish()?)
             }
             Rows::Quads(r, table) => {
                 let (triples, quads) = (r.triples(), r.quads());
@@ -429,7 +427,7 @@ impl FfiQuery {
                     }
                     st.pos += 1;
                 }
-                Ok(w.finish())
+                Ok(Delivery::plain(w.finish()))
             }
             Rows::Graph(rows, table) => {
                 let mut w = RowWriter::new(table, 4);
@@ -464,10 +462,10 @@ impl FfiQuery {
                 if rows.done() {
                     rows.batch = None;
                 }
-                Ok(w.finish())
+                Ok(Delivery::plain(w.finish()))
             }
             // next_batch reads a cursor itself
-            Rows::Cursor(..) => Ok(encode::empty_batch(0)),
+            Rows::Cursor(..) => Ok(Delivery::plain(encode::empty_batch(0))),
         })
     }
 
@@ -523,9 +521,12 @@ impl FfiQuery {
             self.cancel.clone(),
         )))
     }
+}
+
+impl FfiQuery {
     /// Run the query and return the first `first_rows` rows. The result table is freed
     /// in the same call when no rows remain.
-    pub fn execute(&self, first_rows: u32) -> FfiResult<Execution> {
+    pub fn execute(&self, first_rows: u32) -> FfiResult<Delivery<Execution>> {
         let _timer = NanosGuard::new(&self.native_nanos);
         if self.executed.swap(true, Ordering::SeqCst) {
             return Err(FfiError::new(
@@ -560,13 +561,13 @@ impl FfiQuery {
 
     /// Run the query as `execute` does, returning the execution together with its native
     /// Rust elapsed nanoseconds (excluding FFI/JVM lifting).
-    pub fn execute_timed(&self, first_rows: u32) -> FfiResult<TimedExecution> {
+    pub fn execute_timed(&self, first_rows: u32) -> FfiResult<Delivery<TimedExecution>> {
         let execution = self.execute(first_rows)?;
         let native_nanos = self.native_nanos.swap(0, Ordering::Relaxed);
-        Ok(TimedExecution {
+        Ok(execution.map(|execution| TimedExecution {
             execution,
             native_nanos,
-        })
+        }))
     }
 
     /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set,
@@ -577,7 +578,7 @@ impl FfiQuery {
     /// batch ends the rows.
     ///
     /// [`ExecutionMode::Auto`]: sparkles::sparql::ExecutionMode::Auto
-    pub fn execute_with(&self, first_rows: u32, auto: bool) -> FfiResult<Execution> {
+    pub fn execute_with(&self, first_rows: u32, auto: bool) -> FfiResult<Delivery<Execution>> {
         // `auto` is the binding's default rather than a request, so a write transaction
         // runs the query eagerly instead of refusing it
         use sparkles::sparql::{Consumer, ExecutionMode};
@@ -635,14 +636,14 @@ impl FfiQuery {
                         pos: 0,
                     });
                 }
-                Ok(Execution {
+                Ok(first.map(|first| Execution {
                     kind: FfiQueryKind::Select,
                     variables,
                     boolean: false,
                     batch: first.batch,
                     done: first.done,
                     timing,
-                })
+                }))
             }
             sparkles::sparql::QueryExecution::Graph(cursor) => {
                 let kind = FfiQueryKind::from(cursor.kind());
@@ -667,14 +668,14 @@ impl FfiQuery {
                 if !done {
                     *self.state.lock() = Some(st);
                 }
-                Ok(Execution {
+                Ok(batch.map(|batch| Execution {
                     kind,
                     variables: Vec::new(),
                     boolean: false,
                     batch,
                     done,
                     timing,
-                })
+                }))
             }
             sparkles::sparql::QueryExecution::Eager(result) => {
                 self.finish(result.into_result(), first_rows)
@@ -687,25 +688,29 @@ impl FfiQuery {
 
     /// Run the query as `execute_with` does, returning the execution together with its
     /// native Rust elapsed nanoseconds (excluding FFI/JVM lifting).
-    pub fn execute_with_timed(&self, first_rows: u32, auto: bool) -> FfiResult<TimedExecution> {
+    pub fn execute_with_timed(
+        &self,
+        first_rows: u32,
+        auto: bool,
+    ) -> FfiResult<Delivery<TimedExecution>> {
         let execution = self.execute_with(first_rows, auto)?;
         let native_nanos = self.native_nanos.swap(0, Ordering::Relaxed);
-        Ok(TimedExecution {
+        Ok(execution.map(|execution| TimedExecution {
             execution,
             native_nanos,
-        })
+        }))
     }
 
     /// The next batch of up to `max_rows` rows (fewer when the batch reaches 1 MiB). Only
     /// a completed batch is delivered. Cancellation or decoding errors end the result.
-    pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
+    pub fn next_batch(&self, max_rows: u32) -> FfiResult<Delivery<Batch>> {
         let _timer = NanosGuard::new(&self.native_nanos);
         let mut guard = self.state.lock();
         let Some(st) = guard.as_mut() else {
-            return Ok(Batch {
+            return Ok(Delivery::plain(Batch {
                 batch: encode::empty_batch(0),
                 done: true,
-            });
+            }));
         };
         if let Rows::Cursor(cursor, table) = &mut st.rows {
             let batch = cursor.fill(max_rows, Some(table));
@@ -725,9 +730,12 @@ impl FfiQuery {
         if done {
             *guard = None;
         }
-        Ok(Batch { batch, done })
+        Ok(batch.map(|batch| Batch { batch, done }))
     }
+}
 
+#[uniffi::export]
+impl FfiQuery {
     /// Return and reset the native execution time accumulated by this query, in nanoseconds.
     pub fn take_native_nanos(&self) -> u64 {
         self.native_nanos.swap(0, Ordering::Relaxed)

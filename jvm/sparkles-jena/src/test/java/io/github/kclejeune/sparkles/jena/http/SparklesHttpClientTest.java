@@ -43,7 +43,7 @@ class SparklesHttpClientTest {
         "commit":{"seq":9007199254740993,"kind":"update","inserted":1,"deleted":0}
         """;
     static final String RECEIPT = """
-        {"dataset":"demo","datasetId":"uuid","committed":true,
+        {"dataset":"demo","datasetId":"01234567-89ab-4cde-8123-456789abcdef","committed":true,
         """ + COMMIT + "}";
     static final String INFO = """
         {"name":"demo","type":"mem","quads":1}
@@ -123,7 +123,7 @@ class SparklesHttpClientTest {
     @Test void preview_requires_matching_headers_status_body_and_envelope() throws Exception {
         String refused = """
             {"dryRun":true,"committed":false,"wouldCommit":true,"outcome":"rejected","head":1,
-             "dataset":"demo","datasetId":"uuid","error":"guard","storage":{"status":"fits"},
+             "dataset":"demo","datasetId":"01234567-89ab-4cde-8123-456789abcdef","error":"guard","storage":{"status":"fits"},
              "graphs":[{"graph":null,"inserted":1,"deleted":0}],
             """ + COMMIT + "}";
         reply = ex -> {
@@ -146,7 +146,7 @@ class SparklesHttpClientTest {
     @Test void preview_checks_storage_and_bounds_changed_quads() throws Exception {
         String success = """
             {"dryRun":true,"committed":false,"wouldCommit":true,"outcome":"commit","head":1,
-             "dataset":"demo","datasetId":"uuid","storage":{"status":"fits"},
+             "dataset":"demo","datasetId":"01234567-89ab-4cde-8123-456789abcdef","storage":{"status":"fits"},
              "graphs":[{"graph":null,"inserted":1,"deleted":0}],
              "changes":{"total":1,"limit":1,"truncated":false,
                "quads":[{"op":"+","subject":"<urn:s>","predicate":"<urn:p>","object":"<urn:o>","graph":null}]},
@@ -188,7 +188,9 @@ class SparklesHttpClientTest {
         assertEquals(triples, request);
         assertEquals("PUT", method);
         assertEquals("/prefix/demo/data?graph=urn%3Ag%23x&receipt=true", path);
-        assertEquals(r, uploaded);
+        assertEquals(r.commit(), uploaded.commit());
+        assertEquals(r.datasetId(), uploaded.datasetId());
+        assertEquals(201, uploaded.metadata().status());
         reply = ex -> send(ex, 201, JSON, INFO);
         var info = client.create(SparklesHttpClient.Storage.MEMORY);
         assertEquals("/prefix/$/datasets?dbName=demo&dbType=mem", path);
@@ -199,6 +201,87 @@ class SparklesHttpClientTest {
         client.delete();
         assertEquals("DELETE", method);
         assertEquals("/prefix/$/datasets/demo", path);
+    }
+
+    @Test void contradictory_write_confirmations_are_unknown_and_never_replayed() {
+        for (String body : List.of(
+                RECEIPT.replace("demo", "other"),
+                RECEIPT.replace("demo", "demo@other"),
+                RECEIPT.replace("\"committed\"", "\"branch\":\"other\",\"committed\""),
+                RECEIPT.replace("\"committed\"", "\"dryRun\":true,\"committed\""),
+                RECEIPT.replace("\"kind\"", "\"ref\":\"commit:8\",\"kind\""),
+                "{\"dryRun\":true,\"receipt\":" + RECEIPT + "}",
+                "{\"dataset\":\"other\",\"receipt\":" + RECEIPT + "}")) {
+            reply = ex -> send(ex, 200, JSON, body);
+            int before = calls.get();
+            assertThrows(SparklesHttpClient.UnknownWriteOutcome.class, () -> client.update("CLEAR ALL"));
+            assertEquals(before + 1, calls.get());
+        }
+        for (String header : List.of("Sparkles-Commit", "Sparkles-Branch", "Sparkles-Dataset-Id",
+                "Sparkles-Branch-Id", "Sparkles-Dry-Run", "Sparkles-Dry-Run-Outcome")) {
+            reply = ex -> {
+                if (header.equals("Sparkles-Commit")) ex.getResponseHeaders().add(header, "9007199254740993");
+                ex.getResponseHeaders().add(header, "true");
+                send(ex, 201, JSON, RECEIPT);
+            };
+            int before = calls.get();
+            assertThrows(SparklesHttpClient.UnknownWriteOutcome.class, () -> client.upload(
+                    () -> new ByteArrayInputStream(new byte[0]), Lang.NTRIPLES, null, true));
+            assertEquals(before + 1, calls.get());
+        }
+    }
+
+    @Test void branch_target_and_identity_are_verified_on_receipts() throws Exception {
+        var target = new SparklesHttpClient(URI.create("http://127.0.0.1:" +
+                server.getAddress().getPort() + "/prefix/"), "demo@dev");
+        String id = "fedcba98-7654-4321-8123-456789abcdef";
+        String branch = RECEIPT.replace("\"committed\"", "\"branch\":\"dev\",\"branchId\":\"" + id + "\",\"committed\"");
+        reply = ex -> {
+            ex.getResponseHeaders().add("Sparkles-Branch", "dev");
+            ex.getResponseHeaders().add("Sparkles-Branch-Id", id);
+            ex.getResponseHeaders().add("Sparkles-Commit", "9007199254740993");
+            send(ex, 200, JSON, branch);
+        };
+        var receipt = target.update("CLEAR ALL");
+        assertEquals("dev", receipt.metadata().branch());
+        assertEquals(id, receipt.metadata().branchId());
+        assertEquals("9007199254740993", receipt.metadata().headers().firstValue("Sparkles-Commit").orElseThrow());
+        assertThrows(SparklesHttpClient.UnknownWriteOutcome.class, () -> client.update("CLEAR ALL"));
+        reply = ex -> {
+            ex.getResponseHeaders().add("Sparkles-Branch-Id", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa");
+            send(ex, 200, JSON, branch);
+        };
+        assertThrows(SparklesHttpClient.UnknownWriteOutcome.class, () -> target.update("CLEAR ALL"));
+        reply = ex -> send(ex, 200, JSON, RECEIPT);
+        assertThrows(SparklesHttpClient.UnknownWriteOutcome.class, () -> target.update("CLEAR ALL"));
+    }
+
+    @Test void preview_checks_target_head_and_preserves_bounded_error_detail() throws Exception {
+        String body = """
+            {"dryRun":true,"committed":false,"wouldCommit":true,"outcome":"commit","head":1,
+             "dataset":"demo","datasetId":"01234567-89ab-4cde-8123-456789abcdef",
+             "graphs":[],"storage":{"status":"fits"},
+            """ + COMMIT + "}";
+        reply = ex -> {
+            ex.getResponseHeaders().add("Sparkles-Commit", "1");
+            confirmed(body).send(ex);
+        };
+        assertEquals(1, client.preview("CLEAR ALL", 0).head());
+        reply = ex -> {
+            ex.getResponseHeaders().add("Sparkles-Commit", "9007199254740993");
+            confirmed(body).send(ex);
+        };
+        assertThrows(IOException.class, () -> client.preview("CLEAR ALL", 0));
+        reply = confirmed(body.replace("demo", "other"));
+        assertThrows(IOException.class, () -> client.preview("CLEAR ALL", 0));
+        reply = confirmed(body.replace("demo", "demo@dev"));
+        assertThrows(IOException.class, () -> client.preview("CLEAR ALL", 0));
+        reply = ex -> send(ex, 400, JSON, "bad SPARQL " + "x".repeat(8192) + "end-marker");
+        var error = assertThrows(SparklesHttpClient.HttpError.class, () -> client.preview("oops", 0));
+        assertEquals(400, error.status());
+        assertTrue(error.getMessage().contains("bad SPARQL"));
+        assertFalse(error.getMessage().contains("end-marker"));
+        assertEquals(5, calls.get());
     }
 
     @Test void status_wrong_media_and_truncated_body_are_failures() {

@@ -406,3 +406,19 @@ internal class SparklesJniFailure(private val kind: Int, private val payload: By
         else -> InternalException(payload.decodeToString())
     }
 }
+
+// The native reservation must outlive UniFFI's RustBuffer, including when a
+// converter fails. These calls return only JVM-owned data after the copy.
+public fun FfiQuery.executeWith(firstRows: UInt, auto: Boolean): Execution =
+    FfiDelivery().use { it.execute(this, firstRows, auto) }
+
+public fun FfiQuery.execute(firstRows: UInt): Execution = executeWith(firstRows, false)
+
+public fun FfiQuery.executeWithTimed(firstRows: UInt, auto: Boolean): TimedExecution =
+    FfiDelivery().use { it.executeTimed(this, firstRows, auto) }
+
+public fun FfiQuery.nextBatch(maxRows: UInt): Batch =
+    FfiDelivery().use { it.queryBatch(this, maxRows) }
+
+public fun FfiSelectCursor.nextBatch(maxRows: UInt): Batch =
+    FfiDelivery().use { it.cursorBatch(this, maxRows) }

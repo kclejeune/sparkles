@@ -10,6 +10,15 @@ fn opts(mode: BlankNodeMode) -> DatasetOptions {
     }
 }
 
+/// One indivisible result row larger than the normal 1 MiB batch limit.
+pub(crate) fn oversized_select_dataset() -> Arc<FfiDataset> {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let nt = format!(r#"<urn:s> <urn:p> "{}" ."#, "x".repeat(2 << 20));
+    ds.load_bytes(nt.into_bytes(), "nt".into(), None, None)
+        .unwrap();
+    ds
+}
+
 fn qopts() -> QueryOpts {
     QueryOpts {
         base_iri: None,
@@ -787,7 +796,7 @@ fn automatic_execution_streams_large_scans_with_the_rows_of_eager() {
         }
         assert!(!q.streams(), "the last batch frees the cursor");
         out.sort_by_key(|row| format!("{row:?}"));
-        (e.variables, out, streams)
+        (e.payload.variables, out, streams)
     };
     let text = "SELECT ?s ?o { ?s <http://ex.org/p> ?o }";
     let (vars, eager, streamed) = run(&ds.prepare_query(text.into(), qopts()).unwrap(), false);
@@ -1841,6 +1850,142 @@ mod boundaries {
                 .unwrap()
                 .boolean
         );
+    }
+
+    #[test]
+    fn automatic_cursor_completion_still_allows_the_final_bridge_copy() {
+        let ds = dataset();
+        add(&ds, "one");
+        add(&ds, "two");
+        let query = || {
+            ds.prepare_query("SELECT ?s { ?s ?p ?o }".into(), qopts())
+                .unwrap()
+        };
+        let mut timed = query().execute_with_timed(8, true).unwrap();
+        assert!(timed.execution.done);
+        timed.cover_copy(timed.execution.variable_bytes()).unwrap();
+        let q = query();
+        let first = FfiDelivery::new()
+            .execute_timed(q.clone(), 1, true)
+            .unwrap();
+        assert!(!first.execution.done && q.streams());
+        let last = FfiDelivery::new().query_batch(q.clone(), 8).unwrap();
+        assert!(last.done && !q.streams());
+    }
+
+    #[test]
+    fn uniffi_delivery_returns_credit_after_lowering_or_disposal() {
+        use uniffi::Lower;
+        let ds = oversized_select_dataset();
+        for lower in [true, false] {
+            let q = ds
+                .prepare_query("SELECT ?o { ?s ?p ?o }".into(), qopts())
+                .unwrap();
+            let c = q.open_cursor(8, 1 << 20, true).unwrap();
+            let meter = c.memory_meter();
+            let delivery = FfiDelivery::new();
+            let result = delivery.cursor_batch(c.clone(), 8).unwrap();
+            assert!(result.batch.len() > 2 << 20);
+            let payload = result.batch.capacity() as u64;
+            let wire = result.batch.len() as u64 + 5;
+            let before = meter.live_bytes();
+            if lower {
+                let buf = <Batch as Lower<UniFfiTag>>::lower(result);
+                assert_eq!(meter.live_bytes(), before);
+                let bytes = buf.destroy_into_vec();
+                assert_eq!(bytes.len() as u64, wire);
+                drop(bytes);
+            } else {
+                drop(result);
+            }
+            assert_eq!(meter.live_bytes(), before);
+            drop(delivery);
+            assert_eq!(meter.live_bytes() + payload + 3 * wire, before);
+        }
+    }
+
+    #[test]
+    fn refused_select_buffer_restarts_the_dictionary_and_returns_all_credit() {
+        let ds = dataset();
+        let mut options = qopts();
+        options.max_memory_bytes = Some(3 << 20);
+        let opts = options
+            .to_options(
+                &Labels::default(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .unwrap();
+        let result = sparkles::sparql::query(ds.head(), "SELECT * WHERE {}", &opts).unwrap();
+        let budget = result.output_budget();
+        let before = result.live_memory_bytes();
+        let term = Term::Literal(Literal::new_simple_literal("x".repeat(2 << 20)));
+        // Decoding alone fits. Encoding the same oversized row concurrently does not.
+        drop(budget.copy_term(term.as_ref()).unwrap());
+        let pool = encode::TermBudget::new(2);
+        let mut table = encode::TermTable::shared(&pool);
+        let mut first = encode::RowWriter::new(&mut table, 1);
+        let cell = first.default_graph(0);
+        first.push_row(&[cell]);
+        first.finish();
+        assert_eq!(pool.used(), 1);
+        {
+            let mut writer = encode::SelectWriter::new(&mut table, 2);
+            writer.admit(budget.clone()).unwrap();
+            let error = writer
+                .row(
+                    |col| Ok(Some(col as u64 + 1)),
+                    |col, _| {
+                        if col == 0 {
+                            budget.copy_term(iri("short").as_ref()).map(Some)
+                        } else {
+                            budget.copy_term(term.as_ref()).map(Some)
+                        }
+                    },
+                    &|_| None,
+                )
+                .unwrap_err();
+            assert_eq!(FfiError::from(error).kind(), ErrorKind::BudgetExceeded);
+        }
+        assert_eq!(result.live_memory_bytes(), before);
+        assert_eq!(pool.used(), 0);
+        let batch = encode::RowWriter::new(&mut table, 1).finish();
+        assert_ne!(batch[1] & FLAG_RESTART, 0);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn select_cells_and_final_vector_are_admitted_before_allocation() {
+        let ds = dataset();
+        let opts = sparkles::sparql::QueryOptions {
+            max_memory_bytes: Some(1 << 20),
+            ..Default::default()
+        };
+        let result = sparkles::sparql::query(ds.head(), "SELECT * WHERE {}", &opts).unwrap();
+        let before = result.live_memory_bytes();
+        for columns in [16000, 40000] {
+            let mut table = encode::TermTable::new(1);
+            let mut writer = encode::SelectWriter::new(&mut table, columns);
+            writer.admit(result.output_budget()).unwrap();
+            let mut write = || writer.row(|_| Ok(None), |_, _| unreachable!(), &|_| None);
+            // Four rows fill the admitted cells. A fifth needs both old and new
+            // arrays or the final copy can no longer be admitted.
+            for _ in 0..4 {
+                write().unwrap();
+            }
+            let error = if columns == 16000 {
+                write().unwrap();
+                write().unwrap();
+                write().unwrap();
+                write().unwrap();
+                let error = write().unwrap_err();
+                drop(writer);
+                error
+            } else {
+                writer.finish().unwrap_err()
+            };
+            assert_eq!(FfiError::from(error).kind(), ErrorKind::BudgetExceeded);
+            assert_eq!(result.live_memory_bytes(), before);
+        }
     }
 
     #[test]

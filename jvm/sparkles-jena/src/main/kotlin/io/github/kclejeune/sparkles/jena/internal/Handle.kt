@@ -42,7 +42,24 @@ internal class Handle(val key: String?, val ffi: FfiDataset, val options: Sparkl
     val openWrites: MutableSet<TxnState> = ConcurrentHashMap.newKeySet()
     private val sinks = ConcurrentHashMap<Thread, SparklesBulkSink>()
 
+    // Shared by all aliases. A synchronous load listener cannot take the writer
+    // that its caller is about to acquire on this same thread.
+    private val loading = ThreadLocal<Boolean>()
+
+    fun <T> duringLoad(action: () -> T): T {
+        checkNoSink()
+        loading.set(true)
+        try {
+            return action()
+        } finally {
+            loading.remove()
+        }
+    }
+
     fun checkNoSink() {
+        if (loading.get() == true) {
+            throw JenaTransactionException("this thread is loading data on the dataset")
+        }
         if (sinks.containsKey(Thread.currentThread())) {
             throw JenaTransactionException("this thread has an active bulk sink on the dataset")
         }
@@ -57,7 +74,7 @@ internal class Handle(val key: String?, val ffi: FfiDataset, val options: Sparkl
     }
 
     fun closeSinksFor(dsg: io.github.kclejeune.sparkles.jena.DatasetGraphSparkles) {
-        for (sink in sinks.values.toList()) if (sink.dsg === dsg) sink.close()
+        for (sink in ArrayList(sinks.values)) if (sink.dsg === dsg) sink.close()
     }
 
     fun releaseSink(owner: Thread, sink: SparklesBulkSink) {

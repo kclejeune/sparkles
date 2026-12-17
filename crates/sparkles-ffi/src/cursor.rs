@@ -1,5 +1,6 @@
 //! Explicit, fallible SELECT cursors. Existing FfiQuery execution stays eager.
-use crate::encode::{self, RowWriter, TermTable};
+use crate::Delivery;
+use crate::encode::{self, SelectWriter, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
 use crate::read::Batch;
@@ -68,14 +69,19 @@ impl FfiSelectCursor {
     pub fn variables(&self) -> Vec<String> {
         self.variables.clone()
     }
+}
 
+impl FfiSelectCursor {
     /// Encoding dictionaries restart every batch, bounding both native and JVM
     /// decoder state. The returned bytes use the existing row-batch encoding.
-    pub fn next_batch(&self, max_rows: u32) -> FfiResult<Batch> {
+    pub fn next_batch(&self, max_rows: u32) -> FfiResult<Delivery<Batch>> {
         let _timer = crate::query::NanosGuard::new(&self.native_nanos);
         self.fill(max_rows, None)
     }
+}
 
+#[uniffi::export]
+impl FfiSelectCursor {
     /// Return and reset the native execution time accumulated by this cursor, in nanoseconds.
     pub fn take_native_nanos(&self) -> u64 {
         self.native_nanos.swap(0, Ordering::Relaxed)
@@ -83,6 +89,11 @@ impl FfiSelectCursor {
 }
 
 impl FfiSelectCursor {
+    #[cfg(test)]
+    pub(crate) fn memory_meter(&self) -> sparkles::sparql::MemoryMeter {
+        self.state.lock().cursor.memory_meter()
+    }
+
     /// The cursor's timing so far, which is the whole query's once its rows have ended.
     pub(crate) fn timing(&self) -> sparkles::sparql::Timing {
         self.state.lock().cursor.stats().timing
@@ -95,7 +106,7 @@ impl FfiSelectCursor {
         &self,
         max_rows: u32,
         shared: Option<&mut TermTable<u64>>,
-    ) -> FfiResult<Batch> {
+    ) -> FfiResult<Delivery<Batch>> {
         let mut state = self.state.try_lock().ok_or_else(|| {
             FfiError::new(ErrorKind::Invalid, "a cursor operation is in progress")
         })?;
@@ -108,13 +119,13 @@ impl FfiSelectCursor {
         if self.closed.load(Ordering::Relaxed) {
             state.batch = None;
             state.cursor.close();
-            return Ok(Batch {
+            return Ok(Delivery::plain(Batch {
                 batch: encode::empty_batch(self.variables.len() as u16),
                 done: true,
-            });
+            }));
         }
         let limit = max_rows.clamp(1, 1 << 16) as usize;
-        let result: sparkles::Result<Batch> = self.labels.with(|_, label| {
+        let result: sparkles::Result<Delivery<Batch>> = self.labels.with(|_, label| {
             // A fresh table forces self-contained wire batches. The first frame
             // also explicitly restarts the JVM dictionary (bit zero).
             let restart = shared.is_none();
@@ -123,9 +134,8 @@ impl FfiSelectCursor {
                 Some(table) => table,
                 None => &mut fresh,
             };
-            let mut writer = RowWriter::new(table, self.variables.len() as u16);
-            let mut row = vec![0; self.variables.len()];
-            while writer.rows() < limit as u32 && writer.bytes() < encode::MAX_BATCH_BYTES {
+            let mut writer = SelectWriter::new(table, self.variables.len() as u16);
+            while !writer.full(limit as u32) {
                 if self.closed.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed) {
                     return Err(sparkles::Error::Cancelled);
                 }
@@ -135,15 +145,12 @@ impl FfiSelectCursor {
                     state.batch = state.cursor.next_batch()?;
                 }
                 let Some(batch) = &state.batch else { break };
-                for (column, cell) in row.iter_mut().enumerate() {
-                    // a term is decoded only when its key is new to the dictionary
-                    let Some(key) = batch.key(state.row, column)? else {
-                        *cell = 0;
-                        continue;
-                    };
-                    *cell = writer.query_cell(key, || batch.term(state.row, column), label)?;
-                }
-                writer.push_row(&row);
+                writer.admit(batch.output_budget())?;
+                writer.row(
+                    |column| batch.key(state.row, column),
+                    |column, _| batch.term(state.row, column),
+                    label,
+                )?;
                 state.row += 1;
                 state.encoded += 1;
             }
@@ -152,11 +159,11 @@ impl FfiSelectCursor {
             if done {
                 state.batch = None;
             }
-            let mut bytes = writer.finish();
+            let mut bytes = writer.finish()?;
             if restart {
-                bytes[1] |= 1;
+                bytes.payload[1] |= 1;
             }
-            Ok(Batch { batch: bytes, done })
+            Ok(bytes.map(|batch| Batch { batch, done }))
         });
         if let Err(error) = &result {
             state.terminal = Some(if self.closed.load(Ordering::Relaxed) {
@@ -234,6 +241,10 @@ impl FfiSelectCursor {
 
 impl Drop for FfiSelectCursor {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // A completed automatic cursor can be dropped before the bridge
+        // reserves its final copy against the same query controls.
+        if self.state.get_mut().status() == CursorStatus::Open {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 }

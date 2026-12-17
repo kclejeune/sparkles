@@ -32,6 +32,38 @@ class LoadBoundariesTest {
         override fun close() { closed = true }
     }
 
+    @Test fun closing_owner_during_finish_publishes_all_batches_or_none() {
+        val graph = Quad.defaultGraphIRI
+        val p = NodeFactory.createURI("urn:p")
+        val first = Quad.create(graph, NodeFactory.createURI("urn:first"), p,
+            NodeFactory.createLiteralString("x".repeat(1 shl 20)))
+        val tail = Quad.create(graph, NodeFactory.createURI("urn:last"), p, NodeFactory.createURI("urn:o"))
+        repeat(6) {
+            SparklesDatasets.memory().use { ds ->
+                ds.branch("main").use { observer ->
+                    val sink = ds.bulkSink()
+                    sink.start()
+                    sink.quad(first) // Forces a flush before the final pending quad.
+                    sink.quad(tail)
+                    val start = java.util.concurrent.CyclicBarrier(2)
+                    val closer = CompletableFuture.runAsync {
+                        start.await(5, TimeUnit.SECONDS)
+                        ds.close()
+                    }
+                    start.await(5, TimeUnit.SECONDS)
+                    val result = runCatching { sink.finish() }
+                    closer.get(5, TimeUnit.SECONDS)
+                    val committed = sink.receipt() != null
+                    assertEquals(committed, result.isSuccess)
+                    assertEquals(if (committed) 2L else 0L, observer.headCommit().quads)
+                    assertEquals(committed, observer.contains(tail))
+                    observer.begin(TxnType.WRITE)
+                    observer.abort()
+                }
+            }
+        }
+    }
+
     @Test fun staged_load_does_not_occupy_writer_during_input_and_respects_exact_limit() {
         SparklesDatasets.memory().use { ds ->
             var wrote = false

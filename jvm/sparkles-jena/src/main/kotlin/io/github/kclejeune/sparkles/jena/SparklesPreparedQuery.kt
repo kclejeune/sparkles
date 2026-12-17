@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena
 
+import io.github.kclejeune.sparkles.jena.internal.ffi.execute
 import io.github.kclejeune.sparkles.jena.internal.CancelWatcher
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.encodeTerms

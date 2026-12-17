@@ -1,5 +1,7 @@
 package io.github.kclejeune.sparkles.jena
 
+import io.github.kclejeune.sparkles.jena.internal.ffi.nextBatch
+import io.github.kclejeune.sparkles.jena.internal.ffi.execute
 import io.github.kclejeune.sparkles.jena.engine.requestOptions
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
 import io.github.kclejeune.sparkles.jena.internal.Source

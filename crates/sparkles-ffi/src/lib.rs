@@ -60,6 +60,8 @@ pub use documents::{
 };
 pub use settings::{CompactionSettings, QuotaInfo, RetentionSettings, SnapshotSchedule};
 mod cursor;
+mod delivery;
+pub use delivery::{Delivery, FfiDelivery};
 mod jni_calls;
 mod labels;
 mod query;
@@ -921,8 +923,36 @@ fn for_each_term_label(t: &Term, f: &mut impl FnMut(&str)) {
     }
 }
 
+/// One immutable view for a multi-batch probe, including the writer's blank-node labels.
+#[derive(uniffi::Object)]
+pub struct FfiProbes {
+    snap: Arc<Snapshot>,
+    labels: Labels,
+    ds: Arc<Inner>,
+}
+
+#[uniffi::export]
+impl FfiProbes {
+    pub fn contains_all(&self, patterns: Vec<u8>) -> FfiResult<Vec<u8>> {
+        SnapReader {
+            snap: &self.snap,
+            labels: &self.labels,
+            term_cache: self.ds.term_cache(),
+        }
+        .contains_all(&patterns)
+    }
+}
+
 #[uniffi::export]
 impl FfiWriteTxn {
+    pub fn pin_probes(&self) -> FfiResult<Arc<FfiProbes>> {
+        Ok(Arc::new(FfiProbes {
+            snap: self.view()?,
+            labels: self.labels(),
+            ds: self.ds.clone(),
+        }))
+    }
+
     /// The commit the transaction started from.
     pub fn base_seq(&self) -> u64 {
         self.base

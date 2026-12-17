@@ -83,6 +83,26 @@ object OwnershipProbe {
                             branches.delete("dev", force = true)
                         }
                     }
+                    "load-progress" -> ds.branch("main").use { alias ->
+                        for (size in listOf(1, 70000)) {
+                            var refused = false
+                            val input = ("#" + "x".repeat(size) + "\n<urn:s$size> <urn:p> <urn:o> .").byteInputStream()
+                            SparklesOperation.withProgress { progress ->
+                                if (progress.fraction == 0f) {
+                                    try {
+                                        alias.begin(TxnType.WRITE)
+                                    } catch (_: JenaTransactionException) {
+                                        refused = true
+                                    }
+                                }
+                            }.use { op ->
+                                assertTrue(ds.load(input, org.apache.jena.riot.Lang.NTRIPLES, null, op).isCommitted())
+                            }
+                            assertTrue(refused)
+                            alias.begin(TxnType.WRITE)
+                            alias.abort()
+                        }
+                    }
                     "late-sink" -> {
                         ds.begin(TxnType.WRITE)
                         try { sink.start(); error("sink accepted an active transaction") }
@@ -119,7 +139,7 @@ object OwnershipProbe {
 class WriterOwnershipTest {
     @Test
     fun sink_and_transaction_dispatch_never_wait_on_their_own_writer(@TempDir directory: Path) {
-        for (case in listOf("late-sink", "active-sink", "closed-sink", "owner-close", "branch-preview", "memory-main-alias", "persistent-main-alias", "branch-note-memory", "branch-note-persistent")) {
+        for (case in listOf("load-progress", "late-sink", "active-sink", "closed-sink", "owner-close", "branch-preview", "memory-main-alias", "persistent-main-alias", "branch-note-memory", "branch-note-persistent")) {
             val process = ProcessBuilder(File(System.getProperty("java.home"), "bin/java").path,
                 "-cp", System.getProperty("java.class.path"), OwnershipProbe::class.java.name, case, directory.resolve(case).toString())
                 .redirectErrorStream(true).start()

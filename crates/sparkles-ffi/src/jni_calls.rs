@@ -847,9 +847,12 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
         // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let q = unsafe { borrow::<FfiQuery>(query) }?;
-        let e = q.execute_with(first_rows.max(0) as u32, auto)?;
-        let mut buf = Vec::with_capacity(e.batch.len() + 64);
-        <Execution as Lower<UniFfiTag>>::write(e, &mut buf);
+        let mut delivery = q.execute_with(first_rows.max(0) as u32, auto)?;
+        let size = delivery.wire_bytes();
+        delivery.cover_copy(size).inspect_err(|_| q.release())?;
+        let mut buf = Vec::with_capacity(size);
+        <Execution as Lower<UniFfiTag>>::write(delivery.payload, &mut buf);
+        // The remaining field of delivery holds the reservation through new_bytes.
         // SAFETY: `env` is the valid `JNIEnv` for this native call.
         unsafe { new_bytes(env, &buf) }
     })
@@ -909,8 +912,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
         // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let q = unsafe { borrow::<FfiQuery>(query) }?;
-        let te = q.execute_with_timed(first_rows.max(0) as u32, auto)?;
-        let e = te.execution;
+        let mut te = q.execute_with_timed(first_rows.max(0) as u32, auto)?;
+        te.cover_copy(te.execution.variable_bytes())
+            .inspect_err(|_| q.release())?;
+        let e = &te.execution;
         // SAFETY: `env` is the valid `JNIEnv` for this native call.
         let array = unsafe { new_bytes(env, &e.batch) }?;
         if array.is_null() {
@@ -951,7 +956,12 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
 /// `env` must be the valid `JNIEnv` for the current native call, and if non-null, `out`
 /// must be a valid JNI `jlongArray` reference for `env` that `check_out_len` accepted
 /// for two slots.
-unsafe fn timed_batch(env: Env, b: Batch, nanos: u64, out: jlongArray) -> FfiResult<jbyteArray> {
+unsafe fn timed_batch(
+    env: Env,
+    b: crate::Delivery<Batch>,
+    nanos: u64,
+    out: jlongArray,
+) -> FfiResult<jbyteArray> {
     // SAFETY: caller guarantees `env` is a valid `JNIEnv` for this native call.
     let array = unsafe { new_bytes(env, &b.batch) }?;
     if array.is_null() {
@@ -2140,7 +2150,7 @@ mod tests {
         let mut expected_batches = vec![expected.execution.batch.clone()];
         loop {
             let b = reference.next_batch(3).unwrap();
-            expected_batches.push(b.batch);
+            expected_batches.push(b.batch.clone());
             if b.done {
                 break;
             }
@@ -2237,6 +2247,30 @@ mod tests {
         unsafe {
             free::<FfiQuery>(qh);
             free::<FfiQuery>(ask);
+        }
+    }
+
+    #[test]
+    fn select_credit_lasts_through_jni_delivery_and_allocation_failure() {
+        let ds = crate::tests::oversized_select_dataset();
+        for fail in [false, true] {
+            let q = ds
+                .prepare_query("SELECT ?o { ?s ?p ?o }".into(), query_opts_for_test())
+                .unwrap();
+            let c = q.open_cursor(8, 1 << 20, true).unwrap();
+            let meter = c.memory_meter();
+            let batch = c.next_batch(8).unwrap();
+            assert!(batch.batch.len() > 2 << 20);
+            let capacity = batch.batch.capacity() as u64;
+            assert_eq!(batch.credit.as_ref().unwrap().bytes(), capacity);
+            let before = meter.live_bytes();
+            let mut h = mock_jni::Harness::new();
+            h.set_fail_new_byte_array(fail);
+            let out = h.set_long_array(2, false);
+            // SAFETY: the harness owns the environment and the two-slot output array.
+            let bytes = unsafe { timed_batch(h.env(), batch, 0, out) }.unwrap();
+            assert_eq!(bytes.is_null(), fail);
+            assert_eq!(meter.live_bytes() + capacity, before);
         }
     }
 

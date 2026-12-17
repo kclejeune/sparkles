@@ -148,6 +148,21 @@ class PreparedBoundariesTest {
             }
             assertArrayEquals(BooleanArray(items.size) { it % 2 == 0 }, ds.containsAll(items))
             assertTrue(ds.contains(quad(2)))
+
+            ds.begin(TxnType.WRITE)
+            try {
+                val changing = object : AbstractList<Quad>() {
+                    override val size = 9000
+                    override fun get(index: Int): Quad {
+                        if (index == 5000) ds.deleteAny(null, iri("s1"), null, null)
+                        return quad(1 + index % 2)
+                    }
+                }
+                assertArrayEquals(BooleanArray(changing.size) { true }, ds.containsAll(changing))
+                assertFalse(ds.contains(quad(1)))
+            } finally {
+                ds.abort()
+            }
         }
     }
 

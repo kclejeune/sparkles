@@ -21,13 +21,16 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
     private var write: FfiWriteTxn? = null
     private var owner: Thread? = null
     private var operation: SparklesOperation? = null
+    // Shutdown must be able to interrupt admission even if another sink still owns the writer.
+    @Volatile private var closeRequested = false
+    @Volatile private var acquiring: SparklesOperation? = null
     private val writer = TermWriter()
     private var ops = 0
     private var finished = false
     private var receipt: CommitReceipt? = null
 
     /** Quads sent so far. */
-    public var count: Long = 0
+    @Volatile public var count: Long = 0
         private set
 
     private fun txn(): FfiWriteTxn {
@@ -35,10 +38,12 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
         check(!finished) { "the bulk load has finished" }
         write?.let { return it }
         dsg.checkNoTxn("bulkSink.start")
-        owner = dsg.handle.registerSink(this)
         val control = SparklesOperation()
         operation = control
+        acquiring = control
         try {
+            check(!closeRequested) { "the bulk load has closed" }
+            owner = dsg.handle.registerSink(this)
             val w = ffi { dsg.handle.ffi.beginWriteWith(null, false, control.native) }
                 ?: throw IllegalStateException("the write transaction did not start")
             if (finished || dsg.isClosed() || dsg.handle.closed) {
@@ -51,9 +56,12 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
         } catch (e: Throwable) {
             releaseOwner()
             throw e
+        } finally {
+            acquiring = null
         }
     }
 
+    @Synchronized
     override fun start() {
         txn()
     }
@@ -65,8 +73,9 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
         add(if (g == null || g === Quad.tripleInQuad) Quad.defaultGraphIRI else g, quad.subject, quad.predicate, quad.`object`)
     }
 
+    @Synchronized
     private fun add(g: Node, s: Node, p: Node, o: Node) {
-        txn()
+        val w = txn()
         writer.buf.put(Tag.OP_ADD)
         writer.graph(g)
         writer.term(s)
@@ -74,13 +83,12 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
         writer.term(o)
         ops++
         count++
-        if (ops >= BATCH || writer.buf.size >= io.github.kclejeune.sparkles.jena.internal.WRITE_BATCH_BYTES) flushPending()
+        if (ops >= BATCH || writer.buf.size >= io.github.kclejeune.sparkles.jena.internal.WRITE_BATCH_BYTES) flushPending(w)
     }
 
-    private fun flushPending() {
+    private fun flushPending(w: FfiWriteTxn) {
         if (ops == 0) return
         try {
-            val w = txn()
             // the batch passes as the writer's own array, which is reused once the call returns
             ffi { SparklesJni.apply(w, writer.buf.array, writer.buf.size) }
         } finally {
@@ -96,10 +104,11 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
     }
 
     /** Send the rest and commit. */
+    @Synchronized
     override fun finish() {
         val w = txn()
         try {
-            flushPending()
+            flushPending(w)
             val r = ffi { w.commit() }.toReceipt()
             receipt = r
             dsg.setLastReceipt(r)
@@ -112,12 +121,26 @@ public class SparklesBulkSink internal constructor(internal val dsg: DatasetGrap
     }
 
     /** The receipt of the commit, once [finish] has run. */
+    @Synchronized
     public fun receipt(): CommitReceipt? = receipt
 
     /** Abort the load if it has not finished. */
     override fun close() {
+        closeRequested = true
+        try {
+            acquiring?.cancel()
+        } catch (_: IllegalStateException) {
+            // Admission finished and released its control before cancellation.
+        }
+        abortPending()
+    }
+
+    @Synchronized
+    private fun abortPending() {
+        if (finished) return
         finished = true
         writer.reset()
+        ops = 0
         val w = write
         write = null
         operation?.cancel()

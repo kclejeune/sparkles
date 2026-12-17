@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena
 
+import io.github.kclejeune.sparkles.jena.internal.ffi.executeWithTimed
 import io.github.kclejeune.sparkles.jena.internal.NativeLoader
 import io.github.kclejeune.sparkles.jena.internal.PatternBatch
 import io.github.kclejeune.sparkles.jena.internal.RowDecoder
@@ -609,6 +610,38 @@ class JniCallsTest {
             assertTrue(SparklesJni.contains(reopened!!, hitPattern))
         } finally {
             reopened?.close()
+        }
+    }
+
+    @Test fun oversized_select_row_refuses_low_memory_and_releases_on_close() {
+        val ds = filled(0)
+        val large = "x".repeat(2 shl 20)
+        Txn.executeWrite(ds) {
+            ds.add(Quad.defaultGraphIRI, iri("s"), iri("p"), NodeFactory.createLiteralString(large))
+        }
+        val text = "SELECT ?o WHERE { ?s ?p ?o }"
+        for (cursor in listOf(false, true)) {
+            val small = defaultQueryOpts().copy(maxMemoryBytes = 3uL shl 20)
+            ds.handle.ffi.prepareQuery(text, small).use { q ->
+                val error = assertThrows(FfiException.Engine::class.java) {
+                    if (cursor) {
+                        q.openCursor(16u, 1048576uL, true).use { SparklesJni.nextBatchTimed(it, 16) }
+                    } else {
+                        SparklesJni.executeTimed(q, 16)
+                    }
+                }
+                assertEquals(ErrorKind.BUDGET_EXCEEDED, error.kind)
+            }
+            ds.handle.ffi.prepareQuery(text, defaultQueryOpts()).use { q ->
+                val bytes = if (cursor) {
+                    q.openCursor(16u, 1048576uL, true).use { SparklesJni.nextBatchTimed(it, 16).batch }
+                } else {
+                    SparklesJni.executeTimed(q, 16).execution.batch
+                }
+                val decoder = RowDecoder()
+                val batch = decoder.decode(bytes)
+                assertEquals(large, decoder.node(batch.cells.single())!!.literalLexicalForm)
+            }
         }
     }
 

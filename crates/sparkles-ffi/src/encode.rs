@@ -116,7 +116,36 @@ fn bad(m: impl Into<String>) -> Malformed {
 
 // ---------------------------------------------------------------------- writing ----
 
-fn put_len(buf: &mut Vec<u8>, mut n: u64) {
+// Size a term with the same encoder used to write it. In particular an external
+// blank-node label may be much longer than its stored name.
+trait TermSink {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl TermSink for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+}
+
+impl TermSink for usize {
+    fn push(&mut self, _: u8) {
+        *self += 1;
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        *self += bytes.len();
+    }
+}
+
+pub fn write_term(buf: &mut Vec<u8>, t: &Term, label: &dyn Fn(&str) -> Option<Arc<str>>) {
+    encode_term(buf, t, label);
+}
+
+fn put_len(buf: &mut impl TermSink, mut n: u64) {
     loop {
         let b = (n & 0x7f) as u8;
         n >>= 7;
@@ -128,14 +157,14 @@ fn put_len(buf: &mut Vec<u8>, mut n: u64) {
     }
 }
 
-fn put_str(buf: &mut Vec<u8>, s: &str) {
+fn put_str(buf: &mut impl TermSink, s: &str) {
     put_len(buf, s.len() as u64);
     buf.extend_from_slice(s.as_bytes());
 }
 
 /// Write a term. `label` gives the label a blank node is sent with (the binding's label
 /// table), given its stored label.
-pub fn write_term(buf: &mut Vec<u8>, t: &Term, label: &dyn Fn(&str) -> Option<Arc<str>>) {
+fn encode_term(buf: &mut impl TermSink, t: &Term, label: &dyn Fn(&str) -> Option<Arc<str>>) {
     match t {
         Term::NamedNode(n) => {
             buf.push(IRI);
@@ -147,7 +176,7 @@ pub fn write_term(buf: &mut Vec<u8>, t: &Term, label: &dyn Fn(&str) -> Option<Ar
     }
 }
 
-fn write_bnode(buf: &mut Vec<u8>, b: &BlankNode, label: &dyn Fn(&str) -> Option<Arc<str>>) {
+fn write_bnode(buf: &mut impl TermSink, b: &BlankNode, label: &dyn Fn(&str) -> Option<Arc<str>>) {
     buf.push(BNODE);
     match label(b.as_str()) {
         Some(l) => put_str(buf, &l),
@@ -155,7 +184,7 @@ fn write_bnode(buf: &mut Vec<u8>, b: &BlankNode, label: &dyn Fn(&str) -> Option<
     }
 }
 
-fn write_triple(buf: &mut Vec<u8>, tr: &Triple, label: &dyn Fn(&str) -> Option<Arc<str>>) {
+fn write_triple(buf: &mut impl TermSink, tr: &Triple, label: &dyn Fn(&str) -> Option<Arc<str>>) {
     buf.push(TRIPLE);
     match &tr.subject {
         NamedOrBlankNode::NamedNode(n) => {
@@ -166,10 +195,10 @@ fn write_triple(buf: &mut Vec<u8>, tr: &Triple, label: &dyn Fn(&str) -> Option<A
     }
     buf.push(IRI);
     put_str(buf, tr.predicate.as_str());
-    write_term(buf, &tr.object, label);
+    encode_term(buf, &tr.object, label);
 }
 
-fn write_literal(buf: &mut Vec<u8>, l: &Literal) {
+fn write_literal(buf: &mut impl TermSink, l: &Literal) {
     if let Some(lang) = l.language() {
         match l.direction() {
             Some(d) => {
@@ -383,12 +412,14 @@ pub struct RowWriter<'t, K> {
     cells: Vec<u32>,
     columns: u16,
     rows: u32,
+    finished: bool,
 }
 
 impl<'t, K: Hash + Eq> RowWriter<'t, K> {
     pub fn new(table: &'t mut TermTable<K>, columns: u16) -> RowWriter<'t, K> {
         let mut flags = 0;
         if std::mem::take(&mut table.restart) || table.index.len() >= table.limit {
+            table.release();
             table.index.clear();
             flags |= FLAG_RESTART;
         }
@@ -400,6 +431,7 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
             cells: Vec::new(),
             columns,
             rows: 0,
+            finished: false,
         }
     }
 
@@ -417,21 +449,6 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
         let Some(t) = term() else { return 0 };
         write_term(&mut self.terms, &t, label);
         self.add(key)
-    }
-
-    /// Borrow the decoded term under its original query credit until encoding completes.
-    pub(crate) fn query_cell(
-        &mut self,
-        key: K,
-        decode: impl FnOnce() -> sparkles::Result<Option<sparkles::sparql::output::OwnedTerm>>,
-        label: &dyn Fn(&str) -> Option<Arc<str>>,
-    ) -> sparkles::Result<u32> {
-        if let Some(i) = self.table.index.get(&key) {
-            return Ok(i + 1);
-        }
-        let Some(term) = decode()? else { return Ok(0) };
-        write_term(&mut self.terms, term.as_term(), label);
-        Ok(self.add(key))
     }
 
     /// The cell of the default graph.
@@ -466,19 +483,125 @@ impl<'t, K: Hash + Eq> RowWriter<'t, K> {
         self.terms.len() + self.cells.len() * 4
     }
 
-    pub fn finish(self) -> Vec<u8> {
-        self.table.retain_batch();
-        let mut out = Vec::with_capacity(16 + self.terms.len() + self.cells.len() * 4);
+    pub fn finish(mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + self.bytes());
         out.push(ENCODING_VERSION as u8);
         out.push(self.flags);
         out.extend_from_slice(&self.new_terms.to_le_bytes());
         out.extend_from_slice(&self.terms);
         out.extend_from_slice(&self.rows.to_le_bytes());
         out.extend_from_slice(&self.columns.to_le_bytes());
-        for c in self.cells {
+        for c in &self.cells {
             out.extend_from_slice(&c.to_le_bytes());
         }
+        self.table.retain_batch();
+        self.finished = true;
         out
+    }
+}
+
+impl<K> Drop for RowWriter<'_, K> {
+    fn drop(&mut self) {
+        if !self.finished {
+            // A refused batch has definitions the decoder never saw.
+            self.table.release();
+            self.table.index = hashbrown::HashMap::default();
+            self.table.restart = true;
+        }
+    }
+}
+
+use sparkles::sparql::output::{OutputBudget, OutputReservation, OwnedTerm};
+
+/// A SELECT has an actual query account, shared by eager and streamed rows.
+pub(crate) struct SelectWriter<'a> {
+    rows: RowWriter<'a, u64>,
+    credit: Option<OutputReservation>,
+}
+
+fn grow<T>(
+    buffer: &mut Vec<T>,
+    extra: usize,
+    credit: &mut OutputReservation,
+) -> sparkles::Result<()> {
+    let required = buffer.len() + extra;
+    if required <= buffer.capacity() {
+        return Ok(());
+    }
+    let capacity = required.max(buffer.capacity().saturating_mul(2)).max(8);
+    let old = buffer.capacity() * size_of::<T>();
+    // Reallocation can hold both buffers concurrently.
+    credit.grow_to(credit.bytes() + (capacity * size_of::<T>()) as u64)?;
+    buffer
+        .try_reserve_exact(capacity - buffer.len())
+        .map_err(|_| sparkles::Error::invalid("cannot allocate SELECT buffer"))?;
+    credit.release_to(credit.bytes() - old as u64)
+}
+
+impl<'a> SelectWriter<'a> {
+    pub(crate) fn new(table: &'a mut TermTable<u64>, columns: u16) -> Self {
+        Self {
+            rows: RowWriter::new(table, columns),
+            credit: None,
+        }
+    }
+
+    pub(crate) fn full(&self, limit: u32) -> bool {
+        self.rows.rows() >= limit || self.rows.bytes() >= MAX_BATCH_BYTES
+    }
+
+    pub(crate) fn admit(&mut self, budget: OutputBudget) -> sparkles::Result<()> {
+        if self.credit.is_none() {
+            self.credit = Some(budget.reserve(0)?);
+        }
+        Ok(())
+    }
+
+    /// Write directly into the admitted cells, without a second row-sized vector.
+    pub(crate) fn row(
+        &mut self,
+        mut key: impl FnMut(usize) -> sparkles::Result<Option<u64>>,
+        mut decode: impl FnMut(usize, u64) -> sparkles::Result<Option<OwnedTerm>>,
+        label: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> sparkles::Result<()> {
+        let credit = self.credit.as_mut().expect("admitted SELECT");
+        let w = &mut self.rows;
+        grow(&mut w.cells, usize::from(w.columns), credit)?;
+        for column in 0..usize::from(w.columns) {
+            let cell = if let Some(id) = key(column)? {
+                if let Some(i) = w.table.index.get(&id) {
+                    i + 1
+                } else if let Some(term) = decode(column, id)? {
+                    let mut bytes = 0usize;
+                    encode_term(&mut bytes, term.as_term(), label);
+                    grow(&mut w.terms, bytes, credit)?;
+                    write_term(&mut w.terms, term.as_term(), label);
+                    w.add(id)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            w.cells.push(cell);
+        }
+        w.rows += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> sparkles::Result<crate::Delivery<Vec<u8>>> {
+        if let Some(credit) = &mut self.credit {
+            credit.grow_to(credit.bytes() + (12 + self.rows.bytes()) as u64)?;
+        }
+        let payload = self.rows.finish();
+        if let Some(credit) = &mut self.credit {
+            // Both temporary arrays have now been freed.
+            credit.release_to(payload.capacity() as u64)?;
+        }
+        Ok(crate::Delivery {
+            payload,
+            credit: self.credit,
+        })
     }
 }
 

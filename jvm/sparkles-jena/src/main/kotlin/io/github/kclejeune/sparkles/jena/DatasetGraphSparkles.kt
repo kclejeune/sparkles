@@ -144,6 +144,7 @@ public class DatasetGraphSparkles internal constructor(
         val transaction = txn()
         var src = source()
         var read: FfiReadTxn? = null
+        var probes: io.github.kclejeune.sparkles.jena.internal.ffi.FfiProbes? = null
         try {
             val iterator = items.iterator()
             var offset = 0
@@ -163,13 +164,20 @@ public class DatasetGraphSparkles internal constructor(
                     read = ffi { SparklesJni.beginRead(handle.ffi) }
                     src = Source.Read(read)
                 }
-                val found = src.containsAll(batch.toByteArray())
+                // A collection callback can change a live writer between batches, even
+                // though its transaction identity stays the same.
+                if (src is Source.Write && probes == null && offset + count < answers.size) {
+                    probes = ffi { transaction!!.writeOrThrow().pinProbes() }
+                }
+                val patterns = batch.toByteArray()
+                val found = probes?.let { ffi { it.containsAll(patterns) } } ?: src.containsAll(patterns)
                 check(found.size == count) { "the engine answered ${found.size} of $count probes" }
                 for (answer in found) answers[offset++] = answer != 0.toByte()
             }
             check(offset == answers.size) { "the collection changed during a probe" }
             return answers
         } finally {
+            probes?.close()
             read?.close()
         }
     }
@@ -457,8 +465,10 @@ public class DatasetGraphSparkles internal constructor(
             throw SparklesInvalidException("Invalid", "target graph must be an IRI or default graph")
         }
         val g = graph?.takeUnless { Quad.isDefaultGraph(it) }?.uri
-        val r = ffi {
-            handle.ffi.loadFilesWith(paths.map { it.toAbsolutePath().toString() }, g, operation.native)
+        val names = paths.map { it.toAbsolutePath().toString() }
+        checkNoTxn("loadFiles")
+        val r = handle.duringLoad {
+            ffi { handle.ffi.loadFilesWith(names, g, operation.native) }
         }.toReceipt()
         handle.lastReceipt.set(r)
         return r
@@ -489,7 +499,7 @@ public class DatasetGraphSparkles internal constructor(
         val format = lang.contentType.contentTypeStr
         val receipt = if (prefix.size < 65536) {
             CancelWatcher.duringLoad(operation) {
-                ffi { handle.ffi.loadBytesWith(prefix, format, base, null, operation.native) }
+                handle.duringLoad { ffi { handle.ffi.loadBytesWith(prefix, format, base, null, operation.native) } }
             }
         } else {
             val path = Files.createTempFile("sparkles-load-", ".rdf")
@@ -500,7 +510,7 @@ public class DatasetGraphSparkles internal constructor(
                 }
                 source.checkActive()
                 CancelWatcher.duringLoad(operation) {
-                    ffi { handle.ffi.loadStaged(path.toString(), format, base, operation.native) }
+                    handle.duringLoad { ffi { handle.ffi.loadStaged(path.toString(), format, base, operation.native) } }
                 }
             } finally {
                 try {

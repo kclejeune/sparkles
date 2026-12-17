@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -46,6 +48,8 @@ public final class SparklesHttpClient {
     private final HttpClient client;
     private final String root;
     private final String dataset;
+    private final String name;
+    private final String branch;
 
     public enum Execution { AUTO, EAGER, STREAMING }
     public enum Reasoning { TRUE, FALSE, MATERIALIZED, DEMAND, AUTO }
@@ -72,14 +76,23 @@ public final class SparklesHttpClient {
                                boolean appendReceipt, boolean replaceReceipt) {}
     public record Dataset(String name, String type, long quads) {}
     public record Commit(long seq, String kind, Long inserted, Long deleted, Long quads) {}
-    public record Receipt(String dataset, String datasetId, boolean committed, Commit commit) {}
+    public record ResponseMetadata(int status, HttpHeaders headers, String branch, String branchId) {}
+    public record Receipt(String dataset, String datasetId, boolean committed, Commit commit, ResponseMetadata metadata) {}
     public record GraphChange(String graph, long inserted, long deleted) {}
     /** Terms use the RDF syntax returned by the diff endpoint. Graph is null for the default graph. */
     public record QuadChange(boolean added, String graph, String subject, String predicate, String object) {}
     public record Changes(long total, int limit, boolean truncated, List<QuadChange> quads) {}
     public record Preview(String dataset, String datasetId, Outcome outcome, boolean wouldCommit,
                           long head, Commit commit, List<GraphChange> graphs, Changes changes,
-                          String storage, String precondition, String validation, String error) {}
+                          String storage, String precondition, String validation, String error, ResponseMetadata metadata) {}
+
+    /** The server may have committed the request. Check its state before retrying. */
+    public static final class UnknownWriteOutcome extends IOException {
+        private static final long serialVersionUID = 1L;
+        UnknownWriteOutcome(String target, IOException reason) {
+            super("Unknown write outcome for " + target + ". Check the server before retrying. " + reason.getMessage(), reason);
+        }
+    }
 
     public static final class HttpError extends IOException {
         private static final long serialVersionUID = 1L;
@@ -105,7 +118,12 @@ public final class SparklesHttpClient {
             throw new IllegalArgumentException("expected one dataset name");
         this.client = client;
         this.root = root.toASCIIString().replaceFirst("/+$", "");
+        String[] target = dataset.split("@", -1);
+        if (target.length > 2 || target[0].isBlank() || target.length == 2 && target[1].isBlank())
+            throw new IllegalArgumentException("expected dataset or dataset@branch");
         this.dataset = dataset;
+        this.name = target[0];
+        this.branch = target.length == 2 ? target[1] : "main";
     }
 
     private static String encode(String s) { return URLEncoder.encode(s, UTF_8).replace("+", "%20"); }
@@ -287,8 +305,8 @@ public final class SparklesHttpClient {
 
     public Receipt update(String text) throws IOException, InterruptedException {
         if (!capabilities().updateReceipt()) throw new UnsupportedOperationException("update receipts unavailable");
-        return receipt(json(request(Routes.update, "receipt=true", BodyPublishers.ofString(text))
-                .header("Content-Type", "application/sparql-update")));
+        return write(request(Routes.update, "receipt=true", BodyPublishers.ofString(text))
+                .header("Content-Type", "application/sparql-update"));
     }
 
     /** Supply a fresh stream for each subscription. The HTTP publisher closes it. */
@@ -303,8 +321,8 @@ public final class SparklesHttpClient {
         Capabilities caps = capabilities();
         if (!(replace ? caps.replaceReceipt() : caps.appendReceipt()))
             throw new UnsupportedOperationException("Graph Store receipts unavailable");
-        return receipt(json(request(replace ? Routes.gspPut : Routes.gspPost, target + "&receipt=true",
-                BodyPublishers.ofInputStream(input)).header("Content-Type", lang.getContentType().getContentTypeStr())));
+        return write(request(replace ? Routes.gspPut : Routes.gspPost, target + "&receipt=true",
+                BodyPublishers.ofInputStream(input)).header("Content-Type", lang.getContentType().getContentTypeStr()));
     }
 
     /** A preview is never retried as an update, including on servers without discovery. */
@@ -321,18 +339,25 @@ public final class SparklesHttpClient {
             String wire = headers.firstValue("Sparkles-Dry-Run-Outcome").orElse("");
             Outcome outcome;
             try { outcome = Outcome.valueOf(wire.toUpperCase(Locale.ROOT).replace('-', '_')); }
-            catch (IllegalArgumentException e) { throw new HttpError(response.statusCode(), "unconfirmed preview"); }
+            catch (IllegalArgumentException e) { throw unconfirmed(response.statusCode(), in); }
             if (!wire.equals(outcome.name().toLowerCase(Locale.ROOT).replace('_', '-')) ||
                     outcome.status != response.statusCode() ||
-                    !headers.firstValue("Sparkles-Dry-Run").orElse("").equals("true"))
-                throw new HttpError(response.statusCode(), "unconfirmed preview");
+                    !headers.allValues("Sparkles-Dry-Run").equals(List.of("true")) ||
+                    headers.allValues("Sparkles-Dry-Run-Outcome").size() != 1)
+                throw unconfirmed(response.statusCode(), in);
             checkType(response, JSON, false);
             JsonObject body = json(in);
-            return parsePreview(body, outcome, wire, changes);
+            ResponseMetadata metadata = verifyTarget(response, body, body, count(body, "head"));
+            return parsePreview(body, outcome, wire, changes, metadata);
         }
     }
 
-    private static Preview parsePreview(JsonObject body, Outcome outcome, String wire, int requested) throws IOException {
+    private static HttpError unconfirmed(int status, InputStream body) throws IOException {
+        return new HttpError(status, "unconfirmed preview. " + new String(body.readNBytes(8192), UTF_8));
+    }
+
+    private static Preview parsePreview(JsonObject body, Outcome outcome, String wire, int requested,
+                                        ResponseMetadata metadata) throws IOException {
         boolean would = bool(body, "wouldCommit");
         String storage = status(body, "storage", Set.of("fits", "refused"));
         String condition = body.has("precondition") ? status(body, "precondition", Set.of("passed", "failed")) : null;
@@ -358,7 +383,7 @@ public final class SparklesHttpClient {
         }
         return new Preview(string(body, "dataset"), string(body, "datasetId"), outcome, would, count(body, "head"),
                 commit(body), List.copyOf(graphs), body.has("changes") ? changes(object(body, "changes"), requested) : null,
-                storage, condition, validation, outcome.status == 200 ? null : string(body, "error"));
+                storage, condition, validation, outcome.status == 200 ? null : string(body, "error"), metadata);
     }
 
     private static Changes changes(JsonObject doc, int requested) throws IOException {
@@ -433,14 +458,95 @@ public final class SparklesHttpClient {
         return new Dataset(string(doc, "name"), string(doc, "type"), count(doc, "quads"));
     }
 
-    private static Receipt receipt(JsonObject doc) throws IOException {
-        JsonObject r = doc.has("receipt") ? object(doc, "receipt") : doc;
-        return new Receipt(string(r, "dataset"), string(r, "datasetId"), bool(r, "committed"), commit(r));
+    private Receipt write(HttpRequest.Builder request) throws IOException, InterruptedException {
+        try {
+            var response = send(request, JSON);
+            JsonObject doc = json(checked(response, JSON));
+            JsonObject r = doc.has("receipt") ? object(doc, "receipt") : doc;
+            Commit commit = commit(r);
+            boolean committed = bool(r, "committed");
+            checkHeader(response.headers(), "Sparkles-Dry-Run", "false");
+            if (!response.headers().allValues("Sparkles-Dry-Run-Outcome").isEmpty())
+                throw new IOException("unexpected preview outcome on write");
+            checkWrite(r, committed, commit);
+            if (r != doc) checkWrite(doc, committed, commit);
+            var metadata = verifyTarget(response, doc, r, commit.seq());
+            return new Receipt(string(r, "dataset"), string(r, "datasetId"), committed, commit, metadata);
+        } catch (HttpError e) {
+            if (e.status() < 500) throw e;
+            throw new UnknownWriteOutcome(dataset, e);
+        } catch (IOException e) {
+            throw new UnknownWriteOutcome(dataset, e);
+        }
+    }
+
+    private static void checkWrite(JsonObject doc, boolean committed, Commit expected) throws IOException {
+        if (doc.has("dryRun") && bool(doc, "dryRun") || doc.has("wouldCommit") || doc.has("outcome"))
+            throw new IOException("unexpected preview on write");
+        if (doc.has("committed") && bool(doc, "committed") != committed ||
+                doc.has("commit") && !commit(doc).equals(expected))
+            throw new IOException("contradictory write receipt");
+    }
+
+    private static void checkHeader(HttpHeaders headers, String key, String expected) throws IOException {
+        for (String value : headers.allValues(key)) {
+            if (!value.equals(expected)) throw new IOException("inconsistent " + key);
+        }
+    }
+
+    private static String uuid(String value) throws IOException {
+        try {
+            if (UUID.fromString(value).toString().equals(value)) return value;
+        } catch (IllegalArgumentException ignored) {
+            // Reject noncanonical and malformed identities alike.
+        }
+        throw new IOException("invalid dataset or branch UUID");
+    }
+
+    private boolean checkName(JsonObject doc) throws IOException {
+        boolean qualified = false;
+        if (doc.has("dataset")) {
+            String actual = string(doc, "dataset");
+            qualified = actual.equals(name + "@" + branch);
+            if (!qualified && !actual.equals(name)) throw new IOException("inconsistent dataset");
+        }
+        if (doc.has("branch") && !string(doc, "branch").equals(branch))
+            throw new IOException("inconsistent branch");
+        return qualified || doc.has("branch");
+    }
+
+    // A preview's commit is a prediction. The response headers identify its base head.
+    // A no-op can inherit a commit made on a different branch.
+    private ResponseMetadata verifyTarget(HttpResponse<?> response, JsonObject doc, JsonObject body, long seq)
+            throws IOException {
+        HttpHeaders headers = response.headers();
+        String id = uuid(string(body, "datasetId"));
+        boolean named = checkName(body);
+        if (body != doc) named |= checkName(doc);
+        if (doc.has("datasetId") && !id.equals(string(doc, "datasetId")))
+            throw new IOException("inconsistent dataset identity");
+        checkHeader(headers, "Sparkles-Commit", Long.toString(seq));
+        checkHeader(headers, "Sparkles-Dataset-Id", id);
+        checkHeader(headers, "Sparkles-Branch", branch);
+        boolean main = branch.equals("main");
+        String branchId = main ? id : headers.firstValue("Sparkles-Branch-Id").orElse(null);
+        for (JsonObject part : body == doc ? List.of(body) : List.of(doc, body)) {
+            if (!part.has("branchId")) continue;
+            String reported = string(part, "branchId");
+            if (branchId != null && !branchId.equals(reported)) throw new IOException("inconsistent branch identity");
+            branchId = reported;
+        }
+        if (!main && ((!named && headers.firstValue("Sparkles-Branch").isEmpty()) ||
+                branchId == null || branchId.equals(id))) throw new IOException("unconfirmed branch");
+        checkHeader(headers, "Sparkles-Branch-Id", uuid(branchId));
+        return new ResponseMetadata(response.statusCode(), headers, branch, branchId);
     }
 
     private static Commit commit(JsonObject doc) throws IOException {
         JsonObject c = object(doc, "commit");
-        return new Commit(count(c, "seq"), string(c, "kind"), c.has("inserted") ? count(c, "inserted") : null,
+        long seq = count(c, "seq");
+        if (c.has("ref") && !string(c, "ref").equals("commit:" + seq)) throw new IOException("inconsistent commit reference");
+        return new Commit(seq, string(c, "kind"), c.has("inserted") ? count(c, "inserted") : null,
                 c.has("deleted") ? count(c, "deleted") : null, c.has("quads") ? count(c, "quads") : null);
     }
 
