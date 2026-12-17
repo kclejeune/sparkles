@@ -170,7 +170,7 @@ impl PreparedQuery {
         let (parsed, parse_ms) = if opts.list_bindings.is_empty() {
             (&prepared.parsed, 0.0)
         } else {
-            listed = ParsedQuery::parse_listed(
+            listed = prepared.parsed.reparse_listed(
                 &prepared.text,
                 prepared.base.as_deref(),
                 &prepared.prefixes,

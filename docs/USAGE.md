@@ -6422,8 +6422,10 @@ A `PreparedQuery` owns the parsed query. Each execution takes a snapshot and a f
 request with its own graph access, extensions, budgets, cancellation and deadline.
 `PreparedQuery::parse` also accepts a base IRI and prefixes. The last binding of a
 variable wins. `bind_list` preserves duplicate values. Lists and graph bindings that
-require a VALUES clause reparse with the original base and prefixes. Unknown parameters
-return an error. Unbound columns keep their positions and contain `None`.
+require a VALUES clause reparse with the original base and prefixes. A list
+binding for a filter variable leaves the prepared `SELECT *` columns unchanged,
+including during duplicate elimination. Unknown parameters return an error.
+Unbound columns keep their positions and contain `None`.
 `execute` accepts cursor options and an execution mode for streaming results.
 
 ### Search, reports and progress
@@ -6432,7 +6434,8 @@ return an error. Unbound columns keep their positions and contain `None`.
 commit they read. A `VectorSearch` accepts coordinates, an entity IRI or text for a
 configured embedding provider. `HybridSearch` sets separate text and vector candidate
 limits and a final limit. A hit has a rank for each list it appeared in. Text and
-hybrid search require the text feature and a suitable index.
+hybrid search require the text feature and a suitable index. A remote embedding
+request and its retry delays share the search deadline and cancellation controls.
 
 `graph_report`, `facets_report` and `explain` return typed reports on the same snapshot.
 A graph or facet request may omit its selector or specify the pinned commit. With the
@@ -6442,7 +6445,9 @@ The vector handle's `prepare_put` and the text and spatial handles' `prepare_ena
 return an `IndexWork`. Calling `run` applies the configuration. The vector build runs
 in the background. `wait_with` observes an index under a `task::Control` and reports
 progress. Its `Observation` distinguishes readiness, failure, disappearance,
-cancellation and timeout. It retains the last status seen, if any.
+cancellation and timeout. It retains the last status seen, if any. Embedded and
+HTTP waits continue through `building` and `rebuilding`. A `stale` text index has
+fallen behind after an update failure and returns `WaitState::Failed`.
 
 `Dataset::compaction_work` returns the work and a separate observer. The caller
 chooses where to run the work. The observer exposes the latest phase through

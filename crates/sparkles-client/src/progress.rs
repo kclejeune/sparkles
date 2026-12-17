@@ -131,6 +131,8 @@ impl Dataset {
         read_typed(self.client.send(req).await?).await
     }
 
+    /// Follow builds and recovery retries until ready. A stale text index
+    /// reports `WaitState::Failed` with its last diagnostic.
     pub async fn wait_for_index(
         &self,
         index: &Index,
@@ -146,7 +148,7 @@ impl Dataset {
                     return Some(WaitState::Missing);
                 }
                 match s.state.as_deref() {
-                    Some("building") => None,
+                    Some("building" | "rebuilding") => None,
                     Some("ready") if s.pending_config.is_some() => None,
                     Some("ready") => Some(WaitState::Ready),
                     _ => Some(WaitState::Failed),

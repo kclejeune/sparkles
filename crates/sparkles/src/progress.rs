@@ -65,7 +65,7 @@ fn wait<T>(
 fn index(state: &str, progress: Option<f32>) -> (Option<WaitState>, f32, &str) {
     match state {
         "ready" => (Some(WaitState::Ready), 1.0, state),
-        "building" => (None, progress.unwrap_or_default(), state),
+        "building" | "rebuilding" => (None, progress.unwrap_or_default(), state),
         _ => (Some(WaitState::Failed), progress.unwrap_or_default(), state),
     }
 }
@@ -132,6 +132,8 @@ impl TextIndex {
         Ok(IndexWork(Box::new(move || index.enable(config))))
     }
 
+    /// Recovery remains pending while the index is rebuilding. A stale index
+    /// has fallen behind after an update failure and returns `WaitState::Failed`.
     pub fn wait_with(&self, ctl: &Control) -> Observation<crate::text::TextStatus> {
         wait(
             ctl,
@@ -278,6 +280,24 @@ mod tests {
         );
         assert_eq!(report.state, WaitState::Cancelled);
         assert!(report.last.is_none());
+    }
+
+    #[test]
+    fn rebuilding_preserves_the_last_status_on_timeout_and_cancellation() {
+        let mut ctl = Control {
+            deadline: Some(Instant::now() + Duration::from_millis(50)),
+            ..Default::default()
+        };
+        let observe = |ctl: &Control| wait(ctl, || Some("rebuilding"), |s| index(s, None));
+        let timed = observe(&ctl);
+        assert_eq!(timed.state, WaitState::TimedOut);
+        assert_eq!(timed.last, Some("rebuilding"));
+        let cancel = ctl.cancel.clone();
+        ctl.deadline = None;
+        ctl.progress = Progress::new(move |_, _| cancel.cancel());
+        let stopped = observe(&ctl);
+        assert_eq!(stopped.state, WaitState::Cancelled);
+        assert_eq!(stopped.last, Some("rebuilding"));
     }
 
     #[test]

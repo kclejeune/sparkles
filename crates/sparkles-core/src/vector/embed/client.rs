@@ -3,7 +3,7 @@
 
 use super::config::{ApiKey, EmbeddingConfig};
 use super::{Environment, SecretSource};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Why a request produced no vectors.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,12 +94,13 @@ fn local(
 
 /// One request for the vectors of `inputs`, in order. `query` tells a local model to
 /// use its query prompt.
-pub(crate) fn request(
+fn request(
     env: &Environment,
     cfg: &EmbeddingConfig,
     dimension: usize,
     inputs: &[String],
     query: bool,
+    control: Option<QueryControl<'_>>,
 ) -> Result<Vec<Result<Vec<f32>, String>>, CallError> {
     let mut body = serde_json::json!({ "model": cfg.model, "input": inputs });
     if cfg.send_dimensions {
@@ -132,13 +133,21 @@ pub(crate) fn request(
         headers.push(("Authorization", a.as_str()));
     }
     let timeout = Duration::from_secs_f64(cfg.timeout_secs);
-    let posted = crate::outbound::post_json(
-        &env.outbound,
-        &url,
-        &headers,
-        serde_json::to_vec(&body).expect("serializable"),
-        timeout,
-    )
+    let body = serde_json::to_vec(&body).expect("serializable");
+    let posted = if let Some(control) = control {
+        let provider = Instant::now() + timeout;
+        let until = control.deadline.map_or(provider, |end| end.min(provider));
+        crate::outbound::post_json_controlled(
+            &env.outbound,
+            &url,
+            &headers,
+            body,
+            until,
+            control.stopped,
+        )
+    } else {
+        crate::outbound::post_json(&env.outbound, &url, &headers, body, timeout)
+    }
     .map_err(|f| match f {
         crate::outbound::Failure::Refused(m) => {
             CallError::Refused(format!("{}: {m}", cfg.endpoint()))
@@ -237,10 +246,19 @@ pub(crate) fn parse_response(
         .collect())
 }
 
+/// A foreground query keeps the same absolute limit and cancellation checks
+/// across provider resolution, dispatch, response reads and retries.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryControl<'a> {
+    pub deadline: Option<Instant>,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+
 /// What [`embed`] needs from its caller: whether to stop, and a way to wait.
 pub(crate) struct Waits<'a> {
     /// waits up to the duration; `false` when the caller is closing
     pub sleep: &'a dyn Fn(Duration) -> bool,
+    pub control: Option<QueryControl<'a>>,
 }
 
 /// The vectors of `inputs`, retrying transient failures up to `maxRetries` times
@@ -258,8 +276,11 @@ pub(crate) fn embed(
 ) -> Result<Vec<Result<Vec<f32>, String>>, CallError> {
     let mut attempt = 0u32;
     loop {
+        if waits.control.is_some_and(|control| (control.stopped)()) {
+            return Err(CallError::Fatal("query stopped before embedding".into()));
+        }
         *requests += 1;
-        match request(env, cfg, dimension, inputs, query) {
+        match request(env, cfg, dimension, inputs, query, waits.control) {
             Ok(v) => return Ok(v),
             Err(CallError::Transient(m, after)) => {
                 if attempt >= cfg.max_retries {

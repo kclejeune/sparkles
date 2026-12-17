@@ -16056,7 +16056,14 @@ fn text_vector(ctx: &Ctx, pred: Id, text: &str) -> Result<std::sync::Arc<[f32]>>
     ctx.check()?;
     let iri = pred_iri(ctx, pred)?
         .ok_or_else(|| Error::invalid("spk:vectorSearch: the predicate is not an IRI"))?;
-    crate::store::embed_query_text(&ctx.snap, &iri, text)
+    let result =
+        crate::store::embed_query_text(&ctx.snap, &iri, text, ctx.current_deadline(), &|| {
+            ctx.check().is_err()
+        });
+    // Preserve the query's own error even if a stopped transfer or interrupted
+    // retry returned a provider error. This also covers cache hits and local models.
+    ctx.check()?;
+    result
 }
 
 /// Top-k vector search (`spk:vectorSearch`). With `input` (a variable query or

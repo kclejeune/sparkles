@@ -840,6 +840,51 @@ impl ParsedQuery {
         })
     }
 
+    /// Reparse the same prepared source with leading VALUES, preserving its
+    /// original projection. A filter-only variable can become in scope for
+    /// SELECT * during parsing. Restore the Project inside DISTINCT and Slice
+    /// so those operators still see exactly the prepared solution columns.
+    pub fn reparse_listed(
+        &self,
+        q: &str,
+        base: Option<&str>,
+        prefixes: &[(String, String)],
+        lists: &[(String, Vec<Term>)],
+    ) -> Result<Self> {
+        let mut listed = Self::parse_listed(q, base, prefixes, lists)?;
+        let (
+            Query::Select {
+                pattern: original, ..
+            },
+            Query::Select { pattern: bound, .. },
+        ) = (self.query(), listed.query.as_mut().expect("just parsed"))
+        else {
+            return Ok(listed);
+        };
+        let (mut original, mut bound) = (original, bound);
+        loop {
+            use GraphPattern as G;
+            match (original, bound) {
+                (G::Slice { inner: a, .. }, G::Slice { inner: b, .. })
+                | (G::Distinct { inner: a }, G::Distinct { inner: b })
+                | (G::Reduced { inner: a }, G::Reduced { inner: b }) => {
+                    original = a;
+                    bound = b;
+                }
+                (G::Project { variables: a, .. }, G::Project { variables: b, .. }) => {
+                    if a != b {
+                        *b = a.clone();
+                        listed.estimated_bytes = depth::with_stack(listed.depth, || {
+                            estimate_query_bytes(listed.query())
+                        });
+                    }
+                    return Ok(listed);
+                }
+                _ => return Err(Error::invalid("prepared SELECT projection changed")),
+            }
+        }
+    }
+
     /// Borrow the parsed SPARQL algebra.
     pub fn query(&self) -> &Query {
         self.query

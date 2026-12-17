@@ -10400,3 +10400,55 @@ fn limit_zero_cursor_with_result_cache_returns_empty_without_panicking() {
     assert!(c.next_batch().unwrap().is_none());
     assert_eq!(s.result_cache().entries(), 0);
 }
+
+#[test]
+fn text_vector_cursor_obeys_provider_policy_and_caches_only_successful_calls() {
+    use sparkles_core::outbound::OutboundPolicy;
+    use sparkles_core::vector::VectorIndexConfig;
+    use sparkles_core::vector::embed::{EmbeddingConfig, Environment, mock::MockProvider};
+
+    let provider = MockProvider::start(2);
+    let store = Store::in_memory(uncached());
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:emb> a <urn:predicate> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let mut config = VectorIndexConfig::new("urn:emb", 2);
+    let mut embedding =
+        EmbeddingConfig::new(&provider.url(), "test").from_predicates(&["urn:input"]);
+    embedding.max_retries = 0;
+    config.embedding = Some(embedding);
+    store.create_vector_index("docs", config).unwrap();
+    store.wait_vector_index("docs").unwrap();
+    let run = |allow_private, max_response_bytes| -> sparkles_core::Result<()> {
+        store.set_embedding_environment(Some(Environment {
+            outbound: OutboundPolicy {
+                allow_private,
+                max_response_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let options = QueryOptions {
+            timeout: Some(Duration::from_secs(3)),
+            ..Default::default()
+        };
+        let mut cursor = select_cursor(
+            store.snapshot(),
+            r#"SELECT ?s WHERE { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:emb> "blue" 1) }"#,
+            &options,
+            &Default::default(),
+        )?;
+        assert!(cursor.next_batch()?.is_none());
+        Ok(())
+    };
+    assert!(matches!(run(false, 4096), Err(Error::NotPermitted(_))));
+    assert_eq!(provider.state().requests, 0);
+    assert!(matches!(run(true, 1), Err(Error::Service(_))));
+    assert_eq!(provider.state().requests, 1);
+    run(true, 4096).unwrap();
+    run(true, 4096).unwrap();
+    assert_eq!(provider.state().requests, 2);
+}

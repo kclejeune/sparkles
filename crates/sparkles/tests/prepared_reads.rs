@@ -144,3 +144,58 @@ fn access_is_applied_on_every_execution_including_graph_reads() -> sparkles::Res
     assert_eq!(cur.next_batch()?.unwrap().len(), 1);
     Ok(())
 }
+
+#[test]
+fn list_parameters_never_expand_the_prepared_star_projection() -> sparkles::Result<()> {
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 }")?;
+    let read = ds.read_snapshot();
+    for (modifier, expected) in [("", 2), ("DISTINCT", 1)] {
+        let p = ds.prepare(&format!(
+            "SELECT {modifier} * WHERE {{ ?s <urn:p> ?o FILTER(?o = ?wanted) }} ORDER BY ?s LIMIT 5"
+        ))?;
+        assert_eq!(p.metadata().variables, ["s", "o"]);
+        for value in [1, 2, 1] {
+            let v = Literal::from(value);
+            let req = QueryRequest::default()
+                .bind_list(var("wanted"), vec![v.clone().into(), v.clone().into()]);
+            let answer = p.query(&read, &req)?;
+            assert_eq!(answer.variables(), p.metadata().variables);
+            assert_eq!(answer.len(), expected);
+            assert_eq!(answer.row(0)?.values()[1], Some(v.into()));
+            let QueryExecution::Select(mut cursor) =
+                p.execute(&read, &req, &Default::default(), ExecutionMode::Streaming)?
+            else {
+                panic!()
+            };
+            assert_eq!(cursor.variables(), p.metadata().variables);
+            let mut count = 0;
+            while let Some(batch) = cursor.next_batch()? {
+                assert_eq!(batch.row(0)?.values(), answer.row(0)?.values());
+                count += batch.len();
+            }
+            assert_eq!(count, expected);
+        }
+    }
+    // The parameter has two distinct values yet the outer solution is identical.
+    for text in [
+        "SELECT DISTINCT * WHERE { ?s <urn:p> ?o FILTER(?wanted > 0) } ORDER BY ?s LIMIT 2",
+        "SELECT DISTINCT * WHERE { FILTER(?wanted > 0) }",
+    ] {
+        let p = ds.prepare(text)?;
+        let req = QueryRequest::default().bind_list(
+            var("wanted"),
+            vec![Literal::from(1).into(), Literal::from(2).into()],
+        );
+        let answer = p.query(&read, &req)?;
+        assert_eq!(answer.variables(), p.metadata().variables);
+        assert_eq!(
+            answer.len(),
+            if answer.variables().is_empty() { 1 } else { 2 }
+        );
+        if !answer.variables().is_empty() {
+            assert_ne!(answer.row(0)?.values(), answer.row(1)?.values());
+        }
+    }
+    Ok(())
+}

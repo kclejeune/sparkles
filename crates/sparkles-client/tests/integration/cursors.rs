@@ -92,6 +92,29 @@ async fn retained_aliases_fill_the_byte_window_and_resume_in_order() {
 
 #[tokio::test]
 async fn full_consumer_does_not_poll_stalled_response_and_close_releases_it() {
+    let base = fixture("text/tab-separated-values", "?s\n<urn:first>\n".into()).await;
+    let mut sample = Client::new(&base)
+        .unwrap()
+        .dataset("ds")
+        .select("SELECT * {}")
+        .await
+        .unwrap()
+        .bounded(CursorLimits {
+            max_rows: 2,
+            max_bytes: 2048,
+        })
+        .unwrap();
+    let charge = sample.collect_page().await.unwrap()[0].charged_bytes();
+    for (max_rows, max_bytes) in [(1, 2048), (4, charge), (4, charge + 1)] {
+        stalled_after_first(CursorLimits {
+            max_rows,
+            max_bytes,
+        })
+        .await;
+    }
+}
+
+async fn stalled_after_first(limits: CursorLimits) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
@@ -112,12 +135,7 @@ async fn full_consumer_does_not_poll_stalled_response_and_close_releases_it() {
             .select("SELECT * {}")
             .await
             .unwrap();
-        let mut cursor = rows
-            .bounded(CursorLimits {
-                max_rows: 1,
-                max_bytes: 2048,
-            })
-            .unwrap();
+        let mut cursor = rows.bounded(limits).unwrap();
         let page = cursor.collect_page().await.unwrap();
         assert!(matches!(cursor.pull().await.unwrap(), CursorStep::Full));
         cursor.close();

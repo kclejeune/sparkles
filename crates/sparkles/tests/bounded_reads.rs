@@ -123,3 +123,28 @@ fn graph_pages_retain_only_exported_quads() -> sparkles::Result<()> {
     assert_eq!(page[0].as_ref().predicate.as_str(), "urn:p");
     Ok(())
 }
+
+#[test]
+fn byte_pressure_stops_before_pulling_even_at_eof() -> sparkles::Result<()> {
+    let ds = Dataset::memory();
+    let open = |max_bytes| {
+        BoundedCursor::select(
+            ds.select_cursor("SELECT ?s { VALUES ?s { <urn:first> } }")?,
+            CursorLimits {
+                max_rows: 4,
+                max_bytes,
+            },
+        )
+    };
+    let charge = open(4096)?.collect_page()?[0].charged_bytes();
+    for max_bytes in [charge, charge + 1] {
+        let mut cursor = open(max_bytes)?;
+        let page = cursor.collect_page()?;
+        assert_eq!(page.len(), 1);
+        assert!(matches!(cursor.pull()?, CursorStep::Full));
+        drop(page);
+        assert!(matches!(cursor.pull()?, CursorStep::End));
+    }
+    assert!(matches!(open(1)?.pull(), Err(Error::BudgetExceeded(_))));
+    Ok(())
+}

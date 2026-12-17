@@ -31,6 +31,7 @@ async fn fixture() -> Client {
             "startedAt": "now", "cancellable": true
         })
     };
+    let text_calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
             "/$/compact/ds",
@@ -75,7 +76,14 @@ async fn fixture() -> Client {
         )
         .route(
             "/$/text/ds",
-            get(|| async { Json(json!({"enabled":true,"state":"ready"})) }),
+            get(move || {
+                let state = if text_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "rebuilding"
+                } else {
+                    "ready"
+                };
+                async move { Json(json!({"enabled":true,"state":state})) }
+            }),
         )
         .route(
             "/$/vector/ds/stalled",
@@ -169,4 +177,27 @@ async fn stopping_an_index_wait_preserves_progress_and_leaves_the_job_running() 
     let expired = ds.wait_for_index(&index, &opts, |_| {}).await.unwrap();
     assert_eq!(expired.state, WaitState::TimedOut);
     assert_eq!(expired.last.unwrap().state.as_deref(), Some("building"));
+}
+
+#[tokio::test]
+async fn text_recovery_is_pending_until_ready() {
+    let ds = fixture().await.dataset("ds");
+    let mut states = Vec::new();
+    let result = ds
+        .wait_for_index(&Index::Text, &options(), |s| {
+            states.push(s.state.clone().unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.state, WaitState::Ready);
+    assert_eq!(states, ["rebuilding", "ready"]);
+    assert_eq!(result.last.unwrap().state.as_deref(), Some("ready"));
+    let ds = fixture().await.dataset("ds");
+    let opts = options();
+    let result = ds
+        .wait_for_index(&Index::Text, &opts, |_| opts.cancel.cancel())
+        .await
+        .unwrap();
+    assert_eq!(result.state, WaitState::Cancelled);
+    assert_eq!(result.last.unwrap().state.as_deref(), Some("rebuilding"));
 }

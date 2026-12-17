@@ -72,6 +72,10 @@ struct Window {
     held: Arc<Mutex<Held>>,
 }
 
+fn backing_bytes<T>() -> u64 {
+    (size_of::<Backing<T>>() + 2 * size_of::<usize>()) as u64
+}
+
 impl Window {
     fn admit<T>(
         &self,
@@ -80,8 +84,7 @@ impl Window {
         nesting: usize,
         copy: impl FnOnce() -> T,
     ) -> Result<CursorStep<T>> {
-        let bytes =
-            payload.saturating_add((size_of::<Backing<T>>() + 2 * size_of::<usize>()) as u64);
+        let bytes = payload.saturating_add(backing_bytes::<T>());
         let limit = self.limits.max_bytes;
         if bytes > limit {
             return Err(Error::BudgetExceeded(Budget {
@@ -252,8 +255,16 @@ impl<T> BoundedCursor<T> {
             return Ok(CursorStep::End);
         };
         let result = budget.check().and_then(|()| {
-            if self.window.held.lock().rows >= self.window.limits.max_rows {
-                return Ok(CursorStep::Full);
+            {
+                let held = self.window.held.lock();
+                let limits = self.window.limits;
+                // Don't fetch or decode a batch if even the backing cannot fit.
+                // An empty window must still report an oversized first item.
+                if held.rows >= limits.max_rows
+                    || (held.rows != 0 && limits.max_bytes - held.bytes < backing_bytes::<T>())
+                {
+                    return Ok(CursorStep::Full);
+                }
             }
             pull(&self.window, budget)
         });

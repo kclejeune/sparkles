@@ -1592,6 +1592,110 @@ pub fn post_json_until(
     read_posted(resp).map_err(Failure::Failed)
 }
 
+/// A synchronous query must be able to abandon a stalled send or response
+/// body without leaving a blocking HTTP worker holding its connection. Drive
+/// one pinned transfer on the calling thread, as for streaming SERVICE.
+pub(crate) fn post_json_controlled(
+    policy: &OutboundPolicy,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Posted, Failure> {
+    #[cfg(any(test, feature = "failpoints"))]
+    if probe::intercept(url) {
+        return Err(Failure::Failed("owned test refused outbound send".into()));
+    }
+    let start = Instant::now();
+    let allowance = deadline
+        .saturating_duration_since(start)
+        .min(policy.timeout)
+        .min(policy.request_timeout);
+    let until = start + allowance;
+    let check = || {
+        if stopped() {
+            return Err(Failure::Failed("query stopped".into()));
+        }
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| Failure::Failed(timed_out(allowance)))
+    };
+    check()?;
+    let target = policy.check_url(url)?;
+    let failed = Arc::default();
+    let client = policy
+        .async_client(url, until, &failed)
+        .map_err(|e| Failure::Failed(e.to_string()))?;
+    let mut request = client
+        .post(target)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if let Some(hook) = HOOK.get() {
+        let mut extra = Vec::new();
+        hook(&mut |name, value| extra.push((name.to_string(), value.to_string())));
+        for (name, value) in extra {
+            request = request.header(name, value);
+        }
+    }
+    #[cfg(any(test, feature = "failpoints"))]
+    probe::pause_before_send(url);
+    let limit = policy.max_response_bytes.min(policy.max_request_bytes);
+    let failure = |e: reqwest::Error| {
+        failed
+            .lock()
+            .take()
+            .unwrap_or_else(|| Failure::Failed(request_failure(url, &e)))
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Failure::Failed(e.to_string()))?;
+    let result = runtime.block_on(async {
+        let transfer = async {
+            let mut response = request.timeout(check()?).send().await.map_err(failure)?;
+            if response.content_length().is_some_and(|len| len > limit) {
+                return Err(Failure::Failed(too_large(limit)));
+            }
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(failure)? {
+                check()?;
+                if chunk.len() as u64 > limit - body.len() as u64 {
+                    return Err(Failure::Failed(too_large(limit)));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Posted {
+                status,
+                retry_after,
+                body,
+            })
+        };
+        let mut pending = std::pin::pin!(transfer);
+        loop {
+            let interval = check()?.min(Duration::from_millis(10));
+            if let Ok(result) = tokio::time::timeout(interval, &mut pending).await {
+                check()?;
+                break result;
+            }
+        }
+    });
+    // As in SERVICE, a system resolver can outlive its abandoned DNS future.
+    runtime.shutdown_background();
+    result
+}
+
 /// Like [`post_json_until`], polling `abort` across setup and immediately before
 /// dispatching the HTTP request so cancellation, abandonment, or deadline expiry during
 /// URL validation, TLS client construction, request construction, header hooks, or DNS

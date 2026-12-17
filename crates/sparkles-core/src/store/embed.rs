@@ -1429,8 +1429,15 @@ fn backoff_until(d: Duration) -> (Instant, i64) {
 
 /// The vector of a search's text for the index on predicate `iri` (`400` when it has
 /// no embedding, `502` when the provider fails).
-pub(crate) fn embed_query_text(snap: &Snapshot, iri: &str, text: &str) -> Result<Arc<[f32]>> {
-    let mut v = embed_texts(snap, iri, &[text], true)?;
+pub(crate) fn embed_query_text(
+    snap: &Snapshot,
+    iri: &str,
+    text: &str,
+    deadline: Option<Instant>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Arc<[f32]>> {
+    let control = client::QueryControl { deadline, stopped };
+    let mut v = embed_texts_with(snap, iri, &[text], true, Some(control))?;
     v.pop()
         .ok_or_else(|| Error::Service("embedding the query text: no vector".into()))
 }
@@ -1447,6 +1454,16 @@ pub fn embed_texts(
     iri: &str,
     texts: &[&str],
     query: bool,
+) -> Result<Vec<Arc<[f32]>>> {
+    embed_texts_with(snap, iri, texts, query, None)
+}
+
+fn embed_texts_with(
+    snap: &Snapshot,
+    iri: &str,
+    texts: &[&str],
+    query: bool,
+    control: Option<client::QueryControl<'_>>,
 ) -> Result<Vec<Arc<[f32]>>> {
     let configured = snap.generation.vectors.configured();
     let Some((_, cfg)) = configured.iter().find(|(_, c)| c.predicate == iri) else {
@@ -1501,8 +1518,22 @@ pub fn embed_texts(
         if d > Duration::from_secs(2) {
             return false;
         }
-        std::thread::sleep(d);
-        true
+        let Some(control) = control else {
+            std::thread::sleep(d);
+            return true;
+        };
+        let retry_at = Instant::now() + d;
+        let until = control.deadline.map_or(retry_at, |end| end.min(retry_at));
+        loop {
+            if (control.stopped)() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= until {
+                return now >= retry_at;
+            }
+            std::thread::sleep((until - now).min(Duration::from_millis(10)));
+        }
     };
     let what = if query { "the query text" } else { "the texts" };
     for chunk in missing.chunks(emb.batch_size.max(1)) {
@@ -1514,7 +1545,10 @@ pub fn embed_texts(
             cfg.dimension,
             &batch,
             query,
-            &Waits { sleep: &sleep },
+            &Waits {
+                sleep: &sleep,
+                control,
+            },
             &mut n,
         );
         let vectors = match r {

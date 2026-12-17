@@ -93,6 +93,10 @@ pub struct BoundedCursor<T> {
     variables: Vec<Variable>,
 }
 
+fn backing_bytes<T>() -> usize {
+    size_of::<Backing<T>>() + 2 * size_of::<usize>()
+}
+
 impl<T> BoundedCursor<T> {
     fn new(
         stream: impl Stream<Item = crate::Result<T>> + Send + 'static,
@@ -137,7 +141,12 @@ impl<T> BoundedCursor<T> {
         if self.is_closed() {
             return Ok(CursorStep::End);
         }
-        if self.retained().0 == self.limits.max_rows {
+        let (rows, bytes) = self.retained();
+        // With no outstanding exports, poll once so an impossible limit
+        // returns TooLarge or EOF instead of permanent backpressure.
+        if rows >= self.limits.max_rows
+            || (rows != 0 && self.limits.max_bytes - bytes < backing_bytes::<T>())
+        {
             return Ok(CursorStep::Full);
         }
         let (value, payload) = match self.pending.take() {
@@ -168,7 +177,7 @@ impl<T> BoundedCursor<T> {
     }
 
     fn reserve<U>(&self, payload: usize) -> Result<Option<Credit>, CursorError> {
-        let bytes = payload.saturating_add(size_of::<Backing<U>>() + 2 * size_of::<usize>());
+        let bytes = payload.saturating_add(backing_bytes::<U>());
         let limit = self.limits.max_bytes;
         if bytes > limit {
             return Err(CursorError::TooLarge {

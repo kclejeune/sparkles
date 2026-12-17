@@ -914,7 +914,10 @@ impl Batch {
                 self.dimension,
                 chunk,
                 false,
-                &Waits { sleep },
+                &Waits {
+                    sleep,
+                    control: None,
+                },
                 &mut requests,
             ) {
                 Ok(got) => {
