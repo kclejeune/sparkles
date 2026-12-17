@@ -8,9 +8,9 @@
 //! every leaf predicate is total (never raises a SPARQL type error), so three-valued
 //! logic collapses to two-valued boolean operations over tight, auto-vectorizable loops.
 //!
-//! Any chunk whose rows fail a homogeneity precondition falls back immediately to exact
-//! scalar `ebv` evaluation of the original expressions, preserving three-valued SPARQL
-//! semantics, `NaN`, `-0.0`, `UNDEF`, mixed tags, and type promotion bit-for-bit.
+//! Mixed chunks use a bit mask per 64 rows. The kernels only inspect raw bits, so
+//! even ill-typed operands are safe to evaluate speculatively. Scalar evaluation
+//! replaces the entire expression result on exceptional rows before publication.
 
 use super::ctx::{Charge, Ctx};
 use super::exec::PAR_THRESHOLD;
@@ -51,6 +51,7 @@ const INF_BITS: u64 = 0x7FF0_0000_0000_0000;
 struct ChunkCounters {
     fast: AtomicUsize,
     fallback: AtomicUsize,
+    scalar_rows: AtomicUsize,
 }
 
 #[cfg(not(test))]
@@ -1094,14 +1095,7 @@ impl CompiledFilter {
             } else {
                 (s * (n - 1)) / (samples - 1)
             };
-            let ok = self
-                .col_reqs
-                .iter()
-                .all(|&(c, req)| req.matches_id(t.cols[c][row]))
-                && self
-                    .pair_reqs
-                    .iter()
-                    .all(|&p| p.matches_pair(t.cols[p.left][row], t.cols[p.right][row]));
+            let ok = self.row_matches(&t.cols, row);
             if ok {
                 hits += 1;
             }
@@ -1113,6 +1107,17 @@ impl CompiledFilter {
         } else {
             hits > 0
         }
+    }
+
+    #[inline]
+    fn row_matches(&self, cols: &[Vec<Id>], row: usize) -> bool {
+        self.col_reqs
+            .iter()
+            .all(|&(c, req)| req.matches_id(cols[c][row]))
+            && self
+                .pair_reqs
+                .iter()
+                .all(|p| p.matches_pair(cols[p.left][row], cols[p.right][row]))
     }
 
     #[inline]
@@ -1560,30 +1565,53 @@ fn eval_chunk<'c>(
     out: &mut [bool],
 ) -> Result<()> {
     ctx.check()?;
-    let end = start + out.len();
-    if compiled.chunk_is_homogeneous(&t.cols, start, end) {
+    let exceptions = compiled.mask(&t.cols, start, out);
+    if exceptions.iter().all(|&bits| bits == 0) {
         counters.inc_fast();
-        eval_plan_set(&compiled.plan, &t.cols, start, out);
         return Ok(());
     }
     counters.inc_fallback();
     let var_map = fallback.get(ctx, t)?;
-    for (offset, dst) in out.iter_mut().enumerate() {
-        let row = Row {
-            table: t,
-            i: start + offset,
-            map: var_map,
-            dec: None,
-            exists: None,
-        };
-        *dst = exprs.iter().all(|e| ebv(e, &row, ctx).unwrap_or(false));
+    for (word, mut bits) in exceptions.into_iter().enumerate() {
+        if bits != 0 {
+            ctx.check()?;
+        }
+        while bits != 0 {
+            let offset = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            #[cfg(test)]
+            counters.scalar_rows.fetch_add(1, AtomicOrdering::Relaxed);
+            let row = Row {
+                table: t,
+                i: start + offset,
+                map: var_map,
+                dec: None,
+                exists: None,
+            };
+            out[offset] = exprs.iter().all(|e| ebv(e, &row, ctx).unwrap_or(false));
+        }
     }
-    ctx.check()?;
-    Ok(())
+    ctx.check()
+}
+
+impl CompiledFilter {
+    fn mask(&self, cols: &[Vec<Id>], start: usize, out: &mut [bool]) -> [u64; CHUNK_LEN / 64] {
+        debug_assert!(out.len() <= CHUNK_LEN);
+        let mut exceptions = [0; CHUNK_LEN / 64];
+        if !self.chunk_is_homogeneous(cols, start, start + out.len()) {
+            for offset in 0..out.len() {
+                if !self.row_matches(cols, start + offset) {
+                    exceptions[offset / 64] |= 1 << (offset % 64);
+                }
+            }
+        }
+        eval_plan_set(&self.plan, cols, start, out);
+        exceptions
+    }
 }
 
 /// Try to evaluate `exprs` over `t` using homogeneous columnar filter kernels, falling
-/// back to exact scalar evaluation on any non-homogeneous chunk. Returns `Ok(None)` when
+/// back to exact scalar evaluation on exceptional rows. Returns `Ok(None)` when
 /// `exprs` cannot be compiled or the table does not appear to match the inline tags.
 pub(super) fn try_filter_mask(ctx: &Ctx, t: &Table, exprs: &[Expr]) -> Result<Option<Vec<bool>>> {
     #[allow(clippy::default_constructed_unit_structs)]
@@ -1669,13 +1697,13 @@ mod tests {
     use oxrdf::vocab::xsd;
     use oxrdf::{Literal, NamedNode, Term};
 
-    fn make_ctx() -> (Store, Ctx) {
+    pub(super) fn make_ctx() -> (Store, Ctx) {
         let store = Store::in_memory(StoreOptions::default());
         let ctx = Ctx::new(store.snapshot());
         (store, ctx)
     }
 
-    fn parse_filter(ctx: &Ctx, filter_body: &str) -> Vec<Expr> {
+    pub(super) fn parse_filter(ctx: &Ctx, filter_body: &str) -> Vec<Expr> {
         let q = format!(
             "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
              PREFIX ex: <http://ex.org/> \
@@ -1706,7 +1734,7 @@ mod tests {
         vec![compiler.compile(expr)]
     }
 
-    fn table_from_cols(vars: Vec<VarId>, cols: Vec<Vec<Id>>) -> Table {
+    pub(super) fn table_from_cols(vars: Vec<VarId>, cols: Vec<Vec<Id>>) -> Table {
         let len = cols.first().map_or(0, Vec::len);
         assert!(cols.iter().all(|c| c.len() == len));
         Table {
@@ -2182,6 +2210,12 @@ mod tests {
         assert!(fast > 10, "expected many fast chunks, got {fast}");
         assert_eq!(fb, 1, "expected exactly 1 fallback chunk");
 
+        let counters = ChunkCounters::default();
+        try_filter_mask_counted(&ctx, &t, &exprs, &counters)
+            .unwrap()
+            .unwrap();
+        assert_eq!(counters.scalar_rows.load(AtomicOrdering::Relaxed), 1);
+
         // Cancellation must be honored promptly.
         ctx.cancel.store(true, AtomicOrdering::Relaxed);
         let err = try_filter_mask(&ctx, &t, &exprs).unwrap_err();
@@ -2393,3 +2427,7 @@ mod tests {
         );
     }
 }
+
+// The bounded exchange remains test-only until its crossover has been timed.
+#[cfg(test)]
+mod exchange;
