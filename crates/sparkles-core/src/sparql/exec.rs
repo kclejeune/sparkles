@@ -2472,7 +2472,12 @@ fn run_node<'ctx>(
             Ok(t) => t,
             // SILENT hides failures of the remote service, not a refusal or a spent
             // budget
-            Err(e @ (Error::NotPermitted(_) | Error::BudgetExceeded(_))) => return Err(e),
+            Err(
+                e @ (Error::Cancelled
+                | Error::Timeout
+                | Error::NotPermitted(_)
+                | Error::BudgetExceeded(_)),
+            ) => return Err(e),
             Err(_) if *silent => Table::unit(),
             Err(e) => return Err(e),
         },
@@ -16917,21 +16922,23 @@ fn service(
                 rows
             }
         };
-        let mut t = Table::new(vars.to_vec());
+        let mut t = Materialized::empty_fast(ctx, vars, &[])?;
         if !rows.rows.is_empty() {
+            ctx.check_rows(rows.rows.len())?;
+            t.reserve_rows(ctx, rows.rows.len())?;
             let cols = map_service_columns(vars.iter().map(|v| ctx.var_name(*v)), &rows.vars);
             let mut bnodes = FxHashMap::default();
             let mut row = vec![Id::UNDEF; vars.len()];
             for r in &rows.rows {
                 fill_cached_service_row(ctx, &cols, r, &mut bnodes, &mut row);
                 ctx.check()?;
-                t.push_row(&row);
+                t.table.push_row(&row);
             }
         }
         drop((key_credit, fetched));
-        return Ok(t);
+        return Ok(t.table);
     }
-    let mut t = Table::new(vars.to_vec());
+    let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
     let mut row = Vec::new();
@@ -16947,11 +16954,14 @@ fn service(
             &mut row,
         );
         ctx.check()?;
-        t.push_row(&row);
+        let n = t.table.len.saturating_add(1);
+        ctx.check_rows(n)?;
+        t.reserve_rows(ctx, n)?;
+        t.table.push_row(&row);
         Ok(())
     })?;
     ctx.check()?;
-    Ok(t)
+    Ok(t.table)
 }
 
 /// Whether `url` names a query endpoint of this process (see [`super::LocalEndpoints`]).
@@ -17194,23 +17204,20 @@ impl RemoteAnswer {
         let timeout = ctx.current_deadline().map_or(ctx.outbound.timeout, |d| {
             d.saturating_duration_since(Instant::now())
         });
-        let budget = share.unwrap_or(&ctx.outbound_budget);
-        let resp = ctx
-            .outbound
-            .send(budget, url.as_str(), timeout, |client, u| {
-                client
-                    .post(u)
-                    .header(
-                        "Accept",
-                        "application/sparql-results+json, application/sparql-results+xml;q=0.8",
-                    )
-                    .form(&[("query", query)])
-            })
-            .map_err(|f| {
-                f.into_error(&format!("SERVICE <{}>", url.as_str()), |m| {
-                    Error::Service(format!("<{}>: {m}", url.as_str()))
-                })
-            })?;
+        ctx.check()?;
+        let cancel = ctx.cancel.clone();
+        let other = ctx.cancellation.clone();
+        let resp = crate::outbound::service::open(
+            &ctx.outbound,
+            share.unwrap_or(&ctx.outbound_budget),
+            url.as_str(),
+            query,
+            timeout,
+            move || {
+                cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    || other.as_ref().is_some_and(|flags| flags.check().is_err())
+            },
+        )?;
         span.record("http.response.status_code", i64::from(resp.status.as_u16()));
         if !resp.status.is_success() {
             return Err(Error::Service(format!(
@@ -17250,7 +17257,8 @@ impl RemoteAnswer {
                     let mut staging = super::svcread::eager_charge(ctx)?;
                     let start = super::svcread::json_start(&mut body, &mut staging, ctx)
                         .map_err(|e| Self::failed(url.as_str(), e.into()))?;
-                    let reader: Box<dyn std::io::Read + Send> = if start.late {
+                    let late = start.late;
+                    let reader: Box<dyn std::io::Read + Send> = if late {
                         let bytes =
                             super::svcread::read_late_json(start, &mut body, &mut staging, ctx)
                                 .map_err(|e| Self::failed(url.as_str(), e.into()))?;
@@ -17277,9 +17285,33 @@ impl RemoteAnswer {
                         .map_err(|e| Self::failed(url.as_str(), e.into()))?;
                         Box::new(std::io::Read::chain(head, body))
                     };
-                    (reader, None)
+                    if late {
+                        (reader, None)
+                    } else {
+                        let window = std::sync::Arc::new(super::svcread::Window::default());
+                        (
+                            Box::new(super::svcread::Metered::new(
+                                reader,
+                                super::svcread::eager_charge(ctx)?,
+                                0,
+                                false,
+                                window.clone(),
+                            )),
+                            Some(window),
+                        )
+                    }
                 } else {
-                    (Box::new(body), None)
+                    let window = std::sync::Arc::new(super::svcread::Window::default());
+                    (
+                        Box::new(super::svcread::Metered::new(
+                            body,
+                            super::svcread::eager_charge(ctx)?,
+                            0,
+                            false,
+                            window.clone(),
+                        )),
+                        Some(window),
+                    )
                 }
             }
             Some(meter) => {
@@ -17318,7 +17350,7 @@ impl RemoteAnswer {
                             let bytes = std::io::Cursor::new(start.bytes);
                             Box::new(super::svcread::Metered::new(
                                 std::io::Read::chain(bytes, body),
-                                staging.into_cursor(),
+                                staging,
                                 base,
                                 false,
                                 window.clone(),
@@ -17327,7 +17359,7 @@ impl RemoteAnswer {
                     } else {
                         Box::new(super::svcread::Metered::new(
                             body,
-                            charge,
+                            super::svcread::StagingCharge::from_cursor(charge),
                             0,
                             false,
                             window.clone(),

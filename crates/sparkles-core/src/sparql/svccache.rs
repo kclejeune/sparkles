@@ -44,6 +44,27 @@ impl Rows {
         (terms + 24) as u64
     }
 
+    /// Cache weight and retained allocation for one borrowed solution. Each
+    /// nested triple contributes its box only to the allocation charge.
+    pub(super) fn measure_solution(row: &[Option<Term>]) -> (u64, u64) {
+        let mut weight = 24 + row.len() * 16;
+        let mut allocated = size_of::<Vec<Option<Term>>>() + size_of_val(row);
+        for term in row.iter().flatten() {
+            let mut t = term;
+            let mut boxes = 0;
+            let mut bytes = 0;
+            while let Term::Triple(triple) = t {
+                bytes += subject_text(&triple.subject) + triple.predicate.as_str().len() + 48;
+                boxes += size_of::<oxrdf::Triple>();
+                t = &triple.object;
+            }
+            bytes += term_bytes(t);
+            weight += bytes;
+            allocated += bytes + boxes;
+        }
+        (weight as u64, allocated as u64)
+    }
+
     /// The bytes one row keeps allocated: its slots at their capacity, its vector's
     /// header and what its terms keep outside their slots (see [`term_alloc_bytes`]).
     /// [`Rows::bytes`] is the cache's weight, an estimate that this exceeds for wide

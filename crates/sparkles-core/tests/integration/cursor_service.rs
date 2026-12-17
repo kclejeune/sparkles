@@ -202,6 +202,86 @@ fn streamed(
     Ok((out, cursor.plan().clone()))
 }
 
+#[test]
+fn cancellation_interrupts_headers_and_body_and_returns_the_reservation() {
+    for cursor in [false, true] {
+        for headers in [false, true] {
+            let gate = Arc::new(Gate::default());
+            let held = gate.clone();
+            let (started, ready) = std::sync::mpsc::channel();
+            let endpoint = Endpoint::start(Arc::new(move || {
+                started.send(()).unwrap();
+                if headers {
+                    held.wait();
+                }
+                (
+                    200,
+                    vec![
+                        Part::Bytes(HEAD.as_bytes().to_vec()),
+                        Part::Wait(held.clone()),
+                    ],
+                )
+            }));
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut o = opts();
+            o.cancel = Some(cancel.clone());
+            o.outbound.timeout = Duration::from_secs(8);
+            o.outbound.request_timeout = Duration::from_secs(12);
+            o.outbound.service_parallel_max = 1;
+            let budget = sparkles_core::outbound::RequestBudget::new(&o.outbound);
+            o.outbound_budget = Some(budget.clone());
+            let q = format!(
+                "SELECT * WHERE {{ SERVICE SILENT <{}> {{ ?s <urn:p> ?o }} }}",
+                endpoint.url
+            );
+            let snap = store().snapshot();
+            let mut other = o.clone();
+            other.cancel = None;
+            let second = format!(
+                "SELECT * WHERE {{ SERVICE <{}> {{ ?s <urn:p> ?o }} }}",
+                endpoint.url
+            );
+            let shared = snap.clone();
+            let (done, receive) = std::sync::mpsc::channel();
+            let job = std::thread::spawn(move || {
+                let result = if cursor {
+                    streamed(&snap, &q, &o, &strict(1)).map(|_| ())
+                } else {
+                    eager(&snap, &q, &o).map(|_| ())
+                };
+                done.send(result).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(budget.remaining_time() <= Duration::from_secs(4));
+            assert!(
+                matches!(eager(&shared, &second, &other), Err(Error::Service(s)) if s.contains("concurrency"))
+            );
+            assert_eq!(endpoint.calls(), 1);
+            assert_eq!(budget.remaining_time(), Duration::from_secs(4));
+            if !headers {
+                let until = Instant::now() + Duration::from_secs(2);
+                while budget.bytes() == 0 && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                assert!(budget.bytes() > 0);
+            }
+            cancel.store(true, Ordering::Release);
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            gate.open();
+            job.join().unwrap();
+            assert!(
+                matches!(result, Ok(Err(Error::Cancelled))),
+                "cursor={cursor} headers={headers}: {result:?}"
+            );
+            assert_eq!(endpoint.calls(), 1);
+            assert_eq!(
+                budget.remaining_time() + budget.time(),
+                Duration::from_secs(12)
+            );
+        }
+    }
+}
+
 fn materializes(plan: &CursorPlan) -> bool {
     plan.materializes || plan.children.iter().any(materializes)
 }
@@ -1871,13 +1951,10 @@ fn eager_service_charges_json_staging_and_streams_long_whitespace_prefix() {
     };
 
     // 1. Long leading whitespace prefix before a small head-first response succeeds under
-    // a tight eager budget. The budget leaves room for the transport's read staging, whose
-    // size follows how TCP coalesces the parts, and the prefix stays at least half again
-    // above it, so the response passes only when the prefix does not stay buffered whole.
-    // The peak still grows with the prefix (roadmap item 1609).
+    // a tight eager budget, even when the final prefix shares a read with the head.
     const WS_PARTS: usize = 24;
     const WS_PART: usize = 16 << 10;
-    const WS_BUDGET: u64 = 256 << 10;
+    const WS_BUDGET: u64 = 128 << 10;
     const { assert!(2 * (WS_PARTS * WS_PART) as u64 >= 3 * WS_BUDGET) };
     let ws_budget = QueryOptions {
         max_memory_bytes: Some(WS_BUDGET),
@@ -1887,6 +1964,7 @@ fn eager_service_charges_json_staging_and_streams_long_whitespace_prefix() {
         let mut ws_parts: Vec<Part> = (0..WS_PARTS)
             .map(|_| Part::Bytes(vec![b' '; WS_PART]))
             .collect();
+        ws_parts.push(Part::Bytes(vec![b' '; 3800]));
         ws_parts.push(Part::Bytes(
             br#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"uri","value":"urn:ok"}}]}}"#
                 .to_vec(),

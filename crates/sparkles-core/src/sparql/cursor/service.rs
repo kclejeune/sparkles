@@ -215,16 +215,15 @@ impl Tee {
             vars.extend(names.iter().map(|v| v.as_str().to_owned()));
             self.rows.vars = vars;
         }
-        // the names are moved out while the row is sized and charged; a dropped copy
-        // never puts them back
-        let vars = std::mem::take(&mut self.rows.vars);
-        let terms = || vars.iter().map(|v| solution.get(v.as_str()));
-        self.bytes += Rows::row_bytes_of(terms());
+        // sparesults supplies every solution in the order of the same head.
+        // Weigh its borrowed slots together, then clone only an admitted row.
+        let terms = solution.values();
+        debug_assert_eq!(self.rows.vars.len(), terms.len());
+        let (weight, row_bytes) = Rows::measure_solution(terms);
+        self.bytes += weight;
         if self.over_limit() {
             return Ok(None);
         }
-        let width = vars.len();
-        let row_bytes = Rows::retained_slots_bytes(width, terms().flatten());
         self.retained += row_bytes;
         let (len, capacity) = (self.rows.rows.len(), self.rows.rows.capacity());
         let grown = if len == capacity {
@@ -239,10 +238,8 @@ impl Tee {
         }
         #[cfg(test)]
         COPIES.with(|c| c.set(c.get() + 1));
-        let mut row = Vec::with_capacity(width);
-        row.extend(terms().map(|t| t.cloned()));
+        let row = terms.to_vec();
         debug_assert_eq!(Rows::retained_row_bytes(&row), row_bytes);
-        self.rows.vars = vars;
         self.rows.rows.reserve_exact(grown - len);
         self.rows.rows.push(row);
         Ok(Some(self))
@@ -672,6 +669,20 @@ mod tests {
         let mut values = vec![None; width];
         values[0] = Some(Term::Literal(Literal::from(1)));
         (vars, values).into()
+    }
+
+    #[test]
+    fn one_measurement_counts_every_nested_box_and_unbound_slot() {
+        let mut value = Term::Literal(Literal::new_simple_literal("x".repeat(2048)));
+        for _ in 0..16 {
+            let iri = oxrdf::NamedNode::new("urn:test").unwrap();
+            value = Term::Triple(Box::new(oxrdf::Triple::new(iri.clone(), iri, value)));
+        }
+        let row = vec![None, Some(value), None, Some(Literal::from(1).into())];
+        assert_eq!(
+            Rows::measure_solution(&row),
+            (Rows::row_bytes(&row), Rows::retained_row_bytes(&row))
+        );
     }
 
     /// The tee charges a copy before it makes it: names and row the budget cannot hold

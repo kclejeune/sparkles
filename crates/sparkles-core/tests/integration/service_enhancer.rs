@@ -1307,12 +1307,11 @@ fn parallel_requests_share_the_outbound_time() {
 
 /// A query cancelled while a wave is in flight sends no later wave. The test cancels
 /// once the endpoint holds the first wave's requests, so the wave is known to have
-/// started, and the requests in flight end when their responses arrive (roadmap item
-/// 1341). The query then waits for one wave and not for the three it would send.
+/// started. The query must end before any response arrives.
 #[test]
 fn parallel_requests_stop_when_cancelled() {
     let data = store(&departments(12));
-    let delay = Duration::from_millis(800);
+    let delay = Duration::from_secs(4);
     let ep = Endpoint::start(data.clone(), delay);
     let q = format!(
         "SELECT ?d ?p {{ ?d a <urn:Department> SERVICE <loop:parallel+4:{}> {{ ?d <urn:hasEmployee> ?p }} }}",
@@ -1336,9 +1335,8 @@ fn parallel_requests_stop_when_cancelled() {
     assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
     let sent = ep.take().len();
     assert!((1..=4).contains(&sent), "{sent} requests were sent");
-    // one wave, with ample room for a loaded worker, against the three it would send
     let took = started.elapsed();
-    assert!(took < delay * 3, "{took:?}");
+    assert!(took < delay / 2, "{took:?}");
 }
 
 /// `se:cacheRm` called through `fn:apply` or `afn:eval` removes nothing, with the right

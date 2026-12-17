@@ -29,6 +29,8 @@
 //! `tracing` span; the engine itself depends on no telemetry SDK. The hook runs on the
 //! thread making the request, inside the request's `tracing` span.
 
+pub(crate) mod service;
+
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -511,6 +513,8 @@ pub struct RequestBudget {
 /// The time of a [`RequestBudget`], in nanoseconds.
 #[derive(Debug, Default)]
 struct Ledger {
+    /// SERVICE transfers sharing the root request, including parallel waves.
+    active: usize,
     /// taken by requests that ended, and by shares that ended
     spent: u64,
     /// reserved by shares in flight
@@ -1077,21 +1081,16 @@ impl OutboundPolicy {
         })
     }
 
-    /// Open a download through the same checks as the blocking outbound client. The
-    /// caller owns the response budget and may drop either a pending send or a body
-    /// read to abort it, including while the connection is idle.
-    pub async fn open_download(&self, url: &str, deadline: Instant) -> crate::Result<Download> {
-        #[cfg(any(test, feature = "failpoints"))]
-        if probe::intercept(url) {
-            return Err(crate::Error::invalid("owned test refused outbound send"));
-        }
-        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
-        let u = self.check_url(url).map_err(failure)?;
-        let failed = Arc::new(Mutex::new(None));
+    fn async_client(
+        &self,
+        url: &str,
+        deadline: Instant,
+        failed: &Arc<Mutex<Option<Failure>>>,
+    ) -> crate::Result<reqwest::Client> {
         let redirected = Arc::new(AtomicBool::new(false));
         let mut builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
-            .redirect(self.redirect_policy(&failed, redirected.clone()))
+            .redirect(self.redirect_policy(failed, redirected.clone()))
             .no_proxy()
             .no_gzip()
             .no_brotli()
@@ -1117,7 +1116,21 @@ impl OutboundPolicy {
         if self.tls.insecure_skip_verify {
             builder = builder.tls_danger_accept_invalid_certs(true);
         }
-        let client = builder.build().map_err(build_error)?;
+        builder.build().map_err(build_error)
+    }
+
+    /// Open a download through the same checks as the blocking outbound client. The
+    /// caller owns the response budget and may drop either a pending send or a body
+    /// read to abort it, including while the connection is idle.
+    pub async fn open_download(&self, url: &str, deadline: Instant) -> crate::Result<Download> {
+        #[cfg(any(test, feature = "failpoints"))]
+        if probe::intercept(url) {
+            return Err(crate::Error::invalid("owned test refused outbound send"));
+        }
+        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
+        let u = self.check_url(url).map_err(failure)?;
+        let failed = Arc::new(Mutex::new(None));
+        let client = self.async_client(url, deadline, &failed)?;
         let mut request = client.get(u).header("Accept", "*/*");
         if let Some(hook) = HOOK.get() {
             let mut headers = Vec::new();

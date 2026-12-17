@@ -1041,6 +1041,17 @@ fn json_start_inner(
     let (mut in_head, mut vars, mut seen_token) = (false, false, false);
     let mut incomplete_retries = 0usize;
     loop {
+        // A transport read may end the whitespace prefix and deliver the
+        // root object together. The lexer consumes both in a single event,
+        // bypassing the incomplete-token compaction below. Do not count the
+        // prefix as head variables on replay. Keep one space before any BOM.
+        if !seen_token && !bytes.is_empty() {
+            let spaces = bytes.len() - skip_json_ws(&bytes).len();
+            if spaces > 1 {
+                bytes.drain(1..spaces);
+                at = at.min(1);
+            }
+        }
         let prev_at = at;
         if at < bytes.len() || ending {
             let step_peak = parser_step_peak(&bytes[at..], ending, &grammar);
@@ -1368,7 +1379,7 @@ impl Window {
 /// and polls query controls between reads.
 pub(super) struct Metered<R> {
     inner: R,
-    charge: OwnedCharge,
+    charge: StagingCharge,
     /// the charge for the head, and for a buffered answer
     base: u64,
     /// Whether the parser buffers the answer before its first solution, so that each of
@@ -1385,7 +1396,7 @@ pub(super) struct Metered<R> {
 impl<R: Read> Metered<R> {
     pub(super) fn new(
         inner: R,
-        charge: OwnedCharge,
+        charge: StagingCharge,
         base: u64,
         late: bool,
         window: Arc<Window>,
@@ -1408,7 +1419,7 @@ impl<R: Read> Metered<R> {
         let base = charge.bytes();
         Self {
             inner,
-            charge,
+            charge: StagingCharge::Cursor(charge),
             base,
             late: false,
             precharged: true,
@@ -1420,7 +1431,9 @@ impl<R: Read> Metered<R> {
 
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.charge.check().map_err(io::Error::other)?;
+        if let StagingCharge::Cursor(charge) = &self.charge {
+            charge.check().map_err(io::Error::other)?;
+        }
         let n = self.inner.read(buf)?;
         if self.precharged {
             return Ok(n);
@@ -1573,7 +1586,7 @@ mod tests {
         let ctx = Arc::new(raw);
         ctx.attach_owner();
 
-        let mut payload = vec![b' '; 256 << 10];
+        let mut payload = vec![b' '; (256 << 10) + 3800];
         let body_json = br#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]}}"#;
         payload.extend_from_slice(body_json);
 
