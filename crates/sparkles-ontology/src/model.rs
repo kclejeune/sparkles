@@ -2605,19 +2605,22 @@ fn visit_lit<'a, E>(
     }
 }
 
-fn visit_dr<'a, E>(
+fn visit_dr<'a, const STEPS: bool, E>(
     r: &'a DataRange,
     f: &mut impl FnMut(EntityRef<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
+    if STEPS {
+        f(EntityRef::OtherLeaf)?;
+    }
     match r {
         DataRange::Datatype(d) => f(EntityRef::Datatype(d.as_str())),
         DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
             for r in rs {
-                visit_dr(r, f)?;
+                visit_dr::<STEPS, _>(r, f)?;
             }
             Ok(())
         }
-        DataRange::ComplementOf(r) => visit_dr(r, f),
+        DataRange::ComplementOf(r) => visit_dr::<STEPS, _>(r, f),
         DataRange::OneOf(ls) => {
             for l in ls {
                 visit_lit(l, f)?;
@@ -2634,20 +2637,23 @@ fn visit_dr<'a, E>(
     }
 }
 
-fn visit_ce<'a, E>(
+fn visit_ce<'a, const STEPS: bool, E>(
     c: &'a ClassExpression,
     f: &mut impl FnMut(EntityRef<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     use ClassExpression as C;
+    if STEPS {
+        f(EntityRef::OtherLeaf)?;
+    }
     match c {
         C::Class(c) => f(EntityRef::Class(c)),
         C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
             for c in cs {
-                visit_ce(c, f)?;
+                visit_ce::<STEPS, _>(c, f)?;
             }
             Ok(())
         }
-        C::ObjectComplementOf(c) => visit_ce(c, f),
+        C::ObjectComplementOf(c) => visit_ce::<STEPS, _>(c, f),
         C::ObjectOneOf(is) => {
             for i in is {
                 visit_ind(i, f)?;
@@ -2656,7 +2662,7 @@ fn visit_ce<'a, E>(
         }
         C::ObjectSomeValuesFrom(p, c) | C::ObjectAllValuesFrom(p, c) => {
             f(EntityRef::ObjectProperty(p.named()))?;
-            visit_ce(c, f)
+            visit_ce::<STEPS, _>(c, f)
         }
         C::ObjectHasValue(p, i) => {
             f(EntityRef::ObjectProperty(p.named()))?;
@@ -2671,7 +2677,7 @@ fn visit_ce<'a, E>(
         | C::ObjectExactCardinality(_, p, c) => {
             f(EntityRef::ObjectProperty(p.named()))?;
             if let Some(c) = c {
-                visit_ce(c, f)?;
+                visit_ce::<STEPS, _>(c, f)?;
             }
             Ok(())
         }
@@ -2679,7 +2685,7 @@ fn visit_ce<'a, E>(
             for p in ps {
                 f(EntityRef::DataProperty(p))?;
             }
-            visit_dr(r, f)
+            visit_dr::<STEPS, _>(r, f)
         }
         C::DataHasValue(p, l) => {
             f(EntityRef::DataProperty(p))?;
@@ -2690,7 +2696,7 @@ fn visit_ce<'a, E>(
         | C::DataExactCardinality(_, p, r) => {
             f(EntityRef::DataProperty(p))?;
             if let Some(r) = r {
-                visit_dr(r, f)?;
+                visit_dr::<STEPS, _>(r, f)?;
             }
             Ok(())
         }
@@ -2703,29 +2709,46 @@ pub fn visit_axiom_entities<'a, E>(
     k: &'a AxiomKind,
     f: &mut impl FnMut(EntityRef<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
+    visit_entities::<false, _>(k, f)
+}
+
+/// Also emit a polling step for every expression, including complements
+/// and empty operand sets which have no entities of their own.
+#[doc(hidden)]
+pub fn visit_axiom_structure<'a, E>(
+    k: &'a AxiomKind,
+    f: &mut impl FnMut(EntityRef<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    visit_entities::<true, _>(k, f)
+}
+
+fn visit_entities<'a, const STEPS: bool, E>(
+    k: &'a AxiomKind,
+    f: &mut impl FnMut(EntityRef<'a>) -> Result<(), E>,
+) -> Result<(), E> {
     use AxiomKind as K;
     match k {
         K::Declaration(e) => visit_entity(e, f),
         K::SubClassOf(a, b) => {
-            visit_ce(a, f)?;
-            visit_ce(b, f)
+            visit_ce::<STEPS, _>(a, f)?;
+            visit_ce::<STEPS, _>(b, f)
         }
         K::EquivalentClasses(cs) => {
             for c in cs {
-                visit_ce(c, f)?;
+                visit_ce::<STEPS, _>(c, f)?;
             }
             Ok(())
         }
         K::DisjointClasses(cs) => {
             for c in cs {
-                visit_ce(c, f)?;
+                visit_ce::<STEPS, _>(c, f)?;
             }
             Ok(())
         }
         K::DisjointUnion(c, cs) => {
             f(EntityRef::Class(c))?;
             for c in cs {
-                visit_ce(c, f)?;
+                visit_ce::<STEPS, _>(c, f)?;
             }
             Ok(())
         }
@@ -2760,7 +2783,7 @@ pub fn visit_axiom_entities<'a, E>(
         }
         K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
             f(EntityRef::ObjectProperty(p.named()))?;
-            visit_ce(c, f)
+            visit_ce::<STEPS, _>(c, f)
         }
         K::FunctionalObjectProperty(p)
         | K::InverseFunctionalObjectProperty(p)
@@ -2787,19 +2810,19 @@ pub fn visit_axiom_entities<'a, E>(
         }
         K::DataPropertyDomain(p, c) => {
             f(EntityRef::DataProperty(p))?;
-            visit_ce(c, f)
+            visit_ce::<STEPS, _>(c, f)
         }
         K::DataPropertyRange(p, r) => {
             f(EntityRef::DataProperty(p))?;
-            visit_dr(r, f)
+            visit_dr::<STEPS, _>(r, f)
         }
         K::FunctionalDataProperty(p) => f(EntityRef::DataProperty(p)),
         K::DatatypeDefinition(d, r) => {
             f(EntityRef::Datatype(d.as_str()))?;
-            visit_dr(r, f)
+            visit_dr::<STEPS, _>(r, f)
         }
         K::HasKey(c, ops, dps) => {
-            visit_ce(c, f)?;
+            visit_ce::<STEPS, _>(c, f)?;
             for p in ops {
                 f(EntityRef::ObjectProperty(p.named()))?;
             }
@@ -2821,7 +2844,7 @@ pub fn visit_axiom_entities<'a, E>(
             Ok(())
         }
         K::ClassAssertion(c, i) => {
-            visit_ce(c, f)?;
+            visit_ce::<STEPS, _>(c, f)?;
             visit_ind(i, f)
         }
         K::ObjectPropertyAssertion(p, a, b) | K::NegativeObjectPropertyAssertion(p, a, b) => {
@@ -2852,7 +2875,7 @@ pub fn visit_axiom_entities<'a, E>(
             for atom in rule.body.iter().chain(rule.head.iter()) {
                 match atom {
                     SwrlAtom::ClassAtom(c, a) => {
-                        visit_ce(c, f)?;
+                        visit_ce::<STEPS, _>(c, f)?;
                         if let SwrlIArg::Individual(i) = a {
                             visit_ind(i, f)?;
                         } else {
@@ -2860,7 +2883,7 @@ pub fn visit_axiom_entities<'a, E>(
                         }
                     }
                     SwrlAtom::DataRangeAtom(r, a) => {
-                        visit_dr(r, f)?;
+                        visit_dr::<STEPS, _>(r, f)?;
                         if let SwrlDArg::Literal(l) = a {
                             visit_lit(l, f)?;
                         } else {

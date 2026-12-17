@@ -2,7 +2,7 @@
 //! restrictions on the reserved vocabulary (§5.1–§5.6) and the global restrictions on
 //! the axiom closure (§11), with the triples a strict read cannot map.
 
-use super::{Broken, Violation, broken, datatypes, individuals};
+use super::{Broken, Violation, broken, exceeds_reader_nesting};
 use crate::datatypes::Literals;
 use crate::model::*;
 use crate::read::{Ontology, Typing};
@@ -38,6 +38,71 @@ pub(super) struct Dl {
     anon_edges: Vec<(String, String, Option<Axiom>)>,
     anon_named: BTreeMap<String, usize>,
     global: Vec<Violation>,
+}
+
+struct DlSignature<'a> {
+    entities: BTreeSet<(EntityKind, &'a str)>,
+    datatypes: BTreeSet<&'a str>,
+    anonymous: bool,
+}
+
+impl<'a> DlSignature<'a> {
+    fn of<E>(ax: &'a Axiom, step: &mut impl FnMut() -> Result<(), E>) -> Result<Self, E> {
+        // Preserve Signature's kind/IRI order. Record datatype uses in the
+        // same walk, before adding annotations, and poll even on duplicates.
+        let mut sig = BTreeSet::new();
+        let mut datatypes = BTreeSet::new();
+        let mut anonymous = false;
+        visit_axiom_structure(&ax.kind, &mut |entity| {
+            step()?;
+            let key = match entity {
+                EntityRef::Class(c) => (EntityKind::Class, c.as_str()),
+                EntityRef::Datatype(d) => {
+                    if !matches!(ax.kind, AxiomKind::Declaration(_)) {
+                        datatypes.insert(d);
+                    }
+                    (EntityKind::Datatype, d)
+                }
+                EntityRef::ObjectProperty(p) => (EntityKind::ObjectProperty, p.as_str()),
+                EntityRef::DataProperty(p) => (EntityKind::DataProperty, p.as_str()),
+                EntityRef::AnnotationProperty(p) => (EntityKind::AnnotationProperty, p.as_str()),
+                EntityRef::NamedIndividual(i) => (EntityKind::NamedIndividual, i.as_str()),
+                EntityRef::AnonymousIndividual => {
+                    anonymous = true;
+                    return Ok(());
+                }
+                EntityRef::OtherLeaf | EntityRef::SelfRestriction => return Ok(()),
+            };
+            sig.insert(key);
+            Ok::<_, E>(())
+        })?;
+        fn annotation<'b, E>(
+            a: &'b Annotation,
+            sig: &mut BTreeSet<(EntityKind, &'b str)>,
+            step: &mut impl FnMut() -> Result<(), E>,
+        ) -> Result<(), E> {
+            step()?;
+            sig.insert((EntityKind::AnnotationProperty, a.property.as_str()));
+            if let AnnotationValue::Literal(l) = &a.value
+                && l.language().is_none()
+                && l.datatype() != vocab::XSD_STRING
+            {
+                sig.insert((EntityKind::Datatype, l.datatype()));
+            }
+            for child in &a.annotations {
+                annotation(child, sig, step)?;
+            }
+            Ok(())
+        }
+        for a in &ax.annotations {
+            annotation(a, &mut sig, step)?;
+        }
+        Ok(Self {
+            entities: sig,
+            datatypes,
+            anonymous,
+        })
+    }
 }
 
 fn named_ope(p: &ObjectProperty) -> Ope {
@@ -158,7 +223,7 @@ impl Dl {
                     dl.arrow_add(a, b)
                 }
                 AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), b)
-                    if !super::axiom_exceeds_nesting(ax) =>
+                    if !exceeds_reader_nesting(ax, || tick(&mut steps, stop))? =>
                 {
                     if ps.len() > 1 {
                         composite.insert(b.clone());
@@ -187,13 +252,15 @@ impl Dl {
                     composite.insert(a.clone());
                     composite.insert(a.inverse());
                 }
-                AxiomKind::DatatypeDefinition(d, _) if !super::axiom_exceeds_nesting(ax) => {
+                AxiomKind::DatatypeDefinition(d, _)
+                    if !exceeds_reader_nesting(ax, || tick(&mut steps, stop))? =>
+                {
                     *dl.definitions.entry(d.as_str().to_string()).or_default() += 1;
                     // The first entity is the definition's name. A later
                     // occurrence of it in the range is a genuine self-edge.
                     let mut name = true;
                     let used = defs.entry(d.as_str().to_string()).or_default();
-                    visit_axiom_entities(&ax.kind, &mut |entity| {
+                    visit_axiom_structure(&ax.kind, &mut |entity| {
                         tick(&mut steps, stop)?;
                         if !name && let EntityRef::Datatype(iri) = entity {
                             used.insert(iri.to_string());
@@ -329,13 +396,18 @@ impl Dl {
         for (graph, h) in headers {
             tick(&mut steps, stop)?;
             let mut found = Vec::new();
-            dl.literals(&Literals::of_annotations(&h.annotations), &mut found);
-            dl.global.extend(found.into_iter().map(|b| Violation {
-                axiom: None,
-                graph,
-                rule: b.rule.into(),
-                message: b.message,
-            }));
+            let mut step = || tick(&mut steps, stop);
+            let lits = Literals::of_annotations(&h.annotations, &mut step)?;
+            dl.literals(&lits, &mut found, &mut step)?;
+            for b in found {
+                step()?;
+                dl.global.push(Violation {
+                    axiom: None,
+                    graph,
+                    rule: b.rule.into(),
+                    message: b.message,
+                });
+            }
         }
         stop()?;
         Ok(dl)
@@ -487,28 +559,19 @@ impl Dl {
         Ok(anonymous)
     }
 
-    fn class_expressions(ax: &AxiomKind) -> Vec<&ClassExpression> {
-        use AxiomKind as K;
-        match ax {
-            K::SubClassOf(a, b) => vec![a, b],
-            K::EquivalentClasses(cs) => cs.iter().collect(),
-            K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => cs.iter().collect(),
-            K::ObjectPropertyDomain(_, c)
-            | K::ObjectPropertyRange(_, c)
-            | K::DataPropertyDomain(_, c)
-            | K::HasKey(c, _, _)
-            | K::ClassAssertion(c, _) => vec![c],
-            _ => Vec::new(),
-        }
-    }
-
     /// The lexical forms of literals (§5.7), the facet pairs of datatype restrictions
     /// (§7.5) and the use of defined datatypes in either (§9.4). A literal whose
     /// datatype is outside the OWL 2 datatype map and is not defined has no known lexical
     /// space; the datatype check reports that datatype instead.
-    fn literals(&self, lits: &Literals<'_>, out: &mut Vec<Broken>) {
+    fn literals<E>(
+        &self,
+        lits: &Literals<'_>,
+        out: &mut Vec<Broken>,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         let r = crate::ofn::Renderer::new(Vec::<(String, String)>::new());
         for (l, _annotation) in &lits.literals {
+            step()?;
             let dt = l.datatype();
             if self.definitions.contains_key(dt) && !vocab::is_builtin_datatype(dt) {
                 out.push(broken(
@@ -529,6 +592,7 @@ impl Dl {
             }
         }
         for (d, f) in &lits.restrictions {
+            step()?;
             let d = d.as_str();
             if self.definitions.contains_key(d) && !vocab::is_builtin_datatype(d) {
                 out.push(broken(
@@ -539,47 +603,49 @@ impl Dl {
                 out.push(broken(RESTRICTIONS, m));
             }
         }
+        Ok(())
     }
 
     pub(super) fn axiom(&mut self, ax: &Axiom) -> Vec<Broken> {
-        self.axiom_polled(ax, &mut || Ok::<_, std::convert::Infallible>(()))
+        self.axiom_polled(ax, &mut 0, &mut || Ok::<_, std::convert::Infallible>(()))
             .unwrap()
     }
 
     pub(super) fn axiom_polled<E>(
         &mut self,
         ax: &Axiom,
+        steps: &mut usize,
         stop: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<Broken>, E> {
         use AxiomKind as K;
-        let mut steps = 0;
         let mut out = Vec::new();
+        let DlSignature {
+            entities: sig,
+            datatypes,
+            anonymous,
+        } = DlSignature::of(ax, &mut || tick(steps, stop))?;
         // typing constraints and the reserved vocabulary
-        let sig = ax.signature();
-        for e in &sig {
-            tick(&mut steps, stop)?;
-            let i = e.iri().as_str();
-            let declared =
-                matches!(e, Entity::NamedIndividual(_)) || self.typing.is_declared(i, e.kind());
-            if !declared {
+        for &(kind, i) in &sig {
+            tick(steps, stop)?;
+            if kind != EntityKind::NamedIndividual && !self.typing.is_declared(i, kind) {
                 out.push(broken(
                     TYPING,
-                    format!("<{i}> is used as {} without a declaration", e.kind().name()),
+                    format!("<{i}> is used as {} without a declaration", kind.name()),
                 ));
             }
-            if reserved_violation(i, e.kind()) {
+            if reserved_violation(i, kind) {
                 out.push(broken(
                     RESERVED,
                     format!(
                         "<{i}> is in the reserved vocabulary and cannot identify a {}",
-                        e.kind().name()
+                        kind.name()
                     ),
                 ));
             }
         }
         // owl:topDataProperty only as the superproperty of SubDataPropertyOf
         let top_data = DataProperty::top();
-        if sig.contains(&Entity::DataProperty(top_data.clone()))
+        if sig.contains(&(EntityKind::DataProperty, top_data.as_str()))
             && !matches!(&ax.kind, K::SubDataPropertyOf(a, b) if *b == top_data && *a != top_data)
             && !matches!(&ax.kind, K::Declaration(_))
         {
@@ -589,9 +655,10 @@ impl Dl {
             ));
         }
         // datatypes: built in, or defined by exactly one definition, without cycles
-        for d in datatypes(&ax.kind) {
-            let n = self.definitions.get(&d).copied().unwrap_or(0);
-            if vocab::is_builtin_datatype(&d) {
+        for d in datatypes {
+            tick(steps, stop)?;
+            let n = self.definitions.get(d).copied().unwrap_or(0);
+            if vocab::is_builtin_datatype(d) {
                 if n > 0 && matches!(&ax.kind, K::DatatypeDefinition(x, _) if x.as_str() == d) {
                     out.push(broken(
                         GLOBAL,
@@ -618,13 +685,35 @@ impl Dl {
             ));
         }
         // literals and facets
-        self.literals(&Literals::of(ax), &mut out);
+        let mut step = || tick(steps, stop);
+        let lits = Literals::of(ax, &mut step)?;
+        self.literals(&lits, &mut out, &mut step)?;
         // simple properties
         let mut anonymous_value = false;
-        for c in Self::class_expressions(&ax.kind) {
-            anonymous_value |= self.check_expression(c, &mut out, &mut steps, stop)?;
-        }
+        let mut check = |c: &ClassExpression| {
+            anonymous_value |= self.check_expression(c, &mut out, steps, stop)?;
+            Ok::<_, E>(())
+        };
         match &ax.kind {
+            K::SubClassOf(a, b) => {
+                check(a)?;
+                check(b)?;
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    check(c)?;
+                }
+            }
+            K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+                for c in cs {
+                    check(c)?;
+                }
+            }
+            K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c)
+            | K::HasKey(c, _, _)
+            | K::ClassAssertion(c, _) => check(c)?,
             K::FunctionalObjectProperty(p) => self.simple(p, "FunctionalObjectProperty", &mut out),
             K::InverseFunctionalObjectProperty(p) => {
                 self.simple(p, "InverseFunctionalObjectProperty", &mut out)
@@ -635,6 +724,7 @@ impl Dl {
             K::AsymmetricObjectProperty(p) => self.simple(p, "AsymmetricObjectProperty", &mut out),
             K::DisjointObjectProperties(ps) => {
                 for p in ps {
+                    tick(steps, stop)?;
                     self.simple(p, "DisjointObjectProperties", &mut out);
                 }
             }
@@ -656,9 +746,7 @@ impl Dl {
                 | K::DifferentIndividuals(_)
                 | K::NegativeObjectPropertyAssertion(..)
                 | K::NegativeDataPropertyAssertion(..)
-        ) && individuals(&ax.kind)
-            .iter()
-            .any(|i| matches!(i, Individual::Anonymous(_)))
+        ) && anonymous
         {
             out.push(broken(
                 GLOBAL,
@@ -817,10 +905,10 @@ pub fn ql_global_violation_with_scratch<E, H>(
     // traversal stacks before building them. Ordinary class lists need none.
     for ax in o.axiom_set() {
         tick(&mut steps, &mut stop)?;
-        if super::axiom_exceeds_nesting(ax) {
+        if exceeds_reader_nesting(ax, || tick(&mut steps, &mut stop))? {
             return Ok(true);
         }
-        visit_axiom_entities(&ax.kind, &mut |e| {
+        visit_axiom_structure(&ax.kind, &mut |e| {
             tick(&mut steps, &mut stop)?;
             match e {
                 EntityRef::ObjectProperty(p) => {
@@ -903,7 +991,7 @@ pub fn ql_global_violation_with_scratch<E, H>(
         tick(&mut steps, &mut stop)?;
         let declaration = matches!(ax.kind, K::Declaration(_));
         let mut bad = false;
-        visit_axiom_entities(&ax.kind, &mut |e| {
+        visit_axiom_structure(&ax.kind, &mut |e| {
             tick(&mut steps, &mut stop)?;
             bad |= match e {
                 EntityRef::Class(c) => reserved_violation(c.as_str(), EntityKind::Class),
@@ -973,6 +1061,67 @@ pub fn ql_global_violation_with_scratch<E, H>(
 #[cfg(test)]
 mod regularity_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_inside_signature_and_literal_passes() {
+        let mut dl = Dl::new(&Ontology::default());
+        // Simple literals contribute no entities. Typed literals also require
+        // checking 128 distinct signature entries and datatype uses.
+        for typed in [false, true] {
+            let range = DataRange::OneOf(
+                (0..128)
+                    .map(|n| {
+                        if typed {
+                            Literal::typed("v", &format!("urn:d{n}"))
+                        } else {
+                            Literal::simple(n.to_string())
+                        }
+                    })
+                    .collect(),
+            );
+            let ax = Axiom::new(AxiomKind::DataPropertyRange(
+                DataProperty::new("urn:p"),
+                range,
+            ));
+            let passes = if typed { 5 } else { 3 };
+            for cancel in 1..=passes * (128 / 32) {
+                let mut polls = 0;
+                let result = dl.axiom_polled(&ax, &mut 0, &mut || {
+                    polls += 1;
+                    if polls == cancel {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(
+                    matches!(result, Err("cancelled")),
+                    "typed {typed}, poll {cancel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_datatypes_only_contribute_to_the_signature() {
+        let ax = Axiom::new(AxiomKind::Declaration(Entity::Datatype(Datatype::new(
+            "urn:d",
+        ))))
+        .annotated(Annotation::new(
+            AnnotationProperty::new("urn:p"),
+            AnnotationValue::Literal(Literal::typed("text", "urn:t")),
+        ));
+        let sig = DlSignature::of(&ax, &mut || Ok::<_, ()>(())).unwrap();
+        assert!(sig.datatypes.is_empty());
+        let expected = ax.signature();
+        assert_eq!(
+            sig.entities,
+            expected
+                .iter()
+                .map(|e| (e.kind(), e.iri().as_str()))
+                .collect()
+        );
+    }
 
     #[test]
     fn routing_matches_filtered_ql_report_for_grammar_valid_axioms() {

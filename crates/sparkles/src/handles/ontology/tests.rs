@@ -1210,6 +1210,27 @@ fn rl(ds: &Dataset) -> Vec<String> {
     .unwrap()
 }
 
+#[test]
+fn owl_rl_warnings_count_a_complement_chain_at_the_reader_limit() {
+    let mut body = String::from(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf _:n0 . ");
+    for n in 0..sparkles_owl::read::MAX_NESTING {
+        let next = if n + 1 == sparkles_owl::read::MAX_NESTING {
+            ":B".to_string()
+        } else {
+            format!("_:n{}", n + 1)
+        };
+        body.push_str(&format!("_:n{n} a owl:Class ; owl:complementOf {next} . "));
+    }
+    let warnings = rl(&dataset(&body));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("1 axiom is outside OWL 2 RL"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("SubClassOf("));
+    assert!(warnings[0].contains("not allowed as a subclass expression"));
+}
+
 /// spec F21 §7: the subset covers property chains and keys of every length, so an
 /// ontology in OWL 2 RL with a long chain and a long key draws no warning.
 #[test]

@@ -820,95 +820,138 @@ pub(crate) struct Literals<'a> {
 }
 
 impl<'a> Literals<'a> {
-    pub(crate) fn of(ax: &'a Axiom) -> Literals<'a> {
+    pub(crate) fn of<E>(
+        ax: &'a Axiom,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
         let mut out = Literals {
             literals: Vec::new(),
             restrictions: Vec::new(),
         };
-        out.kind(&ax.kind);
+        out.kind(&ax.kind, step)?;
         for a in &ax.annotations {
-            out.annotation(a);
+            out.annotation(a, step)?;
         }
-        out
+        Ok(out)
     }
 
-    pub(crate) fn of_annotations(
+    pub(crate) fn of_annotations<E>(
         annotations: impl IntoIterator<Item = &'a Annotation>,
-    ) -> Literals<'a> {
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
         let mut out = Literals {
             literals: Vec::new(),
             restrictions: Vec::new(),
         };
         for a in annotations {
-            out.annotation(a);
+            out.annotation(a, step)?;
         }
-        out
+        Ok(out)
     }
 
-    fn annotation(&mut self, a: &'a Annotation) {
+    fn annotation<E>(
+        &mut self,
+        a: &'a Annotation,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        step()?;
         if let AnnotationValue::Literal(l) = &a.value {
             self.literals.push((l, true));
         }
         for x in &a.annotations {
-            self.annotation(x);
+            self.annotation(x, step)?;
         }
+        Ok(())
     }
 
-    fn range(&mut self, r: &'a DataRange) {
+    fn range<E>(
+        &mut self,
+        r: &'a DataRange,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        step()?;
         match r {
             DataRange::Datatype(_) => {}
             DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
-                rs.iter().for_each(|r| self.range(r))
+                for r in rs {
+                    self.range(r, step)?;
+                }
             }
-            DataRange::ComplementOf(r) => self.range(r),
-            DataRange::OneOf(ls) => self.literals.extend(ls.iter().map(|l| (l, false))),
+            DataRange::ComplementOf(r) => self.range(r, step)?,
+            DataRange::OneOf(ls) => {
+                for l in ls {
+                    step()?;
+                    self.literals.push((l, false));
+                }
+            }
             DataRange::DatatypeRestriction(d, fs) => {
                 for f in fs {
+                    step()?;
                     self.literals.push((&f.value, false));
                     self.restrictions.push((d, f));
                 }
             }
         }
+        Ok(())
     }
 
-    fn class(&mut self, c: &'a ClassExpression) {
+    fn class<E>(
+        &mut self,
+        c: &'a ClassExpression,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        step()?;
         use ClassExpression as C;
         match c {
             C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-                cs.iter().for_each(|c| self.class(c))
+                for c in cs {
+                    self.class(c, step)?;
+                }
             }
             C::ObjectComplementOf(c)
             | C::ObjectSomeValuesFrom(_, c)
-            | C::ObjectAllValuesFrom(_, c) => self.class(c),
+            | C::ObjectAllValuesFrom(_, c) => self.class(c, step)?,
             C::ObjectMinCardinality(_, _, Some(c))
             | C::ObjectMaxCardinality(_, _, Some(c))
-            | C::ObjectExactCardinality(_, _, Some(c)) => self.class(c),
-            C::DataSomeValuesFrom(_, r) | C::DataAllValuesFrom(_, r) => self.range(r),
+            | C::ObjectExactCardinality(_, _, Some(c)) => self.class(c, step)?,
+            C::DataSomeValuesFrom(_, r) | C::DataAllValuesFrom(_, r) => self.range(r, step)?,
             C::DataMinCardinality(_, _, Some(r))
             | C::DataMaxCardinality(_, _, Some(r))
-            | C::DataExactCardinality(_, _, Some(r)) => self.range(r),
+            | C::DataExactCardinality(_, _, Some(r)) => self.range(r, step)?,
             C::DataHasValue(_, l) => self.literals.push((l, false)),
             _ => {}
         }
+        Ok(())
     }
 
-    fn kind(&mut self, k: &'a AxiomKind) {
+    fn kind<E>(
+        &mut self,
+        k: &'a AxiomKind,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        step()?;
         use AxiomKind as K;
         match k {
             K::SubClassOf(a, b) => {
-                self.class(a);
-                self.class(b);
+                self.class(a, step)?;
+                self.class(b, step)?;
             }
-            K::EquivalentClasses(cs) => cs.iter().for_each(|c| self.class(c)),
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    self.class(c, step)?;
+                }
+            }
             K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
-                cs.iter().for_each(|c| self.class(c))
+                for c in cs {
+                    self.class(c, step)?;
+                }
             }
             K::ObjectPropertyDomain(_, c)
             | K::ObjectPropertyRange(_, c)
             | K::DataPropertyDomain(_, c)
-            | K::HasKey(c, _, _) => self.class(c),
-            K::ClassAssertion(c, _) => self.class(c),
-            K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => self.range(r),
+            | K::HasKey(c, _, _) => self.class(c, step)?,
+            K::ClassAssertion(c, _) => self.class(c, step)?,
+            K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => self.range(r, step)?,
             K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
                 self.literals.push((l, false))
             }
@@ -917,6 +960,7 @@ impl<'a> Literals<'a> {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 

@@ -3606,7 +3606,7 @@ pub fn rl_warnings(
             "{n} axiom{} outside OWL 2 RL, for which the OWL 2 RL rules may not derive every \
              entailment (OWL 2 Profiles §4.3); the first is {} ({}: {})",
             if n == 1 { " is" } else { "s are" },
-            render.axiom(first.axiom.as_ref().expect("a partition names its axioms")),
+            render.axiom(first.axiom),
             first.rule,
             first.message,
         ));

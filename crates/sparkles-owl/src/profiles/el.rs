@@ -1099,7 +1099,9 @@ impl El {
                     sup.entry(a.clone()).or_default().insert(b.clone());
                 }
                 AxiomKind::ObjectPropertyRange(ObjectPropertyExpression::Property(p), c)
-                    if !super::axiom_exceeds_nesting(ax) =>
+                    if !super::exceeds_reader_nesting(ax, || {
+                        super::dl::tick(&mut steps, stop)
+                    })? =>
                 {
                     direct.entry(p.clone()).or_default().insert(c.clone());
                 }

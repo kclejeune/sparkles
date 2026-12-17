@@ -14,7 +14,7 @@ mod rl;
 
 use crate::model::*;
 use crate::read::Ontology;
-use sparkles_ontology::write_common::axiom_exceeds_nesting;
+use sparkles_ontology::write_common::exceeds_reader_nesting;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -47,17 +47,17 @@ fn walk_roles<'a, P: Ord, E>(
     Ok(false)
 }
 
-fn depth_violation(graph: Option<u32>) -> Violation {
-    // Cloning an over-deep axiom for a diagnostic would itself recurse.
-    Violation {
-        graph,
-        axiom: None,
-        rule: "OWL structural nesting limit".into(),
-        message: format!(
-            "the axiom exceeds the nesting limit of {} levels",
-            crate::read::MAX_NESTING
-        ),
-    }
+fn axiom_exceeds_nesting(ax: &Axiom) -> bool {
+    exceeds_reader_nesting(ax, || Ok::<_, std::convert::Infallible>(())).unwrap()
+}
+
+const NESTING: &str = "OWL structural nesting limit";
+
+fn nesting_message() -> String {
+    format!(
+        "the axiom exceeds the nesting limit of {} levels",
+        crate::read::MAX_NESTING
+    )
 }
 
 /// An OWL 2 profile.
@@ -111,8 +111,8 @@ impl fmt::Display for Profile {
 
 /// One axiom outside a profile, or a restriction of the whole ontology it breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Violation {
-    pub axiom: Option<Axiom>,
+pub struct Violation<A = Option<Axiom>> {
+    pub axiom: A,
     pub graph: Option<u32>,
     /// the document and section of the rule, such as `OWL 2 Profiles §2.2.3`
     pub rule: String,
@@ -348,7 +348,16 @@ impl Checker {
         self.checked += 1;
         if axiom_exceeds_nesting(ax) {
             for n in 0..self.profiles.len() {
-                self.push(n, depth_violation(graph));
+                // An owned report cannot recursively clone an unbounded input.
+                self.push(
+                    n,
+                    Violation {
+                        graph,
+                        axiom: None,
+                        rule: NESTING.into(),
+                        message: nesting_message(),
+                    },
+                );
             }
             return;
         }
@@ -424,20 +433,17 @@ impl Checker {
 /// restrictions over the whole ontology, such as the typing of entities, are left to a
 /// check.
 #[derive(Clone, Debug, Default)]
-pub struct Partition {
+pub struct Partition<'a> {
     /// the axioms of the terminology the profile's grammar allows, in order
     pub inside: Vec<Axiom>,
-    /// the violations of the other axioms, each naming its axiom
-    pub outside: Vec<Violation>,
+    /// Each exclusion borrows its axiom, including expressions too deep to clone.
+    pub outside: Vec<Violation<&'a Axiom>>,
 }
 
-impl Partition {
+impl Partition<'_> {
     /// The axioms outside the profile, each once.
     pub fn outside_axioms(&self) -> std::collections::BTreeSet<&Axiom> {
-        self.outside
-            .iter()
-            .filter_map(|v| v.axiom.as_ref())
-            .collect()
+        self.outside.iter().map(|v| v.axiom).collect()
     }
 }
 
@@ -447,15 +453,19 @@ impl Partition {
 /// the axioms a profile allows and sets the others aside: query rewriting under OWL 2
 /// QL (spec F17 §7) reads `inside`, and a materialization under OWL 2 RL warns about
 /// `outside` (spec F21 §7).
-pub fn partition(ontology: &Ontology, profile: Profile) -> Partition {
+pub fn partition(ontology: &Ontology, profile: Profile) -> Partition<'_> {
     let el = (profile == Profile::El).then(|| el::El::new(ontology.axiom_set()));
     let mut dl = (profile == Profile::Dl).then(|| dl::Dl::new(ontology));
     let title = profile.title();
     let mut out = Partition::default();
     for (ax, origins) in &ontology.axioms {
         if axiom_exceeds_nesting(ax) {
-            out.outside
-                .push(depth_violation(origins.first().map(|o| o.graph)));
+            out.outside.push(Violation {
+                axiom: ax,
+                graph: origins.first().map(|o| o.graph),
+                rule: NESTING.into(),
+                message: nesting_message(),
+            });
             continue;
         }
         let broken = match (profile, &el, &mut dl) {
@@ -481,7 +491,7 @@ pub fn partition(ontology: &Ontology, profile: Profile) -> Partition {
                 b.message
             };
             out.outside.push(Violation {
-                axiom: Some(ax.clone()),
+                axiom: ax,
                 graph,
                 rule: b.rule.to_string(),
                 message,
@@ -532,8 +542,7 @@ fn report_terms<E, const N: usize>(
 /// restrictions need the whole ontology, answers nothing.
 pub fn axiom_violations(ax: &Axiom, profile: Profile) -> Vec<(String, String)> {
     if profile != Profile::Dl && axiom_exceeds_nesting(ax) {
-        let v = depth_violation(None);
-        return vec![(v.rule, v.message)];
+        return vec![(NESTING.into(), nesting_message())];
     }
     let broken = match profile {
         Profile::El => el::axiom(ax),
@@ -580,13 +589,9 @@ pub fn visit_violations_polled<E>(
     let title = profile.title();
     let mut steps: usize = 0;
     for ax in ontology.axioms.keys() {
-        steps = steps.wrapping_add(1);
-        if (steps & 31) == 0 {
-            stop()?;
-        }
-        if axiom_exceeds_nesting(ax) {
-            let v = depth_violation(None);
-            if !visit(&v.rule, None, &v.message)? {
+        dl::tick(&mut steps, &mut stop)?;
+        if exceeds_reader_nesting(ax, || dl::tick(&mut steps, &mut stop))? {
+            if !visit(NESTING, Some(ax), &nesting_message())? {
                 return Ok(());
             }
             continue;
@@ -601,7 +606,7 @@ pub fn visit_violations_polled<E>(
             (Profile::Rl, _) => rl::axiom(ax),
             _ => Vec::new(),
         };
-        let dl_broken = dl.axiom_polled(ax, &mut stop)?;
+        let dl_broken = dl.axiom_polled(ax, &mut steps, &mut stop)?;
         for b in own.into_iter().chain(dl_broken) {
             let message = if b.rule.starts_with("OWL 2 Profiles") {
                 format!("{} in {title}", b.message)

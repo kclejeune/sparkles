@@ -113,84 +113,180 @@ impl WriteReport {
     }
 }
 
+// Writers count model nodes, including named leaves. RDF profile checks count
+// the blank-node expressions entered by the reader. Stop descending at the
+// first unsupported level, even for programmatically constructed axioms.
+struct Nesting<F> {
+    named_leaves: bool,
+    step: F,
+}
+
+impl<E, F: FnMut() -> Result<(), E>> Nesting<F> {
+    fn class(&mut self, c: &ClassExpression, d: usize) -> Result<usize, E> {
+        use ClassExpression as C;
+        (self.step)()?;
+        if !self.named_leaves && matches!(c, C::Class(_)) {
+            return Ok(d.saturating_sub(1));
+        }
+        if d > MAX_NESTING {
+            return Ok(d);
+        }
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                let mut depth = d;
+                for child in cs {
+                    depth = depth.max(self.class(child, d + 1)?);
+                }
+                Ok(depth)
+            }
+            C::ObjectComplementOf(x)
+            | C::ObjectSomeValuesFrom(_, x)
+            | C::ObjectAllValuesFrom(_, x)
+            | C::ObjectMinCardinality(_, _, Some(x))
+            | C::ObjectMaxCardinality(_, _, Some(x))
+            | C::ObjectExactCardinality(_, _, Some(x)) => self.class(x, d + 1),
+            C::DataSomeValuesFrom(_, r)
+            | C::DataAllValuesFrom(_, r)
+            | C::DataMinCardinality(_, _, Some(r))
+            | C::DataMaxCardinality(_, _, Some(r))
+            | C::DataExactCardinality(_, _, Some(r)) => self.range(r, d + 1),
+            C::Class(_)
+            | C::ObjectOneOf(_)
+            | C::ObjectHasValue(..)
+            | C::ObjectHasSelf(_)
+            | C::DataHasValue(..)
+            | C::ObjectMinCardinality(_, _, None)
+            | C::ObjectMaxCardinality(_, _, None)
+            | C::ObjectExactCardinality(_, _, None)
+            | C::DataMinCardinality(_, _, None)
+            | C::DataMaxCardinality(_, _, None)
+            | C::DataExactCardinality(_, _, None) => Ok(d),
+        }
+    }
+
+    fn range(&mut self, r: &DataRange, d: usize) -> Result<usize, E> {
+        (self.step)()?;
+        if !self.named_leaves && matches!(r, DataRange::Datatype(_)) {
+            return Ok(d.saturating_sub(1));
+        }
+        if d > MAX_NESTING {
+            return Ok(d);
+        }
+        match r {
+            DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+                let mut depth = d;
+                for child in rs {
+                    depth = depth.max(self.range(child, d + 1)?);
+                }
+                Ok(depth)
+            }
+            DataRange::ComplementOf(x) => self.range(x, d + 1),
+            DataRange::Datatype(_) | DataRange::OneOf(_) | DataRange::DatatypeRestriction(..) => {
+                Ok(d)
+            }
+        }
+    }
+
+    fn annotation(&mut self, a: &Annotation, d: usize) -> Result<usize, E> {
+        (self.step)()?;
+        let mut depth = d;
+        if d <= MAX_NESTING {
+            for child in &a.annotations {
+                depth = depth.max(self.annotation(child, d + 1)?);
+            }
+        }
+        Ok(depth)
+    }
+
+    fn exceeds(&mut self, ax: &Axiom) -> Result<bool, E> {
+        use crate::model::SwrlAtom;
+        use AxiomKind as K;
+        for a in &ax.annotations {
+            if self.annotation(a, 1)? > MAX_NESTING {
+                return Ok(true);
+            }
+        }
+        let depth = match &ax.kind {
+            K::SubClassOf(a, b) => self.class(a, 1)?.max(self.class(b, 1)?),
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if self.class(c, 1)? > MAX_NESTING {
+                        return Ok(true);
+                    }
+                }
+                0
+            }
+            K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+                for c in cs {
+                    if self.class(c, 1)? > MAX_NESTING {
+                        return Ok(true);
+                    }
+                }
+                0
+            }
+            K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c)
+            | K::HasKey(c, _, _)
+            | K::ClassAssertion(c, _) => self.class(c, 1)?,
+            K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => self.range(r, 1)?,
+            K::DlSafeRule(rule) => {
+                for atom in rule.body.iter().chain(&rule.head) {
+                    (self.step)()?;
+                    let depth = match atom {
+                        SwrlAtom::ClassAtom(c, _) => self.class(c, 1)?,
+                        SwrlAtom::DataRangeAtom(r, _) => self.range(r, 1)?,
+                        _ => continue,
+                    };
+                    if depth > MAX_NESTING {
+                        return Ok(true);
+                    }
+                }
+                0
+            }
+            _ => 0,
+        };
+        Ok(depth > MAX_NESTING)
+    }
+}
+
+fn writer_nesting() -> Nesting<impl FnMut() -> Result<(), std::convert::Infallible>> {
+    Nesting {
+        named_leaves: true,
+        step: || Ok(()),
+    }
+}
+
 #[doc(hidden)]
 pub fn max_ce_depth(c: &ClassExpression, d: usize) -> usize {
-    use ClassExpression as C;
-    if d > MAX_NESTING {
-        return d;
-    }
-    match c {
-        C::Class(_)
-        | C::ObjectOneOf(_)
-        | C::ObjectHasValue(..)
-        | C::ObjectHasSelf(_)
-        | C::DataHasValue(..) => d,
-        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-            cs.iter().map(|x| max_ce_depth(x, d + 1)).max().unwrap_or(d)
-        }
-        C::ObjectComplementOf(x) | C::ObjectSomeValuesFrom(_, x) | C::ObjectAllValuesFrom(_, x) => {
-            max_ce_depth(x, d + 1)
-        }
-        C::ObjectMinCardinality(_, _, f)
-        | C::ObjectMaxCardinality(_, _, f)
-        | C::ObjectExactCardinality(_, _, f) => f.as_deref().map_or(d, |x| max_ce_depth(x, d + 1)),
-        C::DataSomeValuesFrom(_, r) | C::DataAllValuesFrom(_, r) => max_dr_depth(r, d + 1),
-        C::DataMinCardinality(_, _, r)
-        | C::DataMaxCardinality(_, _, r)
-        | C::DataExactCardinality(_, _, r) => r.as_ref().map_or(d, |x| max_dr_depth(x, d + 1)),
-    }
+    writer_nesting().class(c, d).unwrap()
 }
 
 #[doc(hidden)]
 pub fn max_dr_depth(r: &DataRange, d: usize) -> usize {
-    if d > MAX_NESTING {
-        return d;
-    }
-    match r {
-        DataRange::Datatype(_) | DataRange::OneOf(_) | DataRange::DatatypeRestriction(..) => d,
-        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
-            rs.iter().map(|x| max_dr_depth(x, d + 1)).max().unwrap_or(d)
-        }
-        DataRange::ComplementOf(x) => max_dr_depth(x, d + 1),
-    }
+    writer_nesting().range(r, d).unwrap()
 }
 
 #[doc(hidden)]
 pub fn max_ann_depth(a: &Annotation, d: usize) -> usize {
-    if d > MAX_NESTING {
-        return d;
-    }
-    a.annotations
-        .iter()
-        .map(|n| max_ann_depth(n, d + 1))
-        .max()
-        .unwrap_or(d)
+    writer_nesting().annotation(a, d).unwrap()
 }
 
 #[doc(hidden)]
 pub fn axiom_exceeds_nesting(ax: &Axiom) -> bool {
-    if ax
-        .annotations
-        .iter()
-        .any(|a| max_ann_depth(a, 1) > MAX_NESTING)
-    {
-        return true;
+    writer_nesting().exceeds(ax).unwrap()
+}
+
+#[doc(hidden)]
+pub fn exceeds_reader_nesting<E>(
+    ax: &Axiom,
+    step: impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    Nesting {
+        named_leaves: false,
+        step,
     }
-    use AxiomKind as K;
-    let d = match &ax.kind {
-        K::SubClassOf(a, b) => max_ce_depth(a, 1).max(max_ce_depth(b, 1)),
-        K::EquivalentClasses(cs) => cs.iter().map(|c| max_ce_depth(c, 1)).max().unwrap_or(1),
-        K::DisjointClasses(cs) => cs.iter().map(|c| max_ce_depth(c, 1)).max().unwrap_or(1),
-        K::DisjointUnion(_, cs) => cs.iter().map(|c| max_ce_depth(c, 1)).max().unwrap_or(1),
-        K::ObjectPropertyDomain(_, c)
-        | K::ObjectPropertyRange(_, c)
-        | K::DataPropertyDomain(_, c)
-        | K::HasKey(c, _, _)
-        | K::ClassAssertion(c, _) => max_ce_depth(c, 1),
-        K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => max_dr_depth(r, 1),
-        _ => 1,
-    };
-    d > MAX_NESTING
+    .exceeds(ax)
 }
 
 #[doc(hidden)]
@@ -336,6 +432,32 @@ impl std::error::Error for WriteError {
         match self {
             WriteError::Io(e) => Some(e),
             WriteError::Unsupported(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Class, Datatype, DlSafeRule, SwrlAtom, SwrlVariable};
+
+    #[test]
+    fn rule_body_and_head_obey_the_writer_depth_limit() {
+        let mut class = ClassExpression::Class(Class::new("urn:C"));
+        let mut range = DataRange::Datatype(Datatype::new("urn:d"));
+        for _ in 0..MAX_NESTING {
+            class = ClassExpression::not(class);
+            range = DataRange::ComplementOf(Box::new(range));
+        }
+        let var = SwrlVariable::new("urn:v");
+        for (body, head) in [
+            (vec![SwrlAtom::ClassAtom(class, var.clone().into())], vec![]),
+            (vec![], vec![SwrlAtom::DataRangeAtom(range, var.into())]),
+        ] {
+            let ax = Axiom::new(AxiomKind::DlSafeRule(DlSafeRule::new(body, head)));
+            assert!(!exceeds_reader_nesting(&ax, || Ok::<_, ()>(())).unwrap());
+            assert!(axiom_exceeds_nesting(&ax));
+            assert!(check_axiom_depth(&ax, "test").is_err());
         }
     }
 }

@@ -1846,7 +1846,8 @@ fn ql_partition_sets_aside_the_axioms_outside_ql() {
     let body =
         ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
          :B rdfs:subClassOf :C .";
-    let inside = profiles::partition(&strict(&decl(body)), Profile::Ql);
+    let ontology = strict(&decl(body));
+    let inside = profiles::partition(&ontology, Profile::Ql);
     assert!(inside.outside.is_empty(), "{:?}", inside.outside);
     let o = strict(&decl(&format!("{body}\n:p a owl:TransitiveProperty .")));
     let part = profiles::partition(&o, Profile::Ql);
@@ -2154,7 +2155,7 @@ fn sparse_profile_walks_preserve_strict_multi_profile_diagnostics() {
 #[test]
 fn bounded_dl_walk_polls_inside_one_expression_and_refuses_excess_depth() {
     let mut c = class("C");
-    for _ in 1..read::MAX_NESTING {
+    for _ in 0..read::MAX_NESTING {
         c = ClassExpression::ObjectComplementOf(Box::new(c));
     }
     let mut o = read::Ontology::default();
@@ -2187,5 +2188,48 @@ fn bounded_dl_walk_polls_inside_one_expression_and_refuses_excess_depth() {
         let first = &r.violations[0];
         assert_eq!(first.graph, Some(7));
         assert!(first.axiom.is_none() && first.message.contains("nesting limit"));
+    }
+}
+
+#[test]
+fn deep_rule_predicates_are_rejected_before_signature_traversal() {
+    let mut c = class("C");
+    let mut r = DataRange::Datatype(Datatype::new(ex("d")));
+    for _ in 0..1024 {
+        c = ClassExpression::not(c);
+        r = DataRange::ComplementOf(Box::new(r));
+    }
+    let var = SwrlVariable::new(ex("v"));
+    for (body, head) in [
+        (vec![SwrlAtom::ClassAtom(c, var.clone().into())], vec![]),
+        (vec![], vec![SwrlAtom::DataRangeAtom(r, var.into())]),
+    ] {
+        let mut o = read::Ontology::default();
+        o.axioms.insert(
+            Axiom::new(AxiomKind::DlSafeRule(DlSafeRule::new(body, head))),
+            vec![],
+        );
+        let ax = o.axiom_set().next().unwrap();
+        for profile in Profile::ALL {
+            let part = profiles::partition(&o, profile);
+            assert!(part.inside.is_empty());
+            assert_eq!(part.outside_axioms().len(), 1);
+            assert!(std::ptr::eq(part.outside[0].axiom, ax));
+            assert!(part.outside[0].message.contains("nesting limit"));
+            let mut found = false;
+            profiles::visit_violations_polled(
+                &o,
+                profile,
+                || Ok::<_, ()>(()),
+                |_, source, msg| {
+                    assert!(std::ptr::eq(source.unwrap(), ax));
+                    assert!(msg.contains("nesting limit"));
+                    found = true;
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            assert!(found);
+        }
     }
 }
