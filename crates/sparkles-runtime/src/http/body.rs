@@ -37,6 +37,22 @@ impl Spooled {
 
 /// A request body that could not be read: 413 past the decompressed-size cap, else 400.
 fn body_error(e: axum::Error) -> ApiError {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+        {
+            return err(StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+        }
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return err(StatusCode::REQUEST_TIMEOUT, error.to_string());
+        }
+        cause = error.source();
+    }
     if crate::compress::is_length_limit(&e) {
         err(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -77,6 +93,7 @@ pub async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -
         if len > max {
             return Err(too_large());
         }
+        crate::server_memory::transfer::retain_body(chunk.len())?;
         if buf.is_empty() && first.is_none() {
             first = Some(chunk);
             continue;
@@ -247,16 +264,21 @@ pub async fn spool_after(
                 f.write_all(&chunk).map_err(io)?
             }
             None => {
-                buf.extend_from_slice(&chunk);
-                if buf.len() > limit {
-                    budget.disk(&tmp, buf.len())?;
+                let next = buf.len().saturating_add(chunk.len());
+                if next > limit || crate::server_memory::transfer::retain_body(chunk.len()).is_err()
+                {
+                    budget.disk(&tmp, next)?;
                     let mut f = tempfile::Builder::new()
                         .prefix("sparkles-body-")
                         .tempfile_in(&tmp)
                         .map_err(io)?;
                     f.write_all(&buf).map_err(io)?;
+                    f.write_all(&chunk).map_err(io)?;
                     buf = Vec::new();
+                    crate::server_memory::transfer::spooled();
                     file = Some(f);
+                } else {
+                    buf.extend_from_slice(&chunk);
                 }
             }
         }

@@ -513,3 +513,60 @@ async fn mapping_output_keeps_free_disk_space() {
     assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
     assert_eq!(count(&st), 0);
 }
+
+#[tokio::test]
+async fn unknown_length_ingress_expires_without_committing_partial_data() {
+    for total in [false, true] {
+        let (_d, st, app) = server(|st| {
+            st.stream_idle_timeout = if total {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(40)
+            };
+            st.stream_transfer_timeout = total.then_some(Duration::from_millis(40));
+        });
+        let body = Body::from_stream(futures_util::StreamExt::chain(
+            futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                b"<urn:s> <urn:p> 1 .\n",
+            ))]),
+            futures_util::stream::pending(),
+        ));
+        let request = post("/c/data", "application/n-triples", body);
+        let r = tokio::time::timeout(Duration::from_secs(2), send(&app, request))
+            .await
+            .unwrap();
+        assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+        assert_eq!(count(&st), 0);
+        let report = sparkles_runtime::server_memory::report(&st);
+        assert_eq!(report["http"]["queuedBodyBytes"], 0);
+        assert_eq!(report["http"]["decodedBodyBytes"], 0);
+    }
+}
+
+#[tokio::test]
+async fn compressed_unknown_upload_respects_disk_reserve_and_releases_credit() {
+    let (_dir, state, app) = server(|st| st.limits.min_free_disk_bytes = Some(u64::MAX / 2));
+    let mut z = Vec::new();
+    let mut w = Codec::Zstd.writer(&mut z, None, 1).unwrap();
+    w.write_all(ntriples(100).as_bytes()).unwrap();
+    w.finish().unwrap();
+    let frames = z
+        .chunks(17)
+        .map(|b| Ok::<_, std::io::Error>(Bytes::copy_from_slice(b)))
+        .collect::<Vec<_>>();
+    let r = send(
+        &app,
+        Request::post("/c/upload")
+            .header(header::CONTENT_TYPE, "application/n-triples")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+    assert_eq!(count(&state), 0);
+    assert_eq!(
+        sparkles_runtime::server_memory::report(&state)["http"]["decodedBodyBytes"],
+        0
+    );
+}

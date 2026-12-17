@@ -45,7 +45,7 @@ deployments reachable by untrusted callers.
 | Option | Default | Behaviour |
 |---|---|---|
 | `--timeout S`, `--update-timeout S`, `--max-timeout S` | `60`, `0`, `1800` | Default query timeout, default update timeout (`0` = none), and per-request `timeout=` ceiling. |
-| `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | Idle unread timeout and optional absolute transfer cap for streamed HTTP responses. |
+| `--stream-idle-timeout S`, `--stream-transfer-timeout S` | `60`, unset | The idle timeout and optional total deadline apply to incoming request bodies and streamed responses. |
 | `--query-memory-mb N`, `--total-query-memory-mb N` | `8192` (`small`: `1024`), half available minus caches (`small`: `2048`) | Per-query intermediate budget and shared query/update admission pool (`--query-admission-wait` defaults to `2` s). |
 | `--spill on\|encrypted\|off`, `--spill-dir DIR` | `on`, `<data>/.spill` | Disk spill mode and directory; `--spill-max-mb` caps shared disk (quarter of free space, max `65536` MiB) and `--query-spill-mb` defaults to `16384`. |
 | `--max-result-mb N`, `--max-export-mb N` | `1024`, `0` | Response body ceilings for SPARQL queries and Graph Store exports. |
@@ -54,6 +54,13 @@ deployments reachable by untrusted callers.
 | `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, `4096`, `0` | Free-disk reserve, in-memory dataset cap, and persistent per-dataset storage quota (`507` on breach). |
 | `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | `4`, `2`, `2` | Concurrency caps for background maintenance, clones, and backup tasks. |
 | `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `256`, off, none | Outbound `SERVICE` and `LOAD` controls (`serve` blocks private addresses unless `--outbound-allow-private` is set). |
+
+The memory report separates queued requests, decoder output, body buffers and
+encoded query responses under `http`. Each class has its own allowance of
+one sixteenth of available memory, bounded between 16 MiB and 256 MiB.
+Uploads can spill to disk when the decoded buffer allowance runs out. Disk
+quotas still apply. A stalled result keeps its encoded frames and connection
+permit while releasing its execution slot for other requests.
 
 Additional flags configure `--read-only`, `--metrics-addr`, `--metrics-fuseki-names`,
 `--otel`, `--load-dir`, `--git-sync-root`, `--backup-config`, `--mcp`, and inference

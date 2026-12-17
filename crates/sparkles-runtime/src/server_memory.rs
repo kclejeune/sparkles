@@ -1,6 +1,7 @@
 //! Server-wide memory settings: the memory profiles, the shared cache sizes and the
 //! query memory pool with its admission queue (spec X08 §2 to §4).
 
+pub mod transfer;
 use crate::ratelimit::Class;
 use crate::state::AppState;
 use axum::extract::{MatchedPath, Request, State};
@@ -347,6 +348,7 @@ pub const WAIT_BOUNDS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0
 
 /// The server's admission settings and counters.
 pub struct Admission {
+    transfers: transfer::Transfers,
     pub profile: Profile,
     /// how long a request waits for memory before `503`
     pub wait: Duration,
@@ -357,6 +359,7 @@ pub struct Admission {
 impl Default for Admission {
     fn default() -> Self {
         Admission {
+            transfers: Default::default(),
             profile: Profile::Default,
             wait: Duration::from_secs(2),
             buckets: Default::default(),
@@ -410,9 +413,17 @@ pub fn current_grant() -> Option<Arc<PoolGrant>> {
 /// A request with a body is admitted once its body is read, up to the body limit of its
 /// class, so that a slow client holds no pool memory while it sends
 /// (X08-P1-admit-after-body). Uploads and Graph Store writes stream bodies of any size
-/// and charge none of the load to the pool, so they start with an empty grant and do not
-/// queue.
+/// and start with an empty query grant. Bulk builds reserve their own working set.
 pub async fn admit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    transfer::run(st, req, next).await
+}
+
+async fn admit_inner(
+    st: Arc<AppState>,
+    req: Request,
+    next: Next,
+    queue: transfer::Meter,
+) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
     let class = crate::ratelimit::classify_request(route, &req);
     let limit = match class {
@@ -431,7 +442,10 @@ pub async fn admit(State(st): State<Arc<AppState>>, req: Request, next: Next) ->
         };
     }
     let req = if has_body(&req) && st.catalog.pool().is_some() {
-        read_ahead(req, limit.unwrap_or(BODY_AHEAD).min(BODY_AHEAD)).await
+        match read_ahead(req, limit.unwrap_or(BODY_AHEAD).min(BODY_AHEAD), queue).await {
+            Ok(req) => req,
+            Err(error) => return error.into_response(),
+        }
     } else {
         req
     };
@@ -497,24 +511,33 @@ fn has_body(req: &Request) -> bool {
 /// Read up to `limit` bytes of the request's body, and give it back with the bytes read
 /// in front of the rest. A body that ends within `limit` is handed on whole. A read error
 /// is handed on after the bytes before it, so the handler answers it as before.
-async fn read_ahead(req: Request, limit: u64) -> Request {
+async fn read_ahead(
+    req: Request,
+    limit: u64,
+    queue: transfer::Meter,
+) -> Result<Request, crate::http::ApiError> {
     use http_body::Body as _;
     use http_body_util::BodyExt;
     let (parts, mut body) = req.into_parts();
     // a declared length above the limit is refused by the handler without reading
     if body.size_hint().lower() > limit {
-        return Request::from_parts(parts, body);
+        return Ok(Request::from_parts(parts, body));
     }
+    let mut credit = queue.reserve(0).expect("zero bytes");
     let mut buf: Vec<u8> = Vec::new();
     let mut error = None;
     loop {
         match body.frame().await {
             None => {
-                return Request::from_parts(parts, axum::body::Body::from(buf));
+                return Ok(Request::from_parts(
+                    parts,
+                    axum::body::Body::from(credit.attach(buf.into())),
+                ));
             }
             Some(Ok(frame)) => {
                 // trailers carry nothing a handler reads
                 if let Ok(data) = frame.into_data() {
+                    transfer::queue_bytes(&mut credit, data.len())?;
                     buf.extend_from_slice(&data);
                 }
                 if buf.len() as u64 >= limit {
@@ -528,11 +551,11 @@ async fn read_ahead(req: Request, limit: u64) -> Request {
         }
     }
     let body = AheadBody {
-        ahead: Some(axum::body::Bytes::from(buf)).filter(|b| !b.is_empty()),
+        ahead: Some(credit.attach(buf.into())).filter(|b| !b.is_empty()),
         rest: if error.is_some() { None } else { Some(body) },
         error,
     };
-    Request::from_parts(parts, axum::body::Body::new(body))
+    Ok(Request::from_parts(parts, axum::body::Body::new(body)))
 }
 
 /// A request body whose first bytes were read before admission: those bytes, then the
@@ -758,6 +781,7 @@ pub fn report(st: &AppState) -> J {
         None => json!({ "enabled": false }),
     };
     json!({
+        "http": st.admission.transfers.report(),
         "profile": st.admission.profile.name(),
         "queryMemoryBytes": st.limits.query_memory_bytes,
         "pool": pool,

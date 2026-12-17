@@ -396,12 +396,13 @@ fn finish_serialized_response(
             describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
             record_whole(quick, &meta, ended);
             drop(guard);
-            Body::from(body)
+            Body::from(sparkles_runtime::server_memory::transfer::whole(body)?)
         }
         stream::Serialized::Whole { body, .. } => {
             describe_truncated = ended.lock().as_ref().is_some_and(|s| s.describe_truncated);
             Body::from_stream(CancelBody {
-                inner: Body::from(body).into_data_stream(),
+                inner: Body::from(sparkles_runtime::server_memory::transfer::whole(body)?)
+                    .into_data_stream(),
                 _guard: guard,
             })
         }

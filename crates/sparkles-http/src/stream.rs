@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 mod lifetime;
+mod workers;
 pub use lifetime::{Abort, Timeouts};
+use sparkles_runtime::server_memory::transfer;
 
 /// Bodies up to this size are returned whole.
 pub const STREAM_AFTER: usize = 1 << 20;
@@ -129,6 +131,7 @@ enum Outcome {
 
 /// The writer serializers write to: buffers until the threshold, then streams.
 pub struct SwitchWriter {
+    response: Option<transfer::Meter>,
     buf: Vec<u8>,
     threshold: usize,
     signal: Option<oneshot::Sender<Outcome>>,
@@ -327,6 +330,7 @@ impl SwitchWriter {
     /// stop at a row or batch boundary and move `self` to a blocking streaming task.
     pub(super) fn new_in_place_cursor(threshold: usize, control: StreamControl) -> Self {
         SwitchWriter {
+            response: transfer::response_meter(),
             buf: Vec::new(),
             threshold,
             signal: None,
@@ -403,6 +407,7 @@ impl SwitchWriter {
     #[cfg(test)]
     fn new(threshold: usize, signal: Option<oneshot::Sender<Outcome>>) -> Self {
         SwitchWriter {
+            response: transfer::response_meter(),
             buf: Vec::new(),
             threshold,
             signal,
@@ -457,8 +462,12 @@ impl SwitchWriter {
             return Ok(());
         }
         let len = chunk.len();
+        let chunk = match &self.response {
+            Some(meter) => meter.charge(chunk)?,
+            None => chunk,
+        };
         if self.control.is_none() && self.timed.is_none() {
-            tx.blocking_send(Ok(chunk)).map_err(|_| gone())?;
+            workers::stalled(|| tx.blocking_send(Ok(chunk))).map_err(|_| gone())?;
             self.enqueued(len, Ok(()));
             return Ok(());
         }
@@ -481,8 +490,10 @@ impl SwitchWriter {
                 Err(mpsc::error::TrySendError::Full(returned)) => {
                     item = returned;
                     let began = Instant::now();
-                    let capacity = tokio::runtime::Handle::current().block_on(async {
-                        tokio::time::timeout(Duration::from_millis(10), tx.reserve()).await
+                    let capacity = workers::stalled(|| {
+                        tokio::runtime::Handle::current().block_on(async {
+                            tokio::time::timeout(Duration::from_millis(10), tx.reserve()).await
+                        })
                     });
                     if let Some(control) = &self.control {
                         let ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -748,7 +759,8 @@ where
         threshold
     };
     let t0 = Instant::now();
-    tokio::task::spawn_blocking(move || {
+    let response = transfer::response_meter();
+    workers::spawn(move || {
         sparkles_runtime::cpus::place_request();
         #[cfg(test)]
         let _completion = probe.producer.clone().map(super::algo::probe::Completion);
@@ -774,6 +786,7 @@ where
         // before the client can see the response
         let span = span.entered();
         let sw = SwitchWriter {
+            response,
             buf: Vec::new(),
             threshold,
             signal: Some(signal),
@@ -1073,7 +1086,8 @@ where
     #[cfg(not(test))]
     let threshold = base_threshold;
     let t0 = Instant::now();
-    tokio::task::spawn_blocking(move || {
+    let response = transfer::response_meter();
+    workers::spawn(move || {
         #[cfg(test)]
         let _blocking_completion = probe.blocking.clone().map(super::algo::probe::Completion);
         // Permit drops before the blocking test completion observer, including unwinding.
@@ -1141,6 +1155,7 @@ where
             .clone()
             .map(super::algo::probe::Completion);
         let sw = SwitchWriter {
+            response,
             buf: Vec::new(),
             threshold,
             signal: Some(signal),
@@ -1248,7 +1263,8 @@ where
     let held = sparkles_runtime::ratelimit::hold();
     #[cfg(test)]
     let probe = super::algo::probe::current();
-    tokio::task::spawn_blocking(move || {
+    let response = transfer::response_meter();
+    workers::spawn(move || {
         sparkles_runtime::cpus::place_request();
         #[cfg(test)]
         let _completion = probe.producer.clone().map(super::algo::probe::Completion);
@@ -1265,6 +1281,7 @@ where
             .clone()
             .map(super::algo::probe::Completion);
         let span = span.entered();
+        writer.get_mut().response = response;
         writer.get_mut().attach_for_handoff(
             signal,
             timeouts,
@@ -1378,6 +1395,7 @@ where
     let t0 = Instant::now();
     // No signal: reaching the threshold aborts this bounded trial.
     let sw = SwitchWriter {
+        response: transfer::response_meter(),
         buf: Vec::new(),
         threshold,
         signal: None,

@@ -675,7 +675,11 @@ pub async fn run_query(
                 serialize_ms: Some(serialize_ms),
                 ..report
             };
-            (axum::body::Body::from(body), report, None)
+            (
+                axum::body::Body::from(sparkles_runtime::server_memory::transfer::whole(body)?),
+                report,
+                None,
+            )
         }
         stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => {
             QUICK.record(quick_key, f64::INFINITY);

@@ -120,18 +120,31 @@ pub async fn limit_decompressed(
     req: Request,
     next: Next,
 ) -> Response {
-    match limit {
-        Some(limit) if req.extensions().get::<Encoded>().is_some() => {
-            let req = req.map(|b| {
-                axum::body::Body::new(http_body_util::Limited::new(
-                    b,
-                    usize::try_from(limit).unwrap_or(usize::MAX),
-                ))
-            });
-            next.run(req).await
-        }
-        _ => next.run(req).await,
+    use crate::server_memory::transfer::Decompress;
+    use futures_util::StreamExt;
+    if req.extensions().get::<Encoded>().is_none() {
+        return next.run(req).await;
     }
+    // Count decoder output until the consumer drops it, including frames
+    // streamed directly to disk or retained by the multipart decoder.
+    let meter = req.extensions().get::<Decompress>().cloned();
+    let req = req.map(|body| {
+        let body = match limit {
+            Some(limit) => axum::body::Body::new(http_body_util::Limited::new(
+                body,
+                usize::try_from(limit).unwrap_or(usize::MAX),
+            )),
+            None => body,
+        };
+        let Some(Decompress(meter)) = meter else {
+            return body;
+        };
+        axum::body::Body::from_stream(
+            body.into_data_stream()
+                .map(move |frame| meter.charge(frame?).map_err(axum::Error::new)),
+        )
+    });
+    next.run(req).await
 }
 
 /// Whether a body read error is the decompressed-size cap.

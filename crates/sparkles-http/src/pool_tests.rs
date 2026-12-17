@@ -662,3 +662,91 @@ async fn kept_axiom_pages_are_admitted_to_the_query_memory_pool() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(state.catalog.pool().unwrap().granted(), before_budget);
 }
+
+#[test]
+fn stalled_wide_response_leaves_the_only_blocking_worker_for_fast_requests() {
+    use futures_util::StreamExt;
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1)
+        .enable_all().build().unwrap().block_on(async {
+        let s = server(128, Duration::from_secs(2));
+        let ds = s.state.get("ds").unwrap();
+        let value = "x".repeat(3 << 20);
+        ds.store.load(&[Source::from_bytes(
+            format!(r#"<urn:s> <urn:wide> "{value}" ."#).into_bytes(),
+            oxrdfio::RdfFormat::NTriples, None)]).unwrap();
+        let response = s.app.clone().oneshot(Request::get(
+            "/ds/sparql?query=SELECT%20%3Fo%20WHERE%20%7B%3Fs%20%3Curn%3Awide%3E%20%3Fo%7D&format=tsv&execution=streaming"
+        ).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.next()).await.unwrap().unwrap().unwrap();
+        assert!(first.len() <= super::stream::FIRST_BYTES_AFTER + 1);
+        let queued = || sparkles_runtime::server_memory::report(&s.state)["http"]["responseBytes"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while queued() < (super::stream::CHANNEL_CAP * super::stream::CHUNK) as u64 {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let (status, _, _) = get(&s.app, "/ds/sparql?query=ASK%20%7B%7D&execution=streaming").await;
+            assert_eq!(status, StatusCode::OK);
+        }).await.expect("a fast query can start while a response is full");
+        drop(body);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while queued() != 0 || pool(&s).granted() != 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn a_disconnected_upload_releases_its_queue_while_a_fast_response_is_held() {
+    use axum::body::Bytes;
+    let s = server(64, Duration::from_secs(2));
+    let usage = |key: &str| {
+        sparkles_runtime::server_memory::report(&s.state)["http"][key]
+            .as_u64()
+            .unwrap()
+    };
+    let prefix = Bytes::from_static(b"ASK WHERE { ");
+    let body = Body::from_stream(futures_util::StreamExt::chain(
+        futures_util::stream::iter([Ok::<_, std::io::Error>(prefix.clone())]),
+        futures_util::stream::pending(),
+    ));
+    let upload = tokio::spawn(
+        s.app.clone().oneshot(
+            Request::post("/ds/sparql")
+                .header(header::CONTENT_TYPE, "application/sparql-query")
+                .body(body)
+                .unwrap(),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while usage("queuedBodyBytes") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(usage("queuedBodyBytes"), prefix.len() as u64);
+    assert_eq!(usage("decodedBodyBytes"), 0);
+    assert_eq!(pool(&s).granted(), 0);
+    let fast = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get(Q)
+                .header(header::ACCEPT, "application/sparql-results+json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fast.status(), StatusCode::OK);
+    assert!(usage("responseBytes") > 0);
+    upload.abort();
+    assert!(upload.await.unwrap_err().is_cancelled());
+    assert_eq!(usage("queuedBodyBytes"), 0);
+    assert!(usage("responseBytes") > 0);
+    drop(fast);
+    assert_eq!(usage("responseBytes"), 0);
+}
