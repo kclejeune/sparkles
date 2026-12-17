@@ -220,8 +220,43 @@ impl Cancellation {
     }
 }
 
+fn checked_unit(v: &Value, key: &str, max: u64) -> sparkles::Result<Option<u64>> {
+    v.get(key)
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| {
+                    EngineError::invalid(format!("{key} must be a positive integer up to {max}"))
+                })
+        })
+        .transpose()
+}
+
+fn operation_deadline(v: &Value) -> sparkles::Result<Option<Instant>> {
+    if v["timeout"].as_u64() == Some(0) {
+        return Err(EngineError::Timeout);
+    }
+    checked_unit(v, "timeout", i32::MAX as u64)?
+        .map(|ms| {
+            Instant::now()
+                .checked_add(Duration::from_millis(ms))
+                .ok_or_else(|| EngineError::invalid("timeout is too large"))
+        })
+        .transpose()
+}
+
 fn write_options(v: &Value, flag: Arc<AtomicBool>) -> sparkles::Result<WriteOptions> {
+    write_options_until(v, flag, operation_deadline(v)?)
+}
+
+fn write_options_until(
+    v: &Value,
+    flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> sparkles::Result<WriteOptions> {
     let mut o = WriteOptions {
+        deadline,
         cancel: Some(flag),
         no_wait: v["noWait"].as_bool().unwrap_or(false),
         message: v["message"].as_str().map(Arc::from),
@@ -233,9 +268,6 @@ fn write_options(v: &Value, flag: Arc<AtomicBool>) -> sparkles::Result<WriteOpti
             max_changes: v["dryRun"]["maxChanges"].as_u64().unwrap_or(10000),
             ..Default::default()
         });
-    }
-    if let Some(ms) = v["timeout"].as_u64() {
-        o.deadline = Instant::now().checked_add(Duration::from_millis(ms));
     }
     if let Some(head) = v["ifHead"].as_str() {
         let head: u64 = head
@@ -253,20 +285,29 @@ fn write_options(v: &Value, flag: Arc<AtomicBool>) -> sparkles::Result<WriteOpti
     }
     Ok(o)
 }
-fn query_options(v: &Value, flag: Arc<AtomicBool>) -> sparkles::Result<QueryOptions> {
+fn query_options(
+    v: &Value,
+    flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> sparkles::Result<QueryOptions> {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return Err(EngineError::Timeout);
+    }
     let mut o = QueryOptions {
+        deadline,
         cancel: Some(flag.clone()),
-        write: write_options(v, flag)?,
+        write: write_options_until(v, flag, deadline)?,
         union_default_graph: v["unionDefaultGraph"].as_bool(),
         no_cache: v["noCache"].as_bool().unwrap_or(false),
         base_iri: v["baseIri"].as_str().map(str::to_string),
         ..Default::default()
     };
+    const MAX_SAFE: u64 = (1 << 53) - 1;
     sparkles::Budgets {
-        timeout: v["timeout"].as_u64().map(Duration::from_millis),
-        max_rows: v["maxRows"].as_u64().map(|n| n as usize),
-        max_memory_bytes: v["maxMemoryBytes"].as_u64(),
-        max_rows_produced: v["maxRowsProduced"].as_u64(),
+        timeout: None,
+        max_rows: checked_unit(v, "maxRows", MAX_SAFE.min(usize::MAX as u64))?.map(|n| n as usize),
+        max_memory_bytes: checked_unit(v, "maxMemoryBytes", MAX_SAFE)?,
+        max_rows_produced: checked_unit(v, "maxRowsProduced", MAX_SAFE)?,
         max_spill_bytes: None,
     }
     .apply(&mut o);
@@ -319,8 +360,9 @@ fn read_options(
     v: &Value,
     flag: Arc<AtomicBool>,
     write_view: bool,
+    deadline: Option<Instant>,
 ) -> sparkles::Result<QueryOptions> {
-    resolved_read_options(ds, v, flag, write_view).map(|(opts, _)| opts)
+    resolved_read_options(ds, v, flag, write_view, deadline).map(|(opts, _)| opts)
 }
 
 fn resolved_read_options(
@@ -328,8 +370,9 @@ fn resolved_read_options(
     v: &Value,
     flag: Arc<AtomicBool>,
     write_view: bool,
+    deadline: Option<Instant>,
 ) -> sparkles::Result<(QueryOptions, Option<inference::Effective>)> {
-    let mut opts = query_options(v, flag)?;
+    let mut opts = query_options(v, flag, deadline)?;
     let include = v
         .get("includeInferred")
         .filter(|value| !value.is_null())
@@ -369,7 +412,7 @@ fn query_snapshot(
     };
     let history = sparkles::history::HistoryOptions {
         cancel: opts.cancel.clone(),
-        deadline: opts.timeout.and_then(|t| Instant::now().checked_add(t)),
+        deadline: opts.deadline,
     };
     Ok(ds.store().snapshot_at(&at.parse()?, &history)?.0)
 }
@@ -379,8 +422,9 @@ fn eager_query(
     text: &str,
     v: &Value,
     flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 ) -> sparkles::Result<QueryResult> {
-    let opts = read_options(ds, v, flag, false)?;
+    let opts = read_options(ds, v, flag, false, deadline)?;
     sparkles::sparql::query(query_snapshot(ds, v, &opts)?, text, &opts)
 }
 /// How a query with options `v` runs, by the one execution policy. The default is
@@ -406,13 +450,14 @@ fn execution(v: &Value, in_transaction: bool) -> napi::Result<sparkles::sparql::
 }
 /// Open a query that the policy runs as a cursor or automatically (`mode`).
 fn open_query_cursor(
+    deadline: Option<Instant>,
     ds: &Dataset,
     text: &str,
     v: &Value,
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<sparkles::sparql::QueryExecution> {
-    let opts = read_options(ds, v, flag, false)?;
+    let opts = read_options(ds, v, flag, false, deadline)?;
     open_cursor_with(ds, text, v, &opts, mode)
 }
 
@@ -532,8 +577,12 @@ pub fn set_max_concurrent_queries(limit: u32) -> napi::Result<()> {
     l.limit = limit;
     Ok(())
 }
-async fn query_permit(v: &Value, flag: &AtomicBool) -> napi::Result<ReaderPermit> {
-    let p = permit(READERS.clone(), v, flag).await?;
+async fn query_permit(
+    v: &Value,
+    flag: &AtomicBool,
+    deadline: Option<Instant>,
+) -> napi::Result<ReaderPermit> {
+    let p = permit_until(READERS.clone(), v, flag, deadline).await?;
     Ok(ReaderPermit(Some(p)))
 }
 async fn permit(
@@ -541,25 +590,40 @@ async fn permit(
     v: &Value,
     flag: &AtomicBool,
 ) -> napi::Result<OwnedSemaphorePermit> {
-    let started = Instant::now();
+    permit_until(s, v, flag, operation_deadline(v).map_err(err)?).await
+}
+
+async fn permit_until(
+    s: Arc<Semaphore>,
+    v: &Value,
+    flag: &AtomicBool,
+    deadline: Option<Instant>,
+) -> napi::Result<OwnedSemaphorePermit> {
     let acquire = s.clone().acquire_owned();
     tokio::pin!(acquire);
     loop {
         if flag.load(Ordering::Relaxed) {
             return Err(err(EngineError::Cancelled));
         }
+        if deadline.is_some_and(|d| d <= Instant::now()) {
+            return Err(err(EngineError::Timeout));
+        }
         if v["noWait"].as_bool() == Some(true) {
             return s
                 .try_acquire_owned()
                 .map_err(|_| err(EngineError::WriterBusy));
         }
-        if v["timeout"]
-            .as_u64()
-            .is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms))
-        {
+        let poll = Duration::from_millis(10);
+        let wait = deadline.map_or(poll, |d| {
+            poll.min(d.saturating_duration_since(Instant::now()))
+        });
+        if wait.is_zero() {
             return Err(err(EngineError::Timeout));
         }
-        if let Ok(p) = tokio::time::timeout(Duration::from_millis(10), &mut acquire).await {
+        if let Ok(p) = tokio::time::timeout(wait, &mut acquire).await {
+            if deadline.is_some_and(|d| d <= Instant::now()) {
+                return Err(err(EngineError::Timeout));
+            }
             return p.map_err(|e| invalid(e.to_string()));
         }
     }
@@ -675,41 +739,43 @@ impl NativeDataset {
         let shared = self.get(false)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
+        let deadline = operation_deadline(&v).map_err(err)?;
         let mode = execution(&v, false)?;
         match mode {
             sparkles::sparql::ExecutionMode::Eager => {}
             sparkles::sparql::ExecutionMode::Auto => {
                 // Automatic execution opens a cursor for every query. An eager answer,
                 // which it no longer returns, would carry its first batch from this call.
-                let permit = query_permit(&v, &flag).await?;
+                let permit = query_permit(&v, &flag, deadline).await?;
                 let first = first_batch_option(&v);
                 let cancellation = flag.clone();
-                let result =
-                    blocking(
-                        move || match open_query_cursor(&shared.ds, &text, &v, flag, mode)? {
-                            sparkles::sparql::QueryExecution::Eager(result) => {
-                                NativeResult::query(result.into_result()).with_first(first)
-                            }
-                            cursor => NativeResult::streaming(cursor, cancellation),
-                        },
-                    )
-                    .await?;
+                let result = blocking(move || {
+                    match open_query_cursor(deadline, &shared.ds, &text, &v, flag, mode)? {
+                        sparkles::sparql::QueryExecution::Eager(result) => {
+                            NativeResult::query(result.into_result()).with_first(first)
+                        }
+                        cursor => NativeResult::streaming(cursor, cancellation),
+                    }
+                })
+                .await?;
                 drop(permit);
                 return Ok(result);
             }
             sparkles::sparql::ExecutionMode::Streaming => {
-                let permit = query_permit(&v, &flag).await?;
+                let permit = query_permit(&v, &flag, deadline).await?;
                 let cancellation = flag.clone();
-                let cursor =
-                    blocking(move || open_query_cursor(&shared.ds, &text, &v, flag, mode)).await?;
+                let cursor = blocking(move || {
+                    open_query_cursor(deadline, &shared.ds, &text, &v, flag, mode)
+                })
+                .await?;
                 drop(permit);
                 return NativeResult::streaming(cursor, cancellation).map_err(err);
             }
         }
-        let _permit = query_permit(&v, &flag).await?;
+        let _permit = query_permit(&v, &flag, deadline).await?;
         let first = first_batch_option(&v);
         let result = blocking(move || {
-            eager_query(&shared.ds, &text, &v, flag)
+            eager_query(&shared.ds, &text, &v, flag, deadline)
                 .and_then(|result| NativeResult::query(result).with_first(first))
         })
         .await?;
@@ -729,12 +795,12 @@ impl NativeDataset {
         let handles = self.handles.clone();
         let memory = shared.ds.store().root().is_none();
         let dataset = Arc::downgrade(&shared);
+        let write = write_options(&v, flag.clone()).map_err(err)?;
         env.spawn_future(async move {
-            let permit = permit(shared.writers.clone(), &v, &flag).await?;
-            let worker =
-                blocking(move || TxnWorker::begin_with(&shared.ds, None, write_options(&v, flag)?))
-                    .await?
-                    .ok_or_else(|| invalid("transaction precondition failed"))?;
+            let permit = permit_until(shared.writers.clone(), &v, &flag, write.deadline).await?;
+            let worker = blocking(move || TxnWorker::begin_with(&shared.ds, None, write))
+                .await?
+                .ok_or_else(|| invalid("transaction precondition failed"))?;
             let inner = Arc::new(Mutex::new(Some(worker)));
             let weak = Arc::downgrade(&inner);
             let cleanup_marker = Arc::new(());
@@ -773,9 +839,10 @@ impl NativeDataset {
         let shared = self.get(true)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+        let deadline = operation_deadline(&v).map_err(err)?;
+        let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
         blocking(move || {
-            let opts = query_options(&v, flag)?;
+            let opts = query_options(&v, flag, deadline)?;
             let result = shared.ds.update_with(&text, &opts);
             if opts.write.dry_run.is_some() {
                 let p = sparkles::preview::catch(result)?;
@@ -1260,21 +1327,6 @@ fn pull(
     let Some(c) = lock.as_mut() else {
         return Ok(None);
     };
-    // The time since the last batch went to JavaScript was spent by the caller, so the
-    // query's timeout does not count it.
-    if let Some(returned) = c.returned.take() {
-        let paused = match &c.rows {
-            Rows::Streaming(state) => Some(state.cursor.deadline_pause()),
-            Rows::Graph(state) => Some(state.cursor.deadline_pause()),
-            _ => None,
-        };
-        if let Some(paused) = paused {
-            let ns = returned.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            let _ = paused.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_add(ns))
-            });
-        }
-    }
     let max_rows = max_rows.clamp(1, 65536) as usize;
     let mut table = TermTable::new(max_rows);
     let mut cells: Vec<u32> = Vec::new();
@@ -1585,6 +1637,36 @@ struct Cursor {
     /// when the last batch was handed to JavaScript, until the next pull
     returned: Option<Instant>,
 }
+/// Only the consumer's time is paused. Admission and worker scheduling count
+/// against the same deadline as execution, including on the first pull.
+fn resume_deadline(
+    deadline: Option<Instant>,
+    pause: &std::sync::atomic::AtomicU64,
+    returned: Option<Instant>,
+) -> Option<Instant> {
+    if let Some(returned) = returned {
+        let ns = returned.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let _ = pause.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(ns))
+        });
+    }
+    deadline.map(|d| {
+        d.checked_add(Duration::from_nanos(pause.load(Ordering::Relaxed)))
+            .unwrap_or(d)
+    })
+}
+
+impl Cursor {
+    fn resume(&mut self) -> Option<Instant> {
+        let (deadline, pause) = match &self.rows {
+            Rows::Streaming(state) => (state.cursor.deadline(), state.cursor.deadline_pause()),
+            Rows::Graph(state) => (state.cursor.deadline(), state.cursor.deadline_pause()),
+            _ => return None,
+        };
+        resume_deadline(deadline, &pause, self.returned.take())
+    }
+}
+
 /// A query result that JavaScript pulls in batches. A streaming cursor keeps its snapshot
 /// until it is drained, closed or collected, but it holds a reader permit only while a
 /// batch is being computed.
@@ -1810,7 +1892,20 @@ impl NativeResult {
         // A streaming cursor computes its batch under a reader permit, which it gives back
         // when the batch is done. Waiting for the permit stops when the cursor is closed.
         let _permit = match &cancel {
-            Some(flag) => Some(query_permit(&Value::Null, flag).await?),
+            Some(flag) => {
+                let available = cursor
+                    .try_lock()
+                    .map(|mut c| c.as_mut().and_then(Cursor::resume));
+                let deadline = match available {
+                    Some(deadline) => deadline,
+                    None => {
+                        let cursor = cursor.clone();
+                        blocking(move || Ok(cursor.lock().as_mut().and_then(Cursor::resume)))
+                            .await?
+                    }
+                };
+                Some(query_permit(&Value::Null, flag, deadline).await?)
+            }
             None => None,
         };
         blocking(move || {
@@ -2023,6 +2118,7 @@ impl NativeTransaction {
     ) -> napi::Result<NativeResult> {
         let worker = self.inner.clone();
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         execution(&v, true)?;
         let dataset = self
             .dataset
@@ -2035,7 +2131,9 @@ impl NativeTransaction {
             worker
                 .as_ref()
                 .ok_or_else(|| EngineError::invalid("transaction ended"))?
-                .run(move |tx| tx.query_with(&text, &read_options(&dataset.ds, &v, flag, true)?))
+                .run(move |tx| {
+                    tx.query_with(&text, &read_options(&dataset.ds, &v, flag, true, deadline)?)
+                })
                 .and_then(|result| NativeResult::query(result).with_first(first))
         })
         .await
@@ -2053,13 +2151,14 @@ impl NativeTransaction {
         let worker = self.inner.clone();
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
+        let deadline = operation_deadline(&v).map_err(err)?;
         let result = blocking(move || {
             let worker = worker.lock();
             worker
                 .as_ref()
                 .ok_or_else(|| EngineError::invalid("transaction ended"))?
                 .run(move |tx| {
-                    let r = tx.update_with(&text, &query_options(&v, flag)?)?;
+                    let r = tx.update_with(&text, &query_options(&v, flag, deadline)?)?;
                     Ok(json!({
                         "inserted": r.inserted.to_string(),
                         "deleted": r.deleted.to_string(),
@@ -2246,6 +2345,7 @@ mod history_error_tests {
         .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let exec = open_query_cursor(
+            None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
             &json!({}),
@@ -2310,6 +2410,7 @@ mod history_error_tests {
         .unwrap();
         let cancel3 = Arc::new(AtomicBool::new(false));
         let exec3 = open_query_cursor(
+            None,
             &ds3,
             "SELECT ?b WHERE { ?s <http://e/a> ?v OPTIONAL { ?s <http://e/b> ?b } } ORDER BY ?v",
             &json!({}),
@@ -2378,6 +2479,7 @@ mod history_error_tests {
         )
         .unwrap();
         let exec = open_query_cursor(
+            None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
             &json!({}),
@@ -2436,7 +2538,7 @@ mod inference_tests {
             .unwrap(),
         ))
         .unwrap();
-        let resolve = |v: Value| resolved_read_options(&ds, &v, Arc::default(), false);
+        let resolve = |v: Value| resolved_read_options(&ds, &v, Arc::default(), false, None);
         let (opts, effective) =
             resolve(json!({"at":"commit:0","inference":{"profile":"owl-ql"}})).unwrap();
         let effective = json!(effective);
@@ -2457,5 +2559,64 @@ mod inference_tests {
         ] {
             assert!(resolve(v).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_and_expired_requests_cannot_take_permits() {
+        let s = Arc::new(Semaphore::new(0));
+        let flag = AtomicBool::new(false);
+        let v = json!({"timeout": 5});
+        let deadline = operation_deadline(&v).unwrap();
+        let failure = permit_until(s.clone(), &v, &flag, deadline)
+            .await
+            .unwrap_err();
+        assert!(failure.reason.contains("QueryTimeoutError"));
+        s.add_permits(1);
+        assert!(permit_until(s.clone(), &v, &flag, deadline).await.is_err());
+        assert_eq!(s.available_permits(), 1);
+        assert!(matches!(
+            query_options(&v, Arc::default(), deadline),
+            Err(EngineError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn resuming_a_cursor_pauses_only_the_consumers_time() {
+        use std::sync::atomic::AtomicU64;
+        let pause = AtomicU64::new(0);
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(5);
+        let resumed =
+            resume_deadline(Some(expired), &pause, Some(now - Duration::from_secs(2))).unwrap();
+        assert!(resumed >= expired + Duration::from_secs(2));
+        assert!(resumed < Instant::now());
+        assert_eq!(resume_deadline(Some(expired), &pause, None), Some(resumed));
+    }
+
+    #[test]
+    fn query_limits_are_checked_before_conversion() {
+        for n in [
+            json!(0),
+            json!(-1),
+            json!(0.25),
+            json!(null),
+            json!(1_u64 << 53),
+        ] {
+            assert!(query_options(&json!({"maxRows": n}), Arc::default(), None).is_err());
+            assert!(operation_deadline(&json!({"timeout": n})).is_err());
+        }
+        let v = json!({"timeout": 1000, "maxMemoryBytes": 1024});
+        let deadline = operation_deadline(&v).unwrap();
+        let opts = query_options(&v, Arc::default(), deadline).unwrap();
+        assert_eq!(opts.deadline, deadline);
+        assert_eq!(opts.write.deadline, deadline);
+        assert_eq!(opts.timeout, None);
+        assert_eq!(opts.max_rows, None);
+        assert_eq!(opts.max_memory_bytes, Some(1024));
     }
 }

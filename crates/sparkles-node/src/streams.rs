@@ -420,6 +420,7 @@ impl Drop for NativeUpload {
 /// The reader permit of a result stream, given back while the stream waits for
 /// JavaScript to read, so that an unread stream does not block other queries.
 struct ReaderSlot {
+    deadline: Option<Instant>,
     permit: Option<ReaderPermit>,
     flag: Arc<AtomicBool>,
 }
@@ -431,6 +432,9 @@ impl ReaderSlot {
                     std::io::ErrorKind::Interrupted,
                     "cancelled",
                 ));
+            }
+            if self.deadline.is_some_and(|d| d <= Instant::now()) {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
             if let Some(p) = try_reader() {
                 self.permit = Some(p);
@@ -475,25 +479,20 @@ impl Sink {
         if let Some(reader) = &mut self.reader {
             reader.permit.take();
         }
-        // the wait for JavaScript to read, and for a permit again, is not the query's own
-        // time, so the query's timeout does not count it
         let waited = Instant::now();
-        let sent = self.sender.blocking_send(bytes).map_err(|_| closed());
-        let reacquired = match (&sent, &mut self.reader) {
-            (Ok(()), Some(reader)) => reader.reacquire(),
-            _ => Ok(()),
-        };
-        self.pause_since(waited);
-        sent?;
-        reacquired
-    }
-    fn pause_since(&self, waited: Instant) {
+        self.sender.blocking_send(bytes).map_err(|_| closed())?;
+        let elapsed = waited.elapsed();
         if let Some(pause) = &self.pause {
-            let ns = waited.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            let ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
             let _ = pause.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_add(ns))
             });
         }
+        if let Some(reader) = &mut self.reader {
+            reader.deadline = reader.deadline.map(|d| d.checked_add(elapsed).unwrap_or(d));
+            reader.reacquire()?;
+        }
+        Ok(())
     }
 }
 impl Write for Sink {
@@ -517,7 +516,10 @@ impl Write for Sink {
 // holds its snapshot, but takes no reader permit until its first pull.
 struct PendingQuery {
     options: Value,
-    write: Box<dyn FnOnce(ReaderPermit) + Send>,
+    opened: Instant,
+    deadline: Option<Instant>,
+    pause: Arc<std::sync::atomic::AtomicU64>,
+    write: Box<dyn FnOnce(ReaderPermit, Option<Instant>) + Send>,
 }
 #[napi]
 pub struct NativeByteStream {
@@ -540,8 +542,9 @@ impl NativeByteStream {
         let pending = self.pending.lock().take();
         env.spawn_future(async move {
             if let Some(query) = pending {
-                let permit = query_permit(&query.options, &flag).await?;
-                napi::bindgen_prelude::spawn_blocking(move || (query.write)(permit));
+                let deadline = resume_deadline(query.deadline, &query.pause, Some(query.opened));
+                let permit = query_permit(&query.options, &flag, deadline).await?;
+                napi::bindgen_prelude::spawn_blocking(move || (query.write)(permit, deadline));
             }
             let mut receiver = receiver.lock().await;
             loop {
@@ -590,12 +593,13 @@ impl NativeDataset {
     ) -> napi::Result<PromiseRaw<'env, NativeUpload>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let resources = cancel.resources.clone();
         let (progress, guard, progress_slot) =
             crate::progress::bridge_with_slot(on_progress.as_ref())?;
         env.spawn_future(async move {
-            let permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
             let (sender, receiver) = mpsc::channel(8);
             let (answer, reply) = oneshot::channel();
             // closed when the worker stops, which `NativeUpload::stopped` waits for
@@ -605,7 +609,7 @@ impl NativeDataset {
                 .name("sparkles-node-load".into())
                 .spawn(move || {
                     let result = (|| {
-                        let opts = write_options(&v, workerflag.clone())?;
+                        let opts = write_options_until(&v, workerflag.clone(), deadline)?;
                         progress.report(0.0, "starting load");
                         let reader = Chunks {
                             rx: receiver,
@@ -675,15 +679,16 @@ impl NativeDataset {
     ) -> napi::Result<PromiseRaw<'env, String>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let bytes = match input {
             Either::A(text) => text.into_bytes(),
             Either::B(bytes) => bytes.0,
         };
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
             blocking(move || {
-                let opts = write_options(&v, flag)?;
+                let opts = write_options_until(&v, flag, deadline)?;
                 opts.check()?;
                 progress.report(0.0, "starting load");
                 let store = shared.ds.store();
@@ -749,11 +754,12 @@ impl NativeDataset {
     ) -> napi::Result<PromiseRaw<'env, String>> {
         let shared = self.get(true)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
             blocking(move || {
-                let opts = write_options(&v, flag)?;
+                let opts = write_options_until(&v, flag, deadline)?;
                 opts.check()?;
                 progress.report(0.0, "preparing load");
                 let graph = v["toGraph"]
@@ -861,15 +867,18 @@ impl NativeDataset {
         let v = parse(&options)?;
         let mode = execution(&v, false)?;
         let flag = cancel.flag.clone();
-        let stream_permit = query_permit(&v, &flag).await?;
+        let deadline = operation_deadline(&v).map_err(err)?;
+        let stream_permit = query_permit(&v, &flag, deadline).await?;
         let mut result = blocking({
             let shared = shared.clone();
             let flag = flag.clone();
             let v = v.clone();
             move || match mode {
-                sparkles::sparql::ExecutionMode::Eager => eager_query(&shared.ds, &text, &v, flag)
-                    .map(|r| StreamResult::Eager(Box::new(r))),
-                mode => open_query_cursor(&shared.ds, &text, &v, flag, mode)
+                sparkles::sparql::ExecutionMode::Eager => {
+                    eager_query(&shared.ds, &text, &v, flag, deadline)
+                        .map(|r| StreamResult::Eager(Box::new(r)))
+                }
+                mode => open_query_cursor(deadline, &shared.ds, &text, &v, flag, mode)
                     .map(StreamResult::Streaming),
             }
         })
@@ -879,8 +888,15 @@ impl NativeDataset {
         let (sender, receiver) = mpsc::channel(2);
         let workerflag = flag.clone();
         let opened = Instant::now();
-        let write = Box::new(move |permit| {
+        let (deadline, pause) = match &result {
+            StreamResult::Streaming(execution) => {
+                (execution.deadline(), execution.deadline_pause())
+            }
+            StreamResult::Eager(_) => (deadline, Default::default()),
+        };
+        let write = Box::new(move |permit, deadline| {
             let slot = ReaderSlot {
+                deadline,
                 permit: Some(permit),
                 flag: workerflag.clone(),
             };
@@ -889,7 +905,6 @@ impl NativeDataset {
                 let mut sink = Sink::new(sender, Some(slot));
                 if let StreamResult::Streaming(execution) = &result {
                     sink.pause = Some(execution.deadline_pause());
-                    sink.pause_since(opened);
                 }
                 let prefixes = if matches!(fmt, results::Format::Rdf(_)) {
                     shared.ds.prefixes().into_iter().collect::<Vec<_>>()
@@ -906,10 +921,22 @@ impl NativeDataset {
                 sink.flush()?;
                 Ok(())
             })();
+            let result = match result {
+                Err(EngineError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    Err(EngineError::Timeout)
+                }
+                other => other,
+            };
             let _ = completion.blocking_send(result.map(|()| None));
         });
         Ok(NativeByteStream {
-            pending: Mutex::new(Some(PendingQuery { options: v, write })),
+            pending: Mutex::new(Some(PendingQuery {
+                options: v,
+                opened,
+                deadline,
+                pause,
+                write,
+            })),
             content_type: fmt.media_type(),
             receiver: Arc::new(tokio::sync::Mutex::new(receiver)),
             flag,

@@ -133,16 +133,17 @@ impl NativeDataset {
         let repo = repo.get()?;
         let a = parse(&args)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = if write {
-                Some(permit(shared.writers.clone(), &v, &flag).await?)
+                Some(permit_until(shared.writers.clone(), &v, &flag, deadline).await?)
             } else {
                 None
             };
             off_runtime(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };

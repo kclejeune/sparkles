@@ -93,6 +93,8 @@ impl std::error::Error for CancelledMarker {}
 pub(crate) struct BodyStream {
     inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     cancel: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
+    idle: Option<Duration>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
     done: bool,
 }
 
@@ -122,9 +124,26 @@ impl Stream for BodyStream {
                 };
                 Poll::Ready(Some(Err(io::Error::new(kind, e))))
             }
-            Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(b))),
+            Poll::Ready(Some(Ok(b))) => {
+                self.timer = None;
+                Poll::Ready(Some(Ok(b)))
+            }
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if let Some(idle) = self.idle {
+                    let timer = self
+                        .timer
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+                    if timer.as_mut().poll(cx).is_ready() {
+                        self.done = true;
+                        return Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            Error::TransferIdle(idle),
+                        ))));
+                    }
+                }
+                Poll::Pending
+            }
         }
     }
 }
@@ -146,6 +165,8 @@ impl Body {
         let stream = BodyStream {
             inner: Box::pin(resp.response.bytes_stream()),
             cancel: resp.cancel.map(|c| Box::pin(c.cancelled_owned())),
+            idle: resp.idle,
+            timer: None,
             done: false,
         };
         Body {
@@ -162,6 +183,9 @@ impl Body {
 fn io_or_parse(e: io::Error, format: &str, url: &str, deadline: Option<Duration>) -> Error {
     if e.get_ref().is_some_and(|i| i.is::<CancelledMarker>()) {
         return Error::Cancelled;
+    }
+    if let Some(Error::TransferIdle(d)) = e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+        return Error::TransferIdle(*d);
     }
     if e.kind() == io::ErrorKind::TimedOut {
         return Error::Deadline(deadline.unwrap_or_default());

@@ -19,7 +19,6 @@ use sparkles::sparql::{QueryKind, QueryOptions, QueryResult};
 use sparkles::store::Snapshot;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 type ParsedExecutor =
     Arc<dyn Fn(Arc<Snapshot>, &QueryOptions) -> sparkles::Result<QueryResult> + Send + Sync>;
@@ -137,7 +136,7 @@ impl PyPreparedQuery {
                 Some(at) => {
                     let ho = HistoryOptions {
                         cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.map(|t| Instant::now() + t),
+                        deadline: opts.deadline,
                     };
                     ds.store().snapshot_at(at, &ho)?.0
                 }
@@ -405,7 +404,7 @@ impl PyPreparedQuery {
                 Some(at) => {
                     let history = HistoryOptions {
                         cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.map(|t| Instant::now() + t),
+                        deadline: opts.deadline,
                     };
                     ds.store().snapshot_at(&at, &history)?.0
                 }
@@ -479,7 +478,7 @@ impl PyPreparedQuery {
                 Some(at) => {
                     let history = HistoryOptions {
                         cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.map(|t| Instant::now() + t),
+                        deadline: opts.deadline,
                     };
                     ds.store().snapshot_at(&at, &history)?.0
                 }

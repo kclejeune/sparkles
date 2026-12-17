@@ -7,7 +7,6 @@ use pyo3::types::PyList;
 use sparkles::history::At;
 use sparkles::overview::{FacetsRequest, GroupsRequest};
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 handle!(PyGraphOverview, "GraphOverview");
 
@@ -70,11 +69,6 @@ impl PyGraphOverview {
             ..Default::default()
         };
         let (mut opts, at) = query_options(&args)?;
-        // one deadline for all of the overview's queries, not a timeout for each
-        opts.deadline = opts
-            .timeout
-            .take()
-            .and_then(|t| Instant::now().checked_add(t));
         apply_defaults(py, &ds, &mut opts, &args)?;
         req.at = at.filter(|a| *a != At::Head);
         let token = args
@@ -159,11 +153,6 @@ impl PyGraphOverview {
             ..Default::default()
         };
         let (mut opts, at) = query_options(&args)?;
-        // one deadline for all of the facets' queries, not a timeout for each
-        opts.deadline = opts
-            .timeout
-            .take()
-            .and_then(|t| Instant::now().checked_add(t));
         apply_defaults(py, &ds, &mut opts, &args)?;
         req.at = at.filter(|a| *a != At::Head);
         let token = args

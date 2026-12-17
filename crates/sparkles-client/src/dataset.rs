@@ -270,7 +270,7 @@ impl Dataset {
         }
         r.param("receipt", "true");
         if let Some(t) = opts.write.server_timeout {
-            r.param("timeout", t.as_secs_f64().to_string());
+            r.param("timeout", crate::endpoint::secs(t)?);
         }
         if opts.write.dry_run {
             r.param("dryRun", "true");
@@ -310,11 +310,15 @@ impl Dataset {
         if let Some(at) = &opts.at {
             r.param("at", at.to_string());
         }
-        for (key, value) in opts.inference_params()? {
+        for (key, value) in opts
+            .inference_params()?
+            .into_iter()
+            .chain(opts.limit_params()?)
+        {
             r.param(key, value);
         }
         if let Some(t) = opts.server_timeout {
-            r.param("timeout", t.as_secs_f64().to_string());
+            r.param("timeout", crate::endpoint::secs(t)?);
         }
         if let Some(v) = version {
             r.param("version", v.to_string());

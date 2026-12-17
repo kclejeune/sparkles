@@ -25,7 +25,7 @@ use sparkles::store::{Store, StoreOptions};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The longest batch that `Dataset.contains_all` answers on a dataset in memory without
 /// giving up the GIL. Its lookups take a few tens of microseconds in all.
@@ -117,7 +117,17 @@ pub fn describe_options(
 /// The engine's options for a query's arguments, and the state it reads (`None`: the
 /// last commit). The options always carry a cancellation flag.
 pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>)> {
+    let deadline = interrupt::parse_deadline(args.timeout)?;
+    if args.max_rows == Some(0)
+        || args.max_rows_produced == Some(0)
+        || args.max_memory_bytes == Some(0)
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "query resource limits must be positive",
+        ));
+    }
     let mut opts = QueryOptions {
+        deadline,
         base_iri: args.base_iri.clone(),
         prefixes: args
             .prefixes
@@ -130,7 +140,7 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
         ..Default::default()
     };
     sparkles::Budgets {
-        timeout: args.timeout.map(Duration::from_secs_f64),
+        timeout: None,
         max_rows: args.max_rows,
         max_memory_bytes: args.max_memory_bytes,
         max_rows_produced: args.max_rows_produced,
@@ -415,7 +425,7 @@ fn query_at(
         Some(at) => {
             let ho = HistoryOptions {
                 cancel: opts.cancel.clone(),
-                deadline: opts.timeout.map(|t| Instant::now() + t),
+                deadline: opts.deadline,
             };
             let (snap, _) = ds.store().snapshot_at(at, &ho)?;
             sparkles::sparql::query(snap, query, opts)
@@ -872,7 +882,7 @@ impl PyDataset {
                 Some(at) => {
                     let history = HistoryOptions {
                         cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.map(|t| Instant::now() + t),
+                        deadline: opts.deadline,
                     };
                     ds.store().snapshot_at(&at, &history)?.0
                 }
@@ -946,7 +956,7 @@ impl PyDataset {
                 Some(at) => {
                     let history = HistoryOptions {
                         cancel: opts.cancel.clone(),
-                        deadline: opts.timeout.map(|t| Instant::now() + t),
+                        deadline: opts.deadline,
                     };
                     ds.store().snapshot_at(&at, &history)?.0
                 }

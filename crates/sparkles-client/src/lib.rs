@@ -72,7 +72,8 @@ pub use client::{CallOptions, Client, ClientBuilder, TokenSource};
 pub use dataset::{CommitsOptions, Dataset, UpdateBatch, UploadOptions};
 pub use endpoint::{
     AggregateErrors, Endpoint, Execution, Explanation, InferenceMode, InferenceOverrides,
-    InferenceProfile, QueryMethod, QueryOptions, ReadOptions, UpdateOptions, WriteOptions,
+    InferenceProfile, QueryLimits, QueryMethod, QueryOptions, ReadOptions, UpdateOptions,
+    WriteOptions,
 };
 pub use error::{Error, Result, StatusError};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};

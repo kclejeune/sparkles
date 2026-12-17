@@ -47,7 +47,7 @@ impl RetryPolicy {
             .initial_backoff
             .saturating_mul(1u32 << attempt.min(16))
             .min(self.max_backoff);
-        let nanos = bound.as_nanos() as u64;
+        let nanos = bound.as_nanos().min(u128::from(u64::MAX - 1)) as u64;
         if nanos == 0 {
             return Duration::ZERO;
         }

@@ -73,6 +73,14 @@ pub struct Explanation {
     pub plan: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Positive per-query ceilings. Omitted values leave the server's limits in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryLimits {
+    pub max_rows: Option<std::num::NonZeroU64>,
+    pub max_rows_produced: Option<std::num::NonZeroU64>,
+    pub memory_mib: Option<std::num::NonZeroU64>,
+}
+
 /// Options of a query.
 #[derive(Clone, Debug, Default)]
 pub struct QueryOptions {
@@ -81,6 +89,7 @@ pub struct QueryOptions {
     pub(crate) server_timeout: Option<Duration>,
     pub(crate) reasoning: Option<bool>,
     inference: InferenceOverrides,
+    limits: QueryLimits,
     pub(crate) aggregate_errors: Option<AggregateErrors>,
     pub(crate) default_graphs: Vec<String>,
     pub(crate) named_graphs: Vec<String>,
@@ -113,6 +122,28 @@ impl QueryOptions {
         self.reasoning = Some(on);
         self
     }
+    /// Request lower row and memory ceilings on a Sparkles server.
+    pub fn limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+    pub(crate) fn limit_params(&self) -> Result<Vec<(&'static str, String)>> {
+        let mut params = Vec::new();
+        if let Some(mib) = self.limits.memory_mib {
+            mib.get()
+                .checked_mul(1 << 20)
+                .ok_or_else(|| Error::config("memory limit overflows bytes"))?;
+            params.push(("memory-mb", mib.to_string()));
+        }
+        if let Some(n) = self.limits.max_rows {
+            params.push(("max-rows", n.to_string()));
+        }
+        if let Some(n) = self.limits.max_rows_produced {
+            params.push(("max-rows-produced", n.to_string()));
+        }
+        Ok(params)
+    }
+
     /// Set sparse inference overrides. A mode conflicts with the boolean reasoning option.
     pub fn inference(mut self, overrides: InferenceOverrides) -> Self {
         self.inference = overrides;
@@ -495,6 +526,9 @@ impl Endpoint {
     /// Explain a Sparkles query without executing it.
     pub async fn explain(&self, query: &str, opts: &QueryOptions) -> Result<Explanation> {
         self.sparkles_only("explain")?;
+        if opts.limits != QueryLimits::default() {
+            return Err(Error::config("Explain does not support query limits"));
+        }
         if opts.execution.is_some()
             || !opts.default_graphs.is_empty()
             || !opts.named_graphs.is_empty()
@@ -514,7 +548,7 @@ impl Endpoint {
             r.param("aggregate-errors", m.as_str());
         }
         if let Some(t) = opts.server_timeout {
-            r.param("timeout", secs(t));
+            r.param("timeout", secs(t)?);
         }
         r.safe = true;
         r.call = opts.call.clone();
@@ -541,7 +575,11 @@ impl Endpoint {
             self.sparkles_only("at")?;
             extra.push(("at", at.to_string()));
         }
-        for pair in opts.inference_params()? {
+        for pair in opts
+            .inference_params()?
+            .into_iter()
+            .chain(opts.limit_params()?)
+        {
             self.sparkles_only(pair.0)?;
             extra.push(pair);
         }
@@ -554,7 +592,7 @@ impl Endpoint {
             extra.push(("aggregate-errors", m.as_str().to_string()));
         }
         if let Some(t) = opts.server_timeout {
-            extra.push(("timeout", secs(t)));
+            extra.push(("timeout", secs(t)?));
         }
         let mut get_url = self.query_url.clone();
         {
@@ -627,7 +665,7 @@ impl Endpoint {
 
     fn write_params(&self, r: &mut Req, w: &WriteCommon) -> Result<()> {
         if let Some(t) = w.server_timeout {
-            r.param("timeout", secs(t));
+            r.param("timeout", secs(t)?);
         }
         if self.sparkles().is_some() {
             r.param("receipt", "true");
@@ -842,13 +880,13 @@ impl Client {
 }
 
 /// Seconds as the server's `timeout` parameter reads them.
-fn secs(d: Duration) -> String {
-    let s = d.as_secs_f64();
-    if s.fract() == 0.0 {
-        format!("{}", s as u64)
-    } else {
-        format!("{s}")
+pub(crate) fn secs(d: Duration) -> Result<String> {
+    if d.is_zero() || std::time::Instant::now().checked_add(d).is_none() {
+        return Err(Error::config(
+            "server timeout must be positive and representable",
+        ));
     }
+    Ok(d.as_secs_f64().to_string())
 }
 
 /// The `Sparkles-Commit-Message` value: as it is when it is ASCII, else an RFC 8187
@@ -878,9 +916,10 @@ pub(crate) async fn load_receipt(resp: Resp, target: &str, preview: bool) -> Res
         )
     };
     let mut result = receipt(resp).await.map_err(|error| match error {
-        Error::Transport { .. } | Error::Cancelled | Error::Deadline(_) => {
-            unknown("incomplete reply")
-        }
+        Error::Transport { .. }
+        | Error::Cancelled
+        | Error::Deadline(_)
+        | Error::TransferIdle(_) => unknown("incomplete reply"),
         other => other,
     })?;
     let dry_run = if preview { "true" } else { "false" };
@@ -1045,6 +1084,7 @@ mod tests {
             response,
             cancel: None,
             deadline: None,
+            idle: None,
         }
     }
 
@@ -1145,6 +1185,7 @@ mod tests {
             response: axum::http::Response::new(body).into(),
             cancel: None,
             deadline: Some(Duration::from_secs(1)),
+            idle: None,
         };
         let err = load_receipt(resp, "ds", false).await.unwrap_err();
         assert!(
@@ -1202,9 +1243,25 @@ mod tests {
     }
 
     #[test]
+    fn sparse_query_limits_check_mib_conversion() {
+        use std::num::NonZeroU64;
+        let opts = |mib| {
+            QueryOptions::new().limits(QueryLimits {
+                memory_mib: NonZeroU64::new(mib),
+                ..Default::default()
+            })
+        };
+        assert_eq!(opts(4).limit_params().unwrap(), [("memory-mb", "4".into())]);
+        assert!(opts(u64::MAX >> 20).limit_params().is_ok());
+        assert!(opts((u64::MAX >> 20) + 1).limit_params().is_err());
+    }
+
+    #[test]
     fn timeouts_in_seconds() {
-        assert_eq!(secs(Duration::from_secs(30)), "30");
-        assert_eq!(secs(Duration::from_millis(1500)), "1.5");
+        assert!(secs(Duration::ZERO).is_err());
+        assert!(secs(Duration::MAX).is_err());
+        assert_eq!(secs(Duration::from_secs(30)).unwrap(), "30");
+        assert_eq!(secs(Duration::from_millis(1500)).unwrap(), "1.5");
     }
 
     #[test]

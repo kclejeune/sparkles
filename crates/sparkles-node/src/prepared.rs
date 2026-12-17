@@ -32,6 +32,7 @@ fn execute_prepared_on(
 }
 
 fn open_prepared_cursor(
+    deadline: Option<Instant>,
     ds: &Dataset,
     text: &str,
     kind: &str,
@@ -39,7 +40,7 @@ fn open_prepared_cursor(
     flag: Arc<AtomicBool>,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<sparkles::sparql::QueryExecution> {
-    let mut opts = read_options(ds, v, flag, false)?;
+    let mut opts = read_options(ds, v, flag, false, deadline)?;
     if matches!(kind, "construct" | "describe") && !opts.initial_bindings.is_empty() {
         promote_graph_bindings(&mut opts);
     }
@@ -93,6 +94,7 @@ impl NativePreparedQuery {
             .upgrade()
             .ok_or_else(|| invalid("the dataset is closed"))?;
         let mut v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         // Parse-affecting options are fixed at prepare() time so every execution mode
         // evaluates identical resolved IRIs.
         if !v["baseIri"].is_null() {
@@ -147,11 +149,11 @@ impl NativePreparedQuery {
             || (mode == sparkles::sparql::ExecutionMode::Auto && (strict || !has_bindings));
 
         if use_policy_cursor {
-            let permit = query_permit(&v, &flag).await?;
+            let permit = query_permit(&v, &flag, deadline).await?;
             let first = first_batch_option(&v);
             let cancellation = flag.clone();
             let result = blocking(move || {
-                match open_prepared_cursor(&shared.ds, &text, kind, &v, flag, mode)? {
+                match open_prepared_cursor(deadline, &shared.ds, &text, kind, &v, flag, mode)? {
                     sparkles::sparql::QueryExecution::Eager(result) => {
                         NativeResult::query(result.into_result()).with_first(first)
                     }
@@ -162,10 +164,10 @@ impl NativePreparedQuery {
             drop(permit);
             Ok(result)
         } else {
-            let _permit = query_permit(&v, &flag).await?;
+            let _permit = query_permit(&v, &flag, deadline).await?;
             let first = first_batch_option(&v);
             blocking(move || {
-                let applied = read_options(&shared.ds, &v, flag, false)?;
+                let applied = read_options(&shared.ds, &v, flag, false, deadline)?;
                 let snap = query_snapshot(&shared.ds, &v, &applied)?;
                 let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
                 NativeResult::query(result).with_first(first)

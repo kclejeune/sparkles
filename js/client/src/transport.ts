@@ -27,15 +27,21 @@ export async function controlled<T>(value: PromiseLike<T> | T, signal: AbortSign
 }
 export function operationSignal(options: OperationOptions): AbortSignal | undefined {
   if (options.timeout === undefined) return options.signal;
-  if (!Number.isSafeInteger(options.timeout) || options.timeout < 0 || options.timeout > 0xffffffff)
+  if (!Number.isSafeInteger(options.timeout) || options.timeout < 0 || options.timeout > 0x7fffffff)
     throw new InvalidInputError(
-      'timeout must be an integer in milliseconds between 0 and 4294967295',
+      'timeout must be an integer in milliseconds between 0 and 2147483647',
     );
+  checkSignal(options.signal);
+  if (options.timeout === 0) throw new QueryTimeoutError();
   const deadline = AbortSignal.timeout(options.timeout);
   return options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 }
 /** Enforce cancellation even when an injected fetch ignores its signal. */
-export async function fetchControlled(fetcher: typeof fetch, request: Request): Promise<Response> {
+export async function fetchControlled(
+  fetcher: typeof fetch,
+  request: Request,
+  idle?: number,
+): Promise<Response> {
   const signal = request.signal;
   checkSignal(signal);
   let aborted = false;
@@ -47,7 +53,7 @@ export async function fetchControlled(fetcher: typeof fetch, request: Request): 
         void response.body?.cancel().catch(() => {});
         throw abortError(signal);
       }
-      return controlledResponse(response, signal);
+      return controlledResponse(response, signal, idle);
     });
   try {
     return await Promise.race([
@@ -69,7 +75,7 @@ export async function fetchControlled(fetcher: typeof fetch, request: Request): 
   }
 }
 
-function controlledResponse(response: Response, signal: AbortSignal): Response {
+function controlledResponse(response: Response, signal: AbortSignal, idle?: number): Response {
   if (!response.body) return response;
   const source = response.body.getReader();
   let ended = false;
@@ -88,39 +94,62 @@ function controlledResponse(response: Response, signal: AbortSignal): Response {
       .catch(() => {})
       .finally(() => source.releaseLock());
   };
-  const body = new ReadableStream<Uint8Array>({
-    start(c) {
-      controller = c;
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-    },
-    async pull(c) {
-      try {
-        const row = await source.read();
-        if (ended) return;
-        if (row.done) {
-          finish();
-          source.releaseLock();
-          c.close();
-        } else c.enqueue(row.value);
-      } catch (e) {
-        if (!ended) {
-          finish();
-          source.releaseLock();
-          c.error(e);
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(c) {
+        controller = c;
+        signal.addEventListener('abort', abort, { once: true });
+        if (signal.aborted) abort();
+      },
+      async pull(c) {
+        const timer =
+          idle === undefined
+            ? undefined
+            : setTimeout(() => {
+                if (ended) return;
+                finish();
+                c.error(
+                  new QueryTimeoutError('Response transfer stalled', {
+                    phase: 'transfer',
+                    idle,
+                    requestId: response.headers.get('x-request-id'),
+                  }),
+                );
+                void source
+                  .cancel()
+                  .catch(() => {})
+                  .finally(() => source.releaseLock());
+              }, idle);
+        try {
+          const row = await source.read();
+          if (ended) return;
+          if (row.done) {
+            finish();
+            source.releaseLock();
+            c.close();
+          } else c.enqueue(row.value);
+        } catch (e) {
+          if (!ended) {
+            finish();
+            source.releaseLock();
+            c.error(e);
+          }
+        } finally {
+          clearTimeout(timer);
         }
-      }
+      },
+      async cancel(reason) {
+        if (ended) return;
+        finish();
+        try {
+          await source.cancel(reason);
+        } finally {
+          source.releaseLock();
+        }
+      },
     },
-    async cancel(reason) {
-      if (ended) return;
-      finish();
-      try {
-        await source.cancel(reason);
-      } finally {
-        source.releaseLock();
-      }
-    },
-  });
+    { highWaterMark: 0 },
+  );
   const wrapped = new Response(body, {
     status: response.status,
     statusText: response.statusText,

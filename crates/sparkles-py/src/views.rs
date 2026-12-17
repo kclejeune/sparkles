@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use sparkles::incr::{LiveEvent, LiveQuery, LiveRow, ViewDef};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 handle!(PyViews, "Views");
 
@@ -43,13 +43,14 @@ impl PyViews {
         if principal.is_some() {
             def.principal = principal;
         }
+        let wait = crate::interrupt::parse_deadline(wait)?;
         let info = py
             .detach(|| {
                 let v = ds.views().put(name, def)?;
                 match wait {
                     Some(s) => ds
                         .views()
-                        .wait_built(name, Duration::from_secs_f64(s.max(0.0))),
+                        .wait_built(name, s.saturating_duration_since(Instant::now())),
                     None => Ok(v),
                 }
             })
@@ -72,10 +73,11 @@ impl PyViews {
         timeout: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
+        let timeout = crate::interrupt::parse_deadline(Some(timeout))?.unwrap();
         let v = py
             .detach(|| {
                 ds.views()
-                    .wait_built(name, Duration::from_secs_f64(timeout.max(0.0)))
+                    .wait_built(name, timeout.saturating_duration_since(Instant::now()))
             })
             .py(py)?;
         admin::to_py(py, &v)
@@ -245,8 +247,8 @@ impl PyLiveQuery {
         let Some(live) = self.get() else {
             return Ok(None);
         };
-        let e = match timeout {
-            Some(t) => py.detach(|| live.next_timeout(Duration::from_secs_f64(t.max(0.0)))),
+        let e = match crate::interrupt::parse_deadline(timeout)? {
+            Some(t) => py.detach(|| live.next_timeout(t.saturating_duration_since(Instant::now()))),
             None => return self.__next__(py),
         };
         e.map(|e| event_py(py, &e)).transpose()

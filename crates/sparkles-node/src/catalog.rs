@@ -221,14 +221,15 @@ impl NativeCatalog {
             .ok_or_else(|| invalid("source dataset not found"))?;
         let shared = wrap(ds, state.options.clone(), self.read_only).get(false)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let read_only = self.read_only;
         let opts = state.options.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
@@ -386,6 +387,7 @@ impl NativeCatalog {
         let policy: sparkles::backup::PolicyConfig =
             serde_json::from_str(&policy).map_err(|e| invalid(e.to_string()))?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         if !v["dryRun"].is_null() || !v["ifHead"].is_null() {
             return Err(err(EngineError::unsupported(
                 "policy runs do not support dryRun or ifHead",
@@ -414,11 +416,11 @@ impl NativeCatalog {
             let shared = shared.into_values().collect::<Vec<_>>();
             let mut permits = Vec::new();
             for item in &shared {
-                permits.push(permit(item.writers.clone(), &v, &flag).await?);
+                permits.push(permit_until(item.writers.clone(), &v, &flag, deadline).await?);
             }
             let result = off_runtime(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
@@ -473,13 +475,14 @@ impl NativeCatalog {
         let state = self.get(true)?;
         let repo = repo.get()?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let options = state.options.clone();
         let read_only = self.read_only;
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let ds = off_runtime(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };

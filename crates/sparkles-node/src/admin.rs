@@ -333,8 +333,7 @@ fn mapping_write(
     a: &Value,
     ctl: &sparkles::task::Control,
 ) -> sparkles::Result<sparkles::guard::WriteOptions> {
-    let mut write = write_options(v, ctl.cancel.flag())?;
-    write.deadline = ctl.deadline;
+    let mut write = write_options_until(v, ctl.cancel.flag(), ctl.deadline)?;
     if let Some(author) = a["author"].as_str() {
         write.author = Some(author.into());
     }
@@ -461,7 +460,8 @@ impl NativeDataset {
         let params = parse(&params)?;
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
-        let _permit = query_permit(&v, &flag).await?;
+        let deadline = operation_deadline(&v).map_err(err)?;
+        let _permit = query_permit(&v, &flag, deadline).await?;
         let result = blocking(move || {
             let (stored, bindings) = shared.ds.queries().bind(
                 &name,
@@ -478,7 +478,7 @@ impl NativeDataset {
                     "'{name}' is a stored update: run it with update_version"
                 )));
             }
-            let mut opts = read_options(&shared.ds, &v, flag, false)?;
+            let mut opts = read_options(&shared.ds, &v, flag, false, deadline)?;
             opts.initial_bindings.extend(bindings.initial);
             opts.list_bindings.extend(bindings.lists);
             sparkles::sparql::query(
@@ -501,13 +501,14 @@ impl NativeDataset {
     ) -> napi::Result<PromiseRaw<'env, NativeDataset>> {
         let shared = self.get(false)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         let opts = shared.options.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
-            let _permit = permit(shared.writers.clone(), &v, &flag).await?;
+            let _permit = permit_until(shared.writers.clone(), &v, &flag, deadline).await?;
             let ds = blocking(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag)
                 };
@@ -610,22 +611,23 @@ impl NativeDataset {
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
         let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
             let _permit = if write {
-                Some(permit(shared.writers.clone(), &v, &flag).await?)
+                Some(permit_until(shared.writers.clone(), &v, &flag, deadline).await?)
             } else {
                 None
             };
             // the overview runs a number of queries, so it waits for a reader's turn like one
-            let _reader = if op == "graph.groups" {
-                Some(query_permit(&v, &flag).await?)
+            let _reader = if matches!(op.as_str(), "graph.groups" | "explain") {
+                Some(query_permit(&v, &flag, deadline).await?)
             } else {
                 None
             };
             blocking(move || {
                 let ctl = sparkles::task::Control {
-                    deadline: write_options(&v, flag.clone())?.deadline,
+                    deadline,
                     progress,
                     ..sparkles::task::Control::with_cancel(flag.clone())
                 };
@@ -835,17 +837,13 @@ fn run_admin(
         )?)?,
         "graph.groups" => {
             let req = sparkles::overview::GroupsRequest::from_json(&a["request"])?;
-            let mut opts = read_options(ds, v, flag, false)?;
-            // Every overview query shares the administration operation's deadline.
-            opts.deadline = ctl.deadline;
+            let opts = read_options(ds, v, flag, false, ctl.deadline)?;
             ds.graph().groups(&req, &opts)?
         }
         // the OWL 2 ontology handle, in the JSON forms of its HTTP routes (spec F21)
         #[cfg(feature = "ontology")]
         op if op.starts_with("ontology.") => {
-            let mut opts = query_options(v, flag)?;
-            opts.deadline = ctl.deadline;
-            opts.write.deadline = ctl.deadline;
+            let opts = query_options(v, flag, ctl.deadline)?;
             sparkles::handles::ontology::wire::call(ds, &op["ontology.".len()..], a, &opts)?
         }
         "mappings.list" => value(ds.mappings().list().into_iter().map(|(name, stored, last)| json!({"name": name, "kind": stored.definition.kind, "description": stored.definition.description, "version": stored.version, "lastRun": last})).collect::<Vec<_>>())?,
@@ -978,7 +976,7 @@ fn run_admin(
             deadline: ctl.deadline,
         })?)?,
         "explain" => {
-            let (opts, effective) = resolved_read_options(ds, v, flag, false)?;
+            let (opts, effective) = resolved_read_options(ds, v, flag, false, ctl.deadline)?;
             let (text, plan) = sparkles::sparql::explain(query_snapshot(ds, v, &opts)?, text(a, "query")?, &opts)?;
             json!({ "text": text, "plan": plan, "inference": effective })
         }
@@ -991,7 +989,7 @@ fn run_admin(
                 text(a, "patch")?.as_bytes(),
                 &sparkles::store::PatchOptions {
                     binary: false,
-                    write: write_options(v, flag.clone())?,
+                    write: write_options_until(v, flag.clone(), ctl.deadline)?,
                 },
             )?;
             json!({
@@ -1349,7 +1347,7 @@ fn run_admin(
                     variables: a["variables"].as_object().cloned().unwrap_or_default(),
                 },
                 &sparkles::handles::graphql::Options {
-                    query: read_options(ds, v, flag.clone(), false)?,
+                    query: read_options(ds, v, flag.clone(), false, ctl.deadline)?,
                     ..Default::default()
                 },
             )?;

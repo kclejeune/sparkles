@@ -48,6 +48,7 @@ impl std::fmt::Debug for Auth {
 #[derive(Clone, Debug, Default)]
 pub struct CallOptions {
     pub(crate) deadline: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     pub(crate) cancel: Option<CancellationToken>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) no_retry: bool,
@@ -61,6 +62,12 @@ macro_rules! call_options {
             /// and reading the response body.
             pub fn deadline(mut self, d: std::time::Duration) -> Self {
                 self.call.deadline = Some(d);
+                self
+            }
+            /// Limit the wait for the next response chunk. Consumer time between reads
+            /// does not count against this limit. The overall deadline still applies.
+            pub fn transfer_idle_timeout(mut self, idle: std::time::Duration) -> Self {
+                self.call.idle = Some(idle);
                 self
             }
             /// Ends the call, or the stream of its results, when the token is cancelled.
@@ -197,6 +204,7 @@ pub(crate) struct Resp {
     pub response: reqwest::Response,
     pub cancel: Option<CancellationToken>,
     pub deadline: Option<Duration>,
+    pub idle: Option<Duration>,
 }
 
 pub(crate) struct Inner {
@@ -467,7 +475,7 @@ impl Client {
         &self,
         r: &Req,
         auth: Option<&str>,
-        remaining: Option<Duration>,
+        end: Option<Instant>,
     ) -> Result<reqwest::Request> {
         let mut url = r.url.clone();
         if !r.query.is_empty() {
@@ -482,9 +490,6 @@ impl Client {
         }
         for (k, v) in r.headers.iter().chain(&r.call.headers) {
             b = b.header(k.as_str(), v.as_str());
-        }
-        if let Some(t) = remaining {
-            b = b.timeout(t);
         }
         b = match &r.body {
             ReqBody::None => b,
@@ -518,6 +523,11 @@ impl Client {
                 b.multipart(form)
             }
         };
+        // Opening upload files can itself block. Charge it before starting reqwest's
+        // timer, which continues through consumption of the response body.
+        if let Some(end) = end {
+            b = b.timeout(end.saturating_duration_since(Instant::now()));
+        }
         b.build().map_err(|e| Error::Transport {
             url: r.url.to_string(),
             source: e,
@@ -529,7 +539,35 @@ impl Client {
     pub(crate) async fn send(&self, r: Req) -> Result<Resp> {
         let deadline = r.call.deadline.or(self.inner.timeout);
         let cancel = r.call.cancel.clone();
-        let fut = self.send_inner(&r, deadline);
+        let start = Instant::now();
+        let end = deadline
+            .map(|d| {
+                start
+                    .checked_add(d)
+                    .ok_or_else(|| Error::config("deadline is too large"))
+            })
+            .transpose()?;
+        if r.call
+            .idle
+            .is_some_and(|d| d.is_zero() || start.checked_add(d).is_none())
+        {
+            return Err(Error::config(
+                "transfer idle timeout must be positive and representable",
+            ));
+        }
+        let fut = async {
+            let send = self.send_inner(&r, deadline, end);
+            if let (Some(end), Some(limit)) = (end, deadline) {
+                if limit.is_zero() {
+                    return Err(Error::Deadline(limit));
+                }
+                tokio::time::timeout_at(end.into(), send)
+                    .await
+                    .map_err(|_| Error::Deadline(limit))?
+            } else {
+                send.await
+            }
+        };
         let res = match &cancel {
             Some(c) => tokio::select! {
                 biased;
@@ -543,11 +581,16 @@ impl Client {
             response,
             cancel,
             deadline,
+            idle: r.call.idle,
         })
     }
 
-    async fn send_inner(&self, r: &Req, deadline: Option<Duration>) -> Result<reqwest::Response> {
-        let start = Instant::now();
+    async fn send_inner(
+        &self,
+        r: &Req,
+        deadline: Option<Duration>,
+        end: Option<Instant>,
+    ) -> Result<reqwest::Response> {
         let policy = &self.inner.retry;
         let max = if r.call.no_retry {
             0
@@ -558,14 +601,12 @@ impl Client {
         let mut refreshed = false;
         let mut auth = self.auth_header(false).await?;
         loop {
-            let remaining = match deadline {
-                Some(d) => {
-                    let left = d.checked_sub(start.elapsed()).ok_or(Error::Deadline(d))?;
-                    Some(left)
-                }
-                None => None,
-            };
-            let req = self.build(r, auth.as_deref(), remaining).await?;
+            let req = self.build(r, auth.as_deref(), end).await?;
+            if let (Some(d), Some(end)) = (deadline, end)
+                && Instant::now() >= end
+            {
+                return Err(Error::Deadline(d));
+            }
             let wait = match self.inner.http.execute(req).await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -608,12 +649,15 @@ impl Client {
                     policy.backoff(attempt)
                 }
             };
-            if let Some(d) = deadline
-                && start.elapsed() + wait >= d
+            if let (Some(d), Some(end)) = (deadline, end)
+                && wait >= end.saturating_duration_since(Instant::now())
             {
                 return Err(Error::Deadline(d));
             }
-            tokio::time::sleep(wait).await;
+            let wake = Instant::now()
+                .checked_add(wait)
+                .ok_or_else(|| Error::config("retry delay is too large"))?;
+            tokio::time::sleep_until(wake.into()).await;
             attempt += 1;
         }
     }
@@ -673,7 +717,23 @@ pub(crate) async fn read_typed<T: serde::de::DeserializeOwned>(resp: Resp) -> Re
 pub(crate) async fn read_bytes(resp: Resp) -> Result<Bytes> {
     let url = resp.response.url().to_string();
     let deadline = resp.deadline;
-    let fut = resp.response.bytes();
+    let fut = async move {
+        let Some(idle) = resp.idle else {
+            return Ok::<_, Error>(resp.response.bytes().await);
+        };
+        let mut response = resp.response;
+        let mut bytes = bytes::BytesMut::new();
+        loop {
+            match tokio::time::timeout(idle, response.chunk())
+                .await
+                .map_err(|_| Error::TransferIdle(idle))?
+            {
+                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(None) => return Ok(Ok(bytes.freeze())),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+    };
     let res = match &resp.cancel {
         Some(c) => tokio::select! {
             biased;
@@ -682,7 +742,7 @@ pub(crate) async fn read_bytes(resp: Resp) -> Result<Bytes> {
         },
         None => fut.await,
     };
-    res.map_err(|e| {
+    res?.map_err(|e| {
         if e.is_timeout() {
             Error::Deadline(deadline.unwrap_or_default())
         } else {

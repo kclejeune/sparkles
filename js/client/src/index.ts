@@ -83,6 +83,8 @@ export interface ClientOptions {
   fetch?: typeof fetch;
   csrfToken?: string | (() => string | undefined | Promise<string | undefined>);
   maxRetries?: number;
+  /** Maximum milliseconds waiting for each response chunk, separate from the operation timeout. */
+  transferIdleTimeout?: number;
 }
 async function error(response: Response): Promise<Error> {
   let body: Record<string, any> = {};
@@ -339,6 +341,15 @@ export class SparklesClient {
         options.maxRetries > 10)
     )
       throw new InvalidInputError('maxRetries must be between 0 and 10');
+    if (
+      options.transferIdleTimeout !== undefined &&
+      (!Number.isSafeInteger(options.transferIdleTimeout) ||
+        options.transferIdleTimeout <= 0 ||
+        options.transferIdleTimeout > 0x7fffffff)
+    )
+      throw new InvalidInputError(
+        'transferIdleTimeout must be an integer between 1 and 2147483647',
+      );
     this.baseUrl = base.href.replace(/\/$/, '');
     this.trusted.add(base.origin);
     const fetcher = options.fetch ?? globalThis.fetch;
@@ -381,6 +392,7 @@ export class SparklesClient {
       return fetchControlled(
         fetcher,
         new Request(request, { headers, credentials: options.credentials ?? request.credentials }),
+        options.transferIdleTimeout,
       );
     };
     this.api = createOpenApiClient<paths>({ baseUrl: this.baseUrl, fetch: this.transport });
@@ -433,7 +445,7 @@ export class SparklesClient {
           checkSignal(init.signal);
           throw failure;
         }
-        await response.body?.cancel();
+        void response.body?.cancel().catch(() => {});
         await delay(wait, init.signal);
         continue;
       }

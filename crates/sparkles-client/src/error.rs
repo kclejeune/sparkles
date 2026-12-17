@@ -19,6 +19,9 @@ pub enum Error {
     /// The call's deadline passed.
     #[error("the call did not finish within {0:?}")]
     Deadline(Duration),
+    /// The server sent no data while the client was waiting for a body chunk.
+    #[error("no response data arrived within {0:?}")]
+    TransferIdle(Duration),
     /// The call's cancellation token was cancelled.
     #[error("the call was cancelled")]
     Cancelled,

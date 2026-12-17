@@ -851,3 +851,34 @@ test('queries and Explain share sparse inference overrides on historical reads',
     assert.equal(requests.length, count);
   }
 });
+
+test('timeouts cannot overflow timers, renew during retries or silently disable limits', async () => {
+  let requests = 0;
+  const ds = dataset(async () => {
+    requests++;
+    return new Response(null, { status: 503, headers: { 'retry-after': '2' } });
+  });
+  for (const timeout of [-1, NaN, Infinity, 0.5, 2 ** 31, Number.MAX_SAFE_INTEGER])
+    await assert.rejects(ds.ask('ASK {}', { timeout }), InvalidInputError);
+  await assert.rejects(ds.ask('ASK {}', { timeout: 0 }), QueryTimeoutError);
+  assert.equal(requests, 0);
+  await assert.rejects(ds.ask('ASK {}', { timeout: 25 }), QueryTimeoutError);
+  assert.equal(requests, 1);
+});
+
+test('the transfer idle clock bounds a stalled body independently of the operation', async () => {
+  const ds = dataset(
+    async () =>
+      new Response(new ReadableStream({}), {
+        headers: { ...jsonHeaders, 'x-request-id': 'stalled' },
+      }),
+    { transferIdleTimeout: 20 },
+  );
+  await assert.rejects(
+    ds.ask('ASK {}', { timeout: 2000 }),
+    (e) =>
+      e instanceof QueryTimeoutError &&
+      e.details.phase === 'transfer' &&
+      e.details.requestId === 'stalled',
+  );
+});

@@ -347,3 +347,58 @@ async fn multipart_preflight_and_unknown_receipts_do_not_replay_writes() {
     assert_eq!(hits.load(Ordering::Relaxed), 3);
     server.abort();
 }
+
+struct PendingToken;
+impl TokenSource for PendingToken {
+    fn token(
+        &self,
+        _: bool,
+    ) -> Pin<Box<dyn Future<Output = sparkles_client::Result<String>> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn deadline_includes_authentication_and_rejects_overflow() {
+    let client = ClientBuilder::new()
+        .token_source(PendingToken)
+        .build()
+        .unwrap();
+    let ep = client.endpoint("http://localhost:3030/sparql").unwrap();
+    for d in [Duration::ZERO, Duration::from_millis(10), Duration::MAX] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            ep.query_with("ASK {}", &QueryOptions::new().deadline(d)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        if d == Duration::MAX {
+            assert!(matches!(error, Error::Config(_)));
+        } else {
+            assert!(matches!(error, Error::Deadline(t) if t == d));
+        }
+    }
+}
+
+#[tokio::test]
+async fn response_idle_limit_is_separate_from_the_overall_deadline() {
+    let (base, _) = start().await;
+    let idle = Duration::from_millis(100);
+    let mut stream = Client::new(&base)
+        .unwrap()
+        .endpoint(format!("{base}/stalls"))
+        .unwrap()
+        .query_with(
+            "SELECT * {}",
+            &QueryOptions::new()
+                .deadline(Duration::from_secs(3))
+                .transfer_idle_timeout(idle),
+        )
+        .await
+        .unwrap()
+        .into_solutions()
+        .unwrap();
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(matches!(stream.next().await, Some(Err(Error::TransferIdle(d))) if d == idle));
+}

@@ -142,3 +142,23 @@ def test_timeout_and_budget_classes() -> None:
         list(ds.query(query, timeout=0.05, max_rows=10**15))
     with pytest.raises(BudgetExceededError, match="exceeds the limit of 200000000"):
         list(ds.query(query))
+
+
+@pytest.mark.parametrize("seconds", [-1.0, float("nan"), float("inf"), 1e300])
+def test_invalid_timeouts_are_rejected_before_execution(ds: Dataset, seconds: float) -> None:
+    prepared = ds.prepare("ASK {}")
+    with pytest.raises(ValueError):
+        ds.ask("ASK {}", timeout=seconds)
+    with pytest.raises(ValueError):
+        prepared.ask(timeout=seconds)
+    with pytest.raises(ValueError):
+        ds.views.wait_built("missing", timeout=seconds)
+
+
+def test_zero_resource_overrides_do_not_remove_limits(ds: Dataset) -> None:
+    with pytest.raises(ValueError):
+        ds.ask("ASK {}", max_rows=0)
+    with pytest.raises(ValueError):
+        ds.ask("ASK {}", max_memory_bytes=0)
+    with pytest.raises(ValueError):
+        ds.ask("ASK {}", max_rows_produced=0)
