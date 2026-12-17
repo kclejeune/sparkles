@@ -2996,9 +2996,7 @@ fn memory_setup_bridge_discovers_the_authenticated_callers_limits() {
     );
 }
 
-#[test]
-fn memory_setup_refuses_competing_local_owners_before_writing() {
-    let f = Fixture::new();
+fn create_setup_database(f: &Fixture) {
     let create = f
         .cmd()
         .args([
@@ -3011,6 +3009,12 @@ fn memory_setup_refuses_competing_local_owners_before_writing() {
         .output()
         .unwrap();
     assert!(create.status.success(), "{create:?}");
+}
+
+#[test]
+fn memory_setup_refuses_competing_local_owners_before_writing() {
+    let f = Fixture::new();
+    create_setup_database(&f);
     let out = f
         .cmd()
         .args([
@@ -3170,4 +3174,153 @@ fn memory_setup_rejects_a_second_destination_in_another_scope() {
     assert!(!f.project().join(".codex/hooks.json").exists());
     let text = std::fs::read_to_string(f.home().join(".codex/hooks.json")).unwrap();
     assert!(text.contains("personal") && !text.contains("team"));
+}
+
+fn local_brief_install(f: &Fixture, harness: &str) -> Output {
+    f.cmd()
+        .args([
+            "memory", "setup", harness, "--brief", "--loc", "db", "--write",
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn memory_setup_scans_named_codex_servers_for_local_owners() {
+    let f = Fixture::new();
+    create_setup_database(&f);
+    let home = f.home().join(".codex");
+    let project = f.project().join(".codex");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = f.project().join("db");
+    for (path, config) in [
+        (
+            home.join("config.toml"),
+            format!(
+                "[mcp_servers.books]\ncommand = 'sparkles'\nargs = ['mcp', '--loc', '{}']\n",
+                db.display()
+            ),
+        ),
+        (
+            project.join("config.toml"),
+            format!(
+                "[mcp_servers.library]\ncommand = '/bin/sparkles'\ncwd = '{}'\nargs = ['mcp', '--loc', 'other', '--loc=books=shop/./db']\n",
+                f.project().parent().unwrap().display()
+            ),
+        ),
+    ] {
+        std::fs::write(&path, &config).unwrap();
+        let out = local_brief_install(&f, "codex");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(stderr(&out).contains("sparkles serve"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        assert!(!home.join("hooks.json").exists());
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::write(home.join("config.toml"), "[mcp_servers.books]\ncommand = 'sparkles'\nargs = ['mcp','--loc','other']\n[mcp_servers.other]\ncommand = 'other'\nargs = ['mcp','--loc','db']\n").unwrap();
+    let out = local_brief_install(&f, "codex");
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn memory_setup_scans_claude_servers_for_local_owners() {
+    let f = Fixture::new();
+    create_setup_database(&f);
+    let servers =
+        json!({"mcpServers":{"books":{"command":"sparkles","args":["mcp","--loc","books=db"]}}});
+    let user = f.home().join(".claude.json");
+    for (path, config) in [
+        (f.project().join(".mcp.json"), servers.clone()),
+        (user.clone(), servers.clone()),
+        (
+            user.clone(),
+            json!({"projects":{(f.project().to_str().unwrap()):servers}}),
+        ),
+    ] {
+        std::fs::write(&path, config.to_string()).unwrap();
+        let out = local_brief_install(&f, "claude-code");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(stderr(&out).contains("sparkles serve"), "{out:?}");
+        assert!(!f.home().join(".claude/settings.json").exists());
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::write(user, json!({"projects":{"/unrelated":servers}}).to_string()).unwrap();
+    let out = local_brief_install(&f, "claude-code");
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn memory_setup_keeps_each_projects_codex_bridge_with_its_hooks() {
+    let f = Fixture::new();
+    let first = f.project();
+    let second = f.dir.path().join("work/books");
+    std::fs::create_dir_all(second.join(".git")).unwrap();
+    let user = f.home().join(".codex/config.toml");
+    let original = "[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [\"mcp\", \"--url\", \"https://user.example.org\"]\n";
+    std::fs::write(&user, original).unwrap();
+    let preview = f
+        .cmd()
+        .args([
+            "memory",
+            "setup",
+            "codex",
+            "--scope",
+            "project",
+            "--json",
+            "--server",
+            "https://first.example.org",
+            "--dataset",
+            "shop",
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert!(!first.join(".codex/config.toml").exists());
+    let install = |dir: &Path, url: &str, ds: &str| {
+        let out = f
+            .cmd()
+            .current_dir(dir)
+            .args([
+                "memory",
+                "setup",
+                "codex",
+                "--write",
+                "--scope",
+                "project",
+                "--server",
+                url,
+                "--dataset",
+                ds,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    install(&first, "https://first.example.org", "shop");
+    let config = first.join(".codex/config.toml");
+    let hooks = first.join(".codex/hooks.json");
+    let first_config = std::fs::read_to_string(&config);
+    let first_hooks = std::fs::read_to_string(&hooks).unwrap();
+    assert!(
+        first_hooks.contains("https://first.example.org")
+            && first_hooks.contains("--dataset 'shop'")
+    );
+    install(&second, "https://second.example.org", "books");
+    assert_eq!(std::fs::read_to_string(&user).unwrap(), original);
+    assert_eq!(
+        preview["mcpConfig"],
+        json!(first.join(".codex/config.toml"))
+    );
+    let first_config = first_config.unwrap();
+    assert!(first_config.contains("https://first.example.org"));
+    let second_config = std::fs::read_to_string(second.join(".codex/config.toml")).unwrap();
+    let second_hooks = std::fs::read_to_string(second.join(".codex/hooks.json")).unwrap();
+    assert!(second_config.contains("https://second.example.org"));
+    assert!(
+        second_hooks.contains("https://second.example.org")
+            && second_hooks.contains("--dataset 'books'")
+    );
+    assert_eq!(std::fs::read_to_string(config).unwrap(), first_config);
+    assert_eq!(std::fs::read_to_string(hooks).unwrap(), first_hooks);
 }

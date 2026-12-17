@@ -2778,6 +2778,122 @@ fn codex_entry(args: &[String]) -> String {
     format!("[mcp_servers.sparkles]\ncommand = \"sparkles\"\nargs = [{args}]\n")
 }
 
+/// Only read the fields that determine whether a stdio entry opens a database.
+/// Server names are chosen by the client and need not match the executable.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StdioEntry {
+    command: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    enabled: Option<bool>,
+}
+
+impl StdioEntry {
+    fn opens(&self, database: &Path, cwd: &Path) -> bool {
+        if self.enabled == Some(false)
+            || !matches!(
+                self.command.file_name().and_then(|n| n.to_str()),
+                Some("sparkles" | "sparkles.exe")
+            )
+        {
+            return false;
+        }
+        let mut args = self.args.iter().map(String::as_str);
+        if !args.any(|a| a == "mcp") {
+            return false;
+        }
+        let dir = cwd.join(&self.cwd);
+        while let Some(arg) = args.next() {
+            let loc = if arg == "--loc" {
+                args.next()
+            } else {
+                arg.strip_prefix("--loc=")
+            };
+            if let Some(loc) = loc {
+                // Match the repeatable [NAME=]PATH syntax in mcp::run_with_hooks.
+                let path = loc.split_once('=').map_or(loc, |(_, path)| path);
+                if dir.join(path).canonicalize().is_ok_and(|p| p == database) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct McpEntries {
+    #[serde(alias = "mcpServers")]
+    mcp_servers: std::collections::BTreeMap<String, StdioEntry>,
+    // Claude Code stores project-local entries under their project path.
+    projects: std::collections::BTreeMap<PathBuf, Self>,
+}
+
+/// Check the selected harness's user and project configuration before writing
+/// any local hooks. Never include config contents or server arguments in errors.
+fn check_local_owners(
+    roots: &Roots,
+    harness: &str,
+    cwd: &Path,
+    loc: &Path,
+) -> Result<(), CmdError> {
+    let database = loc.canonicalize()?;
+    let root = sparkles_memory_import::project::repo_root(cwd).unwrap_or_else(|| cwd.to_owned());
+    let codex = harness == "codex";
+    let mut configs = if codex {
+        vec![roots.codex.join("config.toml")]
+    } else {
+        vec![
+            roots.home.join(".claude.json"),
+            roots.claude.join(".claude.json"),
+        ]
+    };
+    for dir in cwd.ancestors().take_while(|dir| dir.starts_with(&root)) {
+        configs.push(dir.join(if codex {
+            ".codex/config.toml"
+        } else {
+            ".mcp.json"
+        }));
+    }
+    for path in configs {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let invalid = || {
+            CmdError::error(
+                "parse",
+                format!("cannot read MCP entries in {}", path.display()),
+            )
+        };
+        let entries: McpEntries = if codex {
+            toml::from_str(&text).map_err(|_| invalid())?
+        } else {
+            serde_json::from_str(&text).map_err(|_| invalid())?
+        };
+        let local = entries
+            .projects
+            .get(&root)
+            .or_else(|| entries.projects.get(cwd));
+        for (name, server) in entries
+            .mcp_servers
+            .iter()
+            .chain(local.into_iter().flat_map(|p| &p.mcp_servers))
+        {
+            if server.opens(&database, cwd) {
+                return Err(CmdError::usage(format!(
+                    "The Sparkles MCP server {name} in {} and local memory hooks need the same database lock. Run sparkles serve --mcp and configure both clients to use that server with --server for memory setup.",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check for conflicts before installing hooks. Replace only the exact block
 /// emitted by setup, preserving comments and other tables byte for byte.
 fn codex_config(
@@ -2935,6 +3051,9 @@ fn setup(
     } else {
         (home.join(file), project.join(file))
     };
+    // Keep a project's bridge in the same Codex layer as its hooks. Changing
+    // this project must not redirect the bridge for any other project.
+    let cfg = settings_path.with_file_name("config.toml");
     if !write {
         let codex_mcp =
             (harness == "codex" && !brief_only && target.is_some()).then(|| codex_entry(&mcp_args));
@@ -2945,6 +3064,7 @@ fn setup(
             "hooks": (!local_pair).then_some(&hooks),
             "notice": local_pair.then_some(LOCAL_NOTICE),
             "skill": (!brief_only).then(|| json!({ "path": skill_path.display().to_string(), "text": SKILL })),
+            "mcpConfig": codex_mcp.as_ref().map(|_| &cfg),
             "mcp": codex_mcp,
         });
         env.out(&out, || {
@@ -2962,14 +3082,14 @@ fn setup(
                 t.push_str(&format!("\n# {}\n{SKILL}", skill_path.display()));
             }
             if let Some(entry) = codex_mcp {
-                t.push_str(&format!(
-                    "\n# {}\n{entry}",
-                    roots.codex.join("config.toml").display()
-                ));
+                t.push_str(&format!("\n# {}\n{entry}", cfg.display()));
             }
             t
         });
         return Ok(0);
+    }
+    if let Some(loc) = &env.common.loc {
+        check_local_owners(&roots, harness, &cwd, loc)?;
     }
     // User and project hooks can both run in this project. Never silently
     // redirect another scope or add a second sync destination alongside it.
@@ -2999,8 +3119,7 @@ fn setup(
     let mut doc = read_hooks(&settings_path)?;
     let original = doc.clone();
     let added = merge_hooks(&mut doc, &hooks, harness)?;
-    let cfg = roots.codex.join("config.toml");
-    let config = if harness == "codex" {
+    let config = if harness == "codex" && env.common.loc.is_none() {
         codex_config(&cfg, &mcp_args, brief_only)?
     } else {
         None

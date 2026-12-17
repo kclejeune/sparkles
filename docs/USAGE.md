@@ -4906,7 +4906,9 @@ The local stdio server holds the database lock for its lifetime. A Codex setup
 preview with `--loc` shows the standalone MCP entry and omits the competing hooks.
 A combined `--write` requires a server. Run `sparkles serve --mcp` with the database
 and point setup at it with `--server`. For a session start hook alone, use `--brief`
-without a local MCP server holding the database.
+without a local MCP server holding the database. Before writing local hooks, setup
+checks the harness's user and project MCP entries for a `sparkles mcp --loc` command
+that opens the same database, regardless of the server name.
 
 From a project's directory:
 
@@ -5015,9 +5017,13 @@ Codex, the MCP entry for [harness integration](specs/C18-natural-language-questi
 with `--scope project`) or `~/.codex/hooks.json`. Repeating setup replaces the
 generated Sparkles hooks in that file, including when the server or dataset changes.
 The `--brief` option keeps only the generated session start hook. Full Codex setup
-also updates the generated MCP entry in `~/.codex/config.toml`. A conflicting
-custom entry stops setup before any files change. Setup also checks the user and
-current project hook files for conflicting destinations across scopes.
+writes the generated MCP entry beside the hooks in `~/.codex/config.toml` by default.
+With `--scope project`, setup writes `.codex/hooks.json` and `.codex/config.toml`
+in the current project and leaves the user-wide bridge unchanged. Codex loads these
+[project settings](https://developers.openai.com/codex/config-basic#configuration-precedence)
+only for trusted projects. A conflicting custom entry stops setup before any files
+change. Setup also checks the user and current project hook files for conflicting
+destinations across scopes.
 
 The hooks sync a memory file when
 Claude writes it, sync the project when a session ends, and print the brief when a
