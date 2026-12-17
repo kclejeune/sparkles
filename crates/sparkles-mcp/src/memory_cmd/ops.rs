@@ -2874,14 +2874,12 @@ fn check_local_owners(
         } else {
             serde_json::from_str(&text).map_err(|_| invalid())?
         };
-        let local = entries
-            .projects
-            .get(&root)
-            .or_else(|| entries.projects.get(cwd));
-        for (name, server) in entries
-            .mcp_servers
-            .iter()
-            .chain(local.into_iter().flat_map(|p| &p.mcp_servers))
+        let projects = std::iter::once(root.as_path())
+            .chain((cwd != root.as_path()).then_some(cwd))
+            .filter_map(|dir| entries.projects.get(dir));
+        for (name, server) in std::iter::once(&entries)
+            .chain(projects)
+            .flat_map(|p| &p.mcp_servers)
         {
             if server.opens(&database, cwd) {
                 return Err(CmdError::usage(format!(

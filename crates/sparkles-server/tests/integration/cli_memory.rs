@@ -3250,6 +3250,41 @@ fn memory_setup_scans_claude_servers_for_local_owners() {
 }
 
 #[test]
+fn memory_setup_checks_claude_cwd_even_with_an_empty_repo_entry() {
+    let f = Fixture::new();
+    create_setup_database(&f);
+    let root = f.project();
+    let cwd = root.join("docs");
+    let config = json!({"projects": {
+        (root.to_str().unwrap()): {},
+        (cwd.to_str().unwrap()): {"mcpServers": {
+            "books": {"command": "sparkles", "args": ["mcp", "--loc", "books=../db"]}
+        }}
+    }});
+    std::fs::write(f.home().join(".claude.json"), config.to_string()).unwrap();
+    let out = f
+        .cmd()
+        .current_dir(cwd)
+        .args([
+            "memory",
+            "setup",
+            "claude-code",
+            "--brief",
+            "--loc",
+            "../db",
+            "--write",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr(&out).contains("books") && stderr(&out).contains("sparkles serve"),
+        "{out:?}"
+    );
+    assert!(!f.home().join(".claude/settings.json").exists());
+}
+
+#[test]
 fn memory_setup_keeps_each_projects_codex_bridge_with_its_hooks() {
     let f = Fixture::new();
     let first = f.project();
