@@ -44,7 +44,7 @@ curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 
 Set defaults and locks via `serve --settings FILE` (locked values override dataset edits). Read [settings](../API.md#settings) at `/$/settings/{ds}/{kind}` and update with `If-Match`; loads cannot overwrite [declared prefixes](../USAGE.md#declared-prefixes).
 
-Manage [model providers and budgets](../API.md#server-settings) with `sparkles settings --global`. Runtime secrets seal via `--secrets-key`, systemd credential, or data-dir key (keep an independent copy; missing keys block startup; backups exclude secrets/keys; live RDF/WAL rely on host disk encryption).
+Manage [model providers and budgets](../API.md#server-settings) with `sparkles settings --global`. Runtime secrets seal via `--secrets-key`, systemd credential, or data-dir key. Keep an independent copy of the sealing key because missing keys block startup, dataset backups exclude sealed secrets and keys, server runs include sealed secrets without the sealing key, and live RDF and WAL files rely on host disk encryption.
 
 [Notifications](../USAGE.md#sending-notifications) alert on backup/GC failures, stale reviews, and token exhaustion across independent webhook, ntfy, and email retry queues ([API.md](../API.md#notifications)). Entity/subtree watches batch verified email digests through `watchers` channels ([API.md](../API.md#watches)).
 
@@ -88,7 +88,7 @@ Trace requests with `X-Request-Id` in access logs and `sparkles::audit` for admi
 
 ### Backups
 
-Repositories hold per-dataset, commit-pinned, deduplicated backups on local disk or S3 (manifests alone cannot restore). [Repository encryption](../USAGE.md#encrypted-repositories) is optional; keep and test an independent recovery key. On a running server, use **Backups** or `POST /$/backups/{ds}` with repository JSON ([API.md](../API.md#backup-routes); empty body writes a Fuseki N-Quads dump; `202` queues). Schedule via [lifecycle policies](../API.md#lifecycle-policies).
+Repositories hold commit-pinned, deduplicated backups on local disk or S3, and manifests alone cannot restore without their blobs. [Repository encryption](../USAGE.md#encrypted-repositories) is optional, so keep and test an independent recovery key. On a running server, create single-dataset backups from **Backups** or `POST /$/backups/{ds}` with repository JSON ([API.md](../API.md#backup-routes); an empty body writes a Fuseki N-Quads dump, and `202` queues a task), capture multiple datasets or the whole server as an atomic run through `POST /$/repositories/{repo}/backups` and `POST /$/server/backups` ([backup runs](../API.md#backup-runs)), transfer verified backups between repositories with `POST /$/repositories/{repo}/copy` or `sparkles repo copy`, or drive the same routes remotely with `--server URL`. Repository registrations can require FastCDC vocabulary chunking and S3 storage-class or Object Lock policies, and [lifecycle policies](../API.md#lifecycle-policies) schedule recurring captures and retention.
 
 ### Test a restore
 
@@ -125,9 +125,10 @@ For real recoveries, repeat known application queries and required historical re
 
 ### Recovery limits
 
-- A capture covers one branch, normally `main`, and the current generation, omitting older generations, named snapshots, and the history retention policy. A historical commit listed in the catalog may no longer be readable.
+- By default, a dataset capture covers one branch, normally `main`, and the current generation, omitting older generations, named snapshots and the history retention policy. Enabling `includeHistory` (`--include-history`) on persistent `main` datasets captures retained generations, named snapshot pins and `history.json`, verifies each generation on restore and resumes retention expiry at the first normal open.
+- Whole-server and multi-dataset runs restore offline with `sparkles backup restore-server` into an absent or empty data directory. Restore quarantines backup policies, repository registrations with their storage requirements, notifications, watches, connections, `models.json` and dataset embedding configurations under `restore-paused/` so startup initiates no external work until an operator reinstates them.
 - In-memory captures restore as persistent datasets whose history starts at the saved head. Full-text indexes rebuild on open, and restored incremental views resume separately.
-- Keep server configuration, credentials, repository keys, and source data separately ([backup contents](../API.md#backup-repositories)).
+- Keep operator-managed configuration (`auth.toml`, `secrets.key`, `--backup-config` and `--settings` files), external credentials, repository keys and source data separately from repository backups ([backup contents](../API.md#backup-repositories)).
 
 ### Replication
 

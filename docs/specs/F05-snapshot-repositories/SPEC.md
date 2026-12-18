@@ -1763,7 +1763,7 @@ design remains part of its original record.
 
 ## Outcome
 
-Per-dataset repository backups, restore, verification and policies are available, with optional encrypted repositories through F11. Backups and persistent clones carry view definitions, which come back paused. Whole-server capture, repository transfer and retained history remain under items 61 and 65, and in-memory clones of views under item 401.
+Per-dataset, multi-dataset and whole-server repository backups, offline catalog restore, verification, verified repository copy, remote CLI operations, optional retained generation history and lifecycle policies are available, with optional encrypted repositories through F11. Backups and persistent clones carry view definitions, which come back paused, and restored catalog runs quarantine external integrations and dataset embedding settings under `restore-paused/`. In-memory clones of views remain under item 401, Object Lock version-visibility recovery under item 1336, FastCDC default-on and reserved repository-zstd decisions under item 1755, and later encryption phases under item 65.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

@@ -1760,7 +1760,7 @@ is missing at `537e048` and the order of the remaining work.
      and the age-identity key source for readers, preserving the key hierarchy and
      capability separation of §6. Complete A11 to A13, including a producer that can
      create backups but cannot decrypt an existing one, authorized restore, recipient
-     changes and interruption. Item 61 owns the shared FastCDC adoption gate for
+     changes and interruption. Item 1755 owns the shared FastCDC adoption gate for
      plaintext and encrypted repositories. A failed chunking adoption measurement
      does not remove the write-only repository contract.
   5. **Encrypted live datasets** (Phase 3, §7) and then **derived indexes** (Phase 4),

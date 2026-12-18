@@ -188,7 +188,7 @@ plaintext chunking, and encrypted repositories derive the table with the active 
 The manifest records `fastcdc-2016/1` on each chunked file and in its required feature
 list. Older readers refuse format 2 repositories and backups requiring an unknown
 chunker. Default repositories keep 32 MiB fixed pieces. Enabling FastCDC by default still
-requires the measured 30% upload reduction in F11 §6.4.
+requires the measured 30% upload reduction in F11 §6.4, tracked under item 1755.
 
 The format 2 marker can select an S3 storage class for blobs and configure Object Lock
 for blobs and manifests. Before publishing a protected manifest, the repository uses
@@ -215,38 +215,92 @@ and there is no measured transfer-size, CPU and restore-time evidence to justify
 third codec. Readers report the reserved zstd tag as an incompatible format and
 treat invalid plaintext header bytes as corruption. Retiring the reserved feature
 requires the maintainer decision described in
-[X01](../X01-compression-codecs.md#remaining-codec-decisions).
+[X01](../X01-compression-codecs.md#remaining-codec-decisions), tracked under item 1755.
 
-The remaining server and capture work includes the following operations.
+### Whole-server runs, remote CLI, repository controls and retained history (item 61)
 
-* **Every dataset in one request.** `POST /$/repositories/{repo}/backups` with
-  `{datasets: [...] | "*", message?}` starts one task that backs up each dataset in
-  turn, sharing a `run` id, as §7 Phase 2 designs; policies already do this.
-* **Server backups.** A backup kind `server` beside the dataset backups. Its manifest
-  lists the server's own files from the data directory: the catalog registry, the
-  dataset-independent settings, `models.json`, notification settings, backup
-  repositories and policies, and the auth store (users and token hashes, not session
-  secrets). Runtime model secrets are left out unless the server seals them
-  ([C19](../C19-layered-settings.md#roadmap-follow-ups-2026-10-12)); sealed values are
-  included and restore only with the same key. A server backup leaves out
-  `secrets.key` and any `.secrets.key.*.tmp`, and copies `secrets/` as sealed files.
-  C19's item 68 Outcome records why. `POST /$/server/backups {repository,
-  datasets?}` makes a server backup plus one backup per listed dataset under one run
-  id. `sparkles backup restore-server RUN --data DIR` restores into an empty data
-  directory, offline, and recreates every dataset of the run; it refuses a non-empty
-  directory.
-* **Remote backup CLI.** `--server URL` on `backup create`, `list`, `show`, `restore`,
-  `verify` and `delete`, sending the existing routes through the shared client with the
-  saved credentials of [C09 §7.4](../C09-dataset-access-control.md), and waiting for the
-  task with progress unless `--no-wait`.
-* **Repository management.** Expose repository copy in `sparkles repo copy SRC DST`
-  and the task route `POST /$/repositories/{repo}/copy`. Pin requested storage policy
-  in registered repository configuration and expose initialization options to operators.
-  The encrypted descriptor MAC authenticates the descriptor and repository ID. The
-  marker's storage policy, chunking settings and piece size remain outside that MAC.
-  A marker rewrite can disable version-aware deletion and hide protected objects behind
-  delete markers. Report storage-protected expiry as deferred in lifecycle policy
-  results.
+Roadmap item 61 completed the remaining server, repository-management and retained-history
+work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c5a1`,
+`f2d4e3b09`, `be9642618`, `79be301ee`).
+
+* **Multi-dataset and whole-server runs.** `POST /$/repositories/{repo}/backups` accepts
+  a nonempty list of distinct dataset names or `"*"`, and `POST /$/server/backups`
+  defaults to all datasets while allowing an empty `datasets` list to capture server state
+  alone. Both routes accept optional `name`, `includeHistory` and `note` (or `message`),
+  reject unknown request fields and publish one atomic format 3 `sparkles-backup-run`
+  manifest (`kind: "sparkles-backup-run"`, `format: 3`, registered as `BACKUP_RUN`) with
+  each member's dataset manifest embedded inside `members`. Each dataset is captured at
+  its own writer cut, sharing the journal, reasoning, validation and linked/memory
+  materialization path of single-dataset backups. The outer summary reports
+  `dataset.type: "persistent"`, `dataset.runKind` (`"multi"` or `"server"`),
+  `dataset.name` equal to that kind and outer commit sequence `0`. Encrypted runs seal
+  server files and member manifests under the same active repository key epoch.
+* **Server files and the `auth.toml` boundary.** A server run captures `config.json`
+  (rewritten to the captured datasets as `persistent`), `models.json`,
+  `notifications.json`, `watches.json`, `resources.json`, `governance.json`,
+  `connections.json`, `auth/tokens.json`, `auth/users.json` when present in the data
+  directory, `backup/repositories.json`, `backup/repositories.json.<repo>.storage.json`
+  sidecars, `backup/policies.json`, `settings.json` and sealed files under `secrets/`.
+  It re-reads server settings to reject a changing set and excludes sessions, device
+  grants, plaintext secrets, `secrets.key` and temporary files. Sparkles stores user
+  definitions and access policy in the operator-managed `auth.toml` file passed to
+  `sparkles serve --auth FILE` rather than in `<data>/auth/users.json`. Operators keep
+  `auth.toml`, `secrets.key`, `--backup-config` TOML files, `--settings` files and
+  repository encryption keys outside the data directory and supply them separately on
+  restore.
+* **Offline catalog restore and `restore-paused/` quarantine.**
+  `sparkles backup restore-server RUN --repo REPO --data DIR` (alias `restore-run`)
+  restores a server or multi-dataset run offline into an absent or empty directory. It
+  stages every file, checks each dataset and opens every restored member before
+  installing the catalog. For server runs, restore moves `backup/policies.json`,
+  `backup/repositories.json`, `backup/repositories.json.*.storage.json`,
+  `notifications.json`, `watches.json`, `connections.json` and `models.json` under
+  `restore-paused/` in the target directory so startup starts no outbound workers,
+  probes or scheduled jobs. For both server and multi-dataset runs, restore also moves
+  each dataset `vector.json` that configures an embedding provider to
+  `restore-paused/databases/<name>/vector.json` and writes an active `vector.json` with
+  embedding settings stripped before the first open. Existing vector indexes remain
+  searchable while startup sends no text to an embedding provider. To resume external
+  work, stop the server, review destinations and credentials and move selected files
+  back to their active relative paths, reinstating `models.json` before dataset
+  embedding settings and each repository registration together with its storage sidecar
+  before enabling policies that use it.
+* **Format-3 compatibility with older releases.** Older releases accept only
+  `sparkles-backup` manifests at format 1 or 2 (`422 invalid-backup`). When an older
+  release opens a repository containing a format 3 run, its garbage collection stops
+  safely at the first format 3 run without sweeping or deleting any member blobs,
+  unfiltered repository copy stops safely because dataset and completion metadata are
+  unknown, repository listing skips the unreadable run with a warning rather than
+  exposing a partial view, and direct `show`, `verify` and `restore` reject it cleanly.
+* **Remote backup CLI and repository management.** `--server URL` (with saved
+  credentials, `--no-wait` and `--insecure`) wires `backup create`, `list`, `show`,
+  `restore`, `verify` and `delete`, as well as `repo list`, `show`, `test`, `verify`,
+  `copy`, `gc` and `locks`, to the server routes through the shared HTTP client.
+  `sparkles repo copy SRC DST` and `POST /$/repositories/{repo}/copy` transfer verified
+  backups with `names`, `dataset` and inclusive RFC 3339 `since` filters, selecting an
+  entire run whenever any member matches and requiring `allowPlaintextDestination: true`
+  when copying from an encrypted repository to a plaintext one. `RegisterRepositoryRequest`
+  accepts `contentDefinedChunking: true` and `s3Policy` (and CLI `repo add` accepts
+  `--fastcdc`, `--storage-class`, `--object-lock`, `--retention-days` and `--legal-hold`).
+  Because the encrypted descriptor MAC authenticates only the descriptor and repository ID
+  while the marker's storage policy and chunking fields lie outside it, these operator
+  requirements persist in format 1 `backup-storage` companion sidecars (`*.storage.json`)
+  outside the repository, cannot be changed by `PUT`, are removed on unregister and are
+  checked against the repository marker on both fresh and cached opens. Lifecycle policy
+  retention reports Object Lock-protected expiry as deferred.
+* **Optional retained generations and pins (`retained-history/1`).** Setting
+  `includeHistory: true` (`--include-history` / `--history`) on persistent `main`
+  datasets includes `history.json` (synthesizing default format 1 metadata when absent),
+  retained generation directories and generation ranges in `retained`, with
+  `requires: ["retained-history/1"]`. Capture opens descriptors for all retained
+  generations under the same writer cut as `CURRENT` and resamples on retries so
+  concurrent collection cannot remove files during upload. Restore verifies indexes and
+  replays sealed WALs one generation at a time before publication, confirms that
+  restored generation ranges match the manifest and every named snapshot pin is
+  reconstructable, and resumes retention expiry at the first normal open. The default
+  remains a current-state backup. Because the manifest stays format 1, older releases'
+  GC parses it and preserves its blobs while their validation refuses
+  `retained-history/1` before extracting any files.
 
 ### Object Lock version visibility
 
@@ -256,16 +310,6 @@ recoverable in S3. Sparkles writes immutable keys with a create condition. Item 
 covers recovery and detection when a write outside that contract shadows a protected
 version. Deployments should restrict writes to the repository prefix and enforce the
 create condition on its blob and manifest keys.
-
-### Remaining history contract
-
-Item 61 also covers optional F06 retained generations, pins and retention metadata
-from the original Phase 3. Capture those references with the backup's head and protect
-their referenced files until transfer completes. Restore must answer every included
-retained commit and preserve its pins. The default remains a current-state backup.
-Version the new manifest contract and test both modes against older readers and unknown
-required fields. Removing this requirement needs an explicit maintainer decision
-recorded here.
 
 ### Recovery of managed definitions
 

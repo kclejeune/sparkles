@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Wave D
+
+- **Bounded read-view preparation (C29 Phase 3, item 395).** Landed in `fc6b2030c`
+  (`eb334ba9b`, `15481639f`, `f67c5f1d6`, `c4ce361fd`, `960f04524`). Bounded
+  protection-pattern parsing, planning and execution, retained nested-provider
+  accounting (including embedded disclosure-guard policies and deduplicated shared
+  owners), dictionary-key graph/predicate decoding and keyed mask-cache probing now
+  share one request allowance across restricted eager, prepared and cursor `Dataset`
+  queries, local `SERVICE` cursors and SHACL form readers (with per-field value
+  admission, release and charged conflict-copy handoffs), while unrestricted reads and
+  timeout- or cancellation-only requests retain the ordinary query path.
+- **Whole-server and multi-dataset backup completion (F05, item 61).** Landed in
+  `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c5a1`,
+  `f2d4e3b09`, `be9642618`, `79be301ee`). Added atomic format 3 `sparkles-backup-run`
+  manifests for `POST /$/repositories/{repo}/backups` and `POST /$/server/backups`,
+  offline catalog restore (`sparkles backup restore-server` / `restore-run`) with
+  `restore-paused/` quarantine for backup policies, repository registrations and their
+  storage sidecars, notifications, watches, connections, `models.json` and dataset
+  `vector.json` embedding settings, remote `--server URL` CLI wiring across backup and
+  repository subcommands, `POST /$/repositories/{repo}/copy` and `sparkles repo copy`,
+  immutable format 1 `backup-storage` sidecars pinning FastCDC and S3 storage/Object
+  Lock requirements on fresh and cached opens, deferred Object Lock expiry reporting,
+  and optional `includeHistory` (`retained-history/1`) capture and restore of F06
+  retained generations, pins and `history.json`. Remaining FastCDC default-on and
+  reserved repository-zstd decisions are tracked under item 1755.
+
 ### Pre-Wave D delivery checks
 
 #### Complete the workflows

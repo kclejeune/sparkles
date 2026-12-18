@@ -1933,12 +1933,13 @@ pins (§11.6) is listed with F03's follow-ups.
 
 ### Bounded read-view preparation
 
-Roadmap item 395 and [C29](C29-bounded-view-preparation/README.md) add request-scoped
-memory, cancellation and deadline control for historical state and permission
-preparation. Existing hidden-quad, pattern-row and shared-cache limits retain their
-scope. The extension covers temporary buffers, cached results and exact inherited
-origins before a bounded caller receives its view. No bounded preparation phase has
-shipped.
+[C29](C29-bounded-view-preparation/README.md) delivers request-scoped memory,
+cancellation and deadline control for historical state and permission
+preparation through Phase 3. Existing hidden-quad, pattern-row and shared-cache
+limits retain their scope. Controlled preparation covers temporary buffers,
+protection-pattern planning, retained nested providers, cached results and exact
+inherited origins, and guarded `Dataset` queries, exact evidence references and
+SHACL form readers share its budget.
 
 ### Scope changes
 

@@ -163,8 +163,10 @@ a one-shot input requires explicit staging.
 
 An [asynchronous replica](operations/README.md#replication) follows one
 dataset’s `main` branch and can lag behind the primary. An operator must
-promote the replica during failover. [Incremental backups](operations/README.md#backups) support optional
-encryption, while live data files require host storage encryption.
+promote the replica during failover. [Incremental backups](operations/README.md#backups)
+cover individual datasets, multi-dataset runs, whole-server state, optional
+retained history, verified repository copies and optional encryption, while live
+data files require host storage encryption.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
 and Helm. Local embeddings, OCR and backup encryption require runtime configuration.

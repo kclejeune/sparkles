@@ -1578,7 +1578,8 @@ before publication. Tool advertisement tests cover payload schemas and update,
 read-only and disable controls.
 
 Retained-reference resolution uses C29's bounded history and controlled permission
-preparation. Guarded Dataset queries and U02 readers still adopt them under item 395.
+preparation. Guarded Dataset queries and U02 form readers share the same bounded
+preparation.
 
 ### Recall and Ask with claims
 
