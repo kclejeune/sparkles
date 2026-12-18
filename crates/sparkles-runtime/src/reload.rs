@@ -569,6 +569,32 @@ mod tests {
         fs::remove_file(&rate).unwrap();
         assert!(sources.clone().reload(st.clone()).await.is_err());
         fs::write(&rate, "{}").unwrap();
+        // A model-only failure must not be attributed to the settings file.
+        let initial = st.settings.status_json(&st);
+        fs::remove_file(&path).unwrap();
+        assert!(sources.clone().reload(st.clone()).await.is_err());
+        let status = st.settings.status_json(&st);
+        assert!(status["models"]["error"].is_string(), "{status}");
+        assert!(
+            status["error"].is_null() && status["errorAt"].is_null(),
+            "{status}"
+        );
+        write("after");
+        // This file parses, but validation against the staged providers fails.
+        fs::write(
+            &settings_file,
+            serde_json::json!({"defaults": {"assistant": {"roles": {
+                "draft": [{"provider": "never-log-this", "model": "m"}]
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(sources.clone().reload(st.clone()).await.is_err());
+        let status = st.settings.status_json(&st);
+        assert_eq!(status["error"], "settings provider validation failed");
+        assert!(status["errorAt"].is_string(), "{status}");
+        assert_eq!(status["readAt"], initial["readAt"]);
+        assert!(!status.to_string().contains("never-log-this"));
         fs::write(&settings_file, "{\"bogus\":\"never-log-this\"}").unwrap();
         let err = sources
             .clone()
