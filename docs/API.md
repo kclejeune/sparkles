@@ -7324,11 +7324,16 @@ absent or empty. Sparkles installs the catalog only after it checks the files an
 opens every restored dataset.
 
 Restore places backup policies, repository registrations and their storage requirements,
-notifications, watches and connections under `restore-paused/` in the target directory.
-The server leaves those files inactive. To resume external work, stop the server,
-review the destinations and credentials, and move the selected files back to their
-original relative paths. Restore each registration with its storage requirements
-before enabling policies that use it.
+notifications, watches, connections and `models.json` under `restore-paused/` in the
+target directory. For both server and multi-dataset runs, restore also saves each
+`vector.json` that configures embedding under `restore-paused/databases/NAME/`.
+The active indexes can search existing vectors. Their embedding settings are removed
+before the first open, so startup sends no text to an embedding provider.
+
+To resume external work, stop the server, review the destinations and credentials,
+and move the selected files back to their original relative paths. Reinstate model
+providers before their embedding settings and each repository registration with
+its storage requirements before enabling policies that use it.
 
 `POST /$/repositories/{repo}/copy` requires a different, writable `destination`.
 The optional `names`, `dataset` and RFC 3339 `since` filters apply together. An omitted

@@ -1272,6 +1272,14 @@ impl CapturedOriginal {
 }
 
 impl BackupCapture {
+    /// The same exclusions apply to live, materialized and retained generations.
+    #[doc(hidden)]
+    pub fn include_generation_file(name: &str) -> bool {
+        !name.ends_with(".tmp")
+            && !name.ends_with(".deleting")
+            && !name.starts_with("commits.bin.corrupt-")
+    }
+
     /// The captured file at `path` (`gen-0001/wal.log`, `CURRENT`, …).
     pub fn file(&self, path: &str) -> Option<&CapturedFile> {
         self.files.iter().find(|f| f.path == path)
@@ -2080,7 +2088,7 @@ impl Store {
             check_preparation()?;
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if e.file_type()?.is_file() && !name.ends_with(".tmp") {
+            if e.file_type()?.is_file() && BackupCapture::include_generation_file(&name) {
                 names.push(name);
             }
         }
@@ -2445,7 +2453,7 @@ impl Store {
             check_preparation()?;
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if !e.file_type()?.is_file() || name.ends_with(".tmp") {
+            if !e.file_type()?.is_file() || !BackupCapture::include_generation_file(&name) {
                 continue;
             }
             if name == "delta.vocab"

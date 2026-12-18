@@ -82,7 +82,8 @@ async fn runs_round_trip_through_copy_gc_and_verification() {
             let sealed = fs::read(out.join("secrets/sealed")).unwrap();
             assert_eq!(sealer.open("sealed", &sealed).unwrap().as_slice(), b"value");
         }
-        assert_eq!(out.join("models.json").exists(), server);
+        assert!(!out.join("models.json").exists());
+        assert_eq!(out.join("restore-paused/models.json").exists(), server);
         assert_eq!(out.join("auth/tokens.json").exists(), server);
         for path in ["secrets.key", "auth/sessions.json", "secrets/plain"] {
             assert!(!out.join(path).exists());
@@ -232,7 +233,11 @@ async fn encrypted_runs_keep_server_files_and_members_in_the_same_epoch() {
         repo.restore_run("server", &out, &RestoreOptions::default())
             .await
             .unwrap();
-        assert_eq!(fs::read(out.join("models.json")).unwrap(), settings);
+        assert!(!out.join("models.json").exists());
+        assert_eq!(
+            fs::read(out.join("restore-paused/models.json")).unwrap(),
+            settings
+        );
         assert_eq!(fs::read_dir(out.join("databases")).unwrap().count(), 2);
     }
 }

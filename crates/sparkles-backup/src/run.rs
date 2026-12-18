@@ -343,7 +343,7 @@ pub(crate) fn check_download(root: &Path, m: &Manifest) -> Result<()> {
         if f.path.starts_with("backup/")
             || matches!(
                 f.path.as_str(),
-                "notifications.json" | "watches.json" | "connections.json"
+                "models.json" | "notifications.json" | "watches.json" | "connections.json"
             )
         {
             let paused = root.join("restore-paused").join(&f.path);
@@ -351,5 +351,43 @@ pub(crate) fn check_download(root: &Path, m: &Manifest) -> Result<()> {
             fs::rename(root.join(&f.path), paused)?;
         }
     }
+    Ok(())
+}
+
+/// Disable both direct URLs and named providers before opening a run member.
+/// Keep the original bytes for reinstatement and leave vector search available.
+pub(crate) fn pause_embeddings(dir: &Path, paused: &Path, name: &str) -> Result<()> {
+    use sparkles_core::vector::{VectorConfigFile, config::CONFIG_FILE};
+    let Some(bytes) = read(dir, CONFIG_FILE)? else {
+        return Ok(());
+    };
+    let mut config: VectorConfigFile =
+        serde_json::from_slice(&bytes).map_err(|e| BackupError::invalid_backup(CONFIG_FILE, e))?;
+    config
+        .validate()
+        .map_err(|e| BackupError::invalid_backup(CONFIG_FILE, e))?;
+    if config
+        .indexes
+        .values()
+        .all(|index| index.embedding.is_none())
+    {
+        return Ok(());
+    }
+    for index in config.indexes.values_mut() {
+        index.embedding = None;
+    }
+    let original = paused.join("databases").join(name);
+    fs::create_dir_all(&original)?;
+    let active = dir.join(CONFIG_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&active, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&active, original.join(CONFIG_FILE))?;
+    fs::write(
+        active,
+        serde_json::to_vec_pretty(&config).expect("vector settings serialize"),
+    )?;
     Ok(())
 }

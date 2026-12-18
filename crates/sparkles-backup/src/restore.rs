@@ -253,7 +253,7 @@ impl Repository {
             .into());
         }
         if !m.is_run() {
-            return self.restore_dataset(m, tmp, o, &security, lock).await;
+            return self.restore_dataset(m, tmp, o, &security, lock, None).await;
         }
         if m.repository_id != self.id() || o.identity == Identity::New || o.in_place_head.is_some()
         {
@@ -276,6 +276,7 @@ impl Repository {
         m.members = members;
         crate::run::check_download(tmp, &m)?;
         sync_tree(tmp)?;
+        let paused = tmp.join("restore-paused");
         let databases = tmp.join("databases");
         std::fs::create_dir(&databases)?;
         let member_options = RestoreOptions {
@@ -288,9 +289,12 @@ impl Repository {
             let path = databases.join(&ds.dataset.name);
             std::fs::create_dir(&path)?;
             let report = self
-                .restore_dataset(ds, &path, &member_options, &security, lock)
+                .restore_dataset(ds, &path, &member_options, &security, lock, Some(&paused))
                 .await?;
             checks.insert(report.backup.dataset.name, report.check.unwrap_or_default());
+        }
+        if paused.try_exists()? {
+            sync_tree(&paused)?;
         }
         sync_dir(&databases)?;
         sync_dir(tmp)?;
@@ -312,6 +316,7 @@ impl Repository {
         o: &RestoreOptions,
         security: &crate::security::Security,
         lock: &LockGuard,
+        paused: Option<&Path>,
     ) -> std::result::Result<RestoreReport, Failure> {
         let t0 = Instant::now();
         let name = &m.name;
@@ -329,6 +334,9 @@ impl Repository {
             .await?;
         o.ctl.check()?;
 
+        if let Some(paused) = paused {
+            crate::run::pause_embeddings(tmp, paused, &m.dataset.name)?;
+        }
         let source = ForkedFrom {
             id: m.dataset.id,
             seq: m.commit.seq,

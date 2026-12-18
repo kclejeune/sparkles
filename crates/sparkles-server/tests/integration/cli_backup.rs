@@ -1753,8 +1753,13 @@ struct Server {
 
 impl Server {
     fn start(data: &Path) -> Server {
+        Self::start_with(data, &[])
+    }
+
+    fn start_with(data: &Path, args: &[&str]) -> Server {
         let (child, port) = common::ServerProcess::start(
             common::serve()
+                .args(args)
                 .arg("--data")
                 .arg(data)
                 .env_remove("SPARKLES_BACKUP_CONFIG"),
@@ -2422,7 +2427,11 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
             ],
             1,
         );
-        assert_eq!(out.join("models.json").exists(), name == "whole");
+        assert!(!out.join("models.json").exists());
+        assert_eq!(
+            out.join("restore-paused/models.json").exists(),
+            name == "whole"
+        );
         assert_eq!(sparkles::Catalog::inspect(&out).unwrap().len(), count);
         let catalog = sparkles::Catalog::open(&out, Default::default()).unwrap();
         let ds = catalog.get("alpha").unwrap();
@@ -2579,4 +2588,99 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
         0,
     );
     assert_eq!(sparkles::Catalog::inspect(&restored).unwrap().len(), 2);
+}
+
+#[test]
+fn restored_server_sends_no_embeddings_until_reinstated() {
+    use sparkles::vector::embed::mock::MockProvider;
+    use std::fs;
+
+    let mock = MockProvider::start(8);
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    let out = h.join("restored");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        let ds = catalog.create("wiki", &Default::default()).unwrap();
+        ds.update(r#"INSERT DATA { <urn:a> <urn:label> "private text" }"#)
+            .unwrap();
+    }
+    // A direct URL bypasses model resolution, so moving models.json alone
+    // would leave a live worker on the first writable startup.
+    let vectors = serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1,
+        "indexes": {
+            "names": {"predicate":"urn:emb","dimension":8,"embedding":{
+                "model":"mock-model","url":mock.url(),"predicates":["urn:label"]
+            }},
+            "plain": {"predicate":"urn:other","dimension":8}
+        }
+    }))
+    .unwrap();
+    let models = br#"{"format":1,"roles":{}}"#;
+    let path = "databases/wiki/vector.json";
+    fs::write(data.join(path), &vectors).unwrap();
+    fs::write(data.join("models.json"), models).unwrap();
+    expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--whole-server",
+            "--repo",
+            "src",
+            "--name",
+            "nightly",
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "restore-server",
+            "nightly",
+            "--data",
+            s(&out),
+            "--repo",
+            "src",
+        ],
+        0,
+    );
+
+    let start = || Server::start_with(&out, &["--outbound-allow-private"]);
+    let wait_for_request = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mock.state().requests == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "embedding worker did not contact the mock"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    {
+        let server = start();
+        let index = server.get("/$/vector/wiki/names");
+        if !index["embedding"].is_null() {
+            wait_for_request();
+        }
+        assert_eq!(mock.state().requests, 0);
+        assert!(index["embedding"].is_null(), "{index}");
+        assert_eq!(server.get("/$/vector/wiki/plain")["predicate"], "urn:other");
+    }
+    assert_eq!(mock.state().requests, 0);
+    assert!(!out.join("models.json").exists());
+    let paused = out.join("restore-paused");
+    assert_eq!(fs::read(paused.join(path)).unwrap(), vectors);
+    assert_eq!(fs::read(paused.join("models.json")).unwrap(), models);
+    fs::copy(paused.join(path), out.join(path)).unwrap();
+    fs::copy(paused.join("models.json"), out.join("models.json")).unwrap();
+    let _server = start();
+    wait_for_request();
+    assert_eq!(mock.state().inputs, ["private text"]);
 }

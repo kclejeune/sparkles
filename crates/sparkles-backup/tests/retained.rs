@@ -213,6 +213,9 @@ fn retained_capture_omits_temporary_and_quarantined_files() {
         "gen-0001/test.tmp",
         "gen-0001/file.deleting",
         "gen-0001/commits.bin.corrupt-123",
+        "gen-0002/test.tmp",
+        "gen-0002/file.deleting",
+        "gen-0002/commits.bin.corrupt-123",
     ];
     for path in paths {
         std::fs::write(dir.join(path), b"skip").unwrap();

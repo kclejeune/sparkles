@@ -111,10 +111,7 @@ impl Retained {
                     let name = entry.file_name().into_string().map_err(|_| {
                         sparkles_core::Error::Corrupt("invalid generation filename".into())
                     })?;
-                    if !name.ends_with(".tmp")
-                        && !name.ends_with(".deleting")
-                        && !name.starts_with("commits.bin.corrupt-")
-                        && !entry.file_type()?.is_dir()
+                    if BackupCapture::include_generation_file(&name) && !entry.file_type()?.is_dir()
                     {
                         open(format!("{}/{name}", g.name), FileKind::Immutable)?;
                     }
