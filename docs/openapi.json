@@ -14412,8 +14412,17 @@
         "anyOf": [
           {
             "properties": {
+              "degradedIndexes": {
+                "items": {
+                  "$ref": "#/components/schemas/DegradedIndex"
+                },
+                "type": "array"
+              },
               "enabled": {
                 "const": false
+              },
+              "state": {
+                "type": "string"
               }
             },
             "required": [
@@ -14587,17 +14596,6 @@
         "description": "The spatial index's configuration and state, or `{enabled: false}`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#geosparql"
-        },
-        "properties": {
-          "degradedIndexes": {
-            "items": {
-              "$ref": "#/components/schemas/DegradedIndex"
-            },
-            "type": "array"
-          },
-          "state": {
-            "type": "string"
-          }
         }
       },
       "GitSyncConfig": {
@@ -32791,8 +32789,17 @@
         "anyOf": [
           {
             "properties": {
+              "degradedIndexes": {
+                "items": {
+                  "$ref": "#/components/schemas/DegradedIndex"
+                },
+                "type": "array"
+              },
               "enabled": {
                 "const": false
+              },
+              "state": {
+                "type": "string"
               }
             },
             "required": [
@@ -32882,17 +32889,6 @@
         "description": "The full-text index's configuration and state, or `{enabled: false}`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#full-text-search"
-        },
-        "properties": {
-          "degradedIndexes": {
-            "items": {
-              "$ref": "#/components/schemas/DegradedIndex"
-            },
-            "type": "array"
-          },
-          "state": {
-            "type": "string"
-          }
         }
       },
       "TokenCreated": {

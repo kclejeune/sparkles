@@ -6,15 +6,11 @@
 
 use super::*;
 
-/// `{enabled: false}`, the answer when a feature is off.
+/// A disabled index can have diagnostics when its settings failed to load.
+/// Keep these fields on this variant so clients can narrow by `enabled`.
 fn disabled() -> J {
-    obj_schema! { *"enabled": const_val(false) }
-}
-
-// Keep both existing status variants intact. Optional diagnostics apply to
-// the response as a whole, including an index whose settings failed to load.
-fn index_health_properties() -> J {
-    props! {
+    obj_schema! {
+        *"enabled": const_val(false),
         "state": string(),
         "degradedIndexes": sref_array("DegradedIndex"),
     }
@@ -388,7 +384,6 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
                 "message": string(),
             },
         ])
-        .extra("properties", index_health_properties())
         .doc(
             "The full-text index's configuration and state, or `{enabled: false}`.",
             "full-text-search",
@@ -511,7 +506,6 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
                 "files": obj_schema! { *"bytes": int(), *"opened": boolean() },
             },
         ])
-        .extra("properties", index_health_properties())
         .doc("The spatial index's configuration and state, or `{enabled: false}`.", "geosparql"),
     );
 }

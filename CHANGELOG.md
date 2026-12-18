@@ -3921,6 +3921,10 @@ each evaluation child.
 
 ### Compatibility
 
+A disabled full-text or spatial index can report `state` and `degradedIndexes`
+when its settings cannot be read. Both status responses keep `enabled` as the
+discriminator for generated clients.
+
 The OpenAPI description of Explain and stored queries keeps boolean values for
 `reasoning` and lists the same string values as SPARQL queries. The Rust client
 retries a submitted write only when a complete JSON refusal explicitly confirms

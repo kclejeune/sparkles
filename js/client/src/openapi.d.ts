@@ -8872,10 +8872,9 @@ export interface components {
         /** @description The spatial index's configuration and state, or `{enabled: false}`. */
         GeoStatus: {
             degradedIndexes?: components["schemas"]["DegradedIndex"][];
-            state?: string;
-        } | {
             /** @constant */
             enabled: false;
+            state?: string;
         } | {
             commit: number;
             config: components["schemas"]["GeoConfig"];
@@ -14514,10 +14513,9 @@ export interface components {
         /** @description The full-text index's configuration and state, or `{enabled: false}`. */
         TextStatus: {
             degradedIndexes?: components["schemas"]["DegradedIndex"][];
-            state?: string;
-        } | {
             /** @constant */
             enabled: false;
+            state?: string;
         } | {
             config: components["schemas"]["TextConfig"];
             diskBytes: number;
