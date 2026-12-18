@@ -637,7 +637,7 @@ fn has(list: &[Ex], x: Ex) -> bool {
 /// heap buffer when `r` has no strict superroles (`sup.len() <= 1`), uses the branchless
 /// 4-wide scan for small hierarchies, and falls back to binary search for larger ones.
 #[inline(always)]
-fn role_sub_sup(r: Role, sup: &[Role], s: Role) -> bool {
+pub(super) fn role_sub_sup(r: Role, sup: &[Role], s: Role) -> bool {
     if r == s {
         return true;
     }
@@ -1958,6 +1958,73 @@ impl SuccessorProofs {
     }
 }
 
+/// Frozen proof rows and R3 filler lists mostly contain distinct ids.
+/// Partition by swapping each id with the first one at or above the
+/// pivot, even on a miss. Two such ids can trade places freely. This
+/// avoids a branch on every comparison. Recurse on the shorter half
+/// and fall back to the three-way sort for duplicates or deep partitions.
+pub(super) fn sort_expression_ids(
+    row: &mut [Ex],
+    tick: &mut impl FnMut(usize) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let depth = 2 * (usize::BITS - row.len().leading_zeros());
+    partition_ids(row, depth, tick)
+}
+
+fn partition_ids(
+    mut row: &mut [Ex],
+    mut depth: u32,
+    tick: &mut impl FnMut(usize) -> Result<(), ()>,
+) -> Result<(), ()> {
+    while row.len() > 12 {
+        let last = row.len() - 1;
+        let mid = row.len() / 2;
+        let (a, b, c) = (row[0], row[mid], row[last]);
+        if depth == 0 || a == b || b == c || a == c {
+            return super::dl_rules::sort_polled_keys(row, tick);
+        }
+        depth -= 1;
+        let pivot = a.max(b).min(a.min(b).max(c));
+        row.swap(
+            if pivot == b {
+                mid
+            } else if pivot == a {
+                0
+            } else {
+                last
+            },
+            last,
+        );
+        let mut boundary = 0;
+        for i in 0..last {
+            tick(1)?;
+            let small = row[i] < pivot;
+            row.swap(boundary, i);
+            boundary += usize::from(small);
+        }
+        row.swap(boundary, last);
+        let (left, right) = row.split_at_mut(boundary);
+        let right = &mut right[1..];
+        let (small, large) = if left.len() < right.len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        partition_ids(small, depth, tick)?;
+        row = large;
+    }
+    for i in 1..row.len() {
+        tick(1)?;
+        let mut j = i;
+        while j > 0 && row[j - 1] > row[j] {
+            tick(1)?;
+            row.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    Ok(())
+}
+
 impl Run<'_> {
     fn proof_poll(&self) -> bool {
         if self.stopped() {
@@ -2148,7 +2215,7 @@ impl Run<'_> {
             } else if expand && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
                 visit(i as Ex, &mut tick, &mut |e| proofs.labels.push(e)).ok()?;
             }
-            super::dl_rules::sort_polled(&mut proofs.labels[start..], &mut tick).ok()?;
+            sort_expression_ids(&mut proofs.labels[start..], &mut tick).ok()?;
         }
         proofs.at.push(proofs.labels.len());
         held.bytes = 0;
@@ -15179,6 +15246,37 @@ mod hot_loop_opt_tests {
             partial: false,
             steps: false,
         }
+    }
+
+    #[test]
+    fn proof_rows_sort_exactly_and_can_stop_mid_partition() {
+        for n in [0, 1, 12, 13, 32, 129, 4096] {
+            let mut row: Vec<Ex> = (0..n).map(|x: Ex| x.wrapping_mul(0x9e37_79b9)).collect();
+            let mut expected = row.clone();
+            expected.sort_unstable();
+            for depth in [32, 1] {
+                partition_ids(&mut row, depth, &mut |_| Ok(())).unwrap();
+                assert_eq!(row, expected);
+                row.reverse();
+            }
+        }
+        let mut repeats: Vec<Ex> = (0..256).map(|i| (i * 7) % 17).collect();
+        let mut reference = repeats.clone();
+        reference.sort_unstable();
+        sort_expression_ids(&mut repeats, &mut |_| Ok(())).unwrap();
+        assert_eq!(repeats, reference);
+        let mut row: Vec<Ex> = (0..256).rev().collect();
+        let mut visits = 0;
+        assert!(
+            partition_ids(&mut row, 16, &mut |_| {
+                visits += 1;
+                if visits == 32 { Err(()) } else { Ok(()) }
+            })
+            .is_err()
+        );
+        assert_eq!(visits, 32);
+        row.sort_unstable();
+        assert!(row.into_iter().eq(0..256));
     }
 
     #[test]
