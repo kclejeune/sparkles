@@ -6091,7 +6091,6 @@ fn classify_inner(
     // Avoid saturating a large assertion graph twice for a single
     // refinement. Every lower lemma is optional. A failed prepass
     // releases its scratch and leaves the normal schedule intact.
-    let mut seeded_lower = false;
     if rows.len() >= 100_000
         && individuals.len() >= 10_000
         && object_assertions == 0
@@ -6137,7 +6136,6 @@ fn classify_inner(
                 }
                 lower.truncate(end);
                 meter.settle(mark, old, kept);
-                seeded_lower = true;
             }
             Ok(None) | Err(Error::Memory { .. }) => meter.settle(mark, 0, 0),
             Err(e) => return Err(e),
@@ -6642,9 +6640,10 @@ fn classify_inner(
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
     let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
-    let refinements = if seeded_lower {
-        0
-    } else if (medium_plain && guardable && !individuals.is_empty())
+    // A bottom-local axiom can be invisible to the terminology seed but
+    // supply a counted or guarded lemma on the full lower bound. Check
+    // that bound even after seeding. The empty delta needs no saturation.
+    let refinements = if (medium_plain && guardable && !individuals.is_empty())
         || prefer_profiles
         || (allow_tableau
             && large_ontology

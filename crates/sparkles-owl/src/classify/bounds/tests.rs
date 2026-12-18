@@ -7425,6 +7425,49 @@ fn lower_seed_uses_only_proved_common_supers_and_can_decline() {
 }
 
 #[test]
+fn full_lower_refines_a_seed_missing_bottom_local_disjointness() {
+    // The module for Choice, Left, Right, Pair and F has no reason
+    // to include Outside or its disjointness with Left. The full
+    // bound must still derive the remaining disjunct for Root.
+    let mut input: Vec<_> = kinds(
+        "SubClassOf(:Choice ObjectUnionOf(:Left :Right))
+         SubClassOf(:Pair ObjectExactCardinality(2 :r :F))
+         SubClassOf(:Root :Choice) SubClassOf(:Root :Outside)
+         DisjointClasses(:Outside :Left)",
+    )
+    .into_iter()
+    .collect();
+    for i in 0..10_000 {
+        input.push(K::ClassAssertion(
+            C::Class(class("Root")),
+            Individual::Named(NamedIndividual::new(format!("urn:bounds:i{i}"))),
+        ));
+    }
+    let mut rows: Vec<_> = input.iter().collect();
+    rows.resize(100_000, input.last().unwrap());
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let session = Session {
+        limits: &limits,
+        admitted: &std::sync::Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let mut effort = Effort::default();
+    let mut sat = Saturation::new();
+    let (ok, tax, _) = classify_inner(&mut sat, &rows, &session, 0, true, &mut effort, false, None)
+        .unwrap()
+        .unwrap();
+    assert!(ok && tax.is_subclass(&class("Root"), &class("Right")));
+    assert!(!tax.is_subclass(&class("Choice"), &class("Right")));
+    assert_eq!(effort.tableau, 0);
+    assert_eq!(effort.settled, 0);
+}
+
+#[test]
 fn counted_refinement_keeps_the_second_pass_for_moved_unions() {
     const LARGE: usize = 256 << 20;
     assert!(single_counted_refinement(true, false, LARGE));

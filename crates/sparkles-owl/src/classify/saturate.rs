@@ -4538,13 +4538,28 @@ impl<'r, 'a> Out<'r, 'a> {
 
     #[inline]
     fn reserve(&mut self, bytes: usize, memory_only: bool) -> bool {
+        self.reserve_inner::<false>(bytes, memory_only)
+    }
+
+    /// Optional worker storage competes with queued messages and dynamic
+    /// contexts. Decide and debit under the same lock as a slab refill.
+    #[inline]
+    fn reserve_inner<const OPTIONAL: bool>(&mut self, bytes: usize, memory_only: bool) -> bool {
+        if OPTIONAL {
+            debug_assert!(memory_only && self.run.bounds.charge.is_none());
+        }
         if bytes > isize::MAX as usize {
             self.speculative_overflow();
             return false;
         }
         if !self.run.serialized_admission {
             let waiting = (!memory_only).then(|| self.run.queued.load(Ordering::Relaxed));
-            let Some(held) = self.run.debit_or_stop(bytes) else {
+            let debit = if OPTIONAL {
+                self.run.try_debit(bytes)
+            } else {
+                self.run.debit_or_stop(bytes)
+            };
+            let Some(held) = debit else {
                 return false;
             };
             let mut debit = ReservationDebit {
@@ -4563,7 +4578,7 @@ impl<'r, 'a> Out<'r, 'a> {
             debit.bytes = 0;
             return true;
         }
-        if self.outbox.use_credit_slab && bytes <= self.outbox.local_credit {
+        if !OPTIONAL && self.outbox.use_credit_slab && bytes <= self.outbox.local_credit {
             if memory_only {
                 if self.run.stopped() {
                     return false;
@@ -4618,6 +4633,9 @@ impl<'r, 'a> Out<'r, 'a> {
                     need
                 };
                 let Some(next_committed) = ledger.committed.checked_add(want) else {
+                    if OPTIONAL {
+                        return false;
+                    }
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
                         self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
@@ -4629,6 +4647,9 @@ impl<'r, 'a> Out<'r, 'a> {
                     return false;
                 };
                 let Some(used) = self.run.estimate_memory(next_committed, ledger.queued) else {
+                    if OPTIONAL {
+                        return false;
+                    }
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
                         self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
@@ -4641,6 +4662,14 @@ impl<'r, 'a> Out<'r, 'a> {
                 };
                 #[cfg(test)]
                 super::admission_test::hit(super::admission_test::Point::Observed);
+                if OPTIONAL
+                    && self.run.bounds.max_memory.is_some_and(|m| {
+                        used.checked_add(WORKER_CREDIT_HEADROOM)
+                            .is_none_or(|u| u > m)
+                    })
+                {
+                    return false;
+                }
                 if self.run.bounds.max_memory.is_some_and(|m| used > m) {
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
@@ -4915,14 +4944,7 @@ impl Sink for Out<'_, '_> {
             return None;
         }
         if self.outbox.fillers.is_empty() {
-            if self.run.bounds.max_memory.is_some_and(|m| {
-                self.run
-                    .memory
-                    .load(Ordering::Relaxed)
-                    .saturating_add(64 << 20)
-                    > m
-            }) || !self.admit_data(FILLER_BYTES)
-            {
+            if !self.reserve_inner::<true>(FILLER_BYTES, true) {
                 self.outbox.cache_fillers = false;
                 return None;
             }
@@ -12106,13 +12128,22 @@ mod horn_accounting_tests {
     fn worker_filler_table_respects_headroom_and_releases_its_grant() {
         let f = fixture();
         let ctx = Contexts::new();
-        for (headroom, admitted) in [(1 << 20, false), (128 << 20, true)] {
+        let minimum = super::super::horn_rules::FILLER_BYTES + WORKER_CREDIT_HEADROOM;
+        let queued = (64 << 20) / size_of::<Concl>() + 1;
+        for (headroom, waiting, admitted) in [
+            (minimum, 1, false),
+            (minimum + size_of::<Concl>(), 1, true),
+            (64 << 20, queued, false),
+            (minimum + queued * size_of::<Concl>(), queued, true),
+        ] {
             let b = Bounds {
                 base_memory: 1024,
                 max_memory: Some(1024 + headroom),
                 ..bounds(false)
             };
             let run = &run(&f.ix, &ctx, &b);
+            run.admission.lock().queued = waiting as isize;
+            run.queued.store(waiting as isize, Ordering::Relaxed);
             let root = f.root;
             let mut outbox = Outbox {
                 cache_fillers: true,
