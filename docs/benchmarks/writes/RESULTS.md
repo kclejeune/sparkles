@@ -511,6 +511,7 @@ Inferred-view rounds matched one-off queries (17.5 ms RDFS team sizes, 6.3 ms RD
 | Aggregates and correlated `EXISTS` in views | `stanley` (Intel Core Ultra X7 358H, 16 threads, `RAYON_NUM_THREADS=12`) | Sparkles `1f051759` | `aggregate_pass_against_recompute-stanley-1f051759.log` |
 | Ordered windows in views (200k people) | `wally` (Intel Core i7-12800H, 20 threads) | Sparkles `1396fa6c`, 2026-11-21 | [2026-11-21-ordered-windows-wally](runs/2026-11-21-ordered-windows-wally/README.md) |
 | Incremental view gate baseline | `forge` (12 Rayon threads) | Sparkles `64391e7f` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-incr-gate-forge-64391e7f/record.json), [run.sh.txt](runs/2026-11-01-incr-gate-forge-64391e7f/run.sh.txt) |
+| Pre-Wave D write churn screen and cold reopen parity | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 2 A,B,B,A rounds of 500 commits | [atlas-writes-results.txt](../synthetic/records/step4-baseline-b6365e2e8/atlas-writes-results.txt), [summary](../synthetic/RESULTS.md#quiet-atlas-write-screen-and-reopen-durability) |
 
 <!-- Immutable run records link to these historical fragments. -->
 

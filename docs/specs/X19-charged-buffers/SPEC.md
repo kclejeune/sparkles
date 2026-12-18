@@ -272,9 +272,27 @@ measured at most 8,915 bytes above the ledger inside a pull and 8,251 bytes
 above it afterward. The ledger never exceeded the heap after a pull. The
 test also stops at the first spill read to check run writing independently.
 The ordered 4,096-row sweep retained every fit from `55cfccef0` without
-slack. These checks qualify memory accounting. Item 1193 remains open for
-the instruction counts and Intel timings required by criterion 4. Item 1187
-covers the in-memory sort and shared expression decoding.
+slack. Merge frames then added reuse of adjacent `Arc`-backed text keys and
+stepped decode credit (`856f7c008`, `fc11363bb`). Quiet `atlas` instruction
+counts and CPU timings comparing `55cfccef0` against `b6365e2e8` across six
+A,B,B,A rounds on one pinned thread closed criterion 4 for item 1193. Under a
+2 MiB spill cap, `order-by-expr-spill` stayed within the instruction noise
+floor (`2.979G` to `2.973G`, B/A `0.9982`, CPU-time B/A `1.016`),
+`order-by-few-keys` dropped 9.5% in instructions and 12.4% in CPU time
+(`3.955G` to `3.581G`, B/A `0.9054`, CPU-time B/A `0.876`), and
+`order-by-many-keys` dropped 26.3% in instructions and 28.5% in CPU time
+(`2.392G` to `1.764G`, B/A `0.7372`, CPU-time B/A `0.715`). On the paired
+unbounded screen, `expr-order-key`, `group-avg`, `range-topk`,
+`two-hop-count`, `distinct-join` (auto) and `distinct-obj` (auto) stayed
+within the noise floor, `knows-reach` dropped 30.1% in instructions and 21.8%
+auto / 21.4% streaming in CPU time, and `order-by-full` (`1.0222` / `1.0221`),
+`star-join` (`1.0127` / `1.0133`), `optional-chain` (`1.0095` / `1.0094`),
+`distinct-join` streaming (`1.0023`) and `distinct-obj` streaming (`0.9934`)
+flagged across the combined Step 4 range. Raw tables live in
+[atlas-1193-unbounded-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
+and
+[atlas-1193-spilled-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
+Item 1187 covers the in-memory sort and shared expression decoding.
 
 Roadmap item 1183 shipped with the move of DISTINCT. A timing run on `forge` compared
 74f229b9, the build before the move, with 62f72e53 at 1.05M quads, with one Rayon thread

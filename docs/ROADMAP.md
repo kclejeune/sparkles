@@ -24,27 +24,20 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 
 ## Delivery checks
 
-These remaining delivery checks come before any work in Waves D, E, F or G.
-Completed checks are archived in the
+Pre-Wave D delivery checks are complete and archived in the
 [changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
-[specification outcomes](specs/README.md), and extension evaluations live in the
-[extension decision records](specs/EXTENSION-DECISIONS.md). Verified
-improvements ship as they are ready.
-
-### Test the limits
-
-The remaining [scale checks](ROADMAP-DETAILS.md#test-the-limits) run matched
-batch query and write screens and external sort timings on quiet Intel
-hardware. Completed Step 4 implementations and the closed directed-closure
-check are archived in the [changelog](../CHANGELOG.md#test-the-limits). Each
-test checks answers against a reference, and the
+[specification outcomes](specs/README.md). Remaining wave prerequisites live in
+the [engineering index](ROADMAP-DETAILS.md#delivery-checks), extension
+evaluations live in the
+[extension decision records](specs/EXTENSION-DECISIONS.md), and the
 [benchmark reports](BENCHMARKS.md) explain how to reproduce every measurement.
+Verified improvements ship as they are ready.
 
 ## Delivery priorities
 
-Once the remaining delivery checks pass, the following waves cover the remaining
-work. When an earlier check already proves a requirement, carry that evidence
-forward and test only the gaps.
+The following waves order the remaining work, starting with Wave D. When an
+earlier check already proves a requirement, carry that evidence forward and
+test only the gaps.
 
 ### Wave D. Core database and standards completeness
 

@@ -47,6 +47,16 @@ Both the original sorter at `55cfccef0` and the revised sorter returned
 all 4,096 ordered keys in the separate budget sweep at every 16 KiB step
 from 64 through 512 KiB. Both refused the three lower steps.
 
+On quiet `atlas` (13th Gen Intel Core i5-13500, kernel `7.3.3`, server CPU 2,
+client CPU 3, `RAYON_NUM_THREADS=1`, six A,B,B,A rounds comparing `55cfccef0`
+against `b6365e2e8`), the 2 MiB spilled external sort screen reduced
+`order-by-few-keys` instructions by 9.5% (`3.955G` to `3.581G`, B/A `0.9054`,
+CPU-time B/A `0.876`) and `order-by-many-keys` instructions by 26.3% (`2.392G`
+to `1.764G`, B/A `0.7372`, CPU-time B/A `0.715`), while `order-by-expr-spill`
+stayed within the noise floor (`2.979G` to `2.973G`, B/A `0.9982`, CPU-time
+B/A `1.016`). The full unbounded and spilled tables live in the
+[quiet atlas external sort summary](../synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings).
+
 ### Server memory and index size
 
 Resident sets (`VmRSS` / `VmHWM`) and on-disk index sizes from the synthetic suite (lower
@@ -315,6 +325,7 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 | Conditional merge automatic admission (10.5M) | `forge` (quiet, CPU 2/4 pinned, binaries built on `wally`) | Release build (`rustc 1.99.1`, `mbx 1.31.0`), 2026-12-01 | [conditional-merge-forge-2026-12-01](records/conditional-merge-forge-2026-12-01/README.md) |
 | Bounded spill probe (4 MiB and 16 MiB) | `forge` (8 threads) | Release-on-finish `8ca35daa` | Inline probe output |
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
+| External sort instruction counts and CPU timings (unbounded and 2 MiB spill) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [atlas-1193-unbounded-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
 
 <!-- Immutable run records link to these historical fragments. -->
 

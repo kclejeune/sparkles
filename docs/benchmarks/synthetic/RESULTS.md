@@ -299,6 +299,86 @@ queries and 8–51% on large row exports (`export-500k`, `optional-chain`, `star
 `order-by-full`), while running faster on grouped aggregates and 10.5M `minus`/`not-exists`.
 One-thread short-query ratios reflect a ~2 ms client wall floor rather than executor cost.
 
+## Pre-Wave D quiet Intel baseline
+
+The archived Step 4 records under `records/step4-baseline-b6365e2e8/` qualify
+`forge` and `atlas` separately. Timings are never pooled or compared across
+hosts.
+
+### Quiet forge executor matrix
+
+On `forge` (13th Gen Intel Core i5-13500, kernel `7.3.3`, commit `b6365e2e8`),
+the 31-query eager-against-streaming matrix ran at 1.05M and 10.5M triples on
+1 and 12 Rayon threads across two A,B,B,A rounds with 3 warm-up and 10 timed
+requests per query and server. All 248 eager and streaming answer checks
+matched.
+
+| Cell | Queries | Streaming / eager geometric mean | Raw record |
+|---|---:|---:|---|
+| 1.05M triples, 1 thread | 31 | 1.042 | [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md) |
+| 1.05M triples, 12 threads | 31 | 1.049 | [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md) |
+| 10.5M triples, 1 thread | 31 | 1.027 | [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md) |
+| 10.5M triples, 12 threads | 31 | 1.033 | [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md) |
+
+At 12 threads, streaming leads on large row transfers and joins such as
+`export-500k` (`0.528` at 1.05M and `0.507` at 10.5M), `optional-count`
+(`0.774` and `0.433`), `optional-chain` (`0.702` and `0.726`), `order-by-full`
+(`0.762` and `0.789`) and `star-join` (`0.870` and `0.836`), while short
+sub-millisecond queries carry response-hand-off wall overhead and `group-avg`
+runs slower in streaming (`1.350` and `1.697`). The full per-query table and
+check fingerprints live in
+[forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md)
+and
+[forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json).
+
+### Quiet atlas instruction counts and external sort timings
+
+On `atlas` (13th Gen Intel Core i5-13500, kernel `7.3.3`, server CPU 2, client
+CPU 3, `RAYON_NUM_THREADS=1`, spinners on), six A,B,B,A rounds compared
+`55cfccef0` as A against `b6365e2e8` as B for both unbounded queries (5
+warm-up and 30 counted requests) and 2 MiB spilled external sorts (5 warm-up
+and 15 counted requests).
+
+| Query | Mode | A instr/req | B instr/req | B/A | 95% interval | CPU-time B/A |
+|---|---|---:|---:|---:|---|---:|
+| `order-by-expr-spill` (2 MiB spill) | streaming | 2.979G | 2.973G | 0.9982 | 0.9981–0.9983 | 1.016 |
+| `order-by-few-keys` (2 MiB spill) | streaming | 3.955G | 3.581G | 0.9054 | 0.9053–0.9054 | 0.876 |
+| `order-by-many-keys` (2 MiB spill) | streaming | 2.392G | 1.764G | 0.7372 | 0.7371–0.7373 | 0.715 |
+| `knows-reach` (unbounded) | auto | 90.295M | 63.125M | 0.6991 | 0.6990–0.6991 | 0.782 |
+| `knows-reach` (unbounded) | streaming | 90.303M | 63.145M | 0.6993 | 0.6992–0.6993 | 0.786 |
+
+Under the 2 MiB spill cap, sharing repeated text keys and stepped merge decode
+credit cuts `order-by-few-keys` CPU time by 12.4% (`0.876`) and
+`order-by-many-keys` CPU time by 28.5% (`0.715`), while `order-by-expr-spill`
+remains within the instruction noise floor (`0.9982`). On unbounded queries,
+restoring the sorted-frontier reach count cuts `knows-reach` instructions by
+30.1% and CPU time by 21.8% in auto mode (`0.782`) and 21.4% in streaming mode
+(`0.786`). Unbounded `expr-order-key`, `group-avg`, `range-topk`,
+`two-hop-count`, `distinct-join` (auto) and `distinct-obj` (auto) stay within
+the noise floor, while `order-by-full` (`1.0222` and `1.0221` instructions,
+`1.060` CPU time), `star-join` (`1.0127` and `1.0133`, `1.008` and `1.021`),
+`optional-chain` (`1.0095` and `1.0094`, `1.068` and `1.064`),
+`distinct-join` streaming (`1.0023`, `1.014`) and `distinct-obj` streaming
+(`0.9934`, `0.995`) flag across the combined Step 4 changes. Raw tables live in
+[atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
+and
+[atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
+
+### Quiet atlas write screen and reopen durability
+
+On `atlas`, two A,B,B,A rounds (eight 500-commit single-triple churn runs)
+compared `55cfccef0` against `0048fc62e` with zero write errors and exact
+cold-reopen parity at `1,053,001` quads.
+
+| Revision | Rounds | Throughput range (commits/s) | Median commits/s | Median p50 (ms) | p99 range (ms) | Reopen quads |
+|---|---:|---|---:|---:|---|---:|
+| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.648 | 1.108–1.796 | 1,053,001 |
+| `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.651 | 0.974–1.824 | 1,053,001 |
+
+Per-round ratios overlap across the alternating arms, indicating no material
+serial write regression. Raw per-round lines live in
+[atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt).
+
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
@@ -310,6 +390,9 @@ One-thread short-query ratios reflect a ~2 ms client wall floor rather than exec
 | Cold first-request warm-up vs. Oxigraph | `forge` | Sparkles `b1f206b9`, 2026-11-02 | [2026-11-02-first-request-forge](runs/2026-11-02-first-request-forge/validation.json) |
 | Separate Wally `optional-chain` profile (10.5M) | `wally` (Core i7-12800H, 26 GiB cap) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json), [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) |
 | Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
+| Pre-Wave D eager-against-streaming matrix | `forge` (Intel Core i5-13500, kernel `7.3.3`) | Sparkles `b6365e2e8`, 31 queries × 1.05M and 10.5M × 1 and 12 threads, 2 A,B,B,A rounds | [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md), [forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json) |
+| Pre-Wave D unbounded and 2 MiB spilled external sort screen | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
+| Pre-Wave D write churn screen and cold reopen check | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 2 A,B,B,A rounds of 500 commits | [atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt) |
 
 <!-- Immutable run records link to these historical fragments. -->
 

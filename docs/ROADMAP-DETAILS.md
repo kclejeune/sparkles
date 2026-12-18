@@ -55,14 +55,12 @@ Value estimates in Tiers 1 to 3 describe expected impact.
 
 ## Delivery checks
 
-| Order | Work | What lets the next step proceed |
-|---|---|---|
-| Step 4 | [Test the limits](#test-the-limits) | Quiet Intel measurements with verified answers complete the batch query and write screens and external sort timings before Wave D begins. |
-
-Completed delivery checks are archived in the
+Pre-Wave D delivery checks are complete and archived in the
 [changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
-[specification outcomes](specs/README.md). Extension evaluations are recorded in the
-[extension decision records](specs/EXTENSION-DECISIONS.md).
+[specification outcomes](specs/README.md). Extension evaluations are recorded in
+the [extension decision records](specs/EXTENSION-DECISIONS.md), and the quiet
+Intel Pre-Wave D baseline records live in the
+[synthetic benchmark results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline).
 
 Work on independent checks in parallel as soon as their inputs are stable.
 A change to a shared interface needs one agreed example of success and one
@@ -82,33 +80,6 @@ Wave G extensions begin.
 | Executable answer contracts for merges | Validate portable read receipts and C31 merge requests (1139), then test access changes, moved heads, expiry and incomplete evaluations. |
 | Lossless Arrow result batches | Establish the byte limit and lifetime of cursor buffers across clients under 1306. |
 | Deferred extensions | Reopen first changed answer, retrieval explanations, federated consistency records or offline reproductions only when the prerequisites and evidence in [extension decisions](specs/EXTENSION-DECISIONS.md) are met. |
-
-### Test the limits
-
-Choose a workload where faster execution changes what someone can do. Set a latency
-or memory target, verify the answers and compare both variants under the same
-conditions. Keep the raw evidence and record any cost that needs recovery.
-The Step 4 storage, search, SPARQL execution, inference and operations budget
-implementations are archived in the [changelog](../CHANGELOG.md#test-the-limits),
-and item 1753 closed with the
-[quiet-forge directed closure comparison](benchmarks/reasoning/RESULTS.md#directed-closure).
-
-Use the [external sort audit](benchmarks/memory/RESULTS.md#external-sort-memory)
-as the reference for join spill under item 1192. Compare the heap with
-the query ledger during each pull and immediately after it.
-
-For join planning and the bounded exchange, use an isolated build of the
-existing executor candidate. Pin its revision and compare both variants on
-that build. These measurements inform the design. They neither require nor
-authorize the Wave D merge. After the merge, repeat the comparisons against
-the integrated executor before adopting either change under 454 or 857.
-
-#### Storage and queries
-
-| Task | Acceptance | Items |
-|---|---|---|
-| Batch query and write screens | Run matched query and write screens on quiet Intel hardware for the assembled pre-Wave D baseline, verifying answer parity, sub-0.3 ms thresholds and write-path durability and latency before Wave D integration begins. | 452, 469, 470, 471, 472, 473, 1134 |
-| External sort performance | Count instructions per request without a binding budget and confirm external sort overhead with quiet Intel timings under X19 criterion 4, including a spilled `ORDER BY` with few distinct dictionary keys. | 1193 |
 
 ## Delivery priorities
 
@@ -878,7 +849,6 @@ shared contracts. Dependent implementation and scale work follow the named owner
 | 1189 | **A path search under a cursor.** The path search fixture of `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` holds up to 340 KiB above its ledger inside a pull, since its search state is outside the cursor's charges. The streamed reader of item 829 replaces this path. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1190 | **The change log's reader against its ledger.** In `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` the streamed history reader holds up to 8 kB above its ledger inside a pull and keeps up to 228 kB charged above its heap after a pull, rounded upward in decimal kB across the local and granted runs. The overcharge comes from per-change `quad_bytes` counting term `Arc`s shared with the decoded record, while index loads, candidate postings and holes, read-only time-bound resolution and row conversion scratch remain outside the ledger. Move the reader's buffers onto `Charged` buffers with item 1192 and admit the scratch so the fixture meets the exact allowance. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1191 | **The text reader against its ledger.** In `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` the streamed text reader holds up to 13 kB above its ledger inside a pull, keeps up to 819 kB charged after a pull, and peaks in the granted run at 959 kB of ledger for 313 to 407 kB of measured heap across Tantivy segment counts, all rounded upward in decimal kB. Replace the `min(hits, 4096) * 192` byte page estimate in `text::Reader::open` with charged allocations under item 1192 and admit the Tantivy search scratch and predicate-set FST registry so the fixture meets the exact allowance. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
-| 1193 | **External sort performance.** Count instructions per request without a binding budget and confirm the result with Intel timings. Include a spilled `ORDER BY` with few distinct dictionary keys to measure the cost of bypassing the value cache. | [X19 criterion 4](specs/X19-charged-buffers/SPEC.md#acceptance-criteria) | S | 453 |
 | 1194 | **DISTINCT's spill passes against its ledger.** The spilled DISTINCT fixture of `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` holds up to 56 KiB above its ledger inside a pull, an amount that grows with the batch. The set itself is charged by its allocations, so the excess lies in the partitioning, the spill writers' frames or the frames read back. Charge them before they are allocated. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1192 | **Charged buffers in the merge, path, text, history, leaf, top-k, filter and hash join operators.** Move these operators onto `Charged` buffers once their current rewrites under item 829 and the merge items are in. The filter fixture's ledger peaks at 713 KiB for 112 KiB of heap at batches of 4,096 rows, and the spilling hash join holds about 18 KiB above its ledger inside a pull. Then tighten their fixtures' allowances in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` to the exact one. | [X19](specs/X19-charged-buffers/README.md) | M | 453 |
 | 947 | **First-rows inner hash join for small demand.** A LIMIT or ASK over an inner hash join pulls it through the cursor, which builds the hash index of one whole input before its first row. A `LIMIT 1` over the join of two 65,537-row inputs therefore peaks at about 7 MB, where the eager limited join it replaced indexed a prefix of one input. Read both inputs a few rows at a time when the demand is small, as the keyed ripple join does, and measure the memory and time against the whole-input build. | [X14 spec](specs/X14-unified-executor/SPEC.md#outcome) | S | 453 |
