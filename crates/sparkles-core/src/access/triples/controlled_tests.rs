@@ -1265,3 +1265,62 @@ fn write_reifiers_reserves_nothing_when_mask_touches_no_reifiers() {
         "hiding an unrelated base quad must not copy reifiers_ins"
     );
 }
+
+#[test]
+fn pattern_syntax_is_admitted_before_parsing_and_released_on_every_exit() {
+    let snap = crate::store::Store::in_memory(Default::default()).snapshot();
+    let access = owned_by("alice");
+    let rules = access.triples.as_ref().unwrap();
+    let protection = &rules.rules[0].protection;
+    // The generated text fits. Its VALUES syntax does not. A deliberately
+    // invalid tail would give a syntax error if the parser ran first.
+    let query = format!("VALUES ?s {{ {} }} INVALID", "<urn:x> ".repeat(2048));
+    for (cap, syntax) in [(128 << 10, false), (64 << 20, true)] {
+        let preparation = Preparation::new(Control::none(), cap).unwrap();
+        let before = preparation.used();
+        let result = passes(
+            &snap,
+            protection,
+            &query,
+            &rules.caller,
+            &rules.limits,
+            &preparation,
+        );
+        if syntax {
+            assert!(matches!(result, Err(Error::Invalid(_))));
+        } else {
+            assert!(
+                matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory && b.requested == cap + 1)
+            );
+        }
+        assert_eq!(preparation.used(), before);
+    }
+
+    let control = Control::none();
+    let stop = control.cancel.clone();
+    let preparation = Preparation::new(
+        Control {
+            progress: Progress::new(move |_, phase| {
+                if phase == "planning protection pattern" {
+                    stop.cancel();
+                }
+            }),
+            ..control
+        },
+        8 << 20,
+    )
+    .unwrap();
+    let before = preparation.used();
+    assert!(matches!(
+        passes(
+            &snap,
+            protection,
+            "?s <urn:p> ?user",
+            &rules.caller,
+            &rules.limits,
+            &preparation
+        ),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(preparation.used(), before);
+}

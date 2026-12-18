@@ -139,9 +139,9 @@ pub struct QueryOptions {
     pub base_iri: Option<String>,
     /// Maximum rows in an intermediate table or distinct CONSTRUCT graph output.
     pub max_rows: Option<usize>,
-    /// Budget for the estimated memory of intermediate results and retained decoded
-    /// graph output (`None`: unlimited);
-    /// exceeding it fails with [`Error::BudgetExceeded`].
+    /// Budget for intermediate results, retained decoded graph output and
+    /// preparation of a guarded query's read view. Exceeding this limit
+    /// returns [`Error::BudgetExceeded`]. `None` sets no local byte limit.
     pub max_memory_bytes: Option<u64>,
     /// The query's reservation in a server-wide memory pool (see [`pool`]). The server
     /// admits the request and passes the grant it got, and the query grows and shrinks
@@ -289,6 +289,18 @@ pub struct LocalTarget {
 }
 
 impl QueryOptions {
+    /// Whether this request supplies a resource limit or stop condition for
+    /// read-view preparation, independently of result row limits.
+    pub fn has_preparation_controls(&self) -> bool {
+        self.max_memory_bytes.is_some()
+            || self.pool.is_some()
+            || self.grant.is_some()
+            || self.deadline.is_some()
+            || self.timeout.is_some()
+            || self.cancel.is_some()
+            || self.cancellation.is_some()
+    }
+
     /// The grant a query under these options holds: the one given, else an empty one from
     /// the pool.
     pub(crate) fn query_grant(&self) -> Option<Arc<pool::PoolGrant>> {
@@ -1146,9 +1158,18 @@ fn make_ctx_input_policy(
 ) -> Result<Ctx> {
     #[cfg(feature = "geo")]
     let op_vertices = snap.geo_op_vertices;
-    let (mut ctx, graphs) = match source {
-        Some(source) => make_source_ctx_policy(source, opts, prepared_policy)?,
-        None => {
+    let (mut ctx, graphs) = match (source, &opts.graphs) {
+        (Some(source), _) => make_source_ctx_policy(source, opts, prepared_policy)?,
+        // The eager, prepared and cursor entry points all construct their
+        // context here. Keep the prepared owner in Ctx through the last result.
+        (None, Some(policy))
+            if parent.is_none() && inherited.is_none() && opts.has_preparation_controls() =>
+        {
+            let preparation = crate::access::Preparation::for_request(opts)?;
+            let view = policy.masked_controlled(&snap, &preparation)?;
+            make_source_ctx_policy(view.read_source(), opts, Some(view.query_input().1))?
+        }
+        (None, _) => {
             let snap = with_union_default(snap, opts);
             // Legacy guards are bound before their mask, as before.
             let graphs = opts.graphs.as_ref().map(|a| a.bound(&snap));
@@ -1599,29 +1620,35 @@ fn restrict_source_ctx(
         .clone();
     if access.reads_all() {
         ctx.graphs = Some(access.clone());
-        scope_to_view(ctx);
+        scope_to_view(ctx)?;
         return ctx.check();
     }
+    let visible_graph = |graph: Id| {
+        if graph.tag() == crate::id::Tag::BNode {
+            return Ok(match &access.read {
+                crate::access::Graphs::Only(rule) => rule.blank_nodes,
+                crate::access::Graphs::All => true,
+            });
+        }
+        preparation.with_iri(&ctx.snap, graph, |iri| match iri {
+            Some(iri) => preparation.allows_named_graph_iri(&access.read, iri),
+            None => Ok(false),
+        })
+    };
     let mut visible = Buffer::new(&preparation)?;
     let mut every = true;
-    let mut last = None;
-    preparation.scan(&ctx.snap, crate::index::Perm::Gspo, &[], |quad| {
-        let graph = quad[3];
-        if graph == Id::DEFAULT_GRAPH || last == Some(graph) {
-            return Ok(true);
+    preparation.scan_graph_ids(&ctx.snap, |graph| {
+        if graph == Id::DEFAULT_GRAPH {
+            return Ok(());
         }
-        last = Some(graph);
-        let allowed = preparation.with_term(&ctx.snap, graph, |term| {
-            preparation.allows(&access.read, term)
-        })?;
-        if allowed {
+        if visible_graph(graph)? {
             visible.push(graph)?;
         } else {
             every = false;
         }
         #[cfg(test)]
         checked_source_tests::observe_union_graph(graph);
-        Ok(true)
+        Ok(())
     })?;
     #[cfg(test)]
     checked_source_tests::observe_union(&preparation, None);
@@ -1650,9 +1677,7 @@ fn restrict_source_ctx(
             let term = ctx.output_term(graph, &credit)?;
             preparation.allows(&access.read, term.as_ref())
         } else {
-            preparation.with_term(&ctx.snap, graph, |term| {
-                preparation.allows(&access.read, term)
-            })
+            visible_graph(graph)
         }
     };
     let mut union = || -> Result<Vec<Id>> {
@@ -1707,7 +1732,7 @@ fn restrict_source_ctx(
         .merge(kept);
     ctx.dataset = dataset;
     ctx.graphs = Some(access.clone());
-    scope_to_view(ctx);
+    scope_to_view(ctx)?;
     ctx.check()
 }
 
@@ -1725,7 +1750,7 @@ pub fn restrict_ctx(ctx: &mut Ctx, graphs: Option<&Arc<crate::access::GraphAcces
     ds.restrict_checked(&snap, a, &|id| ctx.term_checked(id))?;
     ctx.dataset = ds;
     ctx.graphs = Some(a.clone());
-    scope_to_view(ctx);
+    scope_to_view(ctx)?;
     Ok(())
 }
 
@@ -1734,12 +1759,20 @@ pub fn restrict_ctx(ctx: &mut Ctx, graphs: Option<&Arc<crate::access::GraphAcces
 /// names the view as configured, and a guard's exemptions follow the data, so two
 /// requests of one caller whose guards let different graphs through never share an
 /// entry, and a listing in the narrower view shows none of the broader one's.
-fn scope_to_view(ctx: &mut Ctx) {
+fn scope_to_view(ctx: &mut Ctx) -> Result<()> {
     if let Some(view) = &ctx.graphs
         && view.has_guards()
     {
-        ctx.service_scope = svccache::view_scope(&ctx.service_scope, view).into();
+        // A temporary String and the resulting Arc<str> overlap.
+        let bytes = (ctx.service_scope.len() as u64).saturating_add(96);
+        let preparation = ctx.source_preparation.as_ref();
+        let _scratch = preparation.map(|p| p.reserve(bytes)).transpose()?;
+        if let Some(held) = ctx.source_setup.as_mut() {
+            held.grow_by(bytes)?;
+        }
+        ctx.service_scope = svccache::view_scope(&ctx.service_scope, view, preparation)?;
     }
+    Ok(())
 }
 
 fn split(
@@ -1896,21 +1929,76 @@ pub(crate) fn query_pattern(
 /// Run a protection pattern query (C12b §2.3) over an unmasked prepared source with
 /// every physical graph of the snapshot merged into the default dataset by graph ID,
 /// while `GRAPH` still reaches all named graphs.
-pub(crate) fn query_prepared_pattern_source(
+pub(crate) fn query_prepared_pattern_source<T>(
     source: crate::store::BoundReadSource,
     q: &str,
     opts: &QueryOptions,
-) -> Result<QueryResult> {
-    source.query_input().2.check()?;
-    let (parsed, unlisted) = parse_query_for(q, opts)?;
-    let opts: &QueryOptions = &unlisted;
-    execute_retained_source(
+    consume: impl FnOnce(&QueryResult) -> Result<T>,
+) -> Result<T> {
+    let preparation = source.query_input().2.clone();
+    preparation.stage("admitting protection pattern syntax")?;
+    // spargebra builds vectors of terms, expressions and graph patterns before
+    // handing us an algebra. Allow a growing and an old vector plus temporary
+    // grammar values per source byte. A property list can repeat its subject
+    // and predicate for every separator. SELECT * can copy all visible names.
+    let len = q.len() as u64;
+    let mut copies = 1u64;
+    for chunk in q.as_bytes().chunks(4096) {
+        preparation.check()?;
+        copies = copies.saturating_add(
+            chunk
+                .iter()
+                .filter(|b| matches!(b, b',' | b';' | b'*'))
+                .count() as u64,
+        );
+    }
+    let syntax = len
+        .saturating_mul(1024)
+        .saturating_add(len.saturating_mul(copies).saturating_mul(8))
+        .saturating_add(16 << 10);
+    let mut held = preparation.reserve(syntax)?;
+    // PREFIX expansion is independent of the source length. Give the parser
+    // an explicit cumulative limit paid for before it resolves the first IRI.
+    let per_iri = copies.saturating_mul(8);
+    // The generated query only has prefixes when it starts with PREFIX.
+    // Without them, repeated parsing of an explicit IRI needs no expansion.
+    let iri_bound = if q.starts_with("PREFIX ") {
+        len.saturating_mul(len)
+    } else {
+        len.saturating_mul(8)
+    };
+    let iri_limit = iri_bound.min(preparation.available_room().saturating_sub(4096) / per_iri);
+    held.grow_by(iri_limit.saturating_mul(per_iri))?;
+    let parsed = parse_query_with_max_resolved_iri_bytes(
+        q,
+        None,
+        &[],
+        usize::try_from(iri_limit).unwrap_or(usize::MAX),
+    )
+    .map_err(|error| match error {
+        Error::SparqlSyntax(ref e) if e.is_resolved_iri_limit_exceeded() => preparation.exhausted(),
+        other => other,
+    })?;
+    preparation.stage("planning protection pattern")?;
+    // Parser temporaries have gone. Keep the syntax (including vector slack),
+    // its owned projection and planning copies through consumption. The checked
+    // planner separately admits its nodes, candidates, tables and execution.
+    let mut layout = checked_layout::Layout::new(&preparation);
+    layout.syntax(walk::Algebra::Pattern(split(&parsed).0))?;
+    let retained = layout.bytes().saturating_mul(8).saturating_add(4096);
+    held.grow_to(retained)?;
+    held.release_to(retained);
+    let result = execute_retained_source(
         source,
         &parsed,
         opts,
         0.0,
         Some(DefaultDatasetOverride::AllGraphsWithNamed),
-    )
+    )?;
+    preparation.check()?;
+    let value = consume(&result)?;
+    preparation.check()?;
+    Ok(value)
 }
 
 /// Execute an already parsed query using a genuine physical source and the

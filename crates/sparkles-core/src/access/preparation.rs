@@ -1360,7 +1360,8 @@ impl Preparation {
         Ok(false)
     }
 
-    pub(crate) fn allows_named_graph_iri(&self, graphs: &Graphs, iri: &str) -> Result<bool> {
+    /// Test a stored graph IRI without interpreting the name `default` as the default graph.
+    pub fn allows_named_graph_iri(&self, graphs: &Graphs, iri: &str) -> Result<bool> {
         self.check()?;
         let Graphs::Only(rule) = graphs else {
             return Ok(true);
@@ -1443,6 +1444,16 @@ impl Preparation {
         each: impl FnMut([Id; 4]) -> Result<bool>,
     ) -> Result<()> {
         snap.scan_prepared(perm, prefix, self, each)
+    }
+
+    /// Visit live graph IDs once each, admitting scan scratch and checking
+    /// cancellation as the physical cursor seeks to each successive graph.
+    pub fn scan_graph_ids(
+        &self,
+        snap: &Snapshot,
+        each: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        snap.scan_graph_ids_prepared(self, each)
     }
 
     /// Check whether `quad` is present in `snap` under this preparation's controls

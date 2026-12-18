@@ -28,6 +28,7 @@ pub(crate) use preparation::{
     Buffer as PreparationBuffer, Map as PreparationMap, Text as PreparationText,
 };
 pub use preparation::{Exemptions, Preparation, PreparedView, Reservation};
+pub use triples::controlled::GuardRetention;
 pub use triples::{Caller, Limits, Mask, Protection, Rule, TripleRules};
 
 use crate::error::{Error, Result};
@@ -219,6 +220,16 @@ impl<'a> GuardSnapshot<'a> {
         preparation.scan(self.snap, perm, prefix, each)
     }
 
+    /// Borrow an IRI directly from its dictionary key under the request budget.
+    pub fn with_iri<R>(
+        &self,
+        preparation: &Preparation,
+        id: Id,
+        f: impl FnOnce(Option<&str>) -> Result<R>,
+    ) -> Result<R> {
+        preparation.with_iri(self.snap, id, f)
+    }
+
     /// Decode a term ID into a scoped [`Term`] under `preparation`.
     pub fn with_term<R>(
         &self,
@@ -265,6 +276,16 @@ impl std::fmt::Debug for GraphGuard {
 pub trait GuardDecision: Send + Sync {
     /// The exempt graph IRIs for `snap`.
     fn exempt(&self, snap: &Arc<Snapshot>) -> Vec<String>;
+
+    /// Admit owned backing reachable through a nested guard. Nested rules keep
+    /// the provider unresolved. This must describe its storage without deciding
+    /// exemptions or changing the policy. The provider Arc and inline fields are
+    /// already included. Opaque providers cannot be retained by bounded views.
+    fn retain_controlled(&self, _retention: &mut GuardRetention<'_>) -> Result<()> {
+        Err(Error::Unsupported(
+            "guard provider does not support controlled retention".into(),
+        ))
+    }
 
     /// Prepare exemptions under the request's shared budget and controls.
     ///

@@ -225,44 +225,10 @@ fn prepare_input(
         // the lifetime of its contents or opaque guard providers.
         held.merge(preparation.reserve(weak_policy_bytes()?)?);
     }
-    // Shared policy definitions are retained too. Inspect their sizes with controls
-    // before taking the returned owner's Arc references.
-    if let Some(rules) = &original.triples {
-        let mut bytes = 1024u64
-            .saturating_add(
-                (rules.rules.capacity() as u64).saturating_mul(std::mem::size_of::<Rule>() as u64),
-            )
-            .saturating_add(strings_bytes(&rules.caller.roles, preparation)?)
-            .saturating_add(strings_bytes(&rules.caller.groups, preparation)?);
-        if let Some(user) = &rules.caller.user {
-            bytes = bytes.saturating_add(user.capacity() as u64);
-        }
-        for rule in &rules.rules {
-            preparation.check()?;
-            bytes = bytes.saturating_add(protection_bytes(&rule.protection, preparation)?);
-            bytes = bytes.saturating_add(graphs_bytes(&rule.read, preparation)?);
-            bytes = bytes.saturating_add(graphs_bytes(&rule.write, preparation)?);
-        }
-        held.merge(preparation.reserve(bytes)?);
-    }
-    let normalize = original.read.undecided() || (bind_write && original.write.undecided());
-    let bound = crate::access::BoundSnapshot::of(snap);
-    let (read, read_held) = bind_graphs(&original.read, snap, preparation, normalize, bound)?;
-    held.merge(read_held);
-    let write = if bind_write {
-        let (write, write_held) =
-            bind_graphs(&original.write, snap, preparation, normalize, bound)?;
-        held.merge(write_held);
-        write
-    } else {
-        Graphs::none()
-    };
-    let access = Arc::new(GraphAccess {
-        read,
-        write,
-        triples: original.triples.clone(),
-        views: original.views.clone(),
-    });
+    // Only the top-level graph sets are copied and bound. The rest is
+    // shared, including any still-undecided nested providers.
+    GuardRetention::new(preparation, &mut held)?.shared(original)?;
+    let access = bind_policy(original, snap, preparation, bind_write, &mut held)?;
     let mut hides = false;
     if let Some(rules) = &access.triples {
         for rule in &rules.rules {
@@ -549,57 +515,155 @@ fn weak_policy_bytes() -> Result<u64> {
         .map_err(|_| Error::invalid("policy layout overflows"))
 }
 
-fn graphs_bytes(graphs: &Graphs, preparation: &Preparation) -> Result<u64> {
-    let Graphs::Only(rule) = graphs else {
-        return Ok(0);
-    };
-    let mut bytes = 512u64.saturating_add(
-        (rule.guards.capacity() as u64).saturating_mul(std::mem::size_of::<GraphGuard>() as u64),
-    );
-    for values in [&rule.iris, &rule.patterns, &rule.protected, &rule.excluded] {
-        bytes = bytes.saturating_add(strings_bytes(values, preparation)?);
-    }
-    for guard in &rule.guards {
-        preparation.check()?;
-        // Legacy binding leaves guards in triple/protection graph definitions
-        // unresolved. Retaining their opaque provider Arc would bypass admission;
-        // invoking or clearing it here would change that established policy.
-        if guard.decide.is_some() {
-            return Err(Error::Unsupported(
-                "controlled permission preparation cannot retain unresolved nested guard providers"
-                    .into(),
-            ));
-        }
-        bytes = bytes
-            .saturating_add(guard.pattern.capacity() as u64)
-            .saturating_add(128)
-            .saturating_add(strings_bytes(&guard.exempt, preparation)?);
-    }
-    Ok(bytes)
+/// A single view's traversal of shared policy allocations. The identity table
+/// is scratch. Only the admitted backing follows the returned view.
+pub struct GuardRetention<'a> {
+    preparation: &'a Preparation,
+    held: &'a mut Reservation,
+    seen: Map<usize, ()>,
+    depth: usize,
 }
 
-fn protection_bytes(protection: &Protection, preparation: &Preparation) -> Result<u64> {
-    let mut bytes = 1024u64.saturating_add(protection.name.capacity() as u64);
-    for values in [&protection.predicates, &protection.classes]
-        .into_iter()
-        .flatten()
-    {
-        bytes = bytes.saturating_add(strings_bytes(values, preparation)?);
+impl<'a> GuardRetention<'a> {
+    fn new(preparation: &'a Preparation, held: &'a mut Reservation) -> Result<Self> {
+        Ok(Self {
+            preparation,
+            held,
+            seen: Map::new(preparation)?,
+            depth: 0,
+        })
     }
-    if let Some(graphs) = &protection.graphs {
-        bytes = bytes.saturating_add(graphs_bytes(graphs, preparation)?);
+
+    /// Shared controls for polling and admitting temporary work.
+    pub fn preparation(&self) -> &Preparation {
+        self.preparation
     }
-    if let Some(pattern) = &protection.pattern {
-        bytes = bytes.saturating_add(pattern.capacity() as u64);
+
+    /// Retain owned storage, including spare capacity, until the view drops.
+    pub fn charge(&mut self, bytes: u64) -> Result<()> {
+        self.held.grow_by(bytes)
     }
-    for (key, value) in &protection.prefixes {
-        preparation.check()?;
-        bytes = bytes
-            .saturating_add(key.capacity() as u64)
-            .saturating_add(value.capacity() as u64)
-            .saturating_add(256);
+
+    fn first<T: ?Sized>(&mut self, owner: &Arc<T>) -> Result<bool> {
+        let address = Arc::as_ptr(owner).cast::<()>() as usize;
+        Ok(self.seen.insert(address, ())?.is_none())
     }
-    Ok(bytes)
+
+    /// Account for a provider's embedded policy, including any shared rules
+    /// already encountered elsewhere in this view. Bound recursion separately
+    /// from memory so even an arbitrarily deep provider chain fails cleanly.
+    pub fn policy(&mut self, access: &GraphAccess) -> Result<()> {
+        if self.depth >= 64 {
+            return Err(Error::Unsupported(
+                "nested guard retention depth exceeded".into(),
+            ));
+        }
+        self.depth += 1;
+        for graphs in [&access.read, &access.write] {
+            let bytes = self.graphs_bytes(graphs)?;
+            self.charge(bytes)?;
+        }
+        self.shared(access)?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn shared(&mut self, access: &GraphAccess) -> Result<()> {
+        let preparation = self.preparation;
+        let names = &access.views.names;
+        if !names.is_empty() && self.first(names)? {
+            self.charge((std::mem::size_of_val(&**names) as u64).saturating_add(32))?;
+            for name in names.iter() {
+                self.charge(name.capacity() as u64)?;
+            }
+        }
+        if let Some(id) = &access.views.audit_id
+            && self.first(id)?
+        {
+            self.charge((id.len() as u64).saturating_add(32))?;
+        }
+        let Some(rules) = &access.triples else {
+            return Ok(());
+        };
+        if !self.first(rules)? {
+            return Ok(());
+        }
+        let mut bytes = 1024u64
+            .saturating_add(
+                (rules.rules.capacity() as u64).saturating_mul(std::mem::size_of::<Rule>() as u64),
+            )
+            .saturating_add(strings_bytes(&rules.caller.roles, preparation)?)
+            .saturating_add(strings_bytes(&rules.caller.groups, preparation)?);
+        if let Some(user) = &rules.caller.user {
+            bytes = bytes.saturating_add(user.capacity() as u64);
+        }
+        for rule in &rules.rules {
+            preparation.check()?;
+            if self.first(&rule.protection)? {
+                bytes = bytes.saturating_add(self.protection_bytes(&rule.protection)?);
+            }
+            bytes = bytes.saturating_add(self.graphs_bytes(&rule.read)?);
+            bytes = bytes.saturating_add(self.graphs_bytes(&rule.write)?);
+        }
+        self.charge(bytes)
+    }
+
+    fn graphs_bytes(&mut self, graphs: &Graphs) -> Result<u64> {
+        let preparation = self.preparation;
+        let Graphs::Only(rule) = graphs else {
+            return Ok(0);
+        };
+        let mut bytes = 512u64.saturating_add(
+            (rule.guards.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<GraphGuard>() as u64),
+        );
+        for values in [&rule.iris, &rule.patterns, &rule.protected, &rule.excluded] {
+            bytes = bytes.saturating_add(strings_bytes(values, preparation)?);
+        }
+        for guard in &rule.guards {
+            preparation.check()?;
+            if let Some(provider) = &guard.decide
+                && self.first(&provider.0)?
+            {
+                let headers = std::alloc::Layout::new::<[usize; 2]>();
+                let (layout, _) = headers
+                    .extend(std::alloc::Layout::for_value(&*provider.0))
+                    .map_err(|_| preparation.exhausted())?;
+                self.charge(layout.pad_to_align().size() as u64)?;
+                provider.0.retain_controlled(self)?;
+            }
+            bytes = bytes
+                .saturating_add(guard.pattern.capacity() as u64)
+                .saturating_add(128)
+                .saturating_add(strings_bytes(&guard.exempt, preparation)?);
+        }
+        Ok(bytes)
+    }
+
+    fn protection_bytes(&mut self, protection: &Protection) -> Result<u64> {
+        let preparation = self.preparation;
+        let mut bytes = 1024u64.saturating_add(protection.name.capacity() as u64);
+        for values in [&protection.predicates, &protection.classes]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(strings_bytes(values, preparation)?);
+        }
+        if let Some(graphs) = &protection.graphs {
+            bytes = bytes.saturating_add(self.graphs_bytes(graphs)?);
+        }
+        if let Some(pattern) = &protection.pattern {
+            bytes = bytes.saturating_add(pattern.capacity() as u64);
+        }
+        for (key, value) in &protection.prefixes {
+            preparation.check()?;
+            bytes = bytes
+                .saturating_add(key.capacity() as u64)
+                .saturating_add(value.capacity() as u64)
+                .saturating_add(256);
+        }
+        Ok(bytes)
+    }
 }
 
 fn copy_strings(
@@ -646,6 +710,57 @@ fn compare_guards(
         .len()
         .cmp(&b.exempt.len())
         .then_with(|| a.bound_to.cmp(&b.bound_to)))
+}
+
+impl Reservation {
+    /// Bind a caller-owned policy for adapters which also need graph decisions
+    /// outside the read mask, for example a form with distinct write grants.
+    /// Keep this reservation and the original policy through the last use of the
+    /// returned alias. Only newly allocated graph sets and exemptions are charged
+    /// here. The caller still owns the shared definitions. This applies no mask.
+    pub fn bind_policy(
+        &mut self,
+        policy: &Arc<GraphAccess>,
+        snap: &Arc<Snapshot>,
+    ) -> Result<Arc<GraphAccess>> {
+        let preparation = self.preparation().clone();
+        preparation.check()?;
+        policy.validate_bound_snapshot(snap)?;
+        if !policy.read.undecided() && !policy.write.undecided() {
+            return Ok(policy.clone());
+        }
+        let mut held = preparation.reserve(weak_policy_bytes()?)?;
+        let access = bind_policy(policy, snap, &preparation, true, &mut held)?;
+        self.merge(held);
+        Ok(access)
+    }
+}
+
+fn bind_policy(
+    original: &GraphAccess,
+    snap: &Arc<Snapshot>,
+    preparation: &Preparation,
+    bind_write: bool,
+    held: &mut Reservation,
+) -> Result<Arc<GraphAccess>> {
+    let normalize = original.read.undecided() || (bind_write && original.write.undecided());
+    let bound = crate::access::BoundSnapshot::of(snap);
+    let (read, read_held) = bind_graphs(&original.read, snap, preparation, normalize, bound)?;
+    held.merge(read_held);
+    let write = if bind_write {
+        let (write, write_held) =
+            bind_graphs(&original.write, snap, preparation, normalize, bound)?;
+        held.merge(write_held);
+        write
+    } else {
+        Graphs::none()
+    };
+    Ok(Arc::new(GraphAccess {
+        read,
+        write,
+        triples: original.triples.clone(),
+        views: original.views.clone(),
+    }))
 }
 
 fn bind_graphs(
@@ -820,9 +935,9 @@ fn predicates(
         preparation.scan(snap, Perm::Pso, &[], |quad| {
             if previous != Some(quad[1]) {
                 previous = Some(quad[1]);
-                preparation.with_term(snap, quad[1], |term| {
-                    if let Some(Term::NamedNode(node)) = term
-                        && preparation.covers_predicate(protection, node.as_str())?
+                preparation.with_iri(snap, quad[1], |iri| {
+                    if let Some(iri) = iri
+                        && preparation.covers_predicate(protection, iri)?
                     {
                         ids.insert(quad[1].0, ())?;
                     }
@@ -1134,18 +1249,32 @@ fn pattern_text(
     protection: &Protection,
     pattern: &str,
     caller: &Caller,
+    preparation: &Preparation,
 ) -> Result<Option<[bool; 3]>> {
     for (prefix, iri) in &protection.prefixes {
         for part in ["PREFIX ", prefix, ": <", iri, ">\n"] {
             text.push_str(part)?;
         }
     }
-    let subject = if uses(pattern, "this") { "this" } else { "s" };
-    let cols = [
-        uses(pattern, subject),
-        uses(pattern, "p"),
-        uses(pattern, "o"),
-    ];
+    let used = |var: &str| -> Result<bool> {
+        let bytes = pattern.as_bytes();
+        for (at, byte) in bytes.iter().enumerate() {
+            if at.is_multiple_of(4096) {
+                preparation.check()?;
+            }
+            if matches!(byte, b'?' | b'$')
+                && bytes[at + 1..].starts_with(var.as_bytes())
+                && !bytes
+                    .get(at + 1 + var.len())
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let subject = if used("this")? { "this" } else { "s" };
+    let cols = [used(subject)?, used("p")?, used("o")?];
     text.push_str("SELECT DISTINCT")?;
     for (on, var) in cols.iter().zip([subject, "p", "o"]) {
         if *on {
@@ -1163,7 +1292,7 @@ fn pattern_text(
         ("role", caller.roles.as_slice()),
         ("group", caller.groups.as_slice()),
     ] {
-        if !uses(pattern, var) {
+        if !used(var)? {
             continue;
         }
         if values.is_empty() {
@@ -1176,7 +1305,7 @@ fn pattern_text(
             if at != 0 {
                 text.push_str(" ")?;
             }
-            push_literal(text, value)?;
+            push_literal(text, value, preparation)?;
         }
         text.push_str(" }\n")?;
     }
@@ -1187,10 +1316,13 @@ fn pattern_text(
 }
 
 /// A simple literal in SPARQL syntax, with runs of plain characters copied whole.
-fn push_literal(text: &mut Text, value: &str) -> Result<()> {
+fn push_literal(text: &mut Text, value: &str, preparation: &Preparation) -> Result<()> {
     text.push_str("\"")?;
     let mut start = 0;
-    for (at, c) in value.char_indices() {
+    for (index, (at, c)) in value.char_indices().enumerate() {
+        if index.is_multiple_of(1024) {
+            preparation.check()?;
+        }
         let escaped = match c {
             '"' => "\\\"",
             '\\' => "\\\\",
@@ -1240,10 +1372,11 @@ fn passes(
 ) -> Result<Pass> {
     preparation.check()?;
     let mut text = Text::new(preparation)?;
-    let Some(cols) = pattern_text(&mut text, protection, pattern, caller)? else {
+    let Some(cols) = pattern_text(&mut text, protection, pattern, caller, preparation)? else {
         return Ok(Pass::None);
     };
     let (text, _text_held) = text.finish()?;
+    let _setup = preparation.reserve(2048)?;
     let opts = crate::sparql::QueryOptions {
         max_rows: Some(usize::try_from(limits.max_pattern_rows).unwrap_or(usize::MAX)),
         ..preparation.nested_query_options()
@@ -1256,43 +1389,43 @@ fn passes(
         })
     };
     let view = GraphAccess::all().masked_controlled(snap, preparation)?;
-    let result = crate::sparql::query_prepared_pattern_source(view.read_source(), &text, &opts)
-        .map_err(|error| match error {
-            Error::BudgetExceeded(Budget {
-                kind: BudgetKind::Rows,
-                ..
-            }) => rows_refused(limits.max_pattern_rows.saturating_add(1)),
-            Error::SparqlSyntax(error) => Error::invalid(format!(
-                "the pattern of protection '{}': {error}",
-                protection.name
-            )),
-            error => error,
-        })?;
-    let table = result.table();
-    if table.len() as u64 > limits.max_pattern_rows {
-        return Err(rows_refused(table.len() as u64));
-    }
-    if !cols.iter().any(|on| *on) {
-        return Ok(if table.is_empty() {
-            Pass::None
-        } else {
-            Pass::All
-        });
-    }
-    let mut set = Map::new(preparation)?;
-    for row in 0..table.len() {
-        preparation.check()?;
-        let mut key = [0; 3];
-        let mut column = 0;
-        for (index, on) in cols.iter().enumerate() {
-            if *on {
-                key[index] = table.get(row, column)?.0;
-                column += 1;
-            }
+    crate::sparql::query_prepared_pattern_source(view.read_source(), &text, &opts, |result| {
+        let table = result.table();
+        if table.len() as u64 > limits.max_pattern_rows {
+            return Err(rows_refused(table.len() as u64));
         }
-        set.insert(key, ())?;
-    }
-    Ok(Pass::Keys { cols, set })
+        if !cols.iter().any(|on| *on) {
+            return Ok(if table.is_empty() {
+                Pass::None
+            } else {
+                Pass::All
+            });
+        }
+        let mut set = Map::new(preparation)?;
+        for row in 0..table.len() {
+            preparation.check()?;
+            let mut key = [0; 3];
+            let mut column = 0;
+            for (index, on) in cols.iter().enumerate() {
+                if *on {
+                    key[index] = table.get(row, column)?.0;
+                    column += 1;
+                }
+            }
+            set.insert(key, ())?;
+        }
+        Ok(Pass::Keys { cols, set })
+    })
+    .map_err(|error| match error {
+        Error::BudgetExceeded(Budget {
+            kind: BudgetKind::Rows,
+            ..
+        }) => rows_refused(limits.max_pattern_rows.saturating_add(1)),
+        // The policy name and syntax diagnostic can both be arbitrarily
+        // large. Do not copy them after releasing the parser reservation.
+        Error::SparqlSyntax(_) => Error::invalid("invalid protection pattern syntax"),
+        error => error,
+    })
 }
 
 /// Lower the predicate statistics for the hidden quads the delta had inserted, by

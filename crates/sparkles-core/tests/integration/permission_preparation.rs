@@ -941,3 +941,58 @@ fn the_shared_input_delta_is_not_charged_to_the_view() {
     drop(legacy);
     drop(view);
 }
+
+#[test]
+fn repeated_nested_provider_is_retained_once_without_deciding_its_guard() {
+    use sparkles_core::access::GuardRetention;
+    struct Retained(Vec<u8>, AtomicUsize);
+    impl GuardDecision for Retained {
+        fn exempt(&self, _: &Arc<Snapshot>) -> Vec<String> {
+            panic!("nested guards must remain unresolved")
+        }
+        fn retain_controlled(
+            &self,
+            retention: &mut GuardRetention<'_>,
+        ) -> sparkles_core::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            retention.charge(self.0.capacity() as u64)
+        }
+    }
+    let provider = Arc::new(Retained(Vec::with_capacity(1 << 20), AtomicUsize::new(0)));
+    let witness = Arc::downgrade(&provider);
+    let nested = Graphs::All.guarded_by("urn:guarded:*", Decider(provider.clone()));
+    let mut p = protection();
+    p.graphs = Some(nested.clone());
+    let view = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::All,
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(p),
+                read: nested.clone(),
+                write: nested,
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        },
+    );
+    let snap = fixture().snapshot();
+    let small = Preparation::new(Control::none(), 128 << 10).unwrap();
+    let before = small.used();
+    assert!(
+        matches!(view.masked_controlled(&snap, &small), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+    );
+    assert_eq!(small.used(), before);
+    let preparation = Preparation::new(Control::none(), 1536 << 10).unwrap();
+    let before = preparation.used();
+    let owner = view.masked_controlled(&snap, &preparation).unwrap();
+    assert!(owner.policy_matches(&view));
+    assert_eq!(provider.1.load(Ordering::SeqCst), 2);
+    assert!(preparation.used() >= before + (1 << 20));
+    let alias = owner.clone();
+    drop((owner, provider, view));
+    assert!(witness.upgrade().is_some());
+    drop(alias);
+    assert!(witness.upgrade().is_none());
+    assert_eq!(preparation.used(), before);
+}

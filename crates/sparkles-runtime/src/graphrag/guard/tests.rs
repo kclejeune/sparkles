@@ -733,3 +733,41 @@ fn controlled_provider_preparation_cost_diagnostic() {
         }
     }
 }
+
+#[test]
+fn nested_disclosure_decision_accounts_for_its_embedded_policy() {
+    use sparkles::access::Preparation;
+    use sparkles::task::Control;
+    let s = store("");
+    let guard = Arc::new(Guard::new());
+    let iri = format!("urn:{}", "a".repeat(128 << 10));
+    let guarded = apply(view(&[&iri], &[], Caller::default()), Some(&guard));
+    let policy = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::All,
+        TripleRules {
+            rules: vec![Rule {
+                protection: protection("salary", None),
+                read: Graphs::All,
+                write: guarded.read,
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        },
+    );
+    // One copy belongs to the nested rule and one to the decider's own view.
+    let small = Preparation::new(Control::none(), 192 << 10).unwrap();
+    let before = small.used();
+    assert!(matches!(
+        policy.masked_controlled(&s.snapshot(), &small),
+        Err(sparkles::Error::BudgetExceeded(_))
+    ));
+    assert_eq!(small.used(), before);
+    let ample = Preparation::new(Control::none(), 512 << 10).unwrap();
+    let before = ample.used();
+    let owner = policy.masked_controlled(&s.snapshot(), &ample).unwrap();
+    assert!(owner.policy_matches(&policy));
+    assert!(ample.used() >= 256 << 10);
+    drop(owner);
+    assert_eq!(ample.used(), before);
+}

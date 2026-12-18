@@ -199,3 +199,64 @@ fn list_parameters_never_expand_the_prepared_star_projection() -> sparkles::Resu
     }
     Ok(())
 }
+
+#[test]
+fn guarded_dataset_queries_charge_the_view_and_release_it_with_the_result() -> sparkles::Result<()>
+{
+    use sparkles::access::{
+        Decider, Exemptions, GraphAccess, Graphs, GuardDecision, GuardSnapshot, Preparation,
+    };
+    use sparkles::sparql::{QueryOptions, pool::QueryPool};
+    struct Guard;
+    impl GuardDecision for Guard {
+        fn exempt(&self, _: &Arc<sparkles::store::Snapshot>) -> Vec<String> {
+            panic!("bounded query called the legacy provider")
+        }
+        fn exempt_controlled(
+            &self,
+            _: &GuardSnapshot<'_>,
+            prep: &Preparation,
+        ) -> sparkles::Result<Exemptions> {
+            let _temporary = prep.reserve(256 << 10)?;
+            let mut output = Exemptions::new(prep)?;
+            output.push("urn:allowed")?;
+            Ok(output)
+        }
+    }
+    let ds = Dataset::memory();
+    ds.update("INSERT DATA { GRAPH <urn:allowed> { <urn:s> <urn:p> 1 } GRAPH <urn:other> { <urn:s> <urn:p> 2 } }")?;
+    let pinned = ds.read_snapshot();
+    let q = "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o } }";
+    let prepared = ds.prepare(q)?;
+    let pool = QueryPool::new(32 << 20);
+    let mut opts = QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(
+            Graphs::All.guarded_by("urn:*", Decider(Arc::new(Guard))),
+            Graphs::none(),
+        ))),
+        max_memory_bytes: Some(256 << 10),
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let refused =
+        |error| matches!(error, Error::BudgetExceeded(b) if b.kind == sparkles::BudgetKind::Memory);
+    assert!(ds.query_with(q, &opts).is_err_and(refused));
+    assert!(
+        ds.select_cursor_with(q, &opts, &Default::default())
+            .is_err_and(refused)
+    );
+    let request = QueryRequest::from_options(opts.clone());
+    assert!(prepared.query(&pinned, &request).is_err_and(refused));
+    assert_eq!(pool.granted(), 0);
+    opts.max_memory_bytes = Some(8 << 20);
+    let result = ds.query_with(q, &opts)?;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.row(0)?.values(), &[Some(iri("urn:allowed").into())]);
+    assert!(pool.granted() > 0);
+    drop(result);
+    assert_eq!(pool.granted(), 0);
+    let result = prepared.query(&pinned, &QueryRequest::from_options(opts))?;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.row(0)?.values(), &[Some(iri("urn:allowed").into())]);
+    Ok(())
+}

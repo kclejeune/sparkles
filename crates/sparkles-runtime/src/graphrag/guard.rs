@@ -736,6 +736,15 @@ struct Decide {
 }
 
 impl GuardDecision for Decide {
+    fn retain_controlled(
+        &self,
+        retention: &mut sparkles::access::GuardRetention<'_>,
+    ) -> sparkles::Result<()> {
+        // The disclosure index and parsed footprint cache are shared service
+        // caches. The reader's policy belongs to this decision.
+        retention.policy(&self.view)
+    }
+
     fn exempt(&self, snap: &Arc<Snapshot>) -> Vec<String> {
         self.guard.index(snap).proven_on(snap, &self.view)
     }

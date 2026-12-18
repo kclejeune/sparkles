@@ -1441,16 +1441,16 @@ impl<'a> Evaluator<'a> {
             let Some(g_id) = self.single_iri_object(ref_id, g_pred, ref_graph_id)? else {
                 return Ok(false);
             };
-            let text = self.prep.with_term(self.snap, g_id, |term| match term {
-                Some(Term::NamedNode(n)) => {
-                    if !self.prep.allows_iri(&self.access.read, n.as_str())? {
-                        return Ok(None);
-                    }
-                    let mut t = Text::new(self.prep)?;
-                    t.push_str(n.as_str())?;
-                    Ok(Some(t))
+            let text = self.prep.with_iri(self.snap, g_id, |iri| {
+                let Some(iri) = iri else {
+                    return Ok(None);
+                };
+                if !self.prep.allows_iri(&self.access.read, iri)? {
+                    return Ok(None);
                 }
-                _ => Ok(None),
+                let mut text = Text::new(self.prep)?;
+                text.push_str(iri)?;
+                Ok(Some(text))
             })?;
             let Some(text) = text else {
                 return Ok(false);
@@ -1710,15 +1710,14 @@ impl<'a> Evaluator<'a> {
         let Some(s) = s else {
             return Ok(None);
         };
-        let p = self
-            .prep
-            .with_term(self.snap, triple[1], |term| match term {
-                Some(Term::NamedNode(n)) => {
-                    held.grow_by((n.as_str().len() as u64).saturating_add(64))?;
-                    Ok(Some(n.clone()))
-                }
-                _ => Ok(None),
-            })?;
+        let p = self.prep.with_iri(self.snap, triple[1], |iri| {
+            iri.map(|name| {
+                self.prep
+                    .copy_string(name, &mut held)
+                    .map(oxrdf::NamedNode::new_unchecked)
+            })
+            .transpose()
+        })?;
         let Some(p) = p else {
             return Ok(None);
         };
@@ -1871,9 +1870,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn is_iri(&self, id: Id) -> Result<bool> {
-        self.prep.with_term(self.snap, id, |term| {
-            Ok(matches!(term, Some(Term::NamedNode(_))))
-        })
+        self.prep.with_iri(self.snap, id, |iri| Ok(iri.is_some()))
     }
 }
 
