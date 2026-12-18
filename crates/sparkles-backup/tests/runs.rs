@@ -168,3 +168,71 @@ async fn failed_runs_never_publish_partial_results() {
         assert!(repo.locks().await.unwrap().is_empty());
     }
 }
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn encrypted_runs_keep_server_files_and_members_in_the_same_epoch() {
+    use sparkles_backup::{
+        OpenEnv, RepoConfig, Repository,
+        crypto::{EncryptionOptions, LocalKey, LocalKeySource},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dir = root.join("encrypted");
+    let cfg = RepoConfig::from_url("archive", &format!("file://{}", dir.display())).unwrap();
+    let keys = EncryptionOptions {
+        keys: vec![LocalKey::new("online", LocalKeySource::File, [42; 32]).unwrap()],
+        single_key_ok: true,
+        ..Default::default()
+    };
+    let encrypted = Repository::open_encrypted(&cfg, &OpenEnv::default(), &keys)
+        .await
+        .unwrap();
+    let options = CreateOptions {
+        name: "server".into(),
+        ..Default::default()
+    };
+    let settings = br#"{"format":1,"providers":{}}"#;
+    fs::write(root.join("models.json"), settings).unwrap();
+    encrypted
+        .create_run(
+            vec![member(root, "alpha"), member(root, "beta")],
+            Some(root),
+            &options,
+        )
+        .await
+        .unwrap();
+    let m = encrypted.manifest("server").await.unwrap();
+    assert!(m.encryption.is_some());
+    assert!(
+        m.members
+            .iter()
+            .all(|member| member.encryption == m.encryption)
+    );
+    let (plain, _) = memory_repo().await;
+    assert!(
+        encrypted
+            .copy_to(&plain, &CopyOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(plain.list(&Default::default()).await.unwrap().is_empty());
+    encrypted
+        .copy_to(
+            &plain,
+            &CopyOptions {
+                allow_plaintext_destination: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for (repo, dest) in [(&encrypted, "recovered"), (&plain, "exported")] {
+        let out = root.join(dest);
+        repo.restore_run("server", &out, &RestoreOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(out.join("models.json")).unwrap(), settings);
+        assert_eq!(fs::read_dir(out.join("databases")).unwrap().count(), 2);
+    }
+}
