@@ -3030,6 +3030,29 @@ fn sat_without_summary_leaves_negative_candidate_for_exact_testing() {
 }
 
 #[test]
+fn label_filter_checks_collisions_and_survives_copy_on_write() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+        let b = kb.intern(Con::Atom(kb.atom_of[&class("B")]), s).unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        search.add(root, a, 0).unwrap();
+        let saved = Rc::clone(&search.st.nodes[root as usize]);
+        search.add(root, b, 0).unwrap();
+        assert_eq!(search.dep_of(root, a), Some(0));
+        assert_eq!(search.dep_of(root, a + 64), None);
+        assert_eq!(search.dep_of(root, b), Some(0));
+        search.st.nodes[root as usize] = saved;
+        assert_eq!(search.dep_of(root, b), None);
+        assert_eq!(search.dep_of(root, a), Some(0));
+    });
+}
+
+#[test]
 fn mrv_and_snapshot_poll_inside_a_single_node() {
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = cancel.clone();

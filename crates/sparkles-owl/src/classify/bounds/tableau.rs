@@ -678,6 +678,8 @@ struct NodeView<'a> {
     is_nominal: bool,
     pruned: bool,
     sig: u64,
+    /// A clear bit rules out a concept. A hit still needs its exact label entry.
+    label_bits: u64,
     atoms_sig: u64,
     links_sig: u64,
     bytes: usize,
@@ -742,6 +744,7 @@ impl<'a> AboxSnapshot<'a> {
                 is_nominal: n.is_nominal,
                 pruned: n.pruned,
                 sig: n.sig,
+                label_bits: n.label_bits,
                 atoms_sig: n.atoms_sig,
                 links_sig: n.links_sig,
                 bytes: n.bytes,
@@ -797,6 +800,7 @@ impl<'a> AboxSnapshot<'a> {
                 is_nominal: n.is_nominal,
                 pruned: n.pruned,
                 sig: n.sig,
+                label_bits: n.label_bits,
                 atoms_sig: n.atoms_sig,
                 links_sig: n.links_sig,
                 bytes: n.bytes,
@@ -5136,6 +5140,8 @@ struct Node {
     pruned: bool,
     /// the sum of the hashes of the label's concepts
     sig: u64,
+    /// A clear bit rules out a concept. A hit still needs its exact label entry.
+    label_bits: u64,
     /// the sum of the hashes of `Con::Atom(_)` concepts in `label` (for subset blocking)
     atoms_sig: u64,
     /// the sum of the hashes of `links` `(target, role)` pairs
@@ -5170,6 +5176,7 @@ impl Clone for Node {
             is_nominal: self.is_nominal,
             pruned: self.pruned,
             sig: self.sig,
+            label_bits: self.label_bits,
             atoms_sig: self.atoms_sig,
             links_sig: self.links_sig,
             bytes: self.bytes,
@@ -5478,13 +5485,16 @@ impl<'m> Search<'_, '_, 'm> {
     }
 
     /// Fast O(|ds|) count of unrefuted disjuncts for `Con::Or(ds)` on `x`.
-    /// Returns `None` if the disjunction is already satisfied, pruned, or absent.
+    /// Returns `None` for a satisfied disjunction or a pruned node. Only
+    /// `expand` enqueues disjunctions, after checking their label entry.
+    /// Labels grow until undo, which restores the queue and nodes together.
     fn peek_or_open_count(&self, x: u32, c: u32) -> Result<Option<usize>, Stop> {
         self.s.scan_step()?;
         let node = &self.st.nodes[x as usize];
-        if node.pruned || self.dep_of(x, c).is_none() {
+        if node.pruned {
             return Ok(None);
         }
+        debug_assert!(self.dep_of(x, c).is_some());
         let Con::Or(ref ds) = self.kb.cons[c as usize] else {
             return Ok(None);
         };
@@ -5761,11 +5771,14 @@ impl<'m> Search<'_, '_, 'm> {
     }
 
     fn dep_of(&self, x: u32, c: u32) -> Option<u32> {
-        let label = &self.st.nodes[x as usize].label;
-        label
+        let node = &self.st.nodes[x as usize];
+        if node.label_bits & (1 << (c % 64)) == 0 {
+            return None;
+        }
+        node.label
             .binary_search_by_key(&c, |e| e.0)
             .ok()
-            .map(|at| label[at].1)
+            .map(|at| node.label[at].1)
     }
 
     fn has(&self, x: u32, c: u32) -> bool {
@@ -5983,6 +5996,7 @@ impl<'m> Search<'_, '_, 'm> {
         };
         let node = self.change(x, ENTRY)?;
         node.label.insert(at, (c, dep));
+        node.label_bits |= 1 << (c % 64);
         node.sig = node.sig.wrapping_add(mix(c));
         if let Some(a) = real_atom {
             node.atoms_sig = node.atoms_sig.wrapping_add(mix(a));
@@ -6889,6 +6903,7 @@ impl<'m> Search<'_, '_, 'm> {
             is_nominal,
             pruned: false,
             sig: 0,
+            label_bits: 0,
             atoms_sig: 0,
             links_sig: 0,
             bytes,
