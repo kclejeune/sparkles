@@ -2195,6 +2195,59 @@ fn compact_fillers<const WORDS: usize, const N: usize>(
     Ok(end)
 }
 
+// For one worker and one frozen proof table the same raw fillers give
+// the same sorted, pruned result, regardless of the successor role.
+// A slot collision costs a miss. Always compare the entire input before
+// using a hit, and invalidate the old result before sorting on a miss.
+pub(super) const FILLER_SLOTS: usize = 256;
+pub(super) const FILLER_BYTES: usize = FILLER_SLOTS * size_of::<FillerEntry>();
+
+#[derive(Clone)]
+pub(super) struct FillerEntry {
+    input: [Ex; 256],
+    result: [Ex; 256],
+    len: usize,
+    end: usize,
+}
+
+impl Default for FillerEntry {
+    fn default() -> Self {
+        Self {
+            input: [0; 256],
+            result: [0; 256],
+            len: 0,
+            end: 0,
+        }
+    }
+}
+
+impl FillerEntry {
+    fn slot(fs: &[Ex]) -> usize {
+        let n = fs.len();
+        let sample = fs[0].wrapping_mul(7)
+            ^ fs[n / 2].wrapping_mul(37)
+            ^ fs[n - 1].wrapping_mul(59)
+            ^ n as u32;
+        (sample.wrapping_mul(0x9E37_79B9) >> (32 - FILLER_SLOTS.ilog2())) as usize
+    }
+
+    fn lookup(&mut self, fs: &mut [Ex]) -> Option<usize> {
+        if self.len == fs.len() && self.input[..self.len] == *fs {
+            fs[..self.end].copy_from_slice(&self.result[..self.end]);
+            return Some(self.end);
+        }
+        self.len = 0;
+        self.input[..fs.len()].copy_from_slice(fs);
+        None
+    }
+
+    fn finish(&mut self, len: usize, result: &[Ex]) {
+        self.result[..result.len()].copy_from_slice(result);
+        self.len = len;
+        self.end = result.len();
+    }
+}
+
 fn flush_r3<S: Sink, const DEFER: bool>(
     ix: &Index,
     st: &mut State,
@@ -2259,173 +2312,195 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             }
         }
     }
-    let collect_fillers =
-        |r: Role, scan_work: &mut usize, scratch: &mut Scratch<'_, S>| -> Option<Vec<Ex>> {
-            // Collect the common case on the stack. Charge one exact allocation
-            // for the result after deduplication instead of repeatedly growing a
-            // shared reservation for a short-lived list. A longer run spills to
-            // the ordinary pre-admitted vector.
-            let mut local = [0; 256];
-            let mut used = 0;
-            let mut spill = Vec::new();
-            let mut add = |a, scratch: &mut Scratch<'_, S>| {
-                if used < local.len() {
-                    local[used] = a;
-                    used += 1;
-                } else {
-                    if spill.is_empty() {
-                        if !scratch.admit(2 * size_of_val(&local)) {
-                            return false;
-                        }
-                        spill = Vec::with_capacity(2 * local.len());
-                        for chunk in local.chunks(POLL) {
-                            if !scratch.out.proof_poll() {
-                                return false;
-                            }
-                            spill.extend_from_slice(chunk);
-                        }
+    let collect_fillers = |r: Role,
+                           scan_work: &mut usize,
+                           scratch: &mut Scratch<'_, S>|
+     -> Option<Vec<Ex>> {
+        // Collect the common case on the stack. Charge one exact allocation
+        // for the result after deduplication instead of repeatedly growing a
+        // shared reservation for a short-lived list. A longer run spills to
+        // the ordinary pre-admitted vector.
+        let mut local = [0; 256];
+        let mut used = 0;
+        let mut spill = Vec::new();
+        let mut add = |a, scratch: &mut Scratch<'_, S>| {
+            if used < local.len() {
+                local[used] = a;
+                used += 1;
+            } else {
+                if spill.is_empty() {
+                    if !scratch.admit(2 * size_of_val(&local)) {
+                        return false;
+                    }
+                    spill = Vec::with_capacity(2 * local.len());
+                    for chunk in local.chunks(POLL) {
                         if !scratch.out.proof_poll() {
                             return false;
                         }
+                        spill.extend_from_slice(chunk);
                     }
-                    if !scratch.push(&mut spill, a) {
+                    if !scratch.out.proof_poll() {
                         return false;
                     }
                 }
-                true
-            };
-            for &(s, a) in &h.alls {
-                *scan_work += 1;
-                if scan_work.is_multiple_of(POLL) && !scratch.out.proof_poll() {
-                    return None;
-                }
-                if roles.sub(r, s) && !add(a, scratch) {
-                    return None;
+                if !scratch.push(&mut spill, a) {
+                    return false;
                 }
             }
-            if let Some(hi) = hi
-                && !h.holders.is_empty()
-            {
-                let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
-                for &hd in &h.holders {
-                    proof_step(scan_work, scratch.out).ok()?;
-                    let r3 = hi.blocks.r3_of(hd);
-                    if r3.is_empty() {
-                        continue;
-                    }
-                    if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
-                        for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r))
-                        {
-                            *scan_work += 1;
-                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
-                                return None;
-                            }
-                            let start = r3.partition_point(|&(role, _)| role < s);
-                            for &(role, a) in &r3[start..] {
-                                if role != s {
-                                    break;
-                                }
-                                *scan_work += 1;
-                                if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
-                                    return None;
-                                }
-                                if !add(a, scratch) {
-                                    return None;
-                                }
-                            }
-                        }
-                    } else {
-                        for &(s, a) in r3 {
-                            *scan_work += 1;
-                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
-                                return None;
-                            }
-                            if role_sub_sup(r, r_sup, s) && !add(a, scratch) {
-                                return None;
-                            }
-                        }
-                    }
-                }
-            }
-            let fs = if spill.is_empty() {
-                &mut local[..used]
-            } else {
-                spill.as_mut_slice()
-            };
-            let mut end = fs.len();
-            if fs.len() > 1 {
-                sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
-                end = 1;
-                for i in 1..fs.len() {
-                    proof_step(scan_work, scratch.out).ok()?;
-                    if fs[i] != fs[end - 1] {
-                        fs[end] = fs[i];
-                        end += 1;
-                    }
-                }
-            }
-            let prune = end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some();
-            if prune && (8..=64).contains(&end) {
-                end = compact_fillers::<1, 64>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
-            } else if prune && (65..=256).contains(&end) {
-                end = compact_fillers::<4, 256>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
-            } else if prune {
-                let mut out_len = 0usize;
-                'antichain: for i in 0..end {
-                    let v = fs[i];
-                    proof_step(scan_work, scratch.out).ok()?;
-                    let is_nom = matches!(ix.head(v).node, Node::Nominal(_));
-                    if v == TOP || (!is_nom && proves(scratch.out, TOP, v)) {
-                        continue;
-                    }
-                    if !is_nom {
-                        for &prev in &fs[..out_len] {
-                            proof_step(scan_work, scratch.out).ok()?;
-                            if proves(scratch.out, prev, v) {
-                                continue 'antichain;
-                            }
-                        }
-                    }
-                    if scratch.out.proven(v).is_some_and(|r| !r.is_empty()) {
-                        let mut w = 0usize;
-                        for j in 0..out_len {
-                            proof_step(scan_work, scratch.out).ok()?;
-                            let prev = fs[j];
-                            if !matches!(ix.head(prev).node, Node::Nominal(_))
-                                && proves(scratch.out, v, prev)
-                            {
-                                continue;
-                            }
-                            fs[w] = prev;
-                            w += 1;
-                        }
-                        out_len = w;
-                    }
-                    fs[out_len] = v;
-                    out_len += 1;
-                }
-                end = out_len;
-            }
-            if !spill.is_empty() {
-                spill.truncate(end);
-                return Some(spill);
-            }
-            if end == 0 {
-                return Some(Vec::new());
-            }
-            if !scratch.admit(end * size_of::<Ex>()) {
+            true
+        };
+        for &(s, a) in &h.alls {
+            *scan_work += 1;
+            if scan_work.is_multiple_of(POLL) && !scratch.out.proof_poll() {
                 return None;
             }
-            if end == 1 {
-                return Some(vec![local[0]]);
+            if roles.sub(r, s) && !add(a, scratch) {
+                return None;
             }
-            let mut result = Vec::with_capacity(end);
-            for &a in &local[..end] {
+        }
+        if let Some(hi) = hi
+            && !h.holders.is_empty()
+        {
+            let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+            for &hd in &h.holders {
                 proof_step(scan_work, scratch.out).ok()?;
-                result.push(a);
+                let r3 = hi.blocks.r3_of(hd);
+                if r3.is_empty() {
+                    continue;
+                }
+                if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
+                    for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
+                        *scan_work += 1;
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
+                            return None;
+                        }
+                        let start = r3.partition_point(|&(role, _)| role < s);
+                        for &(role, a) in &r3[start..] {
+                            if role != s {
+                                break;
+                            }
+                            *scan_work += 1;
+                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
+                                return None;
+                            }
+                            if !add(a, scratch) {
+                                return None;
+                            }
+                        }
+                    }
+                } else {
+                    for &(s, a) in r3 {
+                        *scan_work += 1;
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
+                            return None;
+                        }
+                        if role_sub_sup(r, r_sup, s) && !add(a, scratch) {
+                            return None;
+                        }
+                    }
+                }
             }
-            Some(result)
+        }
+        let fs = if spill.is_empty() {
+            &mut local[..used]
+        } else {
+            spill.as_mut_slice()
         };
+        // Only the bounded stack path uses the worker cache. Until
+        // proofs are frozen a subsequent flush can prune differently.
+        let mut memo = None;
+        if (8..=256).contains(&fs.len()) && defer(ix).is_none() && scratch.out.proven(TOP).is_some()
+        {
+            let slot = FillerEntry::slot(fs);
+            if let Some(entry) = scratch.out.filler_entry(slot) {
+                if let Some(end) = entry.lookup(fs) {
+                    if !scratch.out.proof_poll() || !scratch.admit(end * size_of::<Ex>()) {
+                        return None;
+                    }
+                    return Some(fs[..end].to_vec());
+                }
+                memo = Some((slot, fs.len()));
+            }
+        }
+        let mut end = fs.len();
+        if fs.len() > 1 {
+            sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
+            end = 1;
+            for i in 1..fs.len() {
+                proof_step(scan_work, scratch.out).ok()?;
+                if fs[i] != fs[end - 1] {
+                    fs[end] = fs[i];
+                    end += 1;
+                }
+            }
+        }
+        let prune = end != 0 && defer(ix).is_none() && scratch.out.proven(TOP).is_some();
+        if prune && (8..=64).contains(&end) {
+            end = compact_fillers::<1, 64>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+        } else if prune && (65..=256).contains(&end) {
+            end = compact_fillers::<4, 256>(ix, &mut fs[..end], scan_work, scratch.out).ok()?;
+        } else if prune {
+            let mut out_len = 0usize;
+            'antichain: for i in 0..end {
+                let v = fs[i];
+                proof_step(scan_work, scratch.out).ok()?;
+                let is_nom = matches!(ix.head(v).node, Node::Nominal(_));
+                if v == TOP || (!is_nom && proves(scratch.out, TOP, v)) {
+                    continue;
+                }
+                if !is_nom {
+                    for &prev in &fs[..out_len] {
+                        proof_step(scan_work, scratch.out).ok()?;
+                        if proves(scratch.out, prev, v) {
+                            continue 'antichain;
+                        }
+                    }
+                }
+                if scratch.out.proven(v).is_some_and(|r| !r.is_empty()) {
+                    let mut w = 0usize;
+                    for j in 0..out_len {
+                        proof_step(scan_work, scratch.out).ok()?;
+                        let prev = fs[j];
+                        if !matches!(ix.head(prev).node, Node::Nominal(_))
+                            && proves(scratch.out, v, prev)
+                        {
+                            continue;
+                        }
+                        fs[w] = prev;
+                        w += 1;
+                    }
+                    out_len = w;
+                }
+                fs[out_len] = v;
+                out_len += 1;
+            }
+            end = out_len;
+        }
+        if let Some((slot, len)) = memo
+            && let Some(entry) = scratch.out.filler_entry(slot)
+        {
+            entry.finish(len, &fs[..end]);
+        }
+        if !spill.is_empty() {
+            spill.truncate(end);
+            return Some(spill);
+        }
+        if end == 0 {
+            return Some(Vec::new());
+        }
+        if !scratch.admit(end * size_of::<Ex>()) {
+            return None;
+        }
+        if end == 1 {
+            return Some(vec![local[0]]);
+        }
+        let mut result = Vec::with_capacity(end);
+        for &a in &local[..end] {
+            proof_step(scan_work, scratch.out).ok()?;
+            result.push(a);
+        }
+        Some(result)
+    };
     let mut selected = Vec::new();
     for (idx, &(r, n)) in prefix.iter().chain(tail).enumerate() {
         if idx != 0 && idx.is_multiple_of(POLL) && !scratch.out.go_on() {
@@ -5377,6 +5452,24 @@ mod tests {
         sink.0.clear();
         flush(&ix, cs[4], &mut st, &mut sink);
         assert_eq!(sink.0, [0, 1, 0]);
+    }
+
+    #[test]
+    fn filler_cache_resolves_collisions_and_never_reuses_unfinished_results() {
+        let mut entry = FillerEntry::default();
+        let mut first = [3, 9, 4, 3, 5, 4, 6, 8];
+        let mut second = [3, 2, 4, 3, 5, 4, 6, 8];
+        assert_eq!(FillerEntry::slot(&first), FillerEntry::slot(&second));
+        assert_eq!(entry.lookup(&mut first), None);
+        entry.finish(first.len(), &[3, 6]);
+        let mut hit = first;
+        assert_eq!(entry.lookup(&mut hit), Some(2));
+        assert_eq!(&hit[..2], &[3, 6]);
+        assert_eq!(entry.lookup(&mut second), None);
+        assert_eq!(entry.lookup(&mut second), None);
+        entry.finish(second.len(), &[]);
+        assert_eq!(entry.lookup(&mut second), Some(0));
+        assert_eq!(entry.lookup(&mut first), None);
     }
 
     #[test]
