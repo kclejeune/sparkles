@@ -2314,3 +2314,269 @@ fn encrypted_offline_zero_dataset_policy_provider_cancellation_is_reaped_and_red
     let report = json_of(&bounded_policy(h, &config, &data, 0));
     assert!(report["datasets"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for name in ["alpha", "beta", "gamma"] {
+            let ds = catalog.create(name, &Default::default()).unwrap();
+            ds.update("INSERT DATA { <urn:a> <urn:p> 1 }").unwrap();
+            ds.store()
+                .create_snapshot("one", &sparkles::history::At::Head, Some("original".into()))
+                .unwrap();
+            ds.update("INSERT DATA { <urn:b> <urn:p> 2 }").unwrap();
+            ds.store().compact().unwrap();
+        }
+    }
+    std::fs::write(data.join("models.json"), br#"{"format":1,"roles":{}}"#).unwrap();
+    for repo in ["src", "dst"] {
+        expect(
+            h,
+            &["repo", "add", repo, "--path", s(&h.join(repo)), "--fastcdc"],
+            0,
+        );
+    }
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--repo",
+            "src",
+            "--dataset",
+            "alpha,beta",
+            "--name",
+            "pair",
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--repo",
+            "src",
+            "--whole-server",
+            "--include-history",
+            "--name",
+            "whole",
+        ],
+        0,
+    );
+    expect(h, &["repo", "copy", "src", "dst"], 0);
+    expect(h, &["repo", "prune", "dst", "--dry-run"], 0);
+    expect(h, &["repo", "verify", "dst", "--level", "data"], 0);
+    let marker = h.join("src").join(sparkles_backup::layout::MARKER);
+    let mut value: J = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("chunking").is_some());
+    // A structurally valid downgrade must still conflict with the operator's pin.
+    value["format"] = sparkles_backup::layout::FORMAT.into();
+    std::fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+    let refusal = expect(h, &["repo", "test", "src"], 1);
+    assert!(
+        stderr(&refusal).contains("chunking"),
+        "{}",
+        stderr(&refusal)
+    );
+    for (name, count) in [("pair", 2), ("whole", 3)] {
+        let out = h.join(name);
+        std::fs::create_dir(&out).unwrap();
+        let view = json_of(&expect(
+            h,
+            &["backup", "show", name, "--repo", "dst", "--json"],
+            0,
+        ));
+        assert_eq!(view["members"].as_array().unwrap().len(), count);
+        expect(
+            h,
+            &[
+                "backup",
+                "restore-server",
+                name,
+                "--data",
+                s(&out),
+                "--repo",
+                "dst",
+            ],
+            0,
+        );
+        expect(
+            h,
+            &[
+                "backup",
+                "restore-server",
+                name,
+                "--data",
+                s(&out),
+                "--repo",
+                "dst",
+            ],
+            1,
+        );
+        assert_eq!(out.join("models.json").exists(), name == "whole");
+        assert_eq!(sparkles::Catalog::inspect(&out).unwrap().len(), count);
+        let catalog = sparkles::Catalog::open(&out, Default::default()).unwrap();
+        let ds = catalog.get("alpha").unwrap();
+        assert_eq!(ds.store().snapshot().len(), 2);
+        assert_eq!(ds.store().named_snapshot("one").is_some(), name == "whole");
+        if name == "whole" {
+            assert_eq!(
+                ds.store()
+                    .snapshot_at(
+                        &sparkles::history::At::Snapshot("one".into()),
+                        &Default::default()
+                    )
+                    .unwrap()
+                    .0
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for name in ["alpha", "beta"] {
+            catalog
+                .create(name, &Default::default())
+                .unwrap()
+                .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+                .unwrap();
+        }
+    }
+    let server = Server::start(&data);
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::blocking::Client::new();
+    for repo in ["src", "dst"] {
+        let response = client
+            .post(format!("{url}/$/repositories"))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"name":repo,"type":"fs","path":h.join(repo)}).to_string())
+            .send()
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().unwrap()
+        );
+    }
+    let remote = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--server", &url]);
+        json_of(&expect(h, &args, 0))
+    };
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--dataset",
+            "alpha",
+            "--name",
+            "single",
+            "--include-history"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["backup", "list", "--repo", "src"])["backups"][0]["name"],
+        "single"
+    );
+    assert_eq!(
+        remote(&["backup", "show", "single", "--repo", "src"])["dataset"]["name"],
+        "alpha"
+    );
+    assert_eq!(
+        remote(&[
+            "backup", "verify", "single", "--level", "restore", "--repo", "src"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--dataset",
+            "*",
+            "--name",
+            "all"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--whole-server",
+            "--name",
+            "server"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["backup", "show", "server", "--repo", "src"])["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        remote(&[
+            "backup", "verify", "all", "--level", "restore", "--repo", "src"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["repo", "copy", "src", "dst", "--name", "server"])["detail"]["copied"][0],
+        "server"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "restore",
+            "single",
+            "--as",
+            "recovered",
+            "--repo",
+            "src"
+        ])["state"],
+        "done"
+    );
+    assert!(remote(&["backup", "delete", "single", "--repo", "src"]).is_null());
+    assert!(remote(&["repo", "verify", "dst", "--no-wait"])["id"].is_string());
+    let restored = h.join("restored");
+    expect(
+        h,
+        &[
+            "backup",
+            "restore-server",
+            "server",
+            "--repo",
+            &file_url(&h.join("dst")),
+            "--data",
+            s(&restored),
+        ],
+        0,
+    );
+    assert_eq!(sparkles::Catalog::inspect(&restored).unwrap().len(), 2);
+}

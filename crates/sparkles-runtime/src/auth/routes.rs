@@ -345,7 +345,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/repositories/{repo}", &["GET", "PUT", "DELETE"]),
     ("/$/repositories/{repo}/test", &["POST"]),
     ("/$/repositories/{repo}/verify", &["POST"]),
-    ("/$/repositories/{repo}/backups", &["GET"]),
+    ("/$/repositories/{repo}/backups", &["GET", "POST"]),
+    ("/$/repositories/{repo}/copy", &["POST"]),
+    ("/$/server/backups", &["POST"]),
     ("/$/repositories/{repo}/gc", &["POST"]),
     ("/$/repositories/{repo}/locks", &["GET"]),
     ("/$/repositories/{repo}/locks/{id}", &["DELETE"]),
@@ -824,6 +826,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/repositories/{repo}/test"
         | "/$/repositories/{repo}/verify"
         | "/$/repositories/{repo}/backups"
+        | "/$/repositories/{repo}/copy"
+        | "/$/server/backups"
         | "/$/repositories/{repo}/gc"
         | "/$/repositories/{repo}/locks"
         | "/$/repositories/{repo}/locks/{id}"

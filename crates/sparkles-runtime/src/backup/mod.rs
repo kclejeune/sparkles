@@ -65,6 +65,8 @@ pub struct BackupState {
     pub outbound: RwLock<OutboundPolicy>,
     /// backup tasks admitted and not finished (running or waiting for a slot)
     admitted: Mutex<usize>,
+    // Serialize registry changes with their storage requirement files.
+    registration: Mutex<()>,
     /// `serve --backup-config`
     pub config_path: Option<PathBuf>,
     /// `serve --backup-max-tasks`: backup, restore, verify and GC tasks running at once
@@ -122,6 +124,7 @@ impl BackupState {
             forbid,
             outbound: RwLock::new(OutboundPolicy::default()),
             admitted: Mutex::new(0),
+            registration: Mutex::new(()),
             config_path,
             max_tasks,
             handle: OnceLock::new(),
@@ -364,6 +367,18 @@ impl BackupState {
             (e.config.clone(), e.id, e.source, e.encryption().cloned())
         };
         let env = self.open_env(&cfg, source, known.is_none() && !cfg.readonly);
+        let options = match source {
+            ConfigSource::Config => self
+                .config_path
+                .as_deref()
+                .map(|path| sparkles_backup::RepositoryOptions::registered(path, name))
+                .transpose()?
+                .unwrap_or_default(),
+            ConfigSource::Api => sparkles_backup::RepositoryOptions::registered(
+                &self.dir.join(registry::REPOSITORIES_FILE),
+                name,
+            )?,
+        };
         let opened = match self.prepare(&cfg, source) {
             Ok(c) => {
                 if let Some(settings) = &encryption {
@@ -383,7 +398,8 @@ impl BackupState {
                         match resolve(settings, &context, ctl).await {
                             Ok(keys) if self.current_generation(name, generation) => {
                                 ctl.check()?;
-                                Repository::open_encrypted(&c, &env, &keys).await
+                                Repository::open_encrypted_with_options(&c, &env, &keys, &options)
+                                    .await
                             }
                             Ok(_) => return Err(configuration_changed()),
                             Err(_) if ctl.is_cancelled() => Err(BackupError::cancelled()),
@@ -403,7 +419,7 @@ impl BackupState {
                     }
                 } else if self.current_generation(name, generation) {
                     ctl.check()?;
-                    Repository::open(&c, &env).await
+                    Repository::open_with_options(&c, &env, &options).await
                 } else {
                     return Err(configuration_changed());
                 }

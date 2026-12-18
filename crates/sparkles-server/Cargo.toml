@@ -172,7 +172,7 @@ pdf-ocr = ["pdf", "sparkles-assist/pdf-ocr"]
 embed-local = ["dep:sparkles-embed", "sparkles-runtime/embed-local", "sparkles-http/embed-local"]
 # backup repositories on a filesystem or S3: `/$/repositories`, `/$/backups/{ds}`,
 # `/$/backup-policies`, `sparkles repo …`, `sparkles backup create|list|restore|…`
-backup = ["dep:sparkles-backup", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp?/backup", "sparkles-assist?/backup"]
+backup = ["dep:sparkles-backup", "dep:reqwest", "dep:sparkles-client", "dep:toml", "dep:zeroize", "sparkles/backup", "sparkles-runtime/backup", "sparkles-http/backup", "sparkles-mcp?/backup", "sparkles-assist?/backup"]
 backup-encryption = ["backup", "sparkles/backup-encryption", "sparkles-backup/encryption", "sparkles-runtime/backup-encryption", "sparkles-http/backup-encryption"]
 # the formatter: `sparkles fmt`, `sparkles lsp` and `POST /$/format`
 fmt = [

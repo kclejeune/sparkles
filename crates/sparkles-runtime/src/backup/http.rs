@@ -19,6 +19,7 @@
 //! only where the server's outbound policy allows. Tasks started here are admitted
 //! first (`BackupState::admit`: `503 too-many-tasks` beyond the queue).
 
+mod runs;
 use super::registry::{RepoEntry, no_such_repository};
 use super::{BackupState, ClaimSpec, ops};
 use crate::auth::{Level, Principal, ServerPerm};
@@ -69,7 +70,12 @@ where
         )
         .route("/$/repositories/{repo}/test", post(test_repository))
         .route("/$/repositories/{repo}/verify", post(verify_repository))
-        .route("/$/repositories/{repo}/backups", get(repository_backups))
+        .route(
+            "/$/repositories/{repo}/backups",
+            get(repository_backups).post(runs::datasets),
+        )
+        .route("/$/server/backups", post(runs::server))
+        .route("/$/repositories/{repo}/copy", post(runs::copy))
         .route("/$/repositories/{repo}/gc", post(gc_repository))
         .route("/$/repositories/{repo}/locks", get(list_locks))
         .route(
@@ -367,10 +373,13 @@ async fn edit_repository<T: Send + 'static>(
     edit: impl FnOnce(&BackupState) -> Result<T, BackupError> + Send + 'static,
 ) -> Result<T, Fail> {
     let b = b.clone();
-    crate::http::blocking(move || Ok(edit(&b)))
-        .await
-        .map_err(|e| Fail(Box::new(e.into_response())))?
-        .map_err(Fail::from)
+    crate::http::blocking(move || {
+        let _registration = b.registration.lock();
+        Ok(edit(&b))
+    })
+    .await
+    .map_err(|e| Fail(Box::new(e.into_response())))?
+    .map_err(Fail::from)
 }
 
 /// `POST /$/repositories[?verify=false]` (body `RepoConfig`) → `201` + `Location` +
@@ -384,6 +393,17 @@ async fn add_repository(
     let b = backups(&st)?;
     writable_server(&st)?;
     let cfg: RepoConfig = parse_config(&body)?;
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Controls {
+        content_defined_chunking: bool,
+        s3_policy: Option<sparkles_backup::S3WritePolicy>,
+    }
+    let controls: Controls = parse_config(&body)?;
+    let options = sparkles_backup::RepositoryOptions {
+        content_defined_chunking: controls.content_defined_chunking,
+        s3_policy: controls.s3_policy,
+    };
     let name = cfg.name.clone();
     if !layout::valid_repo_name(&name) {
         return Err(BackupError::new(
@@ -434,7 +454,7 @@ async fn add_repository(
     let open_cfg = b.prepare(&cfg, ConfigSource::Api)?;
     let verify = query(&uri).get("verify").is_none_or(|v| v != "false");
     let env = b.open_env(&cfg, ConfigSource::Api, !cfg.readonly);
-    let (repo, open_err) = match Repository::open(&open_cfg, &env).await {
+    let (repo, open_err) = match Repository::open_with_options(&open_cfg, &env, &options).await {
         Ok(r) => (Some(Arc::new(r)), None),
         // an unreachable location is registered anyway, and shown unreachable
         Err(e) if e.code() == Code::RepositoryUnavailable => (None, Some(e)),
@@ -476,7 +496,23 @@ async fn add_repository(
         }
         (None, _) => e.mark_unreachable(open_err.as_ref().map_or("unreachable", |e| e.message())),
     }
-    edit_repository(&b, move |b| b.registry.insert_repository(Some(&b.dir), e)).await?;
+    edit_repository(&b, move |b| {
+        let path = b.dir.join(super::registry::REPOSITORIES_FILE);
+        if b.registry.repos.read().contains_key(&e.config.name) {
+            return Err(BackupError::new(
+                Code::RepositoryExists,
+                "repository already registered",
+            ));
+        }
+        let name = e.config.name.clone();
+        options.register(&path, &name)?;
+        let result = b.registry.insert_repository(Some(&b.dir), e);
+        if result.is_err() {
+            let _ = sparkles_backup::RepositoryOptions::default().register(&path, &name);
+        }
+        result
+    })
+    .await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "repository_added",
@@ -527,6 +563,13 @@ async fn put_repository(
     }
     let mut v: J = parse(&body)?;
     reject_repository_encryption(&v)?;
+    if v.get("s3Policy").is_some() || v.get("contentDefinedChunking").is_some() {
+        return Err(BackupError::new(
+            Code::LocationImmutable,
+            "storage controls cannot be changed on a registration",
+        )
+        .into());
+    }
     let Some(obj) = v.as_object_mut() else {
         return Err(BackupError::new(Code::InvalidConfig, "the body must be a JSON object").into());
     };
@@ -607,7 +650,14 @@ async fn remove_repository(
     }
     let removed = edit_repository(&b, {
         let name = name.clone();
-        move |b| b.registry.remove_repository(Some(&b.dir), &name)
+        move |b| {
+            let removed = b.registry.remove_repository(Some(&b.dir), &name)?;
+            if removed {
+                let path = b.dir.join(super::registry::REPOSITORIES_FILE);
+                sparkles_backup::RepositoryOptions::default().register(&path, &name)?;
+            }
+            Ok(removed)
+        }
     })
     .await?;
     if !removed {
@@ -893,6 +943,9 @@ async fn find_backup(
         Err(e) if e.code() == Code::NoSuchBackup => return Err(hidden()),
         Err(e) => return Err(e.into()),
     };
+    if m.is_run() && !p.has(ServerPerm::ServerAdmin) {
+        return Err(hidden());
+    }
     // Repository-wide administrators can act on a captured branch by backup id
     // through the main route, even after the live branch has been renamed/deleted.
     // Dataset-scoped administrators still need the selected branch's lineage.
@@ -957,12 +1010,13 @@ async fn dataset_backups(
         let mut list: Vec<_> = list
             .into_iter()
             .filter(|s| {
-                lineage.shows(
-                    &ds,
-                    &s.dataset.name,
-                    s.dataset.id,
-                    s.dataset.branch.as_ref(),
-                )
+                !matches!(s.dataset.kind.as_str(), "server" | "multi")
+                    && lineage.shows(
+                        &ds,
+                        &s.dataset.name,
+                        s.dataset.id,
+                        s.dataset.branch.as_ref(),
+                    )
             })
             .map(|mut s| {
                 s.same_lineage = Some(lineage.same(s.dataset.id));
@@ -1069,6 +1123,17 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
         note: text("note"),
         policy: None,
         license_warned: warning.warned(),
+        history: match v.get("includeHistory") {
+            Some(J::Bool(value)) => *value,
+            None => false,
+            _ => {
+                return Err(BackupError::new(
+                    Code::InvalidRequest,
+                    "includeHistory must be boolean",
+                )
+                .into());
+            }
+        },
     };
     let repo2 = repo.clone();
     let task = st.start_task_opts(id, "backup-create", &ds_name, Some(&name), true, move |h| {
@@ -1129,6 +1194,13 @@ async fn restore_backup(
     writable_server(&st)?;
     let req: RestoreRequest = parse(&body)?;
     let (_, m) = find_backup(&st, &b, &p, &ds, &repo, &name).await?;
+    if m.is_run() {
+        return Err(BackupError::new(
+            Code::InvalidRequest,
+            "restore a complete run offline with backup restore-server",
+        )
+        .into());
+    }
     let target = req.target.clone().unwrap_or_else(|| ds.clone());
     if !crate::state::valid_name(&target) {
         return Err(BackupError::new(

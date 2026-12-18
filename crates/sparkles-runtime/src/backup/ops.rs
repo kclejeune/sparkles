@@ -81,6 +81,7 @@ pub struct CreateArgs {
     /// `(policy, run id)` of a policy run
     pub policy: Option<(String, String)>,
     pub license_warned: bool,
+    pub history: bool,
 }
 
 /// `409 repository-read-only` for a write to a read-only repository.
@@ -162,6 +163,7 @@ pub fn create_for_policy(
         note: o.note,
         policy: o.policy,
         license_warned,
+        history: false,
     };
     create_now(st, &b, &ds, repo, a, o.ctl)
 }
@@ -224,31 +226,36 @@ fn create_in(
         min_free_disk_bytes: st.limits.min_free_disk_bytes,
         ctl: ctl.clone(),
     };
-    let create = || {
-        ds.dataset
-            .backups(&repo)
-            .create_checked_with(&o, &ctl.control(), tmp, |cap| {
-                b.metrics.capture_lock(cap.lock_hold);
-                if !a.license_warned {
-                    check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
-                }
-                Ok(())
-            })
-    };
-    // Tokio's blocking pool still enters its runtime. The library's blocking API
-    // runs outside that context, including when an embedding host drives this path.
-    let s = if tokio::runtime::Handle::try_current().is_ok() {
-        let span = tracing::Span::current();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| span.in_scope(create))
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+    let s = if a.history {
+        let (source, opts) = capture_member(st, b, ds, &o, true)?;
+        b.block_on(repo.create(source, &opts))??
     } else {
-        create()
-    }
-    .map_err(library_error)?;
+        let create = || {
+            ds.dataset
+                .backups(&repo)
+                .create_checked_with(&o, &ctl.control(), tmp, |cap| {
+                    b.metrics.capture_lock(cap.lock_hold);
+                    if !a.license_warned {
+                        check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
+                    }
+                    Ok(())
+                })
+        };
+        // Tokio's blocking pool still enters its runtime. The library's blocking API
+        // runs outside that context, including when an embedding host drives this path.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let span = tracing::Span::current();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| span.in_scope(create))
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        } else {
+            create()
+        }
+        .map_err(library_error)?
+    };
     // the manifest (cached by the create) has the blob counts
     let stats = b
         .block_on(repo.manifest(&s.name))
@@ -703,4 +710,55 @@ pub async fn delete_with_ctl(
         b.refresh_later(repo);
     }
     r.map(|_| ())
+}
+
+/// Keep the per-member license check, memory validation guard and reasoning
+/// floor when the caller publishes several captures together.
+pub(super) fn capture_member(
+    st: &AppState,
+    b: &BackupState,
+    ds: &Dataset,
+    opts: &CreateOptions,
+    history: bool,
+) -> Result<(sparkles_backup::Source, CreateOptions), BackupError> {
+    use sparkles_backup::Source;
+    opts.ctl.check()?;
+    let control = sparkles::guard::WriteOptions {
+        cancel: Some(opts.ctl.cancel.clone()),
+        ..Default::default()
+    };
+    let src = if history {
+        Source::with_history(&ds.store, &opts.name, &control)?
+    } else if ds.store.root().is_some() {
+        Source::from(ds.store.backup_capture_with(&opts.name, &control)?)
+    } else {
+        Source::from(ds.store.memory_backup_capture(
+            &opts.name,
+            &sparkles::store::MemoryCaptureOptions {
+                tmp_dir: st.data_dir.join("tmp"),
+                min_free_disk_bytes: opts.min_free_disk_bytes,
+                cancel: Some(opts.ctl.cancel.clone()),
+                ..Default::default()
+            },
+        )?)
+    };
+    b.metrics.capture_lock(src.lock_hold);
+    check_license(st, ds, src.commit.seq)?;
+    let mut o = opts.clone();
+    o.dataset_name = ds.name.clone();
+    if let Some(mut record) = ds.dataset.reasoning_record()
+        && record.commit.is_none_or(|c| c <= src.commit.seq)
+    {
+        record.reasoning_format = record.reasoning_format.max(2);
+        o.extra.push((
+            "reasoning.json".into(),
+            serde_json::to_vec_pretty(&record).map_err(|e| BackupError::internal(e.to_string()))?,
+        ));
+    }
+    if src.in_memory
+        && let Some(guard) = ds.dataset.write_guard()
+    {
+        o.extra.extend(guard.memory_files());
+    }
+    Ok((src, o))
 }
