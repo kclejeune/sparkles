@@ -7100,7 +7100,8 @@ clients send no body. So a `POST /$/backups/{ds}` is a backup into a repository 
 its body is JSON: an `application/json` content type, or a body that is a JSON object.
 Without one it writes Fuseki's N-Quads dump. The web UI always sends JSON, and a
 repository backup always names its `repository`, so no request of the repository API
-changed meaning. `sparkles backup` works on repositories directly and calls no route.
+changed meaning. The CLI works directly on repositories by default. With `--server URL`,
+it uses saved credentials and waits for the task unless `--no-wait` is set.
 
 **What a backup holds.** A backup contains:
 
@@ -7125,11 +7126,15 @@ changed meaning. `sparkles backup` works on repositories directly and calls no r
   uploaded.
 
 The full-text index is left out and rebuilt when the restored dataset opens
-(`derived.text.rebuildOnRestore`). Older index generations, named snapshots and the
-retention window (`history.json`) are left out too. Point-in-time reads of a restored
-dataset therefore reach back only to the start of the backup's generation. View
-checkpoints are left out as well. A restored view is suspended until it is resumed, as
-[Incremental views](#incremental-views) describes.
+(`derived.text.rebuildOnRestore`). View checkpoints are excluded. A restored view stays
+suspended until it is resumed, as [Incremental views](#incremental-views) describes.
+
+By default, point-in-time reads after restore reach back to the start of the captured
+generation. With `includeHistory: true`, every selected dataset must be persistent and
+on its main branch. The backup includes retained generations, named snapshot pins and
+retention settings from `history.json`. The manifest lists the generation ranges in
+`retained` and requires `retained-history/1`. Capture holds open files for the retained
+generations during transfer so collection cannot remove their contents.
 
 **In-memory datasets.** An in-memory dataset has no files to copy, so its backup builds
 them first. The task takes a snapshot of the head commit under the writer lock and writes
@@ -7220,25 +7225,29 @@ marks the backups of the live dataset or of the one it replaced.
 ### Backup routes
 
 Every request body is JSON, and an empty body means `{}`, except on `POST /$/backups/{ds}`,
-where a request without a JSON body is Fuseki's N-Quads dump. Unknown fields are ignored. Task
-endpoints return `202` with the `Task` (see [Datasets (admin)](#datasets-admin)) once it
-has started or been queued. Some also return a `Location`, as noted.
+where a request without a JSON body is Fuseki's N-Quads dump. Run creation and repository
+copy reject unknown request fields. Task endpoints return `202` with the
+[`Task`](#datasets-admin) once it has started or been queued. Some also return a
+`Location`, as noted.
 
 | Method | Path | Needs | Description |
 |--------|------|-------|-------------|
 | GET | `/$/repositories` | any caller | `{repositories: (Repository \| RepositoryBrief)[]}`. A `server-admin` sees every repository. A caller with `admin` on some dataset sees `{name, type, readonly, reachable}`, enough to pick a target. Other callers get `[]`. |
-| POST | `/$/repositories[?verify=false]` | `server-admin` | Registers a repository. The body is a `RepositoryConfig`. An empty location is initialized, unless `readonly` is set, and an existing repository is attached. The connection test then runs, unless `?verify=false` skips it. Returns `201`, `Location: /$/repositories/{repo}` and the `Repository` with `test`. A location that cannot be reached is registered anyway and shown as unreachable, with a failed `test`. `409 repository-exists` for a taken name, or for a location or repository id registered under another name. `409 not-a-repository` for a location that holds other files. `422 incompatible-repository`. |
+| POST | `/$/repositories[?verify=false]` | `server-admin` | Registers a repository from a [`RegisterRepositoryRequest`](#backup-types). Returns `201` with the repository, its location and the connection test result unless verification was skipped. |
 | GET | `/$/repositories/{repo}` | `server-admin` | `Repository`. Its totals and last GC are refreshed in the background. |
 | PUT | `/$/repositories/{repo}` | `server-admin` | Changes the settings. The body is a `RepositoryConfig`, in which `name` may be left out and cannot change. `409 location-immutable` if `type`, `path`, `bucket`, `prefix` or `endpoint` changes. `409 read-only-config` for a repository from the config file. The repository is reopened with the new settings at its next use. |
 | DELETE | `/$/repositories/{repo}` | `server-admin` | Unregisters the repository (`204`). Its contents stay. `409 repository-in-use` while a policy backs up into it (`policies`) or a task uses it (`task`). `409 read-only-config`. |
 | POST | `/$/repositories/{repo}/test` | `server-admin` | Runs the connection test and returns a `TestReport`. The test creates an object under `probe/` with a conditional create. It creates the object again and expects "already exists", which shows that conditional writes work. It then reads, lists and deletes the object. |
 | POST | `/$/repositories/{repo}/verify` | `server-admin` | Verifies every backup and counts orphaned blobs. The body is `{level?: "exists" \| "data"}`, default `exists`. `restore` is a `400 invalid-request`. Starts a server-wide `backup-verify` task with `detail: VerifyReport`. |
 | GET | `/$/repositories/{repo}/backups` | `server-admin` | `{backups: BackupSummary[], next: string \| null}`, newest `completed` first. Filters are `?dataset=NAME`, `?datasetId=UUID` and `?policy=P`. `?limit=N` defaults to 100, at most 1000. `?before=T` lists only backups completed before the RFC 3339 instant `T`. Pass `next` to get the following page. |
+| POST | `/$/repositories/{repo}/backups` | `server-admin` | Starts a `backup-create` task for a [multi-dataset run](#backup-runs). The body must select one or more datasets. |
+| POST | `/$/server/backups` | `server-admin` | Starts a `backup-create` task for a [server run](#backup-runs). The body names the repository and optionally selects datasets. |
+| POST | `/$/repositories/{repo}/copy` | `server-admin` | Starts a `backup-copy` task to [copy complete backups](#backup-runs) to another registered repository. |
 | POST | `/$/repositories/{repo}/gc` | `server-admin` | Deletes unreferenced blobs. The body is `{dryRun?: boolean, graceHours?: number}`, and the grace period defaults to 24 hours. Starts a server-wide `backup-gc` task with `detail: GcReport`. `409 repository-read-only`. |
 | GET | `/$/repositories/{repo}/locks` | `server-admin` | `{locks: Lock[]}` |
 | DELETE | `/$/repositories/{repo}/locks/{id}` | `server-admin` | Breaks a lock (`204`). The action is audited. `404 no-such-lock`, `409 repository-read-only`. |
 | GET | `/$/backups/{ds}[?repository=R]` | `read` on `ds` | `{dataset, datasetId: string \| null /* the live dataset's */, backups: BackupSummary[]}`. Lists the dataset's backups in every repository, or in `R` only, newest first, with `sameLineage`. A repository that cannot be reached is left out. One found unreachable in the last minute is not tried again. |
-| POST | `/$/backups/{ds}` | `admin` on `ds` | Backs up now. The body is `{repository, name?, note?}`, sent as JSON (without a JSON body the request is Fuseki's N-Quads dump, as above). Starts a `backup-create` task with `detail: BackupSummary` and `Location: /$/backups/{ds}/{repo}/{name}`. Errors are `404 no-such-dataset`, `404 no-such-repository`, `409 repository-read-only` and `409 backup-exists`. `409 backup-in-progress` (with `task`) means a backup of the dataset into that repository is already running; only one runs at a time. An in-memory dataset is first copied to a temporary generation on disk, as described above. `507 insufficient-storage` means an `fs` repository whose file system has less than `--min-free-disk-mb` free. The task also fails with it when a blob would leave less, or when the temporary copy of an in-memory dataset would leave the data directory's file system with less. |
+| POST | `/$/backups/{ds}` | `admin` on `ds` | A JSON body with `{repository, name?, note?, includeHistory?}` starts a `backup-create` task. Its detail contains a [`BackupSummary`](#backup-types). |
 | GET | `/$/backups/{ds}/{repo}/{backup}` | `read` on `ds` | `Backup`: the summary plus the manifest's files, blobs and upload statistics. |
 | DELETE | `/$/backups/{ds}/{repo}/{backup}` | `admin` on `ds` | Deletes the backup's manifest (`204`). Its blobs go at the next GC. `409 backup-busy` (with `task`) while a restore or verification of the backup runs on this server. `409 repository-read-only`. |
 | POST | `/$/backups/{ds}/{repo}/{backup}/restore` | `admin` on `ds` and on the target | Restores the backup. The body is a `RestoreRequest`. Starts a `backup-restore` task with `Location: /$/datasets/{target}`. See [Restore](#restore). |
@@ -7253,6 +7262,22 @@ has started or been queued. Some also return a `Location`, as noted.
 | POST | `/$/backup-policies/{policy}/retention[?dryRun=true]` | `server-admin` | Applies the policy's retention now. Returns `{dryRun, delete: BackupSummary[], keep: BackupSummary[], errors?: string[]}`. With `dryRun` nothing is deleted. A deletion that fails stays in `delete` and adds an entry to `errors`. |
 | GET | `/$/backup-policies/{policy}/runs[?limit=N]` | `server-admin` | `{runs: PolicyRun[]}`, newest first. `limit` defaults to 50, at most 1000. |
 
+Registration initializes an empty location unless `readonly` is set, or attaches
+an existing repository. It returns `Location: /$/repositories/{repo}`. The server
+tests the connection unless `?verify=false` skips the test. An unreachable location
+stays registered with a failed test. A duplicate name, location or repository id
+returns `409 repository-exists`. A location holding unrelated files returns
+`409 not-a-repository`. An incompatible format returns `422 incompatible-repository`.
+
+A single-dataset creation returns `Location: /$/backups/{ds}/{repo}/{name}`.
+An unknown dataset or repository returns `404 no-such-dataset` or
+`404 no-such-repository`. A read-only repository returns `409 repository-read-only`
+and an existing backup name returns `409 backup-exists`. Only one backup of a
+dataset into a given repository can run at a time. A concurrent request returns
+`409 backup-in-progress` with the task id. The request or task can fail with
+`507 insufficient-storage` if a blob or the temporary copy of an in-memory dataset
+would leave less than `--min-free-disk-mb` free on the relevant file system.
+
 A server built without the `backup` feature returns `404` for these paths, and the UI then
 hides its Backups page.
 
@@ -7261,6 +7286,47 @@ apply a policy's retention, garbage-collect repositories and break locks, on wri
 repositories. Restores, changes to repositories and policies, and policy runs return
 `403 server-read-only`. The scheduler runs no policies and logs that once, so their
 instants pass.
+
+### Backup runs
+
+`POST /$/repositories/{repo}/backups` accepts a nonempty array of distinct dataset
+names or `"*"` for all datasets. The repository in the path selects the destination.
+If the body includes `repository`, it must match the path. A request for two datasets
+with their retained history can use the following body.
+
+```json
+{"datasets": ["alpha", "beta"], "name": "pair", "includeHistory": true}
+```
+
+`POST /$/server/backups` requires `repository` and defaults to all datasets. An empty
+`datasets` array captures server state alone. The server run includes the catalog,
+server settings, repository registrations, policies, auth records and sealed secrets.
+It excludes sessions, device grants, plaintext secrets and the sealing key.
+
+```json
+{"repository": "archive", "name": "nightly", "datasets": "*"}
+```
+
+Both requests accept an optional `name`, `includeHistory` and either `note` or its alias
+`message`. Each dataset has its own commit. A single format 3 manifest publishes all
+members together. The task returns a `BackupSummary` in `detail`. Its `dataset.type` is
+`persistent` for the restored catalog. Its `dataset.runKind` and `dataset.name` are
+`multi` or `server`. The run name identifies the backup. The commit and generation of
+each dataset are in `members`. The outer commit has sequence zero.
+
+Repository listings include runs. Dataset listings omit them. A server administrator
+can inspect, verify or delete a run through the backup routes using its
+`dataset.name` for `{ds}`. Restore runs offline with
+`sparkles backup restore-server RUN --repo REPO --data DIR`. The target must be
+absent or empty. Sparkles installs the catalog only after it checks the files and
+opens every restored dataset.
+
+`POST /$/repositories/{repo}/copy` requires a different, writable `destination`.
+The optional `names`, `dataset` and RFC 3339 `since` filters apply together. An omitted
+or empty name list selects all backups before the other filters. The time bound is
+inclusive. A matching member selects its entire run. Copying from an encrypted
+repository to a plaintext one requires `allowPlaintextDestination: true`. The task
+reports `copied`, `alreadyPresent`, `uploadedBlobs` and `uploadedBytes` in `detail`.
 
 ### Restore
 
@@ -7317,6 +7383,9 @@ id, so `identity: "auto"` gives the restored copy a new id with `forkedFrom`.
 ### Backup types
 
 The repository, policy and backup APIs use these types for configuration and status reports.
+Registration also accepts `contentDefinedChunking: true` to require FastCDC and
+`s3Policy` to require an S3 storage class, Object Lock or both. The server checks
+these requirements when it opens the repository. A PUT cannot change them.
 
 ```ts
 type RepositoryConfig = {
@@ -7338,6 +7407,15 @@ type RepositoryConfig = {
   maxConcurrency?: number;  // parallel object requests (default 8 for s3, 4 otherwise)
   maxUploadBytesPerSec?: number;         // bandwidth limits shared by the repository's
   maxDownloadBytesPerSec?: number;       // tasks (default unlimited)
+};
+
+type RegisterRepositoryRequest = RepositoryConfig & {
+  contentDefinedChunking?: boolean;
+  s3Policy?: {
+    storageClass?: "STANDARD" | "STANDARD_IA" | "ONEZONE_IA" | "INTELLIGENT_TIERING"
+                 | "GLACIER_IR" | "GLACIER" | "DEEP_ARCHIVE";
+    objectLock?: { mode: "GOVERNANCE" | "COMPLIANCE"; retentionDays: number; legalHold?: boolean };
+  };
 };
 
 type Credentials =        // references only: Sparkles stores no secrets
@@ -7368,7 +7446,7 @@ type TestReport = {
 type BackupSummary = {
   name: string;
   repository: string;        // the repository's name on this server
-  dataset: { name: string; id: string; type: "persistent" | "mem" };
+  dataset: { name: string; id: string; type: "persistent" | "mem"; runKind?: "multi" | "server" };
   commit: { seq: number; timestamp: string; quads: number; ref: string /* commit:<seq> */ };
   created: string; completed: string; millis: number;
   logicalBytes: number;      // the size of its files
@@ -7380,7 +7458,10 @@ type BackupSummary = {
 };
 
 type Backup = BackupSummary & {
-  format: 1; generation: string /* gen-NNNN */; indexFormat: number;
+  format: 1 | 2 | 3; generation: string; indexFormat: number;
+  requires?: string[];
+  retained?: { name: string; baseSeq: number; endSeq: number }[];
+  members?: BackupRunMember[];  // Dataset manifests in the OpenAPI BackupRunMember schema.
   parent: string | null;     // the backup whose blobs it reused
   server: { version: string };
   files: { path: string; kind: "immutable" | "append" | "meta"; size: number;
@@ -16538,8 +16619,9 @@ generate 32 random bytes and write them to `<dataDir>/secrets.key` as 64 hexadec
 digits with mode 0400. It writes the file only when the data directory belongs to the
 user the server runs as, and it never replaces an existing file. A generated key does
 not protect the values from someone who can read the whole data directory, but it
-protects copies of `secrets/` made without it. Sparkles has no whole-server backup.
-Dataset backups include neither `secrets/` nor `secrets.key`.
+protects copies of `secrets/` made without it. A [server backup](#backup-runs) includes
+sealed values from `secrets/` and excludes `secrets.key`. Reading restored values
+requires the original key. Dataset backups exclude both the values and the key.
 `--secrets-key none` keeps the values as plaintext files.
 
 A sealed file is one line, `sparkles-sealed-secret/1 SALT CIPHERTEXT`, in base64. Each

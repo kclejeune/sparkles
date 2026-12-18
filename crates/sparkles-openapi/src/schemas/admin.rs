@@ -694,6 +694,19 @@ fn backups(put: &mut dyn FnMut(&str, J)) {
         req: ["name", "type"],
         ..config_members.clone(),
     }};
+    put_obj! { put, "RegisterRepositoryRequest", "Repository settings with optional storage requirements pinned at registration.", "backup-types" => {
+        req: ["name", "type"],
+        ..config_members.clone(),
+        "contentDefinedChunking": boolean().default_val(false) => "Require FastCDC chunking of immutable vocabulary files.",
+        "s3Policy": closed_schema! {
+            "storageClass": string_enum(&["STANDARD", "STANDARD_IA", "ONEZONE_IA", "INTELLIGENT_TIERING", "GLACIER_IR", "GLACIER", "DEEP_ARCHIVE"]),
+            "objectLock": closed_schema! {
+                *"mode": string_enum(&["GOVERNANCE", "COMPLIANCE"]),
+                *"retentionDays": int_range(1, 65535),
+                "legalHold": boolean().default_val(false),
+            },
+        }.extra("minProperties", 1) => "Require the specified S3 storage class, Object Lock settings or both.",
+    }};
     put_obj! { put, "TestReport", "The result of a repository's connection test.", "backup-types" => {
         *"ok": boolean(),
         *"conditionalWrites": boolean(),
@@ -747,6 +760,7 @@ fn backups(put: &mut dyn FnMut(&str, J)) {
             *"name": string(),
             *"id": string(),
             *"type": string_enum(&["persistent", "mem"]),
+            "runKind": string_enum(&["multi", "server"]) => "Set for a persistent catalog run. Each member records its own dataset type and commit.",
             "branch": sref("BackupBranch"),
         },
         "commit": obj_schema! { *"seq": int(), *"timestamp": string(), *"quads": int(), *"ref": string() },
@@ -798,6 +812,7 @@ fn backups(put: &mut dyn FnMut(&str, J)) {
             *"size": int(),
             *"sha256": string(),
             *"blobs": array(obj_schema! { *"id": string(), *"size": int() }),
+            "chunker": string() => "The content-defined chunker version, when used.",
             "definition": obj_schema! { *"kind": string(), *"format": int(), "required": boolean() }
                 .doc("A dataset-managed definition, such as `views/{name}/view.json`: its kind, the version of the definition file, and whether a reader that does not know the kind must refuse the backup (absent: true). Absent for data and settings files.", "backup-types"),
         }),
@@ -805,10 +820,54 @@ fn backups(put: &mut dyn FnMut(&str, J)) {
         "stats": obj_schema! { "logicalBytes": int(), "addedBytes": int(), "files": int(), "blobs": int(), "newBlobs": int(), "reusedBlobs": int() },
         "derived": obj_schema! { "text": or_null(obj_schema! { *"rebuildOnRestore": boolean() }) },
         "branchesOmitted": int() => "The other branches omitted from this standalone backup (absent when there were none).",
+        "retained": array(closed_schema! {
+            *"name": string(),
+            *"baseSeq": int0(),
+            *"endSeq": int0(),
+        }) => "Generation names and inclusive commit ranges captured with the pins and retention settings.",
     };
     full["dataset"]["properties"]["nextOrdinal"] = int_range(1, 65536).desc(
         "The first unused branch blank-node ordinal. Restores reserve earlier allocation ranges, including those of merged or deleted branches. Older backups may omit this field.",
     );
+    // Members are stored dataset manifests, not repository listing summaries.
+    let mut dataset = full["dataset"].clone();
+    dataset["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("runKind");
+    put_obj! { put, "BackupRunMember", "One dataset manifest embedded in a run.", "backup-types" => {
+        *"kind": string_enum(&["sparkles-backup"]),
+        *"format": int(),
+        *"name": string(),
+        *"id": uuid(),
+        *"repositoryId": uuid(),
+        *"dataset": dataset,
+        *"commit": obj_schema! {
+            *"seq": int(), *"parent": nullable("integer"), *"ref": string(), *"timestamp": string(),
+            *"kind": string(), *"inserted": int(), *"deleted": int(), *"quads": int(),
+            *"generation": string(), *"bulk": boolean(), *"exact": boolean(), "reconstructed": boolean(),
+        },
+        *"generation": string(),
+        *"indexFormat": int(),
+        "indexFeatures": strings(),
+        *"created": string(),
+        *"completed": string(),
+        *"millis": int(),
+        *"server": full["server"].clone(),
+        *"parent": nullable("string"),
+        *"policy": nullable("string"),
+        *"run": string(),
+        *"note": nullable("string"),
+        *"files": full["files"].clone(),
+        *"stats": full["stats"].clone(),
+        *"derived": full["derived"].clone(),
+        *"encryption": or_null(obj_schema! { *"scheme": string(), *"epoch": int() }),
+        "branchesOmitted": int(),
+        "requires": strings(),
+        "retained": full["retained"].clone(),
+    }};
+    full["members"] = sref_array("BackupRunMember")
+        .desc("The datasets published in a format 3 run. Absent when the run has no datasets.");
     let mut required = summary_required.to_vec();
     required.extend(["format", "generation", "files"]);
     put(

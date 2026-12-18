@@ -317,9 +317,38 @@ pub struct DatasetRef {
     pub branch: Option<sparkles_core::store::BackupBranch>,
     pub name: String,
     pub id: Uuid,
-    /// `persistent`, or `mem` for a backup of an in-memory dataset
-    #[serde(rename = "type", default = "persistent")]
+    /// The source dataset type or the kind of catalog run.
+    #[serde(flatten, with = "summary_kind")]
     pub kind: String,
+}
+
+// The API's dataset type is a closed enum. A run restores a persistent
+// catalog. Its members retain their individual source dataset types.
+mod summary_kind {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+    pub fn serialize<S: Serializer>(kind: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if matches!(kind, "multi" | "server") {
+            map.serialize_entry("type", "persistent")?;
+            map.serialize_entry("runKind", kind)?;
+        } else {
+            map.serialize_entry("type", kind)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        #[derive(Deserialize)]
+        struct Source {
+            #[serde(rename = "type", default = "super::persistent")]
+            kind: String,
+            #[serde(rename = "runKind")]
+            run: Option<String>,
+        }
+        let source = Source::deserialize(d)?;
+        Ok(source.run.unwrap_or(source.kind))
+    }
 }
 
 fn persistent() -> String {

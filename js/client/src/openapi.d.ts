@@ -480,7 +480,7 @@ export interface paths {
         put?: never;
         /**
          * Restore a backup
-         * @description Needs `admin` on the target too.
+         * @description Needs `admin` on the target too. Whole runs require an offline restore.
          */
         post: operations["restoreBackup"];
         delete?: never;
@@ -3043,7 +3043,26 @@ export interface paths {
          */
         get: operations["listRepositoryBackups"];
         put?: never;
-        post?: never;
+        /**
+         * Back up multiple datasets in one run
+         * @description Each dataset records its own commit. One manifest publishes the entire run. The completed task reports a BackupSummary.
+         */
+        post: operations["createBackupRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/repositories/{repo}/copy": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Copy verified backups to another repository
+         * @description Each complete backup is published separately. The task reports copied names, existing names and upload totals.
+         */
+        post: operations["copyRepository"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3471,6 +3490,21 @@ export interface paths {
          * @description The version, uptime, datasets and limits. Anonymous callers get no `version` or `limits` when auth is on.
          */
         post: operations["getServerPost"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/server/backups": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Back up server settings and selected datasets
+         * @description The run includes the catalog and sealed secrets. Sessions and the sealing key are excluded. Restore the run offline into an empty data directory.
+         */
+        post: operations["createServerBackup"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5596,6 +5630,11 @@ export interface components {
                 name: string;
                 /** @description The first unused branch blank-node ordinal. Restores reserve earlier allocation ranges, including those of merged or deleted branches. Older backups may omit this field. */
                 nextOrdinal?: number;
+                /**
+                 * @description Set for a persistent catalog run. Each member records its own dataset type and commit.
+                 * @enum {string}
+                 */
+                runKind?: "multi" | "server";
                 /** @enum {string} */
                 type: "persistent" | "mem";
             };
@@ -5609,6 +5648,8 @@ export interface components {
                     id: string;
                     size: number;
                 }[];
+                /** @description The content-defined chunker version, when used. */
+                chunker?: string;
                 /** @description A dataset-managed definition, such as `views/{name}/view.json`: its kind, the version of the definition file, and whether a reader that does not know the kind must refuse the backup (absent: true). Absent for data and settings files. */
                 definition?: {
                     format: number;
@@ -5625,6 +5666,8 @@ export interface components {
             generation: string;
             indexFormat?: number;
             logicalBytes: number;
+            /** @description The datasets published in a format 3 run. Absent when the run has no datasets. */
+            members?: components["schemas"]["BackupRunMember"][];
             millis: number;
             name: string;
             note: string | null;
@@ -5633,6 +5676,12 @@ export interface components {
             repository: string;
             /** @description Manifest features a reader must know to restore the backup, such as `definitions` when files carry a definition. Absent when the backup needs none. */
             requires?: string[];
+            /** @description Generation names and inclusive commit ranges captured with the pins and retention settings. */
+            retained?: {
+                baseSeq: number;
+                endSeq: number;
+                name: string;
+            }[];
             run: string | null;
             sameLineage?: boolean;
             server?: {
@@ -5684,10 +5733,123 @@ export interface components {
         };
         /** @description A backup to make now. */
         BackupRequest: {
+            /**
+             * @description Include retained generations, pins and retention settings for a persistent main dataset.
+             * @default false
+             */
+            includeHistory: boolean;
             /** @description The backup's name; generated when left out. */
             name?: string;
             note?: string;
             repository: string;
+        };
+        /** @description One dataset manifest embedded in a run. */
+        BackupRunMember: {
+            branchesOmitted?: number;
+            commit: {
+                bulk: boolean;
+                deleted: number;
+                exact: boolean;
+                generation: string;
+                inserted: number;
+                kind: string;
+                parent: number | null;
+                quads: number;
+                reconstructed?: boolean;
+                ref: string;
+                seq: number;
+                timestamp: string;
+            };
+            completed: string;
+            created: string;
+            dataset: {
+                branch?: components["schemas"]["BackupBranch"];
+                id: string;
+                name: string;
+                /** @description The first unused branch blank-node ordinal. Restores reserve earlier allocation ranges, including those of merged or deleted branches. Older backups may omit this field. */
+                nextOrdinal?: number;
+                /** @enum {string} */
+                type: "persistent" | "mem";
+            };
+            derived: {
+                text?: {
+                    rebuildOnRestore: boolean;
+                } | null;
+            };
+            encryption: {
+                epoch: number;
+                scheme: string;
+            } | null;
+            files: {
+                blobs: {
+                    id: string;
+                    size: number;
+                }[];
+                /** @description The content-defined chunker version, when used. */
+                chunker?: string;
+                /** @description A dataset-managed definition, such as `views/{name}/view.json`: its kind, the version of the definition file, and whether a reader that does not know the kind must refuse the backup (absent: true). Absent for data and settings files. */
+                definition?: {
+                    format: number;
+                    kind: string;
+                    required?: boolean;
+                };
+                /** @enum {string} */
+                kind: "immutable" | "append" | "meta";
+                path: string;
+                sha256: string;
+                size: number;
+            }[];
+            format: number;
+            generation: string;
+            /** Format: uuid */
+            id: string;
+            indexFeatures?: string[];
+            indexFormat: number;
+            /** @enum {string} */
+            kind: "sparkles-backup";
+            millis: number;
+            name: string;
+            note: string | null;
+            parent: string | null;
+            policy: string | null;
+            /** Format: uuid */
+            repositoryId: string;
+            requires?: string[];
+            /** @description Generation names and inclusive commit ranges captured with the pins and retention settings. */
+            retained?: {
+                baseSeq: number;
+                endSeq: number;
+                name: string;
+            }[];
+            run: string;
+            server: {
+                version: string;
+            };
+            stats: {
+                addedBytes?: number;
+                blobs?: number;
+                files?: number;
+                logicalBytes?: number;
+                newBlobs?: number;
+                reusedBlobs?: number;
+            };
+        };
+        /** @description A selection of datasets to publish together. */
+        BackupRunRequest: {
+            /** @description Use `*` for all datasets or supply a nonempty list of distinct names. */
+            datasets: "*" | string[];
+            /**
+             * @description Include retained generations, pins and retention settings for every member. All members must be persistent main datasets.
+             * @default false
+             */
+            includeHistory: boolean;
+            /** @description Alias for `note`. Supply only one of these fields. */
+            message?: string;
+            /** @description The run name is generated when omitted. */
+            name?: string;
+            note?: string;
+            /** @description If supplied, this must match the repository in the path. */
+            repository?: string;
         };
         /** @description A backup as listings give it. */
         BackupSummary: {
@@ -5704,6 +5866,11 @@ export interface components {
                 branch?: components["schemas"]["BackupBranch"];
                 id: string;
                 name: string;
+                /**
+                 * @description Set for a persistent catalog run. Each member records its own dataset type and commit.
+                 * @enum {string}
+                 */
+                runKind?: "multi" | "server";
                 /** @enum {string} */
                 type: "persistent" | "mem";
             };
@@ -12765,6 +12932,54 @@ export interface components {
             format?: 1;
         };
         RecurringJobs: components["schemas"]["RecurringJob"][];
+        /** @description Repository settings with optional storage requirements pinned at registration. */
+        RegisterRepositoryRequest: {
+            allowHttp?: boolean;
+            bucket?: string;
+            conditionalWrites?: boolean;
+            /**
+             * @description Require FastCDC chunking of immutable vocabulary files.
+             * @default false
+             */
+            contentDefinedChunking: boolean;
+            /** @description Where the credentials come from. Sparkles stores no secrets. */
+            credentials?: {
+                accessKeyIdVar?: string;
+                name?: string;
+                path?: string;
+                secretAccessKeyVar?: string;
+                sessionTokenVar?: string;
+                /** @enum {string} */
+                source: "default" | "env" | "file" | "named";
+            };
+            endpoint?: string;
+            kmsKeyId?: string;
+            maxConcurrency?: number;
+            maxDownloadBytesPerSec?: number;
+            maxUploadBytesPerSec?: number;
+            name: string;
+            path?: string;
+            pathStyle?: boolean;
+            prefix?: string;
+            readonly?: boolean;
+            region?: string;
+            /** @description Require the specified S3 storage class, Object Lock settings or both. */
+            s3Policy?: {
+                objectLock?: {
+                    /** @default false */
+                    legalHold: boolean;
+                    /** @enum {string} */
+                    mode: "GOVERNANCE" | "COMPLIANCE";
+                    retentionDays: number;
+                };
+                /** @enum {string} */
+                storageClass?: "STANDARD" | "STANDARD_IA" | "ONEZONE_IA" | "INTELLIGENT_TIERING" | "GLACIER_IR" | "GLACIER" | "DEEP_ARCHIVE";
+            };
+            /** @enum {string} */
+            sse?: "AES256" | "aws:kms";
+            /** @enum {string} */
+            type: "fs" | "s3" | "gcs" | "azure";
+        };
         /** @description The arguments of `register_source` without `dataset`. */
         RegisterSourceRequest: {
             dryRun?: boolean;
@@ -13105,6 +13320,25 @@ export interface components {
             sse?: "AES256" | "aws:kms";
             /** @enum {string} */
             type: "fs" | "s3" | "gcs" | "azure";
+        };
+        /** @description Copy the backups matching all supplied filters. */
+        RepositoryCopyRequest: {
+            /**
+             * @description Required to copy encrypted backups into a plaintext repository.
+             * @default false
+             */
+            allowPlaintextDestination: boolean;
+            /** @description A matching member selects its entire run. */
+            dataset?: string;
+            /** @description The name of a different, writable repository. */
+            destination: string;
+            /** @description Omit or pass an empty list to scan every backup. */
+            names?: string[];
+            /**
+             * Format: date-time
+             * @description Include backups completed at or after this instant.
+             */
+            since?: string;
         };
         /** @description The repositories, in full or in brief. */
         RepositoryList: {
@@ -13502,6 +13736,25 @@ export interface components {
         SecretValue: {
             /** @description The key. It is stored and never returned. */
             value: string;
+        };
+        /** @description Server settings and a selection of datasets. */
+        ServerBackupRequest: {
+            /**
+             * @description Omit for all datasets. An empty list captures only server state.
+             * @default *
+             */
+            datasets: "*" | string[];
+            /**
+             * @description Include retained generations, pins and retention settings for every member. All members must be persistent main datasets.
+             * @default false
+             */
+            includeHistory: boolean;
+            /** @description Alias for `note`. Supply only one of these fields. */
+            message?: string;
+            /** @description The run name is generated when omitted. */
+            name?: string;
+            note?: string;
+            repository: string;
         };
         ServerInfo: {
             auth: {
@@ -26572,7 +26825,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RepositoryConfig"];
+                "application/json": components["schemas"]["RegisterRepositoryRequest"];
             };
         };
         responses: {
@@ -26709,6 +26962,54 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createBackupRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The backup repository. */
+                repo: components["parameters"]["repo"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupRunRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    copyRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The backup repository. */
+                repo: components["parameters"]["repo"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepositoryCopyRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
@@ -27951,6 +28252,22 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createServerBackup: {
+        parameters: EmptyParameters;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerBackupRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };

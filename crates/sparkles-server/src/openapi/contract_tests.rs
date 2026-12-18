@@ -952,6 +952,84 @@ async fn backup_answers(doc: &J, app: &axum::Router) {
     c("GET", "/$/backup-policies", "/$/backup-policies", None).await;
 }
 
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn backup_runs_and_copy_match_their_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut state = AppState::new(&data, Default::default(), Duration::from_secs(30)).unwrap();
+    state.backup = Some(Arc::new(
+        crate::backup::BackupState::new(&data, None, 2).unwrap(),
+    ));
+    let state = Arc::new(state);
+    for name in ["alpha", "beta"] {
+        state.attach(name, DbType::Persistent, None).unwrap();
+    }
+    let app = crate::http::router(state);
+    let doc = build("0.0.0");
+    for name in ["src", "dst"] {
+        checked(&doc, &app, "POST", "/$/repositories", "/$/repositories", Some(json!({
+            "name": name, "type": "fs", "path": dir.path().join(name), "contentDefinedChunking": true
+        }))).await;
+    }
+    for (route, path, body) in [
+        (
+            "/$/repositories/{repo}/backups",
+            "/$/repositories/src/backups",
+            json!({
+                "datasets": ["alpha", "beta"], "name": "pair", "message": "selected", "includeHistory": true
+            }),
+        ),
+        (
+            "/$/server/backups",
+            "/$/server/backups",
+            json!({
+                "repository": "src", "datasets": "*", "name": "whole"
+            }),
+        ),
+        (
+            "/$/repositories/{repo}/copy",
+            "/$/repositories/src/copy",
+            json!({
+                "destination": "dst", "names": ["pair", "whole"]
+            }),
+        ),
+    ] {
+        let task = checked(&doc, &app, "POST", route, path, Some(body)).await;
+        finished(&app, &task).await;
+    }
+    let list = checked(
+        &doc,
+        &app,
+        "GET",
+        "/$/repositories/{repo}/backups",
+        "/$/repositories/dst/backups",
+        None,
+    )
+    .await;
+    assert_eq!(list["backups"].as_array().unwrap().len(), 2);
+    for (kind, name) in [("multi", "pair"), ("server", "whole")] {
+        let detail = checked(
+            &doc,
+            &app,
+            "GET",
+            "/$/backups/{ds}/{repo}/{backup}",
+            &format!("/$/backups/{kind}/dst/{name}"),
+            None,
+        )
+        .await;
+        assert_eq!(detail["dataset"]["type"], "persistent");
+        assert_eq!(detail["dataset"]["runKind"], kind);
+        assert_eq!(detail["members"].as_array().unwrap().len(), 2);
+        for member in detail["members"].as_array().unwrap() {
+            assert_eq!(member["retained"].is_array(), kind == "multi");
+            assert_eq!(member["dataset"]["type"], "persistent");
+        }
+        let decoded: sparkles_backup::Backup = serde_json::from_value(detail).unwrap();
+        assert_eq!(decoded.summary.dataset.kind, kind);
+    }
+}
+
 #[tokio::test]
 async fn rename_response_matches_the_corrected_media_schema() {
     let dir = tempfile::tempdir().unwrap();
