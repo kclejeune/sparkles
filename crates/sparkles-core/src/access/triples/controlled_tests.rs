@@ -1324,3 +1324,78 @@ fn pattern_syntax_is_admitted_before_parsing_and_released_on_every_exit() {
     ));
     assert_eq!(preparation.used(), before);
 }
+
+#[test]
+fn c29_protection_pattern_on_a_small_application_stack() {
+    // A regression aborts the process on stack overflow. Isolate the probe.
+    const PROBE: &str = "SPARKLES_C29_STACK_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let snap = crate::store::Store::in_memory(Default::default()).snapshot();
+    let pattern = format!("FILTER({}true{})", "(".repeat(220), ")".repeat(220));
+    std::thread::Builder::new()
+        .stack_size(128 << 10)
+        .spawn(move || {
+            let access = owned_by("alice");
+            let rules = access.triples.as_ref().unwrap();
+            let prep = Preparation::new(Control::none(), 16 << 20).unwrap();
+            assert!(matches!(
+                passes(
+                    &snap,
+                    &rules.rules[0].protection,
+                    &pattern,
+                    &rules.caller,
+                    &rules.limits,
+                    &prep
+                )
+                .unwrap(),
+                Pass::All
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn c29_prefix_admission_leaves_room_for_wide_in_expression() {
+    let snap = crate::store::Store::in_memory(Default::default()).snapshot();
+    let access = owned_by("alice");
+    let rules = access.triples.as_ref().unwrap();
+    let mut protection = (*rules.rules[0].protection).clone();
+    protection.prefixes.insert("ex".into(), "urn:".into());
+    let list = (0..256)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let pattern = format!("?s ex:p ?o FILTER(?o IN ({list}))");
+    let pool = crate::sparql::pool::QueryPool::new(16 << 20);
+    let prep =
+        Preparation::with_grant(Control::none(), 16 << 20, Arc::new(pool.empty_grant())).unwrap();
+    let before = prep.used();
+    passes(
+        &snap,
+        &protection,
+        &pattern,
+        &rules.caller,
+        &rules.limits,
+        &prep,
+    )
+    .unwrap();
+    assert_eq!(before, prep.used());
+    assert!(prep.test_peak() < 12 << 20, "peak {}", prep.test_peak());
+    drop(prep);
+    assert_eq!(pool.granted(), 0);
+}

@@ -1389,33 +1389,44 @@ fn passes(
         })
     };
     let view = GraphAccess::all().masked_controlled(snap, preparation)?;
-    crate::sparql::query_prepared_pattern_source(view.read_source(), &text, &opts, |result| {
-        let table = result.table();
-        if table.len() as u64 > limits.max_pattern_rows {
-            return Err(rows_refused(table.len() as u64));
-        }
-        if !cols.iter().any(|on| *on) {
-            return Ok(if table.is_empty() {
-                Pass::None
-            } else {
-                Pass::All
-            });
-        }
-        let mut set = Map::new(preparation)?;
-        for row in 0..table.len() {
-            preparation.check()?;
-            let mut key = [0; 3];
-            let mut column = 0;
-            for (index, on) in cols.iter().enumerate() {
-                if *on {
-                    key[index] = table.get(row, column)?.0;
-                    column += 1;
-                }
+    let mut longest_prefix = 0;
+    for iri in protection.prefixes.values() {
+        preparation.check()?;
+        longest_prefix = longest_prefix.max(iri.len());
+    }
+    crate::sparql::query_prepared_pattern_source(
+        view.read_source(),
+        &text,
+        longest_prefix,
+        &opts,
+        |result| {
+            let table = result.table();
+            if table.len() as u64 > limits.max_pattern_rows {
+                return Err(rows_refused(table.len() as u64));
             }
-            set.insert(key, ())?;
-        }
-        Ok(Pass::Keys { cols, set })
-    })
+            if !cols.iter().any(|on| *on) {
+                return Ok(if table.is_empty() {
+                    Pass::None
+                } else {
+                    Pass::All
+                });
+            }
+            let mut set = Map::new(preparation)?;
+            for row in 0..table.len() {
+                preparation.check()?;
+                let mut key = [0; 3];
+                let mut column = 0;
+                for (index, on) in cols.iter().enumerate() {
+                    if *on {
+                        key[index] = table.get(row, column)?.0;
+                        column += 1;
+                    }
+                }
+                set.insert(key, ())?;
+            }
+            Ok(Pass::Keys { cols, set })
+        },
+    )
     .map_err(|error| match error {
         Error::BudgetExceeded(Budget {
             kind: BudgetKind::Rows,

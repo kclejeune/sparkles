@@ -1289,3 +1289,87 @@ fn local_endpoints_bound_join_matches_non_bound() {
         assert!(json.contains("\"BoundService\""), "{json}");
     }
 }
+
+fn c29_local_guard(bound: bool) {
+    use sparkles_core::access::{
+        Decider, Exemptions, GraphAccess, Graphs, GuardDecision, GuardSnapshot, Preparation,
+    };
+    struct Guard(Arc<AtomicBool>);
+    impl GuardDecision for Guard {
+        fn exempt(&self, _: &Arc<sparkles_core::store::Snapshot>) -> Vec<String> {
+            panic!("SERVICE used the legacy guard");
+        }
+        fn exempt_controlled(
+            &self,
+            _: &GuardSnapshot<'_>,
+            prep: &Preparation,
+        ) -> sparkles_core::Result<Exemptions> {
+            self.0.store(true, Ordering::Relaxed);
+            // Fits the callee alone, but the caller already holds plan storage.
+            let _all_remaining = prep.reserve(prep.limit() - prep.used())?;
+            panic!("SERVICE guard bypassed its caller's ledger")
+        }
+    }
+    struct Local(Arc<Store>, Arc<AtomicBool>);
+    impl std::fmt::Debug for Local {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Local")
+        }
+    }
+    impl LocalEndpoints for Local {
+        fn resolve(&self, _: &str) -> Option<sparkles_core::Result<LocalTarget>> {
+            Some(Ok(LocalTarget {
+                snap: self.0.snapshot(),
+                options: QueryOptions {
+                    graphs: Some(Arc::new(GraphAccess::graphs(
+                        Graphs::All.guarded_by("urn:*", Decider(Arc::new(Guard(self.1.clone())))),
+                        Graphs::none(),
+                    ))),
+                    ..Default::default()
+                },
+                hold: None,
+            }))
+        }
+    }
+    let called = Arc::new(AtomicBool::new(false));
+    let s = store_from_nt("<urn:x> <urn:pick> 1 .\n");
+    let pool = QueryPool::new(32 << 20);
+    let opts = QueryOptions {
+        allow_service: true,
+        max_memory_bytes: Some(4 << 20),
+        pool: Some(pool.clone()),
+        local_endpoints: Some(Arc::new(Local(s.clone(), called.clone()))),
+        ..Default::default()
+    };
+    let query = if bound {
+        "SELECT ?s ?n WHERE { ?s <urn:pick> 1 . SERVICE <http://local.example/sparql> { ?s <urn:name> ?n } }"
+    } else {
+        "SELECT ?s ?n WHERE { SERVICE <http://local.example/sparql> { ?s <urn:name> ?n } }"
+    };
+    let mut cursor = select_cursor(s.snapshot(), query, &opts, &Default::default()).unwrap();
+    assert_eq!(
+        serde_json::to_string(cursor.plan())
+            .unwrap()
+            .contains("BoundService"),
+        bound
+    );
+    let result = cursor.next_batch();
+    assert!(called.load(Ordering::Relaxed));
+    assert!(
+        matches!(result, Err(Error::BudgetExceeded(ref b)) if b.kind == BudgetKind::Memory),
+        "{:?}",
+        result.err()
+    );
+    drop(cursor);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn c29_ordinary_service_admits_guard_against_caller() {
+    c29_local_guard(false);
+}
+
+#[test]
+fn c29_bound_service_admits_guard_against_caller() {
+    c29_local_guard(true);
+}

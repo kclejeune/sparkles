@@ -292,13 +292,15 @@ impl QueryOptions {
     /// Whether this request supplies a resource limit or stop condition for
     /// read-view preparation, independently of result row limits.
     pub fn has_preparation_controls(&self) -> bool {
-        self.max_memory_bytes.is_some()
-            || self.pool.is_some()
-            || self.grant.is_some()
+        self.has_preparation_budget()
             || self.deadline.is_some()
             || self.timeout.is_some()
             || self.cancel.is_some()
             || self.cancellation.is_some()
+    }
+
+    fn has_preparation_budget(&self) -> bool {
+        self.max_memory_bytes.is_some() || self.pool.is_some() || self.grant.is_some()
     }
 
     /// The grant a query under these options holds: the one given, else an empty one from
@@ -1158,14 +1160,19 @@ fn make_ctx_input_policy(
 ) -> Result<Ctx> {
     #[cfg(feature = "geo")]
     let op_vertices = snap.geo_op_vertices;
+    let mut parent = parent;
     let (mut ctx, graphs) = match (source, &opts.graphs) {
         (Some(source), _) => make_source_ctx_policy(source, opts, prepared_policy)?,
         // The eager, prepared and cursor entry points all construct their
         // context here. Keep the prepared owner in Ctx through the last result.
         (None, Some(policy))
-            if parent.is_none() && inherited.is_none() && opts.has_preparation_controls() =>
+            if inherited.is_none()
+                && (parent.is_some() || opts.has_preparation_budget())
+                && (!policy.reads_all() || policy.triples.is_some() || policy.has_guards()) =>
         {
-            let preparation = crate::access::Preparation::for_request(opts)?;
+            // The source's ledger now forwards every charge, starting with
+            // permission binding. Do not attach the same parent again below.
+            let preparation = crate::access::Preparation::for_guarded_query(opts, parent.take())?;
             let view = policy.masked_controlled(&snap, &preparation)?;
             make_source_ctx_policy(view.read_source(), opts, Some(view.query_input().1))?
         }
@@ -1400,7 +1407,7 @@ fn make_source_ctx_policy(
 ) -> Result<(Ctx, Option<Arc<crate::access::GraphAccess>>)> {
     let deadline = opts.effective_deadline(Instant::now())?;
     let (snapshot, _, preparation) = source.query_input();
-    let view_pause = preparation.view_rebuild_pause();
+    let view_pause = preparation.execution_pause();
     let preparation = preparation.with_query_controls(
         opts.cancel.clone(),
         opts.cancellation.clone(),
@@ -1932,6 +1939,7 @@ pub(crate) fn query_pattern(
 pub(crate) fn query_prepared_pattern_source<T>(
     source: crate::store::BoundReadSource,
     q: &str,
+    longest_prefix: usize,
     opts: &QueryOptions,
     consume: impl FnOnce(&QueryResult) -> Result<T>,
 ) -> Result<T> {
@@ -1943,8 +1951,10 @@ pub(crate) fn query_prepared_pattern_source<T>(
     // and predicate for every separator. SELECT * can copy all visible names.
     let len = q.len() as u64;
     let mut copies = 1u64;
+    let mut colons = 0u64;
     for chunk in q.as_bytes().chunks(4096) {
         preparation.check()?;
+        colons += chunk.iter().filter(|&&b| b == b':').count() as u64;
         copies = copies.saturating_add(
             chunk
                 .iter()
@@ -1957,48 +1967,65 @@ pub(crate) fn query_prepared_pattern_source<T>(
         .saturating_add(len.saturating_mul(copies).saturating_mul(8))
         .saturating_add(16 << 10);
     let mut held = preparation.reserve(syntax)?;
-    // PREFIX expansion is independent of the source length. Give the parser
-    // an explicit cumulative limit paid for before it resolves the first IRI.
+    // Each prefixed name needs a colon. Count even colons in literals and
+    // explicit IRIs, but never reserve the square of the whole source. The
+    // parser enforces its cumulative limit even on grammar backtracking.
+    let bound = len
+        .saturating_add(colons.saturating_mul(longest_prefix as u64))
+        .saturating_mul(2);
     let per_iri = copies.saturating_mul(8);
-    // The generated query only has prefixes when it starts with PREFIX.
-    // Without them, repeated parsing of an explicit IRI needs no expansion.
-    let iri_bound = if q.starts_with("PREFIX ") {
-        len.saturating_mul(len)
+    let maximum = bound.saturating_mul(per_iri);
+    let maximum = if preparation.grant().is_some() {
+        maximum.min(preparation.available_room() / 2)
     } else {
-        len.saturating_mul(8)
+        maximum
     };
-    let iri_limit = iri_bound.min(preparation.available_room().saturating_sub(4096) / per_iri);
-    held.grow_by(iri_limit.saturating_mul(per_iri))?;
-    let parsed = parse_query_with_max_resolved_iri_bytes(
-        q,
-        None,
-        &[],
-        usize::try_from(iri_limit).unwrap_or(usize::MAX),
-    )
-    .map_err(|error| match error {
-        Error::SparqlSyntax(ref e) if e.is_resolved_iri_limit_exceeded() => preparation.exhausted(),
-        other => other,
-    })?;
-    preparation.stage("planning protection pattern")?;
-    // Parser temporaries have gone. Keep the syntax (including vector slack),
-    // its owned projection and planning copies through consumption. The checked
-    // planner separately admits its nodes, candidates, tables and execution.
-    let mut layout = checked_layout::Layout::new(&preparation);
-    layout.syntax(walk::Algebra::Pattern(split(&parsed).0))?;
-    let retained = layout.bytes().saturating_mul(8).saturating_add(4096);
-    held.grow_to(retained)?;
-    held.release_to(retained);
-    let result = execute_retained_source(
-        source,
-        &parsed,
-        opts,
-        0.0,
-        Some(DefaultDatasetOverride::AllGraphsWithNamed),
-    )?;
-    preparation.check()?;
-    let value = consume(&result)?;
-    preparation.check()?;
-    Ok(value)
+    let (admitted, expansion) = preparation.reserve_up_to(maximum)?;
+    held.merge(expansion);
+    let iri_limit = admitted / per_iri;
+    depth::with_parser_stack(q, move || {
+        let (parsed, levels) = parse_query_inner_with_depth(
+            q,
+            None,
+            &[],
+            Some(usize::try_from(iri_limit).unwrap_or(usize::MAX)),
+            Vec::new(),
+        )
+        .map_err(|error| match error {
+            Error::SparqlSyntax(ref e) if e.is_resolved_iri_limit_exceeded() => {
+                preparation.exhausted()
+            }
+            other => other,
+        })?;
+        depth::with_stack(levels, move || {
+            // Destroy the algebra before returning its storage credit on any exit.
+            let mut syntax_credit = held;
+            let query = parsed;
+            // Measure in place on the algebra stack. An iterative walk would
+            // allocate a worklist for every IN argument while the parser still
+            // owns the expansion allowance. Retire its surplus before planning.
+            let mut layout = checked_layout::Layout::retained(&preparation);
+            walk::visit_algebra_inline(walk::Algebra::Pattern(split(&query).0), |item| {
+                preparation.check()?;
+                layout.syntax_item(item)
+            })?;
+            let retained = layout.bytes().saturating_mul(8).saturating_add(4096);
+            syntax_credit.grow_to(retained)?;
+            syntax_credit.release_to(retained);
+            preparation.stage("planning protection pattern")?;
+            let result = execute_retained_source(
+                source,
+                &query,
+                opts,
+                0.0,
+                Some(DefaultDatasetOverride::AllGraphsWithNamed),
+            )?;
+            preparation.check()?;
+            let value = consume(&result)?;
+            preparation.check()?;
+            Ok(value)
+        })
+    })
 }
 
 /// Execute an already parsed query using a genuine physical source and the

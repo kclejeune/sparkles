@@ -117,10 +117,13 @@ endpoints = ["replication"]
 
 ### Read-view preparation limits
 
-Guarded Rust `Dataset` queries with request limits share their
-[preparation budget](../specs/C29-bounded-view-preparation/README.md) with query execution. The memory limit covers graph selection, protection patterns
-and the retained mask. Cancellation and deadlines apply while preparing the view.
-A provider that cannot account for its work or retained state refuses the read.
+Restricted Rust `Dataset` queries with a memory limit, pool or grant share their
+[preparation budget](../specs/C29-bounded-view-preparation/README.md) with execution.
+The budget covers graph selection, protection patterns and retained masks. Local
+`SERVICE` cursors also charge the calling query. Cancellation and deadlines apply
+throughout bounded preparation. A provider that cannot account for its work or
+retained state refuses the read. A timeout or cancellation token alone keeps the
+ordinary query path. Unrestricted reads need no permission view.
 
 `GraphAccess::masked_controlled` accepts an explicit `Preparation`. The returned
 view retains the reservations, bound [graph policy](../ARCHITECTURE.md#engine-enforced-access-control)
