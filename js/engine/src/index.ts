@@ -1603,16 +1603,18 @@ export class Dataset extends Queryable implements QueryAdministration {
             throw e;
           } finally {
             signal.removeEventListener('abort', abort);
-            if (chunks && !inputEnded) {
+            if (!inputEnded && input instanceof Readable) {
+              // a Node stream that has not ended is closed directly, since its iterator's
+              // return queues behind a read that a stalled source never answers and can
+              // reject with ABORT_ERR if raced with destroy()
+              if (!input.readableEnded) input.destroy();
+            } else if (chunks && !inputEnded) {
               try {
                 void Promise.resolve(chunks.return?.()).catch(() => {});
               } catch {
                 /* preserve the original failure */
               }
             }
-            // a Node stream that has not ended is closed, since its iterator's return
-            // queues behind a read that a stalled source never answers
-            if (!inputEnded && input instanceof Readable && !input.readableEnded) input.destroy();
           }
         },
         true,
