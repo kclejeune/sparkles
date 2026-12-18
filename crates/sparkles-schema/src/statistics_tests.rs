@@ -485,3 +485,123 @@ fn sampled_objects_leave_out_the_graphs_not_selected() {
         );
     }
 }
+
+#[test]
+fn sampling_includes_a_delta_literal_before_the_first_base_object() {
+    let store = Store::in_memory(StoreOptions::default());
+    // Only the excluded graph has a base row for p. The delta reuses the
+    // earlier vocabulary entry from q in the selected default graph.
+    load(
+        &store,
+        format!(
+            r#"<{EX}s> <{EX}p> "zzz"@fr <{EX}other> .
+<{EX}s> <{EX}q> "aaa"@en .
+"#
+        ),
+        RdfFormat::NQuads,
+    );
+    store.compact().unwrap();
+    sparkles_core::sparql::update::update(
+        &store,
+        r#"PREFIX ex: <http://ex.org/> INSERT DATA { ex:x ex:p "aaa"@en . }"#,
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    let report = predicate_objects(&snap, &ex("p"), &SchemaOptions::default(), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.sampled, Some(1));
+    let literals = &report.objects.literals;
+    assert_eq!(literals.len(), 1);
+    assert_eq!(literals[0].triples, 1);
+    assert_eq!(literals[0].languages.as_ref().unwrap()[0].lang, "en");
+}
+
+#[test]
+fn tiny_samples_respect_the_row_cap_and_the_graph_selection() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    for i in 0..512 {
+        data.push_str(&format!("<{EX}s{i}> <{EX}p> \"z{i}\"@en .\n"));
+        data.push_str(&format!("<{EX}s{i}> <{EX}p> \"a{i}\"@de <{EX}other> .\n"));
+    }
+    load(&store, data, RdfFormat::NQuads);
+    store.compact().unwrap();
+    let snap = store.snapshot();
+    let sample = |limit| predicate_objects(&snap, &ex("p"), &SchemaOptions::default(), limit);
+    assert!(sample(0).is_err());
+    for limit in [1, 3, 15, 16, 17, 32] {
+        let report = sample(limit).unwrap().unwrap();
+        assert!((1..=limit).contains(&report.sampled.unwrap()));
+        let literals = &report.objects.literals;
+        assert_eq!(literals.len(), 1);
+        assert_eq!(literals[0].triples, 512);
+        let languages = literals[0].languages.as_ref().unwrap();
+        assert_eq!(languages.len(), 1);
+        assert_eq!(languages[0].lang, "en");
+    }
+}
+
+#[test]
+fn predicate_analysis_checks_controls_even_on_a_lookup_miss() {
+    let store = synthetic(2);
+    let snap = store.snapshot();
+    let mut opts = SchemaOptions {
+        deadline: Some(Instant::now()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        predicate_objects(&snap, &ex("missing"), &opts, 1),
+        Err(SchemaError::Timeout { .. })
+    ));
+    opts.cancel = Some(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(
+        predicate_objects(&snap, &ex("name"), &opts, 1),
+        Err(SchemaError::Cancelled)
+    ));
+}
+
+#[test]
+fn exact_scan_checks_inside_a_decoded_block() {
+    let s = synthetic(4096);
+    let snap = s.snapshot();
+    let flag = AtomicBool::new(false);
+    let budget = Budget {
+        deadline: None,
+        cancel: Some(&flag),
+    };
+    let mut visited = 0;
+    let result = for_each_key(&snap, Perm::Pos, &[], &budget, |_| {
+        visited += 1;
+        flag.store(true, Ordering::Relaxed);
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!((1..=1024).contains(&visited));
+}
+
+#[test]
+fn rounding_a_delta_sample_preserves_the_number_of_triples() {
+    let store = synthetic(2);
+    sparkles_core::sparql::update::update(
+        &store,
+        r#"PREFIX ex: <http://ex.org/>
+            INSERT DATA { ex:x ex:fresh "one"@fr, "two"@es, "three"@it . }"#,
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    let objects = predicate_objects(&snap, &ex("fresh"), &SchemaOptions::default(), 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(objects.sampled, Some(0));
+    assert_eq!(
+        objects
+            .objects
+            .literals
+            .iter()
+            .map(|g| g.triples)
+            .sum::<u64>(),
+        3
+    );
+}

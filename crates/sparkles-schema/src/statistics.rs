@@ -25,7 +25,7 @@ use sparkles_core::id::{Id, PAYLOAD_MASK, Tag};
 use sparkles_core::index::{Key, Perm};
 use sparkles_core::sparql::plan::GraphFilter as Graphs;
 use sparkles_core::sparql::stats::{CountKey, Measure, exact_counts};
-use sparkles_core::store::{Chunk, Snapshot};
+use sparkles_core::store::Snapshot;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -166,7 +166,10 @@ pub(super) fn observed(
         return Ok(None);
     };
     let mut preds: FxHashMap<u64, PredAcc> = FxHashMap::default();
-    for &(p, n) in &rows.counts {
+    for (i, &(p, n)) in rows.counts.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget.check()?;
+        }
         preds.insert(
             p,
             PredAcc {
@@ -175,12 +178,18 @@ pub(super) fn observed(
             },
         );
     }
-    for &(p, n) in &subjects.counts {
+    for (i, &(p, n)) in subjects.counts.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget.check()?;
+        }
         if let Some(a) = preds.get_mut(&p) {
             a.distinct_subjects = n;
         }
     }
-    for &(p, n) in &objects.counts {
+    for (i, &(p, n)) in objects.counts.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget.check()?;
+        }
         if let Some(a) = preds.get_mut(&p) {
             a.distinct_objects = n;
         }
@@ -192,7 +201,10 @@ pub(super) fn observed(
         let Some(classes) = count(Perm::Pos, vec![t], Measure::Distinct(3))? else {
             return Ok(None);
         };
-        for &(c, n) in &classes.counts {
+        for (i, &(c, n)) in classes.counts.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                budget.check()?;
+            }
             if is_iri(snap, c) {
                 class_instances.insert(c, n);
             }
@@ -230,7 +242,8 @@ const SAMPLE_ROWS: u64 = 8192;
 
 /// The objects of predicate `iri` in the selection of `opts`, or `None` when the
 /// predicate does not occur. A predicate with at most `max_rows` quads, or a selection
-/// that does not hold every quad of the store, is read in full.
+/// that cannot be measured from the statistics, is read in full. Sampling needs a
+/// positive row limit. The vocabulary and the delta each use at most that many rows.
 pub fn predicate_objects(
     snap: &Arc<Snapshot>,
     iri: &str,
@@ -241,6 +254,7 @@ pub fn predicate_objects(
         deadline: opts.deadline,
         cancel: opts.cancel.as_deref(),
     };
+    in_phase(budget.check(), || "starting predicate analysis".into())?;
     let Some(p) = snap.lookup_iri(iri).map(|i| i.0) else {
         return Ok(None);
     };
@@ -272,6 +286,11 @@ pub fn predicate_objects(
             sampled: None,
         }));
     }
+    if max_rows == 0 {
+        return Err(
+            sparkles_core::Error::invalid("predicate sampling needs a positive row limit").into(),
+        );
+    }
     in_phase(sampled(snap, p, &sel.observed, &budget, max_rows), phase).map(Some)
 }
 
@@ -299,29 +318,30 @@ impl Unread {
         let vocab = &snap.generation.vocab;
         let (first_triple, first_iri) = (vocab.first_triple(), vocab.first_iri());
         for g in every_graph(snap) {
+            budget.check()?;
             if f.accepts(g) {
                 continue;
             }
-            snap.scan(Perm::Gspo, &[g], |c| {
-                budget.check()?;
-                let mut each = |k: &Key| {
-                    if k[2] != p {
-                        return;
-                    }
-                    let o = Id(k[3]);
-                    match o.tag() {
-                        Tag::Vocab if o.payload() < first_triple => out.literals += 1,
-                        Tag::Vocab if o.payload() < first_iri => out.triple_terms += 1,
-                        Tag::Vocab => out.iris += 1,
-                        t => out.tags[t as usize] += 1,
-                    }
-                };
-                match c {
-                    Chunk::Block(b, s, e) => (s..e).for_each(|i| each(&b.key(i))),
-                    Chunk::Row(k) => each(&k),
-                }
-                Ok(true)
-            })?;
+            snap.scan_checked(
+                Perm::Gspo,
+                &[g],
+                || budget.check(),
+                |c| {
+                    super::visit_rows(c, budget, |k| {
+                        if k[2] != p {
+                            return true;
+                        }
+                        let o = Id(k[3]);
+                        match o.tag() {
+                            Tag::Vocab if o.payload() < first_triple => out.literals += 1,
+                            Tag::Vocab if o.payload() < first_iri => out.triple_terms += 1,
+                            Tag::Vocab => out.iris += 1,
+                            t => out.tags[t as usize] += 1,
+                        }
+                        true
+                    })
+                },
+            )?;
         }
         Ok(out)
     }
@@ -334,7 +354,7 @@ fn objects_between(p: u64, lo: Id, hi: Id) -> (Key, Key) {
 
 /// The objects of predicate `p` in the selection `f`: counts of the id ranges over every
 /// graph less the objects in the graphs `f` leaves out, which [`sampleable`] keeps few,
-/// with the vocabulary literals split by a sample of them in every graph.
+/// with the vocabulary literals sampled only from the selected graphs.
 fn sampled(
     snap: &Snapshot,
     p: u64,
@@ -406,32 +426,43 @@ fn sampled(
         let mut read = 0u64;
         let mut by: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
         let mut kinds = [0u64; 3];
-        snap.scan_between(Perm::Pos, a, b, |c| {
-            budget.check()?;
-            let mut each = |k: &Key| {
-                if !f.accepts(k[3]) {
-                    return;
-                }
-                read += 1;
-                match snap.key(Id(k[1])).map(|key| kind_of_key(&key)) {
-                    Some(Kind::Iri) => kinds[0] += 1,
-                    Some(Kind::Blank) => kinds[1] += 1,
-                    Some(Kind::Triple) => kinds[2] += 1,
-                    Some(Kind::Literal(s)) => *by.entry(s.into_owned()).or_default() += 1,
-                    _ => {}
-                }
-            };
-            match c {
-                Chunk::Block(b, s, e) => (s..e).for_each(|i| each(&b.key(i))),
-                Chunk::Row(k) => each(&k),
-            }
-            Ok(read < max_rows)
-        })?;
-        let scale = |n: u64| scaled(n, read, delta_terms);
+        snap.scan_between_checked(
+            Perm::Pos,
+            a,
+            b,
+            || budget.check(),
+            |c| {
+                super::visit_rows(c, budget, |k| {
+                    if !f.accepts(k[3]) {
+                        return true;
+                    }
+                    read += 1;
+                    match snap.key(Id(k[1])).map(|key| kind_of_key(&key)) {
+                        Some(Kind::Iri) => kinds[0] += 1,
+                        Some(Kind::Blank) => kinds[1] += 1,
+                        Some(Kind::Triple) => kinds[2] += 1,
+                        Some(Kind::Literal(s)) => *by.entry(s.into_owned()).or_default() += 1,
+                        _ => {}
+                    }
+                    read < max_rows
+                })
+            },
+        )?;
+        // Scale cumulative counts so rounding cannot invent delta triples.
+        let mut seen = 0;
+        let mut assigned = 0;
+        let mut scale = |n: u64| {
+            seen += n;
+            let total = scaled(seen, read, delta_terms);
+            let share = total - assigned;
+            assigned = total;
+            share
+        };
         add(Kind::Iri, scale(kinds[0]));
         add(Kind::Blank, scale(kinds[1]));
         add(Kind::Triple, scale(kinds[2]));
         for (suffix, n) in by {
+            budget.check()?;
             add(Kind::Literal(suffix.into()), scale(n));
         }
     }
@@ -439,7 +470,7 @@ fn sampled(
     let mut sample = 0u64;
     if literals > 0 {
         let rows = max_rows.min(SAMPLE_ROWS);
-        let by = literal_sample(snap, p, literal_range, budget, rows, &mut sample)?;
+        let by = literal_sample(snap, p, literal_range, f, budget, rows, &mut sample)?;
         let mut left = literals;
         let n_groups = by.len();
         for (i, (suffix, n)) in by.into_iter().enumerate() {
@@ -485,6 +516,7 @@ fn literal_sample(
     snap: &Snapshot,
     p: u64,
     (lo, hi): (Id, Id),
+    f: &GraphFilter,
     budget: &Budget,
     max_rows: u64,
     sample: &mut u64,
@@ -492,14 +524,15 @@ fn literal_sample(
     let (a, b) = objects_between(p, lo, hi);
     let base = snap.perm(Perm::Pos);
     let (first, last) = base.key_block_range(&a, &b);
-    // the window starts: for each rank, the block that holds it, and in that block an
-    // object id interpolated between the block's first and last object in the range
-    let mut starts: Vec<Key> = Vec::new();
+    // A delta row can reuse a vocabulary id below the predicate's first base
+    // object. Start at the full lower bound and interpolate only later windows.
+    let mut starts = vec![a];
     if first < last {
         let r0 = base.blocks[first].row_start;
         let r1 = base.blocks[last - 1].row_start + base.blocks[last - 1].rows as u64;
-        for w in 0..WINDOWS {
-            let rank = r0 + (r1 - r0) * w / WINDOWS;
+        let windows = WINDOWS.min(max_rows);
+        for w in 1..windows {
+            let rank = r0 + (u128::from(r1 - r0) * u128::from(w) / u128::from(windows)) as u64;
             let i = first + base.blocks[first..last].partition_point(|m| m.row_start <= rank) - 1;
             let m = &base.blocks[i];
             let (lo_o, hi_o) = (m.first.max(a)[1], m.last.min(b)[1]);
@@ -512,8 +545,6 @@ fn literal_sample(
                 starts.push(k);
             }
         }
-    } else {
-        starts.push(a);
     }
     let per_window = (max_rows / starts.len() as u64).max(1);
     let mut ids: Vec<(u64, u64)> = Vec::new(); // (vocabulary index, rows)
@@ -539,26 +570,26 @@ fn literal_sample(
             continue;
         }
         let mut read = 0u64;
-        snap.scan_between(Perm::Pos, from, end, |c| {
-            budget.check()?;
-            let room = (per_window - read) as usize;
-            let mut each = |k: &Key| {
-                read += 1;
-                done = Some(*k);
-                match ids.last_mut() {
-                    Some((o, n)) if *o == Id(k[1]).payload() => *n += 1,
-                    _ => ids.push((Id(k[1]).payload(), 1)),
-                }
-            };
-            match c {
-                Chunk::Block(blk, s, e) => {
-                    let e = e.min(s + room);
-                    (s..e).for_each(|i| each(&blk.key(i)));
-                }
-                Chunk::Row(k) => each(&k),
-            }
-            Ok(read < per_window)
-        })?;
+        snap.scan_between_checked(
+            Perm::Pos,
+            from,
+            end,
+            || budget.check(),
+            |c| {
+                super::visit_rows(c, budget, |k| {
+                    if !f.accepts(k[3]) {
+                        return true;
+                    }
+                    read += 1;
+                    done = Some(*k);
+                    match ids.last_mut() {
+                        Some((o, n)) if *o == Id(k[1]).payload() => *n += 1,
+                        _ => ids.push((Id(k[1]).payload(), 1)),
+                    }
+                    read < per_window
+                })
+            },
+        )?;
         *sample += read;
     }
     // the windows read objects in id order, so the ids are sorted and may repeat only
@@ -574,15 +605,19 @@ fn literal_sample(
     let only: Vec<u64> = merged.iter().map(|x| x.0).collect();
     let mut by: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
     let mut i = 0usize;
-    snap.generation.vocab.get_sorted(&only, |id, key| {
-        while i < merged.len() && merged[i].0 < id {
-            i += 1;
-        }
-        if i < merged.len() && merged[i].0 == id {
-            *by.entry(literal_suffix(key).to_vec()).or_default() += merged[i].1;
-            i += 1;
-        }
-    });
+    for batch in only.chunks(1024) {
+        budget.check()?;
+        snap.generation.vocab.get_sorted(batch, |id, key| {
+            while i < merged.len() && merged[i].0 < id {
+                i += 1;
+            }
+            if i < merged.len() && merged[i].0 == id {
+                *by.entry(literal_suffix(key).to_vec()).or_default() += merged[i].1;
+                i += 1;
+            }
+        });
+    }
+    budget.check()?;
     Ok(by)
 }
 

@@ -675,6 +675,7 @@ pub fn count_request(p: &ProviderConfig, req: &ChatRequest) -> Option<(String, V
 /// The provider's own token count of `req`, through the call's transport and key.
 fn provider_count(
     t: &Transport<'_>,
+    outbound: &sparkles::outbound::OutboundPolicy,
     name: &str,
     p: &ProviderConfig,
     req: &ChatRequest,
@@ -704,7 +705,7 @@ fn provider_count(
             as sparkles::outbound::AbortCheck
     });
     let posted = sparkles::outbound::post_json_until_cancellable(
-        t.outbound, &url, &hrefs, bytes, deadline, abort,
+        outbound, &url, &hrefs, bytes, deadline, abort,
     )
     .map_err(|e| match e {
         sparkles::outbound::PostAbort::Cancelled => CallError::Cancelled,
@@ -1178,14 +1179,6 @@ pub fn send_admitted_cancellable(
     let hs = headers(p, t.key.as_deref());
     let bytes = body_bytes(&body);
     let key = t.key.as_deref();
-    // counting spends the request's own time up to the absolute deadline
-    let counter = || {
-        if is_cancelled(cancel) {
-            return Err(CallError::Cancelled);
-        }
-        provider_count(t, name, p, req, deadline, cancel)
-    };
-    let has_counter = count_request(p, req).is_some();
     // an admission that must see every send gets no redirects, each of which would
     // send the body again unadmitted
     let unredirected;
@@ -1198,6 +1191,14 @@ pub fn send_admitted_cancellable(
     } else {
         t.outbound
     };
+    // counting spends the request's own time up to the absolute deadline
+    let counter = || {
+        if is_cancelled(cancel) {
+            return Err(CallError::Cancelled);
+        }
+        provider_count(t, outbound, name, p, req, deadline, cancel)
+    };
+    let has_counter = count_request(p, req).is_some();
     let mut attempt = 0;
     let mut failed_usage = Usage::default();
     loop {

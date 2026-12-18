@@ -39,10 +39,16 @@ use std::sync::Arc;
 /// multiplier is 1. The allowances are settings with unmeasured defaults
 /// ([`ByteBound`]).
 pub fn byte_bound(b: &ByteBound, bytes: &[u8], messages: usize) -> u64 {
-    (bytes.len() as u64)
-        .saturating_mul(b.multiplier)
-        .saturating_add(b.per_message.saturating_mul(messages as u64 + 1))
-        .saturating_add(b.per_request)
+    checked_byte_bound(b, bytes.len(), messages).unwrap_or(u64::MAX)
+}
+
+pub(super) fn checked_byte_bound(b: &ByteBound, bytes: usize, messages: usize) -> Option<u64> {
+    let framed = u64::try_from(messages).ok()?.checked_add(1)?;
+    u64::try_from(bytes)
+        .ok()?
+        .checked_mul(b.multiplier)?
+        .checked_add(b.per_message.checked_mul(framed)?)?
+        .checked_add(b.per_request)
 }
 
 /// Where an input bound came from.
@@ -234,47 +240,69 @@ impl Ledger {
         self.inner.lock().anomaly.clone()
     }
 
-    /// Reserve `tokens` in both budgets at once, or neither.
-    fn reserve(&self, tokens: u64) -> Result<u64, Refusal> {
-        let mut inner = self.inner.lock();
+    /// Compute both balances without publishing a debit or rolling the day early.
+    fn balances(
+        &self,
+        inner: &Inner,
+        mut day: DayLedger,
+        tokens: u64,
+    ) -> Result<(u64, DayLedger), Refusal> {
         if let Some(a) = &inner.anomaly {
             return Err(Refusal::Anomaly(a.clone()));
         }
-        let mut day = self.day.lock();
         let today = (self.today)();
-        if day.day != today {
-            *day = DayLedger {
+        // A clock adjustment must not open a second budget for an earlier day.
+        if day.day > today {
+            return Err(Refusal::Ledger(
+                "the recorded UTC day is in the future".into(),
+            ));
+        }
+        if day.day < today {
+            day = DayLedger {
                 day: today,
                 used: 0,
             };
         }
-        let build_left = inner.build_cap.saturating_sub(inner.build_used);
-        if tokens > build_left {
+        let Some(build_used) = inner
+            .build_used
+            .checked_add(tokens)
+            .filter(|&n| n <= inner.build_cap)
+        else {
             return Err(Refusal::Budget {
                 needed: tokens,
-                left: build_left,
+                left: inner.build_cap.saturating_sub(inner.build_used),
                 which: "budget.tokensPerBuild",
             });
-        }
-        let day_left = inner.day_cap.saturating_sub(day.used);
-        if tokens > day_left {
+        };
+        let Some(day_used) = day.used.checked_add(tokens).filter(|&n| n <= inner.day_cap) else {
             return Err(Refusal::Budget {
                 needed: tokens,
-                left: day_left,
+                left: inner.day_cap.saturating_sub(day.used),
                 which: "budget.tokensPerDay",
             });
+        };
+        day.used = day_used;
+        Ok((build_used, day))
+    }
+
+    /// Even a free provider count is unnecessary if the output alone cannot fit.
+    /// Release both locks before counting and recheck the full price at reservation.
+    fn preflight(&self, output: u64) -> Result<(), Refusal> {
+        let inner = self.inner.lock();
+        self.balances(&inner, *self.day.lock(), output).map(drop)
+    }
+
+    /// Reserve `tokens` in both budgets at once, or neither.
+    fn reserve(&self, tokens: u64) -> Result<u64, Refusal> {
+        let mut inner = self.inner.lock();
+        let mut day = self.day.lock();
+        let (build_used, next_day) = self.balances(&inner, *day, tokens)?;
+        if let Some(p) = &self.persist {
+            p.day(&next_day).map_err(Refusal::Ledger)?;
         }
-        let before = *day;
-        day.used += tokens;
-        // the reservation is durable before the request can be sent
-        if let Some(p) = &self.persist
-            && let Err(m) = p.day(&day)
-        {
-            *day = before;
-            return Err(Refusal::Ledger(m));
-        }
-        inner.build_used += tokens;
-        Ok(today)
+        *day = next_day;
+        inner.build_used = build_used;
+        Ok(next_day.day)
     }
 
     /// [`Ledger::reserve`] for other modules' tests.
@@ -458,15 +486,20 @@ impl Settle for Reserved {
 }
 
 impl Admission for BuildAdmission {
+    fn follows_redirects(&self) -> bool {
+        false
+    }
+
     fn admit(&self, a: &Attempt<'_>) -> Result<Ticket, CallError> {
         let live = || match &self.check {
             Some(check) => check().map_err(|m| CallError::Admission("run-changed", m, false)),
             None => Ok(()),
         };
         live()?;
-        if let Some(an) = self.ledger.anomaly() {
-            return Err(Refusal::Anomaly(an).into_call_error());
-        }
+        let output = u64::from(a.request.max_output_tokens);
+        self.ledger
+            .preflight(output)
+            .map_err(Refusal::into_call_error)?;
         let bound = self.bound(a);
         // a provider's counting endpoint is a request that can take a while, and the
         // configuration may change while it runs, whether the count succeeds or not
@@ -475,7 +508,14 @@ impl Admission for BuildAdmission {
         }
         // a cached prefix can be charged a cache write for every input token
         let tokens = crate::models::admission::input_budget_bound(bound.tokens, a.cache_ttl)
-            .saturating_add(u64::from(a.request.max_output_tokens));
+            .checked_add(output)
+            .ok_or_else(|| {
+                CallError::Admission(
+                    "budget-exceeded",
+                    "the attempt token reservation overflows".into(),
+                    false,
+                )
+            })?;
         let day = self
             .ledger
             .reserve(tokens)

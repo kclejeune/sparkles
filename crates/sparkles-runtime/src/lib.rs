@@ -70,7 +70,7 @@ use anyhow::{Context, Result};
 pub const THREAD_STACK: usize = 8 << 20;
 
 /// `90s`, `30m`, `12h`, `7d`, `2w` (see [`sparkles::duration::parse_duration`]), or
-/// plain seconds, to milliseconds.
+/// plain seconds, to a duration that fits in signed milliseconds.
 pub fn parse_duration_ms(s: &str) -> Result<u64> {
     let d = match s.trim().parse::<u64>() {
         Ok(secs) => secs.checked_mul(1000),
@@ -78,5 +78,25 @@ pub fn parse_duration_ms(s: &str) -> Result<u64> {
             sparkles::duration::parse_duration(s).and_then(|d| u64::try_from(d.as_millis()).ok())
         }
     };
-    d.with_context(|| format!("invalid duration {s:?}: use ms, s, m, h, d or w"))
+    d.filter(|&ms| ms <= i64::MAX as u64)
+        .with_context(|| format!("invalid duration {s:?}: use ms, s, m, h, d or w"))
+}
+
+#[cfg(test)]
+mod duration_tests {
+    #[test]
+    fn oversized_schedule_durations_are_rejected() {
+        use super::parse_duration_ms;
+        assert_eq!(
+            parse_duration_ms("9223372036854775807ms").unwrap(),
+            i64::MAX as u64
+        );
+        for input in [
+            "9223372036854776",
+            "18446744073709551",
+            "9223372036854775808ms",
+        ] {
+            assert!(parse_duration_ms(input).is_err(), "{input}");
+        }
+    }
 }

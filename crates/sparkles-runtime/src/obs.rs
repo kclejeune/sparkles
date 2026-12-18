@@ -3396,6 +3396,38 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_dataset_labels_share_the_cap_and_keep_every_byte() {
+        for cap in [0, 3] {
+            let metrics = Metrics::new(true, cap);
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    let (m, start) = (&metrics, &barrier);
+                    scope.spawn(move || {
+                        start.wait();
+                        for n in 0..128 {
+                            let name = format!("d{worker}_{n}");
+                            m.add_response_bytes(Some(&name), Op::Query, 1);
+                        }
+                    });
+                }
+            });
+            assert_eq!(metrics.dataset_label(None), NONE);
+            assert_eq!(metrics.dataset_label(Some("$spoof")), OTHER);
+            assert_eq!(metrics.named_dataset_count(), cap);
+            let all = metrics.datasets.read();
+            assert_eq!(all.len(), cap + 2);
+            let bytes = |m: &DsMetrics| {
+                m.ops[Op::Query.index()]
+                    .response_bytes
+                    .load(Ordering::Relaxed)
+            };
+            assert_eq!(bytes(&all[OTHER]), 1024 - cap as u64);
+            assert_eq!(all.values().map(|m| bytes(m)).sum::<u64>(), 1024);
+        }
+    }
+
+    #[test]
     fn a_rename_carries_the_series_over() {
         let m = Metrics::new(true, 10);
         let a = m.series(Some("a")).1;

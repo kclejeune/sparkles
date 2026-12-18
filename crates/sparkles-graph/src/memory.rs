@@ -276,7 +276,16 @@ impl<T> Buffer<T> {
         ctl: &Control,
     ) -> Result<Self> {
         let mut b = Self::new(name, capacity, ctl)?;
-        b.values.extend(values.into_iter().take(capacity));
+        let mut values = values.into_iter();
+        while b.len() < capacity {
+            let n = CHECK_EVERY.min(capacity - b.len());
+            let end = b.len() + n;
+            b.values.extend(values.by_ref().take(n));
+            if b.len() < end || end == capacity {
+                break;
+            }
+            ctl.check()?;
+        }
         ctl.check()?;
         Ok(b)
     }
@@ -629,6 +638,26 @@ pub mod probe {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+    #[test]
+    fn collection_stops_within_one_interval_and_releases_its_charge() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cap = 3 * CHECK_EVERY;
+        let ctl = Control::new(cancel.clone(), None, cap as u64);
+        let mut visited = 0;
+        let values = (0..cap).map(|_| {
+            visited += 1;
+            if visited == 1 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            0u8
+        });
+        let result = Buffer::collect("test", cap, values, &ctl);
+        assert!(matches!(result, Err(crate::Error::Cancelled)));
+        assert_eq!(visited, CHECK_EVERY);
+        assert_eq!(ctl.peak(), cap as u64);
+        assert_eq!(ctl.remaining(), cap as u64);
+    }
+
     #[test]
     fn replacement_charges_old_and_new_and_preserves_values() {
         let ctl = Control::new(Default::default(), None, 96);

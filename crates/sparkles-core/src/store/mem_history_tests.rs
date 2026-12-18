@@ -838,6 +838,41 @@ fn overlapping_owners_keep_the_original_binding_until_the_last_goes() {
     );
 }
 
+#[test]
+fn oversized_age_preserves_unpinned_memory_history() {
+    let s = Store::in_memory(StoreOptions::default());
+    s.set_retention(Retention {
+        keep_age_ms: Some(u64::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+    bump(&s, 3);
+    s.history_tick().unwrap();
+    let retained: Vec<_> = mem(&s).window.iter().map(|w| w.commit).collect();
+    assert_eq!(retained, [0, 1, 2]);
+}
+
+#[test]
+fn oversized_schedule_interval_does_not_rotate_an_existing_pin() {
+    let s = Store::in_memory(StoreOptions::default());
+    let now = crate::commit::now_ms();
+    s.set_clock(Arc::new(move || now));
+    s.set_schedules(vec![crate::history::Schedule {
+        prefix: "archive-".into(),
+        every_ms: u64::MAX,
+        keep_last: 1,
+    }])
+    .unwrap();
+    let first = s.history_tick().unwrap().created;
+    assert_eq!(first.len(), 1);
+    bump(&s, 1);
+    s.set_clock(Arc::new(move || now + 60_000));
+    let next = s.history_tick().unwrap();
+    assert!(next.created.is_empty());
+    assert!(next.rotated.is_empty());
+    assert_eq!(s.snapshots()[0].name, first[0]);
+}
+
 /// A pin that expires releases its binding with it.
 #[test]
 fn an_expired_pin_releases_its_binding() {

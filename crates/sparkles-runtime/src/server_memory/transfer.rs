@@ -14,7 +14,7 @@ pub struct Meter {
 }
 
 impl Meter {
-    fn new(limit: u64) -> Self {
+    pub(crate) fn new(limit: u64) -> Self {
         Self {
             used: Default::default(),
             released: Default::default(),
@@ -167,6 +167,11 @@ impl Transfers {
 }
 
 impl Admission {
+    /// Blocking catalog workers cannot access the task-local ingress meter.
+    pub(crate) fn decoded_meter(&self) -> &Meter {
+        &self.transfers.decoded
+    }
+
     pub fn response_meter(&self) -> Meter {
         self.transfers.response.clone()
     }

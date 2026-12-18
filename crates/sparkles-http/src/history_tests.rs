@@ -323,3 +323,95 @@ async fn pruned_equal_branch_time_omits_unknown_commit_in_every_read_route() {
         assert!(body["metadata"].is_null());
     }
 }
+
+#[tokio::test]
+async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    state.attach("h", DbType::Persistent, None).unwrap();
+    let ds = state.get("h").unwrap();
+    let app = router(state);
+    let put = |body: &'static str| {
+        send(
+            &app,
+            Request::put("/$/history/h")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    assert_eq!(put(r#"{"keepCommits":10}"#).await.status, StatusCode::OK);
+    for invalid in [
+        "[]",
+        r#"{"keepAge":9223372036854776}"#,
+        r#"{"keepAge":18446744073709551}"#,
+        r#"{"keepAge":"9223372036854775808ms"}"#,
+        r#"{"catalog":{"keepAge":"9223372036854776s"}}"#,
+        r#"{"schedules":[{"prefix":"daily-","every":9223372036854776,"keepLast":1}]}"#,
+        r#"{"keepAge":18446744073709551615}"#,
+        r#"{"catalog":{"keepAge":18446744073709551615}}"#,
+        r#"{"maxBytes":"18446744073709551615TiB"}"#,
+    ] {
+        assert_eq!(put(invalid).await.status, StatusCode::BAD_REQUEST);
+    }
+    for expires in ["18446744073709551615", "9223372036854775"] {
+        let body = format!(r#"{{"name":"bad","expires":{expires}}}"#);
+        assert_eq!(
+            post(&app, "/$/snapshots/h", "application/json", &body)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        get(&app, "/$/history/h").await.json()["retention"]["keepCommits"],
+        10
+    );
+    for n in 1..=3 {
+        let update = format!("INSERT DATA {{ <urn:s{n}> <urn:p> {n} }}");
+        assert_eq!(
+            post(&app, "/h/update", "application/sparql-update", &update)
+                .await
+                .status,
+            StatusCode::OK
+        );
+        ds.store.compact().unwrap();
+    }
+    let before = get(&app, "/$/history/h").await.json();
+    let bytes = before["bytes"].as_u64().unwrap();
+    assert!(bytes > 0);
+    assert_eq!(before["generations"].as_array().unwrap().len(), 4);
+    let pin = post(
+        &app,
+        "/$/snapshots/h",
+        "application/json",
+        r#"{"name":"pinned","at":"commit:1"}"#,
+    )
+    .await;
+    assert!(pin.status.is_success(), "{}", pin.text());
+    let limited = put(r#"{"keepCommits":10,"maxBytes":0}"#).await.json();
+    let held = limited["bytes"].as_u64().unwrap();
+    assert!(held > 0 && held < bytes, "{limited}");
+    assert_eq!(limited["generations"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        subjects(&app, "snapshot:pinned").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            Request::delete("/$/snapshots/h/pinned")
+                .body(Body::empty())
+                .unwrap()
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    let after = get(&app, "/$/history/h").await.json();
+    assert_eq!(after["bytes"], 0);
+    assert_eq!(after["generations"].as_array().unwrap().len(), 1);
+    eprintln!("history retained bytes {bytes} -> {held} -> 0");
+}

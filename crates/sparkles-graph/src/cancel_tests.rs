@@ -267,14 +267,18 @@ fn community_detection_polls_inside_its_phases() {
 #[test]
 fn core_numbers_and_triangles_poll_inside_a_hub_row() {
     let g = star();
-    stops_in("simple-rows", |ctl| kcore::run(&g, ctl).map(drop));
-    stops_in("kcore-peel", |ctl| kcore::run(&g, ctl).map(drop));
-    stops_in("triangles-orient", |ctl| {
+    for phase in ["simple-rows", "kcore-peel"] {
+        let w = watch(phase, 0, |ctl| kcore::run(&g, ctl).map(drop));
+        assert!(w.largest <= CHECK_EVERY && w.after < CHECK_EVERY, "{phase}");
+    }
+    let w = watch("triangles-orient", 0, |ctl| {
         triangles::count(&g, &Par::single(), ctl).map(drop)
     });
-    stops_in("clustering-neighbours", |ctl| {
+    assert!(w.largest <= CHECK_EVERY && w.after < CHECK_EVERY);
+    let w = watch("clustering-neighbours", 0, |ctl| {
         triangles::clustering_graphalytics(&g, &Par::single(), ctl).map(drop)
     });
+    assert!(w.largest <= CHECK_EVERY && w.after < CHECK_EVERY);
 }
 
 /// Small nodes count their merges together after each node, and a node whose merges
@@ -382,4 +386,37 @@ fn workspaces_are_charged_and_given_back() {
         run(&ctl).unwrap();
         assert!(ctl.peak() >= n * 8, "{name}: peak {}", ctl.peak());
     }
+}
+
+#[test]
+fn parallel_edges_count_as_work_even_when_they_collapse_to_one_neighbour() {
+    let g = digraph(2, &vec![(0, 1); BIG as usize]);
+    for phase in ["clustering-neighbours", "clustering-orient"] {
+        let w = watch(phase, 0, |ctl| {
+            triangles::clustering_graphalytics(&g, &Par::single(), ctl).map(drop)
+        });
+        assert_eq!(w.largest, 1);
+        assert!(w.after < CHECK_EVERY);
+    }
+    let ctl = Control::unlimited();
+    assert_eq!(kcore::run(&g, &ctl).unwrap(), [1, 1]);
+    let expired = Control::new(
+        Arc::new(AtomicBool::new(false)),
+        Some(std::time::Instant::now()),
+        u64::MAX,
+    );
+    assert!(matches!(
+        kcore::run(&g, &expired),
+        Err(crate::Error::Timeout)
+    ));
+    assert_eq!(expired.peak(), 0);
+}
+
+#[test]
+fn graph_preflight_and_reservation_both_refuse_overflow() {
+    let ctl = Control::unlimited();
+    ctl.charge(1).unwrap();
+    assert!(ctl.require(u64::MAX).is_err());
+    assert!(ctl.charge(u64::MAX).is_err());
+    assert_eq!(ctl.peak(), 1);
 }

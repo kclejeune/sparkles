@@ -1323,7 +1323,7 @@ impl HistoryState {
         }
         if let Some(age) = self.retention.keep_age_ms {
             // s was the head until ts(s + 1): inside the window if that is recent
-            let cutoff = now_ms.saturating_sub(age as i64);
+            let cutoff = now_ms.saturating_sub(age.min(i64::MAX as u64) as i64);
             let mut s = head;
             while s > 0 && ts(s).is_some_and(|t| t > cutoff) {
                 s -= 1;
@@ -2003,7 +2003,7 @@ impl MemHistory {
     ) -> usize {
         let n = self.retention.keep_commits.filter(|n| *n > 0);
         let by_count = |s: u64| n.is_some_and(|n| s.saturating_add(n) > head);
-        let cutoff = now_ms.saturating_sub(age as i64);
+        let cutoff = now_ms.saturating_sub(age.min(i64::MAX as u64) as i64);
         let expired = |key: i64| key <= cutoff;
         // the states below `upto` are the ones age alone decides, the head's
         // predecessor excepted
@@ -2731,6 +2731,17 @@ mod tests {
         assert_eq!(h.reconstructable(3, 12), [(0, 12)]);
         let h = state(&[(1, 0, 3), (3, 10, 10)]);
         assert_eq!(h.reconstructable(3, 12), [(0, 3), (10, 12)]);
+    }
+
+    #[test]
+    fn oversized_age_preserves_unpinned_generations() {
+        let mut h = state(&[(1, 0, 5), (2, 5, 9), (3, 9, 9)]);
+        let ts = |s: u64| Some(s as i64 * 1000);
+        for age in [i64::MAX as u64 + 1, u64::MAX] {
+            h.retention.keep_age_ms = Some(age);
+            let needed = h.needed(3, 12, 12_000, &ts, 8);
+            assert_eq!(needed.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        }
     }
 
     #[test]

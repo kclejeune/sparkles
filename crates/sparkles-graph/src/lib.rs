@@ -346,7 +346,7 @@ impl Control {
             return query.require(bytes);
         }
         let used = i.used.load(Ordering::Relaxed);
-        if used.saturating_add(bytes) > i.limit {
+        if used.checked_add(bytes).is_none_or(|n| n > i.limit) {
             return Err(Error::BudgetExceeded(MemoryBudget {
                 limit: i.limit,
                 requested: used.saturating_add(bytes),
