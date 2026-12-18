@@ -185,11 +185,15 @@ pub(super) fn contextual_preference(
     let [index] = matching.as_slice() else {
         return None;
     };
-    candidates[*index]["matchedBy"]
-        .as_array()?
-        .iter()
+    label_match(&candidates[*index]).then_some(*index)
+}
+
+pub(super) fn label_match(candidate: &Value) -> bool {
+    candidate["matchedBy"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .any(|method| method == "exact" || method == "normalized")
-        .then_some(*index)
 }
 
 /// Apply the existing resource/category display rule with all retained types. A

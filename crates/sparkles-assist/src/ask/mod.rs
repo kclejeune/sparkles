@@ -1446,12 +1446,26 @@ impl Asking<'_, '_> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let linked = |name: &str| ms.iter().find(|m| m["text"] == name);
+        // The linker returns one result per request in order. Its display text
+        // may be escaped or truncated, so look up the original request position.
+        let linked = |name: &str| {
+            list.iter()
+                .position(|request| request["text"] == name)
+                .and_then(|index| ms.get(index))
+        };
         if mentions.iter().any(|m| m.contains(" and the ")) {
             let mut resolved = Vec::new();
             for name in mentions.iter() {
-                let whole = linked(name)
-                    .is_some_and(|m| matches!(m["verdict"].as_str(), Some("exact" | "ambiguous")));
+                // Multiple longer labels containing all the words also yield
+                // "ambiguous". Only a label match can establish a compound.
+                let whole = linked(name).is_some_and(|m| {
+                    matches!(m["verdict"].as_str(), Some("exact" | "ambiguous"))
+                        && m["candidates"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|c| c["typeMatch"] == true && entity_evidence::label_match(c))
+                });
                 if whole {
                     if !resolved.contains(name) {
                         resolved.push(name.clone());

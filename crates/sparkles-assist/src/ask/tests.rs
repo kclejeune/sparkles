@@ -1280,6 +1280,72 @@ fn conjunction_keeps_independent_entities_and_exact_titles() {
     }
 }
 
+#[cfg(feature = "text")]
+#[test]
+fn partial_title_matches_do_not_hide_exact_constituents() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:j rdfs:label "Jordan" .
+        res:u rdfs:label "United States" .
+        res:book rdfs:label "Trade between Jordan and the United States" .
+        res:article rdfs:label "Jordan and the United States in 1990" .
+        res:film rdfs:label "ivy and the crown" .
+        res:novel rdfs:label "IVY AND THE CROWN" .
+    "#
+    ));
+    s.state.datasets()["org"]
+        .store
+        .enable_text(sparkles::text::TextConfig::default())
+        .unwrap();
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts("Which treaties bind Jordan and the United States?")
+    };
+    let out = run(&s, &m, &o).0;
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    let prompt = mock::prompt_of(&mock.requests()[0]);
+    for name in ["Jordan", "United States"] {
+        assert!(
+            prompt.contains(&format!(r#""{name}" (exact):"#)),
+            "{prompt}"
+        );
+    }
+    // A tie on the title's labels still needs clarification.
+    let out = run(&s, &m, &opts("Who wrote Ivy and the Crown?")).0;
+    assert_eq!(out["outcome"], "clarify", "{out:#}");
+    assert!(
+        out["clarify"]["question"]
+            .as_str()
+            .unwrap()
+            .contains("Ivy and the Crown")
+    );
+}
+
+#[test]
+fn escaped_mention_keeps_its_linker_result() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:path rdfs:label "alpha\\beta" .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts(r#"Which team uses "alpha\beta"?"#)
+    };
+    let mut entities = Value::Null;
+    ask(&s, &m, &Principal::local(), &o, &mut |event, v| {
+        if event == "ground" {
+            entities = v["entities"].clone();
+        }
+    });
+    assert_eq!(entities[0]["verdict"], "exact", "{entities}");
+    assert_eq!(entities[0]["candidates"][0]["iri"], "res:path");
+}
+
 #[test]
 fn sentence_final_letter_is_not_a_dotted_initial() {
     assert_eq!(mentions("Give me films about Malcolm X."), ["Malcolm X"]);
