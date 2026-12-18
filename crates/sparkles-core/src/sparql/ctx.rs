@@ -4702,21 +4702,22 @@ impl Ctx {
     /// decoded bytes onto `credit` so output credit stays alive with its owner.
     /// Vocabulary reconstruction scratch and optional value-cache admission stay separate.
     pub(crate) fn value_checked_into(&self, id: Id, credit: &Charge<'_>) -> Result<Option<Value>> {
-        self.decode_checked_into(id, credit, true)
-    }
-
-    /// A spill head retains its own values. Populating the scalar cache as well
-    /// would keep a second reservation after the head has released its frame.
-    pub(super) fn decode_checked_into(
-        &self,
-        id: Id,
-        credit: &Charge<'_>,
-        cache: bool,
-    ) -> Result<Option<Value>> {
         assert!(
             credit.belongs_to(self),
             "decode credit belongs to its query"
         );
+        self.decode_checked_with(id, true, |bytes| credit.add(bytes))
+    }
+
+    /// Admit the decode bound before reconstructing each value. A spill head
+    /// can use its frame reservation and avoid retaining a scalar cache entry
+    /// after the frame has gone away.
+    pub(super) fn decode_checked_with(
+        &self,
+        id: Id,
+        cache: bool,
+        mut admit: impl FnMut(u64) -> Result<()>,
+    ) -> Result<Option<Value>> {
         self.check()?;
         match id.tag() {
             Tag::Undef | Tag::Special => Ok(None),
@@ -4728,7 +4729,7 @@ impl Ctx {
                 Ok(id::inline_to_literal(id).map(|l| Value::from_literal(&l)))
             }
             Tag::BNode => {
-                credit.add(Self::checked_decode_bytes(0))?;
+                admit(Self::checked_decode_bytes(0))?;
                 Ok(Some(Value::BNode(bnode_for(id).as_str().into())))
             }
             _ => {
@@ -4743,7 +4744,7 @@ impl Ctx {
                 let v = match id.tag() {
                     Tag::Vocab => self.with_controlled_vocab_key(id.payload(), |key| {
                         id::validate_key_framing(key)?;
-                        credit.add(Self::checked_decode_bytes(key.len()))?;
+                        admit(Self::checked_decode_bytes(key.len()))?;
                         self.check()?;
                         Ok(decode_value_key(key))
                     })?,
@@ -4762,7 +4763,7 @@ impl Ctx {
                             .transpose()?;
                         match len {
                             Some(len) => {
-                                credit.add(Self::checked_decode_bytes(len))?;
+                                admit(Self::checked_decode_bytes(len))?;
                                 self.check()?;
                                 self.snap
                                     .generation
@@ -4781,7 +4782,7 @@ impl Ctx {
                             .transpose()?;
                         match len {
                             Some(len) => {
-                                credit.add(Self::checked_decode_bytes(len))?;
+                                admit(Self::checked_decode_bytes(len))?;
                                 self.check()?;
                                 self.local.read().get(id.payload()).map(decode_value_key)
                             }

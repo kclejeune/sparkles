@@ -627,39 +627,45 @@ impl Head {
                         }
                         let column: Vec<SortKey> = match key {
                             Key::Column(c) => {
-                                let mut col = Vec::with_capacity(len);
+                                let mut col: Vec<SortKey> = Vec::with_capacity(len);
                                 let col_ids = &columns.as_ref().expect("frame columns")[*c];
+                                // Equal leading keys are adjacent in sorted runs. Reuse
+                                // the preceding slot only for Arc-backed text, whose
+                                // payload stays charged once until this frame drops.
+                                let mut last_text = None;
                                 for (row, &id) in col_ids.iter().enumerate() {
                                     if row.is_multiple_of(1024) {
                                         ctx.check()?;
                                     }
-                                    match id.tag() {
+                                    if last_text == Some(id) {
+                                        col.push(col[row - 1].clone());
+                                        continue;
+                                    }
+                                    last_text = None;
+                                    let value = match id.tag() {
                                         crate::id::Tag::Vocab
                                         | crate::id::Tag::Delta
                                         | crate::id::Tag::Local => {
-                                            let decode = ctx.charge(0)?;
-                                            let val =
-                                                ctx.decode_checked_into(id, &decode, false)?;
-                                            let payload =
-                                                val.as_ref().and_then(|v| v.text_heap_bytes());
-                                            let sk = SortKey::new(val);
-                                            bytes = bytes.saturating_add(
-                                                payload.unwrap_or_else(|| sk.payload_bytes()),
-                                            );
-                                            charge.cover_with(
-                                                bytes,
-                                                key_step,
-                                                &mut Some(decode),
-                                            )?;
-                                            col.push(sk);
+                                            ctx.decode_checked_with(id, false, |bound| {
+                                                charge.cover(bytes.saturating_add(bound), key_step)
+                                            })?
                                         }
-                                        _ => {
-                                            let sk = SortKey::new(ctx.value(id));
-                                            bytes = bytes.saturating_add(sk.payload_bytes());
-                                            charge.cover(bytes, key_step)?;
-                                            col.push(sk);
-                                        }
+                                        _ => ctx.value(id),
+                                    };
+                                    let text = value.as_ref().and_then(|v| v.text_heap_bytes());
+                                    if text.is_some() {
+                                        last_text = Some(id);
                                     }
+                                    let sk = SortKey::new(value);
+                                    bytes = bytes
+                                        .saturating_add(text.unwrap_or_else(|| sk.payload_bytes()));
+                                    charge.cover(bytes, key_step)?;
+                                    // A single wide decode must not pin its temporary
+                                    // allocation during the next vocabulary lookup.
+                                    if charge.bytes() > bytes.saturating_add(key_step) {
+                                        charge.resize(bytes)?;
+                                    }
+                                    col.push(sk);
                                 }
                                 col
                             }
@@ -1657,6 +1663,66 @@ mod head_reload_tests {
         assert!(head.reader.buffer_capacity() > 0);
         assert!(!head.load(&target, &keys).unwrap());
         assert_eq!(target.live_bytes(), 0);
+    }
+
+    #[test]
+    fn repeated_text_in_a_merge_frame_retains_one_payload_per_run_of_equal_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spill, ctx) = sort_context(dir.path(), false);
+        let mut writer = ctx
+            .spill
+            .as_ref()
+            .unwrap()
+            .create(SpillKind::SortRun, 1)
+            .unwrap();
+        let key = |c: &str| {
+            ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(
+                c.repeat(4096),
+            )))
+        };
+        let (a, b) = (key("a"), key("b"));
+        let rows = [a; 64];
+        let mut mixed = rows;
+        mixed[32..].fill(b);
+        writer.set_frame_rows(64);
+        writer.write(&[&rows], rows.len()).unwrap();
+        writer.write(&[&mixed], mixed.len()).unwrap();
+        let run = Arc::new(writer.finish().unwrap());
+        let mut head = Head {
+            reader: run.reader().unwrap(),
+            columns: Vec::new(),
+            keys: Vec::new(),
+            at: 0,
+            len: 0,
+            _charge: None,
+        };
+        let keys = Keys::Values {
+            keys: vec![(Key::Column(0), true)],
+            vars: vec![0],
+        };
+        let baseline = ctx.live_bytes();
+        for (ids, payloads) in [(rows, 1), (mixed, 2)] {
+            assert!(head.load(&ctx, &keys).unwrap());
+            assert_eq!(head.columns[0], ids);
+            let charge = head._charge.as_ref().unwrap().bytes() - head.reader.buffer_capacity();
+            let fixed =
+                256 + 2 * size_of::<Vec<Id>>() + 64 * (size_of::<Id>() + size_of::<SortKey>());
+            assert_eq!(
+                charge as usize,
+                fixed + payloads * (4096 + 2 * size_of::<usize>())
+            );
+            let order = head.keys[0][31].cmp(&head.keys[0][32]);
+            assert_eq!(
+                order,
+                if payloads == 1 {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                }
+            );
+        }
+        assert!(!head.load(&ctx, &keys).unwrap());
+        assert_eq!(ctx.live_bytes(), baseline);
     }
 
     #[test]
