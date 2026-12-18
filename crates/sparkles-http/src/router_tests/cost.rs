@@ -530,7 +530,7 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
         max_memory_bytes: Some(64 << 10),
         ..Default::default()
     };
-    let st = Arc::new(AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap());
+    let st = Arc::new(AppState::new(dir.path(), opts.clone(), Duration::from_secs(30)).unwrap());
     st.create("disk", DbType::Persistent).unwrap();
     st.create("mem", DbType::Mem).unwrap();
     st.create("fresh-put", DbType::Mem).unwrap();
@@ -592,6 +592,8 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
         put("/disk/data?default", "application/n-triples", small),
         post("/disk/upload", "application/n-triples", small),
         put("/mem/data?default", "application/n-triples", &large),
+        // A first POST builds a generation on temporary disk even for a memory store.
+        post("/fresh-post/data?default", "application/n-triples", &large),
     ];
     for req in writes {
         let what = format!("{} {}", req.method(), req.uri());
@@ -607,13 +609,22 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
     assert_eq!(st.get("disk").unwrap().store.head_commit().seq, 0);
     assert_eq!(st.get("mem").unwrap().store.snapshot().len(), 1);
     assert!(st.get("fresh-put").unwrap().store.snapshot().is_empty());
-    // A POST into an empty dataset takes the bulk plan, which admits the generation it
-    // builds by its size, and that of these quads fits in the limit.
+    assert!(st.get("fresh-post").unwrap().store.snapshot().is_empty());
+    // With disk space available the same bulk generation fits the memory limit.
+    let fresh = server_with(
+        StoreOptions {
+            min_free_disk_bytes: None,
+            ..opts
+        },
+        |_| {},
+        None,
+    );
+    let ds = fresh.state.create("fresh-post", DbType::Mem).unwrap();
     let r = send(
-        &app,
+        &fresh.app,
         post("/fresh-post/data?default", "application/n-triples", &large),
     )
     .await;
     assert!(r.status.is_success(), "{}", r.text());
-    assert_eq!(st.get("fresh-post").unwrap().store.snapshot().len(), 5000);
+    assert_eq!(ds.store.snapshot().len(), 5000);
 }
