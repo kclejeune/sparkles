@@ -697,6 +697,45 @@ fn parse_log(buf: &[u8]) -> Vec<Rec> {
     out
 }
 
+/// Even if scheduling never groups two writers, exercise the same positioned
+/// vector call as a multi-commit prefix, including fault numbering and offsets.
+#[test]
+fn shim_records_and_fails_positioned_vectors() {
+    const VECTOR: &str = "SPARKLES_PL_VECTOR";
+    if let Some(path) = std::env::var_os(VECTOR) {
+        let file = std::fs::File::create(path).unwrap();
+        let frames = [std::io::IoSlice::new(b"abc"), std::io::IoSlice::new(b"de")];
+        assert_eq!(rustix::io::pwritev(&file, &frames, 7).unwrap(), 5);
+        assert_eq!(
+            rustix::io::pwritev(&file, &frames, 12),
+            Err(rustix::io::Errno::IO)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let wal = root.path().join("wal.log");
+    let log = root.path().join("io.log");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "shim_records_and_fails_positioned_vectors"])
+        .env(VECTOR, &wal)
+        .env("LD_PRELOAD", shim())
+        .env("SPARKLES_IO_ROOT", root.path())
+        .env("SPARKLES_IO_LOG", &log)
+        .env("SPARKLES_IO_FAULT", "pwrite:wal.log:2")
+        .env_remove("SPARKLES_IO_ARM")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(&std::fs::read(wal).unwrap()[7..], b"abcde");
+    let records = parse_log(&std::fs::read(log).unwrap());
+    assert!(matches!(
+        records.as_slice(),
+        [.., Rec::Write { off: 7, data, .. }, Rec::WriteEnd { off: 7, failed: false, .. },
+         Rec::Write { off: 12, data: retry, .. }, Rec::WriteEnd { off: 12, failed: true, .. }]
+        if data == b"abcde" && retry == data
+    ));
+}
+
 /// A log whose last record the writer's exit cut short parses to the records before it,
 /// wherever the cut falls.
 #[test]

@@ -46,6 +46,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -63,6 +64,7 @@ enum {
 static int (*real_fdatasync)(int);
 static int (*real_fsync)(int);
 static ssize_t (*real_pwrite)(int, const void *, size_t, off_t);
+static ssize_t (*real_pwritev)(int, const struct iovec *, int, off64_t);
 static ssize_t (*real_write)(int, const void *, size_t);
 static int (*real_ftruncate)(int, off_t);
 static int (*real_open)(const char *, int, ...);
@@ -106,6 +108,7 @@ static void init(void) {
   real_fdatasync = dlsym(RTLD_NEXT, "fdatasync");
   real_fsync = dlsym(RTLD_NEXT, "fsync");
   real_pwrite = dlsym(RTLD_NEXT, "pwrite64");
+  real_pwritev = dlsym(RTLD_NEXT, "pwritev64");
   real_write = dlsym(RTLD_NEXT, "write");
   real_ftruncate = dlsym(RTLD_NEXT, "ftruncate64");
   real_open = dlsym(RTLD_NEXT, "open");
@@ -176,10 +179,11 @@ static int should_fail(const char *op, const char *path) {
   return fail;
 }
 
-static void record(uint8_t kind, uint8_t flag, const char *path, uint64_t off, uint64_t len, const void *data) {
+static void recordv(uint8_t kind, uint8_t flag, const char *path, uint64_t off, uint64_t len,
+                    const struct iovec *iov, int count) {
   if (logfd < 0) return;
   uint16_t pl = (uint16_t)strlen(path);
-  size_t datalen = data ? (size_t)len : 0;
+  size_t datalen = count ? (size_t)len : 0;
   size_t total = 2 + 2 + pl + 8 + 8 + datalen;
   char *b = malloc(total);
   size_t p = 0;
@@ -189,7 +193,10 @@ static void record(uint8_t kind, uint8_t flag, const char *path, uint64_t off, u
   memcpy(b + p, path, pl), p += pl;
   memcpy(b + p, &off, 8), p += 8;
   memcpy(b + p, &len, 8), p += 8;
-  if (datalen) memcpy(b + p, data, datalen);
+  for (int i = 0; i < count; ++i) {
+    if (iov[i].iov_len) memcpy(b + p, iov[i].iov_base, iov[i].iov_len);
+    p += iov[i].iov_len;
+  }
   pthread_mutex_lock(&mu);
   size_t done = 0;
   while (done < total) {
@@ -199,6 +206,11 @@ static void record(uint8_t kind, uint8_t flag, const char *path, uint64_t off, u
   }
   pthread_mutex_unlock(&mu);
   free(b);
+}
+
+static void record(uint8_t kind, uint8_t flag, const char *path, uint64_t off, uint64_t len, const void *data) {
+  struct iovec iov = { (void *)data, len };
+  recordv(kind, flag, path, off, len, &iov, data != NULL);
 }
 
 static int gate_text_sync(const char *path) {
@@ -299,10 +311,16 @@ static void note_ann_io_done(const char *path) {
   pthread_mutex_unlock(&ann_mu);
 }
 
-static ssize_t write_call(int fd, const void *buf, size_t n, off_t off, int positioned) {
+// One positioned vector is one fault opportunity and one begin/end pair. Only
+// the log flattens its bytes. The kernel sees the original frame boundaries.
+static ssize_t write_call(int fd, const void *buf, size_t n, off64_t off, int positioned,
+                          const struct iovec *iov, int count) {
   init();
   char path[PATH_MAX];
-  if (!path_of(fd, path, sizeof path)) return positioned ? real_pwrite(fd, buf, n, off) : real_write(fd, buf, n);
+  if (!path_of(fd, path, sizeof path)) {
+    if (iov) return real_pwritev(fd, iov, count, off);
+    return positioned ? real_pwrite(fd, buf, n, off) : real_write(fd, buf, n);
+  }
   int dsync = (fcntl(fd, F_GETFL) & O_DSYNC) == O_DSYNC;
   if (!positioned) {
     int fl = fcntl(fd, F_GETFL);
@@ -318,13 +336,23 @@ static ssize_t write_call(int fd, const void *buf, size_t n, off_t off, int posi
       return -1;
     }
   }
-  record(K_WRITE, dsync, path, (uint64_t)off, n, buf);
+  if (iov) {
+    if (count < 0 || count > IOV_MAX) { errno = EINVAL; return -1; }
+    for (int i = 0; i < count; ++i) {
+      if (iov[i].iov_len > SSIZE_MAX - n) { errno = EINVAL; return -1; }
+      n += iov[i].iov_len;
+    }
+    recordv(K_WRITE, dsync, path, (uint64_t)off, n, iov, count);
+  } else {
+    record(K_WRITE, dsync, path, (uint64_t)off, n, buf);
+  }
   ssize_t r;
   if (should_fail("pwrite", path)) {
     errno = EIO;
     r = -1;
   } else {
-    r = positioned ? real_pwrite(fd, buf, n, off) : real_write(fd, buf, n);
+    if (iov) r = real_pwritev(fd, iov, count, off);
+    else r = positioned ? real_pwrite(fd, buf, n, off) : real_write(fd, buf, n);
     if (dsync && delay_us) usleep((useconds_t)delay_us);
   }
   int saved = errno;
@@ -336,11 +364,17 @@ static ssize_t write_call(int fd, const void *buf, size_t n, off_t off, int posi
   return r;
 }
 
-ssize_t pwrite64(int fd, const void *buf, size_t n, off_t off) { return write_call(fd, buf, n, off, 1); }
-ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) { return write_call(fd, buf, n, off, 1); }
+ssize_t pwritev64(int fd, const struct iovec *iov, int count, off64_t off) {
+  return write_call(fd, NULL, 0, off, 1, iov, count);
+}
+ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t off) {
+  return write_call(fd, NULL, 0, off, 1, iov, count);
+}
+ssize_t pwrite64(int fd, const void *buf, size_t n, off_t off) { return write_call(fd, buf, n, off, 1, NULL, 0); }
+ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) { return write_call(fd, buf, n, off, 1, NULL, 0); }
 ssize_t write(int fd, const void *buf, size_t n) {
   if (!ready) init();
-  return write_call(fd, buf, n, 0, 0);
+  return write_call(fd, buf, n, 0, 0, NULL, 0);
 }
 
 int ftruncate64(int fd, off_t len) {
