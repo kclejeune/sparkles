@@ -24,7 +24,7 @@ impl DegradedIndex {
         }
     }
 
-    pub(super) fn error(index: &'static str) -> Error {
+    pub(crate) fn error(index: &'static str) -> Error {
         Error::Component(Box::new(ComponentError::new(
             index,
             "index-degraded",
@@ -36,12 +36,17 @@ impl DegradedIndex {
 }
 
 impl Snapshot {
+    pub(crate) fn index_failure(&self, index: &str) -> Option<&DegradedIndex> {
+        self.index_failures
+            .as_ref()?
+            .iter()
+            .find(|f| f.index == index)
+    }
+
     /// Refuse operations that need the configuration instead of silently applying
     /// defaults. Never include a possibly sensitive startup error in a query response.
     pub fn check_index_config(&self, index: &str) -> Result<()> {
-        if let Some(failures) = &self.index_failures
-            && let Some(failure) = failures.iter().find(|f| f.index == index)
-        {
+        if let Some(failure) = self.index_failure(index) {
             return Err(DegradedIndex::error(failure.index));
         }
         Ok(())
@@ -78,7 +83,7 @@ impl Store {
                 .text
                 .as_ref()
                 .is_none_or(|view| !view.is_available() || view.seq != snap.commit)
-            && snap.check_index_config("text").is_ok()
+            && snap.index_failure("text").is_none()
         {
             let reason = self
                 .text_recovery

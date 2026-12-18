@@ -90,6 +90,15 @@ impl Store {
     pub fn disable_geo(&self) -> Result<()> {
         {
             let _w = self.guarded_writer();
+            // Keep the published view and its failure until the persistent
+            // configuration is gone. A failed removal changes neither.
+            if let Some(root) = &self.root {
+                match std::fs::remove_file(root.join(crate::geo::CONFIG_FILE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             #[cfg(feature = "geo")]
             if let Some(old) = self.geo.swap(None) {
                 old.retired.store(true, Ordering::SeqCst);
@@ -98,7 +107,7 @@ impl Store {
             #[cfg(not(feature = "geo"))]
             self.geo.store(None);
             let snap = self.snapshot();
-            if snap.geo.is_some() || snap.check_index_config("geo").is_err() {
+            if snap.geo.is_some() || snap.index_failure("geo").is_some() {
                 let mut s = (*snap).clone();
                 s.geo = None;
                 s.clear_index_failure("geo");
@@ -113,13 +122,6 @@ impl Store {
                 snap.generation
                     .geo
                     .with_files(|| persist::remove(&persist::dir_of(gdir)));
-            }
-        }
-        if let Some(root) = &self.root {
-            match std::fs::remove_file(root.join(crate::geo::CONFIG_FILE)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
             }
         }
         Ok(())

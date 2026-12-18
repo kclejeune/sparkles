@@ -3189,8 +3189,10 @@ impl<'a> Planner<'a> {
                         self, subjects, args, g,
                     )?))?;
                 }
-                for c in scalls {
+                if !scalls.is_empty() || !rcalls.is_empty() {
                     self.ctx.snap.check_index_config("geo")?;
+                }
+                for c in scalls {
                     items.push(Item::Node(super::geopf::spatial_leaf(self, c, g)?))?;
                 }
                 for c in rcalls {
@@ -3607,6 +3609,11 @@ impl<'a> Planner<'a> {
             vars.push(gv);
         }
         let dedup = graph_var.is_none() && graph.multi();
+        // Without a predicate id, execution would return no rows before
+        // resolving a configured embedding provider.
+        if metric.is_none() || pred.is_none() {
+            self.ctx.snap.check_index_config("vector")?;
+        }
         // the metric of the predicate's configured index, else cosine
         let metric = metric.unwrap_or_else(|| {
             pred.and_then(|p| {

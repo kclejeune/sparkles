@@ -1203,10 +1203,24 @@ async fn degraded_indexes_leave_rdf_available_under_require_all() {
             )
             .await
         );
-        for request in [
-            empty_req("GET", &format!("/ds/sparql?query={}", enc(query))),
+        let search = |q: &str| empty_req("GET", &format!("/ds/sparql?query={}", enc(q)));
+        let mut requests = vec![
+            search(query),
             empty_req(if index == "vector" { "POST" } else { "GET" }, operation),
-        ] {
+        ];
+        if index == "vector" {
+            requests.push(search(r#"SELECT ?s { VALUES ?q { "hello" } (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:p> ?q 1 "metric:dot") }"#));
+        } else if index == "geo" {
+            requests.push(search(
+                "SELECT ?s { ?s <http://www.opengis.net/ont/geosparql#sfWithin> ?o }",
+            ));
+            requests.push(search(
+                r#"PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+                SELECT (<http://www.opengis.net/def/function/geosparql/metricDistance>(
+                    "POINT(1 1)"^^geo:wktLiteral, "POINT(2 2)"^^geo:wktLiteral) AS ?d) WHERE {}"#,
+            ));
+        }
+        for request in requests {
             let r = send(&app, request).await;
             assert_eq!(
                 r.status,

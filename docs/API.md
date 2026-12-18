@@ -196,9 +196,14 @@ only to datasets that did not open.
 Ordinary reads and writes continue. A request that needs unreadable index settings
 returns `503` with `code: "index-degraded"`, `state: "degraded"` and `index`.
 Full-text searches during background recovery return `503` with `code: "text-unavailable"`.
-Exact vector searches with a vector literal and geometry calculations that need no
-index configuration still work. Automatic rebuilds clear the diagnostic when the
-index becomes available. For unreadable settings, preserve the files, repair the
+Vector searches need readable settings to resolve the predicate's metric, dimension
+and embedding provider. This includes searches with literal vectors or bound text,
+hybrid searches and indexed top-k plans. Spatial property functions, topological
+triples subject to query rewriting and measurements that use the dataset's distance
+model also require readable settings. The same checks apply to retained commits.
+Scalar calculations independent of those settings, such as `spk:dot` and
+`geof:sfEquals`, still work. Automatic rebuilds clear the diagnostic when the index
+becomes available. For unreadable settings, preserve the files, repair the
 configuration and reopen the dataset.
 
 A registered dataset that fails to open stays registered and closed, and startup
@@ -8475,7 +8480,8 @@ not limited.
   searches with the result. A variable bound to a string works the same way, and so does
   the vector list of `spk:hybridSearch`. The last 4096 inputs and query texts are cached
   per dataset. A predicate without an embedding index, or with `queryText: false`, gives
-  `400`, and a provider failure gives `502`, as a failed SERVICE call does.
+  `400`, and a provider failure gives `502`, as a failed SERVICE call does. Unreadable
+  vector settings give `503` with `index-degraded` for literal and bound text alike.
 * **Memory.** The record takes about 32 bytes per subject and graph, a waiting subject
   about 100 bytes, and the cache up to 4096 vectors (12 MiB at 768 dimensions). This
   memory buys restarts and repeated texts that send nothing to the provider.

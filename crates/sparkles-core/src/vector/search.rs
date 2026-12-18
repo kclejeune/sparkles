@@ -399,6 +399,8 @@ fn search_with_admit_and_budget(
         method: "exact",
         ..Default::default()
     };
+    // An explicit metric does not override a configured dimension.
+    snap.check_index_config("vector")?;
     // a configured index fixes the predicate's dimension
     let configured = gv.configured_for(snap, q.pred);
     if let Some((name, c)) = &configured {

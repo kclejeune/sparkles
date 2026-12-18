@@ -4692,8 +4692,9 @@ impl Store {
             || family::Family::new(Some(lock.clone())),
             |c| c.family.clone(),
         );
-        // Refuse incompatible metadata in active and retained branches before any
-        // root writer runs, agreeing with the physical tree migrate --check inspects.
+        // Check primary metadata in active and retained branches before any root
+        // writer runs. Unlike migrate --check, open leaves text.json and
+        // text.pending.json to the full-text reader so only that index degrades.
         if ctx.is_none() {
             crate::formats::check_dataset_tree(root)?;
             *family.index_settings.runtime.lock() = index_settings::read(root)?;
@@ -6228,6 +6229,7 @@ impl Store {
         let mut snap =
             SnapshotBuilder::of_generation_with_len(self.shared(), generation, seq, dvocab_len)
                 .delta(delta)
+                .index_failures_from(live)
                 .geo(self.historical_geo())
                 .historical(true)
                 .build();
