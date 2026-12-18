@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -55,6 +56,14 @@ def main():
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         served = 0
+        next_conn = 0
+        conn_lock = threading.Lock()
+
+        def setup(self):
+            super().setup()
+            with Handler.conn_lock:
+                Handler.next_conn += 1
+                self.conn_id = f"{os.getpid()}:{Handler.next_conn}"
 
         def log_message(self, *a):
             pass
@@ -73,7 +82,7 @@ def main():
             with open(log, "a") as f:
                 f.write(f"{IDENTITY}\t{owner}\t{store}\t{mode}\t{accept}\n")
             with open(conns, "a") as f:
-                f.write(f"{self.client_address[1]}\t{body}\n")
+                f.write(f"{self.conn_id}\t{body}\n")
             if "#sleep" in form.get("query", [""])[0]:
                 # a query with this comment takes two seconds, for tests of request timeouts,
                 # and is logged when it arrives, so that the log does not depend on whether

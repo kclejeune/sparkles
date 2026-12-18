@@ -147,6 +147,7 @@ py = [
   "crates/sparkles-py/Cargo.lock",
   "crates/sparkles-py/src/**",
   "crates/sparkles-py/tests/**",
+  "crates/sparkles-py/examples/**",
   "crates/sparkles-py/python/**",
   # tests/test_dataset.py reads Jena's patch fixtures
   "crates/sparkles-core/tests/patch/**",

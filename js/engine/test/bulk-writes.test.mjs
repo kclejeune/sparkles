@@ -568,16 +568,18 @@ test(
     assert.ok(prefix.length < 64 << 10);
     const ds = Dataset.memory();
     try {
-      let pulled = false;
+      let yielded = false;
       const input = {
         async *[Symbol.asyncIterator]() {
+          yielded = true;
           yield prefix;
-          pulled = true;
           await new Promise(() => {});
         },
       };
+      // The worker may fail either before push resolves or while the load waits on
+      // the stalled next() call; either way the load must reject promptly without hanging.
       await assert.rejects(ds.load(input, { format: 'jsonld' }), RdfSyntaxError);
-      assert.ok(pulled, 'the load asked for the next chunk');
+      assert.ok(yielded, 'the producer yielded the malformed prefix');
       assert.equal(await ds.count(), 0n);
       // the writer is free again
       assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
