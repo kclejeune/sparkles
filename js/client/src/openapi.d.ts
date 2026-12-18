@@ -2703,7 +2703,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Readiness check
-         * @description `200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open and `degraded` when one failed to open, which is not ready unless `--ready-ignore-failed` is set. Without `metrics`, only readable datasets are listed.
+         * @description `200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open. A failed dataset makes the server `degraded` and unready unless `--ready-ignore-failed` is set. An unavailable auxiliary index alone makes it `degraded` and ready. Without `metrics`, only readable datasets are listed.
          */
         get: operations["ready"];
         put?: never;
@@ -6833,6 +6833,7 @@ export interface components {
             access?: components["schemas"]["Level"];
             /** @description Whether the server's command line declares the dataset (`--loc` or `--mem`). The API does not delete it. */
             declared?: boolean;
+            degradedIndexes?: components["schemas"]["DegradedIndex"][];
             /** @description Fuseki's dataset path, such as `/ds`. */
             "ds.name"?: string;
             "ds.services"?: Record<string, never>[];
@@ -6882,6 +6883,8 @@ export interface components {
             };
             /** @description Restored from a backup repository. */
             restoredFrom?: Record<string, never>;
+            /** @description `open` or `degraded` while an auxiliary index is unavailable. */
+            state?: string;
             text?: null | {
                 docs: number;
                 state: string;
@@ -6918,6 +6921,7 @@ export interface components {
                 misses: number;
             };
             compaction?: components["schemas"]["CompactionStatus"];
+            degradedIndexes?: components["schemas"]["DegradedIndex"][];
             deltaDeletes?: number;
             deltaInserts?: number;
             derivedTableCache?: components["schemas"]["DerivedTableCache"];
@@ -6931,9 +6935,19 @@ export interface components {
             name: string;
             quads: number;
             quota?: null | components["schemas"]["DatasetQuota"];
+            /** @description `open` or `degraded` while an auxiliary index is unavailable. */
+            state?: string;
             terms?: number;
         } & {
             [key: string]: unknown;
+        };
+        DegradedIndex: {
+            /** @description The index family, `text`, `geo` or `vector`. */
+            index: string;
+            /** @description The affected vector index when known, for server administrators. */
+            name?: string;
+            /** @description Only a server administrator receives the full diagnostic. */
+            reason: string;
         };
         /** @description A node of a derivation tree. */
         Derivation: {
@@ -7312,10 +7326,14 @@ export interface components {
             detail?: string;
             /** @description What went wrong, for people. */
             error: string;
+            /** @description The unavailable auxiliary index for an index-dependent operation. */
+            index?: string;
             /** @description 1-based line of a syntax error. */
             line?: number;
             /** @description The response's `X-Request-Id`. */
             requestId?: string;
+            /** @description The index state, `degraded` when unavailable. */
+            state?: string;
         } & {
             [key: string]: unknown;
         };
@@ -8730,10 +8748,14 @@ export interface components {
             /** @description What went wrong, for people. */
             error: string;
             gate?: components["schemas"]["GateVerdict"];
+            /** @description The unavailable auxiliary index for an index-dependent operation. */
+            index?: string;
             /** @description 1-based line of a syntax error. */
             line?: number;
             /** @description The response's `X-Request-Id`. */
             requestId?: string;
+            /** @description The index state, `degraded` when unavailable. */
+            state?: string;
         } & {
             [key: string]: unknown;
         };
@@ -8849,6 +8871,9 @@ export interface components {
         };
         /** @description The spatial index's configuration and state, or `{enabled: false}`. */
         GeoStatus: {
+            degradedIndexes?: components["schemas"]["DegradedIndex"][];
+            state?: string;
+        } | {
             /** @constant */
             enabled: false;
         } | {
@@ -12343,6 +12368,7 @@ export interface components {
         };
         ReadyInfo: {
             datasets: {
+                degradedIndexes?: components["schemas"]["DegradedIndex"][];
                 deltaQuads?: number;
                 /** @description Why a failed dataset did not open. Only a server administrator reads the whole message, which names paths. */
                 error?: string;
@@ -12351,7 +12377,13 @@ export interface components {
                 generation?: string;
                 name: string;
                 ready: boolean;
-                /** @description `open`, `opening` while startup opens it, or `failed` when it did not open. */
+                /** @description Only during startup replay, omitted for graph-restricted readers. */
+                replay?: {
+                    bytesScanned: number;
+                    /** @description Physical WAL extent including any preallocated tail. */
+                    totalBytes: number;
+                };
+                /** @description `open`, `degraded` when serving without an auxiliary index, `opening` during startup or `failed` when the dataset did not open. */
                 state: string;
                 /** @enum {string} */
                 type: "persistent" | "mem";
@@ -14481,6 +14513,9 @@ export interface components {
         };
         /** @description The full-text index's configuration and state, or `{enabled: false}`. */
         TextStatus: {
+            degradedIndexes?: components["schemas"]["DegradedIndex"][];
+            state?: string;
+        } | {
             /** @constant */
             enabled: false;
         } | {
@@ -14940,6 +14975,7 @@ export interface components {
         /** @description The vector indexes and the predicates packed without one. */
         VectorStatus: {
             budgetBytes: number;
+            degradedIndexes?: components["schemas"]["DegradedIndex"][];
             generation: string;
             indexes: components["schemas"]["VectorIndexStatus"][];
             predicates: {
@@ -14951,6 +14987,7 @@ export interface components {
                 malformed: number;
                 predicate: string;
             }[];
+            state?: string;
             usedBytes: number;
         };
         /** @description How deep a verification goes. */

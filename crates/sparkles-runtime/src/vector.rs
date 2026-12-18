@@ -46,7 +46,11 @@ pub fn routes() -> Router<Arc<crate::state::AppState>> {
 
 /// `GET /$/vector/{ds}`: the memory budget, the configured indexes, and the predicates
 /// packed without a configuration in the current generation (on their first search).
-async fn status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+async fn status(
+    State(st): St,
+    Path(name): Path<String>,
+    axum::Extension(p): axum::Extension<crate::auth::Principal>,
+) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
     let snap = ds.store.snapshot();
     let vectors = &snap.generation.vectors;
@@ -66,7 +70,7 @@ async fn status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
             })
         })
         .collect();
-    Ok(Json(json!({
+    let mut doc = json!({
         "budgetBytes": sparkles::vector::budget(),
         "usedBytes": vectors.used_bytes(),
         "generation": snap.generation.name,
@@ -79,7 +83,9 @@ async fn status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
             .map(|i| with_local(&st, i))
             .collect::<Vec<_>>(),
         "predicates": predicates,
-    })))
+    });
+    crate::obs::index_health(&mut doc, &ds, &p, Some("vector"));
+    Ok(Json(doc))
 }
 
 fn unknown(name: &str) -> crate::http::ApiError {
@@ -105,6 +111,7 @@ async fn index_status(
     Path((ds_name, name)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
+    ds.store.snapshot().check_index_config("vector")?;
     ds.dataset
         .indexes()
         .vector()
@@ -125,6 +132,7 @@ async fn create(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
+    ds.store.snapshot().check_index_config("vector")?;
     let request: VectorIndexRequest = serde_json::from_slice(&body).map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
@@ -277,6 +285,7 @@ async fn reembed(State(st): St, Path((ds_name, name)): Path<(String, String)>) -
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
+    ds.store.snapshot().check_index_config("vector")?;
     let vectors = ds.dataset.indexes().vector();
     let index = vectors.get(&name).ok_or_else(|| unknown(&name))?;
     if index.embedding.is_none() {

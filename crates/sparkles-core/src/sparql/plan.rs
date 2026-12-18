@@ -3190,6 +3190,7 @@ impl<'a> Planner<'a> {
                     )?))?;
                 }
                 for c in scalls {
+                    self.ctx.snap.check_index_config("geo")?;
                     items.push(Item::Node(super::geopf::spatial_leaf(self, c, g)?))?;
                 }
                 for c in rcalls {
@@ -3668,6 +3669,7 @@ impl<'a> Planner<'a> {
     /// A text query needs an index on `pred` with an embedding provider that embeds
     /// query text.
     fn check_text_query(&self, pred: &str) -> Result<()> {
+        self.ctx.snap.check_index_config("vector")?;
         let configured = self.ctx.snap.generation.vectors.configured();
         let emb = configured
             .values()
@@ -3767,6 +3769,7 @@ impl<'a> Planner<'a> {
 
     /// A `text:query` call as a search leaf.
     pub(super) fn text_leaf(&self, c: super::textpf::TextCall, g: &ActiveGraph) -> Result<Node> {
+        self.ctx.snap.check_index_config("text")?;
         let slot = |t: &Option<TermPattern>| -> Option<VarId> {
             match t.as_ref().map(|t| self.term_pattern(t)) {
                 Some(PT::V(v)) => Some(v),

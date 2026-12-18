@@ -25,7 +25,7 @@
 //!   building it. Files that are missing, damaged or made for another configuration or
 //!   generation are removed and built again.
 
-use super::{Snapshot, Store};
+use super::{DegradedIndex, Snapshot, Store};
 use crate::error::{Error, Result};
 use crate::vector::config::{
     CONFIG_FILE, HnswStatus, MAX_INDEXES, VectorBuild, VectorConfigFile, VectorFiles,
@@ -52,6 +52,21 @@ pub(crate) struct VectorRegistry {
     catch_up_paused: AtomicBool,
     /// wakes the catch-up thread (a build was installed, or catch-up resumed)
     kick: Arc<tokio::sync::Notify>,
+}
+
+impl VectorRegistry {
+    pub(super) fn append_failures(&self, failures: &mut Vec<DegradedIndex>) {
+        for entry in self.indexes.read().values() {
+            let info = entry.info.lock();
+            if matches!(info.state, "failed" | "over-budget") {
+                failures.push(DegradedIndex {
+                    index: "vector",
+                    name: Some(entry.name.clone()),
+                    reason: info.message.clone().unwrap_or_else(|| info.state.into()),
+                });
+            }
+        }
+    }
 }
 
 /// One configured index and the state of its builds.
@@ -140,6 +155,8 @@ impl Store {
     /// (writes go on meanwhile); `Ok(true)` when it was created. `409` when another
     /// index has the predicate.
     pub fn create_vector_index(&self, name: &str, cfg: VectorIndexConfig) -> Result<bool> {
+        // Never overwrite an unreadable multi-index file with a partial registry.
+        self.snapshot().check_index_config("vector")?;
         validate_name(name)?;
         cfg.validate()?;
         let _w = self.guarded_writer();
@@ -212,6 +229,7 @@ impl Store {
 
     /// Drop vector index `name`: its configuration and files go (`404` if unknown).
     pub fn drop_vector_index(&self, name: &str) -> Result<()> {
+        self.snapshot().check_index_config("vector")?;
         let _w = self.guarded_writer();
         let mut map = self.vector.indexes.write();
         let Some(old) = map.remove(name) else {
@@ -242,6 +260,7 @@ impl Store {
     /// Rebuild vector index `name` of the current generation from RDF, in the
     /// background. The current build serves searches until the new one replaces it.
     pub fn rebuild_vector_index(&self, name: &str) -> Result<()> {
+        self.snapshot().check_index_config("vector")?;
         let entry = self
             .vector
             .indexes
@@ -294,6 +313,18 @@ impl Store {
         Some(self.entry_status(&e, &self.snapshot()))
     }
 
+    /// Fail only operations requiring this configured index. Literal vector
+    /// searches can still scan the underlying RDF exactly.
+    pub fn check_vector_index(&self, name: &str) -> Result<()> {
+        self.snapshot().check_index_config("vector")?;
+        if let Some(entry) = self.vector.indexes.read().get(name)
+            && matches!(entry.info.lock().state, "failed" | "over-budget")
+        {
+            return Err(DegradedIndex::error("vector"));
+        }
+        Ok(())
+    }
+
     /// Measure index `name`'s recall@k against the exact search: `samples` stored
     /// vectors, spread evenly over the base rows, are the queries. `ef` overrides the
     /// index's `efSearch`.
@@ -308,6 +339,7 @@ impl Store {
         check: &(dyn Fn() -> Result<()> + Sync),
         progress: &(dyn Fn(f64) + Sync),
     ) -> Result<crate::vector::Projection> {
+        self.check_vector_index(name)?;
         let snap = self.snapshot();
         let b = snap.generation.vectors.built(name).ok_or_else(|| {
             if self.vector.indexes.read().contains_key(name) {
@@ -384,6 +416,7 @@ impl Store {
         ef: Option<usize>,
     ) -> Result<crate::vector::config::VectorRecall> {
         use crate::vector::{Search, SearchMode, search};
+        self.check_vector_index(name)?;
         let snap = self.snapshot();
         let b = snap
             .generation
@@ -610,13 +643,13 @@ impl Store {
             {
                 Ok(f) => f,
                 Err(e) => {
-                    tracing::error!(target: "sparkles::store::vector", "vector indexes of {}: {e}", root.display());
+                    self.index_open_failed("vector", e);
                     return;
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
-                tracing::error!(target: "sparkles::store::vector", "vector indexes of {}: {e}", root.display());
+                self.index_open_failed("vector", e.into());
                 return;
             }
         };

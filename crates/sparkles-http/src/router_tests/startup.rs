@@ -1045,3 +1045,180 @@ async fn slow_handler_keeps_its_models_without_blocking_reload_or_probes() {
     release.notify_one();
     assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readiness_tracks_a_live_wal_scan_until_publication() {
+    use sparkles::id::Id;
+    let dir = data_dir(&["ds"], false);
+    {
+        let st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        let ds = st.get("ds").unwrap();
+        let snap = ds.store.snapshot();
+        let s = snap.lookup_iri("urn:ds").unwrap();
+        let p = snap.lookup_iri("urn:p").unwrap();
+        let mut w = ds.store.write();
+        for i in 0..65_540 {
+            w.insert([s, p, Id::from_i64(i).unwrap(), Id::DEFAULT_GRAPH])
+                .unwrap();
+        }
+        w.commit().unwrap();
+    }
+    let (st, pending) = deferred(dir.path(), false);
+    let app = router(st.clone());
+    let gate = Gate::holding(&["ds"]);
+    let hook = gate.hook();
+    st.catalog
+        .replay_progress("ds")
+        .unwrap()
+        .on_progress(move || hook("ds"));
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        options(None, 1),
+        |_, _| Ok(()),
+        |e| panic!("{e}"),
+    );
+    gate.wait_entered("ds");
+    let all = get_uri(&app, "/$/ready").await;
+    let one = get_uri(&app, "/$/ready/ds").await;
+    let query = get_uri(&app, "/ds/sparql?query=ASK%7B%7D").await;
+    gate.release("ds");
+    assert_eq!(query.json()["code"], "dataset-opening");
+    for response in [all, one] {
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+        let doc = response.json();
+        assert_eq!(doc["status"], "starting");
+        let ds = &doc["datasets"][0];
+        assert_eq!(ds["state"], "opening");
+        let replay = &ds["replay"];
+        let bytes = replay["bytesScanned"].as_u64().unwrap();
+        assert!(
+            bytes > 0 && bytes < replay["totalBytes"].as_u64().unwrap(),
+            "{doc}"
+        );
+    }
+    eventually("replay finishes", || opening.is_finished());
+    opening.stop_and_join();
+    let doc = get_json(&app, "/$/ready/ds").await;
+    assert_eq!(doc["datasets"][0]["state"], "open");
+    assert!(doc["datasets"][0].get("replay").is_none());
+    assert!(st.catalog.replay_progress("ds").is_none());
+    assert!(
+        ask_bool(
+            &app,
+            &format!("/ds/sparql?query={}", enc("ASK { <urn:ds> <urn:p> 65539 }")),
+            None
+        )
+        .await
+    );
+}
+
+#[cfg(all(feature = "geo", feature = "text"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn degraded_indexes_leave_rdf_available_under_require_all() {
+    for (index, file, config, query, operation) in [
+        (
+            "text",
+            "text.json",
+            r#"{"format":999}"#,
+            r#"SELECT ?s WHERE { ?s <http://jena.apache.org/text#query> "hello" }"#,
+            "/ds/text?q=hello",
+        ),
+        (
+            "vector",
+            "vector.json",
+            "broken",
+            r#"SELECT ?s WHERE { (?s ?score) <urn:x-sparkles:vectorSearch> (<urn:p> "hello" 1) }"#,
+            "/$/vector/ds/items/recall",
+        ),
+        (
+            "geo",
+            "geo.json",
+            r#"{"formatVersion":999}"#,
+            "SELECT ?s WHERE { ?s <http://jena.apache.org/spatial#withinBox> (0 0 5 5) }",
+            "/ds/geo?bbox=0,0,5,5",
+        ),
+    ] {
+        let dir = data_dir(&["ds"], false);
+        let path = dir.path().join("databases/ds").join(file);
+        std::fs::write(&path, config).unwrap();
+        let (st, pending) = deferred(dir.path(), false);
+        let app = router(st.clone());
+        let mut opts = options(None, 1);
+        opts.require_all = true;
+        let opening = startup::spawn(st.clone(), pending, opts, |_, _| Ok(()), |e| panic!("{e}"));
+        eventually("degraded startup", || opening.is_finished());
+        opening.stop_and_join();
+        assert!(st.catalog.refusals().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+        let ready = get_json(&app, "/$/ready").await;
+        assert_eq!(ready["status"], "degraded", "{ready}");
+        assert_eq!(ready["ready"], true);
+        let item = &ready["datasets"][0];
+        assert_eq!(item["state"], "degraded");
+        assert_eq!(item["ready"], true);
+        let details = &item["degradedIndexes"];
+        assert_eq!(details.as_array().unwrap().len(), 1);
+        assert_eq!(details[0]["index"], index);
+        assert!(
+            details[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(if index == "geo" { "999" } else { file }),
+            "{ready}"
+        );
+        for path in [
+            "/$/ready/ds",
+            "/$/server",
+            "/$/datasets",
+            "/$/datasets/ds",
+            "/$/stats/ds",
+            &format!("/$/{index}/ds"),
+        ] {
+            let doc = get_json(&app, path).await;
+            let ds = if doc["datasets"].is_array() {
+                &doc["datasets"][0]
+            } else {
+                &doc
+            };
+            assert_eq!(ds["state"], "degraded", "{path} {doc}");
+            assert_eq!(&ds["degradedIndexes"], details, "{path} {doc}");
+        }
+        let metrics = get_json(&app, "/$/metrics?format=json").await;
+        assert_eq!(metrics["datasetStates"]["degraded"], 1);
+        assert_eq!(metrics["datasetStates"]["open"], 0);
+        assert_eq!(metrics["ready"], true);
+        assert_eq!(metrics["status"], "degraded");
+        let (update, _) = sparql_update(&app, "INSERT DATA { <urn:new> <urn:p> 2 }", None).await;
+        assert!(update.status.is_success(), "{}", update.text());
+        assert!(
+            ask_bool(
+                &app,
+                &format!(
+                    "/ds/sparql?query={}",
+                    enc("ASK { <urn:ds> <urn:p> ?o . <urn:new> <urn:p> 2 }")
+                ),
+                None
+            )
+            .await
+        );
+        for request in [
+            empty_req("GET", &format!("/ds/sparql?query={}", enc(query))),
+            empty_req(if index == "vector" { "POST" } else { "GET" }, operation),
+        ] {
+            let r = send(&app, request).await;
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{index} {}",
+                r.text()
+            );
+            let error = r.json();
+            assert_eq!(error["code"], "index-degraded", "{error}");
+            assert_eq!(error["index"], index);
+            assert_eq!(error["state"], "degraded");
+            assert!(!r.text().contains(file));
+        }
+    }
+}

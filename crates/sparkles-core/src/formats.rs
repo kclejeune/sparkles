@@ -38,10 +38,10 @@
 //!
 //! A store refuses a dataset whose settings file is newer than this build writes. It does
 //! so at open, after it has the database's lock and before it writes any file, with the
-//! same check ([`check_dataset_dir`]) that `sparkles migrate --check` applies. Opening a
-//! database and checking it for an upgrade therefore agree, and a refused open leaves
-//! every file as it was. The informational files in [`INFORMATIONAL_SETTINGS`] never
-//! refuse a dataset.
+//! checks that `sparkles migrate --check` applies to primary settings. A refused open
+//! leaves every file as it was. The live text settings are checked when opening that
+//! index, so unsupported versions leave just the index unavailable. The informational
+//! files in [`INFORMATIONAL_SETTINGS`] never refuse a dataset.
 //!
 //! Settings files that a release rewrites through a typed struct drop the members that
 //! struct does not know. An additive member of such a file must therefore be safe to lose
@@ -1004,7 +1004,7 @@ pub(crate) fn branch_directories(root: &std::path::Path) -> Result<Vec<std::path
 /// Branch dataset files may be absent, in which case they inherit the root's identity.
 pub(crate) fn check_dataset_tree(root: &std::path::Path) -> Result<()> {
     crate::commit::check_dataset_compatibility(root)?;
-    check_dataset_dir(root)?;
+    check_primary_settings(root)?;
     check_configuration_versions(root)?;
     for branch in branch_directories(root)? {
         crate::commit::check_dataset_compatibility(&branch).map_err(|e| match e {
@@ -1013,7 +1013,7 @@ pub(crate) fn check_dataset_tree(root: &std::path::Path) -> Result<()> {
             }
             e => e,
         })?;
-        check_dataset_dir(&branch)?;
+        check_primary_settings(&branch)?;
         check_configuration_versions(&branch)?;
     }
     Ok(())
@@ -1026,10 +1026,15 @@ pub(crate) fn check_dataset_tree(root: &std::path::Path) -> Result<()> {
 /// JSON are left to their own readers. An unreadable version names the directory and
 /// keeps its error variant.
 pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
+    settings_refusals(dir, true)
+}
+
+fn settings_refusals(dir: &std::path::Path, include_indexes: bool) -> Vec<Error> {
     let mut out = Vec::new();
     let mut history_refused = false;
     for s in SETTINGS.iter().filter(|s| {
         s.scope == Scope::Dataset
+            && (include_indexes || !matches!(s.name, "text.json" | "text.pending.json"))
             && !informational(s.name)
             && !WRITE_FENCED_SETTINGS.contains(&s.name)
     }) {
@@ -1156,7 +1161,17 @@ pub(crate) fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Resul
 /// `Ok` when no settings file of the dataset directory `dir` refuses it, else the first
 /// of [`dataset_dir_refusals`], preferring one about a newer version.
 pub fn check_dataset_dir(dir: &std::path::Path) -> Result<()> {
-    let mut all = dataset_dir_refusals(dir);
+    check_refusals(dataset_dir_refusals(dir))
+}
+
+// Opening checks the two live full-text settings in their typed readers instead.
+// A newer format disables that index, while migration and replication validation
+// still report every incompatible setting.
+pub(crate) fn check_primary_settings(dir: &std::path::Path) -> Result<()> {
+    check_refusals(settings_refusals(dir, false))
+}
+
+fn check_refusals(mut all: Vec<Error>) -> Result<()> {
     match all.iter().position(|e| matches!(e, Error::Unsupported(_))) {
         Some(i) => Err(all.swap_remove(i)),
         None if all.is_empty() => Ok(()),

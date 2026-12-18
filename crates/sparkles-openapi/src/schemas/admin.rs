@@ -11,6 +11,15 @@ fn disabled() -> J {
     obj_schema! { *"enabled": const_val(false) }
 }
 
+// Keep both existing status variants intact. Optional diagnostics apply to
+// the response as a whole, including an index whose settings failed to load.
+fn index_health_properties() -> J {
+    props! {
+        "state": string(),
+        "degradedIndexes": sref_array("DegradedIndex"),
+    }
+}
+
 /// `{include?, exclude?}` of the indexes' graph scopes.
 fn graph_scope() -> J {
     obj_schema! {
@@ -379,6 +388,7 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
                 "message": string(),
             },
         ])
+        .extra("properties", index_health_properties())
         .doc(
             "The full-text index's configuration and state, or `{enabled: false}`.",
             "full-text-search",
@@ -458,6 +468,8 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
         *"usedBytes": int(),
         *"generation": string(),
         *"indexes": sref_array("VectorIndexStatus"),
+        "state": string(),
+        "degradedIndexes": sref_array("DegradedIndex"),
         *"predicates": array(obj_schema! {
             *"predicate": string(),
             *"bytes": int(),
@@ -499,6 +511,7 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
                 "files": obj_schema! { *"bytes": int(), *"opened": boolean() },
             },
         ])
+        .extra("properties", index_health_properties())
         .doc("The spatial index's configuration and state, or `{enabled: false}`.", "geosparql"),
     );
 }

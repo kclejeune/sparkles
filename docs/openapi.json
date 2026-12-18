@@ -7582,6 +7582,12 @@
             "description": "Whether the server's command line declares the dataset (`--loc` or `--mem`). The API does not delete it.",
             "type": "boolean"
           },
+          "degradedIndexes": {
+            "items": {
+              "$ref": "#/components/schemas/DegradedIndex"
+            },
+            "type": "array"
+          },
           "ds.name": {
             "description": "Fuseki's dataset path, such as `/ds`.",
             "type": "string"
@@ -7736,6 +7742,10 @@
             "description": "Restored from a backup repository.",
             "type": "object"
           },
+          "state": {
+            "description": "`open` or `degraded` while an auxiliary index is unavailable.",
+            "type": "string"
+          },
           "text": {
             "oneOf": [
               {
@@ -7882,6 +7892,12 @@
           "compaction": {
             "$ref": "#/components/schemas/CompactionStatus"
           },
+          "degradedIndexes": {
+            "items": {
+              "$ref": "#/components/schemas/DegradedIndex"
+            },
+            "type": "array"
+          },
           "deltaDeletes": {
             "type": "integer"
           },
@@ -7935,6 +7951,10 @@
               }
             ]
           },
+          "state": {
+            "description": "`open` or `degraded` while an auxiliary index is unavailable.",
+            "type": "string"
+          },
           "terms": {
             "type": "integer"
           }
@@ -7942,6 +7962,27 @@
         "required": [
           "name",
           "quads"
+        ],
+        "type": "object"
+      },
+      "DegradedIndex": {
+        "properties": {
+          "index": {
+            "description": "The index family, `text`, `geo` or `vector`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The affected vector index when known, for server administrators.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Only a server administrator receives the full diagnostic.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "reason"
         ],
         "type": "object"
       },
@@ -9305,12 +9346,20 @@
             "description": "What went wrong, for people.",
             "type": "string"
           },
+          "index": {
+            "description": "The unavailable auxiliary index for an index-dependent operation.",
+            "type": "string"
+          },
           "line": {
             "description": "1-based line of a syntax error.",
             "type": "integer"
           },
           "requestId": {
             "description": "The response's `X-Request-Id`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The index state, `degraded` when unavailable.",
             "type": "string"
           }
         },
@@ -13951,12 +14000,20 @@
           "gate": {
             "$ref": "#/components/schemas/GateVerdict"
           },
+          "index": {
+            "description": "The unavailable auxiliary index for an index-dependent operation.",
+            "type": "string"
+          },
           "line": {
             "description": "1-based line of a syntax error.",
             "type": "integer"
           },
           "requestId": {
             "description": "The response's `X-Request-Id`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The index state, `degraded` when unavailable.",
             "type": "string"
           }
         },
@@ -14530,6 +14587,17 @@
         "description": "The spatial index's configuration and state, or `{enabled: false}`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#geosparql"
+        },
+        "properties": {
+          "degradedIndexes": {
+            "items": {
+              "$ref": "#/components/schemas/DegradedIndex"
+            },
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          }
         }
       },
       "GitSyncConfig": {
@@ -25330,6 +25398,12 @@
           "datasets": {
             "items": {
               "properties": {
+                "degradedIndexes": {
+                  "items": {
+                    "$ref": "#/components/schemas/DegradedIndex"
+                  },
+                  "type": "array"
+                },
                 "deltaQuads": {
                   "type": "integer"
                 },
@@ -25359,8 +25433,27 @@
                 "ready": {
                   "type": "boolean"
                 },
+                "replay": {
+                  "description": "Only during startup replay, omitted for graph-restricted readers.",
+                  "properties": {
+                    "bytesScanned": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "totalBytes": {
+                      "description": "Physical WAL extent including any preallocated tail.",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytesScanned",
+                    "totalBytes"
+                  ],
+                  "type": "object"
+                },
                 "state": {
-                  "description": "`open`, `opening` while startup opens it, or `failed` when it did not open.",
+                  "description": "`open`, `degraded` when serving without an auxiliary index, `opening` during startup or `failed` when the dataset did not open.",
                   "type": "string"
                 },
                 "type": {
@@ -32789,6 +32882,17 @@
         "description": "The full-text index's configuration and state, or `{enabled: false}`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#full-text-search"
+        },
+        "properties": {
+          "degradedIndexes": {
+            "items": {
+              "$ref": "#/components/schemas/DegradedIndex"
+            },
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          }
         }
       },
       "TokenCreated": {
@@ -34319,6 +34423,12 @@
           "budgetBytes": {
             "type": "integer"
           },
+          "degradedIndexes": {
+            "items": {
+              "$ref": "#/components/schemas/DegradedIndex"
+            },
+            "type": "array"
+          },
           "generation": {
             "type": "string"
           },
@@ -34368,6 +34478,9 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "state": {
+            "type": "string"
           },
           "usedBytes": {
             "type": "integer"
@@ -59279,7 +59392,7 @@
     },
     "/$/ready": {
       "get": {
-        "description": "`200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open and `degraded` when one failed to open, which is not ready unless `--ready-ignore-failed` is set. Without `metrics`, only readable datasets are listed.",
+        "description": "`200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open. A failed dataset makes the server `degraded` and unready unless `--ready-ignore-failed` is set. An unavailable auxiliary index alone makes it `degraded` and ready. Without `metrics`, only readable datasets are listed.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#server"
         },

@@ -341,6 +341,7 @@ impl Recovery {
                 index.store(Some(Arc::new(ti)));
                 let mut snapshot = (*head).clone();
                 snapshot.text = Some(view);
+                snapshot.clear_index_failure("text");
                 current.store(Arc::new(snapshot));
                 self.ready.store(true, Ordering::Release);
                 *self.journal.lock() = Journal::default();

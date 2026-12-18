@@ -77,6 +77,8 @@ pub(crate) use history_limited::SnapshotCharge;
 #[cfg_attr(not(feature = "geo"), allow(dead_code))]
 pub(crate) mod append_vec;
 mod history_query;
+mod index_health;
+pub use index_health::DegradedIndex;
 mod index_settings;
 pub use index_settings::{INDEX_SETTINGS_FILE, IndexSettings, IndexSettingsSource};
 pub(crate) use index_settings::{INDEX_SETTINGS_TEMP_FILE, read as read_index_settings};
@@ -1065,6 +1067,7 @@ pub struct Snapshot {
     pub dvocab_len: u64,
     /// the commit (`seq`) this snapshot reflects
     pub commit: u64,
+    pub(crate) index_failures: Option<Arc<Vec<DegradedIndex>>>,
     /// full-text search state at this commit (datasets with full-text search)
     pub text: Option<Arc<crate::text::TextView>>,
     /// the spatial index as of this commit (datasets with a spatial index)
@@ -4583,13 +4586,23 @@ impl Store {
         opts: StoreOptions,
         source: Option<IndexSettingsSource>,
     ) -> Result<Store> {
+        Self::open_with_index_settings_and_progress(root, opts, source, None)
+    }
+
+    #[doc(hidden)]
+    pub fn open_with_index_settings_and_progress(
+        root: &Path,
+        opts: StoreOptions,
+        source: Option<IndexSettingsSource>,
+        progress: Option<&ReplayProgress>,
+    ) -> Result<Store> {
         if branching::read_branch_file(root)?.is_some() {
             return Err(crate::branch::invalid_branch(format!(
                 "{} is a branch of a dataset; open the dataset's directory and choose the branch",
                 root.display()
             )));
         }
-        Self::open_inner(root, opts, None, OpenMode::Create, source)
+        Self::open_inner(root, opts, None, OpenMode::Create, source, progress)
     }
 
     /// Open only an existing root, optionally requiring its original dataset UUID.
@@ -4601,12 +4614,29 @@ impl Store {
         opts: StoreOptions,
         expected: Option<uuid::Uuid>,
     ) -> Result<Store> {
+        Self::open_existing_and_progress(root, opts, expected, None)
+    }
+
+    #[doc(hidden)]
+    pub fn open_existing_and_progress(
+        root: &Path,
+        opts: StoreOptions,
+        expected: Option<uuid::Uuid>,
+        progress: Option<&ReplayProgress>,
+    ) -> Result<Store> {
         if branching::read_branch_file(root)?.is_some() {
             return Err(crate::branch::invalid_branch(
                 "an existing dataset root cannot be a member branch",
             ));
         }
-        Self::open_inner(root, opts, None, OpenMode::Existing(expected), None)
+        Self::open_inner(
+            root,
+            opts,
+            None,
+            OpenMode::Existing(expected),
+            None,
+            progress,
+        )
     }
 
     /// Open the store of a branch (by the dataset's [`BranchSet`]).
@@ -4616,7 +4646,7 @@ impl Store {
         ctx: branching::OpenCtx,
         mode: OpenMode,
     ) -> Result<Store> {
-        Self::open_inner(root, opts, Some(ctx), mode, None)
+        Self::open_inner(root, opts, Some(ctx), mode, None, None)
     }
 
     fn open_inner(
@@ -4625,6 +4655,7 @@ impl Store {
         mut ctx: Option<branching::OpenCtx>,
         mode: OpenMode,
         index_settings_source: Option<IndexSettingsSource>,
+        progress: Option<&ReplayProgress>,
     ) -> Result<Store> {
         // A database whose migration stopped part way is refused, before this open
         // creates the directory a missing root would get, and again under the lock
@@ -4677,7 +4708,7 @@ impl Store {
             }
         } else {
             commit::check_dataset_compatibility(root)?;
-            crate::formats::check_dataset_dir(root)?;
+            crate::formats::check_primary_settings(root)?;
         }
         // Check any staged prefix recovery file's format version before WAL tail repair,
         // catalog opening, or generation creation so an unsupported version never modifies
@@ -4899,6 +4930,7 @@ impl Store {
         if let Some(mut wal_file) = open_nofollow_read(&wal_path, "wal.log")? {
             let extent = wal_file.metadata()?.len();
             let from = ReplayFrom {
+                progress,
                 generation: &gen_,
                 cache: &cache,
                 results: &results,
@@ -4930,6 +4962,9 @@ impl Store {
                 )?
             };
             wal_len = r.good as u64;
+            if let Some(p) = progress {
+                p.scanned.fetch_max(wal_len, Ordering::Relaxed);
+            }
             if r.good == 0 || r.good as u64 != extent {
                 wal_repair = Some(r.good as u64);
             }
@@ -5356,9 +5391,12 @@ impl Store {
             // history queries report the commits it could not record
             tracing::warn!(target: "sparkles::store", error = %e, "could not recover the change log");
         }
-        store.open_text(&wal_text)?;
-        store.open_geo();
+        if let Err(error) = store.open_text(&wal_text) {
+            store.index_open_failed("text", error);
+        }
+        // Open vector settings before geo can start publishing snapshots.
         store.open_vectors();
+        store.open_geo();
         if head.seq == 0 {
             store.digest_root(&head);
         }
@@ -7552,11 +7590,7 @@ impl Store {
         let _ = wal;
         #[cfg(not(feature = "text"))]
         if root.join("text.json").exists() || root.join("text.pending.json").exists() {
-            tracing::warn!(
-                target: "sparkles::store",
-                "{}: full-text search is configured but this build has no `text` feature",
-                root.display()
-            );
+            return Err(crate::text::not_built());
         }
         Ok(())
     }
@@ -7747,6 +7781,7 @@ impl Store {
         self.text.store(None);
         let mut s = (*self.snapshot()).clone();
         s.text = None;
+        s.clear_index_failure("text");
         self.current.store(Arc::new(s));
         if let Some(root) = &self.root {
             let _ = std::fs::remove_dir_all(root.join("text"));
@@ -7770,6 +7805,7 @@ impl Store {
     /// automatic job, joining any admitted directory publication fence.
     #[cfg(feature = "text")]
     pub fn rebuild_text(&self) -> Result<crate::text::TextStatus> {
+        self.snapshot().check_index_config("text")?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let lifecycle = self.text_lifecycle.lock();
         if let Some(job) = self.retry_text_recovery() {
@@ -15162,8 +15198,34 @@ pub(crate) fn wal_end(dir: &Path, base: &CommitInfo) -> u64 {
     end
 }
 
+/// Bytes examined during one startup replay. The extent includes preallocated
+/// space. A zero or torn tail can end the scan before the physical end of the file.
+#[derive(Default)]
+pub struct ReplayProgress {
+    extent: std::sync::OnceLock<u64>,
+    scanned: AtomicU64,
+    #[cfg(feature = "failpoints")]
+    hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl ReplayProgress {
+    /// The scanned and total byte counts once replay has begun.
+    pub fn bytes(&self) -> Option<(u64, u64)> {
+        self.extent
+            .get()
+            .map(|&total| (self.scanned.load(Ordering::Relaxed), total))
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn on_progress(&self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(self.hook.set(Box::new(hook)).is_ok());
+    }
+}
+
 /// The state a WAL replay starts from.
 pub(crate) struct ReplayFrom<'a> {
+    progress: Option<&'a ReplayProgress>,
     pub generation: &'a Arc<Generation>,
     pub cache: &'a Arc<BlockCache>,
     pub results: &'a Arc<crate::sparql::cache::ResultCache>,
@@ -15314,6 +15376,21 @@ pub(crate) fn replay_wal(
     check: &mut dyn FnMut(u64, &Delta) -> Result<()>,
     configuration: &mut dyn FnMut(wal::probe::WalCommitObservation) -> Result<()>,
 ) -> Result<Replay> {
+    if let Some(p) = from.progress {
+        let _ = p.extent.set(extent);
+    }
+    // Use the existing bounded replay poll, including for authenticated imports
+    // and zero-filled files. No extra reads or per-record synchronization.
+    let mut check = |records: u64, delta: &Delta| {
+        if let Some(p) = from.progress {
+            p.scanned.store(records * WAL_REC as u64, Ordering::Relaxed);
+            #[cfg(feature = "failpoints")]
+            if let Some(hook) = p.hook.get() {
+                hook();
+            }
+        }
+        check(records, delta)
+    };
     let cache = from.cache;
     let mut reader = std::io::BufReader::with_capacity(64 << 10, source);
     let mut wal_version = 0;

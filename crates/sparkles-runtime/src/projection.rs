@@ -280,6 +280,7 @@ fn index_status(
     st: &crate::state::Dataset,
     name: &str,
 ) -> ApiResult<sparkles::vector::config::VectorIndexStatus> {
+    st.store.check_vector_index(name)?;
     st.dataset
         .indexes()
         .vector()

@@ -352,6 +352,16 @@ impl From<Error> for ApiError {
                 json!({ "error": message, "code": code }),
             );
         }
+        if let Error::Component(c) = &e
+            && c.code == "index-degraded"
+        {
+            return ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "error": msg, "code": c.code, "index": c.component, "state": "degraded",
+                }),
+            );
+        }
         let status = match &e {
             Error::SparqlSyntax(_) | Error::Invalid(_) | Error::RdfParse(_) => {
                 StatusCode::BAD_REQUEST
@@ -419,6 +429,9 @@ impl From<Error> for ApiError {
         };
         let body = match e {
             Error::SparqlSyntax(_) => syntax_error_body(&msg),
+            Error::TextUnavailable(_) => json!({
+                "error": msg, "code": e.code(), "index": "text", "state": "degraded",
+            }),
             Error::Cancelled => json!({ "error": msg, "code": e.code(), "retryable": false }),
             Error::WriterBusy => json!({
                 "error": msg,

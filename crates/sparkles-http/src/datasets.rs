@@ -88,6 +88,7 @@ fn visible_datasets(st: &AppState, p: &Principal) -> Vec<J> {
 
 fn dataset_info_for(st: &AppState, d: &Dataset, p: &Principal) -> J {
     let mut info = dataset_info(st, d);
+    sparkles_runtime::obs::index_health(&mut info, d, p, None);
     if let Some(a) = p.access(&d.name) {
         info["access"] = a.as_str().into();
     }
@@ -772,6 +773,7 @@ pub(super) async fn stats(
         }
         body["datasets"] = fuseki;
         body["geo"] = sparkles_runtime::geo::status_json(&ds);
+        sparkles_runtime::obs::index_health(&mut body, &ds, &p, None);
         body["compaction"] = sparkles_runtime::compaction::status_json(&st, &ds);
         body["groupCommit"] = ds.store.groups_commits().into();
         let resp = with_commit(Json(body).into_response(), &ds, snap.commit);
