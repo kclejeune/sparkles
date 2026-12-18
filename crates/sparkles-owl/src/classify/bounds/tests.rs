@@ -7374,6 +7374,57 @@ fn universal_union_choices_try_the_assigned_guard_before_global_picks() {
 }
 
 #[test]
+fn lower_seed_uses_only_proved_common_supers_and_can_decline() {
+    let mut axioms = ontology(
+        "SubClassOf(:Left :Parent) SubClassOf(:Right :Parent)
+         SubClassOf(:Left :Other) ClassAssertion(:Other :i)",
+    );
+    for i in 0..32 {
+        axioms.push(Axiom::sub_class_of(
+            class(&format!("N{i}")),
+            class("Outside"),
+        ));
+    }
+    let base: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let choices = ontology("SubClassOf(:X ObjectUnionOf(:Left :Right))");
+    let triggers: Vec<_> = choices.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let nothing = seed_lower(&base, &triggers, &base, &s, |_| Ok(None)).unwrap();
+    assert!(nothing.is_none());
+    assert_eq!(meter.live(), 0);
+    let more = seed_lower(&base, &triggers, &base, &s, |module| {
+        assert!(module.len() < base.len() / 4);
+        assert!(module.iter().all(|k| !assertion(k)));
+        let (out, _) = classify(module, &limits);
+        assert!(out.complete && out.consistent);
+        Ok(Some(out.taxonomy))
+    })
+    .unwrap()
+    .unwrap();
+    let parent = |c| K::SubClassOf(C::Class(class("X")), C::Class(class(c)));
+    assert!(more.contains(&parent("Parent")));
+    assert!(!more.contains(&parent("Other")));
+    let deny = |_| false;
+    let denied = Meter::new(Some(&deny));
+    let limited = Scratch {
+        meter: &denied,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    assert!(matches!(
+        seed_lower(&base, &triggers, &base, &limited, |_| unreachable!()),
+        Err(Error::Memory { .. })
+    ));
+    assert_eq!(denied.live(), 0);
+}
+
+#[test]
 fn counted_refinement_keeps_the_second_pass_for_moved_unions() {
     const LARGE: usize = 256 << 20;
     assert!(single_counted_refinement(true, false, LARGE));

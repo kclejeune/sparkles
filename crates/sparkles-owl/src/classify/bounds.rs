@@ -5321,6 +5321,89 @@ fn keep_lower(limits: &Limits, bytes: usize, live: usize) -> bool {
             .is_none_or(|m| m >= 256 << 20 && live.saturating_add(bytes) <= m / 4)
 }
 
+/// Find common disjunct supers and count consequences in the part of the
+/// terminology reachable from the rewritten classes. Any subset suffices
+/// for a lower bound. An absent name or individual supplies no evidence.
+/// Only the later full run can supply the taxonomy and individual types.
+fn seed_lower(
+    base: &[&K],
+    triggers: &[&K],
+    rows: &[&K],
+    s: &Scratch<'_>,
+    classify: impl FnOnce(&[&K]) -> Result<Option<Taxonomy>, Error>,
+) -> Result<Option<Vec<K>>, Error> {
+    let mut held = Held::new(s.meter);
+    let mut seeds = Vec::new();
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    for ax in triggers {
+        visit_axiom_entities(ax, &mut |e| {
+            scan.step()?;
+            if let EntityRef::Class(c) = e {
+                held.push_vec(&mut seeds, c.as_str(), s)?;
+            }
+            Ok::<(), Error>(())
+        })?;
+    }
+    if seeds.is_empty() {
+        return Ok(None);
+    }
+    let mut given = Vec::new();
+    held.reserve_vec(&mut given, base.len(), s)?;
+    for &ax in base {
+        scan.step()?;
+        if !assertion(ax) {
+            given.push(ax);
+        }
+    }
+    let stopped = OnceCell::new();
+    let stop = || record_stop(s.limits, &stopped);
+    let module = match crate::transform::bottom_module_iris_refs(&given, &seeds, &stop, s.meter) {
+        Ok(Some(v)) => HeldVec::new(s.meter, v),
+        Ok(None) | Err(Stopped::Memory) => return Ok(None),
+        Err(Stopped::Caller) => return Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
+    };
+    drop((given, seeds, held));
+    if module.len() >= base.len() / 4 {
+        return Ok(None);
+    }
+    let Some(tax) = classify(&module)? else {
+        return Ok(None);
+    };
+    s.grow(tax.estimated_bytes())?;
+    let Some(closed) = closure(&tax, false, s)? else {
+        return Ok(None);
+    };
+    let common = Common {
+        tax: &tax,
+        rows: &closed,
+        names: &[],
+        types: &[],
+        s,
+        stopped: RefCell::new(None),
+    };
+    let Some((refined, _)) = variant(triggers, false, 0, Some(&common), None, s)? else {
+        return Ok(None);
+    };
+    let Some(mut refined) = split::counts(rows, refined, &tax, &closed, s)? else {
+        return Ok(None);
+    };
+    if let Some(read) = guarded::clauses(triggers, guarded::Deep::Nested, s)? {
+        for k in &read.horn {
+            scan.step()?;
+            s.grow(dl_reduce::axiom_retained_heap_bytes(k))?;
+            s.push(&mut refined, k.clone())?;
+        }
+        if let Some(lemmas) = guarded::lemmas(&read, &module, triggers, &common, refined.len(), s)?
+        {
+            lemmas.transfer_into(&mut refined, s)?;
+        }
+    }
+    Ok(Some(refined))
+}
+
 /// Additional lower lemmas are optional. For a large counted bound
 /// start checking the upper certificate after one refinement. A union
 /// moved out of an existential can still expose new common fillers on
@@ -6004,6 +6087,62 @@ fn classify_inner(
         && limits.dl_work.is_none()
         && limits.dl_attempt_work.is_none()
         && limits.dl_attempt_width.is_none();
+    let counted_pair = !assigned_only && guardable && split::has_counted_pair(&triggers);
+    // Avoid saturating a large assertion graph twice for a single
+    // refinement. Every lower lemma is optional. A failed prepass
+    // releases its scratch and leaves the normal schedule intact.
+    let mut seeded_lower = false;
+    if rows.len() >= 100_000
+        && individuals.len() >= 10_000
+        && object_assertions == 0
+        && counted_pair
+        && triggers.len() <= 64
+        && !refined_unions
+        && core.is_none()
+        && allow_tableau
+        && limits.deadline.is_none()
+        && limits.cancelled.is_none()
+        && limits.charge.is_none()
+        && limits
+            .horn_memory
+            .is_none_or(|m| m >= super::HORN_MEMORY_CEILING)
+        && limits
+            .max_memory
+            .is_none_or(|m| m >= super::HORN_MEMORY_CEILING)
+    {
+        let mark = meter.mark();
+        let prepass = seed_lower(&base, &triggers, rows, &s, |module| {
+            Ok(match run_on(module, &lower, &[], true, &mut effort.runs)? {
+                Some((_, true, tax, _, _)) => Some(tax),
+                _ => None,
+            })
+        });
+        match prepass {
+            Ok(Some(more)) => {
+                let old = vec_bytes(&lower).saturating_add(heap(&lower));
+                for k in more {
+                    scan.step()?;
+                    s.push(&mut lower, k)?;
+                }
+                sort(&mut lower, limits)?;
+                let mut kept = vec_bytes(&lower);
+                let mut end = 0;
+                for i in 0..lower.len() {
+                    scan.step()?;
+                    if end == 0 || lower[end - 1] != lower[i] {
+                        kept = kept.saturating_add(dl_reduce::axiom_retained_heap_bytes(&lower[i]));
+                        lower.swap(i, end);
+                        end += 1;
+                    }
+                }
+                lower.truncate(end);
+                meter.settle(mark, old, kept);
+                seeded_lower = true;
+            }
+            Ok(None) | Err(Error::Memory { .. }) => meter.settle(mark, 0, 0),
+            Err(e) => return Err(e),
+        }
+    }
     // A Horn exclusion can weaken a lower bound, never an upper bound.
     // Reclassify the accepted subset exactly and require a full tableau
     // verdict on the original rows before publishing its consequences.
@@ -6379,7 +6518,6 @@ fn classify_inner(
     // same property, since plain bounds (`≤n` → `≤1`) collapse those classes and split
     // bounds below handle them directly, or when negative universals dominate.
     let mut uppers: Vec<Upper> = Vec::new();
-    let counted_pair = !assigned_only && guardable && split::has_counted_pair(&triggers);
     // A single choice of filler under a universal can make thousands
     // of otherwise independent classes empty. Try assigning choices by
     // profile first when these restrictions dominate a large terminology.
@@ -6504,7 +6642,9 @@ fn classify_inner(
     };
     // the axioms that are not Horn, read as clauses once for the lower bounds
     let mut read: Option<(guarded::Clauses, Held<'_>)> = None;
-    let refinements = if (medium_plain && guardable && !individuals.is_empty())
+    let refinements = if seeded_lower {
+        0
+    } else if (medium_plain && guardable && !individuals.is_empty())
         || prefer_profiles
         || (allow_tableau
             && large_ontology
