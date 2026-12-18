@@ -345,6 +345,11 @@ async fn retention_refuses_overflow_and_prunes_only_unpinned_history() {
     assert_eq!(put(r#"{"keepCommits":10}"#).await.status, StatusCode::OK);
     for invalid in [
         "[]",
+        r#"{"keepAge":9223372036854776}"#,
+        r#"{"keepAge":18446744073709551}"#,
+        r#"{"keepAge":"9223372036854775808ms"}"#,
+        r#"{"catalog":{"keepAge":"9223372036854776s"}}"#,
+        r#"{"schedules":[{"prefix":"daily-","every":9223372036854776,"keepLast":1}]}"#,
         r#"{"keepAge":18446744073709551615}"#,
         r#"{"catalog":{"keepAge":18446744073709551615}}"#,
         r#"{"maxBytes":"18446744073709551615TiB"}"#,

@@ -78,9 +78,10 @@ impl Store {
                 .collect();
             mine.sort_by(|a, b| (a.created_ms, &a.name).cmp(&(b.created_ms, &b.name)));
             let head = self.head_commit().seq;
+            let interval = s.every_ms.min(i64::MAX as u64) as i64;
             let due = mine
                 .last()
-                .is_none_or(|p| now - p.created_ms >= s.every_ms as i64 && p.seq != head);
+                .is_none_or(|p| now.saturating_sub(p.created_ms) >= interval && p.seq != head);
             if !due {
                 continue;
             }

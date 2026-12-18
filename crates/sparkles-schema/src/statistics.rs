@@ -524,14 +524,14 @@ fn literal_sample(
     let (a, b) = objects_between(p, lo, hi);
     let base = snap.perm(Perm::Pos);
     let (first, last) = base.key_block_range(&a, &b);
-    // the window starts: for each rank, the block that holds it, and in that block an
-    // object id interpolated between the block's first and last object in the range
-    let mut starts: Vec<Key> = Vec::new();
+    // A delta row can reuse a vocabulary id below the predicate's first base
+    // object. Start at the full lower bound and interpolate only later windows.
+    let mut starts = vec![a];
     if first < last {
         let r0 = base.blocks[first].row_start;
         let r1 = base.blocks[last - 1].row_start + base.blocks[last - 1].rows as u64;
         let windows = WINDOWS.min(max_rows);
-        for w in 0..windows {
+        for w in 1..windows {
             let rank = r0 + (u128::from(r1 - r0) * u128::from(w) / u128::from(windows)) as u64;
             let i = first + base.blocks[first..last].partition_point(|m| m.row_start <= rank) - 1;
             let m = &base.blocks[i];
@@ -545,8 +545,6 @@ fn literal_sample(
                 starts.push(k);
             }
         }
-    } else {
-        starts.push(a);
     }
     let per_window = (max_rows / starts.len() as u64).max(1);
     let mut ids: Vec<(u64, u64)> = Vec::new(); // (vocabulary index, rows)

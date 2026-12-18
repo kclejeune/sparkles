@@ -487,6 +487,38 @@ fn sampled_objects_leave_out_the_graphs_not_selected() {
 }
 
 #[test]
+fn sampling_includes_a_delta_literal_before_the_first_base_object() {
+    let store = Store::in_memory(StoreOptions::default());
+    // Only the excluded graph has a base row for p. The delta reuses the
+    // earlier vocabulary entry from q in the selected default graph.
+    load(
+        &store,
+        format!(
+            r#"<{EX}s> <{EX}p> "zzz"@fr <{EX}other> .
+<{EX}s> <{EX}q> "aaa"@en .
+"#
+        ),
+        RdfFormat::NQuads,
+    );
+    store.compact().unwrap();
+    sparkles_core::sparql::update::update(
+        &store,
+        r#"PREFIX ex: <http://ex.org/> INSERT DATA { ex:x ex:p "aaa"@en . }"#,
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    let report = predicate_objects(&snap, &ex("p"), &SchemaOptions::default(), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.sampled, Some(1));
+    let literals = &report.objects.literals;
+    assert_eq!(literals.len(), 1);
+    assert_eq!(literals[0].triples, 1);
+    assert_eq!(literals[0].languages.as_ref().unwrap()[0].lang, "en");
+}
+
+#[test]
 fn tiny_samples_respect_the_row_cap_and_the_graph_selection() {
     let store = Store::in_memory(StoreOptions::default());
     let mut data = String::new();

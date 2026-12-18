@@ -182,6 +182,7 @@ pub fn parse_size(v: &J) -> Option<u64> {
 }
 
 /// `"7d"`, `"12h"`, `"30m"`, `"90s"`, `"2w"`, or a number of seconds.
+/// History cutoffs and schedule intervals use signed milliseconds.
 pub fn parse_age(v: &J) -> Option<u64> {
     match v {
         J::Number(n) => n.as_u64().and_then(|s| s.checked_mul(1000)),
@@ -190,6 +191,7 @@ pub fn parse_age(v: &J) -> Option<u64> {
         }
         _ => None,
     }
+    .filter(|&ms| ms <= i64::MAX as u64)
 }
 
 pub(super) async fn list_snapshots(
