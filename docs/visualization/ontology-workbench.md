@@ -60,4 +60,9 @@ SHACL forms open from Explore **Edit** or `/datasets/{name}/edit?iri=…` (Rust 
 
 `sh:node` renders atomic nested blank-node forms; SHACL 1.2 lists edit `rdf:List` entries with length/uniqueness checks; path-free `sh:or`/`sh:xone` expose a **Kind of** selector. Caps at 64 nested identities, 512 field views, and 16 levels before flat read-only fallback.
 
+Form readers share one [request budget](../server/README.md#read-view-preparation-limits)
+across historical selection, permission masks, scans and dictionary decoding.
+Nested traversal also spends this allowance. Shape parsing and prefix metadata
+remain separate.
+
 ![Nested SKOS label form previewing changes before save](../images/forms-nested.png)

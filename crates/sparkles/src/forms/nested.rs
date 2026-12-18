@@ -130,8 +130,8 @@ impl Forms {
     /// Read declared blank-node children without editing or allocating stored nodes.
     ///
     /// All expansions share one preparation allowance and cancellation/deadline.
-    /// Refusal discards the whole result. Physical dictionary/segment decoding and
-    /// source metadata preparation remain the separate controlled-reader boundary.
+    /// Refusal discards the whole result. Physical reads and masks use the same
+    /// request budget. Shape parsing and source metadata remain separate.
     pub fn nested_model(&self, req: &FormRequest, opts: &QueryOptions) -> Result<NestedFormModel> {
         let preparation = Preparation::of(opts);
         let built = self.prepare_model(req, opts, Some(preparation))?;
@@ -151,6 +151,7 @@ impl Forms {
             });
         }
         let templates = built.templates(writable, &branch, &nested_nodes)?;
+        built.limits.check()?;
         Ok(NestedFormModel {
             root,
             nested_nodes,

@@ -244,26 +244,33 @@ fn graph_name(g: Option<&str>) -> GraphName {
     })
 }
 
-/// The quad of ids at `snap`, or `None` when a term is unknown.
-fn quad_of(snap: &Snapshot, q: [Id; 4]) -> Option<Quad> {
-    let subject = match snap.term(q[0])? {
-        Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-        Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-        _ => return None,
+/// An unknown term is distinct from a refused read, including when checking
+/// incoming references on the original, unmasked state.
+fn quad_of(read: &Reader<'_>, q: [Id; 4]) -> Result<Option<Quad>> {
+    let subject = match read.term(q[0])? {
+        Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
+        Some(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
+        _ => return Ok(None),
     };
-    let Term::NamedNode(predicate) = snap.term(q[1])? else {
-        return None;
+    let Some(predicate) = read.iri(q[1])? else {
+        return Ok(None);
     };
     let graph = if q[3] == Id::DEFAULT_GRAPH {
         GraphName::DefaultGraph
+    } else if q[3].tag() == crate::id::Tag::BNode {
+        let Some(Term::BlankNode(b)) = read.term(q[3])? else {
+            return Ok(None);
+        };
+        GraphName::BlankNode(b)
     } else {
-        match snap.term(q[3])? {
-            Term::NamedNode(n) => GraphName::NamedNode(n),
-            Term::BlankNode(b) => GraphName::BlankNode(b),
-            _ => return None,
-        }
+        let Some(name) = read.iri(q[3])? else {
+            return Ok(None);
+        };
+        GraphName::NamedNode(NamedNode::new_unchecked(name))
     };
-    Some(Quad::new(subject, predicate, snap.term(q[2])?, graph))
+    Ok(read
+        .term(q[2])?
+        .map(|object| Quad::new(subject, NamedNode::new_unchecked(predicate), object, graph)))
 }
 
 /// The quads that removing the stored blank nodes `roots` deletes with them: for each
@@ -288,7 +295,6 @@ fn subtree_at(
         scope: None,
         snap: raw.clone(),
         access: None,
-        bound: None,
         masked: false,
         limits: view.limits.clone(),
     };
@@ -302,15 +308,15 @@ fn subtree_at(
         if done.contains(&node.to_string()) {
             continue;
         }
-        let Some(id) = raw.lookup_term(&node) else {
+        let Some(id) = everything.lookup_term(&node)? else {
             continue;
         };
         // another quad still refers to the node: only the removed edges go, and the
         // node is looked at again if a later deletion removes that reference
         let mut referenced = false;
         let refs = everything.scan(Perm::Osp, &[id.0], MAX_SUBTREE_QUADS + 1)?;
-        for q in &refs {
-            match quad_of(raw, *q) {
+        for q in &refs.values {
+            match quad_of(&everything, *q)? {
                 Some(quad) if gone.contains(&quad.to_string()) => {}
                 _ => {
                     referenced = true;
@@ -321,18 +327,18 @@ fn subtree_at(
         if referenced {
             continue;
         }
-        if refs.len() > MAX_SUBTREE_QUADS {
+        if refs.values.len() > MAX_SUBTREE_QUADS {
             return Err(too_many());
         }
         done.insert(node.to_string());
-        let Some(vid) = view.snap.lookup_term(&node) else {
+        let Some(vid) = view.lookup_term(&node)? else {
             continue;
         };
         let own = view.scan(Perm::Spo, &[vid.0], MAX_SUBTREE_QUADS + 1)?;
-        if own.len() > MAX_SUBTREE_QUADS {
+        if own.values.len() > MAX_SUBTREE_QUADS {
             return Err(too_many());
         }
-        for q in own {
+        for &q in &own.values {
             let Some(graph) = view.graph(q[3])? else {
                 continue;
             };
@@ -343,7 +349,7 @@ fn subtree_at(
                     graph.map_or("the default graph".into(), |g| format!("<{g}>"))
                 )));
             }
-            let Some(quad) = quad_of(&view.snap, q) else {
+            let Some(quad) = quad_of(view, q)? else {
                 continue;
             };
             if gone.insert(quad.to_string()) {
@@ -1160,12 +1166,15 @@ impl Guard {
     pub(super) fn differ(
         &self,
         snap: &Arc<Snapshot>,
-        access: Option<&GraphAccess>,
+        access: Option<&Arc<GraphAccess>>,
         limits: &Limits,
     ) -> Result<(Vec<FieldConflict>, bool)> {
-        let mut read = Reader::new(snap, access)?;
-        read.select(self.scope.as_deref());
-        read.limits = limits.clone();
+        let current = limits.for_state()?;
+        let bound = access
+            .map(|policy| current.bind(policy, snap))
+            .transpose()?;
+        let mut read = Reader::new(snap, bound.as_deref(), &current)?;
+        read.select(self.scope.as_deref())?;
         // a new instance's IRI must still describe nothing when the write starts
         if self.new_instance && describes(&read, &self.focus)? {
             return Err(used_iri(&self.focus));
