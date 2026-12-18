@@ -21,6 +21,6 @@ Checks discover shape-dependent targets beyond two hops and refuse incomplete ad
 
 Roadmap items 612 to 615 track node-level alternatives, complex nested
 paths, blank-named graph contexts with model-source admission and the remaining
-target-node expression producers. [Item 395](../../ROADMAP-DETAILS.md#tier-1-now) supplies the controlled physical
-readers required for stricter reader-budget coverage. Ordinary SHACL validation has its
+target-node expression producers. [C29](../C29-bounded-view-preparation/README.md) supplies the controlled physical
+readers shared across guarded reads and form preparation. Ordinary SHACL validation has its
 own supported language and resource contract.

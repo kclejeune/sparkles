@@ -159,10 +159,11 @@ cover classifier-backed frames. Items 1731 and 1733 cover locality extraction
 and semantic SSSOM certification.
 
 Catalog work includes credentialed ingestion, vocabulary usage and deprecation,
-and branch lock-bump proposals. Source storage builds on F05's repository backends, reservations use 81,
-monitoring uses C26 and X18 follows 455. Protected merges still need
-non-semantic usage checks, check records, comments, an embedded CI runner and
-status checks. Items 1655–1659 cover vocabulary governance extensions.
+and branch lock-bump proposals. Source storage builds on F05's repository
+backends, reservations use 81, monitoring uses C26 and X18 follows 455.
+Protected merges still need non-semantic usage checks, check records, comments,
+an embedded CI runner and status checks. Items 1655–1659 cover vocabulary
+governance extensions.
 
 Native classification uses input-selected attempts, retained classifications
 and affected-module maintenance. Item 603 tracks the remaining engine,
@@ -173,13 +174,13 @@ cells. The [native DL milestone](#native-dl-acceptance) records its exit.
 ### Wave D. Core database and standards completeness
 
 1. Extend the authorized, commit-pinned contract across 81 and 341 on top of
-   C29's bounded read-view preparation.
-   Carry snapshot or branch identity, current grants, review and matching policies,
-   valid and first-available times, retained evidence and partial or fallback
-   status through queries, text and vector candidates, history, views, jobs and
-   tools. Check changed grants and policies, and enforce the expected commit or
-   branch head at the write boundary. Apply the contract in 50, 52, 409, 901–903,
-   18 and the [witness work under item 17](#parts-of-item-17).
+   C29's bounded read-view preparation. Carry snapshot or branch identity,
+   current grants, review and matching policies, valid and first-available
+   times, retained evidence and partial or fallback status through queries,
+   text and vector candidates, history, views, jobs and tools. Check changed
+   grants and policies, and enforce the expected commit or branch head at the
+   write boundary. Apply the contract in 50, 52, 409, 901–903, 18 and the
+   [witness work under item 17](#parts-of-item-17).
 2. Qualify writes and publication through X06, 600, 1490 and 996. Measure with
    and without active views and include bounded compaction and reload under 14
    and 455. The view-free baseline precedes 421. Check writer, outbox, history
@@ -200,9 +201,10 @@ cells. The [native DL milestone](#native-dl-acceptance) records its exit.
    from engine limits before changing defaults. Item 14 and 455 can design
    workloads independently. Integrate cursor and budget changes in dependency
    order.
-5. Establish index-policy restore, Object Lock version-visibility, replay and
-   readiness baselines under 1335–1336 and 402. Qualify installed artifacts
-   under 58–60 and 800, respecting item 65's encryption boundaries.
+5. Establish backup, index-policy restore, Object Lock version-visibility,
+   replay and readiness baselines across F05/X06, 1335–1336, 402 and 1755.
+   Qualify installed artifacts under 58–60 and 800, respecting item 65's
+   encryption boundaries.
 
 ### Wave E. Competitive benchmarks and scale optimization
 

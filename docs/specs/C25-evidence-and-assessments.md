@@ -445,7 +445,7 @@ implementation status. This spec's status and Outcome describe its delivery.
 The delivered scope includes settings, cross-dataset holds, historical
 configuration and selectors, resolution rebuilds, support-aware accepted
 projections, claim proposition indexing, CLI policies and dependent reports.
-Items 81, 395 and 340 track wider adoption. Items 1315 and 1316 track release and
+Items 81 and 340 track wider adoption. Items 1315 and 1316 track release and
 scheduled reconciliation, 781 refusal coverage, and 809 stale report marking.
 
 Phase 1 delivers the version 1 RDF resource profile under

@@ -2570,10 +2570,12 @@ directory. Restore quarantines backup policies, repository registrations with th
 storage sidecars, notifications, watches, connections, `models.json` and dataset
 `vector.json` embedding settings under `restore-paused/` so startup starts no external
 work; stop the server and move selected files back to their active relative paths to
-resume them. Server runs capture `auth/tokens.json` and sealed files under `secrets/`,
-while `auth.toml`, `secrets.key`, `--backup-config` TOML files, `--settings` files and
-repository encryption keys stay outside the data directory and must be retained
-separately by the operator. Passing `--include-history` (`--history`) on a persistent
+resume them. Server runs capture `auth/tokens.json` and sealed files under `secrets/`, while
+excluding `secrets.key` (generated inside `<data>` by default unless `--secrets-key`
+supplies an external key or disables sealing). Operators must keep an independent copy
+of `secrets.key` (or supply `--secrets-key`) alongside operator-managed files outside
+`<data>` (`auth.toml`, `--backup-config` TOML files, `--settings` files and repository
+encryption keys) to recover a server. Passing `--include-history` (`--history`) on a persistent
 `main` dataset includes retained generations, named snapshot pins and `history.json`,
 verifying each generation on restore and resuming retention expiry at the first normal
 open.

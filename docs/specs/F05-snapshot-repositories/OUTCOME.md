@@ -163,8 +163,9 @@ and running scripts already use them, and because Fuseki has no other route unde
 
 ### Roadmap follow-ups (2026-10-12)
 
-Item 61 in the [roadmap](../../ROADMAP.md) covers repository controls, whole-server and
-multi-dataset backups, and retained dataset history.
+Item 61 delivered repository controls, whole-server and multi-dataset backups, and
+optional retained dataset history; item 1755 tracks the remaining FastCDC default-on
+and reserved repository-zstd decisions.
 
 `Repository::copy_to` copies backups selected by name, dataset and completion time.
 The copy verifies source blobs by their content IDs and checks each complete file digest
@@ -242,12 +243,14 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
   directory, `backup/repositories.json`, `backup/repositories.json.<repo>.storage.json`
   sidecars, `backup/policies.json`, `settings.json` and sealed files under `secrets/`.
   It re-reads server settings to reject a changing set and excludes sessions, device
-  grants, plaintext secrets, `secrets.key` and temporary files. Sparkles stores user
-  definitions and access policy in the operator-managed `auth.toml` file passed to
-  `sparkles serve --auth FILE` rather than in `<data>/auth/users.json`. Operators keep
-  `auth.toml`, `secrets.key`, `--backup-config` TOML files, `--settings` files and
-  repository encryption keys outside the data directory and supply them separately on
-  restore.
+  grants, plaintext secrets, `secrets.key` and temporary files. By default, Sparkles
+  generates `<data>/secrets.key` inside `<data>` and excludes it from backups, so
+  operators must keep an independent copy of `secrets.key` (or supply `--secrets-key`)
+  to recover sealed secrets. Sparkles stores user definitions and access policy in the
+  operator-managed `auth.toml` file passed to `sparkles serve --auth-config FILE` rather
+  than in `<data>/auth/users.json`. Operators keep `auth.toml`, `--backup-config` TOML
+  files, `--settings` files and repository encryption keys outside `<data>` and supply
+  them separately on restore.
 * **Offline catalog restore and `restore-paused/` quarantine.**
   `sparkles backup restore-server RUN --repo REPO --data DIR` (alias `restore-run`)
   restores a server or multi-dataset run offline into an absent or empty directory. It
