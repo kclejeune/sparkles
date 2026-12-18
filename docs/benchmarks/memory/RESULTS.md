@@ -53,12 +53,17 @@ on one pinned thread qualified the 2 MiB spilled external sort workload. Across
 12.4% in CPU time (`0.9054` and `0.876`), `order-by-many-keys` dropped 26.3% in
 instructions and 28.5% in CPU time (`0.7372` and `0.715`), and
 `order-by-expr-spill` stayed within the instruction noise floor (`0.9982`
-instructions and `1.016` CPU time). On the paired unbounded screen over the
-same full range, `order-by-full` rose 2.22% in auto and 2.21% in streaming
-instructions with `1.060` CPU time and streaming `distinct-join` rose 0.23% in
-instructions with `1.014` CPU time, so isolated unbounded confirmation for X19
-criterion 4 remains open under item 1193. Full host settings, binary hashes and
-tables live in the
+instructions and `1.016` CPU time). A three-pair isolating bisect on quiet
+`atlas` (four A,B,B,A rounds, 20 counted requests per query and process) then
+attributed all unbounded increases across `55cfccef0..b6365e2e8` to Batch 20B
+(`55cfccef0..b802e9941`, tracked under item 1754), while isolated item 1193
+(`b802e9941..3d6b3da29`) and post-Batch 20A (`3d6b3da29..b6365e2e8`) each
+returned 0 of 8 flagged (`verdict: clean`), with `order-by-full` at `0.9997`
+auto and `0.9996` streaming (`1.0000` in both modes post-20A) and
+`distinct-join` at `1.0000` auto and `0.9991` streaming (`1.0000` and `1.0001`
+post-20A). Together with the matched two-revision quiet `forge` query gate,
+these measurements complete item 1193 and X19 criterion 4 for the external
+sort. Full host settings, binary hashes and tables live in the
 [quiet atlas external sort summary](../synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings).
 
 ### Server memory and index size
@@ -330,6 +335,7 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 | Bounded spill probe (4 MiB and 16 MiB) | `forge` (8 threads) | Release-on-finish `8ca35daa` | Inline probe output |
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
 | External sort instruction counts and CPU timings (unbounded and 2 MiB spill) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [atlas-1193-unbounded-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
+| External sort and item 1754 three-pair isolating bisect (unbounded) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` -> `b802e9941` -> `3d6b3da29` -> `b6365e2e8`, 4 A,B,B,A rounds | [atlas-bisect-1-batch20b-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md), [atlas-bisect-2-batch20a-1193-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md), [atlas-bisect-3-post-20a-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md) |
 
 <!-- Immutable run records link to these historical fragments. -->
 

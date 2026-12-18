@@ -313,7 +313,7 @@ On `forge`, a 13th Gen Intel Core i5-13500 running kernel `7.3.3`, commit
 triples on 1 and 12 Rayon threads across two A,B,B,A rounds with 3 warm-up and
 10 timed requests per query and server. All 248 eager and streaming answer
 checks matched. This single-binary matrix compares execution modes on
-`b6365e2e8` and does not replace a matched two-revision sub-0.3 ms gate.
+`b6365e2e8`, alongside the matched two-revision gate below.
 
 | Cell | Queries | Streaming / eager geometric mean | Raw record |
 |---|---:|---:|---|
@@ -332,6 +332,36 @@ and check fingerprints live in
 [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md)
 and
 [forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json).
+
+### Quiet forge matched two-revision query gate
+
+On `forge`, under the same host configuration and 0.00% CPU steal, a matched
+two-revision four-arm query gate compared `55cfccef0` (`base-eager` and
+`base-streaming`) against `b6365e2e8` (`tip-default` and `tip-streaming`)
+across all 31 synthetic queries at 1.05M triples on 1 and 12 Rayon threads.
+Each cell ran two rounds (`A,B,C,D,D,C,B,A` then `B,A,D,C,C,D,A,B`) with 3
+warm-up and 10 timed requests per query and server. All 124 answer checks
+passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
+
+| Cell | Queries | `tip-streaming` / `base-streaming` exec geomean | `tip-streaming` / `base-streaming` wall geomean | `>= 0.3 ms` exec regressions | Sub-0.02 ms metadata exec delta | Raw record |
+|---|---:|---:|---:|---:|---|---|
+| 1.05M triples, 1 thread | 31 | 0.974 | 1.006 | 0 | -1.9 to +0.1 µs | [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md) |
+| 1.05M triples, 12 threads | 31 | 0.993 | 0.999 | 0 | -2.2 to +0.5 µs | [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md) |
+
+On matched `base-streaming` vs `tip-streaming`, zero queries at or above 0.3 ms
+execution time regressed past the 5% gate threshold, and every sub-0.3 ms
+metadata query (`class-predicate-list`, `class-predicates`, `count-all`,
+`distinct-obj`, `path-plus`, `predicate-counts`, `predicate-subjects` and
+`types-grouped`) stayed within the 0.5 µs Intel noise floor across both thread
+counts. `knows-reach` dropped from 12.412 to 10.063 ms execution at 1 thread
+(0.811) and 12.633 to 10.290 ms at 12 threads (0.815), while `order-by-full`
+moved from 16.198 to 16.180 ms at 1 thread and 7.239 to 6.968 ms at 12 threads.
+The full four-arm wall and execution tables (`tip-default` / best base wall
+geometric means 1.038 at 1 thread and 1.080 at 12 threads; `tip-streaming` /
+best base 1.059 and 1.118), manifest and all 124 check fingerprints live in
+[forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md)
+and
+[forge-ab-55cfccef0-b6365e2e8-record.json](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json).
 
 ### Quiet atlas instruction counts and external sort timings
 
@@ -360,17 +390,38 @@ On the paired unbounded screen across `55cfccef0..b6365e2e8`, `knows-reach`
 drops 30.1% in instructions and 21.8% in auto CPU time or 21.4% in streaming
 CPU time. Unbounded `expr-order-key`, `group-avg`, `range-topk`,
 `two-hop-count`, auto `distinct-join` and auto `distinct-obj` stay within the
-instruction noise floor. Five query-mode pairs flag with higher counts or CPU
-time across the combined range: `order-by-full` rises 2.22% in auto and 2.21%
-in streaming instructions with 1.060 CPU time, `star-join` rises 1.27% in auto
-and 1.33% in streaming instructions with 1.008 and 1.021 CPU time,
-`optional-chain` rises 0.95% in auto and 0.94% in streaming instructions with
-1.068 and 1.064 CPU time, streaming `distinct-join` rises 0.23% in instructions
-with 1.014 CPU time, and streaming `distinct-obj` drops 0.66% in instructions
-with 0.995 CPU time. Because these unbounded runs cover the full Step 4 diff
-without elapsed-time confidence intervals or commit-level isolation, unbounded
-X19 criterion 4 confirmation stays open under item 1193 and the flagged small
-costs are tracked under item 1754. Raw tables live in
+instruction noise floor. Seven query-mode pairs across four queries flag higher
+across the combined range: `order-by-full` rises 2.22% in auto and 2.21% in
+streaming instructions with 1.060 CPU time, `star-join` rises 1.27% in auto and
+1.33% in streaming instructions with 1.008 and 1.021 CPU time, `optional-chain`
+rises 0.95% in auto and 0.94% in streaming instructions with 1.068 and 1.064
+CPU time, and streaming `distinct-join` rises 0.23% in instructions with 1.014
+CPU time. Streaming `distinct-obj` has ratio 0.9934 with a 95% interval of
+0.9801–1.0028 spanning 1.0, so it flags for its wide interval rather than a
+measured drop.
+
+A three-pair isolating bisect on quiet `atlas` (four A,B,B,A rounds, 5 warm-up
+and 20 counted requests per query and process over `distinct-join`,
+`optional-chain`, `order-by-full` and `star-join` in `auto` and `streaming`
+modes) separated the Step 4 range into Batch 20B, Batch 20A (item 1193) and
+post-Batch 20A.
+
+| Bisect pair | Scope | Flagged | `order-by-full` B/A (auto / streaming) | `distinct-join` B/A (auto / streaming) | Raw record |
+|---|---|---|---:|---:|---|
+| `55cfccef0` vs `b802e9941` | Batch 20B (`Vocab::decode_block_with`) | 7 of 8 (`flagged`) | 1.0223 / 1.0224 | 1.0021 / 1.0029 | [atlas-bisect-1-batch20b-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md) |
+| `b802e9941` vs `3d6b3da29` | Batch 20A (item 1193) | 0 of 8 (`clean`) | 0.9997 / 0.9996 | 1.0000 / 0.9991 | [atlas-bisect-2-batch20a-1193-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md) |
+| `3d6b3da29` vs `b6365e2e8` | Post-Batch 20A | 0 of 8 (`clean`) | 1.0000 / 1.0000 | 1.0000 / 1.0001 | [atlas-bisect-3-post-20a-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md) |
+
+The bisect isolates all four flagged unbounded queries to Batch 20B
+(`55cfccef0..b802e9941`, tracked under item 1754) and proves that item 1193
+(`b802e9941..3d6b3da29`) and post-Batch 20A (`3d6b3da29..b6365e2e8`) carry zero
+unbounded instruction overhead, closing item 1193 and X19 criterion 4 for the
+external sort. The first recovery attempt for item 1754 (`a7de39ac7`, reverted
+in `25ab01a58` and recorded in
+[Performance experiments not adopted](../../PERFORMANCE-EXPERIMENTS.md#storage-and-indexes))
+is archived in
+[atlas-verify-1754-a7de39ac7-summary.md](records/step4-baseline-b6365e2e8/atlas-verify-1754-a7de39ac7-summary.md),
+alongside the full-range tables in
 [atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
 and
 [atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
@@ -380,12 +431,13 @@ and
 On `atlas`, two A,B,B,A rounds ran 4 runs per revision (8 runs total) of 500
 single-triple churn commits comparing `55cfccef0` against `0048fc62e`, with
 zero write errors across all eight runs and one cold reopen check per revision
-in rounds 1 and 2 returning exactly `1,053,001` quads.
+after runs 1 and 2 of the first A,B,B,A round returning exactly `1,053,001`
+quads.
 
 | Revision | Runs | Throughput range (commits/s) | Median commits/s | p50 range (ms) | Median p50 (ms) | p99 range (ms) | Cold reopen quads |
 |---|---:|---|---:|---|---:|---|---:|
-| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (round 1) |
-| `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (round 2) |
+| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (run 1) |
+| `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (run 2) |
 
 Throughput and p50 latency ranges overlap across the two revisions, indicating
 no material serial write regression. Raw per-round lines and provenance live in
@@ -404,8 +456,10 @@ and [README.md](records/step4-baseline-b6365e2e8/README.md).
 | Separate Wally `optional-chain` profile (10.5M) | `wally` (Core i7-12800H, 26 GiB cap) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json), [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) |
 | Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
 | Pre-Wave D eager-against-streaming matrix | `forge` (Intel Core i5-13500, kernel `7.3.3`) | Sparkles `b6365e2e8`, 31 queries × 1.05M and 10.5M × 1 and 12 threads, 2 A,B,B,A rounds | [README.md](records/step4-baseline-b6365e2e8/README.md), [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md), [forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json) |
+| Pre-Wave D matched two-revision four-arm query gate | `forge` (Intel Core i5-13500, kernel `7.3.3`) | Sparkles `55cfccef0` vs `b6365e2e8`, 31 queries × 1.05M × 1 and 12 threads, 2 rounds, 124 checks | [README.md](records/step4-baseline-b6365e2e8/README.md), [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md), [forge-ab-55cfccef0-b6365e2e8-record.json](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json) |
 | Pre-Wave D unbounded and 2 MiB spilled external sort screen | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
-| Pre-Wave D write churn screen and cold reopen check | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt) |
+| Pre-Wave D three-pair isolating bisect and reverted `a7de39ac7` measurement | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` -> `b802e9941` -> `3d6b3da29` -> `b6365e2e8` (4 A,B,B,A rounds) and `55cfccef0` vs `a7de39ac7` (6 A,B,B,A rounds) | [atlas-bisect-1-batch20b-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md), [atlas-bisect-2-batch20a-1193-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md), [atlas-bisect-3-post-20a-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md), [atlas-verify-1754-a7de39ac7-summary.md](records/step4-baseline-b6365e2e8/atlas-verify-1754-a7de39ac7-summary.md) |
+| Pre-Wave D write churn screen and cold reopen check | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision after runs 1 and 2 | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt) |
 
 <!-- Immutable run records link to these historical fragments. -->
 
