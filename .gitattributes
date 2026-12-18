@@ -14,3 +14,7 @@
 # Content-addressed OWL reference oracle manifests and blobs have pinned SHA-256 digests.
 /crates/sparkles-owl/tests/fixtures/*/oracles.sha256 -text
 /crates/sparkles-owl/tests/fixtures/*/oracles/*.ofn -text
+
+# Verbatim benchmark evidence records preserve raw tool whitespace and line endings.
+/docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md -whitespace
+/docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log -text -whitespace

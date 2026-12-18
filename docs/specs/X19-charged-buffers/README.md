@@ -14,9 +14,12 @@ The [sort audit](../../benchmarks/memory/RESULTS.md#external-sort-memory)
 also covers run writing, merge heads and deep offsets. Item 1193 and
 [criterion 4](SPEC.md#acceptance-criteria) for the external sort are complete:
 quiet `atlas` runs qualify the 2 MiB spilled `ORDER BY` workload, including few
-distinct dictionary keys, and isolated unbounded runs for `b802e9941..3d6b3da29`
-and `3d6b3da29..b6365e2e8` measure zero flagged queries (`verdict: clean`), as
-recorded in the [outcome](SPEC.md#outcome).
+distinct dictionary keys, isolated unbounded instruction counts for
+`b802e9941..3d6b3da29` and `3d6b3da29..b6365e2e8` report zero flags within the
+instruction noise floor (`verdict: clean`), and the isolated `atlas`
+elapsed-time A/B for `b802e9941` vs `3d6b3da29` confirms `distinct-join`
+(`0.998`, 95% CI `0.9945–0.9999`) and `order-by-full` (`0.986`, 95% CI
+`0.9523–1.0070`), as recorded in the [outcome](SPEC.md#outcome).
 [Item 1237](../../ROADMAP-DETAILS.md#performance-follow-ups) holds the small
 costs that the move of DISTINCT left on two streamed queries.
 

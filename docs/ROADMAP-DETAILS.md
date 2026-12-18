@@ -1113,7 +1113,7 @@ spec sections.
 | 1267 | **Matrix flags at batches 49 and 50 outside the 10.5M, 12-thread cell.** The forge matrices of b47b582b and 0779d666 flag `order-by-full`, `export-500k` and other queries at 1.06 to 1.80 against 6dbf2a08 in three cells that have no same-day run. If the next forge matrix still flags them, run the same-day checks that the results describe. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#matrix-flags-at-batches-49-and-50) | S |
 | 1253 | **Small costs between bccc5f7b and 23626cdc.** This item holds one line per query. On wally at 1.05M triples with one thread, the instruction counts of 23626cdc against bccc5f7b rise 0.8% eager and 1.4% streamed for `expr-agg-arg`, 0.5% and 0.7% for `group-avg`, 0.5% for eager `optional-count` and 0.4% for eager `subquery-agg`, and each count flag books a timing run of the pair on one Intel host. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 10.5M with 12 threads takes 1.015 times as long, 39 µs more, with a 95% interval of 1.008 to 1.027 from resampling the medians of the server processes. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 1.05M with one thread takes 1.008 times as long, 2 µs more, with an interval of 1.002 to 1.015. On atlas, a9a237b7 against 6dbf2a08, streamed `group-avg` at 1.05M with one thread takes 1.006 times as long, 21 µs more, with an interval of 1.003 to 1.010. On atlas, a9a237b7 against 6dbf2a08, streamed `export-500k` at 1.05M with 12 threads takes 1.017 times as long, 6 µs more, with an interval of 1.004 to 1.033. The atlas pair differs only in the EXISTS key-set mask, which none of these queries runs, so their recovery is a timed pair built with aligned functions that attributes them to code layout or finds their cause. Bisect the counted queries merge by merge and time the culprits, and recover or attribute every line by 2026-12-04. | [X14](specs/X14-unified-executor/SPEC.md#acceptance-gates), [matrix](benchmarks/synthetic/RESULTS.md#eager-against-cursor-matrix) | S |
 | 1680 | **Small costs and observations across `5369883f..fbe62c12` and `5369883f..dcdf4726`.** Recover or attribute the confirmed one-thread `atlas` costs, eager sub-0.3 ms gate entries and unresolved observations in the [item 1680 ledger](#query-costs-and-observations-in-item-1680) by 2026-12-13. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12) | S |
-| 1754 | **Batch 20B `Vocab::decode_block_with` costs (`55cfccef0..b802e9941`) on quiet `atlas`.** The three-pair quiet `atlas` bisect isolated all four flagged unbounded queries to Batch 20B (`55cfccef0..b802e9941`, `Vocab::decode_block_with`), and the first recovery attempt (`a7de39ac7`, reverted in `25ab01a58`) is recorded in [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes). Recover or attribute the four lines in the [item 1754 ledger](#query-costs-in-item-1754) with a separate non-closure monomorphized single-pass decoder and quiet Intel elapsed-time A/B runs by 2026-12-31. | [Synthetic results](benchmarks/synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings), [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes) | S |
+| 1754 | **Step 4 small query costs (`55cfccef0..b802e9941` on `atlas` and `subquery-agg` on `forge`).** The three-pair quiet `atlas` bisect isolated all four flagged unbounded queries to Batch 20B (`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the leading candidate), and the first recovery attempt (`a7de39ac7`, reverted in `25ab01a58`) is recorded in [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes). Separately on quiet `forge`, `scripts/x08-gates/latency.sh` (`55cfccef0` vs `b6365e2e8`) passed all nine sub-0.3 ms queries with a small real cost on `subquery-agg` (+0.72%, +1.16 µs). Recover or attribute every host-separated line in the [item 1754 ledger](#query-costs-in-item-1754) by 2026-12-31. | [Synthetic results](benchmarks/synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings), [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes) | S |
 | 585 | **`predicate-counts` after the parallel reads of changed blocks.** A Namespace screen and its rerun gave this 11 µs query a ratio of 1.10 after the change, and `atlas` showed no difference at its 10 µs resolution. Time it on the benchmark host and fix any slowdown that it confirms. | [X06](specs/X06-benchmark-coverage.md#changed-store-reads-and-the-write-rows) | S |
 | 747 | **Track `regex-iri`, `exists-join` and `lang-filter` between `ae8a6cd5` and `5b0acdf9`.** The regex ratio weakens from 1.062 to 1.015, `exists-join` remains 1.024, and the initial `lang-filter` ratio of 1.0036 is not established by the later candidate's interval. Reproduce the relevant conditions on current main, establish attribution and recover confirmed costs without giving up faster joins or correct answers. | [X06](specs/X06-benchmark-coverage.md#query-layout-after-the-classification-batch) | S |
 | 750 | **Query costs after Individuals and metrics.** Recheck the unconfirmed execution and complete-request increases from `d248f277` to `87a139e2` with pinned, compiler-matched benchmark-host runs on one and twelve threads. Attribute and recover confirmed costs while preserving the features and correct answers, and record a disposition for every lead listed in X06, including short queries and code-generation effects. | [X06](specs/X06-benchmark-coverage.md#query-costs-after-individuals-and-metrics) | S |
@@ -1479,28 +1479,34 @@ on one Intel host without pooling across hosts, and recover or attribute every l
 
 #### Query costs in item 1754
 
-Flagged unbounded one-thread queries from the quiet `atlas` instruction-count
-screen comparing `55cfccef0` against `b6365e2e8` (six A,B,B,A rounds, server
-CPU 2, client CPU 3, `RAYON_NUM_THREADS=1`, user-space instructions only,
-[atlas-1193-unbounded-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)).
-The three-pair quiet `atlas` bisect (four A,B,B,A rounds, 20 counted requests
-per query and process) isolated all four lines to Batch 20B
-(`55cfccef0..b802e9941`, `Vocab::decode_block_with`,
+Measurements from `atlas` and `forge` are kept separate below and are never
+pooled across hosts.
+
+On `atlas`, the three-pair isolating bisect (four A,B,B,A rounds, 20 counted
+requests per query and process, server CPU 2, client CPU 3,
+`RAYON_NUM_THREADS=1`, user-space instructions only) isolated all four flagged
+unbounded lines from the full-range screen
+([atlas-1193-unbounded-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md))
+to Batch 20B (`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in
+`d9aa59fdc` as the leading candidate,
 [atlas-bisect-1-batch20b-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md)),
 while Batch 20A (`b802e9941..3d6b3da29`, item 1193,
 [atlas-bisect-2-batch20a-1193-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md))
 and post-Batch 20A (`3d6b3da29..b6365e2e8`,
 [atlas-bisect-3-post-20a-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md))
-each measured 0 of 8 flagged (`verdict: clean`). The first recovery attempt
-(`a7de39ac7`, reverted in `25ab01a58`,
+each returned zero flags within the instruction noise floor (`0 of 8 flagged`,
+`verdict: clean`). The first recovery attempt (`a7de39ac7`, reverted in
+`25ab01a58`,
 [atlas-verify-1754-a7de39ac7-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-verify-1754-a7de39ac7-summary.md))
 is recorded in
 [Performance experiments not adopted](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes).
-Named recovery: replace the Batch 20B backward-propagation path for isolated
-skips in `Vocab::decode_block_with` with a separate non-closure monomorphized
-single-pass loop without extra branching inside the hot checked plain decoder,
-confirming every line with matched quiet Intel elapsed-time A/B comparisons and
-confidence intervals by 2026-12-31 before Wave D executor integration.
+Named recovery for the `atlas` Batch 20B lines: isolate `d9aa59fdc` within
+`55cfccef0..b802e9941` and replace the backward-propagation path for isolated
+skips in `Vocab::decode_block_with` (or the confirmed Batch 20B culprit) with a
+separate non-closure monomorphized single-pass loop without extra branching
+inside the hot checked plain decoder, confirming every line with matched quiet
+Intel elapsed-time A/B comparisons and confidence intervals by 2026-12-31
+before Wave D executor integration.
 
 - `order-by-full` on `atlas` (`55cfccef0` vs `b802e9941`, 1t): auto
   instructions read `1.0223` (`+2.23%`, 95% interval `1.0222–1.0225`, CPU-time
@@ -1521,6 +1527,19 @@ confidence intervals by 2026-12-31 before Wave D executor integration.
   streaming instructions read `1.0029` (`+0.29%`, 95% interval `1.0027–1.0034`,
   CPU-time B/A `1.023`), matching the full-range `55cfccef0` vs `b6365e2e8`
   reading (`1.0023`, CPU-time B/A `1.014`).
+
+Separately on `forge`, `scripts/x08-gates/latency.sh` (`55cfccef0` vs
+`b6365e2e8`, streaming mode, shared store, 20 rounds × 300 timed requests,
+[forge-x08-sub03-gate.log](benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log))
+passed all nine sub-0.3 ms queries with one small real cost above the 0.5 µs
+Intel noise floor. Named recovery for the `forge` line: bisect `subquery-agg`
+across `55cfccef0..b6365e2e8` with instruction counts and quiet `forge`
+`x08-gates/latency.sh` confirmation (or attribute to code layout with aligned
+functions) by 2026-12-31.
+
+- `subquery-agg` on `forge` (`55cfccef0` vs `b6365e2e8`, streaming): base
+  `0.1606 ms`, ratio `1.0072` (`+0.72%`, 95% interval `1.0025–1.0139`,
+  `+1.16 µs`, same-build ratio `0.9998`, passes the 2% latency gate).
 
 ### Graph-interaction UI
 

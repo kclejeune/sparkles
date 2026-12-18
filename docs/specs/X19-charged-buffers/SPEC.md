@@ -300,17 +300,29 @@ modes) separated item 1193 from the rest of the Step 4 range. Pair 1
 (`55cfccef0` vs `b802e9941`, Batch 20B) flagged 7 of 8 query-mode pairs
 (`order-by-full` 1.0223 auto and 1.0224 streaming, `star-join` 1.0126 and
 1.0133, `optional-chain` 1.0093 and 1.0094, and streaming `distinct-join`
-1.0029), isolating all unbounded increases to Batch 20B
-(`Vocab::decode_block_with`), which remains tracked in
+1.0029), isolating all unbounded increases to Batch 20B (with
+`Vocab::decode_block_with` in `d9aa59fdc` as the leading candidate), which
+remains tracked in
 [item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754). Pair 2
 (`b802e9941` vs `3d6b3da29`, Batch 20A / item 1193) returned 0 of 8 flagged
-(`verdict: clean`), with `order-by-full` at 0.9997 auto (95% interval
-0.9995–0.9999) and 0.9996 streaming (0.9996–0.9997) and `distinct-join` at
-1.0000 auto (0.9999–1.0002) and 0.9991 streaming (0.9991–1.0000). Pair 3
-(`3d6b3da29` vs `b6365e2e8`, post-Batch 20A including merge-frame `Arc` key
-reuse and stepped decode credit) also returned 0 of 8 flagged
-(`verdict: clean`), with `order-by-full` at 1.0000 in both modes and
-`distinct-join` at 1.0000 auto and 1.0001 streaming. The matched two-revision
+(`verdict: clean`, zero flags within the instruction noise floor), with
+`order-by-full` at 0.9997 auto (95% interval 0.9995–0.9999) and 0.9996
+streaming (0.9996–0.9997) and `distinct-join` at 1.0000 auto (0.9999–1.0002)
+and 0.9991 streaming (0.9991–1.0000). Pair 3 (`3d6b3da29` vs `b6365e2e8`,
+post-Batch 20A including merge-frame `Arc` key reuse and stepped decode credit)
+also returned 0 of 8 flagged (`verdict: clean`, zero flags within the
+instruction noise floor), with `order-by-full` at 1.0000 in both modes and
+`distinct-join` at 1.0000 auto and 1.0001 streaming.
+
+An isolated interleaved elapsed-time A/B on quiet `atlas` directly comparing
+`b802e9941` against `3d6b3da29` (four A,B,B,A rounds, 20 timed requests per
+query and server process, 1 thread, 2.8% same-binary spread, 0.00% CPU steal,
+identical sorted TSV answers) confirmed criterion 4 in wall and server
+execution time: `distinct-join` moved from 1.279 to 1.276 ms `execMs` (0.998,
+-0.2%, 95% CI 0.9945–0.9999) and 2.904 to 2.901 ms wall (0.999),
+`order-by-full` moved from 15.928 to 15.710 ms `execMs` (0.986, -1.4%, 95% CI
+0.9523–1.0070) and 49.240 to 49.225 ms wall (1.000), and geometric means were
+0.992 (-0.8%) `execMs` and 0.999 (-0.1%) wall. The matched two-revision
 four-arm query gate on quiet `forge` (`55cfccef0` vs `b6365e2e8`) likewise
 showed zero `>= 0.3 ms` execution regressions on matched `base-streaming` vs
 `tip-streaming` (`order-by-full` 16.198 to 16.180 ms at 1 thread and 7.239 to
@@ -322,7 +334,9 @@ external sort are therefore complete. Raw tables and provenance live in
 [atlas-1193-spilled-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md),
 [atlas-bisect-1-batch20b-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md),
 [atlas-bisect-2-batch20a-1193-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md),
-[atlas-bisect-3-post-20a-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md)
+[atlas-bisect-3-post-20a-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md),
+[atlas-1193-elapsed-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md),
+[atlas-1193-elapsed-samples.tsv](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv)
 and
 [forge-ab-55cfccef0-b6365e2e8-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md).
 Item 1187 covers the in-memory sort and shared expression decoding.

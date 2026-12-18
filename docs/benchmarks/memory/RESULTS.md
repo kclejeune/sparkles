@@ -56,14 +56,21 @@ instructions and 28.5% in CPU time (`0.7372` and `0.715`), and
 instructions and `1.016` CPU time). A three-pair isolating bisect on quiet
 `atlas` (four A,B,B,A rounds, 20 counted requests per query and process) then
 attributed all unbounded increases across `55cfccef0..b6365e2e8` to Batch 20B
-(`55cfccef0..b802e9941`, tracked under item 1754), while isolated item 1193
+(`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the
+leading candidate, tracked under item 1754), while isolated item 1193
 (`b802e9941..3d6b3da29`) and post-Batch 20A (`3d6b3da29..b6365e2e8`) each
-returned 0 of 8 flagged (`verdict: clean`), with `order-by-full` at `0.9997`
-auto and `0.9996` streaming (`1.0000` in both modes post-20A) and
-`distinct-join` at `1.0000` auto and `0.9991` streaming (`1.0000` and `1.0001`
-post-20A). Together with the matched two-revision quiet `forge` query gate,
-these measurements complete item 1193 and X19 criterion 4 for the external
-sort. Full host settings, binary hashes and tables live in the
+returned zero flags within the instruction noise floor (`0 of 8 flagged`,
+`verdict: clean`), with `order-by-full` at `0.9997` auto and `0.9996` streaming
+(`1.0000` in both modes post-20A) and `distinct-join` at `1.0000` auto and
+`0.9991` streaming (`1.0000` and `1.0001` post-20A). An isolated interleaved
+elapsed-time A/B on quiet `atlas` (`b802e9941` vs `3d6b3da29`, four A,B,B,A
+rounds, 20 timed requests per query and server, 1 thread, valid with 2.8%
+spread and 0.00% steal) confirmed `distinct-join` at `1.279` to `1.276 ms`
+`execMs` (`0.998`, 95% CI `0.9945–0.9999`) and `order-by-full` at `15.928` to
+`15.710 ms` `execMs` (`0.986`, 95% CI `0.9523–1.0070`), with `0.992` `execMs`
+and `0.999` wall geometric means. Together with the matched two-revision quiet
+`forge` query gate, these measurements complete item 1193 and X19 criterion 4
+for the external sort. Full host settings, binary hashes and tables live in the
 [quiet atlas external sort summary](../synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings).
 
 ### Server memory and index size
@@ -336,6 +343,7 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
 | External sort instruction counts and CPU timings (unbounded and 2 MiB spill) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [atlas-1193-unbounded-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
 | External sort and item 1754 three-pair isolating bisect (unbounded) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` -> `b802e9941` -> `3d6b3da29` -> `b6365e2e8`, 4 A,B,B,A rounds | [atlas-bisect-1-batch20b-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md), [atlas-bisect-2-batch20a-1193-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md), [atlas-bisect-3-post-20a-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md) |
+| External sort isolated elapsed-time A/B (`distinct-join`, `order-by-full`) | `atlas` (Intel Core i5-13500, kernel `7.3.3`, 1 thread, user busy loops, 0.00% steal) | Sparkles `b802e9941` vs `3d6b3da29`, 4 A,B,B,A rounds, 20 timed requests | [atlas-1193-elapsed-summary.md](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md), [atlas-1193-elapsed-samples.tsv](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv), [atlas-1193-elapsed-binaries.sha256](../synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-binaries.sha256) |
 
 <!-- Immutable run records link to these historical fragments. -->
 

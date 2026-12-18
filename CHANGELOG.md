@@ -18,11 +18,13 @@ terms and work limits.
 #### Test the limits
 
 Step 4 engineering batches, CI fixes, quiet Intel baselines, the matched
-two-revision four-arm query gate on `forge` and the three-pair isolating bisect
+two-revision four-arm query gate and position-corrected sub-0.3 ms latency gate
+on `forge`, and the three-pair isolating bisect plus isolated elapsed-time A/B
 on `atlas` landed across `55cfccef0..25ab01a58`, closing Pre-Wave D
 `Test the limits` and item 1193 (X19 criterion 4 for the external sort). The
-narrowed Batch 20B (`Vocab::decode_block_with`) small costs remain tracked in
-item 1754.
+narrowed Batch 20B (`Vocab::decode_block_with` in `d9aa59fdc` as leading
+candidate) `atlas` small costs and the `forge` `subquery-agg` small cost remain
+tracked separately by host in item 1754.
 
 - Storage and write paths bound small edits and vocabulary merges (`b802e9941`),
   complete the external sort memory audit (`3d6b3da29`), share sealed compaction
@@ -76,9 +78,15 @@ item 1754.
     passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
     Matched `base-streaming` vs `tip-streaming` had zero `>= 0.3 ms` execution
     regressions (execution geometric means `0.974` at 1 thread and `0.993` at
-    12 threads; wall geometric means `1.006` and `0.999`), and every sub-0.3 ms
-    metadata query stayed within the 0.5 µs Intel noise floor (`-1.9` to
-    `+0.1 µs` at 1 thread and `-2.2` to `+0.5 µs` at 12 threads).
+    12 threads; wall geometric means `1.006` and `0.999`). A paired
+    position-corrected `scripts/x08-gates/latency.sh` run on quiet `forge`
+    (`55cfccef0` vs `b6365e2e8`, streaming shared store, 20 rounds × 300 timed
+    requests, opposite-order A/B plus same-build control) then passed all nine
+    sub-0.3 ms queries with matching answers (`the latency gate passes`): eight
+    queries were faster or within the 0.5 µs Intel noise floor, and
+    `subquery-agg` passed the 2% gate at `0.1606 ms` (`1.0072`, 95% CI
+    `1.0025–1.0139`, `+1.16 µs`), recorded on its own `forge` line in item
+    1754.
   - On quiet `atlas`, two A,B,B,A rounds (4 runs per revision, 8 runs total) of
     500 single-triple churn commits compared `55cfccef0` against `0048fc62e`
     with zero errors across all eight runs, one cold reopen check per revision
@@ -102,14 +110,23 @@ item 1754.
     (`0.9934`, 95% interval `0.9801–1.0028` spanning `1.0`) flags for its wide
     interval. A subsequent three-pair quiet `atlas` bisect (four A,B,B,A
     rounds, 20 counted requests) flagged 7 of 8 pairs on `55cfccef0` vs
-    `b802e9941` (Batch 20B), isolating all four lines in item 1754 to
-    `Vocab::decode_block_with`, and measured 0 of 8 flagged (`verdict: clean`)
-    on both `b802e9941` vs `3d6b3da29` (Batch 20A / item 1193, `order-by-full`
+    `b802e9941` (Batch 20B, with `Vocab::decode_block_with` in `d9aa59fdc` as
+    the leading candidate for item 1754), and measured zero flags within the
+    instruction noise floor (`0 of 8 flagged`, `verdict: clean`) on both
+    `b802e9941` vs `3d6b3da29` (Batch 20A / item 1193, `order-by-full`
     `0.9997` / `0.9996`, `distinct-join` `1.0000` / `0.9991`) and `3d6b3da29`
     vs `b6365e2e8` (`order-by-full` `1.0000` / `1.0000`, `distinct-join`
-    `1.0000` / `1.0001`), closing item 1193 and X19 criterion 4. The first
-    item 1754 recovery experiment (`a7de39ac7`, reverted in `25ab01a58`) is
-    archived alongside the bisect records and recorded in
+    `1.0000` / `1.0001`). An isolated interleaved elapsed-time A/B on quiet
+    `atlas` (`b802e9941` vs `3d6b3da29`, four A,B,B,A rounds, 20 timed
+    requests, 1 thread, valid with 2.8% spread and 0.00% steal, identical
+    sorted TSV answers) confirmed `distinct-join` (`1.279` to `1.276 ms`
+    `execMs`, `0.998`, 95% CI `0.9945–0.9999`; `2.904` to `2.901 ms` wall,
+    `0.999`) and `order-by-full` (`15.928` to `15.710 ms` `execMs`, `0.986`,
+    95% CI `0.9523–1.0070`; `49.240` to `49.225 ms` wall, `1.000`), with
+    `0.992` `execMs` and `0.999` wall geometric means, closing item 1193 and
+    X19 criterion 4. The first item 1754 recovery experiment (`a7de39ac7`,
+    reverted in `25ab01a58`) is archived alongside the bisect records and
+    recorded in
     [Performance experiments not adopted](docs/PERFORMANCE-EXPERIMENTS.md#storage-and-indexes).
 
 #### Shared resource admission, storage and compaction
