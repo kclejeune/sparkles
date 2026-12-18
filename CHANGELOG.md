@@ -78,15 +78,21 @@ tracked separately by host in item 1754.
     passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
     Matched `base-streaming` vs `tip-streaming` had zero `>= 0.3 ms` execution
     regressions (execution geometric means `0.974` at 1 thread and `0.993` at
-    12 threads; wall geometric means `1.006` and `0.999`). A paired
-    position-corrected `scripts/x08-gates/latency.sh` run on quiet `forge`
-    (`55cfccef0` vs `b6365e2e8`, streaming shared store, 20 rounds × 300 timed
-    requests, opposite-order A/B plus same-build control) then passed all nine
-    sub-0.3 ms queries with matching answers (`the latency gate passes`): eight
-    queries were faster or within the 0.5 µs Intel noise floor, and
-    `subquery-agg` passed the 2% gate at `0.1606 ms` (`1.0072`, 95% CI
-    `1.0025–1.0139`, `+1.16 µs`), recorded on its own `forge` line in item
-    1754.
+    12 threads; wall geometric means `1.006` and `0.999`), with 18 flags across
+    124 metrics: 13 sub-0.3 ms execution flags (3 at 1 thread and 10 at 12
+    threads) and 5 wall-time flags (2 at 1 thread on `exists-join` and
+    `expr-agg-arg` with flat execution times, plus 3 at 12 threads on sub-0.3
+    ms queries `count-all`, `subquery-agg` and `class-predicates`). Two paired
+    position-corrected `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) runs
+    on quiet `forge` (`55cfccef0` vs `b6365e2e8`, streaming shared store, 20
+    rounds × 300 timed requests, opposite-order A/B plus same-build control)
+    then passed all ten sub-0.3 ms queries at 1 thread with matching answers
+    (`the latency gate passes` in both logs, including `not-exists` at
+    `0.2549 ms`, `0.9976`, 95% CI `0.9965–0.9986`, `-0.61 µs`): nine queries
+    were faster or within the 0.5 µs Intel noise floor, and `subquery-agg`
+    passed the 2% gate at `0.1606 ms` (`1.0072`, 95% CI `1.0025–1.0139`,
+    `+1.16 µs`). Both the 1-thread `subquery-agg` cost and the 10 pending
+    12-thread sub-0.3 ms cells are recorded on `forge` lines in item 1754.
   - On quiet `atlas`, two A,B,B,A rounds (4 runs per revision, 8 runs total) of
     500 single-triple churn commits compared `55cfccef0` against `0048fc62e`
     with zero errors across all eight runs, one cold reopen check per revision
@@ -118,11 +124,12 @@ tracked separately by host in item 1754.
     vs `b6365e2e8` (`order-by-full` `1.0000` / `1.0000`, `distinct-join`
     `1.0000` / `1.0001`). An isolated interleaved elapsed-time A/B on quiet
     `atlas` (`b802e9941` vs `3d6b3da29`, four A,B,B,A rounds, 20 timed
-    requests, 1 thread, valid with 2.8% spread and 0.00% steal, identical
-    sorted TSV answers) confirmed `distinct-join` (`1.279` to `1.276 ms`
-    `execMs`, `0.998`, 95% CI `0.9945–0.9999`; `2.904` to `2.901 ms` wall,
-    `0.999`) and `order-by-full` (`15.928` to `15.710 ms` `execMs`, `0.986`,
-    95% CI `0.9523–1.0070`; `49.240` to `49.225 ms` wall, `1.000`), with
+    requests, user busy loops, valid with 2.8% spread and 0.00% steal,
+    identical sorted TSV answers) confirmed `distinct-join` (`1.279` to
+    `1.276 ms` `execMs`, `0.998`, per-round B/A `1.000`, `0.998`, `0.995`,
+    `0.998`; `2.904` to `2.901 ms` wall, `0.999`) and `order-by-full`
+    (`15.928` to `15.710 ms` `execMs`, `0.986`, per-round B/A `0.954`,
+    `1.012`, `0.983`, `0.996`; `49.240` to `49.225 ms` wall, `1.000`), with
     `0.992` `execMs` and `0.999` wall geometric means, closing item 1193 and
     X19 criterion 4. The first item 1754 recovery experiment (`a7de39ac7`,
     reverted in `25ab01a58`) is archived alongside the bisect records and

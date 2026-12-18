@@ -1113,7 +1113,7 @@ spec sections.
 | 1267 | **Matrix flags at batches 49 and 50 outside the 10.5M, 12-thread cell.** The forge matrices of b47b582b and 0779d666 flag `order-by-full`, `export-500k` and other queries at 1.06 to 1.80 against 6dbf2a08 in three cells that have no same-day run. If the next forge matrix still flags them, run the same-day checks that the results describe. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#matrix-flags-at-batches-49-and-50) | S |
 | 1253 | **Small costs between bccc5f7b and 23626cdc.** This item holds one line per query. On wally at 1.05M triples with one thread, the instruction counts of 23626cdc against bccc5f7b rise 0.8% eager and 1.4% streamed for `expr-agg-arg`, 0.5% and 0.7% for `group-avg`, 0.5% for eager `optional-count` and 0.4% for eager `subquery-agg`, and each count flag books a timing run of the pair on one Intel host. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 10.5M with 12 threads takes 1.015 times as long, 39 µs more, with a 95% interval of 1.008 to 1.027 from resampling the medians of the server processes. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 1.05M with one thread takes 1.008 times as long, 2 µs more, with an interval of 1.002 to 1.015. On atlas, a9a237b7 against 6dbf2a08, streamed `group-avg` at 1.05M with one thread takes 1.006 times as long, 21 µs more, with an interval of 1.003 to 1.010. On atlas, a9a237b7 against 6dbf2a08, streamed `export-500k` at 1.05M with 12 threads takes 1.017 times as long, 6 µs more, with an interval of 1.004 to 1.033. The atlas pair differs only in the EXISTS key-set mask, which none of these queries runs, so their recovery is a timed pair built with aligned functions that attributes them to code layout or finds their cause. Bisect the counted queries merge by merge and time the culprits, and recover or attribute every line by 2026-12-04. | [X14](specs/X14-unified-executor/SPEC.md#acceptance-gates), [matrix](benchmarks/synthetic/RESULTS.md#eager-against-cursor-matrix) | S |
 | 1680 | **Small costs and observations across `5369883f..fbe62c12` and `5369883f..dcdf4726`.** Recover or attribute the confirmed one-thread `atlas` costs, eager sub-0.3 ms gate entries and unresolved observations in the [item 1680 ledger](#query-costs-and-observations-in-item-1680) by 2026-12-13. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12) | S |
-| 1754 | **Step 4 small query costs (`55cfccef0..b802e9941` on `atlas` and `subquery-agg` on `forge`).** The three-pair quiet `atlas` bisect isolated all four flagged unbounded queries to Batch 20B (`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the leading candidate), and the first recovery attempt (`a7de39ac7`, reverted in `25ab01a58`) is recorded in [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes). Separately on quiet `forge`, `scripts/x08-gates/latency.sh` (`55cfccef0` vs `b6365e2e8`) passed all nine sub-0.3 ms queries with a small real cost on `subquery-agg` (+0.72%, +1.16 µs). Recover or attribute every host-separated line in the [item 1754 ledger](#query-costs-in-item-1754) by 2026-12-31. | [Synthetic results](benchmarks/synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings), [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes) | S |
+| 1754 | **Step 4 small query costs (`55cfccef0..b802e9941` on `atlas`, plus `forge` `subquery-agg` and pending 12-thread sub-0.3 ms cells).** The three-pair quiet `atlas` bisect isolated all four flagged unbounded queries to Batch 20B (`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the leading candidate), and the first recovery attempt (`a7de39ac7`, reverted in `25ab01a58`) is recorded in [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes). Separately on quiet `forge`, `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`, `55cfccef0` vs `b6365e2e8`) passed all ten sub-0.3 ms queries with a small real cost on `subquery-agg` (+0.72%, +1.16 µs), while the ten 12-thread sub-0.3 ms execution cells from the four-arm matrix remain pending 12-thread confirmation. Recover or attribute every host-separated line in the [item 1754 ledger](#query-costs-in-item-1754) by 2026-12-31. | [Synthetic results](benchmarks/synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings), [Performance experiments](PERFORMANCE-EXPERIMENTS.md#storage-and-indexes) | S |
 | 585 | **`predicate-counts` after the parallel reads of changed blocks.** A Namespace screen and its rerun gave this 11 µs query a ratio of 1.10 after the change, and `atlas` showed no difference at its 10 µs resolution. Time it on the benchmark host and fix any slowdown that it confirms. | [X06](specs/X06-benchmark-coverage.md#changed-store-reads-and-the-write-rows) | S |
 | 747 | **Track `regex-iri`, `exists-join` and `lang-filter` between `ae8a6cd5` and `5b0acdf9`.** The regex ratio weakens from 1.062 to 1.015, `exists-join` remains 1.024, and the initial `lang-filter` ratio of 1.0036 is not established by the later candidate's interval. Reproduce the relevant conditions on current main, establish attribution and recover confirmed costs without giving up faster joins or correct answers. | [X06](specs/X06-benchmark-coverage.md#query-layout-after-the-classification-batch) | S |
 | 750 | **Query costs after Individuals and metrics.** Recheck the unconfirmed execution and complete-request increases from `d248f277` to `87a139e2` with pinned, compiler-matched benchmark-host runs on one and twelve threads. Attribute and recover confirmed costs while preserving the features and correct answers, and record a disposition for every lead listed in X06, including short queries and code-generation effects. | [X06](specs/X06-benchmark-coverage.md#query-costs-after-individuals-and-metrics) | S |
@@ -1528,18 +1528,40 @@ before Wave D executor integration.
   CPU-time B/A `1.023`), matching the full-range `55cfccef0` vs `b6365e2e8`
   reading (`1.0023`, CPU-time B/A `1.014`).
 
-Separately on `forge`, `scripts/x08-gates/latency.sh` (`55cfccef0` vs
-`b6365e2e8`, streaming mode, shared store, 20 rounds × 300 timed requests,
-[forge-x08-sub03-gate.log](benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log))
-passed all nine sub-0.3 ms queries with one small real cost above the 0.5 µs
-Intel noise floor. Named recovery for the `forge` line: bisect `subquery-agg`
+Separately on `forge`, `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`,
+`55cfccef0` vs `b6365e2e8`, streaming mode, shared store, 20 rounds × 300 timed
+requests,
+[forge-x08-sub03-gate.log](benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log)
+and
+[forge-x08-not-exists-gate.log](benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-not-exists-gate.log))
+passed all ten sub-0.3 ms queries with one small real cost above the 0.5 µs
+Intel noise floor (`subquery-agg`). The ten 12-thread sub-0.3 ms execution
+cells flagged in the matched four-arm matrix
+([forge-ab-55cfccef0-b6365e2e8-record.json](benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json))
+were not run under `RAYON_THREADS=1` `latency.sh` and stay pending 12-thread
+confirmation below. Named recovery for the `forge` lines: bisect `subquery-agg`
 across `55cfccef0..b6365e2e8` with instruction counts and quiet `forge`
 `x08-gates/latency.sh` confirmation (or attribute to code layout with aligned
-functions) by 2026-12-31.
+functions), and run a quiet `forge` 12-thread confirmation on the pending
+sub-0.3 ms cells by 2026-12-31.
 
-- `subquery-agg` on `forge` (`55cfccef0` vs `b6365e2e8`, streaming): base
-  `0.1606 ms`, ratio `1.0072` (`+0.72%`, 95% interval `1.0025–1.0139`,
-  `+1.16 µs`, same-build ratio `0.9998`, passes the 2% latency gate).
+- `subquery-agg` on `forge` (`55cfccef0` vs `b6365e2e8`, streaming,
+  `RAYON_THREADS=1`): base `0.1606 ms`, ratio `1.0072` (`+0.72%`, 95% interval
+  `1.0025–1.0139`, `+1.16 µs`, same-build ratio `0.9998`, passes the 2% latency
+  gate).
+- Pending 12-thread sub-0.3 ms `exec` confirmation on `forge` (`55cfccef0` vs
+  `b6365e2e8`, matched `base-streaming` vs `tip-streaming` in
+  `forge-ab-55cfccef0-b6365e2e8-record.json`, not covered by `RAYON_THREADS=1`
+  `latency.sh`): `subquery-agg` (`0.1503` to `0.1639 ms`, `1.090`, `+13.6 µs`;
+  wall `1.080`), `minus` (`0.2492` to `0.2543 ms`, `1.020`, `+5.1 µs`),
+  `optional-count` (`0.1527` to `0.1571 ms`, `1.029`, `+4.4 µs`), `not-exists`
+  (`0.2706` to `0.2738 ms`, `1.012`, `+3.2 µs`), `star-lookup` (`0.0902` to
+  `0.0933 ms`, `1.034`, `+3.1 µs`), `count-all` (`0.0076` to `0.0081 ms`,
+  `1.066`, `+0.5 µs`; wall `1.127`), `class-predicates` (`0.0079` to
+  `0.0081 ms`, `1.025`, `+0.2 µs`; wall `1.067`), `predicate-counts` (`0.0071`
+  to `0.0073 ms`, `1.028`, `+0.2 µs`), `class-predicate-list` (`0.0057` to
+  `0.0058 ms`, `1.018`, `+0.1 µs`) and `distinct-obj` (`0.0063` to `0.0064 ms`,
+  `1.016`, `+0.1 µs`).
 
 ### Graph-interaction UI
 

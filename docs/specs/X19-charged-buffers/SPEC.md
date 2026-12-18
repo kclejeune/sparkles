@@ -316,13 +316,14 @@ instruction noise floor), with `order-by-full` at 1.0000 in both modes and
 
 An isolated interleaved elapsed-time A/B on quiet `atlas` directly comparing
 `b802e9941` against `3d6b3da29` (four A,B,B,A rounds, 20 timed requests per
-query and server process, 1 thread, 2.8% same-binary spread, 0.00% CPU steal,
-identical sorted TSV answers) confirmed criterion 4 in wall and server
+query and server process, user busy loops, 2.8% same-binary spread, 0.00% CPU
+steal, identical sorted TSV answers) confirmed criterion 4 in wall and server
 execution time: `distinct-join` moved from 1.279 to 1.276 ms `execMs` (0.998,
--0.2%, 95% CI 0.9945–0.9999) and 2.904 to 2.901 ms wall (0.999),
-`order-by-full` moved from 15.928 to 15.710 ms `execMs` (0.986, -1.4%, 95% CI
-0.9523–1.0070) and 49.240 to 49.225 ms wall (1.000), and geometric means were
-0.992 (-0.8%) `execMs` and 0.999 (-0.1%) wall. The matched two-revision
+-0.2%, per-round B/A 1.000, 0.998, 0.995, 0.998) and 2.904 to 2.901 ms wall
+(0.999, per-round B/A 0.995, 0.998, 1.001, 1.001), `order-by-full` moved from
+15.928 to 15.710 ms `execMs` (0.986, -1.4%, per-round B/A 0.954, 1.012, 0.983,
+0.996) and 49.240 to 49.225 ms wall (1.000, per-round B/A 0.981, 0.998, 1.004,
+1.001), and geometric means were 0.992 (-0.8%) `execMs` and 0.999 (-0.1%) wall. The matched two-revision
 four-arm query gate on quiet `forge` (`55cfccef0` vs `b6365e2e8`) likewise
 showed zero `>= 0.3 ms` execution regressions on matched `base-streaming` vs
 `tip-streaming` (`order-by-full` 16.198 to 16.180 ms at 1 thread and 7.239 to

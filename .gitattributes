@@ -18,3 +18,4 @@
 # Verbatim benchmark evidence records preserve raw tool whitespace and line endings.
 /docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md -whitespace
 /docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log -text -whitespace
+/docs/benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-x08-not-exists-gate.log -text -whitespace

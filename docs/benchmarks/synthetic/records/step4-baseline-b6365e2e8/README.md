@@ -15,10 +15,11 @@ hosts.
 
 ## Binaries and toolchain
 
-Both `forge` gate manifests and `forge-x08-sub03-runs-manifest.txt` record the
-cargo configuration `--locked --release -p sparkles-server --bin sparkles` with
-thin LTO, `debug=1`, `codegen-units=4` (`codegen-units=1` for `sparkles-core`
-and `sparkles-owl`) and `mbx_policy`
+Both `forge` gate manifests, `forge-x08-sub03-runs-manifest.txt` and
+`forge-x08-not-exists-runs-manifest.txt` record the cargo configuration
+`--locked --release -p sparkles-server --bin sparkles` with thin LTO,
+`debug=1`, `codegen-units=4` (`codegen-units=1` for `sparkles-core` and
+`sparkles-owl`) and `mbx_policy`
 `d8bf0b48d620f6bf62929d3db32bd253653505cdb33a5bd1efed1e79aaca05b4`. Both `forge`
 executor gate manifests also record `scripts_commit`
 `388e7f22ff176266ebf8f5ce1d10039aab8141e6` with zero dirty files. All `forge`
@@ -60,14 +61,16 @@ requests per query and server, with user busy loops on 1 thread and none on 12
 threads; all 124 answer checks passed with zero failed checks, zero missing
 checks and zero changed fingerprints.
 
-On `forge`, `scripts/x08-gates/latency.sh` ran the position-corrected sub-0.3
-ms latency gate comparing `55cfccef0` against `b6365e2e8` in streaming mode on
-a shared store (`SHARE_STORE=1`) across opposite-order `tip-second` and
-`tip-first` runs plus a `same`-build control, with 20 rounds and 300 timed
-requests per query across nine queries (`subquery-agg`, `minus`,
-`optional-count`, `star-lookup`, `class-predicate-list`, `class-predicates`,
-`count-all`, `distinct-obj` and `predicate-counts`). All answers agreed and all
-nine queries passed (`the latency gate passes`).
+On `forge`, `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) ran two
+position-corrected sub-0.3 ms latency gate runs comparing `55cfccef0` against
+`b6365e2e8` in streaming mode on a shared store (`SHARE_STORE=1`) across
+opposite-order `tip-second` and `tip-first` runs plus a `same`-build control,
+with 20 rounds and 300 timed requests per query. The first run covered nine
+queries (`subquery-agg`, `minus`, `optional-count`, `star-lookup`,
+`class-predicate-list`, `class-predicates`, `count-all`, `distinct-obj` and
+`predicate-counts`), and the follow-up run covered `not-exists`, completing
+all ten sub-0.3 ms queries at `RAYON_THREADS=1`. All answers agreed and all
+ten queries passed (`the latency gate passes` in both logs).
 
 On `atlas`, a 13th Gen Intel Core i5-13500 running kernel `7.3.3` with
 `perf_event_paranoid=2` (user-space instructions only), the server pinned to
@@ -108,8 +111,10 @@ returning `1,053,001` quads.
 | [forge-executors-record.json](forge-executors-record.json) | `592eb8ab43edbb4abc83184ce58d50806057d51883e59b6d0076adc948933db1` | Machine-readable single-binary `forge` gate record with manifest, settings, metrics and all 248 answer-check fingerprints. |
 | [forge-ab-55cfccef0-b6365e2e8-summary.md](forge-ab-55cfccef0-b6365e2e8-summary.md) | `392954f3e2d8192dec7712c83beb41cd28803cd9331507534fad070a50bfa5d7` | Matched two-revision four-arm query gate summary on `forge` (`55cfccef0` vs `b6365e2e8`, 1.05M, 1 and 12 threads). |
 | [forge-ab-55cfccef0-b6365e2e8-record.json](forge-ab-55cfccef0-b6365e2e8-record.json) | `261b685fe2ddac2936274918e67cdd2051ff38f45a6feef0f2c8f9f09c19ef70` | Machine-readable matched two-revision `forge` gate record with manifest, settings, metrics and all 124 answer-check fingerprints. |
-| [forge-x08-sub03-gate.log](forge-x08-sub03-gate.log) | `ba376b3f121a2e8cac13fd94c27c9ba3146f014c4dcffc128b89f711c2954785` | Position-corrected `scripts/x08-gates/latency.sh` gate output on `forge` (`55cfccef0` vs `b6365e2e8`, 9 sub-0.3 ms queries, 20 rounds × 300 requests, all 9 pass). |
-| [forge-x08-sub03-runs-manifest.txt](forge-x08-sub03-runs-manifest.txt) | `a37c3fcd485099178cb63b30fd662b383e2231bd160b7e6b19f7394d000c50e0` | Binary hashes, compilers, build configuration, query list and shared-store settings for the `forge` sub-0.3 ms latency gate. |
+| [forge-x08-sub03-gate.log](forge-x08-sub03-gate.log) | `ba376b3f121a2e8cac13fd94c27c9ba3146f014c4dcffc128b89f711c2954785` | Position-corrected `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) gate output on `forge` (`55cfccef0` vs `b6365e2e8`, 9 sub-0.3 ms queries, 20 rounds × 300 requests, all 9 pass). |
+| [forge-x08-sub03-runs-manifest.txt](forge-x08-sub03-runs-manifest.txt) | `a37c3fcd485099178cb63b30fd662b383e2231bd160b7e6b19f7394d000c50e0` | Binary hashes, compilers, build configuration, query list and shared-store settings for the 9-query `forge` sub-0.3 ms latency gate. |
+| [forge-x08-not-exists-gate.log](forge-x08-not-exists-gate.log) | `5b561b077d297246b88d31394133e20909676b94e5e1b5eab2c464775c344de2` | Position-corrected `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) gate output on `forge` (`55cfccef0` vs `b6365e2e8`, `not-exists`, 20 rounds × 300 requests, pass). |
+| [forge-x08-not-exists-runs-manifest.txt](forge-x08-not-exists-runs-manifest.txt) | `fd910f87a50355f03c02e7882c675112571296a51f0bd088acf29acc630957d8` | Binary hashes, compilers, build configuration, query list and shared-store settings for the `not-exists` `forge` sub-0.3 ms latency gate. |
 | [atlas-1193-unbounded-summary.md](atlas-1193-unbounded-summary.md) | `2fa822b5c5d4785edb169c32563ac6899482b359b1c75ac85b5b485270275051` | Per-request instruction counts and CPU-time ratios for 10 unbounded queries in `auto` and `streaming` modes on `atlas` (`55cfccef0` vs `b6365e2e8`). |
 | [atlas-1193-spilled-summary.md](atlas-1193-spilled-summary.md) | `4d18adeb5f220d4d3b95be9e49f934e2cf7077f41cbbaa8d5601ad3d22b6a205` | Per-request instruction counts and CPU-time ratios for three 2 MiB spilled `ORDER BY` queries on `atlas` (`55cfccef0` vs `b6365e2e8`). |
 | [atlas-bisect-1-batch20b-summary.md](atlas-bisect-1-batch20b-summary.md) | `156945c86c8393441cac490c86eaa33fccac1ae89784cb87c2b27f39637fd1db` | Isolating `atlas` bisect pair 1 (`55cfccef0` vs `b802e9941`, Batch 20B): 7 of 8 query-mode pairs flagged. |
