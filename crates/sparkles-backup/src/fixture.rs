@@ -211,6 +211,8 @@ pub async fn put_backup(repo: &Repository, root: &Path, name: &str) -> Manifest 
         });
     }
     let m = Manifest {
+        members: Vec::new(),
+        retained: Vec::new(),
         format: 1,
         kind: layout::MANIFEST_KIND.into(),
         name: name.into(),

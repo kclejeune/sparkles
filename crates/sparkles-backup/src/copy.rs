@@ -32,7 +32,8 @@ pub struct CopyOptions {
     pub ctl: Ctl,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CopyReport {
     pub copied: Vec<String>,
     pub already_present: Vec<String>,
@@ -175,11 +176,9 @@ impl Repository {
         };
         for source in manifests {
             ctl.check()?;
-            if options
-                .dataset
-                .as_ref()
-                .is_some_and(|dataset| dataset != &source.dataset.name)
-            {
+            if options.dataset.as_ref().is_some_and(|dataset| {
+                !source.datasets().iter().any(|m| dataset == &m.dataset.name)
+            }) {
                 continue;
             }
             if let Some(since) = since {
@@ -205,28 +204,42 @@ impl Repository {
             }
 
             let mut copied = (*source).clone();
-            copied.repository_id = destination.id();
-            copied.encryption = transfer.target_security.manifest_encryption();
             transfer.until = destination.retention_deadline(guards.1)?;
-            let (prior_blobs, prior_bytes) = (transfer.added_blobs, transfer.added_bytes);
             ctl.report(0.0, &format!("copying {}", source.name));
-            for (file, original) in copied.files.iter_mut().zip(&source.files) {
-                transfer.copy_file(original, file).await?;
+            let mut members = std::mem::take(&mut copied.members);
+            for (copied, source) in std::iter::once((&mut copied, source.as_ref()))
+                .chain(members.iter_mut().zip(&source.members))
+            {
+                copied.repository_id = destination.id();
+                copied.encryption = transfer.target_security.manifest_encryption();
+
+                let (prior_blobs, prior_bytes) = (transfer.added_blobs, transfer.added_bytes);
+
+                for (file, original) in copied.files.iter_mut().zip(&source.files) {
+                    transfer.copy_file(original, file).await?;
+                }
+                copied
+                    .requires
+                    .retain(|feature| feature != chunking::FEATURE);
+                if copied.files.iter().any(|file| file.chunker.is_some()) {
+                    copied.requires.push(chunking::FEATURE.into());
+                }
+                copied.stats.blobs = copied
+                    .files
+                    .iter()
+                    .map(|file| file.blobs.len() as u64)
+                    .sum();
+                copied.stats.new_blobs = transfer.added_blobs - prior_blobs;
+                copied.stats.reused_blobs = copied.stats.blobs - copied.stats.new_blobs;
+                copied.stats.added_bytes = transfer.added_bytes - prior_bytes;
             }
-            copied
-                .requires
-                .retain(|feature| feature != chunking::FEATURE);
-            if copied.files.iter().any(|file| file.chunker.is_some()) {
-                copied.requires.push(chunking::FEATURE.into());
+            for m in &members {
+                copied.stats.blobs += m.stats.blobs;
+                copied.stats.new_blobs += m.stats.new_blobs;
+                copied.stats.reused_blobs += m.stats.reused_blobs;
+                copied.stats.added_bytes += m.stats.added_bytes;
             }
-            copied.stats.blobs = copied
-                .files
-                .iter()
-                .map(|file| file.blobs.len() as u64)
-                .sum();
-            copied.stats.new_blobs = transfer.added_blobs - prior_blobs;
-            copied.stats.reused_blobs = copied.stats.blobs - copied.stats.new_blobs;
-            copied.stats.added_bytes = transfer.added_bytes - prior_bytes;
+            copied.members = members;
             check_manifest(destination, &copied)?;
             guards.0.check_live().await?;
             ctl.check()?;
@@ -448,19 +461,32 @@ async fn verify_existing(
     // A copy preserves source metadata. Repository ids, encryption and blob ids
     // depend on the destination. Compare the complete plaintext file descriptions.
     let mut comparable = existing.clone();
-    comparable.repository_id = source.repository_id;
-    comparable.encryption.clone_from(&source.encryption);
-    comparable.stats = source.stats.clone();
-    comparable
-        .requires
-        .retain(|feature| feature != chunking::FEATURE);
     let mut source_comparable = source.clone();
-    source_comparable
-        .requires
-        .retain(|feature| feature != chunking::FEATURE);
-    for (file, source_file) in comparable.files.iter_mut().zip(&source.files) {
-        file.blobs.clone_from(&source_file.blobs);
-        file.chunker.clone_from(&source_file.chunker);
+    fn normalize(comparable: &mut Manifest, source_comparable: &mut Manifest) {
+        comparable.repository_id = source_comparable.repository_id;
+        comparable
+            .encryption
+            .clone_from(&source_comparable.encryption);
+        comparable.stats = source_comparable.stats.clone();
+        comparable
+            .requires
+            .retain(|feature| feature != chunking::FEATURE);
+
+        source_comparable
+            .requires
+            .retain(|feature| feature != chunking::FEATURE);
+        for (file, source_file) in comparable.files.iter_mut().zip(&source_comparable.files) {
+            file.blobs.clone_from(&source_file.blobs);
+            file.chunker.clone_from(&source_file.chunker);
+        }
+    }
+    normalize(&mut comparable, &mut source_comparable);
+    for (m, s) in comparable
+        .members
+        .iter_mut()
+        .zip(&mut source_comparable.members)
+    {
+        normalize(m, s);
     }
     if comparable != source_comparable {
         return Err(BackupError::new(
@@ -472,8 +498,7 @@ async fn verify_existing(
         ));
     }
     let blobs = existing
-        .files
-        .iter()
+        .all_files()
         .flat_map(|file| &file.blobs)
         .map(|blob| (&blob.id, blob.size))
         .collect::<HashSet<_>>();

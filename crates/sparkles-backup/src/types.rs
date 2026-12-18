@@ -483,6 +483,10 @@ pub struct Backup {
     /// the manifest features a reader must know to restore the backup
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<crate::history::Generation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Manifest>,
 }
 
 /// The dataset of a manifest.
@@ -598,9 +602,29 @@ pub struct Manifest {
     /// `definition`. A reader refuses a backup that requires a feature it does not know.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<crate::history::Generation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Manifest>,
 }
 
 impl Manifest {
+    pub fn is_run(&self) -> bool {
+        self.kind == crate::run::KIND
+    }
+    pub(crate) fn all_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.files
+            .iter()
+            .chain(self.members.iter().flat_map(|m| &m.files))
+    }
+    pub(crate) fn datasets(&self) -> &[Manifest] {
+        if self.is_run() {
+            &self.members
+        } else {
+            std::slice::from_ref(self)
+        }
+    }
+
     /// The listing form, for the repository registered as `repository`.
     pub fn summary(&self, repository: &str) -> BackupSummary {
         BackupSummary {
@@ -645,6 +669,8 @@ impl Manifest {
             derived: self.derived.clone(),
             branches_omitted: self.branches_omitted,
             requires: self.requires.clone(),
+            retained: self.retained.clone(),
+            members: self.members.clone(),
         }
     }
 }

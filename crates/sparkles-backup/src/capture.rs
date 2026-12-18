@@ -13,6 +13,7 @@ use uuid::Uuid;
 /// What a backup uploads: the files of one database at one commit.
 #[derive(Debug)]
 pub struct Source {
+    pub retained: Vec<crate::history::Generation>,
     pub dataset_id: Uuid,
     /// the captured commit
     pub commit: CommitInfo,
@@ -43,6 +44,7 @@ pub struct Source {
 impl From<BackupCapture> for Source {
     fn from(c: BackupCapture) -> Source {
         Source {
+            retained: Vec::new(),
             dataset_id: c.dataset_id,
             commit: c.commit,
             generation: c.generation,
@@ -71,11 +73,13 @@ impl Source {
     /// it stays open, and locked, until the source is dropped. A directory without
     /// `CURRENT` is not a database: `invalid-request`.
     pub fn from_closed_dir(dir: &Path) -> Result<Source> {
-        Self::from_closed_dir_checked(dir, |_, _, _| Ok(()))
+        Self::from_closed_dir_checked(dir, false, &Default::default(), |_, _, _| Ok(()))
     }
 
-    fn from_closed_dir_checked(
+    pub fn from_closed_dir_checked(
         dir: &Path,
+        history: bool,
+        control: &sparkles_core::guard::WriteOptions,
         check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
     ) -> Result<Source> {
         if !dir.join("CURRENT").is_file() {
@@ -94,6 +98,11 @@ impl Source {
         };
         let store = Store::open(dir, opts)?;
         check(&store, &store, store.head_commit().seq)?;
+        if history {
+            let mut src = Self::with_history(&store, "offline", control)?;
+            src.lease.hold_owner(Box::new(move || drop(store)));
+            return Ok(src);
+        }
         Ok(Source::from(store.into_backup_capture("offline")?))
     }
 
@@ -116,7 +125,7 @@ impl Source {
         check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
     ) -> Result<Source> {
         if branch == "main" {
-            return Self::from_closed_dir_checked(dir, check);
+            return Self::from_closed_dir_checked(dir, false, &Default::default(), check);
         }
         if !dir.join("CURRENT").is_file() {
             return Err(BackupError::new(

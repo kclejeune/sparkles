@@ -152,8 +152,13 @@ impl Security {
             }
             return Ok(manifest);
         }
-        let _ = name;
         let m = crate::manifest::parse(stored)?;
+        if m.is_run() && m.name != name {
+            return Err(crate::BackupError::invalid_backup(
+                "name",
+                "run name differs from its key",
+            ));
+        }
         if m.encryption.as_ref().is_some_and(|e| !e.is_null()) {
             return Err(crate::BackupError::invalid_backup(
                 "encryption",
