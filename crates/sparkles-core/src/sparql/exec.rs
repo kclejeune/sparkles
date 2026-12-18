@@ -13847,8 +13847,9 @@ impl Graph<'_> {
                             }
                         }
                     }
-                    // The snapshot checks each delta row before calling us.
                     Chunk::Row(k) => {
+                        // The snapshot may have emitted a base slice since its last check.
+                        self.ctx.check()?;
                         j += frontier[j..].partition_point(|&x| x < k[1]);
                         if j < frontier.len() && frontier[j] == k[1] && self.graph.accepts(k[gc]) {
                             visit(k[2])?;
@@ -13894,8 +13895,9 @@ impl Graph<'_> {
                             }
                         }
                     }
-                    // The snapshot checks each delta row before calling us.
                     Chunk::Row(k) => {
+                        // The snapshot may have emitted a base slice since its last check.
+                        self.ctx.check()?;
                         if self.graph.accepts(k[gc]) {
                             visit(k[2])?;
                         }
@@ -24255,6 +24257,73 @@ mod reach_seen_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn reach_count_polls_between_base_slice_and_inserted_delta_row() {
+        // Leave one larger key in the same block so the merge emits the
+        // insertion immediately after a full poll interval of base rows.
+        let text = (0..1024)
+            .chain([1025])
+            .map(|i| format!("<urn:n0> <urn:p> {i} .\n"))
+            .collect();
+        let (store, spec, start) = path_fixture(text, crate::io::RdfFormat::Turtle, true);
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:n0> <urn:p> 1024 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let p = spec.simple.unwrap().0;
+        let mut base_rows = 0;
+        let mut inserted_at = None;
+        snap.scan_between_cols_checked(
+            Perm::Pso,
+            [p, start, 0, 0],
+            [p, start, u64::MAX, u64::MAX],
+            1 << 2,
+            || Ok(()),
+            |chunk| {
+                match chunk {
+                    Chunk::Block(_, s, e) => base_rows += e - s,
+                    Chunk::Row(k) => {
+                        assert_eq!(Id(k[2]), Id::from_i64(1024).unwrap());
+                        inserted_at = Some(base_rows);
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!((inserted_at, base_rows), (Some(1024), 1025));
+
+        let visits = [false, true].map(|sweep| {
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.opt.batched_paths = true;
+            let sweeps = std::cell::Cell::new(0);
+            let g = chain_graph(&ctx, &spec, &sweeps);
+            let mut frontier = vec![start];
+            if sweep {
+                frontier.extend((0..63).map(|i| Id::from_i64(i).unwrap().0));
+                frontier.sort_unstable();
+            }
+            let mut visited = 0;
+            let result = g.expand_visit(&frontier, true, |_| {
+                visited += 1;
+                if visited == 1 {
+                    ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(sweeps.get(), usize::from(sweep));
+            visited
+        });
+        assert!(
+            visits.iter().all(|&n| (1..=1024).contains(&n)),
+            "seek and sweep visited {visits:?}"
+        );
     }
 
     #[test]
