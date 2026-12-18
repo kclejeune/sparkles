@@ -472,13 +472,16 @@ impl Store {
         let _ = pre;
         self.rebuild_geo_locked(new, prev);
     }
+}
 
-    /// The view of a past state (`?at=`): the configuration, never ready.
+impl Snapshot {
+    /// Keep the configuration and failures from the same published snapshot.
+    /// A past state never uses the live index's geometry rows.
     pub(super) fn historical_geo(&self) -> Option<Arc<GeoView>> {
         #[cfg(feature = "geo")]
         {
-            let idx = self.geo.load_full()?;
-            Some(historical_geo_view(idx.config.clone(), idx.epoch()))
+            let view = self.geo.as_ref()?;
+            Some(historical_geo_view(view.config.clone(), view.epoch))
         }
         #[cfg(not(feature = "geo"))]
         None

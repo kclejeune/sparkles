@@ -3049,9 +3049,7 @@ impl<'a> Planner<'a> {
                     | crate::vector::VECTOR_SEARCH
                     | super::hybrid::HYBRID_SEARCH
                     | super::svcfn::CACHE_LS
-                    | super::georewrite::SPATIAL_EQUALS
-            ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
-                || rewrite && crate::geo::Relation::from_property(iri).is_some()
+            ) || super::georewrite::computed_predicate(iri, rewrite)
             {
                 return Ok(false);
             }

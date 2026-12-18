@@ -687,8 +687,9 @@ fn same_frame(a: &Geom, b: &Geom) -> bool {
 }
 
 impl<'a> Exact<'a> {
-    fn new(ctx: &Ctx, test: &'a JoinTest) -> Exact<'a> {
-        Exact {
+    fn new(ctx: &Ctx, test: &'a JoinTest) -> Result<Exact<'a>> {
+        test.check_config(ctx)?;
+        Ok(Exact {
             test,
             transposed: match test {
                 JoinTest::Relate(p) => Some(transpose(p)),
@@ -696,7 +697,7 @@ impl<'a> Exact<'a> {
             },
             model: config(ctx).distance,
             op_vertices: ctx.geo.op_vertices(),
-        }
+        })
     }
 
     fn sized(&self, a: &Geom, b: &Geom) -> bool {
@@ -1166,7 +1167,7 @@ pub fn pairs(
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Pair]) -> Result<()>,
 ) -> Result<()> {
-    let exact = Exact::new(ctx, test);
+    let exact = Exact::new(ctx, test)?;
     let budget = Candidates {
         ctx,
         total: AtomicU64::new(0),
@@ -1816,7 +1817,7 @@ pub fn spatial_join(
     vars: &[VarId],
 ) -> Result<(Table, Counters)> {
     let state = state(ctx);
-    let exact = Exact::new(ctx, &spec.test);
+    let exact = Exact::new(ctx, &spec.test)?;
     let mut st = SearchStats::default();
     let mut probes = false;
     let mut inputs: Vec<Option<Table>> = inputs.into_iter().map(Some).collect();
@@ -2596,7 +2597,7 @@ mod tests {
             .unwrap();
             got.sort_unstable();
 
-            let exact = Exact::new(&ctx, &test);
+            let exact = Exact::new(&ctx, &test).unwrap();
             let mut expected = Vec::new();
             for a in &polys {
                 for b in &polys {
@@ -2969,7 +2970,7 @@ mod tests {
         let pred = snap.lookup_iri(super::super::vocab::AS_WKT).unwrap();
         let ctx = Ctx::new(snap);
         let test = JoinTest::Relation(Relation::SfIntersects);
-        let exact = Exact::new(&ctx, &test);
+        let exact = Exact::new(&ctx, &test).unwrap();
         let scan = ScanSpec {
             perm: crate::index::Perm::Pso,
             prefix: vec![pred.0],
@@ -3600,7 +3601,7 @@ mod tests {
         for iter in 0..10usize {
             let mut ctx = Ctx::new(snap.clone());
             ctx.max_rows = 1;
-            let exact = Exact::new(&ctx, &test);
+            let exact = Exact::new(&ctx, &test).unwrap();
             let mut st = SearchStats::default();
             let res =
                 try_dual_tree_index_index(&ctx, &exact, &side_l, &side_r, &[0, 1, 2, 3], &mut st)
@@ -3677,7 +3678,7 @@ mod tests {
         };
         let mut ctx_sat = Ctx::new(snap_sat);
         ctx_sat.max_rows = 36;
-        let exact_sat = Exact::new(&ctx_sat, &test);
+        let exact_sat = Exact::new(&ctx_sat, &test).unwrap();
         let mut st_sat = SearchStats::default();
         let res_sat = try_dual_tree_index_index_inner(
             &ctx_sat,

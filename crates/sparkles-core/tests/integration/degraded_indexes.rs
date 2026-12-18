@@ -158,3 +158,159 @@ fn calculations_independent_of_index_settings_work() {
         );
     }
 }
+
+const DISTANCE_JOIN: &str = "SELECT ?a ?b {
+    ?a geo:asWKT ?wa . ?b geo:asWKT ?wb .
+    FILTER(geof:metricDistance(?wa, ?wb) < 1000)
+}";
+const LATERAL_KNN: &str = "SELECT ?a ?b ?d {
+    ?a geo:asWKT ?wa .
+    LATERAL {
+        SELECT ?wa ?b ?d {
+            ?b geo:asWKT ?wb .
+            BIND(geof:metricDistance(?wa, ?wb) AS ?d)
+            FILTER(BOUND(?d))
+        } ORDER BY ?d ?b LIMIT 1
+    }
+}";
+
+#[test]
+fn eager_distance_join() {
+    let (_dir, store) = fixture("geo");
+    refuses(store.snapshot(), DISTANCE_JOIN, "geo");
+    // A topological join needs no configured distance model.
+    let q = "ASK { ?a geo:asWKT ?wa . ?b geo:asWKT ?wb . FILTER(geof:sfIntersects(?wa, ?wb)) }";
+    assert!(
+        query(
+            store.snapshot(),
+            &format!("{PREFIXES}{q}"),
+            &Default::default()
+        )
+        .unwrap()
+        .boolean
+    );
+}
+
+#[test]
+fn cursor_distance_join() {
+    let (_dir, store) = fixture("geo");
+    let result = sparkles_core::sparql::select_cursor(
+        store.snapshot(),
+        &format!("{PREFIXES}{DISTANCE_JOIN}"),
+        &Default::default(),
+        &Default::default(),
+    );
+    let err = result.err().expect("refuse before publishing cursor");
+    assert_eq!(err.code(), "index-degraded");
+    assert!(err.to_string().contains("geo"));
+}
+
+#[test]
+fn lateral_nearest_neighbour() {
+    let (_dir, store) = fixture("geo");
+    refuses(store.snapshot(), LATERAL_KNN, "geo");
+}
+
+#[test]
+fn checked_metric_property() {
+    let (_dir, store) = fixture("geo");
+    let result = sparkles_core::sparql::query_snapshot_prepared(
+        store.snapshot(),
+        &format!("{PREFIXES}SELECT ?g ?v {{ ?g geo:hasMetricLength ?v }}"),
+        Default::default(),
+    );
+    let err = result
+        .err()
+        .expect("metric properties require geo settings");
+    assert_eq!(err.code(), "index-degraded");
+    assert!(err.to_string().contains("geo"));
+}
+
+#[test]
+fn cold_branch_spatial_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    let id = store.create_branch("cold", &Default::default()).unwrap().id;
+    let branch = store.branch("cold").unwrap();
+    sparkles_core::sparql::update::update(
+        &branch,
+        "INSERT DATA { <urn:b> <urn:p> 1 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let at = At::Commit(branch.head_commit().seq);
+    let path = branch.root().unwrap().join("geo.json");
+    drop(branch);
+    drop(store);
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    let read = || store.snapshot_of_branch_limited(id, &at, &Default::default(), 64 << 20);
+    // A control failure while decoding geo.json must still abort the read.
+    std::fs::write(&path, vec![b' '; 1 << 20]).unwrap();
+    assert!(matches!(
+        read(),
+        Err(sparkles_core::error::Error::BudgetExceeded(_))
+    ));
+    for bad in [Some("{"), Some(r#"{"formatVersion":999}"#), None] {
+        if let Some(contents) = bad {
+            std::fs::write(&path, contents).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let (past, _, origin) = read().unwrap();
+        assert_eq!(origin, id);
+        assert!(
+            store
+                .try_resident_branch(id, &Default::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query(
+                past.clone(),
+                "ASK { <urn:b> <urn:p> 1 }",
+                &Default::default()
+            )
+            .unwrap()
+            .boolean
+        );
+        refuses(past, WINDOW, "geo");
+    }
+}
+
+#[test]
+fn cached_history_after_geo_repair() {
+    let (dir, store) = fixture("geo");
+    let at = At::Commit(store.head_commit().seq);
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:b> <urn:p> 1 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let read = || store.snapshot_at(&at, &Default::default()).unwrap().0;
+    let held = read();
+    refuses(held.clone(), WINDOW, "geo");
+    let hits = store.history().hits;
+    std::fs::remove_dir(dir.path().join("geo.json")).unwrap();
+    store.disable_geo().unwrap();
+    let repaired = read();
+    assert_eq!(store.history().hits, hits + 1);
+    query(
+        repaired.clone(),
+        &format!("{PREFIXES}{WINDOW}"),
+        &Default::default(),
+    )
+    .unwrap();
+    store
+        .enable_geo(sparkles_core::geo::GeoConfig {
+            query_rewrite: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let enabled = read();
+    assert_eq!(store.history().hits, hits + 2);
+    assert!(enabled.geo.as_ref().unwrap().config.query_rewrite);
+    assert!(repaired.geo.is_none());
+    refuses(held, WINDOW, "geo");
+}

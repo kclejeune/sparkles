@@ -165,9 +165,8 @@ impl SnapshotBuilder {
         self
     }
 
-    /// A new generation or a retained commit uses the dataset's current settings.
-    pub(super) fn index_failures_from(mut self, live: &Snapshot) -> Self {
-        self.0.index_failures = live.index_failures.clone();
+    pub(super) fn index_failures(mut self, failures: Option<Arc<Vec<DegradedIndex>>>) -> Self {
+        self.0.index_failures = failures;
         self
     }
 
@@ -214,6 +213,6 @@ impl Store {
     /// [`SnapshotBuilder::of_generation`] for a generation of this store.
     pub(super) fn snapshot_of(&self, generation: Arc<Generation>, commit: u64) -> SnapshotBuilder {
         SnapshotBuilder::of_generation(self.shared(), generation, commit)
-            .index_failures_from(&self.current.load())
+            .index_failures(self.current.load().index_failures.clone())
     }
 }

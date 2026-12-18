@@ -6104,7 +6104,8 @@ impl Store {
                 if owner != current && limit.read_limit().options.require_retained_prefix() {
                     verify_reuse(&h, bytes)?;
                 }
-                let e = h.cache.remove(i);
+                let mut e = h.cache.remove(i);
+                e.snap.refresh_historical_indexes(live);
                 let snap = e.snap.clone();
                 h.cache.insert(0, e);
                 h.hits += 1;
@@ -6119,7 +6120,7 @@ impl Store {
             }
             // A wait releases history exclusion. Never validate a different
             // owner's completion with the proof for the newly selected one.
-            if let Some(snap) = shared.take().filter(|snap| {
+            if let Some(mut snap) = shared.take().filter(|snap| {
                 snap.commit == seq && commit::generation_number(&snap.generation.name) == owner
             }) {
                 // Another reader built the state, and the cache did not keep it. This
@@ -6148,6 +6149,7 @@ impl Store {
                     verify_reuse(&history, delta_bytes.saturating_add(generation_bytes))?;
                     history.hits += 1;
                 }
+                snap.refresh_historical_indexes(live);
                 return Ok((
                     snap,
                     r,
@@ -6229,8 +6231,8 @@ impl Store {
         let mut snap =
             SnapshotBuilder::of_generation_with_len(self.shared(), generation, seq, dvocab_len)
                 .delta(delta)
-                .index_failures_from(live)
-                .geo(self.historical_geo())
+                .index_failures(live.index_failures.clone())
+                .geo(live.historical_geo())
                 .historical(true)
                 .build();
         let charge = history_limited::SnapshotCharge {

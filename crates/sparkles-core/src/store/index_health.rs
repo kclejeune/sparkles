@@ -36,6 +36,29 @@ impl DegradedIndex {
 }
 
 impl Snapshot {
+    /// Cached and in-flight history shares the RDF state, but a subsequent
+    /// read must see repairs published since materialization. Copy only the
+    /// snapshot header on change so existing readers keep their original view.
+    pub(super) fn refresh_historical_indexes(self: &mut Arc<Self>, live: &Snapshot) {
+        let same_geo = match (&self.geo, &live.geo) {
+            (Some(a), Some(b)) => a.epoch == b.epoch && Arc::ptr_eq(&a.config, &b.config),
+            (None, None) => true,
+            _ => false,
+        };
+        let same_failures = match (&self.index_failures, &live.index_failures) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_geo || !same_failures {
+            let snapshot = Arc::make_mut(self);
+            snapshot.index_failures = live.index_failures.clone();
+            if !same_geo {
+                snapshot.geo = live.historical_geo();
+            }
+        }
+    }
+
     pub(crate) fn index_failure(&self, index: &str) -> Option<&DegradedIndex> {
         self.index_failures
             .as_ref()?
