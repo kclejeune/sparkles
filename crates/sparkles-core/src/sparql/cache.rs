@@ -866,6 +866,16 @@ pub(super) fn write_view_key(ctx: &Ctx, mut s: impl std::fmt::Write) -> std::fmt
 fn raw_key(n: &Node, ctx: &Ctx) -> Option<String> {
     let mut s = view_key(ctx);
     s.reserve(256);
+    // Scalar geometry calls can be nested anywhere in a cached subtree without
+    // a spatial plan node. Held and repaired snapshots can share a commit and
+    // cache, so distinguish unreadable settings from defaults and key the two
+    // settings used by scalar evaluation without hashing the full index config.
+    if ctx.snap.index_failure("geo").is_some() {
+        s.push_str("geo:degraded|");
+    } else if let Some(view) = &ctx.snap.geo {
+        let cfg = &view.config;
+        let _ = write!(s, "geo:{}:{}|", cfg.distance.as_str(), cfg.max_vertices);
+    }
     // Another reading of errors changes the answers of aggregates, including those of
     // subqueries planned while the query runs, such as a correlated LATERAL's right
     // side, whose Group is not a child of the node the key describes.

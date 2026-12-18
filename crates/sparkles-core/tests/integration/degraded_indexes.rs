@@ -3,7 +3,7 @@
 use sparkles_core::history::At;
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::query;
-use sparkles_core::store::{Snapshot, Store};
+use sparkles_core::store::{Snapshot, Store, StoreOptions};
 use std::sync::Arc;
 
 const PREFIXES: &str = "PREFIX spk: <urn:x-sparkles:> PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> PREFIX spatial: <http://jena.apache.org/spatial#> PREFIX spatialF: <http://jena.apache.org/function/spatial#> PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> ";
@@ -24,7 +24,14 @@ fn fixture(index: &str) -> (tempfile::TempDir, Store) {
     }
     drop(store);
     std::fs::create_dir(root.join(format!("{index}.json"))).unwrap();
-    let store = Store::open(root, Default::default()).unwrap();
+    let store = Store::open(
+        root,
+        StoreOptions {
+            result_cache_min_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(store.snapshot().check_index_config(index).is_err());
     (dir, store)
 }
@@ -296,6 +303,13 @@ fn cached_history_after_geo_repair() {
     store.disable_geo().unwrap();
     let repaired = read();
     assert_eq!(store.history().hits, hits + 1);
+    let scalar = "SELECT ?s (geof:metricDistance(?w, ?w) < 1 AS ?ok) WHERE { ?s geo:asWKT ?w }";
+    let q = format!("{PREFIXES}{scalar}");
+    query(repaired.clone(), &q, &Default::default()).unwrap();
+    let hits_before = store.result_cache().hits();
+    query(repaired.clone(), &q, &Default::default()).unwrap();
+    assert!(store.result_cache().hits() > hits_before);
+    refuses(held.clone(), scalar, "geo");
     query(
         repaired.clone(),
         &format!("{PREFIXES}{WINDOW}"),
@@ -313,4 +327,31 @@ fn cached_history_after_geo_repair() {
     assert!(enabled.geo.as_ref().unwrap().config.query_rewrite);
     assert!(repaired.geo.is_none());
     refuses(held, WINDOW, "geo");
+}
+
+#[test]
+fn cached_scalar_distance_tracks_the_model() {
+    use sparkles_core::geo::{DistanceModel, GeoConfig};
+    let (dir, store) = fixture("geo");
+    std::fs::remove_dir(dir.path().join("geo.json")).unwrap();
+    let configure = |distance| {
+        store
+            .enable_geo(GeoConfig {
+                distance,
+                ..Default::default()
+            })
+            .unwrap();
+        store.snapshot()
+    };
+    // One degree of latitude from the equator spans less than 111 km on
+    // the ellipsoid and more on the sphere.
+    let q = format!(
+        r#"{PREFIXES}SELECT ?s WHERE {{ ?s geo:asWKT ?w
+        FILTER(geof:metricDistance(?w, "POINT(1 0)"^^geo:wktLiteral) < 111000) }}"#
+    );
+    let count = |snap| query(snap, &q, &Default::default()).unwrap().len();
+    let geodesic = configure(DistanceModel::Geodesic);
+    assert_eq!(count(geodesic.clone()), 1);
+    assert_eq!(count(configure(DistanceModel::Haversine)), 0);
+    assert_eq!(count(geodesic), 1);
 }
