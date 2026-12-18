@@ -666,9 +666,12 @@ pub(super) fn child_target(
         &FieldPath::Predicate(NamedNode::new_unchecked(RDF_TYPE)),
     )? {
         if let Term::NamedNode(iri) = value.term {
-            read.limits.lexical(iri.as_str())?;
+            // The reader already admitted the string which moves into this set.
             read.limits.unit()?;
-            types.insert(iri.into_string());
+            if !types.contains(iri.as_str()) {
+                read.limits.held.lock().grow_by(768)?;
+                types.insert(iri.into_string());
+            }
         }
     }
     if policy == "type"

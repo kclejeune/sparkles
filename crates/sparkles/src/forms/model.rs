@@ -478,12 +478,12 @@ impl Forms {
             built = self.build_for(&base, change, opts, &limits)?;
         }
         let withheld = opts.graphs.as_ref().is_some_and(|a| !a.reads_everything());
-        let plan = built.plan(change, !withheld && !built.shapes.is_empty())?;
-        let guard = Guard::of(&built, &plan, change)?;
+        let mut plan = built.plan(change, !withheld && !built.shapes.is_empty())?;
+        let guard = Guard::of(&built, &mut plan, change)?;
         let mut conflicts = guard
             .differ(txn.base(), opts.graphs.as_ref(), &built.limits)?
             .0;
-        conflicts.extend(plan.lost.iter().cloned());
+        conflicts.append(&mut plan.lost, &limits.read)?;
         let fresh = edit::apply(&mut txn, &plan, &built.limits)?;
         let (mut results, mut conforms, mut timed_out) = (None, None, false);
         if !withheld && !built.shapes.is_empty() {
@@ -534,7 +534,7 @@ impl Forms {
         let preview = txn.preview(dry)?;
         Ok(FormCheck {
             preview,
-            conflicts,
+            conflicts: conflicts.values,
             update: plan.update(),
             results,
             conforms,
@@ -559,12 +559,12 @@ impl Forms {
                 check.check(&head)?;
             }
             let built = self.build_for(&head, change, opts, &limits)?;
-            let plan = built.plan(change, false)?;
+            let mut plan = built.plan(change, false)?;
             // a nested node the form edits no longer hangs from its parent
             if !plan.lost.is_empty() {
                 return Ok(FormSaved::Conflict(plan.lost));
             }
-            let guard = Arc::new(Guard::of(&built, &plan, change)?);
+            let guard = Arc::new(Guard::of(&built, &mut plan, change)?);
             let access = opts.graphs.clone();
             let lim = built.limits.clone();
             let differ =
@@ -572,9 +572,9 @@ impl Forms {
             // a conflict already at the head: no need to wait for the writer
             let (early, _) = differ(&head)?;
             if !early.is_empty() {
-                return Ok(FormSaved::Conflict(early));
+                return Ok(FormSaved::Conflict(early.values));
             }
-            let found: Arc<Mutex<Vec<FieldConflict>>> = Default::default();
+            let found = Arc::new(Mutex::new(None));
             let moved: Arc<Mutex<bool>> = Default::default();
             let (sink, moved_sink) = (found.clone(), moved.clone());
             let check = differ.clone();
@@ -588,7 +588,7 @@ impl Forms {
                 }
                 let (c, stale) = check(&Arc::new(head.clone()))?;
                 if !c.is_empty() {
-                    *sink.lock() = c;
+                    *sink.lock() = Some(c);
                 } else if stale {
                     *moved_sink.lock() = true;
                 } else {
@@ -601,9 +601,8 @@ impl Forms {
             let mut txn = match store.try_write_with(CommitKind::Update, wopts) {
                 Ok(t) => t,
                 Err(Error::PreconditionFailed(m)) => {
-                    let c = std::mem::take(&mut *found.lock());
-                    if !c.is_empty() {
-                        return Ok(FormSaved::Conflict(c));
+                    if let Some(c) = found.lock().take() {
+                        return Ok(FormSaved::Conflict(c.values));
                     }
                     if *moved.lock() {
                         head = store.snapshot();
@@ -907,10 +906,6 @@ impl Forms {
             }
         }
     }
-}
-
-fn set(ts: &mut dyn Iterator<Item = Term>) -> BTreeMap<String, Term> {
-    ts.map(|t| (t.to_string(), t)).collect()
 }
 
 fn schema_error(e: impl std::fmt::Display) -> Error {
@@ -1462,10 +1457,20 @@ impl Limits {
             return Ok(());
         }
         if self.preparation.is_none() {
-            self.held.lock().grow_by(size_of::<Term>() as u64)?;
+            let bytes = if depth == 0 {
+                size_of::<Term>()
+            } else {
+                size_of::<oxrdf::Triple>()
+            };
+            self.held.lock().grow_by(bytes as u64)?;
         }
         self.unit()?;
-        if depth > 64 {
+        let max_depth = if self.preparation.is_some() {
+            64
+        } else {
+            crate::nesting::MAX_TRIPLE_TERMS
+        };
+        if depth > max_depth {
             return Err(Error::invalid("form term preparation nesting exceeded"));
         }
         match value {
@@ -1676,6 +1681,65 @@ struct Reader<'a> {
     limits: Limits,
 }
 
+/// Admit both allocations while the vector may relocate. Its existing
+/// capacity is already in this owner's reservation.
+fn room_for<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    read: &Preparation,
+    held: &mut Reservation,
+) -> Result<()> {
+    let need = values
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| read.exhausted())?;
+    if need <= values.capacity() {
+        return read.check();
+    }
+    let target = need.max(values.capacity().saturating_mul(2)).max(4);
+    let bytes = target
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| read.exhausted())?;
+    let old = values.capacity() * size_of::<T>();
+    held.grow_by(bytes as u64)?;
+    values
+        .try_reserve_exact(target - values.len())
+        .map_err(|_| read.exhausted())?;
+    held.release_to(held.bytes() - old as u64);
+    Ok(())
+}
+
+/// Count escaped RDF syntax without first allocating a rendered key.
+fn rendered_len(value: &impl std::fmt::Display, read: &Preparation) -> Result<usize> {
+    use std::fmt::Write;
+    struct Count(usize);
+    impl Write for Count {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    read.check()?;
+    let mut count = Count(0);
+    write!(&mut count, "{value}").map_err(|_| read.exhausted())?;
+    Ok(count.0)
+}
+
+fn render(
+    value: &impl std::fmt::Display,
+    read: &Preparation,
+    held: &mut Reservation,
+) -> Result<String> {
+    use std::fmt::Write;
+    let bytes = rendered_len(value, read)?;
+    held.grow_by(bytes as u64)?;
+    let mut key = String::new();
+    key.try_reserve_exact(bytes).map_err(|_| read.exhausted())?;
+    write!(&mut key, "{value}").map_err(|_| read.exhausted())?;
+    read.check()?;
+    Ok(key)
+}
+
 struct Rows {
     values: Vec<[Id; 4]>,
     held: Reservation,
@@ -1755,12 +1819,17 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn graph(&self, g: Id) -> Result<Option<Option<String>>> {
+    fn graph(&self, g: Id, held: &mut Reservation) -> Result<Option<Option<String>>> {
         if g == Id::DEFAULT_GRAPH {
             return Ok(self.readable(None).then_some(None));
         }
         if g.tag() == crate::id::Tag::BNode {
-            if self.limits.preparation.is_some() && self.readable(self.term(g)?.as_ref()) {
+            if self.limits.preparation.is_some()
+                && self
+                    .limits
+                    .read
+                    .with_term(&self.snap, g, |term| Ok(self.readable(term)))?
+            {
                 return Err(Error::invalid(
                     "blank-named graph context is not admitted by nested forms",
                 ));
@@ -1776,11 +1845,7 @@ impl<'a> Reader<'a> {
             {
                 return Ok(None);
             }
-            Ok(Some(Some(
-                self.limits
-                    .read
-                    .copy_string(iri, &mut self.limits.held.lock())?,
-            )))
+            Ok(Some(Some(self.limits.read.copy_string(iri, held)?)))
         })
     }
 
@@ -1833,7 +1898,7 @@ impl<'a> Reader<'a> {
         };
         let mut out = Vec::new();
         for q in &quads.values {
-            let Some(graph) = self.graph(q[3])? else {
+            let Some(graph) = self.graph(q[3], &mut self.limits.held.lock())? else {
                 continue;
             };
             let id = if matches!(path, FieldPath::Inverse(_)) {
@@ -1844,9 +1909,8 @@ impl<'a> Reader<'a> {
             let Some(term) = self.term(id)? else {
                 continue;
             };
-            if let Some(graph) = &graph {
-                self.limits.lexical(graph)?;
-            }
+            let mut held = self.limits.held.lock();
+            room_for(&mut out, 1, &self.limits.read, &mut held)?;
             out.push(FormValue {
                 term,
                 graph,
@@ -1855,21 +1919,36 @@ impl<'a> Reader<'a> {
                 items: None,
             });
         }
-        if self.limits.preparation.is_none() {
-            out.sort_by(|a, b| (a.term.to_string(), &a.graph).cmp(&(b.term.to_string(), &b.graph)));
-            return Ok(out);
+        drop(quads);
+        self.sort_values(&mut out)?;
+        Ok(out)
+    }
+
+    fn sort_values(&self, values: &mut Vec<FormValue>) -> Result<()> {
+        if values.len() < 2 {
+            return Ok(());
         }
+        if !self.limits.controlled() {
+            values.sort_by(|a, b| {
+                (a.term.to_string(), &a.graph).cmp(&(b.term.to_string(), &b.graph))
+            });
+            return Ok(());
+        }
+        // Render once per value and reuse the admitted output vector. A
+        // predicate and focus identify at most one quad per (term, graph).
+        let read = &self.limits.read;
+        let mut scratch = read.reserve(0)?;
         let mut keyed = Vec::new();
-        for value in out {
-            // Admit escaping/render scratch before generating the legacy sort key.
-            for _ in 0..6 {
-                self.limits.retained_term(&value.term, 0)?;
-            }
+        room_for(&mut keyed, values.len(), read, &mut scratch)?;
+        for value in values.drain(..) {
             self.limits.unit()?;
-            keyed.push((value.term.to_string(), value));
+            keyed.push((render(&value.term, read, &mut scratch)?, value));
         }
-        keyed.sort_by(|a, b| (&a.0, &a.1.graph).cmp(&(&b.0, &b.1.graph)));
-        Ok(keyed.into_iter().map(|(_, value)| value).collect())
+        keyed.sort_unstable_by(|a, b| (&a.0, &a.1.graph).cmp(&(&b.0, &b.1.graph)));
+        for (_, value) in keyed {
+            values.push(value);
+        }
+        read.check()
     }
 
     /// The members of the `rdf:List` that `head` starts, with their graphs, or `None`
@@ -1879,23 +1958,24 @@ impl<'a> Reader<'a> {
         let first = FieldPath::Predicate(NamedNode::new_unchecked(edit::RDF_FIRST));
         let rest = FieldPath::Predicate(NamedNode::new_unchecked(edit::RDF_REST));
         let one = |vs: Vec<FormValue>| {
-            let mut distinct: Vec<FormValue> = Vec::new();
-            for v in vs {
-                if !distinct.iter().any(|d| d.term == v.term) {
-                    distinct.push(v);
-                }
-            }
-            (distinct.len() == 1).then(|| distinct.pop()).flatten()
+            let mut iter = vs.into_iter();
+            let first = iter.next()?;
+            iter.all(|other| other.term == first.term).then_some(first)
         };
+        let prep = &self.limits.read;
+        let mut scratch = prep.reserve(0)?;
         let mut items = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut cell = head.clone();
+        let mut cell = std::borrow::Cow::Borrowed(head);
         loop {
             self.limits.unit()?;
-            match &cell {
+            match cell.as_ref() {
                 Term::NamedNode(n) if n.as_str() == edit::RDF_NIL => return Ok(Some(items)),
                 Term::BlankNode(b) => {
-                    if !seen.insert(b.as_str().to_string()) || items.len() >= MAX_LIST_ITEMS {
+                    scratch.grow_by(768)?;
+                    if !seen.insert(prep.copy_string(b.as_str(), &mut scratch)?)
+                        || items.len() >= MAX_LIST_ITEMS
+                    {
                         return Ok(None);
                     }
                 }
@@ -1907,8 +1987,9 @@ impl<'a> Reader<'a> {
             ) else {
                 return Ok(None);
             };
+            room_for(&mut items, 1, prep, &mut self.limits.held.lock())?;
             items.push(item);
-            cell = next.term;
+            cell = std::borrow::Cow::Owned(next.term);
         }
     }
 
@@ -1921,16 +2002,25 @@ impl<'a> Reader<'a> {
             let Some(p) = self.lookup_iri(lp)? else {
                 continue;
             };
+            let prep = &self.limits.read;
+            let mut scratch = prep.reserve(0)?;
             let mut lits = Vec::new();
             for q in &self.scan(Perm::Spo, &[s.0, p.0], 50)?.values {
-                if self.graph(q[3])?.is_none() {
+                if self
+                    .graph(q[3], &mut self.limits.read.reserve(0)?)?
+                    .is_none()
+                {
                     continue;
                 }
-                if let Some(Term::Literal(literal)) = self.term(q[2])? {
-                    self.limits.lexical(literal.value())?;
-                    self.limits.unit()?;
-                    lits.push(literal);
-                }
+                prep.with_term(&self.snap, q[2], |term| {
+                    if let Some(Term::Literal(literal)) = term {
+                        self.limits.unit()?;
+                        room_for(&mut lits, 1, prep, &mut scratch)?;
+                        scratch.grow_by(rendered_len(literal, prep)? as u64)?;
+                        lits.push(literal.clone());
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(l) = pick_lang(&lits, lang) {
                 self.limits.lexical(l.value())?;
@@ -1949,32 +2039,45 @@ impl<'a> Reader<'a> {
         let Some(f) = self.lookup_term(focus)? else {
             return Ok(Vec::new());
         };
+        let read = &self.limits.read;
+        let mut nodes = read.reserve(0)?;
         let mut by: BTreeMap<String, Vec<FormValue>> = BTreeMap::new();
         for q in &self.scan(Perm::Spo, &[f.0], 100_000)?.values {
-            let Some(graph) = self.graph(q[3])? else {
+            let mut held = self.limits.held.lock();
+            let before = held.bytes();
+            let Some(graph) = self.graph(q[3], &mut held)? else {
                 continue;
             };
-            let Some(p) = self.iri(q[1])? else {
+            // Inspect the borrowed key before copying. Covered predicates,
+            // repeats and full groups retain no new predicate storage.
+            let list = read.with_iri(&self.snap, q[1], |iri| {
+                let Some(p) = iri.filter(|p| *p != RDF_TYPE && !covered.contains(*p)) else {
+                    return Ok(None);
+                };
+                if by.contains_key(p) {
+                    return Ok(by.get_mut(p));
+                }
+                if by.len() >= MAX_OTHER {
+                    return Ok(None);
+                }
+                // One leaf and one branch per distinct key cover BTreeMap
+                // splits, including a new root.
+                nodes.grow_by(1536)?;
+                let name = read.copy_string(p, &mut held)?;
+                Ok(Some(by.entry(name).or_default()))
+            })?;
+            let Some(list) = list.filter(|list| list.len() < MAX_OTHER) else {
+                drop(graph);
+                held.release_to(before);
                 continue;
             };
-            if p.as_str() == RDF_TYPE || covered.contains(p.as_str()) {
-                continue;
-            }
-            if !by.contains_key(p.as_str()) && by.len() >= MAX_OTHER {
-                continue;
-            }
-            self.limits.lexical(p.as_str())?;
-            let list = by.entry(p).or_default();
-            if list.len() >= MAX_OTHER {
-                continue;
-            }
+            drop(held);
             let Some(term) = self.term(q[2])? else {
                 continue;
             };
-            if let Some(graph) = &graph {
-                self.limits.lexical(graph)?;
-            }
             self.limits.unit()?;
+            let mut held = self.limits.held.lock();
+            room_for(list, 1, read, &mut held)?;
             list.push(FormValue {
                 term,
                 graph,
@@ -1983,7 +2086,10 @@ impl<'a> Reader<'a> {
                 items: None,
             });
         }
-        Ok(by.into_iter().collect())
+        let mut out = Vec::new();
+        room_for(&mut out, by.len(), read, &mut self.limits.held.lock())?;
+        out.extend(by);
+        Ok(out)
     }
 }
 
@@ -2069,8 +2175,8 @@ mod tests {
         let head = ds.store().snapshot();
         let limits = Limits::of(&opts).unwrap();
         let built = forms.build_for(&head, &change, &opts, &limits).unwrap();
-        let plan = built.plan(&change, false).unwrap();
-        let guard = Guard::of(&built, &plan, &change).unwrap();
+        let mut plan = built.plan(&change, false).unwrap();
+        let guard = Guard::of(&built, &mut plan, &change).unwrap();
         let (conflicts, stale) = guard.differ(&head, None, &limits).unwrap();
         assert!(conflicts.is_empty() && !stale);
         // the child's type moves to another graph, so its new values belong there
