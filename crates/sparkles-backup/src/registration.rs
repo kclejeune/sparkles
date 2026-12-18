@@ -3,6 +3,7 @@
 //! runtime check the marker before using an encrypted or plaintext handle.
 use crate::{BackupError, Code, RepositoryOptions, Result, layout};
 use serde::{Deserialize, Serialize};
+use sparkles_core::formats::BACKUP_STORAGE;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
@@ -51,7 +52,7 @@ impl RepositoryOptions {
             std::fs::create_dir_all(dir)?;
         }
         let bytes = serde_json::to_vec_pretty(&Registration {
-            format: 1,
+            format: BACKUP_STORAGE.writes,
             options: self.clone(),
         })
         .expect("storage settings serialize");
@@ -63,7 +64,7 @@ impl RepositoryOptions {
 pub(crate) fn decode(file: &Path, bytes: &[u8]) -> Result<RepositoryOptions> {
     let pin: Registration = serde_json::from_slice(bytes)
         .map_err(|e| BackupError::new(Code::InvalidConfig, format!("{}: {e}", file.display())))?;
-    if pin.format != 1 {
+    if !BACKUP_STORAGE.reads(pin.format) {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             "unknown repository storage registration version",

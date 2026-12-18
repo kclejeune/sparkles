@@ -3,7 +3,7 @@
 //! subsequent collection, even if a pin is removed during the upload.
 
 use crate::{BackupError, Code, Manifest, Result, Source};
-use sparkles_core::store::{CapturedFile, FileKind, FileSource, Store};
+use sparkles_core::store::{BackupCapture, CapturedFile, FileKind, FileSource, Store};
 use std::fs::{self, File};
 
 pub(crate) const FEATURE: &str = "retained-history/1";
@@ -18,13 +18,12 @@ pub struct Generation {
 
 fn inventory(store: &Store) -> Vec<Generation> {
     store
-        .history()
-        .generations
+        .backup_generation_ranges()
         .into_iter()
-        .map(|g| Generation {
-            name: g.name,
-            base_seq: g.base_seq,
-            end_seq: g.end_seq,
+        .map(|(name, base_seq, end_seq)| Generation {
+            name,
+            base_seq,
+            end_seq,
         })
         .collect()
 }
@@ -36,31 +35,42 @@ impl Source {
         label: &str,
         control: &sparkles_core::guard::WriteOptions,
     ) -> Result<Self> {
+        let (capture, retained) = Retained::capture(store, label, control, &mut || {
+            store.capture_import_journal()
+        })?;
+        Ok(retained.into_source(capture))
+    }
+}
+
+/// Additional files and ranges taken under the same writer as a dataset capture.
+#[doc(hidden)]
+pub struct Retained {
+    files: Vec<CapturedFile>,
+    generations: Vec<Generation>,
+}
+
+impl Retained {
+    pub fn capture(
+        store: &Store,
+        label: &str,
+        control: &sparkles_core::guard::WriteOptions,
+        metadata: &mut dyn FnMut() -> sparkles_core::Result<Option<CapturedFile>>,
+    ) -> Result<(BackupCapture, Self)> {
         let root = store.root().filter(|_| !store.is_branch()).ok_or_else(|| {
             BackupError::new(
                 Code::BackupUnsupported,
                 "retained history requires a persistent main dataset",
             )
         })?;
-        // history() takes the writer itself. Sample the inventory first, then
-        // bind it to the writer cut by checking the current generation. A
-        // collected generation fails its open, never silently disappearing.
-        let mut retained = inventory(store);
+        let mut retained = Vec::new();
         let mut files = Vec::new();
         let capture = store.backup_capture_with_metadata(label, control, &mut || {
-            // A retry after a concurrent compaction must discard the first cut.
+            // CURRENT may have switched after the previous attempt. Resample
+            // the complete inventory and discard all descriptors from that cut.
             files.clear();
+            retained = inventory(store);
             let snapshot = store.snapshot();
             let current = &snapshot.generation.name;
-            let head = retained
-                .last_mut()
-                .filter(|g| &g.name == current)
-                .ok_or_else(|| {
-                    sparkles_core::Error::Conflict(
-                        "generation changed before retained capture, retry".into(),
-                    )
-                })?;
-            head.end_seq = snapshot.commit;
             let mut open = |path: String, kind| -> sparkles_core::Result<()> {
                 let absolute = root.join(&path);
                 if !fs::symlink_metadata(&absolute)?.is_file() {
@@ -101,14 +111,29 @@ impl Source {
                     let name = entry.file_name().into_string().map_err(|_| {
                         sparkles_core::Error::Corrupt("invalid generation filename".into())
                     })?;
-                    if !name.ends_with(".tmp") && !entry.file_type()?.is_dir() {
+                    if !name.ends_with(".tmp")
+                        && !name.ends_with(".deleting")
+                        && !name.starts_with("commits.bin.corrupt-")
+                        && !entry.file_type()?.is_dir()
+                    {
                         open(format!("{}/{name}", g.name), FileKind::Immutable)?;
                     }
                 }
             }
-            store.capture_import_journal()
+            metadata()
         })?;
-        let mut source = Self::from(capture);
+        Ok((
+            capture,
+            Self {
+                files,
+                generations: retained,
+            },
+        ))
+    }
+
+    pub fn into_source(self, capture: BackupCapture) -> Source {
+        let mut source = Source::from(capture);
+        let mut files = self.files;
         if !files.iter().any(|f| f.path == "history.json") {
             let bytes = serde_json::to_vec_pretty(
                 &serde_json::json!({"format":1,"datasetId":source.dataset_id}),
@@ -123,8 +148,8 @@ impl Source {
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
         source.files.extend(files);
-        source.retained = retained;
-        Ok(source)
+        source.retained = self.generations;
+        source
     }
 }
 

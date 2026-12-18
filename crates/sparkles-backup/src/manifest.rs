@@ -255,11 +255,7 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     // a feature this build does not know changes what the backup means: refused
     crate::history::validate(m)?;
     let features = sparkles_core::formats::BACKUP_MANIFEST_FEATURES;
-    if let Some(f) = m
-        .requires
-        .iter()
-        .find(|f| *f != crate::history::FEATURE && !features.contains(&f.as_str()))
-    {
+    if let Some(f) = m.requires.iter().find(|f| !features.contains(&f.as_str())) {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             format!(

@@ -236,3 +236,61 @@ async fn encrypted_runs_keep_server_files_and_members_in_the_same_epoch() {
         assert_eq!(fs::read_dir(out.join("databases")).unwrap().count(), 2);
     }
 }
+
+#[tokio::test]
+async fn server_restore_pauses_external_work_and_preserves_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (repo, _) = memory_repo().await;
+    fs::create_dir(root.join("backup")).unwrap();
+    let configs = [
+        (
+            "backup/policies.json",
+            r#"{"format":1,"policies":[{"name":"daily","enabled":true,"repository":"live"}]}"#,
+        ),
+        (
+            "backup/repositories.json",
+            r#"{"format":1,"repositories":[{"name":"live","type":"fs","path":"/live"}]}"#,
+        ),
+        (
+            "backup/repositories.json.live.storage.json",
+            r#"{"format":1,"options":{"contentDefinedChunking":true}}"#,
+        ),
+        (
+            "notifications.json",
+            r#"{"format":1,"enabled":true,"channels":{},"routes":[]}"#,
+        ),
+        (
+            "watches.json",
+            r#"{"format":1,"watches":[{"name":"outbound"}],"cursors":{}}"#,
+        ),
+        (
+            "connections.json",
+            r#"{"format":1,"connections":{"remote":{}}}"#,
+        ),
+    ];
+    for (path, body) in configs {
+        fs::write(root.join(path), body).unwrap();
+    }
+    repo.create_run(
+        vec![member(root, "wiki")],
+        Some(root),
+        &CreateOptions {
+            name: "server".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let out = root.join("out");
+    repo.restore_run("server", &out, &RestoreOptions::default())
+        .await
+        .unwrap();
+    for (path, body) in configs {
+        assert!(!out.join(path).exists(), "{path} is active");
+        assert_eq!(
+            fs::read_to_string(out.join("restore-paused").join(path)).unwrap(),
+            body
+        );
+    }
+}

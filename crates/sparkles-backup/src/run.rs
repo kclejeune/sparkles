@@ -10,8 +10,8 @@ use sparkles_core::{
 };
 use std::{collections::HashSet, fs, path::Path};
 
-pub(crate) const KIND: &str = "sparkles-backup-run";
-pub(crate) const FORMAT: u32 = 3;
+pub(crate) const KIND: &str = formats::BACKUP_RUN.id;
+pub(crate) const FORMAT: u32 = formats::BACKUP_RUN.writes;
 const SERVER_FILES: &[&str] = &[
     "models.json",
     "notifications.json",
@@ -47,7 +47,7 @@ fn secret(path: &str) -> bool {
 }
 
 pub(crate) fn check_version(m: &Manifest) -> Result<()> {
-    if m.format != FORMAT || !m.requires.is_empty() {
+    if !formats::BACKUP_RUN.reads(m.format) || !m.requires.is_empty() {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             "unsupported backup run version or required feature",
@@ -334,6 +334,21 @@ pub(crate) fn check_download(root: &Path, m: &Manifest) -> Result<()> {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    // Keep registrations and their storage pins together. The runtime only
+    // loads the active paths. No startup probe, scheduler, or outbound worker
+    // sees the originals until the operator explicitly reinstates them.
+    for f in &m.files {
+        if f.path.starts_with("backup/")
+            || matches!(
+                f.path.as_str(),
+                "notifications.json" | "watches.json" | "connections.json"
+            )
+        {
+            let paused = root.join("restore-paused").join(&f.path);
+            fs::create_dir_all(paused.parent().expect("paused server file"))?;
+            fs::rename(root.join(&f.path), paused)?;
         }
     }
     Ok(())

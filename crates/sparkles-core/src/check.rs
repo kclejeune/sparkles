@@ -363,40 +363,11 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
             root.display()
         )));
     }
-    let mut c = Checker {
-        root,
-        full: !opts.quick,
-        checks: Vec::new(),
-        current: None,
-        dataset_id: None,
-        base: None,
-        origin: None,
-        meta: None,
-        vocab_len: None,
-        dvocab_len: None,
-        wal: None,
-    };
+    let mut c = Checker::new(root, !opts.quick);
     c.layout();
     if let Some(gen_name) = c.current.clone() {
         let dir = root.join(&gen_name);
-        c.generation(&dir, &gen_name);
-        let mut vocab = c.vocabulary(&dir, &gen_name);
-        c.delta_vocabulary(&dir, &gen_name);
-        let ids = c.permutations(&dir, &gen_name);
-        if c.full {
-            let refs = ids.checked;
-            vocab.run.extend(ids.issues);
-            if vocab.run.errors == 0 {
-                vocab.summary.push_str(&format!(
-                    "; {refs} ids in the permutations checked against it"
-                ));
-            }
-        }
-        let mut done = vocab.run.done(vocab.summary);
-        done.millis = vocab.millis;
-        c.checks.push(done);
-        c.patterns(&dir, &gen_name);
-        c.reifiers(&dir, &gen_name);
+        c.index_files(&dir, &gen_name);
         // the catalog lags the WAL, so it is read first; the full-text index too
         let catalog = std::fs::read(root.join("commits.bin"));
         let t_text = Instant::now();
@@ -495,6 +466,72 @@ struct Checker<'a> {
     vocab_len: Option<u64>,
     dvocab_len: Option<u64>,
     wal: Option<WalInfo>,
+}
+
+impl<'a> Checker<'a> {
+    fn new(root: &'a Path, full: bool) -> Self {
+        Self {
+            root,
+            full,
+            checks: Vec::new(),
+            current: None,
+            dataset_id: None,
+            base: None,
+            origin: None,
+            meta: None,
+            vocab_len: None,
+            dvocab_len: None,
+            wal: None,
+        }
+    }
+
+    fn index_files(&mut self, dir: &Path, name: &str) {
+        self.generation(dir, name);
+        let mut vocab = self.vocabulary(dir, name);
+        self.delta_vocabulary(dir, name);
+        let ids = self.permutations(dir, name);
+        if self.full {
+            let refs = ids.checked;
+            vocab.run.extend(ids.issues);
+            if vocab.run.errors == 0 {
+                vocab.summary.push_str(&format!(
+                    "; {refs} ids in the permutations checked against it"
+                ));
+            }
+        }
+        let mut done = vocab.run.done(vocab.summary);
+        done.millis = vocab.millis;
+        self.checks.push(done);
+        self.patterns(dir, name);
+        self.reifiers(dir, name);
+    }
+}
+
+/// Check one generation independently of CURRENT, including every permutation
+/// block and its vocabulary references. The caller also replays the sealed WAL.
+pub(crate) fn retained_generation(root: &Path, g: &crate::history::GenEntry) -> Result<()> {
+    let mut checker = Checker::new(root, true);
+    checker.base = Some(g.base);
+    checker.index_files(&g.dir, &g.name);
+    checker.wal_check(&g.dir, &g.name);
+    if let Some(check) = checker.checks.iter().find(|c| c.status == Status::Error) {
+        let reason = check
+            .issues
+            .iter()
+            .find(|i| i.status == Status::Error)
+            .map_or(&check.summary, |i| &i.message);
+        return Err(Error::Corrupt(format!(
+            "{}: {}: {reason}",
+            g.name, check.name
+        )));
+    }
+    if checker.wal.is_none_or(|wal| wal.head != g.end) {
+        return Err(Error::Corrupt(format!(
+            "{}: WAL does not reach commit {}",
+            g.name, g.end
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

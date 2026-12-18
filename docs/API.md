@@ -7134,7 +7134,9 @@ generation. With `includeHistory: true`, every selected dataset must be persiste
 on its main branch. The backup includes retained generations, named snapshot pins and
 retention settings from `history.json`. The manifest lists the generation ranges in
 `retained` and requires `retained-history/1`. Capture holds open files for the retained
-generations during transfer so collection cannot remove their contents.
+generations during transfer so collection cannot remove their contents. Restore checks
+the indexes and replays the logs before publication. The first normal open resumes
+retention, so an unpinned generation that aged out in storage can then expire.
 
 **In-memory datasets.** An in-memory dataset has no files to copy, so its backup builds
 them first. The task takes a snapshot of the head commit under the writer lock and writes
@@ -7320,6 +7322,13 @@ can inspect, verify or delete a run through the backup routes using its
 `sparkles backup restore-server RUN --repo REPO --data DIR`. The target must be
 absent or empty. Sparkles installs the catalog only after it checks the files and
 opens every restored dataset.
+
+Restore places backup policies, repository registrations and their storage requirements,
+notifications, watches and connections under `restore-paused/` in the target directory.
+The server leaves those files inactive. To resume external work, stop the server,
+review the destinations and credentials, and move the selected files back to their
+original relative paths. Restore each registration with its storage requirements
+before enabling policies that use it.
 
 `POST /$/repositories/{repo}/copy` requires a different, writable `destination`.
 The optional `names`, `dataset` and RFC 3339 `since` filters apply together. An omitted

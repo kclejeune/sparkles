@@ -435,7 +435,12 @@ impl Repository {
         let (dir, opts) = (tmp.to_path_buf(), o.store_opts.clone());
         let retained = m.retained.clone();
         let (head, quads, id) = blocking(move || {
-            let s = Store::open(&dir, opts)?;
+            let s = if retained.is_empty() {
+                Store::open(&dir, opts)?
+            } else {
+                Store::open_for_restore_verification(&dir, opts, dataset_id)
+                    .map_err(|e| BackupError::new(Code::RestoreMismatch, e.to_string()))?
+            };
             crate::history::check_restored(&s, &retained)?;
             let r = (s.head_commit().seq, s.snapshot().len(), s.dataset_id());
             drop(s);
