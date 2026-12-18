@@ -2008,12 +2008,12 @@ fn text_highlight_strict_decode() {
 #[cfg(feature = "geo")]
 #[test]
 fn geo_search_join_knn_and_spatialf_cumulative_credit_strict_decode() {
-    // 180 distinct moderate LINESTRING geometries (~700 B WKT each, individually fitting
-    // easily under 128 KiB, collectively exhausting the budget when retained in
-    // `Literals::memo`, `Rechecked::memo`, or `geo::join::Side`).
+    // The fallback cursor clears its memo every 64 entries. Make one window
+    // exceed the budget while five geometries and their decode scratch still fit.
+    // Exhaustion must depend on live entries, not the total number ever seen.
     let make_line = |idx: usize| -> String {
         let mut s = String::from("LINESTRING(");
-        for j in 0..40 {
+        for j in 0..160 {
             if j > 0 {
                 s.push_str(", ");
             }
@@ -2039,7 +2039,7 @@ fn geo_search_join_knn_and_spatialf_cumulative_credit_strict_decode() {
         many_ttl.push_str(&format!("ex:f{i} geo:asWKT \"{wkt}\"^^geo:wktLiteral .\n"));
     }
 
-    // 1. Fallback `Literals::entry` cumulative retention (pause geo build -> scan_fallback).
+    // 1. Fallback classification while the spatial index build is paused.
     let small_store = store_with_turtle(&small_ttl, true);
     small_store.pause_geo_build(true);
     small_store
@@ -2060,14 +2060,14 @@ fn geo_search_join_knn_and_spatialf_cumulative_credit_strict_decode() {
         &small_store,
         search_q,
         budget,
-        "geo fallback Literals cumulative control",
+        "geo fallback window cumulative control",
         true,
     );
     run_select_both_modes(
         &many_store,
         search_q,
         budget,
-        "geo fallback Literals cumulative refusal",
+        "geo fallback window cumulative refusal",
         false,
     );
 

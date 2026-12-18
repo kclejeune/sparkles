@@ -1273,13 +1273,28 @@ fn native_json_writer_matches_document_values_for_all_result_kinds() {
         quads.push(t.clone().in_graph(graph));
     }
     parts.quads = quads;
-    parts._graph_credit = Some(copy_credit.into_output(&context));
+    // This synthetic result now has a named-graph template's output shape.
+    parts.named_graphs = true;
+    parts
+        ._graph_credit
+        .as_mut()
+        .unwrap()
+        .absorb_charge(&mut Some(copy_credit))
+        .unwrap();
     let r = parts.freeze().unwrap();
     for send in [None, Some(r.triples().len()), Some(r.triples().len() + 2)] {
         let mut out = Vec::new();
         results::write_native_json(&r, &mut out, send, None).unwrap();
         let got: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(got, document(&r, send));
+        let rows = got["quads"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row.as_array().unwrap().len() == 4));
+        if send.is_none() {
+            let graphs = &rows[r.triples().len()..];
+            assert!(graphs[0][3].is_null());
+            assert!(!graphs[1][3].is_null());
+            assert!(!graphs[2][3].is_null());
+        }
     }
     let mut out = Vec::new();
     results::write_native_json(
