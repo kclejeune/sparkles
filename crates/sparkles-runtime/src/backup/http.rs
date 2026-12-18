@@ -650,14 +650,7 @@ async fn remove_repository(
     }
     let removed = edit_repository(&b, {
         let name = name.clone();
-        move |b| {
-            let removed = b.registry.remove_repository(Some(&b.dir), &name)?;
-            if removed {
-                let path = b.dir.join(super::registry::REPOSITORIES_FILE);
-                sparkles_backup::RepositoryOptions::default().register(&path, &name)?;
-            }
-            Ok(removed)
-        }
+        move |b| b.registry.remove_repository(Some(&b.dir), &name)
     })
     .await?;
     if !removed {

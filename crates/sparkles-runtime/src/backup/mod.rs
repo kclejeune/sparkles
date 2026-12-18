@@ -110,7 +110,8 @@ impl BackupState {
         if let (Some(f), Some(p)) = (&file, &config_path) {
             validate_file(f, data_dir).with_context(|| format!("backup config {}", p.display()))?;
         }
-        let registry = registry::Registry::load_configured(&dir, file.as_ref())?;
+        let registry = registry::Registry::load_configured(&dir, file.as_ref())?
+            .with_config_path(config_path.clone());
         let max_tasks = max_tasks.max(1);
         let policies = policies::Policies::load(&dir, &registry)?;
         let mut forbid = vec![data_dir.to_path_buf()];
@@ -338,8 +339,13 @@ impl BackupState {
             let entry = repos
                 .get(name)
                 .ok_or_else(|| registry::no_such_repository(name))?;
-            if let Some(repo) = &entry.opened {
-                return Ok(repo.clone());
+            if let Some(repo) = entry.opened.clone() {
+                let source = entry.source;
+                drop(repos);
+                self.registry
+                    .storage_options(name, source)?
+                    .check_marker(repo.marker())?;
+                return Ok(repo);
             }
             (entry.generation(), entry.opening_gate())
         };
@@ -361,24 +367,18 @@ impl BackupState {
             if e.generation() != generation {
                 return Err(configuration_changed());
             }
-            if let Some(r) = &e.opened {
-                return Ok(r.clone());
+            if let Some(repo) = e.opened.clone() {
+                let source = e.source;
+                drop(repos);
+                self.registry
+                    .storage_options(name, source)?
+                    .check_marker(repo.marker())?;
+                return Ok(repo);
             }
             (e.config.clone(), e.id, e.source, e.encryption().cloned())
         };
         let env = self.open_env(&cfg, source, known.is_none() && !cfg.readonly);
-        let options = match source {
-            ConfigSource::Config => self
-                .config_path
-                .as_deref()
-                .map(|path| sparkles_backup::RepositoryOptions::registered(path, name))
-                .transpose()?
-                .unwrap_or_default(),
-            ConfigSource::Api => sparkles_backup::RepositoryOptions::registered(
-                &self.dir.join(registry::REPOSITORIES_FILE),
-                name,
-            )?,
-        };
+        let options = self.registry.storage_options(name, source)?;
         let opened = match self.prepare(&cfg, source) {
             Ok(c) => {
                 if let Some(settings) = &encryption {

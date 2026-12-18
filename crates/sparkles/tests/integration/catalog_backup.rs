@@ -463,3 +463,49 @@ fn main_backups_reserve_blank_node_ordinals_after_merged_branches_are_deleted() 
         );
     }
 }
+
+#[test]
+fn catalog_enforces_storage_requirements_even_after_caching() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data");
+    let cat = Catalog::open(&root, Default::default()).unwrap();
+    let repos = cat.repositories().unwrap();
+    repos
+        .add(config("local", &dir.path().join("repo")))
+        .unwrap();
+    repos.open("local").unwrap();
+    backup::RepositoryOptions {
+        content_defined_chunking: true,
+        ..Default::default()
+    }
+    .register(&root.join("backup/repositories.json"), "local")
+    .unwrap();
+    let policy: backup::PolicyConfig = serde_json::from_value(serde_json::json!({
+        "name":"nightly", "repository":"local", "datasets":["*"], "schedule":"every 1h",
+        "retention":{"maxCount":1,"minCount":1}
+    }))
+    .unwrap();
+    let opened = repos.open("local").is_ok();
+    let retained = cat.apply_retention(&policy, false).is_ok();
+    assert_eq!((opened, retained), (false, false));
+    drop(repos);
+    drop(cat);
+    let cat = Catalog::open(&root, Default::default()).unwrap();
+    let repos = cat.repositories().unwrap();
+    assert!(repos.open("local").is_err());
+    assert!(cat.apply_retention(&policy, false).is_err());
+    assert!(repos.remove("local").unwrap());
+    assert!(
+        !root
+            .join("backup/repositories.json.local.storage.json")
+            .exists()
+    );
+    repos.add(config("new", &dir.path().join("new"))).unwrap();
+    backup::RepositoryOptions {
+        content_defined_chunking: true,
+        ..Default::default()
+    }
+    .register(&root.join("backup/repositories.json"), "new")
+    .unwrap();
+    assert!(repos.open("new").unwrap().marker().chunking.is_some());
+}
