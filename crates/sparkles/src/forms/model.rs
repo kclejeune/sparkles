@@ -1398,7 +1398,7 @@ struct Limits {
 impl Limits {
     fn of(opts: &QueryOptions) -> Result<Self> {
         let read = Preparation::for_request(opts)?;
-        let held = Arc::new(Mutex::new(read.reserve(512)?));
+        let held = Self::copy_storage(&read)?;
         Ok(Self {
             deadline: read.control().deadline,
             read,
@@ -1410,11 +1410,15 @@ impl Limits {
         })
     }
 
+    fn copy_storage(read: &Preparation) -> Result<Arc<Mutex<Reservation>>> {
+        Ok(Arc::new(Mutex::new(read.reserve(512)?)))
+    }
+
     // A retry or conflict check owns its own copies while sharing the same
     // root. Releasing a prior model frees its copies before the next retry.
     fn for_state(&self) -> Result<Self> {
         Ok(Self {
-            held: Arc::new(Mutex::new(self.read.reserve(512)?)),
+            held: Self::copy_storage(&self.read)?,
             view: None,
             ..self.clone()
         })
@@ -1770,6 +1774,21 @@ impl<'a> Reader<'a> {
             snap,
             access,
             limits,
+        })
+    }
+
+    // A comparison borrows the same selected view. Only its input values
+    // are temporary. Placement keys and conflict copies have their own owners.
+    fn for_comparison(&self) -> Result<Self> {
+        Ok(Self {
+            scope: self.scope,
+            snap: self.snap.clone(),
+            access: self.access,
+            masked: self.masked,
+            limits: Limits {
+                held: Limits::copy_storage(&self.limits.read)?,
+                ..self.limits.clone()
+            },
         })
     }
 

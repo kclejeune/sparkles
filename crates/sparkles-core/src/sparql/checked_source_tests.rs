@@ -5570,9 +5570,16 @@ fn c29_checked_planning_requires_a_restricted_memory_bounded_read() {
         Graphs::Only(GraphRule::new(["urn:allowed"], &[])),
         Graphs::none(),
     );
+    let mut rules = Arc::unwrap_or_clone(secret_policy().triples.unwrap());
+    rules.rules[0].read = Graphs::All;
+    let write_only = GraphAccess::with_triples(Graphs::All, Graphs::none(), rules);
+    assert!(write_only.reads_everything());
+    assert!(write_only.triples.as_ref().unwrap().limits_writes());
     for (policy, bytes, checked) in [
         (restricted.clone(), None, false),
         (GraphAccess::all(), Some(8 << 20), false),
+        (write_only, Some(8 << 20), false),
+        (secret_policy(), Some(8 << 20), true),
         (restricted, Some(8 << 20), true),
     ] {
         let opts = QueryOptions {

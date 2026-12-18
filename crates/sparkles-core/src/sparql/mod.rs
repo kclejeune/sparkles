@@ -1168,7 +1168,7 @@ fn make_ctx_input_policy(
         (None, Some(policy))
             if inherited.is_none()
                 && (parent.is_some() || opts.has_preparation_budget())
-                && (!policy.reads_all() || policy.triples.is_some() || policy.has_guards()) =>
+                && (!policy.reads_everything() || policy.has_guards()) =>
         {
             // The source's ledger now forwards every charge, starting with
             // permission binding. Do not attach the same parent again below.
@@ -1967,36 +1967,43 @@ pub(crate) fn query_prepared_pattern_source<T>(
         .saturating_add(len.saturating_mul(copies).saturating_mul(8))
         .saturating_add(16 << 10);
     let mut held = preparation.reserve(syntax)?;
-    // Each prefixed name needs a colon. Count even colons in literals and
-    // explicit IRIs, but never reserve the square of the whole source. The
-    // parser enforces its cumulative limit even on grammar backtracking.
-    let bound = len
-        .saturating_add(colons.saturating_mul(longest_prefix as u64))
-        .saturating_mul(2);
+    // Count even colons in literals and explicit IRIs. This estimates the
+    // first reservation only. A registered aggregate can parse its argument
+    // several times, and the parser counts resolved bytes on every attempt.
     let per_iri = copies.saturating_mul(8);
-    let maximum = bound.saturating_mul(per_iri);
-    let maximum = if preparation.grant().is_some() {
-        maximum.min(preparation.available_room() / 2)
-    } else {
-        maximum
-    };
-    let (admitted, expansion) = preparation.reserve_up_to(maximum)?;
-    held.merge(expansion);
-    let iri_limit = admitted / per_iri;
+    let estimate = len
+        .saturating_add(colons.saturating_mul(longest_prefix as u64))
+        .saturating_mul(2)
+        .saturating_mul(per_iri);
+    let mut cap = preparation.available_room();
+    if preparation.grant().is_some() {
+        cap /= 2;
+    }
     depth::with_parser_stack(q, move || {
-        let (parsed, levels) = parse_query_inner_with_depth(
-            q,
-            None,
-            &[],
-            Some(usize::try_from(iri_limit).unwrap_or(usize::MAX)),
-            Vec::new(),
-        )
-        .map_err(|error| match error {
-            Error::SparqlSyntax(ref e) if e.is_resolved_iri_limit_exceeded() => {
-                preparation.exhausted()
+        let mut request = estimate.min(cap);
+        let (parsed, levels) = loop {
+            let (admitted, expansion) = preparation.reserve_up_to(request)?;
+            match parse_query_inner_with_depth(
+                q,
+                None,
+                &[],
+                Some(usize::try_from(admitted / per_iri).unwrap_or(usize::MAX)),
+                Vec::new(),
+            ) {
+                Err(Error::SparqlSyntax(e)) if e.is_resolved_iri_limit_exceeded() => {
+                    // Drop this attempt's credit before retrying. A partial
+                    // admission or the pool cap leaves no room to grow.
+                    if admitted < request || request == cap {
+                        return Err(preparation.exhausted());
+                    }
+                    request = request.saturating_mul(2).min(cap);
+                }
+                result => {
+                    held.merge(expansion);
+                    break result?;
+                }
             }
-            other => other,
-        })?;
+        };
         depth::with_stack(levels, move || {
             // Destroy the algebra before returning its storage credit on any exit.
             let mut syntax_credit = held;

@@ -1399,3 +1399,32 @@ fn c29_prefix_admission_leaves_room_for_wide_in_expression() {
     drop(prep);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn c29_registered_aggregate_backtracking_matches_legacy_pattern() {
+    let snap = crate::store::Store::in_memory(Default::default()).snapshot();
+    let access = owned_by("alice");
+    let rules = access.triples.as_ref().unwrap();
+    let mut protection = (*rules.rules[0].protection).clone();
+    let pattern = format!(
+        "{{ SELECT (<http://jena.apache.org/ARQ/function#var_pop>(STRLEN(STR(<urn:{}>))) AS ?variance) WHERE {{}} }}",
+        "x".repeat(1024)
+    );
+    protection.pattern = Some(pattern.clone());
+    let legacy =
+        crate::access::triples::passes(&snap, &protection, &rules.caller, &rules.limits).unwrap();
+    assert!(matches!(legacy, Passes::All));
+    let prep = Preparation::new(Control::none(), 16 << 20).unwrap();
+    let before = prep.used();
+    let checked = passes(
+        &snap,
+        &protection,
+        &pattern,
+        &rules.caller,
+        &rules.limits,
+        &prep,
+    )
+    .unwrap();
+    assert!(matches!(checked, Pass::All));
+    assert_eq!(before, prep.used());
+}

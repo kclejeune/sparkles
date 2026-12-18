@@ -192,32 +192,34 @@ Provider chains deeper than 64 embedded policies refuse.
 
 Protection patterns use the same checked source and allowance as the enclosing
 permission view. Before parsing, preparation admits source-dependent scratch and
-sets a cumulative limit on resolved IRIs from the source and declared prefixes.
+estimates resolved IRI storage from the source and declared prefixes. If parser
+backtracking exhausts that estimate, a retry must first admit a larger allowance.
 Parsing, measurement and algebra destruction use the cursor parser's stack
 protection. An allocation-free traversal measures the retained syntax and releases
-surplus expansion credit before the checked planner and executor admit their own allocations. The pass
-set shares the allowance with the still-live query result. Conservative syntax
-admission can refuse a pattern whose final plan alone would fit.
+surplus expansion credit before the checked planner and executor admit their
+own allocations. The pass set shares the allowance with the still-live query
+result. Conservative syntax admission can refuse a pattern whose final plan
+alone would fit.
 
 Phase 3 applies this contract to restricted eager, prepared and cursor queries
 with a memory cap, pool or grant. In-process `SERVICE` cursors admit their guards
 against the caller's remaining allowance. A timeout or cancellation token alone
-keeps ordinary planning and caching, as does an unrestricted policy without
-triple rules or guards. A cursor's own deadline excludes consumer pauses. An
-independently prepared source keeps its original absolute deadline.
-The query context retains the mask and bound policy. Dataset
-snapshots pinned independently before a query keep their existing ownership. Exact
+keeps ordinary planning and caching. A policy that permits every read and has
+no guards also keeps this path, even with write-only triple rules. A cursor's
+own deadline excludes consumer pauses. An independently prepared source keeps
+its original absolute deadline. The query context retains the mask and bound
+policy. Dataset snapshots pinned before a query keep their existing ownership. Exact
 evidence references use `Store::snapshot_of_branch_limited` and `masked_controlled`
 under a shared preparation. Unsupported providers yield incomplete evidence.
 
 Form reads use controlled scans, graph and predicate keys, value decoding and
 permission masks. Historical forms retain the selected state through the read.
 Flat fields admit value vectors and temporary sort keys before allocation.
-A conflict comparison retains its output separately from temporary keys through
-the preview or save handoff. Nested traversal spends its preparation units from
-the same request. Source-shape
-parsing and prefix metadata remain under U02 item 614. The limits cover the physical
-reader and nested traversal, without imposing a total SHACL heap limit.
+Each field comparison releases its input values when it finishes. Conflict
+copies stay charged through the preview or save handoff. Nested traversal spends
+its preparation units from the same request. Source-shape parsing and prefix
+metadata remain under U02 item 614. The limits cover the physical reader and
+nested traversal, without imposing a total SHACL heap limit.
 
 Controlled delta-vocabulary lookup probes the vocabulary's index once, holding its
 read lock only for that probe. A key longer than 1 MiB is instead compared entry by

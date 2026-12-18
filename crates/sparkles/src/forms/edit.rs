@@ -1334,7 +1334,8 @@ impl Guard {
                 want.sort_unstable();
                 want.dedup();
             }
-            let planned = placed(&read.values(&c.focus, &c.path)?, prep, &mut held)?;
+            let input = read.for_comparison()?;
+            let planned = placed(&input.values(&c.focus, &c.path)?, prep, &mut held)?;
             checks.push(Check {
                 changed: c,
                 want,
@@ -1393,6 +1394,7 @@ impl Guard {
         };
         let mut stale = false;
         for a in &self.anchors {
+            let read = read.for_comparison()?;
             let values = read.values(&a.parent, &a.path)?;
             // a child's new values go to a graph that its type or its edge decides
             if let Some(edge) = values.iter().find(|v| v.term == a.child) {
@@ -1403,7 +1405,7 @@ impl Guard {
                     Some(
                         edge.graph
                             .as_deref()
-                            .map(|g| prep.copy_string(g, &mut current.held.lock()))
+                            .map(|g| prep.copy_string(g, &mut read.limits.held.lock()))
                             .transpose()?,
                     ),
                 )?;
@@ -1424,6 +1426,7 @@ impl Guard {
             }
         }
         for c in &self.checks {
+            let read = read.for_comparison()?;
             let values = read.values(&c.changed.focus, &c.changed.path)?;
             let now = keys(&read, &values, c.changed.list)?;
             if !now.rows.iter().map(|row| &row.0).eq(&c.want) {
@@ -1524,5 +1527,54 @@ fn c29_conflict_copy_outlives_the_comparison_reader() {
     assert!(limits.read.used() >= before + 4096);
     assert_eq!(limits.read.used(), before + conflicts.held.bytes());
     drop(conflicts);
+    assert_eq!(limits.read.used(), before);
+}
+
+#[cfg(test)]
+#[test]
+fn c29_guard_releases_each_fields_comparison_inputs() {
+    let ds = Dataset::memory();
+    ds.update(
+        r#"PREFIX sh: <http://www.w3.org/ns/shacl#>
+        INSERT DATA {
+          GRAPH <urn:shapes> { <urn:S> sh:targetNode <urn:focus> ;
+            sh:property [ sh:path <urn:p> ], [ sh:path <urn:q> ] }
+          GRAPH <urn:data> { <urn:focus> <urn:p> "first" ; <urn:q> "second" }
+        }"#,
+    )
+    .unwrap();
+    let mut change = FormChange {
+        focus: "urn:focus".into(),
+        settings: FormSettings {
+            shapes: ShapesSource::Graphs,
+            graphs: vec!["urn:shapes".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for field in ["<urn:p>", "<urn:q>"] {
+        change.expect.insert(field.into(), vec![]);
+        change.changes.push(FieldChange {
+            field: field.into(),
+            add: vec![Term::Literal(oxrdf::Literal::from(1))],
+            ..Default::default()
+        });
+    }
+    let opts = QueryOptions {
+        max_memory_bytes: Some(8 << 20),
+        ..Default::default()
+    };
+    let limits = Limits::of(&opts).unwrap();
+    let built = ds
+        .forms()
+        .build_for(&ds.store().snapshot(), &change, &opts, &limits)
+        .unwrap();
+    let mut plan = built.plan(&change, false).unwrap();
+    let before = limits.read.used();
+    let guard = Guard::of(&built, &mut plan, &change).unwrap();
+    assert_eq!(guard.checks.len(), 2);
+    assert!(guard.checks.iter().all(|c| c.planned.len() == 1));
+    assert_eq!(limits.read.used(), before + guard._held.bytes());
+    drop(guard);
     assert_eq!(limits.read.used(), before);
 }
