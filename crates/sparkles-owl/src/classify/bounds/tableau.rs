@@ -6881,7 +6881,7 @@ impl<'m> Search<'_, '_, 'm> {
         let sgrown = self.queue(slen, scap, size_of::<u32>())?;
         self.node_stamp.reserve_exact(sgrown - slen);
         let y = self.st.nodes.len() as u32;
-        self.mem.nodes.set(self.mem.nodes.get() + bytes);
+        let live = self.mem.track_live(bytes, self.s)?;
         self.st.nodes.push(Rc::new(Node {
             parent,
             up: Vec::new(),
@@ -6907,7 +6907,7 @@ impl<'m> Search<'_, '_, 'm> {
             atoms_sig: 0,
             links_sig: 0,
             bytes,
-            live: self.mem.nodes.clone(),
+            live,
         }));
         self.node_stamp.push(self.cur_epoch);
         if parent != u32::MAX {

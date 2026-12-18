@@ -2976,6 +2976,33 @@ fn lazy_inverse_blocker_bucket_polls_with_counted_nominals() {
 }
 
 #[test]
+fn node_charge_must_still_fit_after_both_queues_grow() {
+    scratch(|setup| {
+        let mut kb = Kb::read(&[], setup).unwrap().unwrap();
+        let admit = |n| n <= CHUNK;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: setup.limits,
+            work: Cell::new(0),
+        };
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, &s, &mut work);
+        // The node fits alone, as do the two new buffers together.
+        search.mem.take(CHUNK - 2 * size_of::<Node>(), &s).unwrap();
+        assert!(matches!(
+            search.alloc_node(u32::MAX, false, 0),
+            Err(Stop::Fail(Error::Memory { .. }))
+        ));
+        assert!(search.st.nodes.capacity() > 0 && search.node_stamp.capacity() > 0);
+        assert!(search.st.nodes.is_empty() && search.node_stamp.is_empty());
+        assert_eq!(search.mem.nodes.get(), 0);
+        drop(search);
+        assert_eq!(meter.live(), 0);
+    });
+}
+
+#[test]
 fn worker_candidate_and_model_buffers_release_partial_admission() {
     let cap = Cell::new(512);
     let admit = |n| n <= cap.get();
