@@ -5282,6 +5282,26 @@ fn small_mixed_remainder(
     splits >= 2 && unsat == 0 && types != 0 && classes.saturating_add(types) <= 32
 }
 
+/// Rotating a counted witness can rebuild a large module even when
+/// just one class remains open. Give the cheaper global and targeted
+/// choices time to shrink it first. Settlement still has to prove or
+/// refute each surviving pair before the certificate can close.
+fn small_class_remainder(
+    splits: usize,
+    (unsat, _, pairs, types): (usize, usize, usize, usize),
+    counted: bool,
+    moved_unions: bool,
+) -> bool {
+    unsat == 0
+        && types == 0
+        && pairs <= 3
+        && if counted {
+            moved_unions && splits >= 8
+        } else {
+            splits >= 4
+        }
+}
+
 /// Keep a medium lower bound only on an unrestricted run with room
 /// for a second state. The first is already charged in `live` and stays
 /// charged until it is returned or dropped before a refinement.
@@ -6885,12 +6905,14 @@ fn classify_inner(
                 // splits, try the existing exact module settlement. A
                 // refusal leaves every open pair for the fallback.
                 if large_ontology
-                    && cap.split >= 4
-                    && !cap.apart()
-                    && cap.open_work().0 == 0
-                    && cap.open_work().2 <= 3
                     && triggers.len() > 64
-                    && slots.is_empty()
+                    && !cap.apart()
+                    && small_class_remainder(
+                        cap.split,
+                        cap.open_work(),
+                        !slots.is_empty(),
+                        refined_unions,
+                    )
                 {
                     return Ok(SplitRun::Stop);
                 }
@@ -7474,8 +7496,16 @@ fn classify_inner(
             if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
                 let heavy_lower = released_lower.get().max(lower_bytes.get()) >= 256 * 1024 * 1024;
-                let max_rot =
-                    split::max_union_group_size(&heads).clamp(2, if heavy_lower { 3 } else { 6 });
+                // With large counted modules and lifted unions, move on
+                // to targeted avoidance after the first two rotations.
+                let rotation_limit = if heavy_lower && refined_unions && !slots.is_empty() {
+                    2
+                } else if heavy_lower {
+                    3
+                } else {
+                    6
+                };
+                let max_rot = split::max_union_group_size(&heads).clamp(2, rotation_limit);
                 let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
                 // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick

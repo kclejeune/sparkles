@@ -7400,6 +7400,19 @@ fn medium_lower_requires_headroom_and_an_unbounded_schedule() {
 }
 
 #[test]
+fn counted_class_handoff_waits_for_targeted_choices_and_settled_types() {
+    let small = (0, 3, 3, 0);
+    assert!(small_class_remainder(4, small, false, false));
+    assert!(!small_class_remainder(3, small, false, false));
+    assert!(!small_class_remainder(7, small, true, true));
+    assert!(!small_class_remainder(8, small, true, false));
+    assert!(small_class_remainder(8, small, true, true));
+    for open in [(1, 3, 3, 0), (0, 3, 4, 0), (0, 3, 3, 1)] {
+        assert!(!small_class_remainder(8, open, true, true));
+    }
+}
+
+#[test]
 fn mixed_split_handoff_requires_a_finite_small_ledger() {
     assert!(small_mixed_remainder(2, (0, 6, 12, 16)));
     assert!(small_mixed_remainder(3, (0, 1, 1, 31)));
