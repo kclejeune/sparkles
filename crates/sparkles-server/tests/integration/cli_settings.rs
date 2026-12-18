@@ -127,7 +127,10 @@ fn settings_file_restart_reload_and_declared_datasets() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("everything"));
+    // Startup validates settings alongside model secrets and redacts input values.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid settings"), "{stderr}");
+    assert!(!stderr.contains("everything"), "{stderr}");
 
     std::fs::write(
         &f,
@@ -192,7 +195,16 @@ fn settings_file_restart_reload_and_declared_datasets() {
     )
     .unwrap();
     s.hup();
-    eventually(|| s.call("GET", "/$/settings", None).1["error"].is_string());
+    // SIGHUP stages settings and models together and reports rejection under models.
+    eventually(|| {
+        let (_, status) = s.call("GET", "/$/settings", None);
+        let Some(error) = status["models"]["error"].as_str() else {
+            return false;
+        };
+        assert!(error.contains("invalid settings file"), "{status}");
+        assert!(!error.contains("everything"), "{status}");
+        true
+    });
     let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 40);
     assert_eq!(v["effective"]["explain"], true);
