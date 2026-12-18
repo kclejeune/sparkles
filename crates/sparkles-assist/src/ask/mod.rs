@@ -373,6 +373,8 @@ struct Ground {
     stable: String,
     /// the context of this question, after `stable`
     context: String,
+    /// Evidence specific to a model clarification, appended after the original question.
+    clarification_use: String,
     /// a mention that links `ambiguous`, with its candidates
     ambiguous: Option<(String, Vec<Value>)>,
     /// the best stored example's query, when its score reaches `example_score`
@@ -569,6 +571,16 @@ impl Asking<'_, '_> {
         prompt: &Prompt,
         out: &crate::models::OutputSchema,
     ) -> Result<(Value, Level, Pair), (&'static str, String)> {
+        self.call_with_turns(role, prompt, out, None)
+    }
+
+    fn call_with_turns(
+        &mut self,
+        role: Role,
+        prompt: &Prompt,
+        out: &crate::models::OutputSchema,
+        turns: Option<&[String]>,
+    ) -> Result<(Value, Level, Pair), (&'static str, String)> {
         loop {
             if self.cancelled() {
                 return Err(("cancelled", "the ask was cancelled".into()));
@@ -594,10 +606,12 @@ impl Asking<'_, '_> {
             let admission: Option<&dyn crate::models::admission::Admission> =
                 if self.fenced { Some(&fence) } else { None };
             let on_abandoned = self.abandoned_usage_cb(&pair);
-            match self.models.call_prompt_with_cancel_and_abandoned(
+            // A fallback provider gets its own prompt layout, even after a failure.
+            match self.models.call_prompt_with_turns(
                 Some(role),
                 &pair,
                 prompt,
+                turns.filter(|_| self.gemini_turns(&pair)),
                 out,
                 self.deadline,
                 admission,
@@ -951,6 +965,9 @@ impl Asking<'_, '_> {
             notes.push(t);
         }
         if let Some(c) = &self.o.clarification {
+            if !ground.clarification_use.is_empty() {
+                notes.push(prompts::data_block(&ground.clarification_use));
+            }
             notes.push(format!(
                 "The person answered a clarification with: {}. Use that reading and do not ask again.",
                 prompts::data_block(c)
@@ -1178,27 +1195,29 @@ impl Asking<'_, '_> {
             .filter_map(|e| e["candidates"][0]["iri"].as_str())
             .map(|i| grounding::expanded(i, &link_prefixes))
             .collect();
+        let mut clarification_use = String::new();
         if !small {
             let words = crate::mcp::relevance::words(&self.o.question);
-            let mut iris: Vec<String> = Vec::new();
-            if let Some(a) = self
+            let answer = self
                 .o
                 .clarification
                 .as_deref()
-                .and_then(|a| grounding::answered_iri(a, &link_prefixes))
-            {
-                iris.push(a);
-            }
-            for e in &entities {
-                if matches!(e["verdict"].as_str(), Some("exact" | "ambiguous"))
-                    && let Some(i) = e["candidates"][0]["iri"].as_str()
-                {
-                    iris.push(grounding::expanded(i, &link_prefixes));
-                }
-            }
+                .and_then(|a| grounding::answered_iri(a, &link_prefixes));
+            // A linker clarification happens before any draft. A model clarification
+            // instead follows an existing draft, so keep its original grounding intact
+            // and append any new evidence within the same entity budget.
             let mut seen = std::collections::BTreeSet::new();
-            iris.retain(|i| seen.insert(i.clone()));
-            iris.truncate(MAX_USAGE_ENTITIES);
+            let mut iris: Vec<_> = answer
+                .iter()
+                .filter(|_| ambiguous.is_some() || !self.gemini_grounding())
+                .chain(&usage_entities)
+                .filter(|i| seen.insert(*i))
+                .take(MAX_USAGE_ENTITIES)
+                .cloned()
+                .collect();
+            let extra = answer
+                .as_ref()
+                .filter(|a| iris.len() < MAX_USAGE_ENTITIES && !iris.contains(a));
             let classes = grounding::matched_classes(
                 &classes,
                 &words,
@@ -1206,8 +1225,14 @@ impl Asking<'_, '_> {
                 MAX_USAGE_CLASSES,
             );
             let prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
-            let section = self.predicate_use(&iris, &classes, &words, &prefixes);
-            if !section.is_empty() {
+            let scope = self.usage_scope();
+            let section = self.predicate_use(&scope, &iris, &classes, &words, &prefixes);
+            if let Some(a) = extra {
+                clarification_use =
+                    self.predicate_use(&scope, std::slice::from_ref(a), &[], &words, &prefixes);
+                iris.push(a.clone());
+            }
+            if !section.is_empty() || !clarification_use.is_empty() {
                 ctx.push_str(&section);
                 ground_event["predicateUse"] = json!({ "entities": &iris, "classes": classes });
             }
@@ -1284,6 +1309,7 @@ impl Asking<'_, '_> {
         Ground {
             stable,
             context: ctx,
+            clarification_use,
             ambiguous,
             best_example,
             exact,
@@ -1422,6 +1448,7 @@ impl Asking<'_, '_> {
         Ground {
             stable: String::new(),
             context: String::new(),
+            clarification_use: String::new(),
             ambiguous: linked.ambiguous,
             best_example: None,
             exact: linked.exact,
@@ -1574,6 +1601,7 @@ impl Asking<'_, '_> {
     /// Each query is bounded, and one that fails or times out only leaves its line out.
     fn predicate_use(
         &self,
+        scope: &UsageScope,
         entities: &[String],
         classes: &[String],
         words: &std::collections::BTreeSet<String>,
@@ -1593,7 +1621,6 @@ impl Asking<'_, '_> {
             (!ranked.is_empty())
                 .then(|| format!("{subject}: {}\n", grounding::grouped(&ranked, prefixes)))
         };
-        let scope = self.usage_scope();
         let view = |pattern: &str, g: &str| scope.view(pattern, g);
         let mut lines = String::new();
         for e in entities.iter().filter(|e| grounding::safe_iri(e)) {
@@ -1691,6 +1718,7 @@ impl Asking<'_, '_> {
         &mut self,
         first: Drafted,
         prompt: &Prompt,
+        turns: Option<&[String]>,
         schema: &crate::models::OutputSchema,
     ) -> Drafted {
         if normalize(&first.0).clarify.is_some() && self.o.clarification.is_none() {
@@ -1698,7 +1726,7 @@ impl Asking<'_, '_> {
         }
         let mut drafted = vec![first];
         while drafted.len() < self.o.drafts.min(MAX_DRAFTS) && self.room() {
-            match self.call(Role::Draft, prompt, schema) {
+            match self.call_with_turns(Role::Draft, prompt, schema, turns) {
                 Ok(x) => drafted.push((x.0, x.1, x.2, None)),
                 Err(_) => break,
             }
@@ -1750,7 +1778,28 @@ impl Asking<'_, '_> {
         drafted.swap_remove(chosen)
     }
 
+    fn gemini_turns(&self, pair: &Pair) -> bool {
+        pair.model.starts_with("gemini-")
+            && self
+                .models
+                .provider(&pair.provider)
+                .is_some_and(|p| p.follows_up())
+    }
+
+    fn gemini_grounding(&self) -> bool {
+        self.pair(Role::Draft)
+            .is_some_and(|pair| self.gemini_turns(&pair))
+    }
+
     fn draft_turns(&mut self, ground: &Ground, notes: &[String], context_tokens: u64) -> Value {
+        // An opt-in Gemini chat uses one message per stable prefix. Keep the
+        // transcript local to this ask. No cross-request state or provider cache
+        // handle survives a change of caller, data or permissions.
+        let split = [Role::Draft, Role::Repair]
+            .into_iter()
+            .any(|role| self.list(role).iter().any(|pair| self.gemini_turns(pair)));
+        let mut turns = None;
+        let mut was_scoped = false;
         let mut repair: Option<String> = None;
         let mut repairs = 0;
         let mut attempt = 0;
@@ -1800,10 +1849,25 @@ impl Asking<'_, '_> {
                 user,
                 follow,
             };
-            let (value, level, pair) = match self.call(role, &prompt, &schema) {
-                Ok(x) => x,
-                Err((code, message)) => return self.error(code, message),
-            };
+            // Scope changes the output schema. Start a fresh transcript in that case.
+            if split && (attempt == 1 || was_scoped != scoped) {
+                turns = Some(prompts::draft_turns(
+                    &self.o.question,
+                    &ground.stable,
+                    &ground.context,
+                    notes,
+                    scoped,
+                ));
+                was_scoped = scoped;
+            }
+            if let (Some(turns), Some(r)) = (&mut turns, &repair) {
+                turns.push(r.clone());
+            }
+            let (value, level, pair) =
+                match self.call_with_turns(role, &prompt, &schema, turns.as_deref()) {
+                    Ok(x) => x,
+                    Err((code, message)) => return self.error(code, message),
+                };
             let mut ran: Option<(String, RunResult)> = None;
             if scoped && value["scope"].as_str() == Some("global") {
                 let _ = self.reports.take();
@@ -1840,8 +1904,12 @@ impl Asking<'_, '_> {
             }
             // the vote runs each draft's query, so a preview that runs nothing asks once
             let (value, level, pair) = if attempt == 1 && self.o.drafts > 1 && self.o.run {
-                let (value, level, pair, result) =
-                    self.vote_drafts((value, level, pair, None), &prompt, &schema);
+                let (value, level, pair, result) = self.vote_drafts(
+                    (value, level, pair, None),
+                    &prompt,
+                    turns.as_deref(),
+                    &schema,
+                );
                 ran = result;
                 (value, level, pair)
             } else {

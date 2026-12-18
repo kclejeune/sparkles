@@ -836,6 +836,36 @@ impl Models {
         cancel: Option<&Arc<AtomicBool>>,
         on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
     ) -> Result<Answer, Failure> {
+        self.call_prompt_with_turns(
+            role,
+            pair,
+            prompt,
+            None,
+            out,
+            deadline,
+            admission,
+            cancel,
+            on_abandoned,
+        )
+    }
+
+    /// Like [`Self::call_prompt_with_cancel_and_abandoned`], with an optional sequence
+    /// of complete user turns for a provider that opted into follow-ups. Only a strict
+    /// schema needs no extra instructions appended to the final turn. At lower levels
+    /// use the ordinary prompt so the format instructions remain part of every draft.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn call_prompt_with_turns(
+        &self,
+        role: Option<Role>,
+        pair: &Pair,
+        prompt: &Prompt,
+        turns: Option<&[String]>,
+        out: &OutputSchema,
+        deadline: Instant,
+        admission: Option<&dyn admission::Admission>,
+        cancel: Option<&Arc<AtomicBool>>,
+        on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
+    ) -> Result<Answer, Failure> {
         let mut rec = StepRecord {
             role,
             provider: pair.provider.clone(),
@@ -950,8 +980,13 @@ impl Models {
         let mut last: Option<StepError> = None;
         for (i, &level) in levels.iter().enumerate() {
             let has_next = detecting && i + 1 < levels.len();
-            let mut messages = match &prompt.follow {
-                Some((first, then)) if p.follows_up() => {
+            let mut messages = match (turns, &prompt.follow) {
+                (Some(turns), _)
+                    if !turns.is_empty() && p.follows_up() && level == Level::JsonSchema =>
+                {
+                    turns.iter().map(Message::user).collect()
+                }
+                (_, Some((first, then))) if p.follows_up() => {
                     let mut m = structured::messages(first, out, level);
                     m.extend(structured::messages(then, out, level));
                     m

@@ -402,6 +402,31 @@ pub fn draft_follow(
     )
 }
 
+/// Complete user messages for implicit caching. A message boundary after the common
+/// vocabulary lets the provider reuse it without matching any of the question. Each
+/// data block closes in its own message. In particular, no dataset text is promoted
+/// to a system instruction. Conversation notes and clarification answers come last.
+pub(super) fn draft_turns(
+    question: &str,
+    stable: &str,
+    context: &str,
+    notes: &[String],
+    scoped: bool,
+) -> Vec<String> {
+    let scope = if scoped { SCOPE_FORMAT } else { "" };
+    let mut turns = vec![format!(
+        "{DRAFT_FORMAT}{scope}\n\nCommon dataset context:\n{}",
+        data_block(stable)
+    )];
+    turns.push(format!(
+        "Context for this question:\n{}\n\nQuestion: {}",
+        data_block(context),
+        question.trim()
+    ));
+    turns.extend_from_slice(notes);
+    turns
+}
+
 /// The user message of a summary.
 pub fn summary_user(question: &str, query: &str, rows: &str, total: &str) -> String {
     format!(
