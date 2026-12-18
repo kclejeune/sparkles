@@ -994,6 +994,9 @@ fn finish_producer<D>(
             let serialize_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let disconnected = producer.disconnected();
             producer.release_permit();
+            // The completion task must re-enter the request span for the cursor's
+            // phase and operator spans. Enter only after the last await.
+            let span = span.entered();
             on_stream_end(StreamEnd {
                 bytes,
                 serialize_ms,

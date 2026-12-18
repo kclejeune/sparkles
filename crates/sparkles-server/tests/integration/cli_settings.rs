@@ -127,7 +127,10 @@ fn settings_file_restart_reload_and_declared_datasets() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("everything"));
+    // Startup validates settings alongside model secrets and redacts input values.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid settings"), "{stderr}");
+    assert!(!stderr.contains("everything"), "{stderr}");
 
     std::fs::write(
         &f,
@@ -143,7 +146,13 @@ fn settings_file_restart_reload_and_declared_datasets() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let args = ["--settings", f_arg.as_str(), "--loc", loc_arg.as_str()];
+    let args = [
+        "--no-watch-config",
+        "--settings",
+        f_arg.as_str(),
+        "--loc",
+        loc_arg.as_str(),
+    ];
     {
         let s = Server::start(&data, &args);
         let (st, v) = s.call(
@@ -192,10 +201,38 @@ fn settings_file_restart_reload_and_declared_datasets() {
     )
     .unwrap();
     s.hup();
-    eventually(|| s.call("GET", "/$/settings", None).1["error"].is_string());
+    // Wait for the joint reload to finish before inspecting both file reports.
+    eventually(|| s.call("GET", "/$/settings", None).1["models"]["error"].is_string());
+    let (_, status) = s.call("GET", "/$/settings", None);
+    for report in [&status, &status["models"]] {
+        assert!(
+            report["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("invalid settings file")),
+            "{status}"
+        );
+        assert!(report["errorAt"].is_string(), "{status}");
+    }
+    assert!(!status.to_string().contains("everything"), "{status}");
     let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
     assert_eq!(v["effective"]["historyDays"], 40);
     assert_eq!(v["effective"]["explain"], true);
+
+    std::fs::write(
+        &f,
+        json!({"datasets": {"demo": {"assistant": {"historyDays": 50}}}}).to_string(),
+    )
+    .unwrap();
+    s.hup();
+    eventually(|| s.call("GET", "/$/settings", None).1["models"].get("error") == Some(&J::Null));
+    let (code, status) = s.call("GET", "/$/settings", None);
+    assert_eq!(code, 200, "{status}");
+    for report in [&status, &status["models"]] {
+        assert_eq!(report.get("error"), Some(&J::Null), "{status}");
+        assert_eq!(report.get("errorAt"), Some(&J::Null), "{status}");
+    }
+    let (_, v) = s.call("GET", "/$/settings/demo/assistant", None);
+    assert_eq!(v["effective"]["historyDays"], 50);
 }
 
 /// The output of a command run against `s` with an empty home, so that no saved login

@@ -5799,13 +5799,16 @@ fn prepare_source_view_trims_separate_cache_grant_to_avoid_false_retry() {
     //   `BuildView::Source` grows the bound-source grant from 4 MiB -> 8 MiB (+4 MiB),
     //   which succeeds (8 + 1 <= 10 MiB) ONLY because the separate cache grant trimmed its
     //   idle 3 MiB headroom, preserving Leaf A's cached entries for Parent A.
+    // Pooled byte loads use the delta vocabulary, which the evidence view retains.
+    // Reuse one literal per subject to keep that charge small. Distinct predicates
+    // still give every result row and cached fact its own 125 KiB payload.
     let big = "x".repeat(125 * 1024);
     let mut trig = format!("<{ORG}> {{\n");
     for (comp, per_subj) in [("a", 4usize), ("b", 18)] {
         for s in 0..2 {
             for j in 0..per_subj {
                 trig.push_str(&format!(
-                    "<http://ex/{comp}{s}> <http://ex/blob{j}> \"{comp}{s}-{j}-{big}\" .\n"
+                    "<http://ex/{comp}{s}> <http://ex/blob{j}> \"{comp}{s}-{big}\" .\n"
                 ));
             }
         }

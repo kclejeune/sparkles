@@ -582,17 +582,28 @@ pub(crate) fn prepare<'a>(
     layers
         .load_others()
         .map_err(|e| rejected("invalid runtime settings", e))?;
+    // Only failures of the declared settings belong in the file report. Record
+    // them after redaction and leave readAt unchanged until publication.
+    let record_settings_error = |error: &anyhow::Error| {
+        if settings.file.is_some() {
+            let mut status = settings.status.lock();
+            status.error = Some(error.to_string());
+            status.error_at = Some(super::now());
+        }
+    };
     let d = match &settings.file {
         Some(path) => Arc::new(
             read_file(path, Providers::Unchecked)
-                .map_err(|e| rejected("invalid settings file", e))?,
+                .map_err(|e| rejected("invalid settings file", e))
+                .inspect_err(record_settings_error)?,
         ),
         None => settings.declared(),
     };
     let models = candidate(st, &layers, &d, layers.runtime())
         .map_err(|_| anyhow::anyhow!("model provider validation failed"))?;
     d.validate(Providers::Checked(models.as_deref()))
-        .map_err(|_| anyhow::anyhow!("settings provider validation failed"))?;
+        .map_err(|_| anyhow::anyhow!("settings provider validation failed"))
+        .inspect_err(record_settings_error)?;
     if let (Some(local), Some(m)) = (&st.local_models, &models) {
         local
             .validate_manifests(&m.config)
