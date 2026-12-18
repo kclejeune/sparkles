@@ -77,6 +77,10 @@ impl Walk {
         })
     }
 
+    pub(super) fn count_input(&self, ctx: &Ctx) -> Result<Option<u64>> {
+        self.walk.count_input(ctx)
+    }
+
     pub(super) fn done(&self) -> bool {
         self.finished && self.pending.is_empty()
     }

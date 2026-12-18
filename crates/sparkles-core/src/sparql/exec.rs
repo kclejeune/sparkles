@@ -15426,6 +15426,47 @@ impl PathWalk {
         })
     }
 
+    /// Count a simple transitive path directly when the cursor needs only
+    /// its cardinality. No row has escaped, so a refused walk can still use
+    /// the ordinary resumable cursor with its smaller initial allocations.
+    pub(super) fn count_input(&self, ctx: &Ctx) -> Result<Option<u64>> {
+        let spec = &self.spec;
+        let (start, forward) = match (&spec.subj, &spec.obj) {
+            (PathEnd::Const(s), PathEnd::Var(_)) => (s.0, true),
+            (PathEnd::Var(_), PathEnd::Const(o)) => (o.0, false),
+            _ => return Ok(None),
+        };
+        if spec.simple.is_none()
+            || spec.max_one
+            || spec.count.is_some()
+            || spec.graph_var.is_some()
+            || spec.edge_vars.is_some()
+        {
+            return Ok(None);
+        }
+        // Each new endpoint needs at least one edge, apart from the seed.
+        // If a row limit could stop the walk, keep the cursor's incremental
+        // accounting and its refusal at the first row over the limit.
+        let upper = ctx.snap.len().saturating_add(u64::from(spec.min == 0));
+        if upper > ctx.max_rows as u64
+            || upper > ctx.max_rows_produced.saturating_sub(ctx.rows_produced())
+        {
+            return Ok(None);
+        }
+        let graph = Graph {
+            ctx,
+            spec,
+            graph: spec.graph.clone(),
+            fwd: None,
+            bwd: None,
+            sweeps: &self.sweeps,
+        };
+        match graph.reach_count(start, forward) {
+            Err(e) if super::ctx::is_memory_refusal(&e) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     /// Whether the output is in order of its subject variable: every start node of one
     /// graph, in order.
     pub(super) fn ordered_on(spec: &PathSpec) -> Option<VarId> {

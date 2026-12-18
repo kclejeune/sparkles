@@ -5497,6 +5497,12 @@ impl Operator {
     fn count_input(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
         let began = Instant::now();
         let count = match &mut self.state {
+            State::Walk(walk) if self.children.is_empty() => {
+                let Some(count) = walk.count_input(ctx)? else {
+                    return Ok(None);
+                };
+                count
+            }
             State::Merge(merge) if merge.supports_count() => {
                 let count =
                     merge.count(ctx, &mut self.children, options, !self.skip_row_accounting)?;

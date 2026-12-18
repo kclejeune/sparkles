@@ -351,6 +351,53 @@ mod tests {
     }
 
     #[test]
+    fn count_walks_the_frontier_without_pulling_endpoint_batches() {
+        let store = store();
+        store.compact().unwrap();
+        for (path, count) in [
+            ("<urn:hot> <urn:p>* ?x", 2049),
+            ("?x <urn:p>+ <urn:v0>", 66),
+            ("<urn:hot> ^<urn:p>+ ?x", 66),
+            ("GRAPH <urn:g> { <urn:hot> <urn:p>* ?x }", 2),
+            ("<urn:missing> <urn:p>* ?x", 1),
+        ] {
+            let q = format!("SELECT (COUNT(*) AS ?c) {{ {path} }}");
+            let rows = pull(&store, &q, 1, false);
+            assert_eq!(
+                rows,
+                vec![vec![oxrdf::Literal::from(count).to_string()]],
+                "{path}"
+            );
+            assert_eq!(EDGES.get(), 0, "count alone needs no endpoint rows");
+        }
+    }
+
+    #[test]
+    fn counted_walk_stops_at_the_intermediate_row_limit() {
+        let store = store();
+        let opts = QueryOptions {
+            no_cache: true,
+            max_rows: Some(7),
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut cur) = query_cursor(
+            store.snapshot(),
+            "SELECT (COUNT(*) AS ?c) { <urn:hot> <urn:p>+ ?x }",
+            &opts,
+            &CursorOptions::default(),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        EDGES.set(0);
+        assert!(
+            matches!(cur.next_batch(), Err(crate::Error::BudgetExceeded(b))
+            if b.kind == crate::BudgetKind::Rows && b.requested == 8)
+        );
+        assert!((8..=9).contains(&EDGES.get()));
+    }
+
+    #[test]
     fn duplicate_bound_seeds_match_shared_components() {
         let keys = (0..32).map(|i| format!("<urn:s{i}> ")).collect::<String>();
         let q =
