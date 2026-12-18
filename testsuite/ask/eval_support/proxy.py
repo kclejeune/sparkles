@@ -105,13 +105,14 @@ OPENAI_FIELDS = {
 }
 OPENAI_ROLES = {"system", "developer", "user", "assistant"}
 
-GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-4-neon")
+GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-4-neon", "gemini-helium")
 # AI Studio Standard rates in USD nanodollars per input, cached input and output
 # token, including thinking in output. Implicit caching has no write charge.
-# https://aistudio.google.com/docs/pricing, read on 2026-11-30.
+# https://aistudio.google.com/docs/pricing, read on 2026-11-30 and 2026-12-18.
 GEMINI_RATES = {
     GEMINI_MODELS[0]: (1500, 75, 7500),
     GEMINI_MODELS[1]: (3000, 150, 15000),
+    GEMINI_MODELS[2]: (1500, 75, 7500),
 }
 PROVIDER_RATES = {"anthropic": RATES, "openai": OPENAI_RATES, "gemini": GEMINI_RATES}
 

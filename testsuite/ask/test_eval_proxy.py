@@ -1412,9 +1412,10 @@ class Gemini(Base):
             "prompt_tokens_details": {"cached_tokens": 600},
             "completion_tokens_details": {"reasoning_tokens": 100},
         }
-        hydrogen, neon = px.GEMINI_MODELS
+        hydrogen, neon, helium = px.GEMINI_MODELS
         self.assertEqual(px.gemini_cost(hydrogen, usage), 1_695_000)
         self.assertEqual(px.gemini_cost(neon, usage), 3_390_000)
+        self.assertEqual(px.gemini_cost(helium, usage), 1_695_000)
         self.assertEqual(
             px.gemini_cost(neon, dict(usage, completion_tokens_details=None)), 3_390_000
         )
