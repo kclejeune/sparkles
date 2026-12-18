@@ -170,6 +170,23 @@ impl Distinct {
         self.query.is_some()
     }
 
+    /// Under a tight spill budget, a populated set cannot grow again.
+    /// Leave room for the partition writers, gather buffers and codec while
+    /// the next input is live. Halving a write cannot shrink that input.
+    pub(super) fn input_cap(&self, ctx: &Ctx, cap: usize) -> usize {
+        if self.query.is_some()
+            && let Some(Seen::One(ids)) = &self.seen
+            && !ids.is_empty()
+        {
+            let room = ctx.memory_room();
+            if room < self.threshold / 2 {
+                let rows = room / 4 / size_of::<Id>() as u64;
+                return cap.min(rows.max(1) as usize);
+            }
+        }
+        cap
+    }
+
     /// Add each input row's number as the last column, when the operator numbers rows.
     pub(super) fn number(&mut self, buffer: &mut Buffer, var: VarId) -> Result<()> {
         if !self.numbered {

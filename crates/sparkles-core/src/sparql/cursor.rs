@@ -5859,7 +5859,8 @@ impl Operator {
                     batch
                 }
                 State::Distinct(distinct) => {
-                    let batch = match self.children[0].next(ctx, options, cap)? {
+                    let input_cap = distinct.input_cap(ctx, cap);
+                    let batch = match self.children[0].next(ctx, options, input_cap)? {
                         Some(mut buffer) => {
                             if let Some(&number) = self.vars.last() {
                                 distinct.number(&mut buffer, number)?;
