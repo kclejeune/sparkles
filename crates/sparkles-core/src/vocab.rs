@@ -39,6 +39,16 @@ const FSST_ROOM: usize = 64;
 /// Every key of a front-coded block, as a mask of [`Vocab::decode_block_with`].
 const ALL_KEYS: u32 = (1 << FC_BLOCK) - 1;
 
+/// For an isolated skip the next key is wanted, so its shared prefix is
+/// exactly what survives of this key. Wanted keys are decoded in full.
+#[inline(always)]
+fn lookahead(wanted: u32, i: usize, next: Option<Entry>) -> usize {
+    match next {
+        Some(e) if wanted >> i & 1 == 0 => e.shared,
+        _ => usize::MAX,
+    }
+}
+
 /// Front-coded blocks per entry of the sparse index (`vocab.idx`).
 const IDX_BLOCKS: usize = 128;
 const IDX_MAGIC: &[u8; 8] = b"SPKVIDX1";
@@ -1245,7 +1255,8 @@ impl Vocab {
             return Ok(0);
         }
         let last = 31 - wanted.leading_zeros() as usize;
-        if !S::CHECKED && wanted == (2u32 << last) - 1 {
+        let skipped = !wanted & ((1u32 << last) - 1);
+        if !S::CHECKED && skipped == 0 {
             // every key up to the last is wanted, so each is decoded whole
             let mut last_shared = 0;
             for i in 0..=last {
@@ -1262,6 +1273,51 @@ impl Vocab {
         // Under checked non-polling decoders, capacity changes only through our own
         // reservations below, so cache it in a register across entries.
         let mut cap = key.capacity();
+        let fast = !S::CHECKED || (!F && !S::POLLS && !S::EXACT_GROW);
+        let mut decode = |at: usize, e: Entry, nd: usize| {
+            if !S::CHECKED {
+                self.step::<F>(data, e, (start + at) as u64, nd, key, false);
+            } else if nd <= e.shared {
+                key.truncate(nd);
+            } else {
+                key.truncate(e.shared);
+                let add = e.len.min(nd - e.shared);
+                let total = key.len() + add;
+                if total > cap {
+                    let total = total.max(self.scratch_capacity());
+                    scratch.admit_growth(cap, total)?;
+                    key.reserve_exact(total - key.len());
+                    cap = key.capacity();
+                    #[cfg(any(test, feature = "failpoints"))]
+                    if let Some(tag) = S::PROJECTION_TAG {
+                        crate::algo::observe_projection(
+                            crate::algo::ProjectionEvent::Materialized(tag, cap),
+                        );
+                    }
+                }
+                key.extend_from_slice(&data[e.start..e.start + add]);
+            }
+            if wanted >> at & 1 == 1 {
+                each(at, e.shared, key, scratch)
+            } else {
+                Ok(true)
+            }
+        };
+        // With no adjacent skips, every skipped entry gives its prefix
+        // directly to a wanted key. One header of lookahead suffices.
+        if fast && skipped & (skipped >> 1) == 0 {
+            let mut e = self.entry::<F>(data, &mut pos, true);
+            for at in 0..=last {
+                let next = (at < last).then(|| self.entry::<F>(data, &mut pos, false));
+                if !decode(at, e, lookahead(wanted, at, next))? {
+                    return Ok(e.shared);
+                }
+                if let Some(n) = next {
+                    e = n;
+                }
+            }
+            return Ok(e.shared);
+        }
         // The prefix surviving a chain of skipped keys is the minimum of
         // their shared lengths through the next wanted key. Inspect each
         // header once and never rebuild a long abandoned prefix.
@@ -1275,44 +1331,10 @@ impl Vocab {
                 needs[i] = entries[i + 1].shared.min(needs[i + 1]);
             }
         }
-        if !S::CHECKED {
-            for i in 0..=last {
-                let e = entries[i];
-                let need = needs[i];
-                self.step::<F>(data, e, (start + i) as u64, need, key, false);
-                if wanted >> i & 1 == 1 && !each(i, e.shared, key, scratch)? {
-                    return Ok(e.shared);
-                }
-            }
-            return Ok(entries[last].shared);
-        }
-        if !F && !S::POLLS && !S::EXACT_GROW {
-            // Checked plain-suffix fast path: keep the tight register-friendly loop.
+        if fast {
             for at in 0..=last {
-                let e = entries[at];
-                let nd = needs[at];
-                if nd <= e.shared {
-                    key.truncate(nd);
-                } else {
-                    key.truncate(e.shared);
-                    let add = e.len.min(nd - e.shared);
-                    let total = key.len() + add;
-                    if total > cap {
-                        let total = total.max(self.scratch_capacity());
-                        scratch.admit_growth(cap, total)?;
-                        key.reserve_exact(total - key.len());
-                        cap = key.capacity();
-                        #[cfg(any(test, feature = "failpoints"))]
-                        if let Some(tag) = S::PROJECTION_TAG {
-                            crate::algo::observe_projection(
-                                crate::algo::ProjectionEvent::Materialized(tag, cap),
-                            );
-                        }
-                    }
-                    key.extend_from_slice(&data[e.start..e.start + add]);
-                }
-                if wanted >> at & 1 == 1 && !each(at, e.shared, key, scratch)? {
-                    return Ok(e.shared);
+                if !decode(at, entries[at], needs[at])? {
+                    return Ok(entries[at].shared);
                 }
             }
             return Ok(entries[last].shared);
@@ -1532,7 +1554,7 @@ impl Vocab {
     /// Bring `key` from the bytes it holds of the key before entry `e` to the first
     /// `need` bytes of the key of `e` (of id `id`), or all of it when `need` is
     /// `usize::MAX`. `key` must hold at least `need.min(e.shared)` bytes, which
-    /// [`lookahead`] ensures.
+    /// either [`lookahead`] or backward propagation ensures.
     #[inline(always)]
     fn step<const F: bool>(
         &self,
@@ -4205,6 +4227,79 @@ mod tests {
     }
 
     #[test]
+    fn block_masks_match_backward_propagation() {
+        type Trace = (Vec<(usize, usize, Vec<u8>)>, usize);
+
+        fn decode<S: BlockScratch<E>, E: std::fmt::Debug>(
+            vocab: &Vocab,
+            mask: u32,
+            scratch: &mut S,
+        ) -> Trace {
+            let mut entries = Vec::new();
+            let last_shared = vocab
+                .decode_block_dispatch::<false, _, _>(
+                    0,
+                    mask,
+                    &mut Vec::new(),
+                    scratch,
+                    &mut |at, shared, key, _| {
+                        entries.push((at, shared, key.clone()));
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+            (entries, last_shared)
+        }
+
+        let keys: Vec<_> = (0..FC_BLOCK)
+            .map(|i| {
+                let group = i / 4;
+                let prefix = "abcd".repeat(i % 4);
+                let suffix = "abcdefgh".repeat(12);
+                format!("<urn:{group}:{prefix}:{i:02}:{suffix}>").into_bytes()
+            })
+            .collect();
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_codec(dir.path(), &keys, fsst);
+            let vocab = Vocab::open(dir.path()).unwrap();
+            assert_eq!(vocab.entry_coded_len(1).is_some(), fsst);
+            for mask in [
+                0,
+                1,
+                ALL_KEYS,
+                0x5555,
+                0xaaaa,
+                ALL_KEYS ^ 0b10010,
+                ALL_KEYS ^ 0b110,
+                1 << (FC_BLOCK - 1),
+            ] {
+                // Exact growth always uses the backward pass for both codecs.
+                let expected = decode(
+                    &vocab,
+                    mask,
+                    &mut ExactScratch {
+                        reserve: |_| Ok(()),
+                    },
+                );
+                let mut checked = CheckedScratch::<_, false> {
+                    reserve: |_| Ok::<_, ()>(()),
+                };
+                assert_eq!(
+                    decode(&vocab, mask, &mut checked),
+                    expected,
+                    "checked {fsst} {mask:x}"
+                );
+                assert_eq!(
+                    decode(&vocab, mask, &mut Unlimited),
+                    expected,
+                    "unchecked {fsst} {mask:x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn abandoned_shared_prefix_needs_no_long_sibling_scratch() {
         let long = "x".repeat(64 << 10);
         let keys = [
@@ -4225,6 +4320,16 @@ mod tests {
                     |key| key.to_vec()
                 ),
                 Ok(Some(keys[2].clone()))
+            );
+            let mut unchecked = Vec::new();
+            assert_eq!(
+                vocab.get_with_shared_prefix_in(2, &mut unchecked, |_, key| key.to_vec()),
+                Some(keys[2].clone())
+            );
+            assert!(
+                unchecked.capacity() <= 256,
+                "fsst {fsst}: {}",
+                unchecked.capacity()
             );
             for probe in [b"ay".as_slice(), b"az", b"az1", keys[1].as_slice()] {
                 assert_eq!(
