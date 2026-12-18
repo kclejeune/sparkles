@@ -31,7 +31,7 @@
 
 use super::horn::{DOWN_BIT, Defer, HornIx, is_down, is_zig, token, token_key, zig_token};
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
-use super::saturate::{Concl, Out, Sink, Small, State};
+use super::saturate::{Concl, Out, Sink, Small, State, role_sub_sup, sort_expression_ids};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-context dominance tracking for runs without individuals (`HornIx::dominate`).
@@ -910,7 +910,7 @@ fn succ_body<S: Sink>(
                         if work.is_multiple_of(POLL) && !out.go_on() {
                             return false;
                         }
-                        if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                        if role_sub_sup(r, r_sup, s) && a != TOP && a != n {
                             match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
                                 Some(true) => {}
                                 Some(false) => {
@@ -2340,7 +2340,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                             if (*scan_work).is_multiple_of(POLL) && !scratch.out.proof_poll() {
                                 return None;
                             }
-                            if (s == r || r_sup.binary_search(&s).is_ok()) && !add(a, scratch) {
+                            if role_sub_sup(r, r_sup, s) && !add(a, scratch) {
                                 return None;
                             }
                         }
@@ -2354,8 +2354,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             };
             let mut end = fs.len();
             if fs.len() > 1 {
-                super::dl_rules::sort_polled_keys(fs, &mut |_| proof_step(scan_work, scratch.out))
-                    .ok()?;
+                sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
                 end = 1;
                 for i in 1..fs.len() {
                     proof_step(scan_work, scratch.out).ok()?;
@@ -2490,7 +2489,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                         if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
                             return false;
                         }
-                        if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                        if role_sub_sup(r, r_sup, s) && a != TOP && a != n {
                             if matches!(ix.head(a).node, Node::Nominal(_)) {
                                 has_other_nom = true;
                                 break 'nom_holders;
@@ -2724,7 +2723,7 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
                 if work.is_multiple_of(POLL) && !out.go_on() {
                     return;
                 }
-                if *r == inv_s || r_sup.binary_search(&inv_s).is_ok() {
+                if role_sub_sup(*r, r_sup, inv_s) {
                     for &e in &srcs.list {
                         out.send(e, Concl::Sub(a));
                     }
@@ -2778,7 +2777,7 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
                 if work.is_multiple_of(32) && !out.proof_poll() {
                     return;
                 }
-                if s == r || r_sup.binary_search(&s).is_ok() {
+                if role_sub_sup(r, r_sup, s) {
                     matched_role = true;
                     break;
                 }
@@ -2792,7 +2791,7 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
                     if work.is_multiple_of(POLL) && !out.proof_poll() {
                         return;
                     }
-                    if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                    if role_sub_sup(r, r_sup, s) && a != TOP && a != n {
                         match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
                             Some(true) => continue,
                             Some(false) => {

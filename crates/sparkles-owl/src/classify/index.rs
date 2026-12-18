@@ -9768,10 +9768,27 @@ fn emit_automaton_subsumptions(
         return Ok(false);
     }
     super::dl_rules::sort_polled_keys(&mut edges, &mut |_| tick())?;
-    let mut seen = Vec::new();
+    // Each walk repeatedly visits the same ancestor rows. Keep their
+    // offsets beside the visit stamps. The edge rows are fixed, while
+    // the holder offsets refer to the current group only.
+    struct Visit {
+        generation: usize,
+        edge: usize,
+        holder: usize,
+    }
+    scratch.grow(base_n.saturating_mul(size_of::<Visit>()), it)?;
+    let mut visits = Vec::with_capacity(base_n);
     for _ in 0..base_n {
         tick()?;
-        scratch.push_vec(&mut seen, 0usize, it)?;
+        visits.push(Visit {
+            generation: 0,
+            edge: edges.len(),
+            holder: usize::MAX,
+        });
+    }
+    for (at, &(u, _, _)) in edges.iter().enumerate().rev() {
+        tick()?;
+        visits[u as usize].edge = at;
     }
     let mut stack = Vec::new();
     let mut generation = 0usize;
@@ -9788,6 +9805,13 @@ fn emit_automaton_subsumptions(
         }
         let group = &entries[first..end];
         first = end;
+        // Reverse order leaves the first matching entry for duplicates.
+        // An untouched offset from a previous group cannot match: every
+        // holder present in this group gets a fresh offset.
+        for (at, &(_, _, holder, _)) in group.iter().enumerate().rev() {
+            tick()?;
+            visits[holder as usize].holder = at;
+        }
         transitions.clear();
         let start = if unfolded {
             let a = &autos[&role].0;
@@ -9837,13 +9861,13 @@ fn emit_automaton_subsumptions(
         let mut walk =
             |root: Ex, source: Option<usize>, direct: Option<(Ex, usize)>| -> Result<(), Halt> {
                 generation += 1;
-                seen[root as usize] = generation;
+                visits[root as usize].generation = generation;
                 stack.clear();
                 scratch.push_vec(&mut stack, root, it)?;
                 while let Some(u) = stack.pop() {
                     tick()?;
                     if u != root || direct.is_some() {
-                        let at = group.partition_point(|e| e.2 < u);
+                        let at = visits[u as usize].holder;
                         if group.get(at).is_some_and(|e| e.2 == u) {
                             for &(_, _, z, j) in &group[at..] {
                                 tick()?;
@@ -9881,7 +9905,7 @@ fn emit_automaton_subsumptions(
                             continue;
                         }
                     }
-                    let at = edges.partition_point(|e| e.0 < u);
+                    let at = visits[u as usize].edge;
                     for &(x, r, v) in &edges[at..] {
                         tick()?;
                         if x != u {
@@ -9893,8 +9917,8 @@ fn emit_automaton_subsumptions(
                         {
                             continue;
                         }
-                        if seen[v as usize] != generation {
-                            seen[v as usize] = generation;
+                        if visits[v as usize].generation != generation {
+                            visits[v as usize].generation = generation;
                             scratch.push_vec(&mut stack, v, it)?;
                         }
                     }
@@ -13165,6 +13189,41 @@ mod horn_subsumers_index_tests {
         .unwrap();
         let ks: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
         super::super::tests::horn_index_of_kinds(&ks).expect("a run with the Horn rules")
+    }
+
+    #[test]
+    fn automaton_walk_preserves_duplicate_holders_and_ignores_stale_offsets() {
+        let mut it = Interner::new();
+        let [a, b, c, x, y, z, w] = std::array::from_fn(|_| it.fresh_class());
+        let mut told = vec![(a, b), (b, c)];
+        // The first group stops at both markers of b. In the second,
+        // the walk must cross b to reach the marker of c.
+        let mut entries = [
+            (false, 1, a, x as usize),
+            (false, 1, b, y as usize),
+            (false, 1, b, z as usize),
+            (false, 2, a, x as usize),
+            (false, 2, c, w as usize),
+        ];
+        let ax = Axioms::default();
+        let mut scratch = IndexScratch::new(&ax, &it, None);
+        assert!(
+            emit_automaton_subsumptions(
+                &it,
+                &Roles::default(),
+                &FxHashMap::default(),
+                &mut told,
+                it.nodes.len(),
+                &[],
+                &mut entries,
+                &mut scratch,
+                &mut |_, _| Ok(()),
+                &|| Ok(()),
+                3,
+            )
+            .unwrap()
+        );
+        assert_eq!(told, [(a, b), (b, c), (x, y), (x, z), (x, w)]);
     }
 
     #[test]
