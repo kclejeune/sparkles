@@ -69,7 +69,7 @@ rustix = { version = "1", features = ["fs"] }
 
 # The power-loss recorder interposes libc. Raw Linux syscalls bypass LD_PRELOAD.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["use-libc"] }
+rustix = { version = "1", features = ["use-libc", "process"] }
 
 [dev-dependencies]
 # The engine's own integration tests use the test hooks of the `failpoints` feature, such

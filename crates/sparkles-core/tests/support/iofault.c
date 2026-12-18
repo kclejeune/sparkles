@@ -9,9 +9,9 @@
 //    file. tests/power_loss.rs replays the log to rebuild the files as a power loss at any
 //    point would leave them.
 //  * Faults. $SPARKLES_IO_FAULT is a comma-separated list of OP:SUFFIX:N or OP:SUFFIX:N+
-//    entries. OP is fdatasync, fsync or pwrite (also for write). The call number N (counted
-//    from 1 over the calls on files whose path ends in SUFFIX) fails with EIO instead of
-//    reaching the kernel, and with N+ so does every later call too.
+//    entries. OP is fdatasync, fsync or pwrite (also for write, pwrite64, pwritev and
+//    pwritev64). Call N, counted from 1 over files whose path ends in SUFFIX, fails with
+//    EIO instead of reaching the kernel. With N+ every later call fails too.
 //
 // With SPARKLES_IO_SYNC_ENTERED and SPARKLES_IO_SYNC_RELEASE set, the first armed
 // text-file sync signals entry and waits up to five seconds for a designated writer's
@@ -28,7 +28,8 @@
 //   7 unlink, 8 create),
 //   u8 flag (write: 1 when the descriptor is O_DSYNC; end records: 1 when the call failed),
 //   u16 path length, path bytes, u64 offset, u64 length, then for a write the bytes and for
-//   a rename the new path (the path is the old one).
+//   a rename the new path (the path is the old one). A write end records the number of
+//   bytes completed, including a positive short write, or zero on error.
 // Only the shim's own bookkeeping is serialized: the real calls run concurrently. A
 // process that exits while another thread appends a record can leave that last record
 // cut short, and the reader drops it.
@@ -356,7 +357,7 @@ static ssize_t write_call(int fd, const void *buf, size_t n, off64_t off, int po
     if (dsync && delay_us) usleep((useconds_t)delay_us);
   }
   int saved = errno;
-  record(K_WRITE_END, r != (ssize_t)n, path, (uint64_t)off, r < 0 ? 0 : (uint64_t)r, NULL);
+  record(K_WRITE_END, r < 0, path, (uint64_t)off, r < 0 ? 0 : (uint64_t)r, NULL);
   if (hold_ann_until_wal && r == (ssize_t)n) {
     note_ann_io_done(path);
   }

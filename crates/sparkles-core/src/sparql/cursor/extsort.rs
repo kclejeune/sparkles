@@ -645,7 +645,8 @@ impl Head {
                                     let value = match id.tag() {
                                         crate::id::Tag::Vocab
                                         | crate::id::Tag::Delta
-                                        | crate::id::Tag::Local => {
+                                        | crate::id::Tag::Local
+                                        | crate::id::Tag::BNode => {
                                             ctx.decode_checked_with(id, false, |bound| {
                                                 charge.cover(bytes.saturating_add(bound), key_step)
                                             })?
@@ -660,10 +661,12 @@ impl Head {
                                     bytes = bytes
                                         .saturating_add(text.unwrap_or_else(|| sk.payload_bytes()));
                                     charge.cover(bytes, key_step)?;
-                                    // A single wide decode must not pin its temporary
-                                    // allocation during the next vocabulary lookup.
-                                    if charge.bytes() > bytes.saturating_add(key_step) {
-                                        charge.resize(bytes)?;
+                                    // Keep a step for subsequent distinct keys. Release
+                                    // unusually wide decode scratch without undoing
+                                    // every stepped reservation on the very next row.
+                                    let target = bytes.saturating_add(key_step);
+                                    if charge.bytes() > target.saturating_add(key_step) {
+                                        charge.resize(target)?;
                                     }
                                     col.push(sk);
                                 }
@@ -1663,6 +1666,45 @@ mod head_reload_tests {
         assert!(head.reader.buffer_capacity() > 0);
         assert!(!head.load(&target, &keys).unwrap());
         assert_eq!(target.live_bytes(), 0);
+    }
+
+    #[test]
+    fn blank_node_merge_keys_require_decode_credit_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_spill, ctx) = sort_context(dir.path(), false);
+        let mut writer = ctx
+            .spill
+            .as_ref()
+            .unwrap()
+            .create(SpillKind::SortRun, 1)
+            .unwrap();
+        let rows = [Id::bnode(7); 64];
+        writer.set_frame_rows(rows.len());
+        for _ in 0..2 {
+            writer.write(&[&rows], rows.len()).unwrap();
+        }
+        let run = Arc::new(writer.finish().unwrap());
+        let mut head = Head {
+            reader: run.reader().unwrap(),
+            columns: Vec::new(),
+            keys: Vec::new(),
+            at: 0,
+            len: 0,
+            _charge: None,
+        };
+        let keys = Keys::Values {
+            keys: vec![(Key::Column(0), true)],
+            vars: vec![0],
+        };
+        assert!(head.load(&ctx, &keys).unwrap());
+        // Only the final shared payload fits on reload. The checked decoder
+        // must first reserve the larger bound for constructing the label.
+        let hold = ctx.charge(ctx.memory_remaining()).unwrap();
+        assert!(
+            matches!(head.load(&ctx, &keys), Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+        );
+        drop(hold);
+        assert_eq!(ctx.live_bytes(), head.reader.buffer_capacity());
     }
 
     #[test]

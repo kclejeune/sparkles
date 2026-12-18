@@ -13113,7 +13113,7 @@ fn fold(
 struct Graph<'a> {
     ctx: &'a Ctx,
     spec: &'a PathSpec,
-    graph: GraphFilter,
+    graph: &'a GraphFilter,
     fwd: Option<&'a FxHashMap<u64, Vec<u64>>>,
     bwd: Option<&'a FxHashMap<u64, Vec<u64>>>,
     /// frontier levels expanded by one sweep over the predicate's index range
@@ -13389,11 +13389,12 @@ impl ReachSeen {
         let covered = |y: u64| Id(y).tag() == crate::id::Tag::Vocab && Id(y).payload() < vocab_ids;
         let mut rest = 0usize;
         for (i, &y) in self.sparse.iter().enumerate() {
-            if i.is_multiple_of(65_536) {
+            if i.is_multiple_of(WALK_POLL) {
                 ctx.check()?;
             }
             rest += usize::from(!covered(y));
         }
+        ctx.check()?;
         let rest_bytes = if rest == 0 { 0 } else { path_set_bytes(rest) };
         if dense_bytes.saturating_add(rest_bytes) > sparse {
             return Ok(());
@@ -13414,9 +13415,12 @@ impl ReachSeen {
         if dense.try_reserve_exact(words).is_err() || others.try_reserve(rest).is_err() {
             return held.resize(restore);
         }
-        dense.resize(words, 0);
+        while dense.len() < words {
+            ctx.check()?;
+            dense.resize(words.min(dense.len() + WALK_POLL), 0);
+        }
         for (i, &y) in self.sparse.iter().enumerate() {
-            if i.is_multiple_of(65_536) {
+            if i.is_multiple_of(WALK_POLL) {
                 ctx.check()?;
             }
             if covered(y) {
@@ -13426,6 +13430,7 @@ impl ReachSeen {
                 others.insert(y);
             }
         }
+        ctx.check()?;
         self.sparse = others;
         self.dense = dense;
         self.dense_ids = self.vocab_ids;
@@ -13448,6 +13453,43 @@ thread_local! {
     pub(super) static COUNTED_BIND_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// X05 bounds the work between polls even when no edge passes the graph filter.
+const WALK_POLL: usize = 1024;
+
+/// Partition on the highest differing bit until each leaf fits in one poll
+/// interval. Every split removes at least one bit, so the in-place sort has
+/// bounded stack depth even for sparse IDs from different dictionaries.
+fn sort_frontier(ctx: &Ctx, ids: &mut [u64]) -> Result<()> {
+    ctx.check()?;
+    if ids.len() <= WALK_POLL {
+        ids.sort_unstable();
+        return ctx.check();
+    }
+    let first = ids[0];
+    let mut varying = 0u64;
+    for part in ids.chunks(WALK_POLL) {
+        varying |= part.iter().fold(0, |bits, &id| bits | (first ^ id));
+        ctx.check()?;
+    }
+    if varying == 0 {
+        return Ok(());
+    }
+    let mask = 1u64 << (63 - varying.leading_zeros());
+    let mut split = 0;
+    for start in (0..ids.len()).step_by(WALK_POLL) {
+        for i in start..ids.len().min(start + WALK_POLL) {
+            if ids[i] & mask == 0 {
+                ids.swap(split, i);
+                split += 1;
+            }
+        }
+        ctx.check()?;
+    }
+    let (left, right) = ids.split_at_mut(split);
+    sort_frontier(ctx, left)?;
+    sort_frontier(ctx, right)
+}
+
 /// A frontier at least `rows / SWEEP_RATIO` long is expanded by one merged pass over the
 /// predicate's rows instead of one index seek per node (a seek costs about as much as
 /// merging a few hundred rows).
@@ -13463,26 +13505,30 @@ impl Graph<'_> {
     /// Have readers of a segmented index read the blocks of a simple path's predicate
     /// whole, once a walk from one node has reached [`WALK_WHOLE_PER_BLOCK`] nodes per
     /// block. Returns whether it did, so the walk asks once.
-    fn read_walk_whole(&self, forward: bool, reached: usize) -> bool {
+    fn read_walk_whole(&self, forward: bool, reached: usize) -> Result<bool> {
         let Some((p, rev)) = self.spec.simple else {
-            return true;
+            return Ok(true);
         };
         if reached < WALK_WHOLE_PER_BLOCK {
-            return false;
+            return Ok(false);
         }
         let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
         let idx = self.ctx.snap.perm(perm);
         if !idx.segmented() {
-            return true;
+            return Ok(true);
         }
         let (b0, b1) = idx.block_range(&[p]);
         if reached < (b1 - b0).saturating_mul(WALK_WHOLE_PER_BLOCK) {
-            return false;
+            return Ok(false);
         }
         for b in b0..b1 {
+            if (b - b0).is_multiple_of(WALK_POLL) {
+                self.ctx.check()?;
+            }
             idx.mark_dense(b);
         }
-        true
+        self.ctx.check()?;
+        Ok(true)
     }
 
     /// Neighbours of every node of a sorted, duplicate-free frontier (with duplicates),
@@ -13712,21 +13758,21 @@ impl Graph<'_> {
         forward: bool,
         mut visit: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
-        let mut scanned = 0usize;
         if let Some((p, rev)) = self.spec.simple {
-            return self.expand_pred_visit(p, rev, frontier, forward, &mut scanned, &mut visit);
+            return self.expand_pred_visit(p, rev, frontier, forward, &mut visit);
         }
         if let Some(preds) = &self.spec.preds {
             for &(p, rev) in preds {
-                self.expand_pred_visit(p, rev, frontier, forward, &mut scanned, &mut visit)?;
+                self.expand_pred_visit(p, rev, frontier, forward, &mut visit)?;
             }
             return Ok(());
         }
+        let mut scanned = 0usize;
         let m = if forward { self.fwd } else { self.bwd };
         for (i, &x) in frontier.iter().enumerate() {
             if let Some(ys) = m.and_then(|m| m.get(&x)) {
                 for &y in ys {
-                    if scanned.is_multiple_of(4_096) {
+                    if scanned.is_multiple_of(WALK_POLL) {
                         self.ctx.check()?;
                     }
                     scanned = scanned.saturating_add(1);
@@ -13746,7 +13792,6 @@ impl Graph<'_> {
         rev: bool,
         frontier: &[u64],
         forward: bool,
-        scanned: &mut usize,
         visit: &mut impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let perm = if forward != rev { Perm::Pso } else { Perm::Pos };
@@ -13756,7 +13801,7 @@ impl Graph<'_> {
                 < self.ctx.snap.estimate(perm, &[p])
         {
             for (i, &x) in frontier.iter().enumerate() {
-                self.seek_visit(p, rev, x, forward, scanned, visit)?;
+                self.seek_visit(p, rev, x, forward, visit)?;
                 if i % 1024 == 1023 {
                     self.ctx.check()?;
                 }
@@ -13775,37 +13820,35 @@ impl Graph<'_> {
             || self.ctx.check(),
             |c| {
                 match c {
-                    Chunk::Block(b, s, e) => {
-                        let before = *scanned;
-                        *scanned = scanned.saturating_add(e - s);
-                        if before / 65_536 != *scanned / 65_536 {
+                    Chunk::Block(b, start, end) => {
+                        for s in (start..end).step_by(WALK_POLL) {
                             self.ctx.check()?;
-                        }
-                        let (keys, vals, gs) =
-                            (&b.cols[1][s..e], &b.cols[2][s..e], &b.cols[gc][s..e]);
-                        let mut i = 0;
-                        while i < keys.len() && j < frontier.len() {
-                            let (k, f) = (keys[i], frontier[j]);
-                            if k < f {
-                                i += keys[i..].partition_point(|&x| x < f);
-                            } else if k > f {
-                                j += frontier[j..].partition_point(|&x| x < k);
-                            } else {
-                                while i < keys.len() && keys[i] == f {
-                                    if self.graph.accepts(gs[i]) {
-                                        visit(vals[i])?;
+                            if j == frontier.len() {
+                                break;
+                            }
+                            let e = end.min(s + WALK_POLL);
+                            let (keys, vals, gs) =
+                                (&b.cols[1][s..e], &b.cols[2][s..e], &b.cols[gc][s..e]);
+                            let mut i = 0;
+                            while i < keys.len() && j < frontier.len() {
+                                let (k, f) = (keys[i], frontier[j]);
+                                if k < f {
+                                    i += keys[i..].partition_point(|&x| x < f);
+                                } else if k > f {
+                                    j += frontier[j..].partition_point(|&x| x < k);
+                                } else {
+                                    while i < keys.len() && keys[i] == f {
+                                        if self.graph.accepts(gs[i]) {
+                                            visit(vals[i])?;
+                                        }
+                                        i += 1;
                                     }
-                                    i += 1;
                                 }
                             }
                         }
                     }
+                    // The snapshot checks each delta row before calling us.
                     Chunk::Row(k) => {
-                        let before = *scanned;
-                        *scanned = scanned.saturating_add(1);
-                        if before / 65_536 != *scanned / 65_536 {
-                            self.ctx.check()?;
-                        }
                         j += frontier[j..].partition_point(|&x| x < k[1]);
                         if j < frontier.len() && frontier[j] == k[1] && self.graph.accepts(k[gc]) {
                             visit(k[2])?;
@@ -13825,7 +13868,6 @@ impl Graph<'_> {
         rev: bool,
         x: u64,
         forward: bool,
-        scanned: &mut usize,
         visit: &mut impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let dir = forward != rev;
@@ -13841,24 +13883,19 @@ impl Graph<'_> {
             || self.ctx.check(),
             |c| {
                 match c {
-                    Chunk::Block(b, s, e) => {
-                        let before = *scanned;
-                        *scanned = scanned.saturating_add(e - s);
-                        if before / 65_536 != *scanned / 65_536 {
+                    Chunk::Block(b, start, end) => {
+                        for s in (start..end).step_by(WALK_POLL) {
                             self.ctx.check()?;
-                        }
-                        for i in s..e {
-                            if self.graph.accepts(b.cols[gc][i]) {
-                                visit(b.cols[2][i])?;
+                            let e = end.min(s + WALK_POLL);
+                            for i in s..e {
+                                if self.graph.accepts(b.cols[gc][i]) {
+                                    visit(b.cols[2][i])?;
+                                }
                             }
                         }
                     }
+                    // The snapshot checks each delta row before calling us.
                     Chunk::Row(k) => {
-                        let before = *scanned;
-                        *scanned = scanned.saturating_add(1);
-                        if before / 65_536 != *scanned / 65_536 {
-                            self.ctx.check()?;
-                        }
                         if self.graph.accepts(k[gc]) {
                             visit(k[2])?;
                         }
@@ -13899,7 +13936,7 @@ impl Graph<'_> {
             self.ctx.check()?;
             depth += 1;
             if !whole {
-                whole = self.read_walk_whole(forward, seen.len());
+                whole = self.read_walk_whole(forward, seen.len())?;
             }
             next.clear();
             if frontier.len() > 1 {
@@ -13999,11 +14036,11 @@ impl Graph<'_> {
         while !frontier.is_empty() {
             self.ctx.check()?;
             if !whole {
-                whole = self.read_walk_whole(forward, seen.len);
+                whole = self.read_walk_whole(forward, seen.len)?;
             }
             next.clear();
             if frontier.len() > 1 {
-                frontier.sort_unstable();
+                sort_frontier(self.ctx, &mut frontier)?;
             }
             let frontier_bytes = vec_u64_bytes(&frontier);
             self.expand_visit(&frontier, forward, |y| {
@@ -14016,6 +14053,7 @@ impl Graph<'_> {
             })?;
             std::mem::swap(&mut frontier, &mut next);
         }
+        self.ctx.check()?;
         Ok(seen.len as u64)
     }
 
@@ -14263,7 +14301,7 @@ impl Graph<'_> {
                 )
             };
             if !*whole {
-                *whole = self.read_walk_whole(go_forward, seen.len());
+                *whole = self.read_walk_whole(go_forward, seen.len())?;
             }
             if frontier.len() > 1 {
                 frontier.sort_unstable();
@@ -14447,7 +14485,7 @@ impl Graph<'_> {
 
     /// Does the term occur as subject or object in the active graph?
     fn is_node(&self, x: u64) -> Result<bool> {
-        is_node_in_graph(self.ctx, &self.graph, x)
+        is_node_in_graph(self.ctx, self.graph, x)
     }
 
     /// Call `f` with every start node of a path with two unbound ends, in order: the
@@ -14475,7 +14513,7 @@ impl Graph<'_> {
         let sides_charge = self.ctx.charge(0)?;
         let mut starts = StartNodes::new(self.spec);
         while let Some((chunk, _chunk_charge)) =
-            starts.next_admitted(self.ctx, &self.graph, &sides_charge)?
+            starts.next_admitted(self.ctx, self.graph, &sides_charge)?
         {
             for x in chunk {
                 f(x)?;
@@ -15081,7 +15119,7 @@ fn reach_count(ctx: &Ctx, n: &Node) -> Result<Option<(Table, PlanInfo)>> {
     let g = Graph {
         ctx,
         spec,
-        graph: spec.graph.clone(),
+        graph: &spec.graph,
         fwd: None,
         bwd: None,
         sweeps: &sweeps,
@@ -15158,7 +15196,7 @@ fn path(
         let g = Graph {
             ctx,
             spec,
-            graph: gf,
+            graph: &gf,
             fwd,
             bwd,
             sweeps: &sweeps,
@@ -15224,8 +15262,7 @@ fn path_graph(
         }
         (PathEnd::Var(a), PathEnd::Var(b)) => {
             let Some(l) = left else {
-                if super::path_tc::try_eval_var_var(ctx, spec, &g.graph, gid, None, (sv, ov), out)?
-                {
+                if super::path_tc::try_eval_var_var(ctx, spec, g.graph, gid, None, (sv, ov), out)? {
                     return Ok(());
                 }
                 #[cfg(test)]
@@ -15260,7 +15297,7 @@ fn path_graph(
             if super::path_tc::try_eval_var_var(
                 ctx,
                 spec,
-                &g.graph,
+                g.graph,
                 gid,
                 Some((&s, forward)),
                 (sv, ov),
@@ -15381,7 +15418,7 @@ pub(super) fn path_batch(
         let g = Graph {
             ctx,
             spec,
-            graph: gf,
+            graph: &gf,
             fwd: Some(fwd),
             bwd: Some(bwd),
             sweeps: &sweeps,
@@ -15456,7 +15493,7 @@ impl PathWalk {
         let graph = Graph {
             ctx,
             spec,
-            graph: spec.graph.clone(),
+            graph: &spec.graph,
             fwd: None,
             bwd: None,
             sweeps: &self.sweeps,
@@ -15518,12 +15555,13 @@ impl PathWalk {
         }
         loop {
             ctx.check()?;
-            let Some((gf, gid)) = self.graphs.get(self.graph).cloned() else {
+            let Some((gf, gid)) = self.graphs.get(self.graph) else {
                 if let Some(charge) = starts_charge.as_mut() {
                     charge.resize(0)?;
                 }
                 return Ok(None);
             };
+            let gid = *gid;
             let (fwd, bwd) = match &self.edges {
                 Some(edges) => {
                     let (f, b) = edges.maps(gid);
@@ -15611,7 +15649,7 @@ impl PathWalk {
                             _ => {
                                 let cursor =
                                     self.cursor.get_or_insert_with(|| StartNodes::new(spec));
-                                match cursor.next_admitted_owned(ctx, &g.graph, charge)? {
+                                match cursor.next_admitted_owned(ctx, g.graph, charge)? {
                                     Some(chunk) => chunk,
                                     None => {
                                         self.last_chunk = true;
@@ -18095,7 +18133,7 @@ mod path_lookup_tests {
             let g = Graph {
                 ctx: &ctx,
                 spec: &spec,
-                graph: GraphFilter::One(g2),
+                graph: &GraphFilter::One(g2),
                 fwd: None,
                 bwd: None,
                 sweeps: &sweeps,
@@ -23730,7 +23768,7 @@ mod map_batch_tests {
         let g_tight = Graph {
             ctx: &tight,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23754,7 +23792,7 @@ mod map_batch_tests {
         let g_ample = Graph {
             ctx: &ample,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23776,7 +23814,7 @@ mod map_batch_tests {
         let g_step_probe = Graph {
             ctx: &step_probe,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&step_fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23795,7 +23833,7 @@ mod map_batch_tests {
         let g_exact_refuse = Graph {
             ctx: &exact_refuse,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&step_fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23822,7 +23860,7 @@ mod map_batch_tests {
         let g_exact_allow = Graph {
             ctx: &exact_allow,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&step_fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23859,7 +23897,7 @@ mod map_batch_tests {
         let g_limited = Graph {
             ctx: &limited,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23881,7 +23919,7 @@ mod map_batch_tests {
         let g_exact = Graph {
             ctx: &exact,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23913,7 +23951,7 @@ mod map_batch_tests {
         let g = Graph {
             ctx: &ctx,
             spec: &spec,
-            graph: GraphFilter::Default,
+            graph: &GraphFilter::Default,
             fwd: Some(&fwd),
             bwd: None,
             sweeps: &sweeps,
@@ -23931,8 +23969,8 @@ mod map_batch_tests {
             "expected Cancelled inside duplicate hub list, got {res:?}"
         );
         assert!(
-            visited <= 4_096,
-            "expected cancellation within 4,096-entry stride, visited {visited}"
+            visited <= 1024,
+            "expected cancellation within 1,024-entry stride, visited {visited}"
         );
     }
 
@@ -24106,7 +24144,7 @@ mod reach_seen_tests {
         Graph {
             ctx,
             spec,
-            graph: spec.graph.clone(),
+            graph: &spec.graph,
             fwd: None,
             bwd: None,
             sweeps,
@@ -24114,18 +24152,29 @@ mod reach_seen_tests {
     }
 
     fn chain(n: usize) -> (Store, PathSpec, u64) {
-        let store = Store::in_memory(StoreOptions::default());
         let mut text = String::new();
         for i in 0..n {
             text.push_str(&format!("<urn:n{i}> <urn:p> <urn:n{}> .\n", i + 1));
         }
+        path_fixture(text, crate::io::RdfFormat::NTriples, false)
+    }
+
+    fn path_fixture(
+        text: String,
+        format: crate::io::RdfFormat,
+        compact: bool,
+    ) -> (Store, PathSpec, u64) {
+        let store = Store::in_memory(StoreOptions::default());
         store
             .load(&[crate::io::Source::from_bytes(
                 text.into_bytes(),
-                crate::io::RdfFormat::NTriples,
+                format,
                 None,
             )])
             .unwrap();
+        if compact {
+            store.compact().unwrap();
+        }
         let snap = store.snapshot();
         let p = snap.lookup_iri("urn:p").unwrap().0;
         let s = snap.lookup_iri("urn:n0").unwrap().0;
@@ -24143,6 +24192,102 @@ mod reach_seen_tests {
             src: None,
         };
         (store, spec, s)
+    }
+
+    #[test]
+    fn reach_count_frontier_sort_checks_wide_partitions_without_heap_scratch() {
+        use crate::sparql::ctx::CHECKS;
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot());
+        let mut ids: Vec<_> = (0..16_384u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let mut expected = ids.clone();
+        expected.sort_unstable();
+        let before = CHECKS.get();
+        let largest = crate::test_alloc::record_largest(|| sort_frontier(&ctx, &mut ids).unwrap());
+        assert_eq!(largest, 0);
+        assert_eq!(ids, expected);
+        assert!(CHECKS.get() - before >= ids.len() / 1024);
+    }
+
+    #[test]
+    fn reach_count_polls_inside_seek_and_sweep_blocks() {
+        use crate::sparql::ctx::TEST_DEADLINE_EXPIRED;
+        let text = (1..=8192)
+            .map(|i| format!("<urn:n0> <urn:p> <urn:n{i}> .\n"))
+            .collect();
+        let (store, spec, start) = path_fixture(text, crate::io::RdfFormat::NTriples, true);
+        let snap = store.snapshot();
+        for sweep in [false, true] {
+            let mut frontier = vec![start];
+            if sweep {
+                frontier.extend((1..64).map(|i| snap.lookup_iri(&format!("urn:n{i}")).unwrap().0));
+                frontier.sort_unstable();
+            }
+            for timeout in [false, true] {
+                let mut ctx = Ctx::new(store.snapshot());
+                ctx.opt.batched_paths = true;
+                ctx.deadline = Some(Instant::now() + std::time::Duration::from_secs(60));
+                let sweeps = std::cell::Cell::new(0);
+                let g = chain_graph(&ctx, &spec, &sweeps);
+                let mut visited = 0;
+                let result = g.expand_visit(&frontier, true, |_| {
+                    visited += 1;
+                    if visited == 1 {
+                        if timeout {
+                            TEST_DEADLINE_EXPIRED.set(true);
+                        } else {
+                            ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                        }
+                    }
+                    Ok(())
+                });
+                TEST_DEADLINE_EXPIRED.set(false);
+                assert_eq!(sweeps.get(), usize::from(sweep));
+                assert!(
+                    (1..=1024).contains(&visited),
+                    "visited {visited} before stopping"
+                );
+                assert!(matches!(
+                    (timeout, result),
+                    (true, Err(Error::Timeout)) | (false, Err(Error::Cancelled))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn reach_count_borrows_large_multi_from_filter_under_tight_budget() {
+        use crate::sparql::plan::{ActiveGraph, Planner};
+        let text = (0..4096)
+            .map(|i| format!("<urn:n0> <urn:p> <urn:n1> <urn:g{i}> .\n"))
+            .collect();
+        let (store, mut spec, _) = path_fixture(text, crate::io::RdfFormat::NQuads, false);
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.dataset.default = Some(ctx.snap.graph_ids().unwrap());
+        spec.graph = Planner::new(&ctx)
+            .graph_filter(&ActiveGraph::Default)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(matches!(&spec.graph, GraphFilter::Set(ids) if ids.len() == 4096));
+        let walk = PathWalk::new(&ctx, &spec, &[0]).unwrap();
+        ctx.mem_limit = ctx.live_bytes() + 4096;
+        ctx.enable_cursor_accounting().unwrap();
+        // Warm the snapshot's block cache outside the allocation observation.
+        assert_eq!(walk.count_input(&ctx).unwrap(), Some(2));
+        let base = ctx.live_bytes();
+        // The planned FROM list already exists. A new copy alone would exceed
+        // the entire remaining budget, even if the ledger missed that copy.
+        let largest = crate::test_alloc::record_largest(|| {
+            assert_eq!(walk.count_input(&ctx).unwrap(), Some(2));
+        });
+        assert!(
+            largest < 4096 * size_of::<u64>(),
+            "allocated {largest} bytes"
+        );
+        assert_eq!(ctx.live_bytes(), base);
     }
 
     /// A run split between pieces is folded into the piece where it starts, however many

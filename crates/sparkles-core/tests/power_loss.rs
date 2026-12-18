@@ -604,6 +604,7 @@ enum Rec {
     WriteEnd {
         path: String,
         off: u64,
+        written: u64,
         failed: bool,
     },
     Trunc {
@@ -676,6 +677,7 @@ fn parse_log(buf: &[u8]) -> Vec<Rec> {
             2 => Rec::WriteEnd {
                 path,
                 off,
+                written: len,
                 failed: flag == 1,
             },
             3 => Rec::Trunc { path, len },
@@ -734,6 +736,69 @@ fn shim_records_and_fails_positioned_vectors() {
          Rec::Write { off: 12, data: retry, .. }, Rec::WriteEnd { off: 12, failed: true, .. }]
         if data == b"abcde" && retry == data
     ));
+}
+
+/// Force Linux to stop in the second slice. The limit applies only to the
+/// child, and the recorder's log stays well below it.
+#[test]
+fn short_positioned_vectors_replay_only_the_completed_prefix() {
+    const CHILD: &str = "SPARKLES_PL_SHORT_VECTOR";
+    const LIMIT: u64 = 65536;
+    if let Some(db) = std::env::var_os(CHILD) {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut limit = getrlimit(Resource::Fsize);
+        limit.current = Some(LIMIT);
+        setrlimit(Resource::Fsize, limit).unwrap();
+        for (name, flags) in [("direct", libc::O_DSYNC), ("buffered", 0)] {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(flags)
+                .open(Path::new(&db).join(name))
+                .unwrap();
+            let frames = [std::io::IoSlice::new(b"abc"), std::io::IoSlice::new(b"def")];
+            assert_eq!(rustix::io::pwritev(&file, &frames, LIMIT - 4).unwrap(), 4);
+        }
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    let db = root.path().join("db");
+    let out = root.path().join("image");
+    let log = root.path().join("io.log");
+    std::fs::create_dir(&base).unwrap();
+    for name in ["direct", "buffered"] {
+        std::fs::write(base.join(name), []).unwrap();
+    }
+    copy_dir(&base, &db);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "short_positioned_vectors_replay_only_the_completed_prefix",
+        ])
+        .env(CHILD, &db)
+        .env("LD_PRELOAD", shim())
+        .env("SPARKLES_IO_ROOT", root.path())
+        .env("SPARKLES_IO_LOG", &log)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut model = Model::new();
+    for record in parse_log(&std::fs::read(log).unwrap()) {
+        model.apply(&record);
+    }
+    for keep in [false, true] {
+        model.image(&base, root.path(), &out, 0, |_, _| keep.then(Vec::new));
+        for name in ["direct", "buffered"] {
+            let actual = std::fs::read(out.join(name)).unwrap();
+            if keep || name == "direct" {
+                assert_eq!(actual.len(), LIMIT as usize);
+                assert_eq!(&actual[LIMIT as usize - 4..], b"abcd");
+            } else {
+                assert!(actual.is_empty());
+            }
+        }
+    }
 }
 
 /// A log whose last record the writer's exit cut short parses to the records before it,
@@ -897,7 +962,9 @@ impl Model {
                     returned: false,
                 },
             ),
-            Rec::WriteEnd { path, off, failed } => {
+            Rec::WriteEnd {
+                path, off, written, ..
+            } => {
                 let f = self.files.entry(path.clone()).or_default();
                 if let Some(op) = f
                     .ops
@@ -905,10 +972,18 @@ impl Model {
                     .find(|o| !o.returned && o.data.is_some() && o.off == *off)
                 {
                     op.returned = true;
-                    if *failed {
+                    // A short write completes only its prefix. Older recorders
+                    // also set the failure flag on short writes, so the returned
+                    // byte count is authoritative for replay.
+                    if *written == 0 {
                         op.state = State::Dropped;
-                    } else if op.dsync {
-                        op.state = State::Durable;
+                    } else {
+                        let data = op.data.as_mut().expect("matched write");
+                        assert!(*written <= data.len() as u64);
+                        data.truncate(*written as usize);
+                        if op.dsync {
+                            op.state = State::Durable;
+                        }
                     }
                 }
             }
