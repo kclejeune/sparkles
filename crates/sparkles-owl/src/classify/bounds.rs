@@ -4305,6 +4305,7 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
         seed_held.push_vec(&mut seeds, probe.as_str(), s)?;
     }
 
+    let source_seeds = seeds.len();
     struct ModGuard<'a, 's, 'm> {
         m: crate::transform::ExtractedModule<'a>,
         meter: &'s Meter<'m>,
@@ -4417,7 +4418,36 @@ fn open_split_module_cached<'a, 'b: 'a, 'm>(
         }
     }
     drop(m_base);
-    Ok(Some((HeldVec::new(s.meter, rows), names)))
+    let rows = HeldVec::new(s.meter, rows);
+    // After every open source has a satisfiable witness, intersection
+    // can only ask about the targets still in its row. A star module
+    // preserves these particular subsumptions, including those from
+    // probes. Unlike bottom locality it cannot answer arbitrary new
+    // targets. Keep enumeration constraints on the bottom-only path.
+    if enumerations.is_empty() && rows.len() >= 10_000 && cap.open_work().0 == 0 {
+        seeds.truncate(source_seeds);
+        for extra in &cap.extras {
+            scan.step()?;
+            let Some(targets) = extra else { continue };
+            for &y in targets {
+                scan.step()?;
+                for c in &low.node(y as usize).classes {
+                    scan.step()?;
+                    seed_held.push_vec(&mut seeds, c.as_str(), s)?;
+                }
+            }
+        }
+        let stopped = OnceCell::new();
+        let stop = || record_stop(s.limits, &stopped);
+        match crate::transform::star_module_iris_refs(&rows, &seeds, &stop, s.meter) {
+            Ok(Some(sm)) => {
+                return Ok(Some((HeldVec::new(s.meter, sm), names)));
+            }
+            Ok(None) | Err(Stopped::Memory) => (),
+            Err(Stopped::Caller) => return Err(stopped.into_inner().unwrap_or(Error::Cancelled)),
+        }
+    }
+    Ok(Some((rows, names)))
 }
 
 /// Row exhaustion declines the optional proof. A caller stop must propagate.
@@ -5354,6 +5384,17 @@ fn seed_lower(
     held.reserve_vec(&mut given, base.len(), s)?;
     for &ax in base {
         scan.step()?;
+        // A disjoint class can rule out a branch even when the
+        // disjointness is bottom-local for the union alone. Include
+        // both sides and their superclasses in the terminology pass.
+        if let K::DisjointClasses(cs) = ax {
+            for c in cs.as_slice() {
+                scan.step()?;
+                if let C::Class(c) = c {
+                    held.push_vec(&mut seeds, c.as_str(), s)?;
+                }
+            }
+        }
         if !assertion(ax) {
             given.push(ax);
         }
@@ -9408,10 +9449,14 @@ fn classify_inner(
                 }
                 Ok(found)
             };
+        // Repeated splits can leave just a few class questions inside
+        // a large module. Try those directly before saturating all its
+        // classes. A declined tableau still takes the usual Tier D path.
         let tried_tableau_first = limits.dl_attempt_work.is_none()
             && (((DIRECT_TABLEAU_MODULE_MIN..=DIRECT_TABLEAU_MODULE_CAP).contains(&module.len())
                 && seed.len() <= DIRECT_TABLEAU_SEED_CAP)
-                || wide);
+                || wide
+                || (cap.split >= 8 && !cap.apart() && matches!(cap.open_work(), (0, _, 1..=3, 0))));
         if tried_tableau_first {
             let direct = run_tableau(&module, m_full_backup.as_ref().map(|b| b.vec.as_slice()))?;
             if let Some((mut proved, tests)) = direct {

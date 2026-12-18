@@ -715,6 +715,9 @@ impl HornIx {
     /// Set on `TOP` when automaton-state or body-marker subsumption edges were emitted,
     /// enabling `SuccessorProofs` antichain pruning in R3/extend even without `share_successors`.
     pub const FRESH_SUB: u8 = 16;
+    /// Set on TOP when the absorption check proved that individuals occur
+    /// only as assertion roots. No successor can acquire a nominal core.
+    pub const ROOTS_ONLY: u8 = 32;
 
     #[inline]
     pub fn is(&self, e: Ex, flag: u8) -> bool {
@@ -1900,7 +1903,14 @@ pub fn defer_retries() -> bool {
 /// which then takes the filler as a subsumer of its own (F24, "The Horn rules with
 /// individuals").
 pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
-    if !ix.individuals_are_roots_only(stop) {
+    let roots_only = ix.individuals_are_roots_only(stop);
+    if let Some(flag) = ix.horn.as_mut().and_then(|h| h.flags.get_mut(TOP as usize)) {
+        *flag &= !HornIx::ROOTS_ONLY;
+        if roots_only && !ix.nominals.is_empty() {
+            *flag |= HornIx::ROOTS_ONLY;
+        }
+    }
+    if !roots_only {
         ix.horn
             .as_mut()
             .expect("a run with the Horn rules")

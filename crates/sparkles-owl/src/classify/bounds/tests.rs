@@ -3277,6 +3277,17 @@ fn roots_only_individuals_absorb_soundly_and_guard_non_root_individuals() {
             .unwrap()
             .individuals_are_roots_only(&|| false)
     );
+    use crate::classify::{horn::HornIx, index::TOP};
+    let tracked = |sat: &Saturation| {
+        sat.index
+            .as_ref()
+            .unwrap()
+            .horn
+            .as_ref()
+            .is_some_and(|h| h.is(TOP, HornIx::ROOTS_ONLY))
+    };
+    assert!(tracked(&s1));
+    assert!(!tracked(&s2));
     let ind2 = NamedIndividual::new("urn:bounds:ind2");
     assert!(
         s2.realization()
@@ -6742,6 +6753,61 @@ fn cached_split_module_reaches_the_same_fixed_point_as_a_fresh_module() {
 }
 
 #[test]
+fn cached_split_star_keeps_probes_and_only_the_requested_targets() {
+    let limits = Limits::default();
+    let mut base = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    for i in 0..1024 {
+        base.push(Axiom::sub_class_of(class(&format!("Pad{i}")), class("Pad")));
+    }
+    let low_rows: Vec<_> = base.iter().map(|a| &a.kind).collect();
+    let low = classify(&low_rows, &limits).0.taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    cap.count = 1;
+    cap.extra_types = Some(Vec::new());
+    cap.extras.fill_with(|| Some(Vec::new()));
+    let a = low.node_of(&class("A")).unwrap();
+    cap.extras[a] = Some(vec![low.node_of(&class("B")).unwrap() as u32]);
+    cap.open_rows.satisfiable = 1;
+    cap.open_rows.pairs = 1;
+    let probe = Class::new(guarded::probe(class("A").as_str()));
+    let mut picks = vec![
+        Axiom::sub_class_of(probe, class("Mid")),
+        Axiom::sub_class_of(class("Mid"), class("B")),
+    ];
+    for i in 0..10_000 {
+        picks.push(Axiom::sub_class_of(class("A"), class(&format!("Extra{i}"))));
+    }
+    let rows: Vec<_> = picks.iter().map(|a| &a.kind).collect();
+    let mut loc = LocalityIndex::build(&rows, &|| false, &meter).unwrap();
+    let held = meter.mark();
+    {
+        let (module, _) = open_split_module_cached(&mut loc, &[], &[], &[], &cap, &low, &s)
+            .unwrap()
+            .unwrap();
+        assert_eq!(module.len(), 2);
+        assert!(module.contains(&rows[0]) && module.contains(&rows[1]));
+    }
+    assert_eq!(meter.mark(), held);
+    // A row with no witness yet needs every possible target.
+    cap.open_rows.unsat = 1;
+    cap.extras[a] = None;
+    {
+        let (module, _) = open_split_module_cached(&mut loc, &[], &[], &[], &cap, &low, &s)
+            .unwrap()
+            .unwrap();
+        assert_eq!(module.len(), rows.len());
+    }
+    assert_eq!(meter.mark(), held);
+    loc.free(&meter);
+}
+
+#[test]
 fn split_module_matches_exact_classification() {
     use std::fmt::Write;
     let mut extra = String::from(
@@ -7433,7 +7499,7 @@ fn full_lower_refines_a_seed_missing_bottom_local_disjointness() {
         "SubClassOf(:Choice ObjectUnionOf(:Left :Right))
          SubClassOf(:Pair ObjectExactCardinality(2 :r :F))
          SubClassOf(:Root :Choice) SubClassOf(:Root :Outside)
-         DisjointClasses(:Outside :Left)",
+         SubClassOf(ObjectIntersectionOf(:Outside :Left) owl:Nothing)",
     )
     .into_iter()
     .collect();
