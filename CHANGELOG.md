@@ -15,6 +15,29 @@ chain through an inverse role and expose a positive-length cycle. The tests
 also cover named aliases of blank nodes, literal value equality, exact result
 terms and work limits.
 
+#### Test the limits
+
+Step 4 engineering batches landed across `55cfccef0..0048fc62e`, leaving only
+the quiet Intel batch query and write screens and item 1193 external sort
+timings open before Wave D.
+
+- Storage and write paths bound small edits and vocabulary merges (`b802e9941`),
+  complete the external sort memory audit (`3d6b3da29`), share sealed compaction
+  vocabularies, prepare spatial updates off the writer lock and emit vectored
+  grouped WAL writes (`3921b5fec`).
+- Search paths bound spatial joins, nearest-neighbor scans, overlap refinement
+  and ranked text scoring with BM25F (`0118a6a2f`), and add graph-scoped vector
+  and hybrid ranking with bounded vector memory and publication (`3e6648331`).
+- SPARQL execution and planning add resumable seeded path walks, correlated
+  `LATERAL` templates, test-gated physical join costing, filter exception masks
+  and a bounded ordered exchange (`f70bd78fe`).
+- Inference and operations budgets share OWL classification evidence, bound
+  tableau and cardinality work, handle Horn saturation under skew and share
+  taxonomy lookups (`e42bd50ca`), add incremental SWRL rounds, shared rule
+  admission, chase scheduling and shared OWL QL rewrites (`f8e31264d`), and
+  bound schema sampling, graph work, retention and freshness, GraphRAG spending
+  and catalog staging (`0048fc62e`).
+
 #### Shared resource admission, storage and compaction
 
 - Point reads remain sparse across scans and repeated cache evictions with checked
@@ -89,11 +112,21 @@ terms and work limits.
 - ShEx guards check reverse dependency offsets and two-state reader limits
   (`9483d06bd`), and incremental validation checks simultaneous selector and inverse
   path edits against full validation (`56682ff10`).
-- Item 1753 reverted the single-cycle shortcut from `019b66b63` in `200107e5d`.
-  The [quiet forge comparison](docs/benchmarks/reasoning/RESULTS.md#directed-closure)
-  found matching answers and a 2.6% slowdown on the 1,024-vertex cycle.
-  Item 1753 remains open to verify the separate report that `d359588bd`
-  took 9.3% longer than `0a5ce3938` on one large cycle.
+- Item 1753 reverted the single-cycle shortcut from `019b66b63` in `200107e5d`
+  after a [quiet-forge comparison](docs/benchmarks/reasoning/RESULTS.md#directed-closure)
+  found matching answers and a 2.6% slowdown on the 1,024-vertex cycle. A second
+  quiet-`forge` comparison of `0a5ce3938` against `d359588bd` ran 30 AB/BA pairs
+  with 10,000 bootstrap resamples and zero answer mismatches. At 128 vertices,
+  medians were 3.755 vs 3.708 ms on `cycle` (B/A 0.9939, 95% CI 0.9167–1.0310),
+  3.768 vs 3.792 ms on `chord` (0.9887, 0.9464–1.0552), 2.388 vs 2.220 ms on
+  `chain` (0.9319, 0.9121–0.9460) and 2.508 vs 2.445 ms on `mixed` (0.9729,
+  0.9613–0.9990). At 1,024 vertices, medians were 95.429 vs 96.637 ms on `cycle`
+  (1.0209, 0.9988–1.0380), 95.309 vs 97.004 ms on `chord` (1.0143,
+  0.9954–1.0317), 49.809 vs 45.449 ms on `chain` (0.9188, 0.9001–0.9336) and
+  52.431 vs 51.231 ms on `mixed` (0.9816, 0.9587–1.0098). Every `cycle` and
+  `chord` 95% interval spans `1.0`, while `d359588bd` is 6.8% to 8.1% faster on
+  `chain` and 2.7% faster on `mixed` at 128 vertices. The unverified 9.3%
+  slowdown did not reproduce on quiet `forge`, closing item 1753.
 
 #### Server runtime, CLI, MCP and deployment
 

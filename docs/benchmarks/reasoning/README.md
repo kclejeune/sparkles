@@ -25,8 +25,12 @@ forms the input. The cycle adds a return edge, the chord adds a further edge
 from vertex 0 to 3, and the mixed graph closes the first and last quarters of
 the chain separately. Loading and answer hashing fall outside the timer.
 
-Both release builds used Rust 1.99.1 on `wally` with the same lock file and
-driver. The [source hashes](records/closure-1753/sources.txt) identify both binaries. Quiet `forge` ran each executable
+Both release builds in each pair used Rust 1.99.1 on `wally` with the same lock
+file and driver. The [shortcut source hashes](records/closure-1753/sources.txt)
+identify the `12113680c` and `019b66b63` binaries, and the
+[component source hashes](records/closure-1753-d359588bd/sources.txt) and
+[host CPU inventory](records/closure-1753-d359588bd/cpu.txt) identify the
+`0a5ce3938` and `d359588bd` binaries on `forge`. Quiet `forge` ran each executable
 in a fresh process with one thread, closure operators enabled and a 2 GiB
 reasoning limit. Two warm-up pairs preceded 30 pairs alternating AB and BA.
 The driver checked the derived count and set digest on every invocation.

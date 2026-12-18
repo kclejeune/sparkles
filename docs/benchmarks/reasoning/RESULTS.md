@@ -296,6 +296,31 @@ The shortcut slowed its target cycle by 2.6% at 1,024 vertices. Finding one
 component takes little work compared with emitting 1,047,552 derived facts.
 The larger chain ran faster, but the shortcut applies only to cycles.
 
+A second quiet-`forge` comparison paired `0a5ce3938` as A against `d359588bd`
+as B using the same driver, 2 warm-up pairs, 30 alternating AB and BA pairs
+and 10,000 bootstrap resamples with seed 1753. Counts and digests matched with
+zero answer mismatches across the
+[128-vertex](records/closure-1753-d359588bd/n-128.jsonl) and
+[1,024-vertex](records/closure-1753-d359588bd/n-1024.jsonl) runs, identified by
+the [source hashes](records/closure-1753-d359588bd/sources.txt) and
+[CPU record](records/closure-1753-d359588bd/cpu.txt).
+
+| Vertices | Shape | A in ms | B in ms | Median B/A | 95% interval |
+|---:|---|---:|---:|---:|---|
+| 128 | Cycle | 3.755 | 3.708 | 0.9939 | 0.9167–1.0310 |
+| 128 | Chord | 3.768 | 3.792 | 0.9887 | 0.9464–1.0552 |
+| 128 | Chain | 2.388 | 2.220 | 0.9319 | 0.9121–0.9460 |
+| 128 | Mixed | 2.508 | 2.445 | 0.9729 | 0.9613–0.9990 |
+| 1,024 | Cycle | 95.429 | 96.637 | 1.0209 | 0.9988–1.0380 |
+| 1,024 | Chord | 95.309 | 97.004 | 1.0143 | 0.9954–1.0317 |
+| 1,024 | Chain | 49.809 | 45.449 | 0.9188 | 0.9001–0.9336 |
+| 1,024 | Mixed | 52.431 | 51.231 | 0.9816 | 0.9587–1.0098 |
+
+Every `cycle` and `chord` 95% interval spans `1.0`, which is noise under the
+Intel comparison rule. Meanwhile `d359588bd` is 6.8% to 8.1% faster on `chain`
+and 2.7% faster on `mixed` at 128 vertices. The unverified 9.3% slowdown did
+not reproduce on quiet `forge`.
+
 ## Derived-table cache calibration
 
 Allocator calibration confirms the cache estimate equals live requested heap plus 16 B per
@@ -387,3 +412,5 @@ reads every fact.
 | Derived-table cache calibration and resize | Boat worker `bx_4utxt2gu` (LUBM(1)) and `atlas` (Intel Core i5-13500, resize) | Calibration `9fb52238` and incremental caller-hold accounting | [record.json](runs/derived-table-cache-resize-atlas/record.json) |
 | Query-time reasoning latency gate baseline | `forge` (12 Rayon threads) | Sparkles `53220ef6` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-reasoning-latency-forge-53220ef6/record.json), [metrics.jsonl](runs/2026-11-01-reasoning-latency-forge-53220ef6/metrics.jsonl), [output.log](runs/2026-11-01-reasoning-latency-forge-53220ef6/output.log), [run.sh.txt](runs/2026-11-01-reasoning-latency-forge-53220ef6/run.sh.txt) |
 | Reuse of tables across commits | `atlas` (20 Rayon threads, quiet) | Reuse `84dc3c11`, 2026-11-14 | [env.txt](runs/2026-11-14-item-19-table-reuse-atlas/env.txt) |
+| Directed closure single-cycle experiment (quiet `forge`) | `forge` (1 thread, 2 GiB limit) | Sparkles `12113680c` vs `019b66b63` | [n-128.jsonl](records/closure-1753/n-128.jsonl), [n-1024.jsonl](records/closure-1753/n-1024.jsonl), [sources.txt](records/closure-1753/sources.txt) |
+| Directed closure component verification (quiet `forge`) | `forge` (Intel Core i5-13500, 1 thread, 2 GiB limit) | Sparkles `0a5ce3938` vs `d359588bd` | [n-128.jsonl](records/closure-1753-d359588bd/n-128.jsonl), [n-1024.jsonl](records/closure-1753-d359588bd/n-1024.jsonl), [sources.txt](records/closure-1753-d359588bd/sources.txt), [cpu.txt](records/closure-1753-d359588bd/cpu.txt) |

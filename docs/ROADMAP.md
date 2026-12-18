@@ -33,11 +33,12 @@ improvements ship as they are ready.
 
 ### Test the limits
 
-The planned [scale tests](ROADMAP-DETAILS.md#test-the-limits) measure time to
-first useful answer, memory per edit and query responsiveness during bulk
-import. They also compare batch queries and writes on quiet hardware. Each test checks answers against a reference. The
-[benchmark reports](BENCHMARKS.md) identify comparable workloads and explain how
-to reproduce each measurement.
+The remaining [scale checks](ROADMAP-DETAILS.md#test-the-limits) run matched
+batch query and write screens and external sort timings on quiet Intel
+hardware. Completed Step 4 implementations and the closed directed-closure
+check are archived in the [changelog](../CHANGELOG.md#test-the-limits). Each
+test checks answers against a reference, and the
+[benchmark reports](BENCHMARKS.md) explain how to reproduce every measurement.
 
 ## Delivery priorities
 

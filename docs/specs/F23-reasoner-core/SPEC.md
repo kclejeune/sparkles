@@ -1173,9 +1173,19 @@ Item 1753 tested whether recognizing a single cycle before allocating component
 scratch reduced closure latency. In [30 paired runs on quiet forge](../../benchmarks/reasoning/RESULTS.md#directed-closure),
 `019b66b63` took 1.0261 times as long as `12113680c` on 1,024 vertices.
 All answers matched. Commit `200107e5d` restored the general component search.
-The reported 9.3% slowdown of the component algorithm in `d359588bd`
-against `0a5ce3938` remains unverified. [Item 1753](../../ROADMAP-DETAILS.md#performance-follow-ups)
-keeps that comparison open for a separate run on quiet `forge`.
+A follow-up quiet-`forge` comparison of `0a5ce3938` against `d359588bd` ran 30
+alternating AB and BA pairs after two warm-ups with 10,000 bootstrap resamples
+and zero answer mismatches. At 128 vertices, medians were 3.755 vs 3.708 ms on
+`cycle` (B/A 0.9939, 95% CI 0.9167–1.0310), 3.768 vs 3.792 ms on `chord`
+(0.9887, 0.9464–1.0552), 2.388 vs 2.220 ms on `chain` (0.9319, 0.9121–0.9460)
+and 2.508 vs 2.445 ms on `mixed` (0.9729, 0.9613–0.9990). At 1,024 vertices,
+medians were 95.429 vs 96.637 ms on `cycle` (1.0209, 0.9988–1.0380), 95.309 vs
+97.004 ms on `chord` (1.0143, 0.9954–1.0317), 49.809 vs 45.449 ms on `chain`
+(0.9188, 0.9001–0.9336) and 52.431 vs 51.231 ms on `mixed` (0.9816,
+0.9587–1.0098). Every `cycle` and `chord` 95% interval spans `1.0`, which
+counts as noise under the Intel rule, while `d359588bd` is 6.8% to 8.1% faster
+on `chain` and 2.7% faster on `mixed` at 128 vertices. The unverified 9.3%
+slowdown did not reproduce on quiet `forge`, closing item 1753.
 
 ### DL-safe SWRL in the OWL RL program
 
