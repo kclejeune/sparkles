@@ -444,3 +444,57 @@ fn a16_hidden_graphs_stay_hidden() {
         "a hidden term reached the provider: {body}"
     );
 }
+
+#[test]
+fn gemini_fallback_and_text_detection_use_the_ordinary_grounding() {
+    // Fill the common head with frequent predicates so both lexical matches
+    // fall in the question-specific tail of a full page.
+    let mut ttl = format!("{ORG}\nres:note ex:from res:ana ; ex:message 1 .\n");
+    for i in 0..160 {
+        ttl.push_str(&format!("res:note ex:common{i} 1, 2 .\n"));
+    }
+    let s = server(&ttl);
+    let gemini = MockModel::start(|_, _| (503, json!({"error":"down"})));
+    let anthropic = MockModel::start(|_, _| (200, mock::anthropic(&draft(EASY))));
+    let text = MockModel::start(|r, _| {
+        if r.body.get("response_format").is_some() {
+            (
+                400,
+                json!({"error":{"message":"response_format is not supported"}}),
+            )
+        } else {
+            (200, mock::openai(&format!("```sparql\n{EASY}\n```")))
+        }
+    });
+    let o = AskOptions {
+        summary: false,
+        clarification: Some("<http://example.org/resource/ana>".into()),
+        ..opts("Which messages are from Alice?")
+    };
+    let run = |roles: Value, enabled: bool| {
+        let mut m = three(
+            [&gemini.url(), &anthropic.url(), &text.url()],
+            json!({"draft":roles}),
+            json!({"mid":{"kind":"anthropic"}}),
+        );
+        for p in m.config.providers.values_mut() {
+            p.defaults.context_tokens = Some(32_768);
+            p.prompt_caching = Some(serde_json::from_value(json!({"enabled":enabled})).unwrap());
+        }
+        let out = run_events(&s, &m, &o).0;
+        assert_eq!(out["outcome"], "answered", "{out:#}");
+    };
+    let g = |provider: &str| json!({"provider":provider, "model":"gemini-helium"});
+    run(json!([pair("mid")]), true);
+    run(json!([g("cheap"), pair("mid")]), true);
+    let drafts = gemini.requests();
+    let context = drafts[0].body["messages"][2]["content"].as_str().unwrap();
+    assert!(context.find("ex:message ").unwrap() < context.find("ex:from ").unwrap());
+    let requests = anthropic.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["messages"], requests[1].body["messages"]);
+    run(json!([g("top")]), false);
+    let plain = mock::prompt_of(text.requests().last().unwrap());
+    run(json!([g("top")]), true);
+    assert_eq!(plain, mock::prompt_of(text.requests().last().unwrap()));
+}

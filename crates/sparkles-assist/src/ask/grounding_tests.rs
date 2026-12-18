@@ -305,27 +305,22 @@ fn rebound_vocabulary_prefix_is_not_a_standard_taxonomy_type() {
 }
 
 #[test]
-fn question_noise_never_removes_the_shared_head_or_content_matches() {
+fn content_matches_rank_before_grammatical_matches_without_dropping_entries() {
     let prefixes = json!({"ex":"https://example.org/"});
-    let mut predicates = vec![
-        json!({"iri":"ex:theOwner"}),
+    let entries = [
         json!({"iri":"ex:theWinner"}),
         json!({"iri":"ex:theLead", "label":"project manager"}),
         json!({"iri":"ex:inChargeOf"}),
         json!({"iri":"ex:projectCode"}),
     ];
-    let original = predicates.clone();
-    prune_question_noise(
-        &mut predicates,
-        1,
-        "Who was the project manager?",
-        &prefixes,
+    let mut predicates: Vec<_> = entries.iter().collect();
+    rank_question_predicates(&mut predicates, "Who was the project manager?", &prefixes);
+    assert_eq!(
+        predicates,
+        [&entries[1], &entries[3], &entries[0], &entries[2]]
     );
-    let mut expected = original.clone();
-    expected.remove(1);
-    assert_eq!(predicates, expected);
-    let mut predicates = original.clone();
-    prune_question_noise(&mut predicates, 1, "Who was there?", &prefixes);
+    let original = predicates.clone();
+    rank_question_predicates(&mut predicates, "Who was there?", &prefixes);
     assert_eq!(predicates, original);
 }
 
@@ -335,4 +330,24 @@ fn quoted_words_and_acronyms_keep_their_role_in_predicate_selection() {
     let words = crate::mcp::relevance::words(question);
     let content = content_words(question, &words);
     assert_eq!(content, crate::mcp::relevance::words("WHO project list"));
+}
+
+#[test]
+fn direct_from_predicate_survives_a_full_page() {
+    let entries = [
+        json!({"iri":"ex:head"}),
+        json!({"iri":"ex:other"}),
+        json!({"iri":"ex:from"}),
+        json!({"iri":"ex:message"}),
+    ];
+    let mut predicates: Vec<_> = entries.iter().collect();
+    rank_question_predicates(
+        &mut predicates[1..],
+        "Which messages are from Alice?",
+        &json!({"ex":"https://example.org/"}),
+    );
+    assert_eq!(predicates.len(), 4);
+    assert_eq!(predicates[0]["iri"], "ex:head");
+    assert_eq!(predicates[1]["iri"], "ex:message");
+    assert_eq!(predicates[2]["iri"], "ex:from");
 }

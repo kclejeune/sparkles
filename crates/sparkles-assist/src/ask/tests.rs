@@ -699,6 +699,7 @@ fn initialled_names_and_multiword_titles_reach_the_linker_whole() {
     for (question, names) in [
         ("Who wrote A.B. Finch's novels?", vec!["A.B. Finch"]),
         ("Who hired É. L. Mora?", vec!["É. L. Mora"]),
+        ("Who hired J. A. Smith?", vec!["J. A. Smith"]),
         ("Did Iris K. Chen join Acme?", vec!["Iris K. Chen", "Acme"]),
         ("List Orbit. Show Comet.", vec!["Orbit", "Comet"]),
         ("Who wrote Tales of the City?", vec!["Tales of the City"]),
@@ -1231,5 +1232,103 @@ fn a_failed_shape_repair_streams_only_the_first_answer() {
         events.iter().filter(|e| *e == "result").count(),
         1,
         "{events:?}"
+    );
+}
+
+#[test]
+fn conjunction_keeps_independent_entities_and_exact_titles() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:j rdfs:label "Jordan" .
+        res:u rdfs:label "United States" .
+        res:f rdfs:label "France" .
+        res:n rdfs:label "Netherlands" .
+        res:title rdfs:label "Ivy and the Crown of the Sun" .
+        res:person rdfs:label "Ivy" .
+        res:plant rdfs:label "Ivy" .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    for (question, expected) in [
+        (
+            "Which treaties bind Jordan and the United States?",
+            vec!["Jordan", "United States"],
+        ),
+        (
+            "Which rivers flow through France and the Netherlands?",
+            vec!["France", "Netherlands"],
+        ),
+        (
+            "Who wrote Ivy and the Crown of the Sun?",
+            vec!["Ivy and the Crown of the Sun"],
+        ),
+    ] {
+        let o = AskOptions {
+            summary: false,
+            ..opts(question)
+        };
+        let out = run(&s, &m, &o).0;
+        assert_eq!(out["outcome"], "answered", "{out:#}");
+        let prompt = mock::prompt_of(mock.requests().last().unwrap());
+        for name in expected {
+            assert!(
+                prompt.contains(&format!(r#""{name}" (exact):"#)),
+                "{question}: {prompt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sentence_final_letter_is_not_a_dotted_initial() {
+    assert_eq!(mentions("Give me films about Malcolm X."), ["Malcolm X"]);
+    assert!(mentions("I.").is_empty());
+}
+
+#[test]
+fn selected_clarification_displaces_the_last_entity_when_full() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:a rdfs:label "Alpha" ; ex:one 1 .
+        res:b rdfs:label "Bravo" ; ex:two 2 .
+        res:c rdfs:label "Charlie" ; ex:three 3 .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let mut m = models(&mock.url(), json!({}));
+    let p = m.config.providers.get_mut("mock").unwrap();
+    p.defaults.context_tokens = Some(32_768);
+    p.prompt_caching = Some(serde_json::from_value(json!({"enabled":true})).unwrap());
+    let o = AskOptions {
+        summary: false,
+        pairs: vec![(Role::Draft, Pair::new("mock", "gemini-helium"))],
+        clarification: Some("<http://example.org/resource/ana>".into()),
+        ..opts("How does Alpha connect to Bravo through Charlie?")
+    };
+    let mut entities = Value::Null;
+    let out = ask(&s, &m, &Principal::local(), &o, &mut |event, v| {
+        if event == "ground" {
+            entities = v["predicateUse"]["entities"].clone();
+        }
+    });
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    assert_eq!(
+        entities,
+        json!([
+            "http://example.org/resource/ana",
+            "http://example.org/resource/a",
+            "http://example.org/resource/b"
+        ])
+    );
+    let requests = mock.requests();
+    let text = requests[0].body["messages"][2]["content"].as_str().unwrap();
+    assert!(
+        text.contains("<http://example.org/resource/ana> as subject"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("<http://example.org/resource/c> as subject"),
+        "{text}"
     );
 }

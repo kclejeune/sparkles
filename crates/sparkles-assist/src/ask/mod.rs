@@ -366,13 +366,45 @@ struct Answered {
     by: Option<(Role, Pair)>,
 }
 
+/// Keep the ordinary prompt intact through provider escalation and output-level
+/// detection. Only copy the bounded context if the Gemini turn layout differs.
+#[derive(Default)]
+struct QuestionContext {
+    ordinary: String,
+    gemini: Option<String>,
+}
+
+impl QuestionContext {
+    fn push_str(&mut self, text: &str) {
+        self.ordinary.push_str(text);
+        if let Some(turn) = &mut self.gemini {
+            turn.push_str(text);
+        }
+    }
+
+    fn push_variants(&mut self, ordinary: &str, gemini: &str) {
+        if ordinary == gemini {
+            self.push_str(ordinary);
+            return;
+        }
+        self.gemini
+            .get_or_insert_with(|| self.ordinary.clone())
+            .push_str(gemini);
+        self.ordinary.push_str(ordinary);
+    }
+
+    fn for_turns(&self) -> &str {
+        self.gemini.as_deref().unwrap_or(&self.ordinary)
+    }
+}
+
 /// The grounding of §4.1 step 1.
 struct Ground {
     /// the context that stays the same for every question of the dataset at this
     /// context size: the common prefixes, classes and predicates
     stable: String,
     /// the context of this question, after `stable`
-    context: String,
+    context: QuestionContext,
     /// Evidence specific to a model clarification, appended after the original question.
     clarification_use: String,
     /// a mention that links `ambiguous`, with its candidates
@@ -965,9 +997,6 @@ impl Asking<'_, '_> {
             notes.push(t);
         }
         if let Some(c) = &self.o.clarification {
-            if !ground.clarification_use.is_empty() {
-                notes.push(prompts::data_block(&ground.clarification_use));
-            }
             notes.push(format!(
                 "The person answered a clarification with: {}. Use that reading and do not ask again.",
                 prompts::data_block(c)
@@ -999,14 +1028,15 @@ impl Asking<'_, '_> {
         } else {
             (100, 150, 5, 5)
         };
-        let mut ctx = String::new();
+        let mut ctx = QuestionContext::default();
+        let split = self.has_gemini_turns();
         let mut ground_event = json!({});
-        let mentions = mentions(&self.o.question);
+        let mut mentions = mentions(&self.o.question);
         // §4.4: without type hints the linker reads only the question, so it runs first,
         // and an ambiguous mention is asked about before the schema, the examples and
         // the predicate use are read for a draft that does not happen yet.
         let mut linked = (!self.o.type_hints)
-            .then(|| self.link_mentions(&mentions, candidates_k, &[], &Value::Null));
+            .then(|| self.link_mentions(&mut mentions, candidates_k, &[], &Value::Null));
         if let Some(l) = linked.take_if(|l| self.clarifies(l)) {
             return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
         }
@@ -1066,7 +1096,7 @@ impl Asking<'_, '_> {
         }
         let classes =
             grounding::balanced_entries(&common["classes"], &schema["classes"], max_classes);
-        let mut predicates = grounding::balanced_entries(
+        let predicates = grounding::balanced_entries(
             &common["predicates"],
             &schema["predicates"],
             max_predicates,
@@ -1074,14 +1104,6 @@ impl Asking<'_, '_> {
         let class_head = grounding::common_head(&common["classes"], &classes, max_classes);
         let predicate_head =
             grounding::common_head(&common["predicates"], &predicates, max_predicates);
-        if predicates.len() == max_predicates && self.gemini_grounding() {
-            grounding::prune_question_noise(
-                &mut predicates,
-                predicate_head,
-                &self.o.question,
-                &schema["prefixes"],
-            );
-        }
         let class_line = |c: &Value| {
             format!(
                 "{} {} {}\n",
@@ -1122,11 +1144,25 @@ impl Asking<'_, '_> {
         }
         if !rest_classes.is_empty() {
             ctx.push_str(CLASSES);
-            ctx.extend(rest_classes.iter().map(class_line));
+            for class in rest_classes {
+                ctx.push_str(&class_line(class));
+            }
         }
         if !rest_predicates.is_empty() {
             ctx.push_str(PREDICATES);
-            ctx.extend(rest_predicates.iter().map(predicate_line));
+            let ordinary: String = rest_predicates.iter().map(predicate_line).collect();
+            if split && predicates.len() == max_predicates {
+                let mut ranked: Vec<_> = rest_predicates.iter().collect();
+                grounding::rank_question_predicates(
+                    &mut ranked,
+                    &self.o.question,
+                    &schema["prefixes"],
+                );
+                let gemini: String = ranked.into_iter().map(predicate_line).collect();
+                ctx.push_variants(&ordinary, &gemini);
+            } else {
+                ctx.push_str(&ordinary);
+            }
         }
         ground_event["classes"] = classes.iter().map(|c| c["iri"].clone()).collect();
         ground_event["predicates"] = predicates.iter().map(|c| c["iri"].clone()).collect();
@@ -1134,7 +1170,8 @@ impl Asking<'_, '_> {
         let linked = match linked {
             Some(l) => l,
             None => {
-                let l = self.link_mentions(&mentions, candidates_k, &classes, &schema["prefixes"]);
+                let l =
+                    self.link_mentions(&mut mentions, candidates_k, &classes, &schema["prefixes"]);
                 if self.clarifies(&l) {
                     return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
                 }
@@ -1211,21 +1248,23 @@ impl Asking<'_, '_> {
                 .clarification
                 .as_deref()
                 .and_then(|a| grounding::answered_iri(a, &link_prefixes));
-            // A linker clarification happens before any draft. A model clarification
-            // instead follows an existing draft, so keep its original grounding intact
-            // and append any new evidence within the same entity budget.
+            // The selected IRI has first claim on the entity budget, including
+            // when using it displaces the last entity from the previous draft.
             let mut seen = std::collections::BTreeSet::new();
             let mut iris: Vec<_> = answer
                 .iter()
-                .filter(|_| ambiguous.is_some() || !self.gemini_grounding())
                 .chain(&usage_entities)
                 .filter(|i| seen.insert(*i))
                 .take(MAX_USAGE_ENTITIES)
                 .cloned()
                 .collect();
-            let extra = answer
-                .as_ref()
-                .filter(|a| iris.len() < MAX_USAGE_ENTITIES && !iris.contains(a));
+            // Append new evidence to Gemini turns only when the previous
+            // grounding still fits. A linker clarification precedes any draft.
+            let append = split
+                && ambiguous.is_none()
+                && answer.as_ref().is_some_and(|a| {
+                    !usage_entities.contains(a) && usage_entities.iter().all(|e| iris.contains(e))
+                });
             let classes = grounding::matched_classes(
                 &classes,
                 &words,
@@ -1234,14 +1273,21 @@ impl Asking<'_, '_> {
             );
             let prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
             let scope = self.usage_scope();
-            let section = self.predicate_use(&scope, &iris, &classes, &words, &prefixes);
-            if let Some(a) = extra {
-                clarification_use =
-                    self.predicate_use(&scope, std::slice::from_ref(a), &[], &words, &prefixes);
-                iris.push(a.clone());
-            }
-            if !section.is_empty() || !clarification_use.is_empty() {
-                ctx.push_str(&section);
+            let (selected, others) = iris.split_at(usize::from(append));
+            let selected = self.predicate_use(&scope, selected, &[], &words, &prefixes);
+            let other = self.predicate_use(&scope, others, &classes, &words, &prefixes);
+            if !selected.is_empty() || !other.is_empty() {
+                const HEADER: &str = "\nPredicates that these entities and a sample of these classes' instances use, grouped by namespace, with how many triples or instances use each:\n";
+                if selected.is_empty() {
+                    ctx.push_str(HEADER);
+                } else {
+                    clarification_use = format!("{HEADER}{selected}");
+                    ctx.push_variants(
+                        &clarification_use,
+                        if other.is_empty() { "" } else { HEADER },
+                    );
+                }
+                ctx.push_str(&other);
                 ground_event["predicateUse"] = json!({ "entities": &iris, "classes": classes });
             }
             iris.extend(usage_entities);
@@ -1333,7 +1379,7 @@ impl Asking<'_, '_> {
     /// show them. A linker error leaves every mention unlinked, as before.
     fn link_mentions(
         &self,
-        mentions: &[String],
+        mentions: &mut Vec<String>,
         candidates_k: usize,
         classes: &[Value],
         schema_prefixes: &Value,
@@ -1342,8 +1388,24 @@ impl Asking<'_, '_> {
         if mentions.is_empty() {
             return out;
         }
-        let list: Vec<Value> = mentions
+        // "A and the B" can name a single title or two separate entities.
+        // Resolve both readings in one bounded call. Reserve space for the
+        // constituents first so a speculative compound never displaces them.
+        let mut names = Vec::new();
+        for name in mentions
             .iter()
+            .flat_map(|m| m.split(" and the "))
+            .chain(mentions.iter().map(String::as_str))
+        {
+            if !name.is_empty() && name.chars().count() <= 200 && !names.contains(&name) {
+                names.push(name);
+                if names.len() == 20 {
+                    break;
+                }
+            }
+        }
+        let list: Vec<Value> = names
+            .into_iter()
             .map(|m| {
                 let mut v = json!({ "text": m });
                 if self.o.type_hints {
@@ -1380,8 +1442,31 @@ impl Asking<'_, '_> {
             return out;
         };
         out.prefixes = v["prefixes"].clone();
-        let ms = v["mentions"].as_array().cloned().unwrap_or_default();
-        for m in &ms {
+        let ms = v["mentions"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let linked = |name: &str| ms.iter().find(|m| m["text"] == name);
+        if mentions.iter().any(|m| m.contains(" and the ")) {
+            let mut resolved = Vec::new();
+            for name in mentions.iter() {
+                let whole = linked(name)
+                    .is_some_and(|m| matches!(m["verdict"].as_str(), Some("exact" | "ambiguous")));
+                if whole {
+                    if !resolved.contains(name) {
+                        resolved.push(name.clone());
+                    }
+                } else {
+                    for part in name.split(" and the ") {
+                        if linked(part).is_some() && !resolved.iter().any(|s| s == part) {
+                            resolved.push(part.to_owned());
+                        }
+                    }
+                }
+            }
+            *mentions = resolved;
+        }
+        for m in mentions.iter().filter_map(|name| linked(name)) {
             let text = m["text"].as_str().unwrap_or("");
             let verdict = m["verdict"].as_str().unwrap_or("none");
             let mut cands = m["candidates"].as_array().cloned().unwrap_or_default();
@@ -1455,7 +1540,7 @@ impl Asking<'_, '_> {
         );
         Ground {
             stable: String::new(),
-            context: String::new(),
+            context: QuestionContext::default(),
             clarification_use: String::new(),
             ambiguous: linked.ambiguous,
             best_example: None,
@@ -1674,12 +1759,7 @@ impl Asking<'_, '_> {
                 lines.push_str(&l);
             }
         }
-        if lines.is_empty() {
-            return lines;
-        }
-        format!(
-            "\nPredicates that these entities and a sample of these classes' instances use, grouped by namespace, with how many triples or instances use each:\n{lines}"
-        )
+        lines
     }
 
     /// Steps 3 to 7: draft, check, run, repair at most twice, then summarize, moving
@@ -1799,18 +1879,17 @@ impl Asking<'_, '_> {
                 .is_some_and(|p| p.follows_up())
     }
 
-    fn gemini_grounding(&self) -> bool {
-        self.pair(Role::Draft)
-            .is_some_and(|pair| self.gemini_turns(&pair))
+    fn has_gemini_turns(&self) -> bool {
+        [Role::Draft, Role::Repair]
+            .into_iter()
+            .any(|role| self.list(role).iter().any(|pair| self.gemini_turns(pair)))
     }
 
     fn draft_turns(&mut self, ground: &Ground, notes: &[String], context_tokens: u64) -> Value {
         // An opt-in Gemini chat uses one message per stable prefix. Keep the
         // transcript local to this ask. No cross-request state or provider cache
         // handle survives a change of caller, data or permissions.
-        let split = [Role::Draft, Role::Repair]
-            .into_iter()
-            .any(|role| self.list(role).iter().any(|pair| self.gemini_turns(pair)));
+        let split = self.has_gemini_turns();
         let mut turns = None;
         let mut was_scoped = false;
         let mut repair: Option<String> = None;
@@ -1837,7 +1916,7 @@ impl Asking<'_, '_> {
             let mut user = prompts::draft_user(
                 &self.o.question,
                 &ground.stable,
-                &ground.context,
+                &ground.context.ordinary,
                 notes,
                 repair.as_deref(),
             );
@@ -1855,7 +1934,13 @@ impl Asking<'_, '_> {
             // a repair also offers its follow-up form, which an OpenAI provider with
             // prompt caching receives so that it reads the first draft's cached prefix
             let follow = repair.as_deref().filter(|_| !scoped).map(|r| {
-                prompts::draft_follow(&self.o.question, &ground.stable, &ground.context, notes, r)
+                prompts::draft_follow(
+                    &self.o.question,
+                    &ground.stable,
+                    &ground.context.ordinary,
+                    notes,
+                    r,
+                )
             });
             let prompt = Prompt {
                 system: vec![Part::cached(prompts::SYSTEM)],
@@ -1864,13 +1949,21 @@ impl Asking<'_, '_> {
             };
             // Scope changes the output schema. Start a fresh transcript in that case.
             if split && (attempt == 1 || was_scoped != scoped) {
-                turns = Some(prompts::draft_turns(
+                let mut messages = prompts::draft_turns(
                     &self.o.question,
                     &ground.stable,
-                    &ground.context,
+                    ground.context.for_turns(),
                     notes,
                     scoped,
-                ));
+                );
+                if !ground.clarification_use.is_empty() {
+                    // The answer is the last note. Its evidence immediately precedes it.
+                    messages.insert(
+                        messages.len() - 1,
+                        prompts::data_block(&ground.clarification_use),
+                    );
+                }
+                turns = Some(messages);
                 was_scoped = scoped;
             }
             if let (Some(turns), Some(r)) = (&mut turns, &repair) {
@@ -2925,16 +3018,26 @@ fn mentions(q: &str) -> Vec<String> {
         .collect();
     // Preserve the dots for the linker. A full stop after an ordinary word
     // still ends the run, but initials can be separate tokens or written together.
-    let initials = |t: &str| {
-        t.strip_suffix('.').is_some_and(|stem| {
-            stem.split('.').all(|piece| {
-                let mut chars = piece.chars();
-                chars.next().is_some_and(char::is_uppercase) && chars.next().is_none()
-            })
-        })
+    let capital = |t: &str| t.chars().next().is_some_and(char::is_uppercase);
+    let initial = |i: usize| {
+        let Some(stem) = tokens[i].strip_suffix('.') else {
+            return false;
+        };
+        let dotted = stem.split('.').all(|piece| {
+            let mut chars = piece.chars();
+            chars.next().is_some_and(char::is_uppercase) && chars.next().is_none()
+        });
+        // A lone letter needs a following name. The period in "Malcolm X."
+        // ends the sentence, while "J. A. Smith" keeps both periods.
+        dotted
+            && (stem.contains('.')
+                || tokens.get(i + 1).is_some_and(|next| {
+                    capital(next) && !OPENERS.contains(&next.to_lowercase().as_str())
+                }))
     };
-    let clean = |t: &str| -> String {
-        if initials(t) {
+    let clean = |i: usize| -> String {
+        let t = tokens[i];
+        if initial(i) {
             return t.to_string();
         }
         let t = t.trim_end_matches(['.', '\'', '’']);
@@ -2944,16 +3047,15 @@ fn mentions(q: &str) -> Vec<String> {
             .unwrap_or(t);
         t.to_string()
     };
-    let capital = |t: &str| t.chars().next().is_some_and(char::is_uppercase);
     let mut i = 0;
     while i < tokens.len() {
-        let t = clean(tokens[i]);
+        let t = clean(i);
         // A capitalized article inside the question starts a title, as in "Which
         // museum exhibits The Scream?", so the mention keeps it.
         let article = i > 0
             && t == "The"
-            && tokens.get(i + 1).is_some_and(|n| {
-                let n = clean(n);
+            && tokens.get(i + 1).is_some_and(|_| {
+                let n = clean(i + 1);
                 capital(&n) && !OPENERS.contains(&n.to_lowercase().as_str())
             });
         if !article && (!capital(&t) || OPENERS.contains(&t.to_lowercase().as_str())) {
@@ -2962,10 +3064,12 @@ fn mentions(q: &str) -> Vec<String> {
         }
         let mut run = vec![t];
         let mut j = i + 1;
-        let ends =
-            |t: &str| t.ends_with("'s") || t.ends_with("’s") || (t.ends_with('.') && !initials(t));
-        while j < tokens.len() && !ends(tokens[j - 1]) {
-            let n = clean(tokens[j]);
+        let ends = |i: usize| {
+            let t = tokens[i];
+            t.ends_with("'s") || t.ends_with("’s") || (t.ends_with('.') && !initial(i))
+        };
+        while j < tokens.len() && !ends(j - 1) {
+            let n = clean(j);
             let lower = n.to_lowercase();
             // a number continues a name, as in "Apollo 11"
             let name = (capital(&n) && !OPENERS.contains(&lower.as_str()))
@@ -2975,8 +3079,8 @@ fn mentions(q: &str) -> Vec<String> {
             let article_link = matches!(n.as_str(), "of" | "and") || (article && n == "on");
             if article_link
                 && tokens.get(j + 1) == Some(&"the")
-                && tokens.get(j + 2).is_some_and(|w| {
-                    let w = clean(w);
+                && tokens.get(j + 2).is_some_and(|_| {
+                    let w = clean(j + 2);
                     capital(&w) && !OPENERS.contains(&w.to_lowercase().as_str())
                 })
             {
@@ -2985,9 +3089,8 @@ fn mentions(q: &str) -> Vec<String> {
                 j += 2;
                 continue;
             }
-            let link = LINKS.contains(&lower.as_str())
-                && j + 1 < tokens.len()
-                && capital(&clean(tokens[j + 1]));
+            let link =
+                LINKS.contains(&lower.as_str()) && j + 1 < tokens.len() && capital(&clean(j + 1));
             if !(name || link) {
                 break;
             }

@@ -60,12 +60,10 @@ pub(super) fn content_words(
     content
 }
 
-/// On a full schema page, some predicates rank only because their name or label
-/// shares a grammatical word with the question. Keep the common head for joins,
-/// and keep unmatched entries too. They may match a label the summary omitted.
-pub(super) fn prune_question_noise(
-    predicates: &mut Vec<Value>,
-    head: usize,
+/// Rank only the question-specific tail. Even a grammatical word like "from"
+/// can be an entire predicate name, so keep every entry and preserve ties.
+pub(super) fn rank_question_predicates(
+    predicates: &mut [&Value],
     question: &str,
     prefixes: &Value,
 ) {
@@ -75,18 +73,10 @@ pub(super) fn prune_question_noise(
     if content.is_empty() || content == all {
         return;
     }
-    let mut index = 0;
-    predicates.retain(|p| {
-        index += 1;
-        if index <= head {
-            return true;
-        }
-        let Some(iri) = p["iri"].as_str() else {
-            return true;
-        };
-        let iri = expanded(iri, prefixes);
+    predicates.sort_by_cached_key(|p| {
+        let iri = expanded(p["iri"].as_str().unwrap_or_default(), prefixes);
         let score = |q| entry_score(&iri, p["label"].as_str().into_iter(), q);
-        score(&content) > 0 || score(&all) == 0
+        (score(&content) == 0, score(&all) == 0)
     });
 }
 
