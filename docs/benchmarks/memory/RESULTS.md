@@ -47,14 +47,18 @@ Both the original sorter at `55cfccef0` and the revised sorter returned
 all 4,096 ordered keys in the separate budget sweep at every 16 KiB step
 from 64 through 512 KiB. Both refused the three lower steps.
 
-On quiet `atlas` (13th Gen Intel Core i5-13500, kernel `7.3.3`, server CPU 2,
-client CPU 3, `RAYON_NUM_THREADS=1`, six A,B,B,A rounds comparing `55cfccef0`
-against `b6365e2e8`), the 2 MiB spilled external sort screen reduced
-`order-by-few-keys` instructions by 9.5% (`3.955G` to `3.581G`, B/A `0.9054`,
-CPU-time B/A `0.876`) and `order-by-many-keys` instructions by 26.3% (`2.392G`
-to `1.764G`, B/A `0.7372`, CPU-time B/A `0.715`), while `order-by-expr-spill`
-stayed within the noise floor (`2.979G` to `2.973G`, B/A `0.9982`, CPU-time
-B/A `1.016`). The full unbounded and spilled tables live in the
+On quiet `atlas`, six A,B,B,A rounds comparing `55cfccef0` against `b6365e2e8`
+on one pinned thread qualified the 2 MiB spilled external sort workload. Across
+`55cfccef0..b6365e2e8`, `order-by-few-keys` dropped 9.5% in instructions and
+12.4% in CPU time (`0.9054` and `0.876`), `order-by-many-keys` dropped 26.3% in
+instructions and 28.5% in CPU time (`0.7372` and `0.715`), and
+`order-by-expr-spill` stayed within the instruction noise floor (`0.9982`
+instructions and `1.016` CPU time). On the paired unbounded screen over the
+same full range, `order-by-full` rose 2.22% in auto and 2.21% in streaming
+instructions with `1.060` CPU time and streaming `distinct-join` rose 0.23% in
+instructions with `1.014` CPU time, so isolated unbounded confirmation for X19
+criterion 4 remains open under item 1193. Full host settings, binary hashes and
+tables live in the
 [quiet atlas external sort summary](../synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings).
 
 ### Server memory and index size

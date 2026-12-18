@@ -55,7 +55,11 @@ Value estimates in Tiers 1 to 3 describe expected impact.
 
 ## Delivery checks
 
-Pre-Wave D delivery checks are complete and archived in the
+| Order | Work | What lets the next step proceed |
+|---|---|---|
+| Step 4 | [Test the limits](#test-the-limits) | Matched two-revision sub-0.3 ms query gate measurements and isolated unbounded external sort timings confirm the archived quiet Intel baselines before Wave D begins. |
+
+Completed delivery checks are archived in the
 [changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
 [specification outcomes](specs/README.md). Extension evaluations are recorded in
 the [extension decision records](specs/EXTENSION-DECISIONS.md), and the quiet
@@ -80,6 +84,37 @@ Wave G extensions begin.
 | Executable answer contracts for merges | Validate portable read receipts and C31 merge requests (1139), then test access changes, moved heads, expiry and incomplete evaluations. |
 | Lossless Arrow result batches | Establish the byte limit and lifetime of cursor buffers across clients under 1306. |
 | Deferred extensions | Reopen first changed answer, retrieval explanations, federated consistency records or offline reproductions only when the prerequisites and evidence in [extension decisions](specs/EXTENSION-DECISIONS.md) are met. |
+
+### Test the limits
+
+Choose a workload where faster execution changes what someone can do. Set a latency
+or memory target, verify the answers and compare both variants under the same
+conditions. Keep the raw evidence and record any cost that needs recovery.
+The Step 4 storage, search, SPARQL execution, inference and operations budget
+implementations, the quiet `forge` eager-against-streaming matrix (`b6365e2e8`),
+the quiet `atlas` write churn screen (`55cfccef0` vs `0048fc62e`) and the
+spilled `ORDER BY` qualification on quiet `atlas` are archived in the
+[changelog](../CHANGELOG.md#test-the-limits) and the
+[synthetic benchmark results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline),
+and item 1753 closed with the
+[quiet-forge directed closure comparison](benchmarks/reasoning/RESULTS.md#directed-closure).
+
+Use the [external sort audit](benchmarks/memory/RESULTS.md#external-sort-memory)
+as the reference for join spill under item 1192. Compare the heap with
+the query ledger during each pull and immediately after it.
+
+For join planning and the bounded exchange, use an isolated build of the
+existing executor candidate. Pin its revision and compare both variants on
+that build. These measurements inform the design. They neither require nor
+authorize the Wave D merge. After the merge, repeat the comparisons against
+the integrated executor before adopting either change under 454 or 857.
+
+#### Storage and queries
+
+| Task | Acceptance | Items |
+|---|---|---|
+| Batch query screen (matched revision / sub-0.3 ms gate) | The quiet `forge` single-binary eager-against-streaming baseline (`b6365e2e8`) and quiet `atlas` write churn screen (`55cfccef0` vs `0048fc62e`) are archived; run the matched two-revision sub-0.3 ms query gate comparison on quiet Intel hardware before Wave D integration begins. | 452, 469, 470, 471, 472, 473, 1134 |
+| External sort unbounded isolation | Spilled `ORDER BY` (including few distinct dictionary keys) is qualified on quiet `atlas`; run an isolating A/B instruction-count and quiet Intel elapsed-time check for unbounded `order-by-full` and `distinct-join` under X19 criterion 4. | 1193 |
 
 ## Delivery priorities
 
@@ -849,6 +884,7 @@ shared contracts. Dependent implementation and scale work follow the named owner
 | 1189 | **A path search under a cursor.** The path search fixture of `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` holds up to 340 KiB above its ledger inside a pull, since its search state is outside the cursor's charges. The streamed reader of item 829 replaces this path. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1190 | **The change log's reader against its ledger.** In `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` the streamed history reader holds up to 8 kB above its ledger inside a pull and keeps up to 228 kB charged above its heap after a pull, rounded upward in decimal kB across the local and granted runs. The overcharge comes from per-change `quad_bytes` counting term `Arc`s shared with the decoded record, while index loads, candidate postings and holes, read-only time-bound resolution and row conversion scratch remain outside the ledger. Move the reader's buffers onto `Charged` buffers with item 1192 and admit the scratch so the fixture meets the exact allowance. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1191 | **The text reader against its ledger.** In `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` the streamed text reader holds up to 13 kB above its ledger inside a pull, keeps up to 819 kB charged after a pull, and peaks in the granted run at 959 kB of ledger for 313 to 407 kB of measured heap across Tantivy segment counts, all rounded upward in decimal kB. Replace the `min(hits, 4096) * 192` byte page estimate in `text::Reader::open` with charged allocations under item 1192 and admit the Tantivy search scratch and predicate-set FST registry so the fixture meets the exact allowance. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
+| 1193 | **External sort unbounded isolation.** Spilled `ORDER BY` (including few distinct dictionary keys) is qualified on quiet `atlas`. Isolate the external sort changes from the combined `55cfccef0..b6365e2e8` Step 4 diff and confirm unbounded `order-by-full` and `distinct-join` with instruction counts and quiet Intel elapsed-time intervals under X19 criterion 4. | [X19 criterion 4](specs/X19-charged-buffers/SPEC.md#acceptance-criteria) | S | 453 |
 | 1194 | **DISTINCT's spill passes against its ledger.** The spilled DISTINCT fixture of `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` holds up to 56 KiB above its ledger inside a pull, an amount that grows with the batch. The set itself is charged by its allocations, so the excess lies in the partitioning, the spill writers' frames or the frames read back. Charge them before they are allocated. | [X19](specs/X19-charged-buffers/README.md) | S | 453 |
 | 1192 | **Charged buffers in the merge, path, text, history, leaf, top-k, filter and hash join operators.** Move these operators onto `Charged` buffers once their current rewrites under item 829 and the merge items are in. The filter fixture's ledger peaks at 713 KiB for 112 KiB of heap at batches of 4,096 rows, and the spilling hash join holds about 18 KiB above its ledger inside a pull. Then tighten their fixtures' allowances in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` to the exact one. | [X19](specs/X19-charged-buffers/README.md) | M | 453 |
 | 947 | **First-rows inner hash join for small demand.** A LIMIT or ASK over an inner hash join pulls it through the cursor, which builds the hash index of one whole input before its first row. A `LIMIT 1` over the join of two 65,537-row inputs therefore peaks at about 7 MB, where the eager limited join it replaced indexed a prefix of one input. Read both inputs a few rows at a time when the demand is small, as the keyed ripple join does, and measure the memory and time against the whole-input build. | [X14 spec](specs/X14-unified-executor/SPEC.md#outcome) | S | 453 |
@@ -1089,6 +1125,7 @@ spec sections.
 | 1267 | **Matrix flags at batches 49 and 50 outside the 10.5M, 12-thread cell.** The forge matrices of b47b582b and 0779d666 flag `order-by-full`, `export-500k` and other queries at 1.06 to 1.80 against 6dbf2a08 in three cells that have no same-day run. If the next forge matrix still flags them, run the same-day checks that the results describe. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#matrix-flags-at-batches-49-and-50) | S |
 | 1253 | **Small costs between bccc5f7b and 23626cdc.** This item holds one line per query. On wally at 1.05M triples with one thread, the instruction counts of 23626cdc against bccc5f7b rise 0.8% eager and 1.4% streamed for `expr-agg-arg`, 0.5% and 0.7% for `group-avg`, 0.5% for eager `optional-count` and 0.4% for eager `subquery-agg`, and each count flag books a timing run of the pair on one Intel host. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 10.5M with 12 threads takes 1.015 times as long, 39 µs more, with a 95% interval of 1.008 to 1.027 from resampling the medians of the server processes. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 1.05M with one thread takes 1.008 times as long, 2 µs more, with an interval of 1.002 to 1.015. On atlas, a9a237b7 against 6dbf2a08, streamed `group-avg` at 1.05M with one thread takes 1.006 times as long, 21 µs more, with an interval of 1.003 to 1.010. On atlas, a9a237b7 against 6dbf2a08, streamed `export-500k` at 1.05M with 12 threads takes 1.017 times as long, 6 µs more, with an interval of 1.004 to 1.033. The atlas pair differs only in the EXISTS key-set mask, which none of these queries runs, so their recovery is a timed pair built with aligned functions that attributes them to code layout or finds their cause. Bisect the counted queries merge by merge and time the culprits, and recover or attribute every line by 2026-12-04. | [X14](specs/X14-unified-executor/SPEC.md#acceptance-gates), [matrix](benchmarks/synthetic/RESULTS.md#eager-against-cursor-matrix) | S |
 | 1680 | **Small costs and observations across `5369883f..fbe62c12` and `5369883f..dcdf4726`.** Recover or attribute the confirmed one-thread `atlas` costs, eager sub-0.3 ms gate entries and unresolved observations in the [item 1680 ledger](#query-costs-and-observations-in-item-1680) by 2026-12-13. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12) | S |
+| 1754 | **Small costs across `55cfccef0..b6365e2e8` on quiet `atlas`.** Bisect the Step 4 range with isolated instruction counts and quiet Intel elapsed-time A/B runs, then recover or attribute the four flagged unbounded queries in the [item 1754 ledger](#query-costs-in-item-1754) by 2026-12-31. | [Synthetic results](benchmarks/synthetic/RESULTS.md#quiet-atlas-instruction-counts-and-external-sort-timings), [X19](specs/X19-charged-buffers/SPEC.md#outcome) | S |
 | 585 | **`predicate-counts` after the parallel reads of changed blocks.** A Namespace screen and its rerun gave this 11 µs query a ratio of 1.10 after the change, and `atlas` showed no difference at its 10 µs resolution. Time it on the benchmark host and fix any slowdown that it confirms. | [X06](specs/X06-benchmark-coverage.md#changed-store-reads-and-the-write-rows) | S |
 | 747 | **Track `regex-iri`, `exists-join` and `lang-filter` between `ae8a6cd5` and `5b0acdf9`.** The regex ratio weakens from 1.062 to 1.015, `exists-join` remains 1.024, and the initial `lang-filter` ratio of 1.0036 is not established by the later candidate's interval. Reproduce the relevant conditions on current main, establish attribution and recover confirmed costs without giving up faster joins or correct answers. | [X06](specs/X06-benchmark-coverage.md#query-layout-after-the-classification-batch) | S |
 | 750 | **Query costs after Individuals and metrics.** Recheck the unconfirmed execution and complete-request increases from `d248f277` to `87a139e2` with pinned, compiler-matched benchmark-host runs on one and twelve threads. Attribute and recover confirmed costs while preserving the features and correct answers, and record a disposition for every lead listed in X06, including short queries and code-generation effects. | [X06](specs/X06-benchmark-coverage.md#query-costs-after-individuals-and-metrics) | S |
@@ -1451,6 +1488,33 @@ on one Intel host without pooling across hosts, and recover or attribute every l
 - `two-hop-count` on `atlas` (`5369883f` against `fbe62c12`, invalid isolated
   `12t-rerun`): 12t eager wall reads `1.0167` (`1.0011 to 1.0298`) and 12t default wall
   reads `1.0113` (`1.0032 to 1.0173`), tracked alongside the confirmed 1t lines above.
+
+#### Query costs in item 1754
+
+Flagged unbounded one-thread queries from the quiet `atlas` instruction-count
+screen comparing `55cfccef0` against `b6365e2e8` (six A,B,B,A rounds, server
+CPU 2, client CPU 3, `RAYON_NUM_THREADS=1`, user-space instructions only,
+[atlas-1193-unbounded-summary.md](benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)).
+Named recovery: bisect `55cfccef0..b6365e2e8` with isolated instruction counts
+and run matched quiet Intel elapsed-time A/B comparisons with confidence
+intervals, recovering or attributing every line by 2026-12-31 before Wave D
+executor integration.
+
+- `order-by-full` on `atlas` (`55cfccef0` vs `b6365e2e8`, 1t): auto instructions
+  read `1.0222` (`+2.22%`, 95% interval `1.0219–1.0225`, CPU-time B/A `1.060`)
+  and streaming instructions read `1.0221` (`+2.21%`, `1.0219–1.0223`, CPU-time
+  B/A `1.060`).
+- `optional-chain` on `atlas` (`55cfccef0` vs `b6365e2e8`, 1t): auto
+  instructions read `1.0095` (`+0.95%`, 95% interval `1.0092–1.0096`, CPU-time
+  B/A `1.068`) and streaming instructions read `1.0094` (`+0.94%`,
+  `1.0093–1.0096`, CPU-time B/A `1.064`).
+- `star-join` on `atlas` (`55cfccef0` vs `b6365e2e8`, 1t): auto instructions
+  read `1.0127` (`+1.27%`, 95% interval `1.0120–1.0136`, CPU-time B/A `1.008`)
+  and streaming instructions read `1.0133` (`+1.33%`, `1.0132–1.0133`, CPU-time
+  B/A `1.021`).
+- `distinct-join` on `atlas` (`55cfccef0` vs `b6365e2e8`, 1t streaming):
+  streaming instructions read `1.0023` (`+0.23%`, 95% interval `1.0023–1.0027`,
+  CPU-time B/A `1.014`).
 
 ### Graph-interaction UI
 

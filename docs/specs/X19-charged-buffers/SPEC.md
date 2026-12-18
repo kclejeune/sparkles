@@ -273,22 +273,30 @@ above it afterward. The ledger never exceeded the heap after a pull. The
 test also stops at the first spill read to check run writing independently.
 The ordered 4,096-row sweep retained every fit from `55cfccef0` without
 slack. Merge frames then added reuse of adjacent `Arc`-backed text keys and
-stepped decode credit (`856f7c008`, `fc11363bb`). Quiet `atlas` instruction
-counts and CPU timings comparing `55cfccef0` against `b6365e2e8` across six
-A,B,B,A rounds on one pinned thread closed criterion 4 for item 1193. Under a
-2 MiB spill cap, `order-by-expr-spill` stayed within the instruction noise
-floor (`2.979G` to `2.973G`, B/A `0.9982`, CPU-time B/A `1.016`),
-`order-by-few-keys` dropped 9.5% in instructions and 12.4% in CPU time
-(`3.955G` to `3.581G`, B/A `0.9054`, CPU-time B/A `0.876`), and
-`order-by-many-keys` dropped 26.3% in instructions and 28.5% in CPU time
-(`2.392G` to `1.764G`, B/A `0.7372`, CPU-time B/A `0.715`). On the paired
-unbounded screen, `expr-order-key`, `group-avg`, `range-topk`,
-`two-hop-count`, `distinct-join` (auto) and `distinct-obj` (auto) stayed
-within the noise floor, `knows-reach` dropped 30.1% in instructions and 21.8%
-auto / 21.4% streaming in CPU time, and `order-by-full` (`1.0222` / `1.0221`),
-`star-join` (`1.0127` / `1.0133`), `optional-chain` (`1.0095` / `1.0094`),
-`distinct-join` streaming (`1.0023`) and `distinct-obj` streaming (`0.9934`)
-flagged across the combined Step 4 range. Raw tables live in
+stepped decode credit in `856f7c008` and `fc11363bb`.
+
+On quiet `atlas`, six A,B,B,A rounds on one pinned thread compared `55cfccef0`
+against `b6365e2e8`. Across `55cfccef0..b6365e2e8` under a 2 MiB spill cap,
+`order-by-expr-spill` stayed within the instruction noise floor at 0.9982
+instructions and 1.016 CPU time, `order-by-few-keys` dropped 9.5% in
+instructions to 0.9054 and 12.4% in CPU time to 0.876, and
+`order-by-many-keys` dropped 26.3% in instructions to 0.7372 and 28.5% in CPU
+time to 0.715. Those runs qualify the spilled `ORDER BY` workload, including
+few distinct dictionary keys, on quiet `atlas`. On the paired unbounded screen
+over the same full range, `expr-order-key`, `group-avg`, `range-topk`,
+`two-hop-count`, auto `distinct-join` and auto `distinct-obj` stayed within the
+instruction noise floor, and `knows-reach` dropped 30.1% in instructions with
+0.782 auto and 0.786 streaming CPU time. However, `order-by-full` rose 2.22% in
+auto and 2.21% in streaming instructions with 1.060 CPU time, streaming
+`distinct-join` rose 0.23% in instructions with 1.014 CPU time, `star-join`
+rose 1.27% in auto and 1.33% in streaming instructions, and `optional-chain`
+rose 0.95% in auto and 0.94% in streaming instructions. Because the unbounded
+screen spans the full Step 4 range without commit-level isolation or
+elapsed-time confidence intervals, unbounded criterion 4 confirmation remains
+open under item 1193, and the flagged small costs are tracked in
+[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754). Raw tables and
+provenance live in
+[step4-baseline-b6365e2e8](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/README.md),
 [atlas-1193-unbounded-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
 and
 [atlas-1193-spilled-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
