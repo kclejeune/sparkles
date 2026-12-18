@@ -303,3 +303,36 @@ fn rebound_vocabulary_prefix_is_not_a_standard_taxonomy_type() {
         None
     );
 }
+
+#[test]
+fn question_noise_never_removes_the_shared_head_or_content_matches() {
+    let prefixes = json!({"ex":"https://example.org/"});
+    let mut predicates = vec![
+        json!({"iri":"ex:theOwner"}),
+        json!({"iri":"ex:theWinner"}),
+        json!({"iri":"ex:theLead", "label":"project manager"}),
+        json!({"iri":"ex:inChargeOf"}),
+        json!({"iri":"ex:projectCode"}),
+    ];
+    let original = predicates.clone();
+    prune_question_noise(
+        &mut predicates,
+        1,
+        "Who was the project manager?",
+        &prefixes,
+    );
+    let mut expected = original.clone();
+    expected.remove(1);
+    assert_eq!(predicates, expected);
+    let mut predicates = original.clone();
+    prune_question_noise(&mut predicates, 1, "Who was there?", &prefixes);
+    assert_eq!(predicates, original);
+}
+
+#[test]
+fn quoted_words_and_acronyms_keep_their_role_in_predicate_selection() {
+    let question = r#"Which WHO project has a "list"?"#;
+    let words = crate::mcp::relevance::words(question);
+    let content = content_words(question, &words);
+    assert_eq!(content, crate::mcp::relevance::words("WHO project list"));
+}

@@ -38,6 +38,58 @@ pub(super) fn common_head(common: &Value, entries: &[Value], max: usize) -> usiz
         .count()
 }
 
+/// Words that distinguish a question's subject from its grammatical form.
+pub(super) fn content_words(
+    question: &str,
+    all: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    use crate::mcp::relevance::words;
+    static GRAMMAR: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+        std::sync::LazyLock::new(|| {
+            words(
+                "who what which where when whose how many the are was were does did can show list give has have had for from and with that there all this these those",
+            )
+        });
+    let mut content: std::collections::BTreeSet<_> = all.difference(&GRAMMAR).cloned().collect();
+    // Keep acronyms and explicitly quoted names even when they resemble question words.
+    for token in question.split_whitespace() {
+        if token.chars().all(|c| !c.is_lowercase()) || token.contains(['"', '“', '”', '\'']) {
+            content.extend(words(token));
+        }
+    }
+    content
+}
+
+/// On a full schema page, some predicates rank only because their name or label
+/// shares a grammatical word with the question. Keep the common head for joins,
+/// and keep unmatched entries too. They may match a label the summary omitted.
+pub(super) fn prune_question_noise(
+    predicates: &mut Vec<Value>,
+    head: usize,
+    question: &str,
+    prefixes: &Value,
+) {
+    use crate::mcp::relevance::{entry_score, words};
+    let all = words(question);
+    let content = content_words(question, &all);
+    if content.is_empty() || content == all {
+        return;
+    }
+    let mut index = 0;
+    predicates.retain(|p| {
+        index += 1;
+        if index <= head {
+            return true;
+        }
+        let Some(iri) = p["iri"].as_str() else {
+            return true;
+        };
+        let iri = expanded(iri, prefixes);
+        let score = |q| entry_score(&iri, p["label"].as_str().into_iter(), q);
+        score(&content) > 0 || score(&all) == 0
+    });
+}
+
 fn local(iri: &str) -> Option<String> {
     let iri = iri.trim_matches(['<', '>']);
     // A prefixed category keeps its namespace marker in the local component.

@@ -301,7 +301,7 @@ fn gemini_reuses_complete_grounding_question_and_repair_messages() {
         .iter()
         .map(|r| r.body["messages"].as_array().unwrap())
         .collect();
-    assert_eq!(messages[0].len(), 3);
+    assert_eq!(messages[0].len(), 4);
     assert_eq!(messages[0][0]["role"], "system");
     let shared = messages[0][1]["content"].as_str().unwrap();
     assert!(shared.contains("The JSON object has these members"));
@@ -310,6 +310,18 @@ fn gemini_reuses_complete_grounding_question_and_repair_messages() {
     assert!(shared.ends_with("</data>"));
     assert_eq!(messages[0][..2], messages[4][..2]);
     assert_ne!(messages[0][2], messages[4][2]);
+    assert!(
+        messages[0][2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("List the units")
+    );
+    assert!(
+        messages[0][3]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("return the draft.")
+    );
     for i in 1..=3 {
         assert_eq!(messages[i].len(), messages[i - 1].len() + 1);
         assert_eq!(&messages[i][..messages[i - 1].len()], messages[i - 1]);
@@ -320,19 +332,19 @@ fn gemini_reuses_complete_grounding_question_and_repair_messages() {
         );
     }
     assert!(
-        messages[1][3]["content"]
+        messages[1][4]["content"]
             .as_str()
             .unwrap()
             .contains(r"organizations<\/data>")
     );
     assert!(
-        messages[2][4]["content"]
+        messages[2][5]["content"]
             .as_str()
             .unwrap()
             .contains("ex:Organisation")
     );
     assert!(
-        messages[3][5]["content"]
+        messages[3][6]["content"]
             .as_str()
             .unwrap()
             .contains("ex:Orgnization")
@@ -680,6 +692,53 @@ fn provider_unavailable() {
     assert_eq!(out["outcome"], "error");
     assert_eq!(out["error"]["code"], "provider-unavailable", "{out:#}");
     assert!(events.contains(&"error".to_string()));
+}
+
+#[test]
+fn initialled_names_and_multiword_titles_reach_the_linker_whole() {
+    for (question, names) in [
+        ("Who wrote A.B. Finch's novels?", vec!["A.B. Finch"]),
+        ("Who hired É. L. Mora?", vec!["É. L. Mora"]),
+        ("Did Iris K. Chen join Acme?", vec!["Iris K. Chen", "Acme"]),
+        ("List Orbit. Show Comet.", vec!["Orbit", "Comet"]),
+        ("Who wrote Tales of the City?", vec!["Tales of the City"]),
+        (
+            "Who painted The Boat on the Bay?",
+            vec!["The Boat on the Bay"],
+        ),
+        (
+            "Who wrote Ivy and the Crown of the Sun?",
+            vec!["Ivy and the Crown of the Sun"],
+        ),
+        ("Who is Bo on the team?", vec!["Bo"]),
+        ("Who is Bo of the team?", vec!["Bo"]),
+    ] {
+        assert_eq!(mentions(question), names, "{question}");
+    }
+}
+
+#[test]
+fn initialled_person_is_not_clarified_as_an_unrelated_abbreviation() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:author a ex:Person ; rdfs:label "A.B. Finch"@en .
+        res:first rdfs:label "A.B"@en .
+        res:second rdfs:label "A.B"@en .
+    "#
+    ));
+    let mock = scripted(
+        vec![draft("SELECT ?t WHERE { res:author a ?t }")],
+        json!({}),
+    );
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts("Who is A.B. Finch?")
+    };
+    let out = run(&s, &m, &o).0;
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    let text = mock::prompt_of(&mock.requests()[0]);
+    assert!(text.contains(r#""A.B. Finch" (exact):"#), "{text}");
 }
 
 #[test]

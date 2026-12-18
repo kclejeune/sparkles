@@ -1066,7 +1066,7 @@ impl Asking<'_, '_> {
         }
         let classes =
             grounding::balanced_entries(&common["classes"], &schema["classes"], max_classes);
-        let predicates = grounding::balanced_entries(
+        let mut predicates = grounding::balanced_entries(
             &common["predicates"],
             &schema["predicates"],
             max_predicates,
@@ -1074,6 +1074,14 @@ impl Asking<'_, '_> {
         let class_head = grounding::common_head(&common["classes"], &classes, max_classes);
         let predicate_head =
             grounding::common_head(&common["predicates"], &predicates, max_predicates);
+        if predicates.len() == max_predicates && self.gemini_grounding() {
+            grounding::prune_question_noise(
+                &mut predicates,
+                predicate_head,
+                &self.o.question,
+                &schema["prefixes"],
+            );
+        }
         let class_line = |c: &Value| {
             format!(
                 "{} {} {}\n",
@@ -1560,6 +1568,10 @@ impl Asking<'_, '_> {
         iris.retain(|i| grounding::safe_iri(i) && seen.insert(i.clone()));
         iris.truncate(EXPLORE_ENTITIES);
         let scope = self.usage_scope();
+        let words = grounding::content_words(
+            &self.o.question,
+            &crate::mcp::relevance::words(&self.o.question),
+        );
         let max_rows = self.server.cfg().max_rows.min(200);
         for e in &iris {
             let name = grounding::compact(e, &ground.prefixes);
@@ -1584,6 +1596,7 @@ impl Asking<'_, '_> {
                             &format!("{name} as {side}"),
                             &v,
                             &ground.prefixes,
+                            &words,
                             max,
                             self.o.report_context,
                         )
@@ -2910,7 +2923,20 @@ fn mentions(q: &str) -> Vec<String> {
         })
         .filter(|t| !t.is_empty())
         .collect();
+    // Preserve the dots for the linker. A full stop after an ordinary word
+    // still ends the run, but initials can be separate tokens or written together.
+    let initials = |t: &str| {
+        t.strip_suffix('.').is_some_and(|stem| {
+            stem.split('.').all(|piece| {
+                let mut chars = piece.chars();
+                chars.next().is_some_and(char::is_uppercase) && chars.next().is_none()
+            })
+        })
+    };
     let clean = |t: &str| -> String {
+        if initials(t) {
+            return t.to_string();
+        }
         let t = t.trim_end_matches(['.', '\'', '’']);
         let t = t
             .strip_suffix("'s")
@@ -2936,14 +2962,29 @@ fn mentions(q: &str) -> Vec<String> {
         }
         let mut run = vec![t];
         let mut j = i + 1;
-        let ends = |t: &str| t.ends_with("'s") || t.ends_with("’s") || t.ends_with('.');
+        let ends =
+            |t: &str| t.ends_with("'s") || t.ends_with("’s") || (t.ends_with('.') && !initials(t));
         while j < tokens.len() && !ends(tokens[j - 1]) {
             let n = clean(tokens[j]);
             let lower = n.to_lowercase();
             // a number continues a name, as in "Apollo 11"
             let name = (capital(&n) && !OPENERS.contains(&lower.as_str()))
                 || (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-            // a linking word joins two capitalized words, as in "Guido van Rossum"
+            // A title can have two connecting words, as in "Battle of the
+            // Bands". Only consume them when a capitalized name follows.
+            let article_link = matches!(n.as_str(), "of" | "and") || (article && n == "on");
+            if article_link
+                && tokens.get(j + 1) == Some(&"the")
+                && tokens.get(j + 2).is_some_and(|w| {
+                    let w = clean(w);
+                    capital(&w) && !OPENERS.contains(&w.to_lowercase().as_str())
+                })
+            {
+                run.push(n);
+                run.push("the".into());
+                j += 2;
+                continue;
+            }
             let link = LINKS.contains(&lower.as_str())
                 && j + 1 < tokens.len()
                 && capital(&clean(tokens[j + 1]));
