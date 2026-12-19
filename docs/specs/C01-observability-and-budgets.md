@@ -1158,10 +1158,8 @@ without further action.
   [X08 Outcome](X08-disk-spill-and-server-memory.md#outcome) records the differences. Phase 3's
   concurrency limit stays with the rate limiter's per-class caps, as written above.
 * Item 64 delivered bind-before-open with opening, open and failed dataset
-  states. Item 402 added degraded derived-index state and WAL replay progress,
-  and the remaining optional loaded-laptop noise check was closed without
-  further action. The [Outcome](#outcome) records startup behavior and item 342
-  metrics parity.
+  states. Item 402 added degraded derived-index state and WAL replay progress.
+  The [Outcome](#outcome) records startup behavior and item 342 metrics parity.
 
 ### Metrics parity
 

@@ -294,7 +294,7 @@ retains its remaining tail phases in Wave G so no design requirement is lost.
 | Umbrella | v1 Core (Waves D–F) | Deferred Tail (Wave G) |
 |---|---|---|
 | `1754` | Recover genuine >5% algorithmic regressions (`expr-order-key` `1318`, eager `SUM` `1099`, eager `minus` `1252`, `optional-chain` `1202`, `optional-count` `1203`, `str-pair-colleague` `1088`, Batch 20B `Vocab::decode_block_with`) in `D10` and re-baseline once post-`453`. | Re-baseline remaining sub-5% and zero-instruction/layout entries recorded in [item 1754's ledger](#query-costs-in-item-1754) in the Wave G post-release performance pass once `453` settles. |
-| `534`, `293` | Recover dense-int BIND regressions and real >5% streaming/sub-0.3 ms overhead post-`D5` in `D10`. | Complete valid multi-thread and eager confirmation preserving the host and both revisions, historical pre-merge commit bisects and 50M slice shortcuts. |
+| `534`, `293` | Recover dense-int BIND regressions and real >5% streaming/sub-0.3 ms overhead post-`D5` in `D10`. | Complete valid multi-thread and eager confirmation preserving the host and both revisions, confirm any small costs of cursor BIND reuse admission, historical pre-merge commit bisects and 50M slice shortcuts. |
 | `453`, `7` | Land X14 merge, X19 charged buffers (`1185`, `1187`, `1192`), strict decode (`1308`), conditional merge and EXISTS key-set warm-up (`854`, `1197`), MCP/binding credit (`1305`, `1306`) and 12-thread Intel confirmation (`7`) in `D5`/`D10`. | Bounded cross-pipeline exchange (`857`), ripple joins (`947`, `952`) and parallel grouping tuning (`1066`). |
 | `603` | Close union-universal soundness bug (`1746`), pre-allocation admission (`1264`, `1299`, `1598`), unmapped hygiene (`1309`) and quiet Intel default confirmations (`1605`, `1690`, `1621`) in `D8`/`E9`. | Tableau counting search (`895`), rooted proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`), root-unit files (`1410`), EL/Horn layout ledger (`1028`) and ORE outlier tail. |
 | `457` | Complete Manchester syntax, refactoring, semantic diff, external DL bridge, arbitrary-axiom justifications and read-only schema diagram in `F4`. | OML textual import (`977`), locality modules (`1731`), SSSOM semantic certification (`1733`) and OWL-to-SHACL closed-world compiler (`1330`). |
@@ -1297,7 +1297,7 @@ spec sections.
 | 290 | **Durable write costs.** Preserve synchronization before acknowledgement and compare unsynced commits as a distinct durability class. Revisit serial storage waits and mixed-reader tails only when a material persistent cost or simple broad improvement justifies it, keeping completed read work in the comparison. | [X06](specs/X06-benchmark-coverage.md#outcome) | M |
 | 291 | **Guard costs after secondary-key probes.** Recheck the accepted small LUBM and synthetic-query increases with more pinned Intel rounds, particularly LUBM `q10` and `q13` and the microsecond `path-plus` case. Separate instruction cost from code placement and remove any confirmed cost. | [X06](specs/X06-benchmark-coverage.md#secondary-index-probe-spans) | S |
 | 292 | **Small costs after pure ASK demand.** Recheck the small accepted changes in SP²Bench `q8`, `q12a`, `q12c` and false and empty controls, together with the pinned small-query checks recorded in X06. Include repeated full join builds when tight resource limits require exact demand. Keep these low priority unless a material persistent cost or a simple broad fix emerges. | [X06](specs/X06-benchmark-coverage.md#pure-ask-comparison-and-small-costs) | S |
-| 293 | **Cursor BIND reuse costs and admission follow-ups (v1 core in `D10`, tail in Wave G)** (absorbs 1319). Recover the dense-integer BIND regressions post-`D5` before the `453` merge (`D10`). Complete valid multi-thread and eager confirmation preserving the host and both revisions, pre-merge commit bisects, the 50M slice shortcut and later reuse follow in Wave G, with 1320–1322 retained as Wave G correctness checks. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | M |
+| 293 | **Cursor BIND reuse costs and admission follow-ups (v1 core in `D10`, tail in Wave G)** (absorbs 1319). Recover the dense-integer BIND regressions post-`D5` before the `453` merge (`D10`). Complete valid multi-thread and eager confirmation preserving the host and both revisions, confirm any small costs of cursor BIND reuse admission, pre-merge commit bisects, the 50M slice shortcut and later reuse follow in Wave G, with 1320–1322 retained as Wave G correctness checks. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | M |
 | 1082 | **STR of IRIs on all threads with efficiency cores.** With every server thread on a mask of `atlas` that includes its efficiency cores, STR over 65,536 unique IRIs took 174 ms against 49 ms on one pinned core, in the cursor's parallel evaluation of the expression. The mask of the performance cores alone took 45 ms, and one Rayon thread on the full mask took 52 ms. Find whether interning computed terms from several threads or the split decision of the batch evaluation causes it, and fix it. | [X06](specs/X06-benchmark-coverage.md#observed-admission-across-batches) | S |
 | 1083 | **Probe cost of cursor BIND reuse.** The sketch of observed admission costs 0.3% to 0.9% on inputs whose keys never repeat, until the sketch fills after about 65,536 rows, and 1% to 2% on inputs whose repetition starts after 65,536 rows. Bound the probe's cost per query, for example by sampling fewer rows once a window shows no repeat, without losing the late-repeat admissions, and recover the cost of `str-stride-8-65536` in item 293’s cost ledger. | [X06](specs/X06-benchmark-coverage.md#observed-admission-across-batches) | S |
 | 1320 | **Charges of cursor BIND reuse above its heap.** A batch that the cursor's BIND map answers is charged 68 bytes a row, which bounds its vectors and the hash table of its pending entries, and the map's retained charge grows in reservation steps. In the memory audit's `bind` fixture, a map of 97 dense integers at batches of 4,096 rows peaks at 514 KB of ledger for 163 KB of heap, and its ledger stays 55 KB above the heap after a pull. Charge the pending table as it grows and the vectors at their capacities, and remove the fixture's allowance. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | S |
@@ -1558,8 +1558,11 @@ performance pass.
 Additional confirmed per-query slowdowns and recovery gates carried from
 pre-Wave-D X14 and C31 commits (each kept with its host, commit pair, named
 recovery and milestone, never pooled across hosts; the `D10` >5% algorithmic
-entries keep the Wave D `2026-12-31` merge gate, while the remaining sub-5% and
-layout-sensitive entries target the Wave G post-release performance pass):
+entries and unresolved Stage 5 kept-path costs keep the Wave D `2026-12-31`
+merge gate, while sub-5% entries, microsecond-scale `<0.3 ms` queries such as
+items 856 and 1255, equal-instruction layout shifts such as item 1161, and
+within-noise instruction leads such as item 1246 target the Wave G post-release
+performance pass):
 
 - Eager `SUM(?s * 2)` (`SELECT (SUM(?s * 2) AS ?c) WHERE { ?p a ex:Researcher ;
   ex:salary ?s }`) on `forge` (`59d29b40` against `92371f0f`, 10.5M triples,
@@ -1633,16 +1636,18 @@ layout-sensitive entries target the Wave G post-release performance pass):
     streaming FAIL), `q-ef-16` (`1.0117×`, `+0.61 µs` eager; `1.0162×`,
     `+0.91 µs` streaming FAIL), `q-ef-256` (`1.0056×`, `+3.19 µs` streaming)
     and `q-exact-true` (`1.0012×`, `+12.95 µs` eager). Named recovery: profile
-    the cursor vector leaf wrapper and recover in the Wave G post-release
-    performance pass.
+    the cursor vector leaf wrapper and recover unresolved kept-path costs under
+    the Stage 5 two-batch gate (`D10`, `2026-12-31`), deferring only residual
+    layout-only items to the Wave G post-release performance pass.
   - History timestamp-lookup lines on `forge` (`2233637a..01b46ba1`): `+0.46%`
     to `+1.13%` across `commit-warm`, `time-warm-first-one`,
     `time-warm-first-two`, `time-warm-cross-one`, `time-warm-cross-two`,
     `time-uncached-one` and `time-uncached-two` (listed per query in the
     [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers)).
     Named recovery: profile checked history cursor control polls and
-    timestamp-index lookups and recover in the Wave G post-release performance
-    pass.
+    timestamp-index lookups and recover unresolved kept-path costs under the
+    Stage 5 two-batch gate (`D10`, `2026-12-31`), deferring only residual
+    layout-only items to the Wave G post-release performance pass.
 - Streamed join and string-filter drift on `forge` (`71c277b0` vs `cc94ac7f`,
   1.05M triples, 1t, slower in 12/12 rounds; formerly items 1202–1204):
   - Streamed `optional-chain` (`1.081×`, `D10` >5% gate, deadline `2026-12-31`):
@@ -1673,8 +1678,8 @@ layout-sensitive entries target the Wave G post-release performance pass):
   merge `06ca04ef5`; formerly item 873): hashed streamed `optional-cond.rq`
   (with `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
   `distinct-join` at 100k people (`0.24 ms`, `+7.0%`). Named recovery: profile
-  both against the shared join kernels and restore earlier times in the Wave G
-  post-release performance pass.
+  both against the shared join kernels and restore earlier times before the item
+  453 merge (`D10` >5% gate, `2026-12-31`).
 - Fixed join-kernel cost on tiny queries on `forge` (formerly item 856): the
   initial Intel join-kernel screen put `count-all`, `distinct-obj`,
   `predicate-counts` and `predicate-subjects` `+7–17%` (`+0.3–0.7 µs` server
@@ -1706,7 +1711,9 @@ layout-sensitive entries target the Wave G post-release performance pass):
   (`9acd6d74..4e9185f1`; formerly item 1201): automatic `path-plus` `+14.5%` and
   `subquery-agg` `+0.6–1.3%` ([Atlas run](benchmarks/engine/runs/2026-11-19-shared-scan-atlas/README.md)).
   Named recovery: bisect merges across batches 30–32 (including items 1039 and
-  1063) and recover in the Wave G post-release performance pass.
+  1063) and recover `path-plus` before the item 453 merge (`D10` >5% gate,
+  `2026-12-31`), with sub-5% `subquery-agg` in the Wave G post-release
+  performance pass.
 - Streamed per-request leaf-cursor costs of item 829 on `forge` (`9df856f3`
   against `bccc5f7b`, 1t; formerly item 1160;
   [small-streaming](benchmarks/synthetic/runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/confirm/combined/small-streaming.md)):
@@ -1715,8 +1722,10 @@ layout-sensitive entries target the Wave G post-release performance pass):
   `1.0320×` / `+2.02 µs`, `values-star` `1.0515×` / `+1.02 µs`), alongside
   `distinct-join` `1.0351×` and `lang-filter` `1.0278×`, with five running
   `0.6–1.9%` more instructions on `stanley`. Named recovery: profile what the
-  cursor adds to the streamed per-request path and remove it in the Wave G
-  post-release performance pass.
+  cursor adds to the streamed per-request path and recover `values-star` and
+  instruction-attributed kept-path overhead before the item 453 merge (`D10`
+  >5% / item 534 gate, `2026-12-31`), deferring sub-5% residual items to the
+  Wave G post-release performance pass.
 - Equal-instruction leaf-cursor costs on `forge` (`9df856f3` against
   `bccc5f7b`, 1t; formerly item 1161): `lang-filter`, `regex-iri`, `contains`
   and eager `distinct-join`, `star-join`, `minus` and `star-lookup` `+0.6–2.8%`,

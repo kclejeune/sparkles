@@ -1566,10 +1566,11 @@ one. The first screen flagged `count-all`, `distinct-obj`, `employee-docs` and
 them, with server ratios from 0.979 to 1.004 and client ratios from 0.991 to 1.003.
 These timings do not establish significance or a cost on Intel.
 
-The gate accepts the remaining small increases while roadmap item 328 tracks their
-Intel confirmation. This includes noise candidates and client-only variation. The
-ratios below use the longer rerun for its four queries and the initial screen otherwise.
-The existing items 299 and 306 remain open for their recorded comparisons.
+The gate accepts the remaining small increases while the consolidated item 1754
+ledger tracks confirmed Intel observations (absorbing earlier items 306 and 328).
+This includes noise candidates and client-only variation. The ratios below use
+the longer rerun for its four queries and the initial screen otherwise. Item 299
+remains open in Wave G for its recorded comparison.
 
 | Query | Server B/A | Client B/A |
 |---|---:|---:|
