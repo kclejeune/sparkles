@@ -579,10 +579,11 @@ fn prefix_candidates<'a>(
         })
         .filter_map(|part| part.split_once(':').map(|(name, _)| name))
         .flat_map(|name| {
-            std::iter::successors(Some(name), |s| {
-                s.split_once(['.', '-']).map(|(_, tail)| tail)
-            })
-            .take(4)
+            let dotted =
+                std::iter::successors(Some(name), |s| s.split_once('.').map(|(_, tail)| tail))
+                    .take(3);
+            let subtracted = name.rsplit_once('-').map(|(_, tail)| tail);
+            dotted.chain(subtracted)
         })
         .filter(move |&name| hint.as_deref() != Some(name))
         .map(str::to_owned);
@@ -981,5 +982,13 @@ SELECT * WHERE {
             "unexpected output: {out}"
         );
         assert!(sparkles::sparql::parse_query(&out, None, &[]).is_ok());
+
+        let lang = r#"ASK { ?s ?p "a"@en-US-x-test.dbo:Thing ?p ?o }"#;
+        let lang_out = complete_prefixes(lang, &dataset);
+        assert!(
+            lang_out.starts_with("PREFIX dbo: <http://dbpedia.org/ontology/>\n"),
+            "unexpected output: {lang_out}"
+        );
+        assert!(sparkles::sparql::parse_query(&lang_out, None, &[]).is_ok());
     }
 }
