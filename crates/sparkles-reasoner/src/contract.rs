@@ -675,8 +675,8 @@ pub struct DerivationLimits {
     /// [`FallbackReason::MemoryBoundExceeded`].
     pub max_deletion_held_bytes: Option<usize>,
     /// Denominator `D` for the pre-deletion ratio check (`removed * D > explicit` when
-    /// `explicit >= large_deletion_min_explicit`). Defaults to `Some(20)` (5%). `None`
-    /// disables the ratio pre-check.
+    /// `explicit >= large_deletion_min_explicit`). Disabled by default. The visit
+    /// estimate and runtime bounds apply independently of this override.
     pub large_deletion_ratio_denom: Option<u64>,
     /// Minimum explicit triple count before the large-deletion ratio check applies.
     /// Defaults to `10_000`.
@@ -691,7 +691,7 @@ impl Default for DerivationLimits {
             max_iterations: 10_000,
             max_deletion_visits: None,
             max_deletion_held_bytes: None,
-            large_deletion_ratio_denom: Some(crate::LARGE_DELETION),
+            large_deletion_ratio_denom: None,
             large_deletion_min_explicit: 10_000,
         }
     }
@@ -2546,8 +2546,9 @@ fn remap_triple_bnodes(t: Triple, map: &HashMap<String, BlankNode>, fresh_prefix
 /// `snap`, charging input blank nodes, SHACL-AF isolated copies, reference derivation
 /// (against remaining `ref_budget` headroom), and the returned triple set so every live
 /// owner stays charged for its full lifetime.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn compute_reference_triples(
+    stratified_negation: bool,
     exec: Option<&crate::pool::Exec>,
     snap: &Arc<Snapshot>,
     profile: &Profile,
@@ -2689,6 +2690,7 @@ fn compute_reference_triples(
             let opts = ReasonOptions {
                 inputs: inputs.clone(),
                 max_memory: limits.max_memory_bytes,
+                stratified_negation,
                 max_inferred: limits.max_inferred,
                 max_iterations: limits.max_iterations,
                 ..ReasonOptions::default()
@@ -2740,6 +2742,7 @@ pub(crate) fn verify_precommit_parity(
     profile: &Profile,
     extras: &Extras,
     inputs: &Inputs,
+    stratified_negation: bool,
     reported_count: u64,
     method: Method,
     change_triples: Option<&[(Triple, i64)]>,
@@ -2747,6 +2750,7 @@ pub(crate) fn verify_precommit_parity(
     parity_cfg: &ParityConfig,
 ) -> anyhow::Result<ParityReport> {
     verify_staged_txn_parity_inner(
+        stratified_negation,
         Some(exec),
         store,
         txn,
@@ -2762,10 +2766,16 @@ pub(crate) fn verify_precommit_parity(
     )
 }
 
+// Standalone parity uses the same semantics as a new maintainer. A configured
+// maintainer passes its own setting to the precommit verifier.
+const DEFAULT_STRATIFIED_NEGATION: bool = true;
+
 /// Verify a staged [`WriteTxn`] before commit against an independent bounded full
 /// recomputation at `txn.base()`, reading the staged [`INFERRED_GRAPH`] directly from
 /// `txn` (`view()` plus buffered bulk quads) and validating any supplied incremental Z-set
-/// transition against that independent staged graph.
+/// transition against that independent staged graph. This uses the default
+/// negation setting. For a configured maintainer, use
+/// [`ReasonerMaintainer::verify_staged_txn_parity`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_staged_txn_parity(
     store: &Store,
@@ -2780,6 +2790,7 @@ pub fn verify_staged_txn_parity(
 ) -> anyhow::Result<ParityReport> {
     let snap = txn.base().clone();
     verify_staged_txn_parity_inner(
+        DEFAULT_STRATIFIED_NEGATION,
         None,
         store,
         txn,
@@ -2797,6 +2808,7 @@ pub fn verify_staged_txn_parity(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_staged_txn_parity_inner(
+    stratified_negation: bool,
     exec: Option<&crate::pool::Exec>,
     store: &Store,
     txn: &WriteTxn<'_>,
@@ -2847,6 +2859,7 @@ fn verify_staged_txn_parity_inner(
     ref_budget.check_peak()?;
     let (reference, _ref_held, ref_budget_report, fixed_bnodes, _fixed_held) =
         compute_reference_triples(
+            stratified_negation,
             exec,
             snap,
             profile,
@@ -2893,8 +2906,34 @@ pub fn verify_store_parity(
 }
 
 /// [`verify_store_parity`] with an explicit `branch_id` recorded in `reference_epoch`.
+/// For a nondefault negation setting, use [`ReasonerMaintainer::verify_store_parity_for_branch`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_store_parity_for_branch(
+    snap: &Arc<Snapshot>,
+    branch_id: uuid::Uuid,
+    profile: &Profile,
+    extras: &Extras,
+    inputs: &Inputs,
+    reported_count: u64,
+    limits: &ParityLimits,
+    zset_check: Option<(&BTreeSet<String>, &[TripleZSetEntry])>,
+) -> anyhow::Result<ParityReport> {
+    verify_store_parity_inner(
+        DEFAULT_STRATIFIED_NEGATION,
+        snap,
+        branch_id,
+        profile,
+        extras,
+        inputs,
+        reported_count,
+        limits,
+        zset_check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_store_parity_inner(
+    stratified_negation: bool,
     snap: &Arc<Snapshot>,
     branch_id: uuid::Uuid,
     profile: &Profile,
@@ -2922,7 +2961,16 @@ pub fn verify_store_parity_for_branch(
         None => None,
     };
     let (reference, _ref_held, ref_budget_report, fixed_bnodes, _fixed_held) =
-        compute_reference_triples(None, snap, profile, extras, inputs, limits, &ref_budget)?;
+        compute_reference_triples(
+            stratified_negation,
+            None,
+            snap,
+            profile,
+            extras,
+            inputs,
+            limits,
+            &ref_budget,
+        )?;
     verify_rdf_graph_parity_budgeted(
         &maintained,
         &reference,
@@ -3093,6 +3141,7 @@ pub(crate) struct MaterializeOutcome {
 /// structured [`FallbackReason`], work/memory [`BudgetReport`], and atomic pre-commit
 /// exact parity verification against bounded full recomputation.
 pub struct ReasonerMaintainer {
+    stratified_negation: bool,
     profile: Profile,
     profile_request: ProfileRequest,
     promotion_ceiling: Option<Profile>,
@@ -3116,6 +3165,7 @@ impl ReasonerMaintainer {
         };
         let profile_request = ProfileRequest::Explicit(profile.clone());
         ReasonerMaintainer {
+            stratified_negation: DEFAULT_STRATIFIED_NEGATION,
             profile,
             profile_request,
             promotion_ceiling: None,
@@ -3142,6 +3192,7 @@ impl ReasonerMaintainer {
             _ => DerivationKind::RuleMaterialization,
         };
         ReasonerMaintainer {
+            stratified_negation: DEFAULT_STRATIFIED_NEGATION,
             profile: initial,
             profile_request: request,
             promotion_ceiling: None,
@@ -3154,6 +3205,13 @@ impl ReasonerMaintainer {
             threads: None,
             kind,
         }
+    }
+
+    /// Maintained profiles evaluate stratifiable Jena `noValue` by strata by
+    /// default. Disable this to keep forward firing order and full recomputation.
+    pub fn with_stratified_negation(mut self, enabled: bool) -> Self {
+        self.stratified_negation = enabled;
+        self
     }
 
     /// Configure an optional promotion ceiling for `ProfileRequest::Auto`.
@@ -3256,6 +3314,55 @@ impl ReasonerMaintainer {
         &self.profile
     }
 
+    /// Check a staged graph with this maintainer's profile, inputs and negation setting.
+    pub fn verify_staged_txn_parity(
+        &self,
+        store: &Store,
+        txn: &WriteTxn<'_>,
+        reported_count: u64,
+        method: Method,
+        change_triples: Option<&[(Triple, i64)]>,
+        parity_cfg: &ParityConfig,
+    ) -> anyhow::Result<ParityReport> {
+        verify_staged_txn_parity_inner(
+            self.stratified_negation,
+            None,
+            store,
+            txn,
+            txn.base(),
+            &self.profile,
+            &self.extras,
+            &self.inputs,
+            reported_count,
+            method,
+            change_triples,
+            None,
+            parity_cfg,
+        )
+    }
+
+    /// Check a committed graph with this maintainer's profile, inputs and negation setting.
+    pub fn verify_store_parity_for_branch(
+        &self,
+        snap: &Arc<Snapshot>,
+        branch_id: uuid::Uuid,
+        reported_count: u64,
+        limits: &ParityLimits,
+        zset_check: Option<(&BTreeSet<String>, &[TripleZSetEntry])>,
+    ) -> anyhow::Result<ParityReport> {
+        verify_store_parity_inner(
+            self.stratified_negation,
+            snap,
+            branch_id,
+            &self.profile,
+            &self.extras,
+            &self.inputs,
+            reported_count,
+            limits,
+            zset_check,
+        )
+    }
+
     fn validate_provenance(&self) -> anyhow::Result<()> {
         match (&self.profile, self.provenance) {
             (_, ProvenanceMode::DerivationRecord) => {
@@ -3293,7 +3400,11 @@ impl ReasonerMaintainer {
         ProgramIdentity {
             kind: self.kind,
             profile: self.profile.name().to_string(),
-            program_digest: crate::rules_digest(&self.profile, &self.extras),
+            program_digest: crate::maintenance_digest(
+                &self.profile,
+                &self.extras,
+                self.stratified_negation,
+            ),
             provenance: self.provenance,
             inputs: resolved.graph_set(),
             also_read,
@@ -3348,6 +3459,7 @@ impl MaintainedDerivation for ReasonerMaintainer {
             threads: self.threads,
             pool: self.pool.clone(),
             witnesses: self.provenance.max_witnesses(),
+            stratified_negation: self.stratified_negation,
             inferred_change: request.emit_zset,
             inspect: request.inspect.clone(),
             promotion_ceiling: self.promotion_ceiling.clone(),
@@ -3397,7 +3509,11 @@ impl MaintainedDerivation for ReasonerMaintainer {
             program: ProgramIdentity {
                 kind: self.kind,
                 profile: outcome.resolved_profile.name().to_string(),
-                program_digest: crate::rules_digest(&outcome.resolved_profile, &self.extras),
+                program_digest: crate::maintenance_digest(
+                    &outcome.resolved_profile,
+                    &self.extras,
+                    self.stratified_negation,
+                ),
                 provenance: self.provenance,
                 inputs: resolved.graph_set(),
                 also_read,

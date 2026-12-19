@@ -326,10 +326,9 @@ fn copy(s: &Store) -> Store {
 /// continues from a closure kept in memory. A closure read back from the dataset does
 /// not know its default geometries, and that run reads them with one scan per property.
 ///
-/// `baseScans` also counts the reads of the input graphs that rule evaluation makes, the
-/// same for both closures, so the test compares the two runs of each step: the closure
-/// read back costs the two scans of the default geometries more. Each step also reads
-/// less than a full run over the same data.
+/// Readback costs two extra scans for default geometries. It can also check
+/// more facts when the in-memory closure skips intact proofs. Compare the
+/// exact difference whenever both runs check the same number of facts.
 #[test]
 fn f16_default_geometry_changed_subjects() {
     use sparkles_reasoner::{Cache, Incremental, Method, materialize_incremental};
@@ -357,7 +356,7 @@ fn f16_default_geometry_changed_subjects() {
         ("INSERT DATA { ex:z ex:unrelated 2 }", 0, 2),
     ];
     // per closure, the scans of each step
-    let mut scans: Vec<Vec<u64>> = Vec::new();
+    let mut scans: Vec<Vec<(u64, u64)>> = Vec::new();
     for (s, cache) in [(store(), Some(Cache::new(1 << 20))), (persistent, None)] {
         scans.push(Vec::new());
         let extras = Extras::parse::<&str>(&[], true).unwrap();
@@ -386,7 +385,10 @@ fn f16_default_geometry_changed_subjects() {
                 read_back
             };
             assert!(r.base_scans >= want, "{u}: {} scans", r.base_scans);
-            scans.last_mut().unwrap().push(r.base_scans);
+            scans
+                .last_mut()
+                .unwrap()
+                .push((r.base_scans, r.changes.as_ref().unwrap().checked));
             since = r.receipt.unwrap().commit.seq;
             // a full run over a copy writes the same
             let mut got = select_all(&s);
@@ -407,12 +409,13 @@ fn f16_default_geometry_changed_subjects() {
         }
     }
     for (i, (u, in_memory, read_back)) in steps.iter().enumerate() {
-        assert_eq!(
-            scans[1][i] - scans[0][i],
-            read_back - in_memory,
-            "{u}: {} scans with the closure in memory, {} with it read back",
-            scans[0][i],
-            scans[1][i]
-        );
+        let (cached, checked_cached) = scans[0][i];
+        let (stored, checked_stored) = scans[1][i];
+        let extra = read_back - in_memory;
+        assert!(checked_cached <= checked_stored, "{u}: {:?}", scans);
+        assert!(stored >= cached + extra, "{u}: {:?}", scans);
+        if checked_cached == checked_stored {
+            assert_eq!(stored, cached + extra, "{u}: {:?}", scans);
+        }
     }
 }

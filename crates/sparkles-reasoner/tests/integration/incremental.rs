@@ -1905,6 +1905,11 @@ fn overlapping_transitive_operators_retract_reflexive_pairs() {
 /// graphs must agree with full runs for cached and dataset-backed closures.
 #[test]
 fn ordered_multi_graph_list_edits_match_full_runs() {
+    ordered_list_edits(false);
+    ordered_list_edits(true);
+}
+
+fn ordered_list_edits(stratified_negation: bool) {
     use sparkles_reasoner::{GraphRef, Inputs};
     let g1 = format!("{EX}g1");
     let g2 = format!("{EX}g2");
@@ -1919,14 +1924,19 @@ fn ordered_multi_graph_list_edits_match_full_runs() {
     };
     let ropts = ReasonOptions {
         inputs,
+        stratified_negation,
         ..Default::default()
     };
     let extras = Extras::default();
-    let rules = Profile::Rules(
+    let independent = if stratified_negation {
+        "[other: (?x ex:seed ?y), noValue(?x, ex:block) -> (?x ex:ok ?y)]"
+    } else {
+        ""
+    };
+    let rules = Profile::Rules(format!(
         "@prefix ex: <http://ex.org/>.
-         [m: (?c ex:items ?l), listMember(?l, ?x) -> (?c ex:has ?x)]"
-            .into(),
-    );
+         [m: (?c ex:items ?l), listMember(?l, ?x) -> (?c ex:has ?x)] {independent}"
+    ));
     let q_in = |tr: &Triple, g: &str| {
         Quad::new(
             tr.subject.clone(),
@@ -2016,6 +2026,9 @@ fn ordered_multi_graph_list_edits_match_full_runs() {
         assert!(inferred(&s).contains(&t("ex:c", "ex:has", "ex:b").to_string()));
         assert!(!inferred(&s).contains(&t("ex:c", "ex:has", "ex:a").to_string()));
 
+        if stratified_negation {
+            continue;
+        }
         // Case 2: remove both competing `rdf:first` objects from G1 and G2 where G2's object
         // has a lower term id than G1's object.
         let (_d2, s2) = persistent();
@@ -2332,4 +2345,286 @@ fn list_replay_deduplicates_across_rules_at_exact_max_inferred() {
     assert_eq!(r1.method, Method::Incremental, "{:?}", r1.fallback);
     assert_eq!(r1.inferred, 1_200);
     check(&s, &rules, &r1, "exact max_inferred list replay");
+}
+
+#[test]
+fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b ; ex:q ex:b .");
+    let rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+         [first: (?x ex:p ?y) -> (?x ex:result ?y)]
+         [second: (?x ex:q ?y) -> (?x ex:result ?y)]
+         [child: (?x ex:result ?y) -> (?x ex:next ?y)]"
+            .into(),
+    );
+    let cache = Cache::default();
+    let a = t("ex:a", "ex:result", "ex:b");
+    let premise = t("ex:a", "ex:p", "ex:b");
+    let mut since = run(&s, &rules, None, Some(&cache))
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    let proof = cache.derivation(&a).unwrap();
+    assert_eq!(proof.commit, since);
+    assert_eq!(proof.rule, "first");
+    assert_eq!(proof.bindings.len(), 2);
+    assert_eq!(proof.premises, std::slice::from_ref(&premise));
+    assert_eq!(
+        cache
+            .derivation(&t("ex:a", "ex:next", "ex:b"))
+            .unwrap()
+            .premises,
+        std::slice::from_ref(&a)
+    );
+    let new = t("ex:c", "ex:p", "ex:d");
+    change(&s, std::slice::from_ref(&new), &[t("ex:a", "ex:q", "ex:b")]);
+    let rep = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &rep, "unrelated deletion");
+    // The removed explicit fact alone is searched. The result still has
+    // its original premise, so no search of that head is needed.
+    assert_eq!(rep.changes.as_ref().unwrap().checked, 1);
+    assert_eq!(rep.method, Method::Incremental);
+    since = rep.receipt.unwrap().commit.seq;
+    assert_eq!(
+        cache.derivation(&a).unwrap().premises,
+        std::slice::from_ref(&premise)
+    );
+    assert_eq!(
+        cache
+            .derivation(&t("ex:c", "ex:result", "ex:d"))
+            .unwrap()
+            .premises,
+        [new]
+    );
+    change(&s, &[], &[premise]);
+    let rep = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &rep, "broken proof");
+    assert!(cache.derivation(&a).is_none());
+    assert!(cache.derivation(&t("ex:a", "ex:next", "ex:b")).is_none());
+}
+
+#[test]
+fn closure_records_give_grounded_transitive_and_symmetric_paths() {
+    for symmetric in [false, true] {
+        let s = Store::in_memory(StoreOptions::default());
+        ttl(&s, "ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:d .");
+        let sym = if symmetric {
+            "[reverse: (?x ex:p ?y) -> (?y ex:p ?x)]"
+        } else {
+            ""
+        };
+        let p = Profile::Rules(format!(
+            "@prefix ex: <{EX}> .
+            [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]
+            {sym}"
+        ));
+        let cache = Cache::default();
+        let report = run(&s, &p, None, Some(&cache));
+        let since = report.receipt.unwrap().commit.seq;
+        let target = if symmetric {
+            t("ex:d", "ex:p", "ex:a")
+        } else {
+            t("ex:a", "ex:p", "ex:d")
+        };
+        let step = cache.derivation(&target).unwrap();
+        assert_eq!(step.rule, "trans");
+        assert_eq!(step.premises.len(), 2);
+        let (commit, witness) = cache.why(&target, &Default::default()).unwrap().unwrap();
+        assert_eq!(commit, since);
+        assert_eq!(witness.len(), 3);
+        let limited = sparkles_reasoner::explain::ExplainOptions {
+            max_instances: 1,
+            ..Default::default()
+        };
+        assert!(cache.why(&target, &limited).is_err());
+        if symmetric {
+            assert_eq!(
+                cache.derivation(&t("ex:b", "ex:p", "ex:a")).unwrap().rule,
+                "reverse"
+            );
+            assert_eq!(
+                cache
+                    .why(&t("ex:a", "ex:p", "ex:a"), &Default::default())
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .len(),
+                1
+            );
+        }
+        change(&s, &[], &[t("ex:b", "ex:p", "ex:c")]);
+        let report = run(&s, &p, Some(since), Some(&cache));
+        check(&s, &p, &report, "split path");
+        assert!(cache.why(&target, &Default::default()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_broken_record_uses_a_grounded_alternative_instead_of_a_cycle() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b ; ex:q ex:b .");
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [first: (?x ex:p ?y) -> (?x ex:r ?y)]
+        [cycle: (?x ex:s ?y) -> (?x ex:r ?y)]
+        [alternative: (?x ex:q ?y) -> (?x ex:r ?y)]
+        [child: (?x ex:r ?y) -> (?x ex:s ?y)]"
+    ));
+    let cache = Cache::default();
+    let target = t("ex:a", "ex:r", "ex:b");
+    let since = run(&s, &rules, None, Some(&cache))
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    assert_eq!(cache.derivation(&target).unwrap().rule, "first");
+    change(&s, &[], &[t("ex:a", "ex:p", "ex:b")]);
+    let r = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &r, "surviving alternate");
+    assert_eq!(cache.derivation(&target).unwrap().rule, "alternative");
+    assert_eq!(
+        cache
+            .why(&target, &Default::default())
+            .unwrap()
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    change(&s, &[], &[t("ex:a", "ex:q", "ex:b")]);
+    let r = run(
+        &s,
+        &rules,
+        Some(r.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    check(&s, &rules, &r, "ungrounded cycle");
+    assert!(cache.derivation(&target).is_none());
+}
+
+#[test]
+fn operator_survivor_replaces_the_deleted_diamond_route() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(
+        &s,
+        "ex:a ex:p ex:b, ex:c . ex:b ex:p ex:d . ex:c ex:p ex:d .",
+    );
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]"
+    ));
+    let opts = ReasonOptions {
+        witnesses: Some(4),
+        ..Default::default()
+    };
+    let build = |store: &Store, cache: &Cache, since| {
+        materialize_incremental(
+            store,
+            &rules,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(cache),
+            },
+            &opts,
+        )
+        .unwrap()
+    };
+    let cache = Cache::default();
+    let mut since = build(&s, &cache, None).receipt.unwrap().commit.seq;
+    let target = t("ex:a", "ex:p", "ex:d");
+    let proof = |c: &Cache| {
+        c.derivation(&target)
+            .map(|d| (d.rule, d.bindings, d.premises))
+    };
+    let witnesses = |c: &Cache| c.witnesses(&target).map(|w| w.annotation);
+    for remaining in [true, false] {
+        let edge = cache.derivation(&target).unwrap().premises.remove(0);
+        change(&s, &[], &[edge]);
+        let report = build(&s, &cache, Some(since));
+        assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
+        since = report.receipt.unwrap().commit.seq;
+        let fresh = Store::in_memory(StoreOptions::default());
+        change(&fresh, &base(&s), &[]);
+        let rebuilt = Cache::default();
+        build(&fresh, &rebuilt, None);
+        assert_eq!(inferred(&s), inferred(&fresh));
+        assert_eq!(proof(&rebuilt).is_some(), remaining);
+        assert_eq!(proof(&cache), proof(&rebuilt));
+        assert_eq!(witnesses(&cache), witnesses(&rebuilt));
+    }
+}
+
+#[test]
+fn operator_survivor_expires_when_ambiguous_literals_disable_equivalence() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b . ex:b ex:p ex:c .");
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]
+        [reverse: (?x ex:p ?y) -> (?y ex:p ?x)]"
+    ));
+    let cache = Cache::default();
+    let first = run(&s, &rules, None, Some(&cache));
+    // The middle node's self-loop survives the loss of its recorded route.
+    let b = t("ex:b", "ex:p", "ex:b");
+    let mut edges = [t("ex:a", "ex:p", "ex:b"), t("ex:b", "ex:p", "ex:c")];
+    if cache.derivation(&b).unwrap().premises.contains(&edges[1]) {
+        edges.reverse();
+    }
+    change(&s, &[], &edges[..1]);
+    let mid = run(
+        &s,
+        &rules,
+        Some(first.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    assert_eq!(mid.method, Method::Incremental);
+    check(&s, &rules, &mid, "first split");
+    let ambiguous = ["1", "01"].map(|v| {
+        Triple::new(
+            iri(format!("{EX}x")),
+            iri(format!("{EX}p")),
+            oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::xsd::INTEGER),
+        )
+    });
+    change(&s, &ambiguous, &edges[1..]);
+    let last = run(
+        &s,
+        &rules,
+        Some(mid.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    assert_eq!(last.method, Method::Incremental, "{:?}", last.fallback);
+    check(&s, &rules, &last, "equivalence disabled");
+    assert!(!inferred(&s).contains(&b.to_string()));
+}
+
+#[test]
+fn recorded_why_admits_large_leaf_keys() {
+    let s = Store::in_memory(StoreOptions::default());
+    let leaf = Triple::new(
+        iri(format!("{EX}a")),
+        iri(format!("{EX}p")),
+        oxrdf::Literal::new_simple_literal("x".repeat(128 * 1024)),
+    );
+    change(&s, &[leaf], &[]);
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> . [copy: (?s ex:p ?o) -> (?s ex:q ex:b)]"
+    ));
+    let cache = Cache::default();
+    run(&s, &rules, None, Some(&cache));
+    let target = t("ex:a", "ex:q", "ex:b");
+    assert!(cache.why(&target, &Default::default()).unwrap().is_some());
+    let opts = sparkles_reasoner::explain::ExplainOptions {
+        max_memory: Some(8192),
+        ..Default::default()
+    };
+    let err = cache.why(&target, &opts).unwrap_err();
+    assert!(
+        err.is::<sparkles_reasoner::explain::ExplainBudgetExceeded>(),
+        "{err:#}"
+    );
 }

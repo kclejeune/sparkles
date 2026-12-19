@@ -2482,3 +2482,48 @@ fn write_full_parent_only_tight_budget_reserves_spill_headroom_and_succeeds() {
         assert_eq!(live.load(Ordering::Acquire), 0);
     }
 }
+
+#[test]
+fn early_ratio_fallback_reports_the_abandoned_budget_peak() {
+    let store = Store::in_memory(StoreOptions::default());
+    let profile = Profile::Rules("[copy: (?s <urn:p> ?o) -> (?s <urn:q> ?o)]".into());
+    let cache = Cache::default();
+    let opts = ReasonOptions::default();
+    let controls = contract::ContractControls {
+        large_deletion_ratio_denom: Some(2),
+        large_deletion_min_explicit: 1,
+        ..Default::default()
+    };
+    let run = |since| {
+        materialize_contract(
+            &store,
+            &profile,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &opts,
+            &controls,
+        )
+        .unwrap()
+    };
+    let edit = |op: &str| {
+        sparkles_core::sparql::update::update(
+            &store,
+            &format!("{op} DATA {{ <urn:x> <urn:p> <urn:y> }}"),
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    edit("INSERT");
+    let first = run(None);
+    edit("DELETE");
+    let result = run(Some(first.committed_epoch.commit));
+    assert!(matches!(
+        result.fallback_reason,
+        Some(contract::FallbackReason::LargeDeletionRatio { .. })
+    ));
+    assert!(result.attempted_peak_bytes > 0);
+    assert!(result.report.peak_bytes >= result.attempted_peak_bytes);
+}

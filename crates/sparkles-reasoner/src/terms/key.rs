@@ -12,8 +12,15 @@ pub(super) struct WorkingKey {
 }
 impl WorkingKey {
     pub fn new(term: &Term, budget: &Arc<Budget>, strict: bool) -> Result<Self, BudgetFailure> {
-        let len = encoded_len(term.as_ref())
-            .ok_or_else(|| BudgetFailure::parent(ParentRefused::Overflow))?;
+        Self::from_ref(term.as_ref(), budget, strict)
+    }
+    pub fn from_ref(
+        term: TermRef<'_>,
+        budget: &Arc<Budget>,
+        strict: bool,
+    ) -> Result<Self, BudgetFailure> {
+        let len =
+            encoded_len(term).ok_or_else(|| BudgetFailure::parent(ParentRefused::Overflow))?;
         let mut held = Held::new_exact_mode(budget, len, strict)?;
         let mut bytes = Vec::with_capacity(len);
         if bytes.capacity() > len {
@@ -23,7 +30,7 @@ impl WorkingKey {
                 held.grow(bytes.capacity() - len)?;
             }
         }
-        write(term.as_ref(), &mut bytes);
+        write(term, &mut bytes);
         debug_assert_eq!(bytes.len(), len);
         Ok(Self { bytes, _held: held })
     }

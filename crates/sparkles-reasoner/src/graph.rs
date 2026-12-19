@@ -25,7 +25,7 @@ use crate::facts::{Base, Memo, Probe, ProbeFilter};
 use crate::tier::{PreparedTierBatch, ROW, Tier};
 use hashbrown::HashTable;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::BuildHasher;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -271,6 +271,94 @@ impl Graph {
     #[inline]
     pub(crate) fn tier(&self) -> &Tier {
         &self.tier
+    }
+
+    pub(crate) fn enable_records<'a>(
+        &mut self,
+        rules: impl Iterator<Item = &'a crate::engine::CRule> + Clone,
+    ) -> Result<(), BudgetFailure> {
+        self.tier.records = Some(crate::tier::records::Records::new(rules, &mut self.held)?);
+        Ok(())
+    }
+
+    pub(crate) fn record(&self, t: &Triple) -> Option<(&crate::tier::records::Schema, &[u64])> {
+        let records = self.tier.records.as_ref()?;
+        let row = self.position(t)?;
+        records.get((row - self.offset()) as usize)
+    }
+
+    /// A retained instance is usable as evidence only while every premise
+    /// is in the current closure. Propagate a failed base read to the caller.
+    pub(crate) fn live_record(
+        &self,
+        t: &Triple,
+    ) -> anyhow::Result<Option<(&crate::tier::records::Schema, &[u64])>> {
+        let Some((schema, bindings)) = self.record(t) else {
+            return Ok(None);
+        };
+        for premise in crate::tier::records::premises(schema, bindings) {
+            if !self.try_contains(&premise)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some((schema, bindings)))
+    }
+
+    pub(crate) fn record_instance(
+        &mut self,
+        row: u32,
+        ri: usize,
+        values: &[u64],
+    ) -> Result<(), BudgetFailure> {
+        let len = self.tier.count();
+        let index = (row - self.offset()) as usize;
+        if let Some(records) = &mut self.tier.records {
+            records.resize(len, &mut self.held)?;
+            records.put(index, ri, values, &mut self.held)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pack_records(&mut self) -> Result<(), BudgetFailure> {
+        if let Some(mut records) = self.tier.records.take() {
+            let offset = self.tier.offset();
+            records.pack(|r| self.tier.alive(offset + r as u32), &mut self.held)?;
+            self.tier.records = Some(records);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_records(&mut self, old: &Graph) -> Result<(), BudgetFailure> {
+        if let Some(records) = &old.tier.records {
+            let rows = (old.offset()..old.len())
+                .filter(|&r| old.alive(r))
+                .map(|r| (r - old.offset()) as usize);
+            self.tier.records = Some(records.copy_rows(rows, self.live(), &mut self.held)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remap_records(&mut self, moved: &FxHashMap<u64, u64>) {
+        if let Some(records) = &mut self.tier.records {
+            records.remap(moved);
+        }
+    }
+
+    pub(crate) fn move_record(&mut self, src: u32, dst: u32) -> Result<(), BudgetFailure> {
+        let offset = self.offset();
+        let len = self.tier.count();
+        if let Some(records) = &mut self.tier.records {
+            records.resize(len, &mut self.held)?;
+            records.relocate((src - offset) as usize, (dst - offset) as usize);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_record(&mut self, row: u32) {
+        let offset = self.offset();
+        if let Some(records) = &mut self.tier.records {
+            records.clear((row - offset) as usize);
+        }
     }
 
     /// Live derived facts in id order (skipping dead rows).

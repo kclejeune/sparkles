@@ -231,7 +231,8 @@ fn typed_fallbacks_and_bounded_fallback_triggers() {
          [n: (?x rdf:type ex:B), noValue(?x, ex:flag) -> (?x rdf:type ex:Unflagged)]"
             .into(),
     );
-    let mut nv = ReasonerMaintainer::new(novalue, Extras::default(), Inputs::default());
+    let mut nv = ReasonerMaintainer::new(novalue, Extras::default(), Inputs::default())
+        .with_stratified_negation(false);
     nv.maintain(&store, &req).unwrap();
     TermTripleDelta {
         added: vec![triple(
@@ -4218,4 +4219,238 @@ fn shacl_af_strict_copy_is_admitted_before_it_is_made() {
     let rep = m.maintain(&store, &strict).unwrap();
     assert_eq!(rep.executed_method, Method::Incremental);
     assert!(rep.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn witness_preparation_shares_deletion_bounds_and_reports_the_abandoned_peak() {
+    // Removing the one edge that feeds every join leaves an empty full closure.
+    // Witness preparation sees those joins before the deletion's first proof.
+    for memory in [false, true] {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("ex:a ex:p ex:b .\n");
+        for i in 0..200 {
+            ttl.push_str(&format!("ex:b ex:q ex:x{i} .\n"));
+        }
+        load_ttl(&store, &ttl);
+        let rules = Profile::Rules(
+            "@prefix ex: <http://ex.org/> .
+             [join: (?x ex:p ?y), (?y ex:q ?z) -> (?x ex:r ?z)]"
+                .into(),
+        );
+        let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default())
+            .with_provenance(ProvenanceMode::BoundedWitnesses { max_witnesses: 2 });
+        let mut req = parity_request();
+        m.maintain(&store, &req).unwrap();
+        TermTripleDelta {
+            added: vec![],
+            removed: vec![triple(
+                &format!("{EX}a"),
+                &format!("{EX}p"),
+                &format!("{EX}b"),
+            )],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        if memory {
+            req.limits.max_deletion_held_bytes = Some(0);
+        } else {
+            req.limits.max_deletion_visits = Some(1);
+        }
+        let fb = m.maintain(&store, &req).unwrap();
+        assert_eq!(fb.executed_method, Method::Full);
+        assert_eq!(fb.budget.checked_facts, 0);
+        if memory {
+            assert!(matches!(
+                fb.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { limit_bytes: 0, .. })
+            ));
+            assert!(fb.budget.deletion_peak_held_bytes > 0);
+            assert_eq!(fb.budget.deletion_held_limit_bytes, Some(0));
+        } else {
+            assert!(matches!(
+                fb.fallback_reason,
+                Some(FallbackReason::VisitBoundExceeded {
+                    estimated: false,
+                    ..
+                })
+            ));
+            assert_eq!(fb.budget.deletion_visits, 200);
+            assert_eq!(fb.budget.deletion_visit_limit, Some(1));
+        }
+        assert_eq!(
+            fb.reason_report.unwrap().peak_bytes,
+            fb.budget.peak_memory_bytes
+        );
+        assert!(fb.parity.unwrap().passed);
+    }
+}
+
+#[test]
+fn maintained_negation_refreshes_blockers_and_recursive_dependents_in_order() {
+    for rules in [
+        "[flag: (?x ex:seed ?v) -> (?x ex:block ?v)]
+         [ok: (?x rdf:type ex:Thing), noValue(?x, ex:block) -> (?x ex:ok ex:yes)]
+         [follow: (?x ex:ok ex:yes) -> (?x ex:visible ex:yes)]
+         [cycle: (?x ex:visible ex:yes) -> (?x ex:ok ex:yes)]
+         [hidden: (?x rdf:type ex:Thing), noValue(?x, ex:visible) -> (?x ex:hidden ex:yes)]",
+        ".decl block(x)
+         block(?x) :- (?x ex:seed ?v).
+         (?x ex:ok ex:yes) :- (?x rdf:type ex:Thing), not block(?x).
+         (?x ex:visible ex:yes) :- (?x ex:ok ex:yes).
+         (?x ex:ok ex:yes) :- (?x ex:visible ex:yes).
+         (?x ex:hidden ex:yes) :- (?x rdf:type ex:Thing), not (?x ex:visible ex:yes).",
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        load_ttl(
+            &store,
+            "ex:x a ex:Thing . ex:x ex:seed ex:y . ex:z a ex:Thing .",
+        );
+        let mut m = ReasonerMaintainer::new(
+            Profile::Rules(format!("@prefix ex: <http://ex.org/> .\n{rules}")),
+            Extras::default(),
+            Inputs::default(),
+        );
+        let mut req = parity_request();
+        let initial = m.maintain(&store, &req).unwrap();
+        assert!(initial.parity.unwrap().passed);
+        let hidden = triple(
+            &format!("{EX}x"),
+            &format!("{EX}hidden"),
+            &format!("{EX}yes"),
+        );
+        assert!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .contains(&hidden)
+        );
+        req.mode = MaintenanceMode::IncrementalOnly;
+        let edge = triple(&format!("{EX}x"), &format!("{EX}seed"), &format!("{EX}y"));
+        for blocked in [false, true, false] {
+            let mut delta = TermTripleDelta {
+                added: vec![],
+                removed: vec![],
+            };
+            if blocked {
+                delta.added.push(edge.clone());
+            } else {
+                delta.removed.push(edge.clone());
+            }
+            delta.apply_to_graph(&store, &GraphRef::Default).unwrap();
+            let report = m.maintain(&store, &req).unwrap();
+            assert_eq!(report.executed_method, Method::Incremental);
+            assert!(report.parity.unwrap().passed);
+            assert!(report.inferred_zset.is_some_and(|z| !z.is_empty()));
+            assert_eq!(
+                read_inferred_triples_typed(&store.snapshot())
+                    .unwrap()
+                    .contains(&hidden),
+                blocked
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_no_value_and_standalone_parity_use_complete_lower_strata() {
+    for rule in [
+        "[ok: (?x ex:seed ?y), noValue(?x, ex:block) -> (?x ex:ok ?y)]",
+        "[outer: (?x ex:seed ?y) -> [ok: noValue(?x, ex:block) -> (?x ex:ok ?y)]]",
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        load_ttl(&store, "ex:x ex:seed ex:y . ex:x ex:flag ex:y .");
+        let profile = Profile::Rules(format!(
+            "@prefix ex: <{EX}> . {rule}
+            [block: (?x ex:flag ?y) -> (?x ex:block ?y)]"
+        ));
+        let extras = Extras::default();
+        let inputs = Inputs::default();
+        let mut req = parity_request();
+        let maintainer =
+            || ReasonerMaintainer::new(profile.clone(), extras.clone(), inputs.clone());
+        let mut legacy = maintainer().with_stratified_negation(false);
+        legacy.maintain(&store, &req).unwrap();
+        let snap = store.snapshot();
+        // Forward firing sees the absence before the blocker is derived.
+        assert_eq!(read_inferred_triples_typed(&snap).unwrap().len(), 2);
+        assert!(
+            legacy
+                .verify_store_parity_for_branch(
+                    &snap,
+                    store.branch_id(),
+                    2,
+                    &req.parity.limits,
+                    None
+                )
+                .unwrap()
+                .passed
+        );
+        assert!(
+            legacy
+                .verify_staged_txn_parity(
+                    &store,
+                    &store.write(),
+                    2,
+                    Method::Full,
+                    None,
+                    &req.parity
+                )
+                .unwrap()
+                .passed
+        );
+        let mut m = maintainer();
+        m.maintain(&store, &req).unwrap();
+        assert_eq!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .len(),
+            1,
+            "{rule}"
+        );
+        let report = verify_store_parity(
+            &store.snapshot(),
+            &profile,
+            &extras,
+            &inputs,
+            1,
+            &ParityLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert!(report.passed, "{report:?}");
+        let report = verify_staged_txn_parity(
+            &store,
+            &store.write(),
+            &profile,
+            &extras,
+            &inputs,
+            1,
+            Method::Full,
+            None,
+            &req.parity,
+        )
+        .unwrap();
+        assert!(report.passed, "{report:?}");
+        TermTripleDelta {
+            added: vec![],
+            removed: vec![triple(
+                &format!("{EX}x"),
+                &format!("{EX}flag"),
+                &format!("{EX}y"),
+            )],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        req.mode = MaintenanceMode::IncrementalOnly;
+        let report = m.maintain(&store, &req).unwrap();
+        assert_eq!(report.executed_method, Method::Incremental);
+        assert!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .contains(&triple(
+                    &format!("{EX}x"),
+                    &format!("{EX}ok"),
+                    &format!("{EX}y")
+                ))
+        );
+    }
 }

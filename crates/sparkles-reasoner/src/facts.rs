@@ -397,7 +397,11 @@ impl Base {
 
     /// The input graphs, in the order the run resolved them.
     pub fn graph_ids(&self) -> Vec<Id> {
-        self.graphs.iter().map(|&g| Id(g)).collect()
+        self.iter_graph_ids().collect()
+    }
+
+    pub(crate) fn iter_graph_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.graphs.iter().copied().map(Id)
     }
 
     /// Scans issued so far (by readers that reported them).

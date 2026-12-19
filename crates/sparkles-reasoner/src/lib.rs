@@ -65,8 +65,8 @@ pub use inputs::{
     Fetched, GraphRef, Import, ImportMode, Inputs, LocationMapping, Resolved, fetch_imports,
 };
 pub use maintain::{
-    Cache, DEFAULT_CACHE_TRIPLES, FactWitnesses, literal_typings, literal_typings_controlled,
-    literal_typings_controlled_guarded,
+    Cache, DEFAULT_CACHE_TRIPLES, FactDerivation, FactWitnesses, literal_typings,
+    literal_typings_controlled, literal_typings_controlled_guarded,
 };
 pub use parser::{
     BuiltinCall, Clause, Direction, Node, RelationAtom, Rule, RuleParseError, TriplePattern,
@@ -308,6 +308,10 @@ pub struct ReasonOptions {
     /// derives the same facts either way.
     #[doc(hidden)]
     pub sampled_planning: bool,
+    /// Evaluate stratifiable Jena `noValue` against complete lower strata.
+    /// The default preserves forward firing order. Native negated atoms always
+    /// use strata. Unstratifiable Jena programs keep forward firing order.
+    pub stratified_negation: bool,
     /// Keep up to this many witnesses per fact of the closure (spec F18 §7.1): sets of
     /// input quads from which the rules derive the fact, kept with the provenance
     /// algebra of F13 and maintained by incremental runs. They live with the closure a
@@ -370,6 +374,7 @@ impl Default for ReasonOptions {
             same_as_compression: true,
             compact_sym_trans: true,
             sampled_planning: true,
+            stratified_negation: false,
             witnesses: None,
             inferred_change: false,
             inspect: None,
@@ -397,6 +402,7 @@ impl fmt::Debug for ReasonOptions {
             .field("same_as_compression", &self.same_as_compression)
             .field("compact_sym_trans", &self.compact_sym_trans)
             .field("sampled_planning", &self.sampled_planning)
+            .field("stratified_negation", &self.stratified_negation)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
             .field(
@@ -632,7 +638,7 @@ fn derive_with_budget(
     opts: &ReasonOptions,
     budget: Arc<Budget>,
 ) -> anyhow::Result<Derivation> {
-    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget))
+    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget, false))
 }
 
 fn derive_here(
@@ -642,6 +648,7 @@ fn derive_here(
     graphs: &[Id],
     opts: &ReasonOptions,
     budget: Arc<Budget>,
+    keep_records: bool,
 ) -> anyhow::Result<Derivation> {
     let mut rules = profile_rules(profile, extras)?;
     progress(opts, 0.0, "reading the input graphs");
@@ -666,16 +673,18 @@ fn derive_here(
         defaults = Some(d);
     }
     let mut warnings = WorkingWarnings::new(&budget);
-    if parser::uses_program(&rules) && !parser::owl_program(&rules) {
+    let stratify = stratify_jena(&rules, opts.stratified_negation);
+    if stratify || (parser::uses_program(&rules) && !parser::owl_program(&rules)) {
         // a rule program (item 839): its strata run in order, and it reads lists again
         // when their cells arrive, so it needs neither the closure operators nor a restart
-        let info = engine::frontend::compile_with_acyclicity(
+        let mut info = engine::frontend::compile_with_acyclicity(
             &rules,
             &terms,
             &mut warnings,
             false,
             opts.require_weakly_acyclic,
         )?;
+        info.program.stratify_jena = stratify && info.program.strata.stratified.is_ok();
         if let Some(context) = &opts.analysis {
             context.check()?;
         }
@@ -693,7 +702,14 @@ fn derive_here(
             chase_mode: opts.chase_mode,
         };
         progress(opts, 0.1, "reasoning");
-        let out = engine::run_program(&mut g, &info.program, &terms, &limits, &mut warnings)?;
+        let out = engine::run_program_retained(
+            &mut g,
+            &info.program,
+            &terms,
+            &limits,
+            &mut warnings,
+            keep_records,
+        )?;
         budget.check_peak()?;
         return Ok(Derivation {
             graph: g,
@@ -712,6 +728,7 @@ fn derive_here(
     // as Jena rules do: one stratum, with the closure operators, `owl:sameAs`
     // compression and the restarts they need
     let compiled = RunRules::new(&rules, &terms, &mut warnings)?;
+    let keep_records = keep_records && compiled.blocker(&terms).is_none();
     let relations = matches!(compiled, RunRules::Program { .. });
     if relations {
         g.set_relations();
@@ -744,6 +761,9 @@ fn derive_here(
     let mut compact_restart_held = Held::new(&budget);
     progress(opts, 0.1, "reasoning");
     let out = loop {
+        if keep_records {
+            g.enable_records(compiled.iter())?;
+        }
         let origin = engine::Origin {
             same_as_compression: Some(same_as_compression),
             compact_sym_trans: compact_sym_trans.then_some(engine::CompactSymTrans {
@@ -2520,8 +2540,8 @@ enum RunRules {
     Program {
         rules: Vec<engine::CRule>,
         part: Option<Box<ir::Program>>,
-        /// a stratum after the first: the program negates, and is not maintained
-        strata: usize,
+        /// Exclusive ends in the flattened rules for stratified negation.
+        ends: Vec<usize>,
         _held: Box<(Held, ir::lower::Lowered, engine::frontend::ProgramInfo)>,
     },
 }
@@ -2536,6 +2556,19 @@ impl std::ops::Deref for RunRules {
     }
 }
 
+fn stratify_jena(rules: &[Rule], enabled: bool) -> bool {
+    // The forward compiler flattens each nested head with its outer body.
+    fn reads_no_value(r: &Rule) -> bool {
+        r.body
+            .iter()
+            .any(|c| matches!(c, Clause::Builtin(b) if b.name == "noValue"))
+            || r.head
+                .iter()
+                .any(|c| matches!(c, Clause::Rule(inner) if reads_no_value(inner)))
+    }
+    enabled && !parser::uses_program(rules) && rules.iter().any(reads_no_value)
+}
+
 impl RunRules {
     /// Compile `rules` over `terms`, through the frontend when they are a rule program.
     fn new(
@@ -2543,16 +2576,37 @@ impl RunRules {
         terms: &Terms,
         warnings: &mut WorkingWarnings,
     ) -> anyhow::Result<RunRules> {
-        if !parser::uses_program(rules) {
+        Self::for_update(rules, terms, warnings, false)
+    }
+
+    fn for_update(
+        rules: &[Rule],
+        terms: &Terms,
+        warnings: &mut WorkingWarnings,
+        stratified: bool,
+    ) -> anyhow::Result<RunRules> {
+        let stratify = stratify_jena(rules, stratified);
+        if !stratify && !parser::uses_program(rules) {
             return Ok(RunRules::Jena(engine::compile(rules, terms, warnings)?));
         }
         let budget = terms.budget();
-        let info = engine::frontend::compile(rules, terms, warnings, false)?;
+        let mut info = engine::frontend::compile(rules, terms, warnings, false)?;
+        info.program.stratify_jena = stratify && info.program.strata.stratified.is_ok();
         let mut lowered = info
             .program
             .lower_without_existentials(&budget)
             .map_err(ir::lower::LowerError::into_anyhow)?;
-        let strata = lowered.strata.len();
+        let mut held = Held::new(&budget);
+        let mut ends = Vec::new();
+        if lowered.shape == ir::lower::Shape::Strata {
+            held.try_grow(lowered.strata.len() * size_of::<usize>())?;
+            ends.reserve_exact(lowered.strata.len());
+            let mut end = 0;
+            for stratum in &lowered.strata {
+                end += stratum.len();
+                ends.push(end);
+            }
+        }
         let part = info
             .program
             .relation_part(&ir::Vocab::of(terms), &budget)
@@ -2560,13 +2614,12 @@ impl RunRules {
                 ir::ProgramError::Memory(m) => anyhow::Error::from(m),
                 e => anyhow::anyhow!("{e}"),
             })?;
-        let mut held = Held::new(&budget);
         let (flat, _infos) =
             explain::flat_rules(&info.program, &mut lowered, &mut held, &info.lines)?;
         Ok(RunRules::Program {
             rules: flat,
             part: part.map(Box::new),
-            strata,
+            ends,
             _held: Box::new((held, lowered, info)),
         })
     }
@@ -2581,13 +2634,12 @@ impl RunRules {
 
     /// Why the closure of these rules is not maintained incrementally, if it is not.
     fn blocker(&self, terms: &Terms) -> Option<String> {
-        if let RunRules::Program { strata, .. } = self
-            && *strata > 1
+        if let RunRules::Program { ends, .. } = self
+            && !ends.is_empty()
         {
-            return Some(
-                "the rule program negates an atom, so it runs by strata and in full on every update"
-                    .to_string(),
-            );
+            return self
+                .iter()
+                .find_map(|r| engine::maintenance_blocker(r, terms, true));
         }
         self.iter()
             .find_map(|r| engine::incremental_blocker(r, terms))
@@ -2700,6 +2752,7 @@ fn incremental_rules(
     digest: u64,
     snap: &Arc<Snapshot>,
     budget: &Arc<Budget>,
+    stratified: bool,
 ) -> anyhow::Result<(Arc<Vec<Rule>>, Option<String>)> {
     let kept = INCREMENTAL_RULES
         .lock()
@@ -2714,7 +2767,7 @@ fn incremental_rules(
     // a rule program that cannot be lowered, such as one with an existential head, has
     // its error reported by the full run; transient memory or core refusals must propagate
     // without poisoning the digest's cached incremental capability.
-    let blocker = match RunRules::new(&rules, &terms, &mut w) {
+    let blocker = match RunRules::for_update(&rules, &terms, &mut w, stratified) {
         Ok(compiled) => compiled.blocker(&terms),
         Err(e)
             if budget::BudgetFailure::from_anyhow(&e).is_some()
@@ -2759,9 +2812,17 @@ pub fn rules_digest(profile: &Profile, extras: &Extras) -> u64 {
     fnv(&[extras.geo_default_geometry as u8], h)
 }
 
-/// Default denominator for [`contract::DerivationLimits::large_deletion_ratio_denom`]
-/// (1 in 20, i.e., 5% of 10,000 or more explicit triples).
-pub(crate) const LARGE_DELETION: u64 = 20;
+fn maintenance_digest(profile: &Profile, extras: &Extras, stratified: bool) -> u64 {
+    let digest = rules_digest(profile, extras);
+    if stratified
+        && matches!(profile, Profile::Rules(text) if text.contains("noValue") || text.contains("@include"))
+    {
+        maintain::fnv(b"stratified-noValue", digest)
+    } else {
+        digest
+    }
+}
+
 /// What an incremental run asks for.
 #[derive(Clone, Copy, Default)]
 pub struct Incremental<'a> {
@@ -3173,7 +3234,7 @@ fn materialize_admitted(
     if let Some(decision) = &route_decision {
         inspected.extend(decision.warnings.iter().cloned());
     }
-    let digest = rules_digest(profile, extras);
+    let digest = maintenance_digest(profile, extras, opts.stratified_negation);
     if let Profile::ShaclAf(cfg) = profile {
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
@@ -3425,6 +3486,7 @@ fn materialize_admitted(
             prepare,
         )?;
         route_meta.apply(&mut finished.report);
+        finished.report.peak_bytes = finished.report.peak_bytes.max(attempted_peak);
         return Ok(contract::MaterializeOutcome {
             report: finished.report,
             resolved_profile: profile.clone(),
@@ -3461,7 +3523,14 @@ fn materialize_admitted(
         _ => {
             if let (Some(since), Some(raw)) = (inc.since, raw) {
                 let mut attempted = incremental::AttemptedWork::default();
-                match update_closure(
+                // Keep the attempt budget visible even when preparation returns
+                // before advance, including rule blockers and the ratio precheck.
+                let budget = raw.as_ref().map_or_else(
+                    |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
+                    maintain::RawChanges::budget,
+                );
+                let result = update_closure(
+                    budget.clone(),
                     exec,
                     store,
                     &mut txn,
@@ -3479,7 +3548,10 @@ fn materialize_admitted(
                     &mut laps,
                     &mut attempted,
                     &mut cache_guard.receipt,
-                ) {
+                );
+                attempted.peak_bytes = attempted.peak_bytes.max(budget.peak() as u64);
+                drop(budget);
+                match result {
                     Ok((done, telemetry)) => {
                         let mut finished = finish(
                             exec,
@@ -3565,14 +3637,30 @@ fn materialize_admitted(
     // Return the detached entry to its retained budget before a full
     // fallback starts with a fresh work budget.
     drop(cache_guard);
-    let d = derive(
-        exec,
-        snap.clone(),
-        profile,
-        extras,
-        &resolved.ids(&snap),
-        opts,
-    )?;
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+    let keep_records = inc.cache.is_some_and(|cache| cache.limit() > 0);
+    let d = exec.install(|| {
+        let derive = |capture| {
+            derive_here(
+                snap.clone(),
+                profile,
+                extras,
+                &resolved.ids(&snap),
+                opts,
+                budget.clone(),
+                capture,
+            )
+        };
+        // Records are optional. A local admission failure before writing
+        // anything can retry without capture on the same peak ledger.
+        match derive(keep_records) {
+            Err(e) if keep_records && e.is::<budget::MemoryExceeded>() => {
+                check_run_controls(opts)?;
+                derive(false)
+            }
+            result => result,
+        }
+    })?;
     laps.lap("derive");
     // Validate witness options before staging or interning any terms into `txn`.
     let wanted_witness_cap = wanted_witnesses(opts)?;
@@ -3650,6 +3738,11 @@ fn materialize_admitted(
         laps, None, prepare,
     )?;
     route_meta.apply(&mut finished.report);
+    // The discarded update and the full run used separate budgets in sequence.
+    finished.report.peak_bytes = finished
+        .report
+        .peak_bytes
+        .max(attempted_telemetry.peak_bytes);
     Ok(contract::MaterializeOutcome {
         report: finished.report,
         resolved_profile: profile.clone(),
@@ -4167,7 +4260,7 @@ fn build_witnesses(
         None
     };
     let mut warnings = WorkingWarnings::new(budget);
-    let compiled = RunRules::new(&rules, &c.terms, &mut warnings)?;
+    let compiled = RunRules::for_update(&rules, &c.terms, &mut warnings, opts.stratified_negation)?;
     witness::Witnesses::build(c, &compiled, max, &witness_limits(budget, opts))
 }
 
@@ -4550,6 +4643,7 @@ fn finish(
                 profile,
                 extras,
                 &opts.inputs,
+                opts.stratified_negation,
                 done.written.inferred,
                 done.method,
                 done.written
@@ -5554,6 +5648,7 @@ fn write_full_inner(
 /// write the changes of the inferred graph.
 #[allow(clippy::too_many_arguments)]
 fn update_closure(
+    budget: Arc<Budget>,
     exec: &pool::Exec,
     store: &Store,
     txn: &mut sparkles_core::store::WriteTxn<'_>,
@@ -5579,11 +5674,14 @@ fn update_closure(
         })
         .into());
     }
-    let budget = raw.as_ref().map_or_else(
-        |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
-        maintain::RawChanges::budget,
-    );
-    let (rules, blocker) = incremental_rules(profile, extras, digest, snap, &budget)?;
+    let (rules, blocker) = incremental_rules(
+        profile,
+        extras,
+        digest,
+        snap,
+        &budget,
+        opts.stratified_negation,
+    )?;
     if let Some(why) = blocker {
         return Err(Fallback(contract::FallbackReason::RuleBlocker { detail: why }).into());
     }
@@ -5661,7 +5759,19 @@ fn update_closure(
         (Vec::new(), Held::new(&budget))
     };
     let mut warnings = WorkingWarnings::new(&budget);
-    let compiled = RunRules::new(&rules, &closure.terms, &mut warnings)?;
+    let compiled = RunRules::for_update(
+        &rules,
+        &closure.terms,
+        &mut warnings,
+        opts.stratified_negation,
+    )?;
+    let stratified = matches!(&compiled, RunRules::Program { ends, .. } if !ends.is_empty());
+    if stratified && extras.geo_default_geometry {
+        return Err(Fallback(contract::FallbackReason::RuleBlocker {
+            detail: "stratified negation with synthetic default geometries".into(),
+        })
+        .into());
+    }
     // Only the persistent representation omits internal relation facts.
     let rebuild = (prev.source != "memory").then(|| compiled.part()).flatten();
     let limits = engine::Limits {
@@ -5671,7 +5781,7 @@ fn update_closure(
         deadline: None,
         progress: opts.progress.clone(),
         budget: budget.clone(),
-        closures: true,
+        closures: !stratified,
         magic: None,
         sampled_planning: opts.sampled_planning,
         relations: crate::engine::RelationRows::Bounded,
@@ -5691,10 +5801,33 @@ fn update_closure(
     laps.lap("compile");
     progress(opts, 0.1, "updating the closure");
     let (up, threads) = exec.install(|| {
+        if let RunRules::Program { ends, .. } = &compiled
+            && !ends.is_empty()
+        {
+            // A negated premise can invalidate witnesses without removing any
+            // positive premise. Rebuild requested antichains after saturation.
+            prior = None;
+            let up = engine::stratified::update(
+                &mut closure,
+                &compiled,
+                ends,
+                &limits,
+                &ch.base_added,
+                &ch.base_removed,
+                &ch.base_moved,
+                rebuild.is_some(),
+                controls,
+                attempted_out,
+            );
+            return (up, rayon::current_num_threads());
+        }
         let has = prior.is_some();
-        let mut hook = |c: &mut incremental::Closure| -> anyhow::Result<()> {
+        let mut hook = |c: &mut incremental::Closure,
+                        bound: &incremental::Bound|
+         -> anyhow::Result<()> {
             if let Some(w) = prior.as_mut() {
-                prepared = Some(w.prepare(c, &compiled, &wl, &ch.base_removed, &ch.base_moved)?);
+                prepared =
+                    Some(w.prepare(c, &compiled, &wl, &ch.base_removed, &ch.base_moved, bound)?);
             }
             Ok(())
         };
@@ -6859,6 +6992,27 @@ mod derivation_tests {
         admitted(&opts, |exec| {
             derive(exec, snap, &Profile::OwlRl, &Extras::default(), &ids, &opts)
         })
+    }
+
+    #[test]
+    fn datatype_ranges_skip_literal_subjects_before_writing() {
+        let d = owl_rl_derivation(
+            r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+               ex:p rdfs:range xsd:byte .
+               ex:x ex:p "5"^^xsd:byte, ex:resource ."#,
+            10000,
+        )
+        .unwrap();
+        let id = |iri: &str| {
+            d.terms
+                .id_for(&oxrdf::NamedNode::new_unchecked(iri).into())
+                .unwrap()
+        };
+        let ty = id(oxrdf::vocab::rdf::TYPE.as_str());
+        let resource = id("http://ex.org/resource");
+        let decimal = id("http://www.w3.org/2001/XMLSchema#decimal");
+        assert!(d.derived().any(|t| t == [resource, ty, decimal]));
+        assert!(!d.derived().any(|t| t[1] == ty && !d.valid(&t)));
     }
 
     /// Late `owl:sameAs` merges of the individuals that chain cells name: the merges

@@ -1306,6 +1306,7 @@ impl Closures {
                 } else {
                     op.shape
                 };
+                let g_records = g.tier().records.is_some();
                 let rows0 = g.len();
                 let mut sink = Sink::new(g, budget, total, max_out);
                 let closed = match effective_shape {
@@ -1322,7 +1323,9 @@ impl Closures {
                         local.equivalence(q, op.irreflexive, terms, &mut sink, cancel)
                     }
                 };
-                drop(local);
+                // The path pass needs only the original adjacency, before
+                // this operator added any inferred shortcuts.
+                let paths = (g_records && op.seeded.is_none()).then_some(local);
                 match closed {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1347,6 +1350,12 @@ impl Closures {
                     anyhow::bail!("reasoning cancelled");
                 }
                 total = sink.finish()?;
+                if let Some(local) = paths
+                    && g.len() > rows0
+                {
+                    let symmetric = use_guarded_equiv.or_else(|| op.rules.get(1).copied());
+                    local.record_paths(g, q, rows0, rules, op.rules[0], symmetric, &mut poll)?;
+                }
                 if g.len() == rows0 {
                     idle += 1;
                 }
@@ -2734,6 +2743,114 @@ impl Local {
     }
 }
 
+// A directed search tree supplies a predecessor for each missing pair.
+// For an equivalence, walk a spanning forest of the input edges in both
+// directions. This bounds the walk by the size of the output even when
+// almost every pair was already present.
+impl Local {
+    #[allow(clippy::too_many_arguments)]
+    fn record_paths(
+        &self,
+        g: &mut Graph,
+        q: u64,
+        first: u32,
+        rules: &[CRule],
+        transitive: usize,
+        symmetric: Option<usize>,
+        poll: &mut Poll<'_>,
+    ) -> anyhow::Result<()> {
+        let n = self.ids.len();
+        let mut held = Held::try_new(g.budget(), n * 2 * size_of::<u32>())?;
+        let mut seen = vec![u32::MAX; n];
+        let mut queue = Vec::with_capacity(n);
+        let mut forest = Vec::new();
+        if symmetric.is_some() {
+            held.try_grow(n * (size_of::<Vec<u32>>() + size_of::<u32>()))?;
+            forest.resize_with(n, Vec::new);
+            let mut roots: Vec<u32> = (0..n as u32).collect();
+            fn root(roots: &mut [u32], mut x: u32) -> u32 {
+                while roots[x as usize] != x {
+                    let p = roots[x as usize];
+                    roots[x as usize] = roots[p as usize];
+                    x = p;
+                }
+                x
+            }
+            for x in 0..n as u32 {
+                for &z in self.out(x) {
+                    poll.tick(1)?;
+                    let a = root(&mut roots, x);
+                    let b = root(&mut roots, z);
+                    if a != b {
+                        roots[a as usize] = b;
+                        push_moved(&mut forest[x as usize], z, &mut held)?;
+                        push_moved(&mut forest[z as usize], x, &mut held)?;
+                    }
+                }
+            }
+            drop(roots);
+            held.shrink(n * size_of::<u32>());
+        }
+        for x in 0..n as u32 {
+            poll.tick(1)?;
+            if !self.emits(x) {
+                continue;
+            }
+            queue.clear();
+            queue.push(x);
+            let mut next = 0;
+            while next < queue.len() {
+                let y = queue[next];
+                next += 1;
+                let adj = if symmetric.is_some() {
+                    &forest[y as usize][..]
+                } else {
+                    self.out(y)
+                };
+                for &z in adj {
+                    poll.tick(1)?;
+                    if seen[z as usize] == x {
+                        continue;
+                    }
+                    seen[z as usize] = x;
+                    if x != z {
+                        queue.push(z);
+                    }
+                    let t = [self.ids[x as usize], q, self.ids[z as usize]];
+                    let Some(row) = g.position(&t).filter(|&r| r >= first) else {
+                        continue;
+                    };
+                    // A first hop can be new only when symmetry reversed an
+                    // original edge. Longer paths use an already reached prefix.
+                    let ri = if y == x {
+                        let Some(ri) = symmetric else {
+                            continue;
+                        };
+                        ri
+                    } else {
+                        transitive
+                    };
+                    let r = &rules[ri];
+                    let [CHead::Triple(s, p, o)] = r.head.as_slice() else {
+                        continue;
+                    };
+                    let mut values = [self.ids[y as usize]; 4];
+                    for (slot, v) in [s, p, o].into_iter().zip(t) {
+                        if let Slot::Var(i) = slot {
+                            values[*i] = v;
+                        }
+                    }
+                    g.record_instance(row, ri, &values[..r.nvars])?;
+                }
+                if queue.len() == n && seen[x as usize] == x {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A guarded symmetric rule `(?p G O), (?x ?p ?y) [notLiteral(?y)] -> (?y ?p ?x)`,
 /// such as `prp-symp`: returns `(G, O, not_literal_y)`.
 fn guarded_symmetric(r: &CRule) -> Option<(u64, u64, bool)> {
@@ -3571,6 +3688,10 @@ impl DeletionOps {
             base.add_scans(memo.scans);
         }
         Ok(())
+    }
+
+    pub(crate) fn dirty_preds(&self) -> impl Iterator<Item = u64> + '_ {
+        self.dirty.iter().copied()
     }
 
     /// Move out the operator predicates that lost facts during deletion together with

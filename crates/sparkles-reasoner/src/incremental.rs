@@ -92,7 +92,8 @@ fn held_bound(n: usize) -> usize {
 /// at least [`MIN_VISITS`]. The charges of the run may grow by as many bytes beyond their
 /// total when the deletion started as the closure's own heap, and by at least
 /// [`MIN_HELD`]. That total already holds the closure, the changes, the removed facts
-/// held as candidates, the plans and what the witnesses prepared. Past either bound the
+/// held as candidates and, for a pass without witnesses, the plans. A witness pass
+/// starts the bound before preparing the old closure and keeps that baseline. Past either bound the
 /// update stops with a [`Fallback`], its state is dropped, and the run materializes in
 /// full, which gives the same closure.
 ///
@@ -193,7 +194,7 @@ impl Bound {
 
     /// Count `n` more visits, and give way to a full run when the visits or the memory
     /// held pass the bound.
-    fn add(&self, n: u64) -> Result<(), Fallback> {
+    pub(crate) fn add(&self, n: u64) -> Result<(), Fallback> {
         let done = self
             .visits
             .fetch_add(n, Ordering::Relaxed)
@@ -398,6 +399,7 @@ impl Closure {
                 next += 1;
             }
         }
+        graph.copy_records(&self.graph)?;
         let flags_held = Held::try_new_exact(budget, self.own_bytes())?;
         let defaults = if let Some(old) = &self.defaults {
             let mut of = FxHashMap::with_capacity_and_hasher(old.phys_cap(), Default::default());
@@ -677,9 +679,10 @@ impl Closure {
         }
         let m = |x: u64| moved.get(&x).copied().unwrap_or(x);
         // the facts that move, in a buffer charged before each growth
-        let fact = size_of::<(Triple, bool)>();
+        self.graph.remap_records(moved);
+        let fact = size_of::<(Triple, bool, u32)>();
         let mut held = Held::new(&budget);
-        let mut hit: Vec<(Triple, bool)> = Vec::new();
+        let mut hit: Vec<(Triple, bool, u32)> = Vec::new();
         for x in self
             .live()
             .filter(|(t, _)| t.iter().any(|x| moved.contains_key(x)))
@@ -695,15 +698,15 @@ impl Closure {
                 hit.reserve_exact(new - hit.len());
                 held.shrink(cap * fact);
             }
-            hit.push(x);
+            hit.push((x.0, x.1, self.graph.position(&x.0).expect("live row")));
         }
-        for (t, _) in &hit {
+        for (t, _, _) in &hit {
             if let Some(r) = self.graph.position(t) {
                 self.set_flag(r, false);
             }
             self.graph.kill(t)?;
         }
-        for (t, flag) in hit {
+        for (t, flag, src) in hit {
             let n = [m(t[0]), m(t[1]), m(t[2])];
             match self.graph.position(&n) {
                 Some(r) => {
@@ -719,6 +722,7 @@ impl Closure {
                     }
                     let r = self.graph.len() - 1;
                     self.set_flag_with(r, flag, strict)?;
+                    self.graph.move_record(src, r)?;
                 }
             }
         }
@@ -756,6 +760,7 @@ impl Closure {
                 graph.set_flag_with(first + r as u32, true, strict)?;
             }
         }
+        graph.copy_records(g)?;
         self.graph = graph;
         drop(live);
         drop(held);
@@ -808,7 +813,7 @@ fn cancelled(limits: &Limits) -> bool {
 }
 
 /// A call that an update makes before it deletes anything (see [`update`]).
-pub(crate) type BeforeDelete<'a> = &'a mut dyn FnMut(&mut Closure) -> anyhow::Result<()>;
+pub(crate) type BeforeDelete<'a> = &'a mut dyn FnMut(&mut Closure, &Bound) -> anyhow::Result<()>;
 
 /// Bring `c` from the closure of the old explicit facts to that of the new ones:
 /// `removed` explicit facts are no longer explicit, `inserted` ones are. The base tier of
@@ -1166,6 +1171,9 @@ pub(crate) struct TierProgram<'a> {
     /// the deletion's state, made by `prepare` when facts were removed and dropped when
     /// the pass ends
     del: Option<Deletion>,
+    /// Records whose heads survived exact reproof. They must no longer
+    /// be used to skip a broken premise on the next deletion.
+    invalidated: Vec<u32>,
     /// the first row the insertion added
     start: u32,
     /// the first row of the rebuilt relation facts, from which the insertion evaluates,
@@ -1191,7 +1199,7 @@ pub(crate) struct TierProgram<'a> {
     /// facts deleted during Phase 1 whose proof search encountered an unproved live fact
     /// of an operator-governed predicate, checked for 1-step revival after saturation
     overdeleted_touching_op: Vec<Triple>,
-    /// budget charge for `overdeleted_touching_op`
+    /// budget charge for `overdeleted_touching_op` and `invalidated`
     overdeleted_held: Option<Held>,
     _store: PhantomData<TierStore<'a>>,
 }
@@ -1204,7 +1212,7 @@ struct Deletion {
     _plans_held: Held,
     /// operator-maintained transitive and equivalence relations for this deletion
     ops: Option<DeletionOps>,
-    /// made by the first round, once the plans and first frontier are held
+    /// Starts with witness preparation, or in the first round without witnesses.
     bound: Option<Bound>,
     /// visits counted during metered preparation (list tracking and operator detection),
     /// carried forward into `bound` when the proof phase starts
@@ -1324,6 +1332,21 @@ impl<'a> Program for TierProgram<'a> {
         let Some(bound) = d.bound.as_ref() else {
             anyhow::bail!("the consequences of facts that no round decided");
         };
+        // A derived premise can still be live while its last support is
+        // being retracted. In particular, a cycle through an unrecorded
+        // operator proof need not reach this head a second time. Only
+        // explicit survivors and axioms can bypass the backward search.
+        let broken = |t: &Triple| -> anyhow::Result<bool> {
+            let Some((schema, bindings)) = c.graph.record(t) else {
+                return Ok(true);
+            };
+            for u in crate::tier::records::premises(schema, bindings) {
+                if !c.explicit_held(&u) || !c.graph.try_contains(&u)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         consequences_into(
             c,
             cx.rules,
@@ -1332,7 +1355,13 @@ impl<'a> Program for TierProgram<'a> {
             facts,
             cx.limits,
             Some(bound),
-            &mut |t| out.push((t, ())),
+            &mut |t| {
+                if broken(&t)? {
+                    out.push((t, ()))
+                } else {
+                    Ok(())
+                }
+            },
         )?;
         if let Some(ops) = d.ops.as_mut() {
             let mut visit = |n: u64| bound.add(n).map_err(anyhow::Error::from);
@@ -1468,6 +1497,13 @@ impl<'a> Program for TierProgram<'a> {
             search.memo = Memo::default();
         }
         for (&t, v) in facts.iter().zip(&out[out_start..]) {
+            if v.is_some()
+                && c.graph.tier().records.is_some()
+                && let Some(row) = c.graph.position(&t)
+            {
+                push_charged(&mut self.invalidated, row, overdeleted_held)?;
+                bound.add(0)?;
+            }
             if v.is_none() && search.unprovable_touched_op.contains(&t) {
                 push_charged(overdeleted, t, overdeleted_held)?;
                 bound.add(0)?;
@@ -1571,18 +1607,33 @@ impl<'a> Program for TierProgram<'a> {
             // relation rows have their bound in the rebuild's own run
             self.rebuilt = Some((lo, c.graph.inferred_since(lo)));
         }
+        let mut prep_bound = None;
         if let Some(f) = cx.before_delete.as_mut() {
-            (*f)(c)?;
+            let b = Bound::for_closure_carrying_with(
+                c,
+                budget,
+                0,
+                0,
+                cx.max_deletion_visits,
+                cx.max_deletion_held_bytes,
+            );
+            let prepared = f(c, &b);
+            // A refusal here precedes creation of Deletion. Preserve the work even
+            // for a moved quad that never enters the proof frontier.
+            cx.out.visited = b.visits();
+            cx.out.held_beside = b.peak_held();
+            if !cx.removed.is_empty() || !cx.moved.is_empty() {
+                cx.out.max_visits = Some(b.max_visits());
+                cx.out.max_held = Some(b.max_held());
+            }
+            prepared?;
+            prep_bound = Some(b);
         }
         // Per-list tracking (F16 §7.3): when explicit RDF list triples changed, find every
         // list head whose member sequence changed and seed the first deletion frontier
         // with the live derived heads that list-reading rules produced over the old lists.
-        let mut prep_bound: Option<Bound> = None;
-        if self.lists && any_checked(cx.moved, cx.limits, is_list)? {
-            return Err(Fallback(crate::contract::FallbackReason::ListMutation {
-                detail: "an RDF list moved across input graphs".into(),
-            })
-            .into());
+        if self.lists {
+            check_list_moves(c, cx.moved, cx.limits)?;
         }
         if self.lists
             && (any_checked(cx.inserted, cx.limits, is_list)?
@@ -1678,7 +1729,11 @@ impl<'a> Program for TierProgram<'a> {
                 plans,
                 _plans_held: plans_held,
                 ops,
-                bound: None,
+                bound: if cx.before_delete.is_some() {
+                    prep_bound
+                } else {
+                    None
+                },
                 prep_visits,
                 prep_peak_held,
                 search: Search::new(budget),
@@ -1709,6 +1764,21 @@ impl<'a> Program for TierProgram<'a> {
         let (rules, budget) = (cx.rules, &limits.budget);
         let mut dirty_preds: Option<(FxHashSet<u64>, Held)> = None;
         let mut saved_plans: Option<(Plans, Held)> = None;
+        if let Some(d) = self.del.as_ref()
+            && c.graph.tier().records.is_some()
+        {
+            let held = self
+                .overdeleted_held
+                .get_or_insert_with(|| Held::new(budget));
+            repair_records(
+                c,
+                std::mem::take(&mut self.invalidated),
+                held,
+                rules,
+                d,
+                limits,
+            )?;
+        }
         if let Some(d) = self.del.take() {
             cx.out.checked = d.search.checked;
             if let Some(b) = &d.bound {
@@ -1827,6 +1897,7 @@ impl<'a> Program for TierProgram<'a> {
                     lists: None,
                     same_as_compression: None,
                     compact_sym_trans: None,
+                    record_base: 0,
                 },
                 dirty_preds.take(),
             );
@@ -1976,6 +2047,171 @@ impl<'a> Program for TierProgram<'a> {
     fn load(&self, r: &mut Reader) -> sparkles_core::Result<(Triple, ())> {
         Ok(([r.u64()?, r.u64()?, r.u64()?], ()))
     }
+}
+
+/// Refill broken instances from grounded alternatives after the deletion
+/// rounds. Clear every broken record first. Accepting an instance merely
+/// because its immediate premises survive could create a cycle of records.
+fn repair_records(
+    c: &mut Closure,
+    mut rows: Vec<u32>,
+    held: &mut Held,
+    rules: &[CRule],
+    d: &Deletion,
+    limits: &Limits,
+) -> anyhow::Result<()> {
+    let Some(bound) = d.bound.as_ref() else {
+        return Ok(());
+    };
+    // Operator proofs can skip the deletion frontier entirely. Check the
+    // final live rows once per affected predicate, including losses after
+    // the operator switched to a single full scan.
+    if let (Some(ops), Some(records)) = (&d.ops, &c.graph.tier().records) {
+        let g = &c.graph;
+        for pred in ops.dirty_preds() {
+            let (cands, spill) =
+                g.try_cands_charged(None, Some(pred), None, g.offset(), g.len(), held)?;
+            bound.add(0)?;
+            for row in cands.iter() {
+                check_dispatch(limits)?;
+                bound.add(1)?;
+                if !g.alive(row) || g.triple(row)[1] != pred {
+                    continue;
+                }
+                let Some((schema, bindings)) = records.get((row - g.offset()) as usize) else {
+                    continue;
+                };
+                for premise in crate::tier::records::premises(schema, bindings) {
+                    bound.add(1)?;
+                    if !g.try_contains(&premise)? {
+                        push_charged(&mut rows, row, held)?;
+                        bound.add(0)?;
+                        break;
+                    }
+                }
+            }
+            held.shrink(spill);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    for &row in &rows {
+        c.graph.forget_record(row);
+    }
+    // Deletion plans omit the rules replaced by closure operators. The
+    // record needs an actual grounded instance even for an operator proof.
+    let complete;
+    let _plans_held;
+    let plans = if d.ops.is_some() {
+        complete = Plans::new(&mut c.graph, rules)?;
+        _plans_held = Held::try_new(&limits.budget, complete.bytes)?;
+        bound.add(0)?;
+        &complete
+    } else {
+        &d.plans
+    };
+    let mut memo = Memo::default();
+    for row in rows {
+        check_dispatch(limits)?;
+        if !c.graph.alive(row) || c.flagged(row) {
+            continue;
+        }
+        let t = c.graph.triple(row);
+        for (ri, hi) in plans.heads(t[1]) {
+            let rule = &rules[ri];
+            let Some((steps, pre)) = &plans.back[ri][hi] else {
+                continue;
+            };
+            if !crate::tier::records::recordable(rule) {
+                continue;
+            }
+            let _held = Held::try_new(&limits.budget, rule.nvars * 16)?;
+            let Some(mut b) = bind_head(rule, hi, pre, t) else {
+                continue;
+            };
+            let mut found = None;
+            let mut failure = None;
+            {
+                let mut sink = |body: &[Triple], implicit: &[Triple], vals: &[u64]| {
+                    if !implicit.is_empty() {
+                        return true;
+                    }
+                    match grounded(c, body, limits, bound) {
+                        Ok(true) => found = Some(vals.to_vec()),
+                        Ok(false) => return true,
+                        Err(e) => failure = Some(e),
+                    }
+                    false
+                };
+                let mut ev = Eval::new(
+                    &c.graph,
+                    &c.terms,
+                    rule,
+                    steps,
+                    c.graph.len(),
+                    &d.abort,
+                    limits.cancel.as_deref(),
+                    usize::MAX,
+                    Mode::Instances {
+                        head: hi,
+                        target: t,
+                        sink: &mut sink,
+                    },
+                    &limits.budget,
+                );
+                ev.lend_memo(memo);
+                ev.run(0, &mut b, None);
+                memo = ev.take_memo();
+                if let Some(e) = ev.err.take() {
+                    return Err(e);
+                }
+            }
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            if let Some(vals) = found {
+                c.graph.record_instance(row, ri, &vals)?;
+                bound.add(0)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Existing records are acyclic by construction. Every path of a replacement
+/// must end at an explicit input or an axiom, without crossing a missing row.
+fn grounded(c: &Closure, body: &[Triple], limits: &Limits, bound: &Bound) -> anyhow::Result<bool> {
+    bound.add(1)?;
+    let mut held = Held::new(&limits.budget);
+    let mut seen = FxHashSet::default();
+    let mut pending = Vec::new();
+    for &t in body {
+        if c.graph.position(&t).is_some() {
+            push_charged(&mut pending, t, &mut held)?;
+        }
+    }
+    while let Some(t) = pending.pop() {
+        check_dispatch(limits)?;
+        if !insert_set_charged(&mut seen, t, &mut held)? {
+            continue;
+        }
+        bound.add(1)?;
+        let Some((schema, vals)) = c.graph.record(&t) else {
+            return Ok(false);
+        };
+        for parent in crate::tier::records::premises(schema, vals) {
+            if c.graph.position(&parent).is_some() {
+                push_charged(&mut pending, parent, &mut held)?;
+            } else if !c.graph.try_contains(&parent)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// How many facts DRed would delete before deriving the survivors again: every fact with
@@ -3157,6 +3393,24 @@ pub(crate) fn reserve_map_charged<K: Eq + std::hash::Hash, V>(
         held.try_grow(table_bytes(to, size_of::<(K, V)>()))?;
         map.reserve(1);
         held.shrink(table_bytes(cap, size_of::<(K, V)>()));
+    }
+    Ok(())
+}
+
+/// A moved list cell can change the first value in graph order even though
+/// the union has no insertion or deletion to replay.
+pub(crate) fn check_list_moves(
+    c: &Closure,
+    moved: &[Triple],
+    limits: &Limits,
+) -> anyhow::Result<()> {
+    if any_checked(moved, limits, |t| {
+        t[1] == c.terms.rdf_first || t[1] == c.terms.rdf_rest
+    })? {
+        return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+            detail: "an RDF list moved across input graphs".into(),
+        })
+        .into());
     }
     Ok(())
 }
@@ -4527,6 +4781,7 @@ fn revive_overdeleted(
                 lists: None,
                 same_as_compression: None,
                 compact_sym_trans: None,
+                record_base: 0,
             },
         ) {
             Ok(o) => o,

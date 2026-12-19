@@ -2133,3 +2133,31 @@ fn ranking_distinguishes_wide_supports_with_shared_prefixes() {
         assert_eq!(ranked, [10, 12, 13]);
     });
 }
+
+#[test]
+fn recorded_key_propagates_a_later_graph_read_error() {
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let terms = Terms::new(store.snapshot());
+    let id = terms
+        .id_for(&oxrdf::NamedNode::new_unchecked("urn:test").into())
+        .unwrap();
+    let resolve = |mut probe: fn(Id) -> anyhow::Result<bool>| {
+        recorded_fact_key(
+            &terms,
+            [id; 3],
+            [Id::DEFAULT_GRAPH, Id(id)].into_iter(),
+            &mut probe,
+            &Budget::unlimited(),
+        )
+    };
+    assert!(resolve(|_| Ok(false)).unwrap().is_none());
+    let err = resolve(|graph| {
+        if graph == Id::DEFAULT_GRAPH {
+            Ok(true)
+        } else {
+            anyhow::bail!("membership read failed")
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "membership read failed");
+}
