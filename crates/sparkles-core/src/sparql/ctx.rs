@@ -5332,6 +5332,27 @@ impl Ctx {
         bytes.unwrap_or(Ok(128))
     }
 
+    /// Upper bound on the memory needed to decode one row of `cols` columns from the
+    /// snapshot's vocabularies, so a shared root-scan block never pins memory that
+    /// prevents decoding a large term that would fit with owned rows.
+    pub(super) fn max_row_decode_headroom(&self, cols: usize) -> u64 {
+        let vocab = &self.snap.generation.vocab;
+        let base_max = vocab.max_key_bound();
+        let (delta_max, delta_triples) = self
+            .snap
+            .generation
+            .dvocab
+            .with(|v| (v.max_key_len(), v.has_triples()));
+        let max_key = base_max.max(delta_max);
+        let factor = if vocab.has_triples() || delta_triples {
+            64u64
+        } else {
+            8u64
+        };
+        let per_col = max_key.saturating_mul(factor).saturating_add(128);
+        (cols as u64).saturating_mul(per_col)
+    }
+
     /// The value of a base vocabulary id from the numeric column, when it holds one.
     /// Kept out of line so that [`Ctx::value`] stays small for the ids it decodes.
     #[inline(never)]

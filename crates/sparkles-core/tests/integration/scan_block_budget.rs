@@ -202,8 +202,8 @@ fn root_scan_answers_at_every_larger_budget() {
     }
 }
 
-/// 40,000 subjects with one value each, the first a literal of 300 KiB.
-fn large_literal() -> Store {
+/// 40,000 subjects with one value each, the first a literal of `literal_kib` KiB.
+fn large_literal(literal_kib: usize) -> Store {
     let store = Store::in_memory(StoreOptions {
         result_cache_bytes: 0,
         ..StoreOptions::default()
@@ -211,7 +211,7 @@ fn large_literal() -> Store {
     let mut data = String::new();
     for i in 0..40_000 {
         let value = if i == 0 {
-            "x".repeat(300 << 10)
+            "x".repeat(literal_kib << 10)
         } else {
             format!("v{i}")
         };
@@ -236,13 +236,31 @@ fn large_literal() -> Store {
 /// 1,280 KiB.
 #[test]
 fn root_scan_decoding_a_large_literal_answers_at_every_larger_budget() {
-    let store = large_literal();
+    let store = large_literal(300);
     for mode in [ExecutionMode::Streaming, ExecutionMode::Auto] {
         let answered = monotone(
             &store,
             "SELECT ?s ?v WHERE { ?s <urn:p> ?v }",
             mode,
             (640..=2_048).step_by(64),
+            false,
+        );
+        assert!(answered > 0, "{mode:?}");
+    }
+}
+
+/// A 1,344 KiB literal crosses the fixed block-plus-batch sharing threshold (~1,157 KiB).
+/// Bounding the shared-block headroom by the store's maximum row decode size keeps
+/// streaming and automatic execution monotone across the sharing transition.
+#[test]
+fn root_scan_decoding_a_very_large_literal_answers_at_every_larger_budget() {
+    let store = large_literal(1_344);
+    for mode in [ExecutionMode::Streaming, ExecutionMode::Auto] {
+        let answered = monotone(
+            &store,
+            "SELECT ?s ?v WHERE { ?s <urn:p> ?v }",
+            mode,
+            (1_536..=4_096).step_by(128),
             false,
         );
         assert!(answered > 0, "{mode:?}");

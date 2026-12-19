@@ -676,6 +676,8 @@ pub struct Vocab {
     num: Option<numeric::NumColumn>,
     /// the FSST tables of the suffixes, when the vocabulary is FSST-coded (see [`fsst`])
     fsst: Option<Box<fsst::Tables>>,
+    /// upper bound on any single stored key's decoded byte length, cached on first query
+    max_block_bytes: std::sync::OnceLock<u64>,
 }
 
 /// One entry of a front-coded block: the length of the prefix it shares with the key
@@ -733,6 +735,7 @@ impl Vocab {
             prefetched: Box::new([]),
             num: None,
             fsst: None,
+            max_block_bytes: std::sync::OnceLock::new(),
         }
     }
 
@@ -874,6 +877,7 @@ impl Vocab {
             prefetched,
             num: None,
             fsst: tables,
+            max_block_bytes: std::sync::OnceLock::new(),
         };
         // a cheap test that the index belongs to these files: its first and last data
         // offsets (`sparkles check` compares every entry)
@@ -1041,6 +1045,32 @@ impl Vocab {
     #[inline]
     pub fn is_triple(&self, id: u64) -> bool {
         id >= self.first_triple && id < self.first_iri
+    }
+    pub(crate) fn has_triples(&self) -> bool {
+        self.first_triple < self.first_iri
+    }
+    /// Conservative O(1)-cached upper bound on the byte length of any single decoded key
+    /// in this vocabulary, derived from the largest block span (scaled by 8 for FSST).
+    pub(crate) fn max_key_bound(&self) -> u64 {
+        *self.max_block_bytes.get_or_init(|| {
+            let nblocks = self.num_blocks();
+            if nblocks == 0 {
+                return 0;
+            }
+            let data_len = self.data.as_slice().len();
+            let mut max_span = 0usize;
+            for b in 0..nblocks {
+                let start = self.block_offset_at::<false>(b);
+                let end = if b + 1 < nblocks {
+                    self.block_offset_at::<false>(b + 1)
+                } else {
+                    data_len
+                };
+                max_span = max_span.max(end.saturating_sub(start));
+            }
+            let scale = if self.fsst.is_some() { 8u64 } else { 1u64 };
+            (max_span as u64).saturating_mul(scale)
+        })
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -3295,6 +3325,10 @@ pub struct AppendVocab {
     cold: Option<cold::Index>,
     /// total key length
     key_bytes: usize,
+    /// maximum key length observed in this dictionary
+    max_key_len: usize,
+    /// whether any triple-term key has been inserted
+    has_triples: bool,
 }
 
 /// The longest key a controlled delta-vocabulary lookup hashes in one probe.
@@ -3381,6 +3415,22 @@ fn compare_prepared_prefix<E>(
 impl AppendVocab {
     pub fn len(&self) -> u64 {
         self.keys.len() as u64
+    }
+
+    pub(crate) fn max_key_len(&self) -> u64 {
+        self.max_key_len as u64
+    }
+
+    pub(crate) fn has_triples(&self) -> bool {
+        self.has_triples
+    }
+
+    #[inline]
+    fn note_key(&mut self, key: &[u8]) {
+        self.max_key_len = self.max_key_len.max(key.len());
+        if crate::id::is_key_triple(key) {
+            self.has_triples = true;
+        }
     }
 
     /// Bytes allocated by cloning a dictionary that has grown only by appending.
@@ -3544,6 +3594,10 @@ impl AppendVocab {
             let id = self.keys.len() as u64;
             self.key_bytes += owned.len();
             index.insert(hash, id);
+            self.max_key_len = self.max_key_len.max(owned.len());
+            if crate::id::is_key_triple(&owned) {
+                self.has_triples = true;
+            }
             self.keys.push(owned);
             return (id, true);
         }
@@ -3553,6 +3607,7 @@ impl AppendVocab {
         let k: Arc<[u8]> = key.into();
         let i = self.keys.len() as u64;
         self.key_bytes += k.len();
+        self.note_key(&k);
         self.keys.push(k.clone());
         self.map.insert(k, i);
         (i, true)
@@ -3570,12 +3625,17 @@ impl AppendVocab {
             if existing.is_none() {
                 index.insert(hash, id);
             }
+            self.max_key_len = self.max_key_len.max(owned.len());
+            if crate::id::is_key_triple(&owned) {
+                self.has_triples = true;
+            }
             self.keys.push(owned);
             return;
         }
         let k: Arc<[u8]> = key.into();
         let i = self.keys.len() as u64;
         self.key_bytes += k.len();
+        self.note_key(&k);
         self.keys.push(k.clone());
         self.map.entry(k).or_insert(i);
     }
@@ -3636,6 +3696,7 @@ impl AppendVocab {
             self.cold.as_mut().unwrap().insert_with(hash, id, control)?;
         }
         self.key_bytes += owned.len();
+        self.note_key(&owned);
         self.keys.push(owned);
         control.check(0)?;
         Ok((id, true))

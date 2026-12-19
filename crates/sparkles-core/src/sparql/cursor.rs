@@ -6818,7 +6818,10 @@ impl Scan {
             let output_bytes =
                 cap as u64 * (vars.len() as u64 * 8 + 16) + ctx.nvars() as u64 * 16 + 4096;
             let room = crate::index::BLOCK_ROWS as u64 * 32 + 512;
-            if ctx.memory_room().saturating_sub(pin) < room.saturating_add(output_bytes) {
+            let decode_headroom = ctx.max_row_decode_headroom(vars.len());
+            if ctx.memory_room().saturating_sub(pin)
+                < room.max(decode_headroom).saturating_add(output_bytes)
+            {
                 base.unshare();
                 return Ok(SharedAttempt::Unsupported);
             }
