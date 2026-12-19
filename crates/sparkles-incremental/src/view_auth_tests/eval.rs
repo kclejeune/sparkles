@@ -291,3 +291,21 @@ fn evidence_changes_invalidate_the_guard_proof_without_an_rdf_commit() {
         assert_eq!(read(&rt, &s, "ages", c).unwrap(), direct_rows(&s, c));
     }
 }
+
+#[test]
+fn attaching_the_first_view_refreshes_the_live_publication() {
+    let s = dated();
+    let [fixed, deciding, _] = guarded_callers(&s);
+    let policy = Policy::with(&[("own", Some(fixed.clone()))]);
+    let rt = runtime(&s, &policy);
+    let _live = rt.live(&s, AGES, Some(fixed), &Default::default()).unwrap();
+    let mut def = ViewDef::table(AGES);
+    def.principal = Some("own".into());
+    let info = rt.put(&s, "ages", def).unwrap();
+    assert_eq!(info.commit, Some(s.snapshot().commit));
+    assert!(rt.readable_by("ages", Some(&deciding)));
+    assert_eq!(
+        read(&rt, &s, "ages", &deciding).unwrap(),
+        direct_rows(&s, &deciding)
+    );
+}

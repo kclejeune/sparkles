@@ -169,6 +169,7 @@ impl Runtime {
                 st.recompute_local_limit();
             } else if was_empty {
                 let mut info = cell.info.lock();
+                info.publication = support::Publication::capture(&st.circuit);
                 info.bytes = st.circuit.bytes();
                 info.published_bytes = st.circuit.published_bytes();
             }
@@ -260,7 +261,9 @@ impl Runtime {
                     (snap.managed_generation(), None)
                 };
                 let commit_ok = if restricted && snap_ev.is_some() {
+                    // Checkpoints do not store the build-time evidence mask.
                     commit == snap.commit
+                        && !st.circuit.access.as_deref().is_some_and(support::patterned)
                 } else {
                     commit <= snap.commit
                 };

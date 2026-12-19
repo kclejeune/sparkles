@@ -266,7 +266,7 @@ impl Runtime {
                 );
                 c.inference = rebuild.inference.clone();
                 c.aggregate_errors = Some(rebuild.aggregate_errors);
-                c.set_runtime_pool(pool, parent);
+                c.set_runtime_pool(pool.clone(), parent);
                 let limit = match (rebuild.max_memory_bytes, r.max_memory_bytes) {
                     (Some(view), Some(request)) => Some(view.min(request)),
                     (view, request) => view.or(request),
@@ -301,6 +301,10 @@ impl Runtime {
                     c.set_version_pool(Some(Arc::new(AtomicU64::new(0))))?;
                     let mut version = c.version.take().expect("table was published");
                     Arc::make_mut(&mut version).evaluated_under = rebuild.evaluated_under;
+                    // The temporary circuit goes away, but its frozen pages
+                    // and every outstanding chunk still share its local cap.
+                    budget.set_local_limit(limit);
+                    budget.set_publication_local(version.retained_bytes());
                     check_fallback()?;
                     RewoundView {
                         version,
@@ -333,6 +337,15 @@ impl Runtime {
             }
         };
         scratch.try_set(snapshot.retained_bytes())?;
+        // Splitting a chunk out of the decoder transfers its parent credit.
+        // Make the read itself that parent so all retained chunks and the
+        // rewind remain charged together, even without a query pool.
+        let budget = if chunk_rows.is_some() {
+            let (parent, _) = budget.handle().preparation_parent(pool.as_ref())?;
+            crate::budget::ViewBudget::new(None, Some(parent))
+        } else {
+            budget
+        };
         Ok(ReadSource::Snapshot(ViewChunks::new(
             snapshot,
             scratch,
@@ -419,7 +432,8 @@ impl Runtime {
                 // Decided on the entry just read, before its state is reported and
                 // before any wait, evaluation or allocation for the read. After a wait, decide again on the
                 // attachment whose rows this iteration may return.
-                let decided = self.decide_cached(r.name, r.caller, &grants, generation, r.deadline);
+                let decided =
+                    self.decide_cached(r.name, r.caller, &grants, generation, r.deadline, check);
                 let proof = grants
                     .publication()
                     .filter(|_| decided.0 == ViewDecision::Allow(ViewAllow::Contained));
@@ -430,13 +444,28 @@ impl Runtime {
                 if !decided.0.allowed() {
                     return Err(super::auth::refused(r.name));
                 }
+                let details_visible = || {
+                    grants.details_visible(r.caller, &|| {
+                        r.deadline.is_none_or(|d| Instant::now() < d) && check().is_ok()
+                    })
+                };
                 if let Some(why) = suspended {
+                    let why = if details_visible() {
+                        &why
+                    } else {
+                        "rebuild required"
+                    };
                     return Err(crate::error(
                         "view-suspended",
                         format!("the view {:?} is suspended ({why}); rebuild it", r.name),
                     ));
                 }
                 if let Some(err) = error {
+                    let err = if details_visible() {
+                        &err
+                    } else {
+                        "attachment failed"
+                    };
                     return Err(crate::error(
                         "view-failed",
                         format!("the view {:?} failed: {err}", r.name),
@@ -894,6 +923,21 @@ mod tests {
         };
         assert!(rt.read(&read).is_err());
         assert!(rt.read_chunks(&read, 0).is_err());
+        let mut held = Vec::new();
+        let mut tight = rt.read_chunks(&read, 7).unwrap();
+        loop {
+            match tight.next().expect("retained chunks must hit the read cap") {
+                Ok(chunk) => held.push(chunk),
+                Err(Error::BudgetExceeded(b)) => {
+                    assert_eq!(b.limit, 4096);
+                    break;
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        assert!(held.len() >= 2);
+        assert!(tight.next().is_none());
+        drop(held);
         let chunks = rt.read_chunks(&read, 7).unwrap();
         let check = |chunks: ViewChunks| {
             let mut seen = std::collections::BTreeSet::new();
@@ -926,6 +970,43 @@ mod tests {
         let mut chunks = rt.read_chunks(&read, 1).unwrap();
         assert!(chunks.next().unwrap().is_err());
         assert!(chunks.next().is_none());
+    }
+
+    #[test]
+    fn fallback_chunk_decode_inherits_the_view_limit() {
+        let s = Store::in_memory(StoreOptions::default());
+        let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+        rt.set_host(Arc::new(OpenHost));
+        let mut def = ViewDef::table("SELECT ?o WHERE { ?s <urn:p> ?o }");
+        def.memory_bytes = 64 << 10;
+        rt.put(&s, "v", def).unwrap();
+        sparkles_core::sparql::update::update(
+            &s,
+            &format!(
+                r#"INSERT DATA {{ <urn:s> <urn:p> "{}" }}"#,
+                "x".repeat(128 << 10)
+            ),
+            &Default::default(),
+        )
+        .unwrap();
+        rt.round(&s);
+        let snap = s.snapshot();
+        let read = ViewRead {
+            name: "v",
+            at: snap.commit,
+            snap: Some(&snap),
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: Some(sparkles_core::sparql::AggregateErrors::Sparkles),
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        };
+        let mut chunks = rt.read_chunks(&read, 1).unwrap();
+        assert!(
+            matches!(chunks.next(), Some(Err(Error::BudgetExceeded(b))) if b.limit == 64 << 10)
+        );
     }
 
     #[test]

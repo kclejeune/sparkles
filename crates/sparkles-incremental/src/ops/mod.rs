@@ -375,6 +375,7 @@ impl Node {
 
     pub(crate) fn depends_on_default_existence(&self) -> bool {
         matches!(&self.op, Op::Path(o) if o.depends_on_default_existence())
+            || matches!(&self.op, Op::Recompute(o) if o.depends_on_default_existence())
             || self
                 .children()
                 .iter()

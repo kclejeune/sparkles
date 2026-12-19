@@ -6,18 +6,68 @@ use rustc_hash::FxHashSet;
 use sparkles_core::access::{
     Caller, Gap, GraphAccess, GraphRule, Graphs, Protection, triples::pattern_query,
 };
+use std::rc::Rc;
 use std::sync::Arc;
+
+// Bound the whole comparison, including protection lifts. Count a state
+// when enqueued so duplicate paths cannot fill the pending stack.
+const MAX_STATES: usize = 4096;
+const MAX_BYTES: usize = 8 << 20;
+const MAX_STEPS: usize = 4 << 20;
+const MAX_POSITIONS: usize = 8192;
+
+pub(super) struct Search<'a> {
+    check: &'a dyn Fn() -> bool,
+    states: usize,
+    bytes: usize,
+    steps: usize,
+    pub(super) interrupted: bool,
+}
+
+impl<'a> Search<'a> {
+    pub(super) fn new(check: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            check,
+            states: 0,
+            bytes: 0,
+            steps: 0,
+            interrupted: false,
+        }
+    }
+
+    fn poll(&mut self, steps: usize) -> Result<(), Gap> {
+        self.steps = self.steps.saturating_add(steps);
+        self.interrupted |= !(self.check)();
+        if self.interrupted || self.steps > MAX_STEPS {
+            return Err(Gap::Graphs);
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, state: &[Position<'_>], word_bytes: usize) -> Result<(), Gap> {
+        // Include the shared slice header, hash table and stack capacity.
+        self.bytes = self
+            .bytes
+            .saturating_add(std::mem::size_of_val(state) + word_bytes + 256);
+        self.states += 1;
+        if self.states > MAX_STATES || self.bytes > MAX_BYTES {
+            return Err(Gap::Graphs);
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn contains(
     caller: &Arc<GraphAccess>,
     view: &Arc<GraphAccess>,
     binds: bool,
+    search: &mut Search<'_>,
 ) -> Result<(), Gap> {
     if caller.read_contains_binding(view, binds).is_ok() {
         return Ok(());
     }
     let view = view.settled();
-    if !graphs(&caller.read, &view.read) {
+    if !graphs(&caller.read, &view.read, search)? {
         return Err(Gap::Graphs);
     }
     let Some(c) = caller.triples.as_ref() else {
@@ -30,7 +80,7 @@ pub(super) fn contains(
             .iter()
             .find(|r| r.protection == rule.protection)
             .ok_or(Gap::Protections)?;
-        if other.read.is_all() || !graphs(&rule.read, &other.read) {
+        if other.read.is_all() || !graphs(&rule.read, &other.read, search)? {
             return Err(Gap::Protections);
         }
         if rule.protection.pattern.is_some() {
@@ -122,17 +172,17 @@ pub(super) fn stable(p: &Protection, caller: &Caller) -> bool {
     }
 }
 
-fn graphs(caller: &Graphs, view: &Graphs) -> bool {
-    match (caller, view) {
+fn graphs(caller: &Graphs, view: &Graphs, search: &mut Search<'_>) -> Result<bool, Gap> {
+    Ok(match (caller, view) {
         (Graphs::All, _) => true,
         (_, Graphs::All) => false,
         (Graphs::Only(c), Graphs::Only(v)) => {
             (!v.default_graph || c.default_graph)
                 && (!v.blank_nodes || c.blank_nodes)
                 && v.iris.iter().all(|i| !v.matches_iri(i) || c.matches_iri(i))
-                && (v.patterns.is_empty() || iri_subset(v, c))
+                && (v.patterns.is_empty() || iri_subset(v, c, search)?)
         }
-    }
+    })
 }
 
 /// Each position is a suffix of a literal name or glob. A star loops on
@@ -158,21 +208,46 @@ impl<'a> Position<'a> {
     }
 }
 
-fn iri_subset(view: &GraphRule, caller: &GraphRule) -> bool {
+fn iri_subset<'a>(
+    view: &'a GraphRule,
+    caller: &'a GraphRule,
+    search: &mut Search<'_>,
+) -> Result<bool, Gap> {
     let mut start = Vec::new();
+    // Bound even the transient alphabet and successor buffers. A pattern
+    // has at most one active position per suffix after deduplication.
+    let mut positions = 0usize;
+    let mut pattern = 0;
+    let mut add = |suffix: &'a str, glob: bool| -> Result<(), Gap> {
+        search.poll(1)?;
+        positions = positions.saturating_add(suffix.len() + 1);
+        if positions > MAX_POSITIONS {
+            return Err(Gap::Graphs);
+        }
+        Position {
+            pattern,
+            suffix,
+            glob,
+        }
+        .add(&mut start);
+        pattern += 1;
+        Ok(())
+    };
+    // The first two ranges are the positive globs. Exact view names
+    // were checked separately, so only view globs can witness a gap.
+    for suffix in &view.patterns {
+        add(suffix, true)?;
+    }
+    for suffix in &caller.patterns {
+        add(suffix, true)?;
+    }
     for rule in [view, caller] {
         for suffix in rule
-            .patterns
+            .excluded
             .iter()
-            .chain(&rule.excluded)
             .chain(rule.guards.iter().map(|g| &g.pattern))
         {
-            Position {
-                pattern: start.len(),
-                suffix,
-                glob: true,
-            }
-            .add(&mut start);
+            add(suffix, true)?;
         }
         for suffix in rule
             .iris
@@ -180,24 +255,30 @@ fn iri_subset(view: &GraphRule, caller: &GraphRule) -> bool {
             .chain(&rule.protected)
             .chain(rule.guards.iter().flat_map(|g| &g.exempt))
         {
-            Position {
-                pattern: start.len(),
-                suffix,
-                glob: false,
-            }
-            .add(&mut start);
+            add(suffix, false)?;
         }
     }
+    let view_end = view.patterns.len();
+    let grant_end = view_end + caller.patterns.len();
     start.sort_unstable();
-    start.dedup();
+    search.admit(&start, 0)?;
+    let start: Rc<[Position<'_>]> = start.into();
     let mut seen = FxHashSet::default();
+    seen.insert(start.clone());
     let mut pending = vec![(start, String::new())];
     while let Some((state, word)) = pending.pop() {
-        if !seen.insert(state.clone()) {
-            continue;
-        }
+        search.poll(state.len())?;
         if view.matches_iri(&word) && !caller.matches_iri(&word) {
-            return false;
+            return Ok(false);
+        }
+        // A trailing star admits every continuation if no caller
+        // restriction can still match this prefix.
+        if state.last().is_some_and(|p| p.pattern < grant_end)
+            && state
+                .iter()
+                .any(|p| p.pattern >= view_end && p.suffix == "*")
+        {
+            continue;
         }
         // All characters other than the next literals have identical
         // transitions. Keep a representative to use GraphRule's own matcher.
@@ -211,21 +292,52 @@ fn iri_subset(view: &GraphRule, caller: &GraphRule) -> bool {
         {
             alphabet.insert(other);
         }
+        let mut next = Vec::new();
         for ch in alphabet {
-            let mut next = Vec::new();
-            for &pos in &state {
+            search.poll(state.len())?;
+            next.clear();
+            for &pos in state.iter() {
                 if pos.glob && pos.suffix.starts_with('*') {
                     pos.add(&mut next);
                 } else if let Some(suffix) = pos.suffix.strip_prefix(ch) {
                     Position { suffix, ..pos }.add(&mut next);
                 }
             }
+            if next.first().is_none_or(|p| p.pattern >= view_end) {
+                continue;
+            }
             next.sort_unstable();
             next.dedup();
-            if !next.is_empty() && !seen.contains(&next) {
-                pending.push((next, format!("{word}{ch}")));
+            if !seen.contains(next.as_slice()) {
+                search.admit(&next, word.len() + ch.len_utf8())?;
+                let shared: Rc<[_]> = next.as_slice().into();
+                seen.insert(shared.clone());
+                let mut prefix = String::with_capacity(word.len() + ch.len_utf8());
+                prefix.push_str(&word);
+                prefix.push(ch);
+                pending.push((shared, prefix));
             }
         }
     }
-    true
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_infix_patterns_exhaust_a_bounded_search() {
+        // Each letter seen before the final Z adds an independently active
+        // suffix. Inclusion holds, but proving it would explore 2^20 subsets.
+        let rule =
+            |middle: &str| GraphRule::new(('a'..='t').map(|c| format!("urn:*{c}*{middle}Z")), &[]);
+        let mut search = Search::new(&|| true);
+        assert_eq!(
+            iri_subset(&rule("W*"), &rule(""), &mut search),
+            Err(Gap::Graphs)
+        );
+        assert!(search.states <= MAX_STATES + 1);
+        assert!(search.bytes > MAX_BYTES || search.states > MAX_STATES || search.steps > MAX_STEPS);
+    }
 }

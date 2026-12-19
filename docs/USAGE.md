@@ -1863,8 +1863,9 @@ sparkles query --live --server http://localhost:3030 --dataset books \
 curl -N 'localhost:3030/books/live?query=SELECT%20%3Fb%20WHERE%20%7B%20%3Fb%20a%20%3Chttp%3A%2F%2Fex.org%2FBook%3E%20%7D'
 ```
 
-`serve --max-live-queries` and `--max-live-queries-per-principal` limit the live queries
-of a dataset, 1,000 and 20 by default. `--view-pass-timeout` suspends a view whose pass
+The server counts live queries across all its datasets. `serve --max-live-queries`
+limits the total to 1,000 by default, and `--max-live-queries-per-principal` limits
+each principal to 20 by default. `--view-pass-timeout` suspends a view whose pass
 runs longer, 30 seconds by default, and `--views-memory` bounds the state of a dataset's
 views together. [API.md](API.md#incremental-views) describes the definitions, the
 states, `SERVICE view:read` and the events of a live query.

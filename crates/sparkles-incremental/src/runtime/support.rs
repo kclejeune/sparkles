@@ -9,10 +9,18 @@ use sparkles_core::view_contract::bridge::{
     prepare_view_read, snapshot_evidence_projection_config,
 };
 
+/// The circuit owns the mask and its preparation credit. Readers can
+/// briefly pin it without making the catalog retain superseded masks.
+pub(crate) struct BuildMask {
+    pub(crate) view: sparkles_core::access::PreparedView,
+    pub(crate) bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Publication {
     pub(super) version: Weak<ViewVersion>,
     stamp: crate::live::EvidenceStamp,
+    principal: Option<Weak<BuildMask>>,
 }
 
 pub(crate) fn patterned(a: &GraphAccess) -> bool {
@@ -31,6 +39,7 @@ impl Publication {
         Some(Self {
             version: Arc::downgrade(c.version.as_ref()?),
             stamp: c.evidence_stamp(),
+            principal: c.evidence_mask.as_ref().map(Arc::downgrade),
         })
     }
 
@@ -39,7 +48,7 @@ impl Publication {
         rt: &Runtime,
         caller: &Arc<GraphAccess>,
         view: &Arc<GraphAccess>,
-        deadline: Option<Instant>,
+        control: Control,
     ) -> Result<bool> {
         let Some(version) = self.version.upgrade() else {
             return Ok(false);
@@ -62,29 +71,22 @@ impl Publication {
         if !config.has_readable_policy_output_uncontrolled(&view) {
             return Ok(true);
         }
-        // Re-evaluation is a proof only for a repeatable principal mask.
-        if view.triples.as_ref().is_some_and(|t| {
-            t.rules
-                .iter()
-                .any(|r| !r.read.is_all() && !super::contain::stable(&r.protection, &t.caller))
-        }) {
+        // A hold can be released and the supporting commit collected without
+        // changing either stamp. A fresh principal mask could then hide a quad
+        // the published rows still disclose.
+        let Some(principal) = self.principal.as_ref().and_then(Weak::upgrade) else {
             return Ok(false);
-        }
-        let mut control = rt.control();
-        if let Some(d) = deadline {
-            control.deadline = Some(control.deadline.map_or(d, |limit| limit.min(d)));
-        }
+        };
         let limit = views::DEFAULT_MEMORY_BYTES;
         let budget = crate::budget::ViewBudget::new(Some(limit), rt.circuit_parent());
         let (parent, grant) = budget.handle().preparation_parent(rt.pool.as_ref())?;
         let prep = Preparation::with_parent(control, limit, parent, grant)?;
-        let principal = prepare_view_read(&view, &snap, &prep)?;
         let reader = prepare_view_read(caller, &snap, &prep)?;
-        let source = principal.snapshot_arc();
+        let source = principal.view.snapshot_arc();
         let target = reader.snapshot_arc();
         for policy in config.settings.policies.values() {
             prep.check()?;
-            if !principal.allows_read_iri(&policy.output) {
+            if !principal.view.allows_read_iri(&policy.output) {
                 continue;
             }
             let Some(id) = prep.lookup_iri(&source, &policy.output)? else {

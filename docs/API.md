@@ -4652,20 +4652,28 @@ instead. A suspended view answers `503 view-suspended`, and an unknown one
 A caller may read a view when its grants cover every quad of the dataset, when its
 grants contain those of the view's principal, or when a grant names the view. Its grants
 contain the principal's when it reads every graph the principal reads and lifts every
-protection wherever the principal lifts it. The comparison uses the grant sets alone,
-and a containment it cannot prove, such as one between IRI patterns with text between
-two `*`, counts as none. A protection pattern in force for the caller must give the same
-answer every time it runs on one snapshot, so a pattern that calls `NOW()`, `RAND()` or
-an extension function refuses containment. Request principals of the server decide their
-GraphRAG guard at the snapshot they read, under which some evidence is read differently,
-so a caller under a pattern protection reads a view only with full access or a grant
-that names it. Otherwise the read fails with `403 view-access`, which names no graph.
-The decision comes before anything else the read reports, so a refused caller learns
-nothing of a view's state. A view that is suspended, failed to attach or waits to be
-attached again after a policy reload is decided as one that reads every quad, which
-refuses a contained caller until the view is attached. An administrator who publishes a view to callers
-who cannot read its inputs names it in a grant's `endpoints` as `view:{name}`, which
-declassifies the view for that grantee:
+protection wherever the principal lifts it. The comparison accounts for IRI patterns
+with text between two `*` wildcards, exclusions and guard exemptions. If the comparison
+exceeds its time, work or memory limit, it cannot establish containment.
+
+A protection pattern in force for the caller must give the same answer every time it
+runs on one snapshot. A pattern that calls `NOW()`, `RAND()` or an extension function
+therefore prevents containment. When a caller's GraphRAG guard depends on the snapshot,
+a read can still qualify if the caller sees every evidence projection the principal
+could read when the view was built. That proof applies only to that published version.
+A watch, a historical rewind or a change in how aggregate errors are read needs a proof
+from the grants alone.
+
+An unattached view uses the principal's current grants, including while suspended or
+waiting for attachment after a policy reload. If the principal cannot be resolved,
+only full access or a grant naming the view permits the read. Historical failure and
+suspension details require access to the inputs that produced them. A read checks
+access before reporting the view's state and checks again after waiting for attachment.
+A refusal returns `403 view-access` and names no graph.
+
+An administrator can declassify a view for callers who cannot read its inputs by
+naming it in a grant's `endpoints` as `view:{name}`. This grant opens the `team-sizes`
+view to one reader.
 
 ```toml
 [[users.grants]]
@@ -4772,10 +4780,11 @@ into one event whose id is the last commit. Commits that do not change the resul
 nothing but a comment line every 15 seconds.
 
 Live queries and views that ask the same question with the same access share one
-circuit. A dataset runs at most `--max-live-queries` live queries, 1,000 by default, and
-`--max-live-queries-per-principal`, 20 by default, for each principal. More are refused
-with `429 too-many-live-queries`. The first evaluation counts against the rate limit as
-a query. A stream ends when the server drains. It ends with an `access-changed` error
+circuit. The server counts live queries across all its datasets. It admits at most
+`--max-live-queries` in total, 1,000 by default, and `--max-live-queries-per-principal`
+for each principal, 20 by default. Excess requests receive `429 too-many-live-queries`.
+The first evaluation counts against the rate limit as a query. A stream ends when the
+server drains. It ends with an `access-changed` error
 when the access policy changes, or when the session or token the stream was opened with
 is revoked or expires, and the client then reconnects under the new grants. A session
 expires at its lifetime or at its idle timeout, counted from the request that opened

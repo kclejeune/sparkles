@@ -18,7 +18,7 @@
 //! scratch is charged to the pass's budget before it grows.
 
 use super::super::budget::ScratchLease;
-use super::super::footprint::{Footprint, Resolved};
+use super::super::footprint::{FGraph, Footprint, Resolved};
 use super::super::pass::{GraphSel, Pass, Which};
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{AChanges, Ann};
@@ -90,6 +90,14 @@ impl Recompute {
         Ok(rows)
     }
 
+    // footprint_of records a whole-graph entry for every nullable path,
+    // even when a surrounding slice or subquery is evaluated as a unit.
+    pub(super) fn depends_on_default_existence(&self) -> bool {
+        self.footprint.entries.iter().any(|e| {
+            matches!(e.g, FGraph::Default) && e.s.is_none() && e.p.is_none() && e.o.is_none()
+        })
+    }
+
     pub fn delta(&mut self, p: &mut Pass, schema: &[u32]) -> Result<Changes> {
         if p.full
             && self.dataset.is_none()
@@ -100,7 +108,10 @@ impl Recompute {
             drop(lease);
             return out;
         }
-        if !p.full {
+        let check_union = p.new.union_default_graph
+            && p.access.as_ref().is_some_and(|a| !a.reads_all())
+            && self.depends_on_default_existence();
+        if !p.full && !check_union {
             if p.added.is_empty() && p.removed.is_empty() {
                 return Ok(Vec::new());
             }

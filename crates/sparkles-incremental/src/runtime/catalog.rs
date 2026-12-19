@@ -241,7 +241,7 @@ impl Runtime {
                 None => return false,
             }
         };
-        self.decide_cached(name, caller, &view, generation, None)
+        self.decide_cached(name, caller, &view, generation, None, &|| Ok(()))
             .0
             .allowed()
     }
@@ -270,7 +270,7 @@ impl Runtime {
         let _operation = Operation::enter();
         let head = store.snapshot().commit;
         self.sync_mode_nonblocking();
-        let (info, (view, generation)) = {
+        let (mut info, (view, generation)) = {
             let reg = self.reg.lock();
             let e = reg.view(name)?;
             {
@@ -287,9 +287,10 @@ impl Runtime {
             hook();
         }
         let readable = self
-            .decide_cached(name, caller, &view, generation, None)
+            .decide_cached(name, caller, &view, generation, None, &|| Ok(()))
             .0
             .allowed();
+        view.redact(&mut info, caller);
         Ok((info, readable))
     }
 
@@ -320,9 +321,10 @@ impl Runtime {
         }
         captured
             .into_iter()
-            .map(|(info, (view, generation))| {
+            .map(|(mut info, (view, generation))| {
+                view.redact(&mut info, caller);
                 let readable = self
-                    .decide_cached(&info.name, caller, &view, generation, None)
+                    .decide_cached(&info.name, caller, &view, generation, None, &|| Ok(()))
                     .0
                     .allowed();
                 (info, readable)

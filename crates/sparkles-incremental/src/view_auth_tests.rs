@@ -1150,9 +1150,12 @@ fn detached_read_resolves_the_policy_again_before_returning_attached_rows() {
             .unwrap()
             .allowed()
     );
-    assert_eq!(
-        code(&read(&rt, &s, "teams", &caller).unwrap_err()),
-        "view-failed"
+    let failure = read(&rt, &s, "teams", &caller).unwrap_err();
+    assert_eq!(code(&failure), "view-failed");
+    assert!(!failure.to_string().contains("no principal"));
+    assert!(
+        matches!(rt.get_readable(&s, "teams", Some(&caller)).unwrap().0.state,
+        crate::ViewState::Failed { error } if !error.contains("no principal"))
     );
     rt.rebuild("teams").unwrap();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1237,4 +1240,51 @@ fn pattern_containment_matches_enumerated_iris() {
             );
         }
     }
+}
+
+#[test]
+fn narrowing_a_detached_principal_hides_the_old_state_size() {
+    let s = store();
+    let wide = reads(&["default", SECRET]);
+    let narrow = granted(&["default"], &[], "reader");
+    let policy = Policy::with(&[("reports", Some(wide.clone()))]);
+    let rt = runtime(&s, &policy);
+    // Both definitions share one circuit. Only the small one is detached.
+    let mut def = ViewDef::table(q(TEAM_SIZES));
+    def.principal = Some("reports".into());
+    rt.put(&s, "large", def.clone()).unwrap();
+    def.memory_bytes = 64;
+    rt.put(&s, "small", def).unwrap();
+    rt.round(&s);
+    let detail = read(&rt, &s, "small", &wide).unwrap_err().to_string();
+    assert!(
+        detail.contains("state of") && detail.contains("bytes"),
+        "{detail}"
+    );
+    policy
+        .principals
+        .lock()
+        .insert("reports".into(), Some(narrow.clone()));
+    policy.epoch.fetch_add(1, Ordering::SeqCst);
+    rt.round(&s);
+    assert!(rt.readable_by("small", Some(&narrow)));
+    let err = read(&rt, &s, "small", &narrow).unwrap_err();
+    assert_eq!(code(&err), "view-suspended");
+    assert!(!err.to_string().contains("bytes"));
+    for (info, allowed) in [
+        rt.get_readable(&s, "small", Some(&narrow)).unwrap(),
+        rt.list_readable(&s, Some(&narrow))
+            .into_iter()
+            .find(|(v, _)| v.name == "small")
+            .unwrap(),
+    ] {
+        assert!(allowed);
+        assert!(
+            matches!(info.state, crate::ViewState::Suspended { reason } if !reason.contains("bytes"))
+        );
+    }
+    assert_eq!(
+        read(&rt, &s, "small", &wide).unwrap_err().to_string(),
+        detail
+    );
 }
