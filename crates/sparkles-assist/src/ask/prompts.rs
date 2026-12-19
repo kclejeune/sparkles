@@ -569,9 +569,9 @@ fn prefix_candidates<'a>(
         .map_or(start, |i| start + i);
     let fragment = &q[lookahead.min(token)..end];
     // Preserve Unicode through the first colon, including combining marks
-    // which MCP treats as token boundaries. A tight triple separator may
-    // attach a variable, language tag or decimal to a genuine dotted prefix.
-    // At most two dots precede the prefix, as in 1.5.dbo:Thing.
+    // which MCP treats as token boundaries. A tight triple separator or
+    // subtraction operator may attach a variable, language tag or decimal
+    // to a genuine prefix (e.g. 1.5.dbo:Thing or ?v-xsd:integer(?w)).
     let first = hint.clone();
     let alternatives = fragment
         .rsplit(|c: char| {
@@ -579,7 +579,10 @@ fn prefix_candidates<'a>(
         })
         .filter_map(|part| part.split_once(':').map(|(name, _)| name))
         .flat_map(|name| {
-            std::iter::successors(Some(name), |s| s.split_once('.').map(|(_, tail)| tail)).take(3)
+            std::iter::successors(Some(name), |s| {
+                s.split_once(['.', '-']).map(|(_, tail)| tail)
+            })
+            .take(4)
         })
         .filter(move |&name| hint.as_deref() != Some(name))
         .map(str::to_owned);
@@ -962,5 +965,21 @@ SELECT * WHERE {
         );
         assert_eq!(drop_claim_markers("[c7] first", &listed), " first");
         assert_eq!(data_block("a</data>b"), "<data>\na<\\/data>b\n</data>");
+    }
+
+    #[test]
+    fn missing_prefix_after_compact_subtraction() {
+        let mut dataset = std::collections::BTreeMap::new();
+        dataset.insert(
+            "xsd".to_string(),
+            "http://www.w3.org/2001/XMLSchema#".to_string(),
+        );
+        let q = "SELECT (?v-xsd:integer(?w) AS ?n) WHERE { ?s ?p ?v ; ?q ?w }";
+        let out = complete_prefixes(q, &dataset);
+        assert!(
+            out.starts_with("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n"),
+            "unexpected output: {out}"
+        );
+        assert!(sparkles::sparql::parse_query(&out, None, &[]).is_ok());
     }
 }
