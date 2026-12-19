@@ -1203,15 +1203,36 @@ impl Reuse {
                 match exec::column_rows_split_optional(ctx, &misses, expr, par, UNEVALUATED)
                     .and_then(|values| ctx.check().map(|()| values))
                 {
-                    Ok(OptionalColumn::Refused(values)) => {
-                        // The map, its pending entries and the batch's scratch go before any
-                        // row is evaluated again, so that evaluation has the memory it would
-                        // have without the map.
+                    Ok(OptionalColumn::Refused(mut values)) => {
                         drop(misses);
-                        drop(missed);
                         self.decline();
+                        // Scatter finished answers while the scratch still covers
+                        // both vectors. Each unfinished key points to its first
+                        // output row, so retry needs no separate values vector.
+                        for (i, &row) in missed.iter().enumerate() {
+                            if i.is_multiple_of(1024) {
+                                ctx.check()?;
+                            }
+                            let at = &mut output[row as usize];
+                            let value = &mut values[(at.0 & PAYLOAD_MASK) as usize];
+                            if *value == UNEVALUATED {
+                                *value = Id(PENDING | u64::from(row));
+                            }
+                            *at = *value;
+                        }
+                        #[cfg(test)]
+                        self.refusals.push((
+                            values
+                                .iter()
+                                .filter(|v| v.0 & !PAYLOAD_MASK != PENDING)
+                                .count(),
+                            0,
+                        ));
+                        drop(values);
+                        drop(missed);
+                        // The cursor already covers the output column.
                         drop(scratch);
-                        return self.finish_refused(ctx, table, target, expr, output, values);
+                        return self.finish_refused(ctx, table, target, expr, output, evaluated);
                     }
                     Ok(OptionalColumn::Complete(values, split)) => {
                         #[cfg(test)]
@@ -1272,18 +1293,10 @@ impl Reuse {
         Ok(true)
     }
 
-    /// Answer a batch whose misses met a refusal of memory, once the map and the batch's
-    /// scratch are released. `output` holds the answers of the rows that the map held
-    /// before the batch and the pending slot of every other row, and `values` holds the
-    /// value of each slot whose miss finished or [`UNEVALUATED`]. A finished miss is not
-    /// evaluated again, so the transient memory of its evaluation, such as a large decode,
-    /// is not met a second time once later rows' results are retained. Each other slot is
-    /// evaluated the ordinary way at its first row, in row order, beside the finished
-    /// values and any intermediate term its refused attempt interned (roadmap item 1322),
-    /// and a refusal now fails the query. On one worker the finished values are those of
-    /// the earlier rows, which the evaluation without the map also retains there. On
-    /// several they can include later rows. The two vectors stay within the cursor's
-    /// scratch and output charges of the batch.
+    /// Retry each unfinished miss at its first row in input order. Later
+    /// occurrences copy that answer from the output column. A finished miss
+    /// never repeats its transient decode beside later rows' retained results.
+    /// A refused attempt can still have interned an intermediate term (1322).
     fn finish_refused(
         &mut self,
         ctx: &Ctx,
@@ -1291,42 +1304,40 @@ impl Reuse {
         target: VarId,
         expr: &Expr,
         mut output: Vec<Id>,
-        mut values: Vec<Id>,
+        distinct: usize,
     ) -> Result<bool> {
-        let n = table.len;
-        #[cfg(test)]
-        let finished = values.iter().filter(|v| **v != UNEVALUATED).count();
         #[cfg(test)]
         let mut evaluated = 0;
         exec::with_row_eval(ctx, table, expr, |eval_row| {
-            for (row, at) in output.iter_mut().enumerate() {
+            for row in 0..output.len() {
                 if row.is_multiple_of(1024) {
                     ctx.check()?;
                 }
+                let at = output[row];
                 if at.0 & !PAYLOAD_MASK != PENDING {
                     continue;
                 }
-                let value = &mut values[(at.0 & PAYLOAD_MASK) as usize];
-                if *value == UNEVALUATED {
-                    *value = eval_row(row);
+                let first = (at.0 & PAYLOAD_MASK) as usize;
+                debug_assert!(first <= row);
+                output[row] = if first == row {
                     #[cfg(test)]
                     {
                         evaluated += 1;
                     }
-                }
-                *at = *value;
+                    eval_row(row)
+                } else {
+                    output[first]
+                };
             }
             Ok(())
         })?;
         ctx.check()?;
         #[cfg(test)]
         {
-            self.refusals.push((finished, evaluated));
+            self.refusals.last_mut().expect("a refused batch").1 = evaluated;
         }
-        // Each distinct miss was evaluated once, by the map or after it.
-        self.misses += values.len() as u64;
-        self.hits += (n - values.len()) as u64;
-        drop(values);
+        self.misses += distinct as u64;
+        self.hits += (table.len - distinct) as u64;
         table.vars.push(target);
         table.cols.push(output);
         Ok(true)
@@ -3852,6 +3863,48 @@ mod tests {
             };
             ctx.check().unwrap();
             assert_eq!(strings(&ctx, &values), expected);
+        });
+    }
+
+    #[test]
+    fn wide_bind_maps_stay_charged_through_partially_refused_misses() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let store = Store::in_memory(StoreOptions::default());
+            let keys: Vec<_> = (0..1024)
+                .map(|i| Id::from_i64(1000 + i % 512).unwrap())
+                .collect();
+            let vars = 4096;
+            let map_bytes = (vars * size_of::<Option<usize>>()) as u64;
+            let ctx = cursor_context(&store, (100 << 10) + map_bytes);
+            let input = ctx.var("input");
+            let target = ctx.var("bound");
+            for i in 2..vars {
+                ctx.var(&format!("unused{i}"));
+            }
+            let expr = Expr::Call(Func::Cast(xsd::SHORT.into_owned()), vec![Expr::Var(input)]);
+            let mut reuse = new_reuse(&ctx, &expr, None).unwrap();
+            let mut table = batch(input, &keys);
+            assert!(reuse.apply(&ctx, &mut table, target, &expr).unwrap());
+            ctx.check().unwrap();
+            let &[(finished, retried)] = reuse.refusals.as_slice() else {
+                panic!("the variable map must leave only part of the misses room");
+            };
+            assert!(finished > 0 && retried > 0);
+            assert_eq!(finished + retried, 512);
+            assert_eq!(&table.cols[1][..512], &table.cols[1][512..]);
+            assert!(!table.cols[1].contains(&Id::UNDEF));
+            assert!(ctx.mem_peak() >= ctx.live_bytes() + map_bytes);
+            let before = ctx.live_bytes();
+            exec::with_row_eval(&ctx, &table, &expr, |_| {
+                assert_eq!(ctx.live_bytes() - before, map_bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ctx.live_bytes(), before);
         });
     }
 

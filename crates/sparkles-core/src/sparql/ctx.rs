@@ -4477,10 +4477,9 @@ impl Ctx {
         id
     }
 
-    /// A term for plan text, which no answer depends on. It is decoded without the
-    /// decode envelope in both accounting modes, as eager decoding always was, so that
-    /// describing a plan, such as a constant the planner substituted for a variable,
-    /// never fails the query it describes.
+    /// Decode a term for plan text without growing the query's decode envelope.
+    /// The checked FILTER description path reserves its own temporary storage
+    /// before rendering constants and can refuse a large description.
     pub(super) fn plan_term(&self, id: Id) -> Option<Term> {
         match id.tag() {
             Tag::Local => self.local.read().get(id.payload()).map(id::key_to_term),
@@ -5284,12 +5283,29 @@ impl Ctx {
     }
 
     fn batch_key_decode_bytes(&self, key: &[u8]) -> Result<u64> {
+        self.key_decode_bound(key, false)
+    }
+
+    pub(super) fn value_key_decode_bytes(&self, key: &[u8]) -> Result<u64> {
+        self.key_decode_bound(key, true)
+    }
+
+    fn key_decode_bound(&self, key: &[u8], clone_triple: bool) -> Result<u64> {
         let envelope = (key.len() as u64).saturating_mul(8).saturating_add(128);
         if id::is_key_triple(key) {
             // Compact triple keys can hide a component vector and boxed triple
             // at each level, even when there is very little lexical text, while
             // wide triple terms still need the legacy eightfold envelope floor.
-            Ok(output_key_bytes(self, key)?.max(envelope))
+            let mut structural = output_key_bytes(self, key)?;
+            if clone_triple {
+                // Value::from_term clones the triple into an Arc while the
+                // decoded Term and all its nested boxes are still live.
+                structural = structural
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(2 * size_of::<usize>() as u64))
+                    .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            }
+            Ok(structural.max(envelope))
         } else {
             Ok(envelope)
         }
@@ -6256,7 +6272,7 @@ fn copied_output_key(key: &[u8]) -> Term {
     }
 }
 
-fn decode_value_key(key: &[u8]) -> Value {
+pub(super) fn decode_value_key(key: &[u8]) -> Value {
     if key.first() == Some(&b'(') {
         super::depth::with_stack(crate::nesting::MAX_TRIPLE_TERMS, || Value::from_key(key))
     } else {

@@ -280,16 +280,6 @@ fn run(s: &Store, q: &str, granted: bool, batch: usize) -> Audit {
     run_under_with_opt(s, q, granted, batch, 256 << 20, None, None)
 }
 
-fn run_with_opt(
-    s: &Store,
-    q: &str,
-    granted: bool,
-    batch: usize,
-    optimizations: Option<Optimizations>,
-) -> Audit {
-    run_under_with_opt(s, q, granted, batch, 256 << 20, None, optimizations)
-}
-
 /// [`run`] under a budget of `budget` bytes, spilling to `spill` when it is given.
 fn run_under(
     s: &Store,
@@ -363,13 +353,21 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
             half_join_lower: false,
             ..Optimizations::ALL
         });
+        // Audit the leaf's owned rows. A shared batch pins cache columns
+        // allocated before this window. The root scan unit test checks their
+        // charge directly against the decoded columns under a finite cap.
+        let budget = if operator == "IndexScan" {
+            512 << 10
+        } else {
+            256 << 20
+        };
         for (granted, mode) in [(false, "local"), (true, "granted")] {
             for batch in [256, 4096] {
                 // Two runs warm what the store keeps between queries.
-                let mut a = run_with_opt(&s, q, granted, batch, opt);
-                for _ in 0..2 {
-                    a = run_with_opt(&s, q, granted, batch, opt);
-                }
+                let audit = || run_under_with_opt(&s, q, granted, batch, budget, None, opt);
+                audit();
+                audit();
+                let a = audit();
                 print(name, &format!("{mode}/{batch}"), &a);
                 assert!(a.rows > 0, "{name}: no rows");
                 if let Err(e) = target(&a.plan, operator, native) {
@@ -385,9 +383,8 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// The eager executor shares the distinct decoder with the cursor. Check
-/// that the sorted payload fits beside the row positions, and that the
-/// arithmetic predicate keeps only its dense input dictionary and mask.
+/// Check the eager row count and that the ledger peak stays within the
+/// budget. D10 item 453 tracks heap parity for the eager arithmetic FILTER.
 #[test]
 fn eager_order_and_filter_fit_their_decoded_keys() {
     let _serial = heap::serial();

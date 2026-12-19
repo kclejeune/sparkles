@@ -6812,11 +6812,13 @@ impl Scan {
             // The batches of one block share it and one charge of its decoded columns,
             // which last while any of them is held.
             let bytes = block.decoded_bytes() + 512;
-            // Dictionary terms have no fixed decoded-size limit. Under a
-            // finite budget avoid pinning more column storage than an owned
-            // batch would need. No row has been published or counted yet.
-            let owned = (end - base.row) as u64 * vars.len() as u64 * size_of::<Id>() as u64;
-            if ctx.mem_limit != u64::MAX && bytes > owned + 512 {
+            // Leave room for another block and one batch after pinning this
+            // block. Subsequent batches already include its charge in live bytes.
+            let pin = if base.shared.is_some() { 0 } else { bytes };
+            let output_bytes =
+                cap as u64 * (vars.len() as u64 * 8 + 16) + ctx.nvars() as u64 * 16 + 4096;
+            let room = crate::index::BLOCK_ROWS as u64 * 32 + 512;
+            if ctx.memory_room().saturating_sub(pin) < room.saturating_add(output_bytes) {
                 base.unshare();
                 return Ok(SharedAttempt::Unsupported);
             }
@@ -6832,16 +6834,6 @@ impl Scan {
                     }
                 }
                 None => {
-                    // Leave room for consumers' decoding scratch and an owned fallback.
-                    // The room asked for is a whole block's columns, whatever this block
-                    // decoded, so that sharing starts at the budgets it always did and
-                    // never holds more than it did there.
-                    let output_bytes =
-                        cap as u64 * (vars.len() as u64 * 8 + 16) + ctx.nvars() as u64 * 16 + 4096;
-                    let room = crate::index::BLOCK_ROWS as u64 * 32 + 512;
-                    if ctx.memory_remaining() < room.saturating_add(output_bytes) {
-                        return Ok(SharedAttempt::Unsupported);
-                    }
                     let Ok(charge) = OwnedCharge::new(ctx, bytes) else {
                         return Ok(SharedAttempt::Unsupported);
                     };
@@ -8121,25 +8113,38 @@ mod tests {
         let mut cursor = select_cursor(
             store.snapshot(),
             "SELECT ?s ?v WHERE { ?s <urn:name> ?v }",
-            &QueryOptions::default(),
+            &QueryOptions {
+                max_memory_bytes: Some(8 << 30),
+                no_cache: true,
+                ..Default::default()
+            },
             &options,
         )
         .unwrap();
         let baseline = cursor.ctx.live_bytes();
-        let block = BLOCK_ROWS as u64 * 32 + 512;
-        let mut held = Vec::new();
+        let mut first = None;
         for _ in 0..3 {
             let batch = cursor.next_batch().unwrap().unwrap();
-            assert!(matches!(batch.inner.buffer, BatchBuffer::Shared(_)));
+            let BatchBuffer::Shared(view) = &batch.inner.buffer else {
+                panic!("an ordinary finite cap should share the block");
+            };
+            let pinned = view
+                .shared
+                .block
+                .cols
+                .iter()
+                .map(|col| col.len() * size_of::<Id>())
+                .sum::<usize>() as u64;
+            assert!(pinned >= BLOCK_ROWS as u64 * 8);
+            assert_eq!(view.shared._charge.bytes(), pinned + 512);
+            let handle = Arc::downgrade(&view.shared);
+            assert!(std::sync::Weak::ptr_eq(
+                first.get_or_insert_with(|| handle.clone()),
+                &handle
+            ));
             drop(batch);
-            held.push(cursor.ctx.live_bytes() - baseline);
+            assert_eq!(cursor.ctx.live_bytes() - baseline, pinned + 512);
         }
-        // The scan reads two columns of the block, 16 bytes a row.
-        assert!(
-            held[0] >= BLOCK_ROWS as u64 * 8 && held[0] <= block,
-            "the block's charge between batches: {held:?}"
-        );
-        assert!(held.iter().all(|&h| h == held[0]), "{held:?}");
         cursor.close();
         assert!(
             cursor.ctx.live_bytes() <= baseline,

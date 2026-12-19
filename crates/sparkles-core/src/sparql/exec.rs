@@ -8402,14 +8402,7 @@ fn evaluate_mask_batch(
     let t0 = Instant::now();
     let nested = super::exists::nested_batch(ctx, t, &exprs.iter().collect::<Vec<_>>(), warmup)?;
     let exists = nested.as_ref().map(|n| &n.answers);
-    let var_map_len = ctx
-        .nvars()
-        .max(t.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
-    let _var_map_charge = ctx
-        .charge((var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64))?;
-    // A concurrent EXISTS plan may intern more variables after admission.
-    // This table only needs the slots counted above.
-    let map = t.var_map(var_map_len);
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let test = |i: usize| {
         let row = Row {
             table: t,
@@ -9426,7 +9419,7 @@ pub(super) fn column_rows_split_optional(
     debug_assert!(nested.is_none(), "an optional cache admits no EXISTS");
     let exists = nested.as_ref().map(|n| &n.answers);
     let dec = decode_for(ctx, t, &[e])?;
-    let map = t.var_map(ctx.nvars());
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let refused = std::sync::atomic::AtomicBool::new(false);
     let f = |i: usize| {
         if refused.load(AtomicOrdering::Relaxed) {
@@ -9485,7 +9478,7 @@ pub(super) fn with_row_eval<R>(
 ) -> Result<R> {
     let nested = super::exists::nested(ctx, t, &[e])?;
     let exists = nested.as_ref().map(|n| &n.answers);
-    let map = t.var_map(ctx.nvars());
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let f = |i: usize| match eval(
         e,
         &Row {

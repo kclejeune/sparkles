@@ -1839,12 +1839,23 @@ fn decode_sorted_keys(
 }
 
 /// Bytes left in a decoded key after its temporary parse storage is gone.
-fn value_payload(value: &super::value::Value, bound: u64) -> u64 {
+fn value_payload(value: &super::value::Value) -> u64 {
     use super::value::Value;
     match value {
         Value::BigInteger(n) => n.heap_bytes() + 32,
         Value::BigDecimal(n) => n.heap_bytes() + 32,
-        Value::Triple(_) => bound,
+        Value::Triple(t) => {
+            let subject = match &t.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str(),
+                oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str(),
+            };
+            // The outer triple lives in an Arc. Only nested triples keep boxes.
+            (2 * size_of::<usize>()
+                + size_of::<oxrdf::Triple>()
+                + subject.len()
+                + t.predicate.as_str().len()
+                + crate::access::preparation::term_heap_bytes(&t.object)) as u64
+        }
         _ => value.text_heap_bytes().unwrap_or(0),
     }
 }
@@ -2064,13 +2075,13 @@ fn sorted_values(
             }
             // The decode bound covers temporary storage for this
             // key only. Carry its owned text into the next iteration.
-            let bound = key.len() as u64 * 8 + 128;
+            let bound = ctx.value_key_decode_bytes(key)?;
             if let Some(charge) = &mut charge {
                 charge.cover(bytes.saturating_add(bound), step)?;
             }
             let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
-            let value = super::value::Value::from_key(key);
-            let kept = value_payload(&value, bound);
+            let value = super::ctx::decode_value_key(key);
+            let kept = value_payload(&value);
             bytes = bytes.saturating_add(kept);
             vals[pos] = Some(value);
             at += 1;
@@ -2123,7 +2134,7 @@ fn sorted_values(
             result => result?,
         };
         if bound > 0 {
-            let kept = vals[row].as_ref().map_or(0, |v| value_payload(v, bound));
+            let kept = vals[row].as_ref().map_or(0, value_payload);
             bytes = bytes.saturating_sub(bound).saturating_add(kept);
         }
     }
@@ -2210,7 +2221,7 @@ fn decode_in_pieces(
                     if at.is_multiple_of(1024) {
                         ctx.check()?;
                     }
-                    let bound = key.len() as u64 * 8 + 128;
+                    let bound = ctx.value_key_decode_bytes(key)?;
                     bytes = bytes.saturating_add(bound);
                     if let Some(part) = &part
                         && bytes > covered
@@ -2227,10 +2238,10 @@ fn decode_in_pieces(
                         }
                     }
                     let i = rest_at.as_ref().map_or(at, |r| r[at]);
-                    let value = super::value::Value::from_key(key);
+                    let value = super::ctx::decode_value_key(key);
                     bytes = bytes
                         .saturating_sub(bound)
-                        .saturating_add(value_payload(&value, bound));
+                        .saturating_add(value_payload(&value));
                     out[i] = Some(value);
                     at += 1;
                     Ok::<_, crate::error::Error>(())
@@ -2494,6 +2505,64 @@ mod tests {
             col.swap(i, (next % (i as u64 + 1)) as usize);
         }
         (store, col)
+    }
+
+    #[test]
+    fn nested_triple_bulk_decodes_admit_structure_and_settle_to_the_clone() {
+        use crate::io::{RdfFormat, Source};
+        use oxrdf::{NamedNode, Term, Triple};
+        let store = crate::store::Store::in_memory(Default::default());
+        let iri = || NamedNode::new_unchecked("x:a");
+        let mut term = Term::NamedNode(iri());
+        for _ in 0..24 {
+            term = Term::Triple(Box::new(Triple::new(iri(), iri(), term)));
+        }
+        let nt = format!("<x:s> <x:p> {term} .\n");
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let (ctx, _) = owned(&store, 1 << 26, &[]);
+        let id = ctx.snap.lookup_term(&term).unwrap();
+        assert_eq!(id.tag(), Tag::Vocab);
+        let key = crate::id::term_key(&term);
+        let bound = ctx.value_key_decode_bytes(&key).unwrap();
+        let payload =
+            (crate::access::preparation::term_heap_bytes(&term) + 2 * size_of::<usize>()) as u64;
+        assert!(bound > key.len() as u64 * 8 + 128);
+        assert!(bound > payload);
+        let (t, v) = column(&ctx, vec![id; MIN_ROWS]);
+        let before = ctx.live_bytes();
+        let values = cursor_variable_values(&ctx, &t, &Expr::Var(v))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ctx.live_bytes() - before,
+            payload
+                + 4096
+                + (MIN_ROWS * 4 + size_of::<Option<super::super::value::Value>>()) as u64
+        );
+        assert!(ctx.mem_peak() >= before + bound);
+        drop(values);
+        assert_eq!(ctx.live_bytes(), before);
+
+        let mut out = [None];
+        let mut charge = ctx.retained_charge(0).unwrap();
+        let tight = ctx.charge(ctx.memory_room() - bound + 1).unwrap();
+        assert_eq!(
+            decode_in_pieces(&ctx, &[id.payload()], &mut out, None, &mut charge).unwrap(),
+            None
+        );
+        assert!(out[0].is_none());
+        drop(tight);
+        assert_eq!(
+            decode_in_pieces(&ctx, &[id.payload()], &mut out, None, &mut charge).unwrap(),
+            Some(payload)
+        );
+        assert_eq!(ctx.live_bytes() - before, payload);
     }
 
     #[test]

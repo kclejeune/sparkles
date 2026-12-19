@@ -1540,13 +1540,7 @@ impl<'c> FallbackMap<'c> {
         if let Some(map) = self.cell.get() {
             return Ok(map.as_slice());
         }
-        let var_map_len = ctx
-            .nvars()
-            .max(t.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
-        let charge = ctx.charge(
-            (var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64),
-        )?;
-        let map = t.var_map(ctx.nvars());
+        let (charge, map) = t.charged_var_map(ctx)?;
         *guard = Some(charge);
         let _ = self.cell.set(map);
         Ok(self.cell.get().expect("initialized").as_slice())
