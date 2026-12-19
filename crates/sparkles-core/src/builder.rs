@@ -92,7 +92,7 @@ pub struct BuildOptions {
     pub vocab_codec: Option<VocabCodec>,
     /// Distinct node signatures the node-set pass counts exactly at most
     /// ([`correlations::MAX_NODE_SETS_SEEN`] by default). If the subject
-    /// candidates fill their allowance, the node pass caps candidates at
+    /// candidates exhaust their byte allowance, the node pass caps candidates at
     /// [`correlations::MAX_NODE_SETS`]. Beyond its cap it keeps
     /// the ones with the most nodes by a sketch, so the statistics stay the same at every
     /// thread count.

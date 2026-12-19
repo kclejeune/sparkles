@@ -117,7 +117,7 @@ phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-
   budgets three quarters of the collector pool for these candidates, including table
   growth and ranking. Once either limit is reached, new signatures go to the remainder.
   The node pass normally counts up to 2^20 distinct signatures exactly. When the
-  subject pass has sent new signatures directly to the remainder, the node pass
+  subject pass exhausts its byte allowance, the node pass
   limits candidates to 32,768 because they also include incoming predicates.
   Above its candidate limit, the node pass uses a count-min sketch from the first
   pass to choose the most frequent signatures, with ties broken by a stable hash.

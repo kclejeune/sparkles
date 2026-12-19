@@ -17,7 +17,7 @@
 //! and remainder apply to them. Past the candidate limit, a second pass counts the
 //! signatures with the most nodes by a sketch (see [`node_sets_seen`]). The limit
 //! falls from [`MAX_NODE_SETS_SEEN`] to [`MAX_NODE_SETS`] when the subject pass
-//! exhausts its candidate allowance. It does not depend on the thread count.
+//! exhausts its byte allowance. It does not depend on the thread count.
 //!
 //! The member `correlations` of `stats.json` holds both, with a version of its own that
 //! is read before anything else of it. A version this build does not read is refused:

@@ -75,6 +75,13 @@ pub(crate) fn round_pow2(n: u64) -> u64 {
 // quarter covers the other permutations, subject scratch and the remainder.
 const CHARSET_MIB: usize = 384;
 
+/// Collecting the map into the ranked vector starts with at least four
+/// slots for a nonempty iterator. Charge the same capacity at admission.
+fn ranked_bytes(len: usize) -> u64 {
+    let slot = size_of::<CharSet>();
+    (sparkles_budget::sizes::vec_grown(0, 0, len, slot) * slot) as u64
+}
+
 /// Collects planner statistics while a permutation is streamed in sorted order,
 /// charging growth to the caller before allocating.
 pub(crate) struct StatsCollector<C> {
@@ -103,6 +110,7 @@ pub(crate) struct StatsCollector<C> {
     // Fixed before the writers start. Using the live pool balance here
     // would make the selected signatures depend on thread scheduling.
     charset_bytes_left: u64,
+    charset_bytes_exhausted: bool,
     cs_others: u64,
     cs_rest: RestTally,
     cs_rest_table_bytes: u64,
@@ -139,6 +147,7 @@ impl<C: StatsCredit> StatsCollector<C> {
             charsets: FxHashMap::default(),
             charsets_table_bytes: 0,
             charset_bytes_left: (CHARSET_MIB * memory::MIB) as u64,
+            charset_bytes_exhausted: false,
             cs_others: 0,
             cs_rest: Default::default(),
             cs_rest_table_bytes: 0,
@@ -155,11 +164,11 @@ impl<C: StatsCredit> StatsCollector<C> {
     }
 
     /// A node signature contains the entire subject signature and may
-    /// also include incoming predicates. When the subject pass filled its
-    /// candidate budget, rank just the output count by sketch in the node
+    /// also include incoming predicates. When the subject pass exhausted
+    /// its byte allowance, rank just the output count by sketch in the node
     /// pass, which keeps several copies of the wider signatures.
     pub(crate) fn node_set_limit(&self, requested: usize) -> usize {
-        if self.cs_others > 0 {
+        if self.charset_bytes_exhausted {
             requested.min(correlations::MAX_NODE_SETS)
         } else {
             requested
@@ -169,7 +178,7 @@ impl<C: StatsCredit> StatsCollector<C> {
     /// Keep a prefix of distinct signatures in SPO order. Once an item
     /// goes to the remainder it must never be admitted on a later visit.
     fn admit_charset(&mut self) -> std::result::Result<bool, C::Failure> {
-        if self.charsets.len() == MAX_CHARSETS_SEEN || self.charset_bytes_left == 0 {
+        if self.charsets.len() == MAX_CHARSETS_SEEN || self.charset_bytes_exhausted {
             return Ok(false);
         }
         let payload = (self.cs_preds.len() as u64).saturating_mul(16);
@@ -183,14 +192,14 @@ impl<C: StatsCredit> StatsCollector<C> {
         };
         // A replacement overlaps the old table. At finalization keep_top
         // builds the ranked vector while consuming the current table.
-        let ranked = (self.charsets.len() + 1) as u64 * size_of::<CharSet>() as u64;
+        let ranked = ranked_bytes(self.charsets.len() + 1);
         let overlap = if grow {
             ranked.max(self.charsets_table_bytes)
         } else {
             ranked
         };
         if payload.saturating_add(table).saturating_add(overlap) > self.charset_bytes_left {
-            self.charset_bytes_left = 0;
+            self.charset_bytes_exhausted = true;
             return Ok(false);
         }
         self.admitted.try_admit(payload)?;
@@ -423,12 +432,22 @@ impl<C: StatsCredit> StatsCollector<C> {
     pub(crate) fn finalization_bytes(&self, subject_items: usize) -> (u64, u64) {
         match self.perm {
             Perm::Spo => {
-                let charset_vec_bytes =
-                    (self.charsets.len() as u64).saturating_mul(size_of::<CharSet>() as u64);
-                // Each predicate or class enters the remainder map at most
-                // once, however many evicted signatures contain it.
+                let charset_vec_bytes = ranked_bytes(self.charsets.len());
+                // Evictions can only add items absent from the remainder.
+                // When few sets are evicted, their widths can give a much
+                // tighter bound than the full POS predicate and class count.
                 let evict_new_items = if self.charsets.len() > MAX_CHARSETS {
-                    subject_items.saturating_sub(self.cs_rest.items.len())
+                    let evict_count = self.charsets.len() - MAX_CHARSETS;
+                    let mut sum_widths = 0usize;
+                    let mut max_width = 0usize;
+                    for preds in self.charsets.keys() {
+                        sum_widths = sum_widths.saturating_add(preds.len());
+                        max_width = max_width.max(preds.len());
+                    }
+                    subject_items
+                        .saturating_sub(self.cs_rest.items.len())
+                        .min(sum_widths)
+                        .min(evict_count.saturating_mul(max_width))
                 } else {
                     0
                 };
@@ -551,6 +570,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_evicted_signature_needs_only_its_own_width_in_the_remainder() {
+        const WIDTH: usize = 80;
+        let predicates = (MAX_CHARSETS + 1) * WIDTH;
+        let pool = memory::pool(512 * memory::MIB);
+        // PSO and POS each retain a vector of 24-byte predicate runs.
+        let _runs = pool
+            .reserve(2 * 24 * predicates.next_power_of_two() as u64)
+            .unwrap();
+        let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
+        for p in 0..predicates {
+            spo.push(&[(p / WIDTH) as u64, Id::vocab(p as u64).0, 0, 0])
+                .unwrap();
+        }
+        spo.flush().unwrap();
+        let (scratch, retained) = spo.finalization_bytes(predicates);
+        let _hold = pool.reserve(scratch + retained).unwrap();
+        let mut stats = Stats::default();
+        let _credit = spo.finish(&mut stats);
+        let rest = &stats.correlations.get().unwrap().subject_rest;
+        assert_eq!((rest.n, rest.items.len()), (1, WIDTH));
+    }
+
+    #[test]
+    fn small_ranked_vectors_charge_at_least_four_slots_when_nonempty() {
+        let pool = memory::pool(4096);
+        let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
+        assert_eq!(spo.finalization_bytes(0), (0, 0));
+        for i in 1..=3 {
+            spo.push(&[i, Id::vocab(i).0, 0, 0]).unwrap();
+            spo.flush().unwrap();
+            assert_eq!(
+                spo.finalization_bytes(i as usize).1,
+                4 * size_of::<CharSet>() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn subject_count_cap_alone_preserves_the_node_candidate_limit() {
+        let pool = memory::pool(512 * memory::MIB);
+        let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
+        for i in 0..=MAX_CHARSETS_SEEN as u64 {
+            spo.push(&[i, Id::vocab(i).0, 0, 0]).unwrap();
+        }
+        spo.flush().unwrap();
+        assert_eq!(spo.cs_others, 1);
+        assert_eq!(spo.node_set_limit(100_000), 100_000);
+    }
+
+    #[test]
     fn wide_subject_signatures_fit_the_shared_permutation_pool() {
         const PREDICATES: u64 = 58_564;
         const SUBJECTS: u64 = 917_505;
@@ -624,7 +693,7 @@ mod tests {
         assert_eq!(spo.node_set_limit(100_000), 100_000);
         // Just short of room for the class-bearing signature. A later
         // narrower set would fit but cannot reopen the candidate prefix.
-        spo.charset_bytes_left = spo.charsets_table_bytes + 2 * size_of::<CharSet>() as u64 + 16;
+        spo.charset_bytes_left = spo.charsets_table_bytes + ranked_bytes(2) + 16;
         spo.push(&[2, p, c, 0]).unwrap();
         spo.push(&[3, t, c, 0]).unwrap();
         spo.push(&[4, c, p, 0]).unwrap();
