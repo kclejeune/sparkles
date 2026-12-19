@@ -89,8 +89,6 @@ pub(super) struct Merge {
     /// The variable the inputs merge on.
     key: VarId,
     inputs: [Input; 2],
-    /// Child schemas survive a final run whose input has already reached EOF.
-    widths: [usize; 2],
     keys: [Vec<usize>; 2],
     columns: Vec<(Option<usize>, Option<usize>)>,
     pair: Option<Pair>,
@@ -364,6 +362,7 @@ enum Side {
         run: Arc<SpillRun>,
         reader: Option<SpillReader>,
         frame: Vec<Vec<Id>>,
+        charge: Option<RetainedCharge>,
     },
 }
 
@@ -376,6 +375,7 @@ impl Side {
                 run,
                 reader: None,
                 frame: Vec::new(),
+                charge: ctx.retained_charge(0)?,
             },
             Run {
                 owned: Some(held), ..
@@ -390,9 +390,18 @@ impl Side {
 
     /// Start reading the run again from its first row.
     fn restart(&mut self) -> Result<()> {
-        if let Side::File { run, reader, frame } = self {
+        if let Side::File {
+            run,
+            reader,
+            frame,
+            charge,
+        } = self
+        {
             *reader = Some(run.reader()?);
-            frame.clear();
+            drop(std::mem::take(frame));
+            if let Some(charge) = charge {
+                charge.resize(0)?;
+            }
         }
         Ok(())
     }
@@ -401,19 +410,37 @@ impl Side {
     fn next_frame(&mut self, ctx: &Ctx, started: bool) -> Result<Option<usize>> {
         match self {
             Side::Rows(held) => Ok((!started).then_some(held.table.len)),
-            Side::File { reader, frame, .. } => {
+            Side::File {
+                reader,
+                frame,
+                charge,
+                ..
+            } => {
                 ctx.check()?;
                 // The consumed frame and its column headers go before the next is
                 // decoded, so one decoded frame and its encoded payload are live at a
                 // time.
                 drop(std::mem::take(frame));
-                match reader.as_mut().expect("a started run").next_frame()? {
-                    Some((columns, n)) => {
-                        *frame = columns;
-                        Ok(Some(n))
+                let reader = reader.as_mut().expect("a started run");
+                let next = reader.next_frame_with(|bytes| {
+                    if let Some(charge) = charge {
+                        charge.resize(bytes)?;
                     }
-                    None => Ok(None),
+                    Ok(())
+                })?;
+                let rows = next.map(|(columns, n)| {
+                    *frame = columns;
+                    n
+                });
+                if let Some(charge) = charge {
+                    let ids = frame
+                        .iter()
+                        .map(|c| c.capacity() * size_of::<Id>())
+                        .sum::<usize>();
+                    let headers = frame.capacity() * size_of::<Vec<Id>>();
+                    charge.resize(reader.buffer_capacity() + (headers + ids) as u64)?;
                 }
+                Ok(rows)
             }
         }
     }
@@ -445,27 +472,13 @@ struct SpooledPair {
 }
 
 impl SpooledPair {
-    fn new(
-        ctx: &Arc<Ctx>,
-        left: Run,
-        right: Run,
-        inputs: &[Input; 2],
-        widths: [usize; 2],
-    ) -> Result<Self> {
+    fn new(ctx: &Arc<Ctx>, left: Run, right: Run, inputs: &[Input; 2]) -> Result<Self> {
         let mut left = Side::new(ctx, left, &inputs[0])?;
         let mut right = Side::new(ctx, right, &inputs[1])?;
         left.restart()?;
         right.restart()?;
-        // A frame of each file, decoded and as read, with the decoded frame's column
-        // headers and the decoder's scratch for one column.
-        let frame = |side: &Side, width: usize| match side {
-            Side::File { run, .. } => {
-                run.max_frame_rows() as u64 * (width as u64 * 8 * 2 + 8) + width as u64 * 24
-            }
-            Side::Rows(_) => 0,
-        };
-        let charge =
-            ctx.retained_charge(frame(&left, widths[0]) + frame(&right, widths[1]) + 1024)?;
+        // Each file admits its own payload and decoded columns on demand.
+        let charge = ctx.retained_charge(1024)?;
         Ok(Self {
             left,
             right,
@@ -698,7 +711,6 @@ impl Merge {
         Ok(Self {
             key,
             inputs: Default::default(),
-            widths: [node.children[0].vars.len(), node.children[1].vars.len()],
             keys,
             columns,
             pair: None,
@@ -1360,13 +1372,21 @@ impl Merge {
             return Ok(());
         }
         // the merged pairs with their column headers and variables, their verdicts, the
-        // rows kept and the variable map that evaluating the condition builds
+        // rows kept. evaluate_mask_batch admits the variable map after nested
+        // EXISTS planning has interned its variables.
+        // Keep the switch-off path's empty-batch reservation. The
+        // column evaluator short-circuits it before building a map.
+        let empty_map = if pairs == 0 {
+            ctx.nvars() * size_of::<Option<usize>>()
+        } else {
+            0
+        };
         let _scratch = ctx.charge(
             pairs as u64 * (width as u64 * 8 + 1)
                 + rows as u64
                 + width as u64 * 28
-                + ctx.nvars() as u64 * 16
-                + 256,
+                + 256
+                + empty_map as u64,
         )?;
         let mut merged = Table::new(table.vars[..width].to_vec());
         for (to, from) in merged.cols.iter_mut().zip(cols.iter()) {
@@ -1620,7 +1640,7 @@ impl Merge {
                             self.spooled_runs += 1;
                         }
                     }
-                    let spooled = SpooledPair::new(ctx, left, right, &self.inputs, self.widths)?;
+                    let spooled = SpooledPair::new(ctx, left, right, &self.inputs)?;
                     self.spooled = Some(Box::new(spooled));
                     if decide && out.table.len > 0 {
                         // Flush already-decided rows without settlement scratch before
@@ -2123,7 +2143,6 @@ mod tests {
         for nested_on_left in [true, false] {
             let nested = join(values(vec![0, 1, 2], &input), values(vec![0], &[vec![7]]));
             let other = values(vec![0, 1], &[vec![7, 11]]);
-            let widths = if nested_on_left { [3, 2] } else { [2, 3] };
             let node = if nested_on_left {
                 join(nested, other)
             } else {
@@ -2147,19 +2166,9 @@ mod tests {
                     if let super::super::State::Merge(merge) = &op.state
                         && let Some(pair) = &merge.spooled
                     {
-                        let frame_bytes = |side: &Side, width: u64| match side {
-                            Side::File { run, .. } => {
-                                run.max_frame_rows() as u64 * (width * 16 + 8) + width * 24
-                            }
-                            Side::Rows(_) => 0,
-                        };
-                        let required = frame_bytes(&pair.left, widths[0])
-                            + frame_bytes(&pair.right, widths[1])
-                            + 1024;
-                        assert!(
-                            pair._charge.as_ref().unwrap().bytes() >= required,
-                            "nested_left={nested_on_left}, cap={cap}, widths={widths:?}"
-                        );
+                        for side in [&pair.left, &pair.right] {
+                            check_frame_charge(side);
+                        }
                         checked_reservation = true;
                     }
                 }
@@ -2172,6 +2181,79 @@ mod tests {
                 assert_eq!(spill.reserved_bytes(), 0);
             }
         }
+    }
+
+    fn check_frame_charge(side: &Side) {
+        if let Side::File {
+            reader: Some(reader),
+            frame,
+            charge,
+            ..
+        } = side
+        {
+            let cols = frame
+                .iter()
+                .map(|c| c.capacity() * size_of::<Id>())
+                .sum::<usize>();
+            let bytes = cols + frame.capacity() * size_of::<Vec<Id>>();
+            assert_eq!(
+                charge.as_ref().unwrap().bytes(),
+                reader.buffer_capacity() + bytes as u64
+            );
+        }
+    }
+
+    #[test]
+    fn growing_incompressible_frames_are_admitted_before_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: true,
+        })
+        .unwrap();
+        let query = Arc::new(spill.query(None));
+        let width = 48;
+        let mut writer = query
+            .create(crate::spill::SpillKind::JoinPartition, width)
+            .unwrap();
+        let mut seed = 17u64;
+        let column: Vec<_> = (0..256)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                Id(seed)
+            })
+            .collect();
+        for n in [1, 192, 256] {
+            writer.write(&vec![&column[..n]; width], n).unwrap();
+        }
+        let run = Arc::new(writer.finish().unwrap());
+        let make = |ctx: &Arc<Ctx>| Side::File {
+            reader: Some(run.reader().unwrap()),
+            frame: Vec::new(),
+            charge: ctx.retained_charge(0).unwrap(),
+            run: run.clone(),
+        };
+        let tight = context(192 * width as u64 * 16 + 192 * 8 + width as u64 * 24 + 1024);
+        let mut side = make(&tight);
+        assert_eq!(side.next_frame(&tight, false).unwrap(), Some(1));
+        assert!(matches!(
+            side.next_frame(&tight, true),
+            Err(Error::BudgetExceeded(_))
+        ));
+        let ctx = context(1 << 20);
+        let mut side = make(&ctx);
+        for n in [1, 192, 256] {
+            assert_eq!(side.next_frame(&ctx, true).unwrap(), Some(n));
+            assert_eq!(side.cols()[0], column[..n]);
+            check_frame_charge(&side);
+        }
+        side.restart().unwrap();
+        check_frame_charge(&side);
     }
 
     #[test]
@@ -2225,13 +2307,11 @@ mod tests {
                 rows: 0..1,
                 spooled: None,
             };
-            let mut pair = SpooledPair::new(&ctx, left, right, &inputs, [1, 1]).unwrap();
+            let mut pair = SpooledPair::new(&ctx, left, right, &inputs).unwrap();
             assert_eq!(pair.left.next_frame(&ctx, false).unwrap(), Some(64));
-            assert!(
-                pair._charge.as_ref().unwrap().bytes() >= 64 * 8 * 2 + 1024,
-                "reservation {} does not cover the largest frame",
-                pair._charge.as_ref().unwrap().bytes()
-            );
+            check_frame_charge(&pair.left);
+            assert_eq!(pair.left.next_frame(&ctx, true).unwrap(), Some(1));
+            check_frame_charge(&pair.left);
             drop(pair);
             drop(inputs);
             drop(query);

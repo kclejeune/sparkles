@@ -8402,7 +8402,9 @@ fn evaluate_mask_batch(
         .max(t.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
     let _var_map_charge = ctx
         .charge((var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64))?;
-    let map = t.var_map(ctx.nvars());
+    // A concurrent EXISTS plan may intern more variables after admission.
+    // This table only needs the slots counted above.
+    let map = t.var_map(var_map_len);
     let test = |i: usize| {
         let row = Row {
             table: t,

@@ -1237,7 +1237,10 @@ impl SpillReader {
                 .saturating_add(256),
         )?;
         if len > self.payload.capacity() {
-            self.payload.reserve_exact(len - self.payload.len());
+            // The previous payload has been consumed. Free it first so growth
+            // never holds two reader buffers against a single admission.
+            self.release_buffer();
+            self.payload.reserve_exact(len);
         }
         self.payload.resize(len, 0);
         read_at(
