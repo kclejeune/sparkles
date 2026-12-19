@@ -123,8 +123,8 @@ performance and resource gates apply throughout.
 
 ### Release
 
-The first release fixes the reader compatibility window and includes whole-server
-and multi-dataset backup under 61. The format cutoff in 479 and dataset-local
+The first release fixes the reader compatibility window and includes F05
+whole-server and multi-dataset backup. The format cutoff in 479 and dataset-local
 codec settings in 343 provide the baseline. Publish language packages under 58
 and server binaries and containers under 59 after Wave F passes. Later X12
 compatibility checks in 60 may follow the first release. Later encryption phases
@@ -159,10 +159,11 @@ cover classifier-backed frames. Items 1731 and 1733 cover locality extraction
 and semantic SSSOM certification.
 
 Catalog work includes credentialed ingestion, vocabulary usage and deprecation,
-and branch lock-bump proposals. Source storage follows 61, reservations use 81,
-monitoring uses C26 and X18 follows 455. Protected merges still need
-non-semantic usage checks, check records, comments, an embedded CI runner and
-status checks. Items 1655–1659 cover vocabulary governance extensions.
+and branch lock-bump proposals. Source storage builds on F05's repository
+backends, reservations use 81, monitoring uses C26 and X18 follows 455.
+Protected merges still need non-semantic usage checks, check records, comments,
+an embedded CI runner and status checks. Items 1655–1659 cover vocabulary
+governance extensions.
 
 Native classification uses input-selected attempts, retained classifications
 and affected-module maintenance. Item 603 tracks the remaining engine,
@@ -172,13 +173,14 @@ cells. The [native DL milestone](#native-dl-acceptance) records its exit.
 
 ### Wave D. Core database and standards completeness
 
-1. Extend the authorized, commit-pinned contract across 81, 341 and 395.
-   Carry snapshot or branch identity, current grants, review and matching policies,
-   valid and first-available times, retained evidence and partial or fallback
-   status through queries, text and vector candidates, history, views, jobs and
-   tools. Check changed grants and policies, and enforce the expected commit or
-   branch head at the write boundary. Apply the contract in 50, 52, 409, 901–903,
-   18 and the [witness work under item 17](#parts-of-item-17).
+1. Extend the authorized, commit-pinned contract across 81 and 341 on top of
+   C29's bounded read-view preparation. Carry snapshot or branch identity,
+   current grants, review and matching policies, valid and first-available
+   times, retained evidence and partial or fallback status through queries,
+   text and vector candidates, history, views, jobs and tools. Check changed
+   grants and policies, and enforce the expected commit or branch head at the
+   write boundary. Apply the contract in 50, 52, 409, 901–903, 18 and the
+   [witness work under item 17](#parts-of-item-17).
 2. Qualify writes and publication through X06, 600, 1490 and 996. Measure with
    and without active views and include bounded compaction and reload under 14
    and 455. The view-free baseline precedes 421. Check writer, outbox, history
@@ -199,8 +201,9 @@ cells. The [native DL milestone](#native-dl-acceptance) records its exit.
    from engine limits before changing defaults. Item 14 and 455 can design
    workloads independently. Integrate cursor and budget changes in dependency
    order.
-5. Establish backup, replay and readiness baselines under 61, 1335–1336 and
-   402. Qualify installed artifacts under 58–60 and 800, respecting item 65's
+5. Establish backup, index-policy restore, Object Lock version-visibility,
+   replay and readiness baselines across F05/X06, 1335–1336, 402 and 1755.
+   Qualify installed artifacts under 58–60 and 800, respecting item 65's
    encryption boundaries.
 
 ### Wave E. Competitive benchmarks and scale optimization
@@ -242,7 +245,7 @@ separately from regression gates.
 ### Wave F. Bindings parity, web UI and operational completion
 
 - Pass installed-artifact, API compatibility, runtime and backup checks under
-  58–61 and 800. Finish the adopted scope for reasoning in 9 and 19, graph
+  58–60, 800 and 1755. Finish the adopted scope for reasoning in 9 and 19, graph
   analytics in 8 and 276, GeoSPARQL in 24, history in 45 and 52, GraphQL in 37,
   Fuseki and ARQ in 51 and 76, SERVICE in 1125, 1340, 1341, 1349 and 1609,
   stored-query CLI in 1355, forms in 612–615 and startup in 402.
@@ -251,8 +254,8 @@ separately from regression gates.
   workloads in 43, 230, 233, 234, 236–239, 404 and 450 with Ontop. Compare
   applicable driver contracts with Jena.
 - Restore multiple datasets with a retained branch, pinned evidence, paused
-  jobs, search indexes and changed authorization. Item 61 verifies restored
-  state and 402 checks readiness with unavailable auxiliary indexes. Share
+  jobs, search indexes and changed authorization. F05 catalog restore verifies
+  restored state and 402 checks readiness with unavailable auxiliary indexes. Share
   tenant-isolation fixtures across 65, 466, 467, 785 and 1601 as those scopes
   apply. Report replay depth, recovery point and time objectives, durability
   assumptions and elapsed time until correct authorized reads and writes resume.
@@ -330,8 +333,8 @@ targets and run screens of the same commit one at a time.
 
 ### Production readiness
 
-Item 800 supplies the installed-artifact checklist for 58 and 59. Item 61 verifies
-exact restore and retention, and 65 covers encryption and keys. Startup already
+Item 800 supplies the installed-artifact checklist for 58 and 59. F05 verifies
+exact restore and retained generations, and 65 covers encryption and keys. Startup already
 binds before opening datasets. Item 402 adds degraded auxiliary-index state and
 WAL replay progress.
 
@@ -448,7 +451,7 @@ definition change. Verify authorized aggregates, suppressed cells, import versio
 policy across queries, explanations and generated answers.
 
 Use 458 import and licence locks, 1733 crosswalk probes, 603 classifier checks and the ELK incremental parity oracle,
-459 migration receipts, 395 aggregate disclosure tests and fixture-defined metric
+459 migration receipts, C29 aggregate disclosure tests and fixture-defined metric
 grain. Use item 466 for post-release policy and audit extensions. Use C27, GeoSPARQL and maintained views for reporting cutoffs.
 
 ### Demo 2.5 Codebase & Architecture Memory
@@ -509,7 +512,7 @@ publication timestamps, licences, and hashes of published RDF, JSON and MCP-faci
 artifacts. Stage, validate shape and projection parity, then promote by pointer. A
 rollback selects a previously verified manifest. Item 458 owns the catalog integration
 with the delivered local publication path in C32, C26 owns job delivery, F22 owns
-input identity, and item 61 owns restored-generation verification. C27 retains fact
+input identity, and F05 retained-history restore verifies restored generations and pins. C27 retains fact
 validity and first-availability semantics.
 
 ## Benchmark and comparison plan
@@ -537,7 +540,7 @@ approval and spending cap and keep model, corpus and budget matched.
 | Cell 10 | RDF 1.2 reification and Wikidata statements, qualifiers and references against QLever, GraphDB, Oxigraph, Jena and Blazegraph. | Wave E pins a statement-heavy slice and checks RDF identity and answer parity per encoding. Report import cost, storage amplification and provenance query latency. |
 | Cell 11 | Versioned graph branching and time travel against Fluree, TerminusDB, QuitStore and Dolt. | Wave F exercises history, branching, merges and rollback under 45 and 52. Wave G adds 460 remotes, with matched durability and mappings and public Fluree documentation for clean-room comparison. |
 | Cell 12 | Embedded deployment and cold startup against Oxigraph, Kùzu, LadybugDB, CozoDB, DuckDB and SQLite. | Wave F tests embedded and server paths separately on pinned artifacts. Report first checked query and durable write, package size, RSS, setup steps, adapters and storage settings. |
-| Cell 13 | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | Waves D and F measure equivalent policies under 395 across reads, history, search, inference, stale grants and repeated-query disclosure. Item 466 extends policy and audit coverage after release. |
+| Cell 13 | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | Waves D and F measure equivalent policies under C29 across reads, history, search, inference, stale grants and repeated-query disclosure. Item 466 extends policy and audit coverage after release. |
 | Cell 14 | QALD-10 and LC-QuAD 2.0 ontology-grounded Ask against prompt-only GraphRAG and CypherQA. | Waves E and F compare under C18 and 263 with matched models, corpora and budgets. Report strict and projected scores, evidence, abstention and cost apart from execution-only measurements. |
 | Cell 15 | CityBench and CSRBench streams and incremental views against Memgraph, RDFox and Materialize. | Wave E follows the write and replay contracts under 17 and 467. Check windows, late events, retractions and replay against recomputation, and report throughput, lag, bounds and recovery. |
 | Cell 16 | RepoBench-R and SWE-bench-lite codebase retrieval against vector RAG, Zoekt and SQLite-backed retrieval. | Wave F uses Demo 2.5’s manifest and pinned gold retrieval targets under equal budgets. Score recall, citation validity after renames and staleness separately from downstream task solving. |
@@ -639,18 +642,18 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [C06](specs/C06-clone-to-sandbox.md#outcome) | 45, 401 | Remote and archive clones preserve a chosen branch/commit's data, stored blank identities, prefixes and configuration while creating correct new lineage. Interrupted, corrupt or cancelled transfers publish no destination. Item 401 carries validation, stored queries and paused view definitions into in-memory clones. |
 | [C17](specs/C17-agent-memory.md#outcome) | 81 | Adopt the shared evidence profile with its source, review and independent-support acceptance queries; server model calls use the successor C18 contract. |
 | [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md#outcome) | 6, 15, 27, 81, 263, 914 | Finish evaluation, multimodal ingestion, verified rewrites, grounding and cold-process preparation. The named VALUES rewrite is available. Qualify remaining guarded cases against caller-visible data. Publish matching accuracy and latency evidence, preserving clarification for ambiguity and the original secret, budget and citation guarantees. |
-| [C25](specs/C25-evidence-and-assessments.md#outcome) | 81, 395, 340, 781, 809, 1315, 1316 | Extend the adopted record operations and integrate maintained analyses. Close refusal coverage, stale report marking, release and scheduled reconciliation with identity, authorization, retry and crash acceptance. |
+| [C25](specs/C25-evidence-and-assessments.md#outcome) | 81, 340, 781, 809, 1315, 1316 | Extend the adopted record operations and integrate maintained analyses. Close refusal coverage, stale report marking, release and scheduled reconciliation with identity, authorization, retry and crash acceptance. |
 | [C27](specs/C27-valid-time-profiles.md#outcome) | 341 | Add the temporal projection helper, event-time controls and expiry integration with interval, visibility and recovery acceptance. |
 | [C21](specs/C21-outbound-notifications.md#outcome) | 785 | Add schema bounds and the last two events (`repository.refresh.failed` and `backup.overdue` for a new policy whose scheduled runs never start). Delivery tests retain the retry, outbound, secret, disabled-channel, independent-channel and backup-failure guarantees. |
 | [C22](specs/C22-graph-rag-community-summaries.md#outcome) | 100, 260, 261, 262, 264 | Finish person-checked and broader-corpus evaluation, and validate global-question routing and schema-order decisions. Multiple report configurations follow C22b under 100, retaining shared spending and disclosure controls. |
 | [F03](specs/F03-full-text-search/SPEC.md#outcome) | 35, 50, 250, 251 | Add multi-field documents and close the named analyzer parity gaps. Verify tokens against the adopted Lucene references and preserve restricted-view scoring and query correctness across rebuilds and pins. |
 | [F04](specs/F04-vector-search.md#outcome) | 34, 82 | Deliver the chosen quantization modes, result caching and statistics. Measure catch-up, worker sizing and binary16 recall on all named distance distributions, and verify cancellation, version invalidation and memory ownership. |
-| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 61, 65, 401 | Restore whole-server and multi-dataset runs with consistent, versioned definitions and paused external work. Complete repository transfer, chunking adoption, optional retained-history capture and storage-retention controls, proving restored retained commits and preserving older backup readers. |
-| [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52, 395 | Complete pin rebasing, per-quad periods, graph feeds, expired-state reconstruction and settings history. Compare historical answers and diffs with fresh reconstruction through compaction and retention boundaries. Add bounded replay and permission preparation through item 395. |
+| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 65, 401, 1336, 1755 | Complete repository encryption workflows under 65, carry paused view definitions into in-memory clones under 401, detect and recover shadowed Object Lock versions under 1336, and settle the FastCDC default and reserved repository-zstd decisions under 1755. |
+| [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52 | Complete pin rebasing, per-quad periods, graph feeds, expired-state reconstruction and settings history. Compare historical answers and diffs with fresh reconstruction through compaction and retention boundaries. |
 | [F07](specs/F07-path-search.md#outcome) | 276 | Resolve or explicitly disposition the measured control costs without weakening visit budgets or zero-weight semantics. |
 | [F09](specs/F09-branches-and-merges.md#outcome) | 45 | Finish relink from the remote CLI and remote/archive cloning. Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
 | [F10](specs/F10-replication.md#13-replication-and-high-availability-design) | 74, 66 | Complete Phase 2a VM and Intel benchmark verification, then deliver Phases 2b and 3 for branch families, archiving, synchronous quorum and failover. Item 74 covers multi-transaction patches, mapped blank nodes and patch logs. |
-| [F11](specs/F11-encryption-at-rest.md#outcome) | 61, 65, 58, 59 | Finish key workflows and recovery, Phase 2 chunking and write-only age-recipient repositories, then live-file and derived-index encryption. Pass the remaining phase acceptance for provider outages, read-authority separation, rotation, locked states and format compatibility. Standard builds include repository encryption with protected keys on Linux and macOS; later phases remain open. |
+| [F11](specs/F11-encryption-at-rest.md#outcome) | 65, 58, 59, 1755 | Finish key workflows and recovery, Phase 2 chunking and write-only age-recipient repositories, then live-file and derived-index encryption. Pass the remaining phase acceptance for provider outages, read-authority separation, rotation, locked states and format compatibility. Standard builds include repository encryption with protected keys on Linux and macOS; later phases remain open. |
 | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | 17, 420–430, 528, 1294–1296, 1298, 530, 531, 221, 223, 224, 225, 226, 227, 265, 1346, 1347, 1348 | Complete graph and branch views, commit-time maintenance, transports, provenance and recursion, plus the named pattern-containment, worker, guard and server-limit gaps. Differential, crash and subscriber/load tests must cover inferred data and measured commit costs. |
 | [F14](specs/F14-graph-algorithms.md#outcome) | 8 | Finish Graphalytics acceptance, completion, background progress and the remaining algorithm surfaces. The C23 writer is item 36 and openCypher procedures are item 20, and each belongs to its own capability. Items 79 and 80 extend weighted betweenness as optional work, and the exact refusal boundaries stand until a broader domain is defined and independently validated. |
 | [F16](specs/F16-materialization-at-scale.md#outcome) | 9, 941, 942, 943 | Deliver the separate derived layer, canonical equality representatives and the remaining barrier-free and incremental-equality execution. Re-run the scale, differential, datatype and kept-closure memory gates, and settle the named small-change costs with matched measurements. |
@@ -668,7 +671,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [P03](specs/P03-query-extensions.md#outcome) | 25 | Complete dynamic registered dispatch, foreign callbacks, batching and the adopted aggregate arities. Verify captured-view access, duplicate invocation, error, cancellation and transaction behavior, and measure callback costs. |
 | [P04](specs/P04-jvm-bindings/SPEC.md#outcome) | 25, 32, 33, 58, 76, 405 | Complete the named callback, plan, integration-harness, metrics and release gaps with the accepted Jena contract tests. Keep fallback BGP batching and optional module/allocator/transaction choices explicit, and substantiate performance claims with matched bridge measurements. |
 | [P05](specs/P05-node-bindings.md#outcome) | 14, 32, 33, 44, 58, 329, 405 | Complete progress callbacks, reusable plans and publication/runtime acceptance while preserving RDF/JS terms, bounded streams and transaction hand-off. Record optional Wasm/UI-migration decisions separately, and retain full-consumption controls for the measured query/export costs. |
-| [X01](specs/X01-compression-codecs.md#outcome) | 61 | Record the reserved repository-zstd decision in F05. Preserve format and feature refusals and codec round-trip tests. |
+| [X01](specs/X01-compression-codecs.md#outcome) | 1755 | Record the reserved repository-zstd decision in F05. Preserve format and feature refusals and codec round-trip tests. |
 | [X05](specs/X05-streaming-query-execution.md#outcome) | 7, 84 | Finish the named fallback-demand, aggregate, early-output, UI and buffering gaps, and settle large-plan and serialization costs. Preserve eager/cursor equivalence, cumulative budgets and disconnect cancellation, widening defaults only after measured adoption gates. |
 | [X06](specs/X06-benchmark-coverage.md#outcome) | 1, 8, 91, 290, 291, 292, 293, 299, 306, 328, 575, 576, 577, 1082, 1083 | Finish the later benchmark batches, 100M BSBM, BI-driver reruns, noise controls and reproducible table regeneration. Retain the named cost checks and comparison inventory, accepting documented close cases without requiring every engine comparison to be a win. |
 | [X07](specs/X07-cold-sparse-reads.md#outcome) | 7, 516, 572, 573, 574, 1273, 1274 | Finish the remaining I/O reporting, the counter-cost gate and the follow-ups on the first query after an idle start, dense exports at 1.01B and the warm cost of the rebuilt binary, while treating unachieved stretch targets and read-ahead tradeoffs explicitly. |
@@ -676,7 +679,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [X09](specs/X09-group-commit-by-default.md#outcome) | 170, 448 | Settle the reader tail of the parallel checkpoint and the small costs that the gates accept. Retain durability, crash recovery and the documented legacy-header limits while testing all indexed dataset classes. |
 | [X11](specs/X11-index-compression-and-predicate-patterns.md#outcome) | 160, 241 | Address the named lookup costs. Keep FSST optional until its adoption gates pass. |
 | [X12](specs/X12-release-engineering.md#outcome) | 58, 59, 60 | Complete unified versions, artifact publication and platform coverage, then the HTTP/CLI/library stability policy and checks. Release validation must exercise installed artifacts and older-format fixtures, including verbose version/capability reporting and required feature flags. |
-| [U02](specs/U02-shape-driven-forms/SPEC.md#outcome) | 612, 613, 614, 615, 395 | Add node-level `sh:or` and `sh:xone` sub-forms, editable nested values through complex paths, blank-named graph contexts with admission for model sources, and the remaining target and query producers. Adopt item 395's controlled scan and decode seam. Keep previews, guards, graph-specific conflicts and branch saves tested against the candidate state. |
+| [U02](specs/U02-shape-driven-forms/SPEC.md#outcome) | 612, 613, 614, 615 | Add node-level `sh:or` and `sh:xone` sub-forms, editable nested values through complex paths, blank-named graph contexts with admission for model sources, and the remaining target and query producers. Keep previews, guards, graph-specific conflicts and branch saves tested against the candidate state. |
 | [U04](specs/U04-live-query-profiling.md#outcome) | 27 | Deliver live registry/progress, cancellation by id, hot spots and stop/explain, then integrate verified C18 rewrites. Test redaction and running/completed state transitions while retaining the shipped static overlay. |
 | [U06](specs/U06-large-graph-rendering.md#outcome) | 29 | Deliver cached server layouts and versioned binary transfer, then pass the named GPU frame-rate and large-graph limits. Verify access-filtered grouping, cancellation and bounded transfer on the supported graph sizes. |
 | [U07](specs/U07-data-quality-and-schema-diagram.md#outcome) | 31, 120, 121 | Build per-commit quality records, backfill, introducing-commit search and the schema diagram. Move overlays to the retained record and verify focus-scoped fix previews against the complete candidate validation result. |
@@ -719,7 +722,7 @@ when related work would otherwise repeat a comparison or implementation.
 | Locality and mapping | Items 1731 and 1733 own locality and semantic SSSOM certification under 457. MIREOT and import refresh are separate from locality. SSSOM interchange and candidate matching remain independent of semantic proof and clash probes. |
 | Derivation and witnesses | Items 18, 429, 836 and 555–558 share rule names, input identity and coverage tests. They retain online explanation, view provenance, record and witness obligations. Item 1732 owns offline certification. |
 | Views and live queries | Item 224 owns the cap used by 423's transport. Item 221 supplies the inferred input to 429's provenance. Exercise each check independently. |
-| Release and backup | Items 58 and 59 own package and server artifacts and share 800's platform and installed-artifact checklist. Item 61 owns chunking and repository acceptance, and 65 owns encryption, key behavior and key recovery. |
+| Release and backup | Items 58 and 59 own package and server artifacts and share 800's platform and installed-artifact checklist. Item 1755 owns the FastCDC default and reserved repository-zstd decisions, item 1336 owns shadowed Object Lock recovery, and 65 owns encryption, key behavior and key recovery. |
 
 ## Tier 1: now
 
@@ -737,8 +740,7 @@ continues within its caller-visible evidence and measured-latency scope.
 | 781 | **Claims ingestion refusal coverage.** The claims mode has tests for an unwound publication, a moved head and its replans, but none for a commit guard that refuses the batch, for a persistent dataset reopened after a refused or interrupted batch, or for the `candidates` it reports for new entities. Add those regressions and check that the C18 source, the chunks and the evidence records stay unwritten together. | [C25](specs/C25-evidence-and-assessments.md#ingestion-into-claim-proposals) | S | Low |
 | 785 | **Notification schema bounds and the last two events.** The OpenAPI schemas of the `notifications` kind leave out the bounds on tags, recipients and channels that the server checks, and the `repeatEvery` pattern refuses some durations the server takes while it allows `0s`, which the server refuses. Add the bounds the schema can express, align the pattern with the server's duration parser, and extend the schema parity test to the server's validation and its boundary cases. Two events also remain. A dataset event, `repository.refresh.failed`, is raised when the background repository refresh fails a number of consecutive times that the dataset's settings choose, and repeats at most every `repeatEvery` until a refresh succeeds. `backup.overdue` counts missed scheduled instants from the time a policy was enabled when it has no success yet, so a new policy whose runs never start raises it. Both rules go into C21 §3.1 first. | [C21](specs/C21-outbound-notifications.md#outcome) | S–M | Low |
 | 396 | **Shared entity managed integration.** Bounded private offline replay and selected fixture mappings are available. Integrate with actual C25 managed review and protected records, C27 authenticated availability, C26 durable publication and F22 freshness while preserving exact causal inputs, conflicts, scopes and historical views. Validate through the store and the shipped shapes, and charge each input byte once, replacing the private validator and its conservative accounting. | [A01](specs/A01-shared-entity-representation/README.md) | M–L | High |
-| 395 | **Bounded preparation of read views.** Capped historical snapshots preserve exact retained origins, bounded Rust permission masks support graph, predicate and class rules with the built-in disclosure guard, and the shared authorized commit-pinned read contract enforces controlled preparation without unbounded fallback. Complete protection-pattern planning and retained nested-provider accounting. Adopt the shared preparation budget in guarded Dataset queries and U02 readers, as exact evidence references and the shared read contract already do. On adoption, replace the controlled term decoder with the existing key decoder for graph and predicate names, and reconsider the bounded cache-key formatter, private containers and linear mask-cache scan, which currently have no production callers. | [C29](specs/C29-bounded-view-preparation/README.md) | M | High |
-| 409 | **Controlled preparation cost follow-ups.** A cold controlled disclosure index skips repeated graph and footprint pairs, but rows with distinct pairs still cost about 4.5 times the legacy index because each one decodes, copies and hashes its names. Reduce that per-row cost before guarded callers adopt the provider. Legacy masks now meter their delta writes, and loaded-host runs showed no difference outside noise, so confirm on a quiet Intel host that legacy mask preparation is no slower. | [C29](specs/C29-bounded-view-preparation/SPEC.md#outcome) | S | Medium |
+| 409 | **Controlled preparation cost follow-ups.** A cold controlled disclosure index skips repeated graph and footprint pairs, but rows with distinct pairs still cost about 4.5 times the legacy index because each one decodes, copies and hashes its names. Reduce that per-row cost for guarded callers. Legacy masks now meter their delta writes, and loaded-host runs showed no difference outside noise, so confirm on a quiet Intel host that legacy mask preparation is no slower. | [C29](specs/C29-bounded-view-preparation/SPEC.md#outcome) | S | Medium |
 | 899 | **Analysis publication kind for jobs.** A registered kind whose publication applies F22's unchanged-input and freshness checks under the writer, so a maintained analysis runs as a durable job. It depends on items 339 and 340. | [C26](specs/C26-durable-jobs-and-delivery.md#43-publication) | M | Medium |
 | 900 | **Batch publication kind for jobs.** A registered kind whose publication verifies a pinned C23 iterator identity, a fenced batch position and the prior checkpoint, so a batched update runs as a sequence of idempotent publications. It depends on item 339. | [C26](specs/C26-durable-jobs-and-delivery.md#batch-publication-acceptance) | M | Medium |
 | 901 | **Job handles in the bindings, MCP and the UI.** Python, Node and JVM handles mirror `Dataset::jobs()`, MCP exposes redacted inspection, and the UI gains job and delivery pages. Existing task routes link to a durable job where one exists. | [C26](specs/C26-durable-jobs-and-delivery.md#9-delivery-phases) | M | Medium |
@@ -753,7 +755,7 @@ continues within its caller-visible evidence and measured-latency scope.
 | 59 | **Server binaries and published container images.** An unpublished GNU x86_64 archive pipeline passes packaging and installed persistence checks on pinned Debian 11 and Rocky Linux 8 runtimes. Other platforms, provenance, releases and container publication remain. The HTTP client should start without a system CA store, and the candidate workflow should run on demand, on a schedule and for packaging changes, with tests that import its preflight script. Item 479 established the format cutoff ahead of publication. | [X12](specs/X12-release-engineering.md) | M | High |
 | 800 | **A glibc floor for the server and JVM native builds.** The server and the JVM native library build on GitHub's ubuntu-24.04 runners and link against its glibc 2.39, so they do not run on RHEL 8 or 9, Debian 12 or Ubuntu 22.04. The Python wheels already target manylinux_2_28 and the Node addons build for glibc and musl. Build the server and JVM natives against a stated floor, such as a manylinux_2_28 container or a glibc version target, add a static musl server build, and check each artifact's required symbol versions in CI. It lands with the release work of item 59. | [X12](specs/X12-release-engineering.md) | S | Low |
 | 60 | **API stability policy.** HTTP and standard CLI development-baseline checks run alongside output and status scenarios for query, update, check and map. Library and binding comparisons, wider CLI coverage, MCP and metrics guards, deprecation signals and release baseline integration remain under X12 Phase 4. | [X12](specs/X12-release-engineering.md) | S–M | High |
-| 61 | **Backup completion.** The repository library supports verified copy, opt-in FastCDC, S3 storage classes and Object Lock. Repository zstd stays reserved. Whole-server and multi-dataset runs, remote CLI and repository management wiring remain, along with capture and restore of optional retained generations and pins. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#roadmap-follow-ups-2026-10-12), [X01](specs/X01-compression-codecs.md#remaining-codec-decisions) | L | High |
+| 1755 | **Backup chunking and codec decisions.** Opt-in FastCDC vocabulary chunking and raw/LZ4 repository storage are available, and the reserved zstd tag refuses cleanly. Measure the F11 §6.4 30% upload-reduction gate across compactions before enabling FastCDC by default, and record either comparative evidence or a maintainer decision for the reserved repository zstd codec. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#roadmap-follow-ups-2026-10-12), [F11](specs/F11-encryption-at-rest.md#64-the-gate), [X01](specs/X01-compression-codecs.md#remaining-codec-decisions) | S | Low |
 | 1335 | **Restore dataset index policy.** Include the versioned `index-settings.json` runtime layer in physical backups. Verify that a restore preserves the choices for future builds and refuses unsupported policy versions before publication. | [X11](specs/X11-index-compression-and-predicate-patterns.md#dataset-local-settings) | S | Medium |
 | 1336 | **Object Lock version visibility.** An unconditional S3 write can shadow a protected object version. Detect shadowed backup manifests and blobs and provide a verified recovery path to the protected versions. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#object-lock-version-visibility) | M | Medium |
 | 263 | **Ask on DBpedia.** Ask grounding lists the predicates that the question's entities and classes use, links by popularity and asks for one predicate per relation. With the exploration repair, on 150 held-out QALD-9-plus questions the current build answers 95 to 113 across six Claude and OpenAI models, against 41 to 72 before, and GPT-6 Luna answers 106 at $0.0021 a question, within the noise of the best model. A gold resource missing from the prompt remains the main cause of wrong answers, followed by query shape, with genuine ambiguity kept as a clarification. Changes need offline and end-to-end checks. | [C18](specs/C18-natural-language-questions-and-ingest/OUTCOME.md#ask-grounding-from-predicate-use-item-263) | M | High |
@@ -774,7 +776,7 @@ continues within its caller-visible evidence and measured-latency scope.
 | 18 | **Explanations.** Provenance-aware protections with `reviewedOnly` over derived facts. Demand derivation trees, bounded why-not searches, entailment diffs and minimal justifications are available. Phase 3 reads the reasoner witnesses of item 416, which use F13's provenance algebra. | [F18](specs/F18-explanations-and-entailment-diffs.md) | M–L | High |
 | 24 | **GeoSPARQL completion (server CLI exposure).** Expose `--geo-grids DIR` in the server CLI to load operator-supplied NTv2 and NADCON datum shift grids via `sparkles_geometry::crs::register_grid_dir`. Per-row nearest-neighbour joins, QLever's `spatialSearch:` syntax, metric-property rewrites, polygon approximations in versioned index format v2, exact Helmert shifts, non-WGS 84 geographic CRSs, grid-based datum shifts, and densified curved GML segments are implemented in `sparkles-geometry` and `sparkles-core`; exact arithmetic on curves, GML solids, 3D constructions, and splitting lines at crossings are not adopted. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | S | Medium |
 | 100 | **Reports for distinct audiences.** Planned named GraphRAG configurations have separate principals, projections, guarded reports and review histories, with an explicit default and shared dataset spending limits. | [C22b](specs/C22b-report-configurations.md) | M | High |
-| 65 | **Encryption.** Finish key workflows, Vault/cloud KMS and recovery export, then Phase 2 write-only age-recipient repositories and age identities. Phase 3 live-dataset and Phase 4 derived-index encryption follow; item 61 owns the shared chunking gate. A delayed initializer with the wrong key should remove its own leftover intent, and the marker-attachment branches should share one helper. | [F11](specs/F11-encryption-at-rest.md#roadmap-follow-ups-2026-10-12) | L–XL | High |
+| 65 | **Encryption.** Finish key workflows, Vault/cloud KMS and recovery export, then Phase 2 write-only age-recipient repositories and age identities. Phase 3 live-dataset and Phase 4 derived-index encryption follow; item 1755 owns the shared chunking gate. A delayed initializer with the wrong key should remove its own leftover intent, and the marker-attachment branches should share one helper. | [F11](specs/F11-encryption-at-rest.md#roadmap-follow-ups-2026-10-12) | L–XL | High |
 | 7 | **Batch-oriented execution and disk spill.** Spill is on by default and the full-scale spill matrix passes. [Intel timing and concurrent decode-ahead checks](#remaining-work-for-item-7) remain. | [X08](specs/X08-disk-spill-and-server-memory.md) Phase 2, [X05](specs/X05-streaming-query-execution.md#roadmap-follow-ups-2026-10-12) | L | Very high |
 | 453 | **Unified executor.** This parent indexes the [numbered phases](#numbered-phases-of-items-453-455-and-456) and the [X14 plan](specs/X14-unified-executor/PLAN.md). Finish the remaining accounting, execution and merge gates after items 7, 293 and 534. | [X14](specs/X14-unified-executor/README.md) | XL | Very high |
 | 454 | **Join algorithms and estimation.** Extend existing DPccp, leapfrog and partial factorization with scalable global plan choice and factorized results. Qualify sampling, skew and other estimates in items 697–705, adaptive re-optimization, OPTIONAL reordering and reachability indexing against the X15 cost gates. | [X15](specs/X15-join-algorithms-and-estimation/README.md) | XL | High |

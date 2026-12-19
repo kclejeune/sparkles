@@ -2536,15 +2536,19 @@ sparkles backup repo list
 sparkles backup repo show local
 sparkles backup repo test local
 sparkles backup repo verify local --level data    # every backup, plus orphaned blobs
+sparkles backup repo copy local archive [--dataset ds] [--since 2026-10-01T00:00:00Z]
 sparkles backup repo gc local --dry-run --grace 24h # report unreferenced blobs
 sparkles backup repo locks local [--break ID]
-sparkles backup create  --loc db --repo local [--name N] [--note T] [--dataset NAME]  # refused while a server has db open
+sparkles backup create  --loc db --repo local [--name N] [--note T] [--dataset NAME] [--include-history]  # refused while a server has db open
+sparkles backup create  --data /srv/sparkles --whole-server --repo local [--dataset ds1,ds2]  # offline catalog run
+sparkles backup create  --server https://kg.example --repo local --whole-server [--no-wait]    # remote server run using saved credentials
 sparkles backup create  --loc db --branch dev --repo local  # standalone capture of dev
 sparkles backup list    --repo file:///srv/backups/r [--dataset ds | --dataset-id UUID] [--policy P]
 sparkles backup show    --repo local b2
 sparkles backup verify  --repo local b2 --level restore   # exists | data | restore; exit 1 on failure
 sparkles backup restore --repo local b2 --to /srv/dr/ds [--replace]
 sparkles backup restore --repo local b2 --data /srv/sparkles [--as ds]  # into a stopped server
+sparkles backup restore-server nightly --repo local --data /srv/sparkles-restored  # offline server or multi-dataset run into an empty directory
 sparkles backup delete  --repo local b1          # blobs go at the next gc
 sparkles backup policy list | show P | history P # policies of the config file
 sparkles backup policy run P --data /srv/sparkles --backup-config backup.toml [--json]
@@ -2552,7 +2556,29 @@ sparkles backup policy preview '30 2 * * *' --tz Europe/Berlin [--count 5]
 ```
 
 `sparkles backup repo remove local` removes the entry from the backup config file and
-leaves the repository contents alone.
+leaves the repository contents alone. `sparkles backup repo add` also accepts `--fastcdc`
+to require FastCDC vocabulary chunking and S3 options (`--storage-class`, `--object-lock`,
+`--retention-days` and `--legal-hold`) that Sparkles pins in a companion
+`*.storage.json` file and checks on every repository open. Passing `--server URL` (with
+optional `--no-wait` and `--insecure`) runs `backup create`, `list`, `show`, `restore`,
+`verify` and `delete`, as well as `repo list`, `show`, `test`, `verify`, `copy`, `gc` and
+`locks`, against a running server with saved credentials.
+
+Whole-server and multi-dataset runs publish as one atomic manifest and restore offline
+with `sparkles backup restore-server` (alias `restore-run`) into an absent or empty data
+directory. Restore quarantines backup policies, repository registrations with their
+storage sidecars, notifications, watches, connections, `models.json` and dataset
+`vector.json` embedding settings under `restore-paused/` so startup starts no external
+work; stop the server and move selected files back to their active relative paths to
+resume them. Server runs capture `auth/tokens.json` and sealed files under `secrets/`, while
+excluding `secrets.key` (generated inside `<data>` by default unless `--secrets-key`
+supplies an external key or disables sealing). Operators must keep an independent copy
+of `secrets.key` (or supply `--secrets-key`) alongside operator-managed files outside
+`<data>` (`auth.toml`, `--backup-config` TOML files, `--settings` files and repository
+encryption keys) to recover a server. Passing `--include-history` (`--history`) on a persistent
+`main` dataset includes retained generations, named snapshot pins and `history.json`,
+verifying each generation on restore and resuming retention expiry at the first normal
+open.
 
 `restore --identity auto|new|keep` picks the dataset id. `auto` keeps the id unless a
 dataset in the target data directory already has it. `--check quick|full|none` picks the

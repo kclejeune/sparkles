@@ -1093,10 +1093,12 @@ writing any, and refuse while a server holds the catalog lock. `unseal` keeps
 
 Sealing needs the `backup` feature, which is a default feature, because the sealer lives
 in `sparkles-backup` as designed. A server built without `backup` keeps plaintext values
-and refuses `--secrets-key` other than `none` at the start. Server backups do not exist
-yet (item 61), so nothing copies `secrets.key` into a repository today. Dataset backups
-capture only dataset directories, and `SECRETS_KEY_FILE` names the file that item 61's
-manifest must leave out. The previous release's binary is not available to the tests, so
+and refuses `--secrets-key` other than `none` at the start. At item 68 delivery, server
+backups did not exist yet; whole-server backups later shipped under
+[F05](F05-snapshot-repositories/OUTCOME.md#whole-server-runs-remote-cli-repository-controls-and-retained-history-item-61)
+(`4966529a1`), capturing sealed files from `secrets/` while excluding `secrets.key`
+(`SECRETS_KEY_FILE`) as required. Dataset backups capture only dataset directories. The
+previous release's binary is not available to the tests, so
 `unseal` is followed by a start with `--secrets-key none`, whose `prepare` reads plaintext
 values exactly as the previous release does. The tests are `generated_secrets_key`,
 `sealed_runtime_secrets` and `unseal_and_rekey` in `settings/server_tests.rs`,
