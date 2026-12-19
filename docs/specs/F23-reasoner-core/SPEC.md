@@ -1118,8 +1118,8 @@ can later store these witnesses in columnar form, under roadmap item 556. With
 witnesses off, LUBM and OWL2Bench materializations derived the same facts with the same
 peak heap as the build before them. Their medians on a Namespace host ranged from 0.3%
 faster to 7% slower and their means were within 3%, although the path without witnesses
-only checks an option. Roadmap item 554 checks the difference on an Intel host.
-The [reasoning results](../../benchmarks/reasoning/RESULTS.md#reasoner-witnesses) give
+only checks an option; that unconfirmed Namespace-only reading requires no open roadmap
+follow-up. The [reasoning results](../../benchmarks/reasoning/RESULTS.md#reasoner-witnesses) give
 the measurements.
 
 ### Maintained derivation contract

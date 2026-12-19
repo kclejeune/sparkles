@@ -1488,9 +1488,9 @@ costs, including possible code-placement effects. Durable single writes remain o
 
 The Namespace guard against `a5847311` used matching compiler signatures and returned
 the same answers for every query. It passed the regression threshold while accepting
-small increases for `class-predicates`, `exists-join` and `two-hop-count`. These effects
-remain unconfirmed on Intel. Roadmap item 299 tracks matched Intel checks and a fix for
-any confirmed cost. The screen does not establish current parity with other engines.
+small increases for `class-predicates`, `exists-join` and `two-hop-count`. These
+unconfirmed Namespace-only effects require no open roadmap item. The screen does not
+establish current parity with other engines.
 
 ### Independent BSBM answer checks
 
@@ -1566,10 +1566,9 @@ one. The first screen flagged `count-all`, `distinct-obj`, `employee-docs` and
 them, with server ratios from 0.979 to 1.004 and client ratios from 0.991 to 1.003.
 These timings do not establish significance or a cost on Intel.
 
-The gate accepts the remaining small increases while roadmap item 328 tracks their
-Intel confirmation. This includes noise candidates and client-only variation. The
-ratios below use the longer rerun for its four queries and the initial screen otherwise.
-The existing items 299 and 306 remain open for their recorded comparisons.
+The gate accepts the remaining small increases while the consolidated item 1754
+ledger tracks confirmed Intel observations (absorbing earlier items 306 and 328).
+The ratios below use the longer rerun for its four queries and the initial screen otherwise.
 
 | Query | Server B/A | Client B/A |
 |---|---:|---:|

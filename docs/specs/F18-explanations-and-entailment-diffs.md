@@ -699,9 +699,10 @@ the witnesses held 1,753 MiB and 67% of the facts were truncated. OWL2Bench with
 university did not fit in 11 GB of address space. A change of 1,000 triples over the kept
 RDFS closure took 5.3 s with witnesses against 12 ms without them, and the kept closure
 grew from 83 to 849 MiB. A run without witnesses derived the same facts with the same peak
-heap as the build before them. Roadmap items 555 and 556 address the time
-and the memory, and item 557 the facts that are truncated because their instances
-hide supports.
+heap as the build before them. Roadmap item 836 replaces inline witness construction with
+columnar derivation records in the F23 derived tier, item 556 retains persisting those
+records with the stored closure, and item 557 retains exact witnesses through negation and
+hidden supports.
 
 The truncation flag is sound but not always the least one. A truncated premise keeps the
 first supports in a fixed order, and which supports those are can depend on the order in

@@ -30,14 +30,14 @@ measured, for many-dataset and serverless deployments.
 
 **Tiered storage with object-store-backed cold generations.** Upload immutable generations to S3-compatible storage after compaction, fetch a cold generation as whole segments into a local disk cache and memory-map it from there, and keep WAL, delta and vocabulary local. There are no range reads and no second block cache beside memory mapping. S3 serves backups only, item 4 covers cold local reads and item 237 covers Parquet sources. Datasets larger than local disk and shared bases need it. It depends on items 4 and 61.
 
-**Scale-to-zero with lazy dataset open and idle unload.** Open datasets on first use, unload idle datasets and idle branch stores and reopen them lazily, and start cold from object storage for a serverless shape. Every opened branch stays resident until server stop today (F09 §10). P06 open question 2 measured lazy opening and found no justification at current scale, so this reopens that question for many-dataset and serverless deployments. It depends on item 402.
+**Scale-to-zero with lazy dataset open and idle unload.** Open datasets on first use, unload idle datasets and idle branch stores and reopen them lazily, and start cold from object storage for a serverless shape. Every opened branch stays resident until server stop today (F09 §10). P06 open question 2 measured lazy opening and found no justification at current scale, so this reopens that question for many-dataset and serverless deployments. It builds on C01's delivered startup states.
 
 ## Dependencies
 
 * The consolidated layout of [X16](../X16-storage-consolidation/README.md) and
   [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
 * Item 4 for cold local reads and item 61 for the object-store backends that backups use.
-* Item 402 for startup states, which lazy opening extends.
+* [C01](../C01-observability-and-budgets.md#outcome) for delivered startup states, which lazy opening extends.
 
 ## Acceptance gates
 

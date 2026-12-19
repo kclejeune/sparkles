@@ -2825,8 +2825,8 @@ external-delivery safety across backups, captures and live failover.
 
 #### Degraded readiness and unknown-head states under C01 and item 402
 
-Follower readiness integrates directly with [C01](C01-observability-and-budgets.md) and
-roadmap item 402's per-dataset state machine (`opening`, `open`, `degraded`, `failed`).
+Follower readiness integrates directly with [C01](C01-observability-and-budgets.md)'s
+delivered per-dataset state machine (`opening`, `open`, `degraded`, `failed`).
 As defined in §13.3, `lagMs` measures the elapsed `CLOCK_BOOTTIME` duration since the
 follower first observed a primary head ahead of its durable applied head, returning `0`
 once caught up. Because a caught-up follower that loses network contact before learning

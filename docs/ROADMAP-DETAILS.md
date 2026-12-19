@@ -107,42 +107,50 @@ the integrated executor before adopting either change under 454 or 857.
 ## Delivery priorities
 
 Keep a single editor for each shared manifest, store hook, fixture, server
-registration and generated client. Time both revisions on the same quiet host.
-Review the consolidated current-`main` query regression ledger in 1754, the
-encoder and demand-closure costs in 1195 and 1244, the persistent-map costs in
-1246 and the F24 EL/Horn layout and timing ledger in 1028 before Wave D and
-Wave E integration (2026-12-31). Missing evidence leaves a recovery open.
+registration and generated client. Time both revisions on the same quiet Intel
+host. Wave D prioritizes the >5% algorithmic regressions in item 1754, the
+encoder and demand-closure costs in 1195 and 1244, and the persistent-map check
+in 1246, while the sub-5% / zero-instruction query entries in 1754 and the F24
+EL/Horn layout ledger in 1028 remain intact for post-merge re-baseline in
+Wave G.
 
-After the delivery checks, Wave D finishes the shared contracts and qualifies
-the baselines. Wave E tests them at scale and delivers the agent memory
-reference workflow. Wave F proves the adopted release scope on installed
-artifacts and through restore. Wave G uses the evidence from those workloads to
-decide which extensions to adopt. The existing correctness, conformance,
-performance and resource gates apply throughout.
+After the delivery checks, Waves D through F deliver **223 active v1 items**
+organized into **31 conflict-free workstreams** (`D1`–`D12`, `E1`–`E10`,
+`F1`–`F9`) across **9 parallel execution batches**. Wave G holds **310
+evidence-gated post-release items** and the deferred tail phases of narrowed v1
+umbrellas so that multi-quarter rewrites and speculative breadth do not block
+the initial release. The existing correctness, conformance, performance and
+resource gates apply throughout.
 
 ### Release
 
 The first release fixes the reader compatibility window and includes F05
 whole-server and multi-dataset backup. The delivered X16 Phase 1 format cutoff
 and dataset-local codec settings in 343 provide the baseline. Publish language
-packages under 58 and server binaries and containers under 59 after Wave F
-passes. Later X12 compatibility checks in 60 may follow the first release. Later
-encryption phases in 65, replication implementation in 66 and the work in 47, 92,
-466, 468 and 785 follow the release. Wave E delivers a bounded agent reference
-workflow ahead of the broader ecosystem work in 468.
+packages under 58 (Linux, macOS and Windows x64/arm64 plus Python async admin
+coverage) and server binaries and containers under 59 after Wave F passes.
+Extended X12 compatibility checks in 60 (deprecation signaling and metrics/MCP
+harnesses), later encryption phases in 65, replication implementation in 66 and
+the work in 47, 92, 466, 468 and 785 follow the release in Wave G. Wave E
+delivers a bounded agent reference workflow (Demo 2.1) ahead of broader
+ecosystem work in 468.
 
 ### Engine, memory and ontology prerequisites
 
 #### Wave A. Engine quality and consolidation
 
-Items 7 and 453 carry the remaining executor and conformance work into Wave D.
-Wave E uses the qualified baselines to select measured engine improvements.
+Items 7 and 453 carry the remaining executor, charged-buffer and conformance
+work into Wave D (`D5`, `D10`). Wave E uses the qualified post-merge baselines
+to select measured engine improvements, while bounded exchange (857), ripple
+joins (947, 952), parallel grouping tuning (1066) and factorized join
+estimation (454) move to Wave G.
 
 #### Wave B. Memory and entities
 
 C25 evidence and C27 time semantics underpin the remaining work in 81, 341 and
-396. Wave D extends the authorized read and publication contracts that Wave E
-uses for agent memory.
+396 (`D1`, `D12`). Wave D extends the authorized read and publication contracts
+that Wave E uses for agent memory (Demo 2.1) and Phase 1–2 maintained analyses
+(340, 899).
 
 #### Wave C. Ontology and data platform
 
@@ -151,113 +159,80 @@ editing. Verified catalog loads, gate suites, protected merges and Git ref
 imports provide the baseline for 458–460. Local publishing is available under
 item 461. [Publishing Outcome](specs/C32-linked-data-publishing/SPEC.md#outcome)
 
-Item 457 covers complete Manchester documents, refactoring, semantic diffs,
-RDF-to-OWL and SHACL translation, the external DL bridge, arbitrary-axiom
-justifications and repairs, and the U07/U12 schema diagram. Items 1380 and 1381
-cover classifier-backed frames. Items 1731 and 1733 cover locality extraction
-and semantic SSSOM certification.
+Item 457 delivers its v1 core in `F4`: complete Manchester documents,
+refactoring, semantic diffs, the external DL bridge, arbitrary-axiom
+justifications and the read-only U07/U12 schema diagram, paired with
+classifier-backed frames in 1380 and 1381 (`E9`). OML textual import (977),
+locality extraction (1731), semantic SSSOM certification (1733) and
+OWL-to-SHACL closed-world compilation (1330) are deferred to Wave G.
 
-Catalog work includes credentialed ingestion, vocabulary usage and deprecation,
-and branch lock-bump proposals. Source storage builds on F05's repository
-backends, reservations use 81, monitoring uses C26 and X18 follows 455.
-Protected merges still need non-semantic usage checks, check records, comments,
-an embedded CI runner and status checks. Items 1655–1659 cover vocabulary
-governance extensions.
+Catalog v1 work in 458 (`E5`) covers verified credentialed ingestion, resumable
+downloads (1390), manifest retention past commit pruning (1391), search and
+OLS4 licence gates (1470, 1472) and vocabulary lock-bump proposals needed by
+Demo 2.4. Automatic remote mirroring, X18 fragment composition (following 455),
+offline copy licence gates (1471) and Croissant export (526) are deferred to
+Wave G. Protected merges in 459 (`E6`, `F1`, `F5`) deliver merge requests
+(1139), preview verdicts (1375), lint checks (1138), managed runs-graph
+registration (1378), configurable gate bounds (1455), CLI/MCP/binding controls
+(1376) and UI controls (1456). Gated replays (1377), graph-restricted MCP
+merges (1457), assertion-aware checks (1163), semantic conservativity gates
+(1730) and multi-vocabulary per-branch governance extensions (1655–1659) are
+deferred to Wave G.
 
 Native classification uses input-selected attempts, retained classifications
-and affected-module maintenance. Item 603 tracks the remaining engine,
-coverage and speed work. Item 1220 covers the proof, 1705 the rooted coverage
-and failed attempts, 1540 the rooted scheduling gate, and 1028 and 1621 the
-remaining EL/Horn layout and Horn-with-individuals timing cells. The
-[native DL milestone](#native-dl-acceptance) records its exit.
+and affected-module maintenance. For v1, item 603 (`D8`, `E9`) closes the
+union-universal realization soundness fix (1746), pre-allocation memory
+admission (1264, 1299, 1598), unmapped-triple hygiene (1309) and quiet Intel
+default-route confirmations (1605, 1690, 1621), keeping DL explicitly bounded
+with strict refusal alongside the external DL bridge. Full DL tableau search
+(895), the global rooted selection proof (1220), counted wine ablations (1705),
+rooted scheduling cases (1540), root-unit development files (1410), the EL/Horn
+layout ledger (1028) and the ORE outlier tail are deferred to Wave G. See
+[Native DL acceptance](#native-dl-acceptance).
 
 ### Wave D. Core database and standards completeness
 
-1. Extend the authorized, commit-pinned contract across 81 (including C25
-   refusal, stale-report and foreign-hold work in 781, 809, 1315 and 1316) and
-   341 on top of C29's bounded read-view preparation. Carry snapshot or branch
-   identity, current grants, review and matching policies, valid and
-   first-available times, retained evidence and partial or fallback status
-   through queries, text and vector candidates, history, views, jobs and tools.
-   Check changed grants and policies, and enforce the expected commit or branch
-   head at the write boundary. Apply the contract in 49 (C15 write previews),
-   50, 52, 75, 409, 539 (F21 ontology read budget and controls), 754 (branch
-   transaction ownership), 902, 903, 1264, 1346–1348 (view access containment),
-   1496–1498 (durable classification budget, off-writer publication and submitter
-   recheck), 1600 (Git sync lease fencing), 18 and the
-   [witness work under item 17](#parts-of-item-17).
-2. Qualify writes and publication through X06, 600, 1490, 996 and 226 (the
-   view-free and change-ring baseline preceding 421). Include bounded compaction
-   and reload under 14 and 455, global live-query caps in 224, lazy `ViewRows`
-   streaming in 430, and storage integrity checks in 848, 849 and 1178. Check
-   writer, outbox, history and view fences together. Build on the delivered C26
-   durable-jobs ledger, outbox and schedules for the remaining publication and
-   lifecycle work in 899, 900, 903 and 934–936. Items 52, 74 and 467 share a
-   retained-position and replay contract.
-3. Finish the maintained derivation contract across 17, 456, 836 and 837 for
-   18, 19 and 958. Under 17, connect delivered F13 reasoner witnesses to item 18
-   Phase 3, complete witness optimization and accounting in 555–558, and reuse
-   the delivered fixed-point operator for item 19 Phase 3. Close F17 demand and
-   QL follow-ups in 190, 193 and 1740, demand-closure costs in 1244, and
-   post-836/837 derived-tier and pool verification in 941–943. Compare
-   maintained and fallback answers with bounded full recomputation. Start 340
-   with pinned full recomputation over C26 durable jobs, and apply current-grant
-   and restore checks to recurring publication. Offline fixtures in 396 can
-   qualify before managed integration. F24 classification and F23 reasoning
-   share F21's axiom model and have separate engine acceptance.
-4. Close 7 and bring 293, 534, 1195 and 1754 through their gates, alongside
-   large-plan and X19 charged-buffer work in 84, 1185, 1187 and 1192, before the
-   453/X14 merge. The delivered X06/X14 rewrite and regression gates still
-   apply. After the merge, confirm the Step 4 results for 454 and 857 on the
-   integrated executor. Name BSBM BI driver failures and SP²Bench answer gaps
-   separately from engine limits before changing defaults. Item 14 and 455 can
-   design workloads independently. Integrate cursor and budget changes in
-   dependency order.
-5. Establish backup, index-policy restore, Object Lock version-visibility,
-   failing-view backup and object-store conformance baselines across F05/X06,
-   442, 1335–1336, 1737 and 1755 (C01 degraded auxiliary-index reporting and WAL
-   replay progress have shipped; item 402 retains only the optional quiet Intel
-   startup timing check). Qualify installed artifacts under 58–60 and 800,
-   respecting item 65's encryption boundaries.
+Wave D closes shared contracts, storage integrity, charged buffers, the X14
+unified executor merge, the F23 reasoner maintenance core, view containment,
+ontology read/memory admission, explanations, shared entities and Phase 1–2
+maintained analyses across 12 conflict-free workstreams (91 items).
+
+| Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
+|---|---|---|---|---|
+| **D1** | `81`, `781`, `809`, `1315`, `1316`, `341` — Close C25 evidence (refusal regressions, stale report mark, foreign-hold release after origin delete, scheduled reconciliation, C17 adoption queries) and C27 valid-time HTTP projection helper and expiry integration. | `crates/sparkles-evidence/src/`, `crates/sparkles-core/src/holds.rs`, `crates/sparkles-core/src/evidence/`, `crates/sparkles-runtime/src/evidence/` | None | `CG-EVIDENCE` |
+| **D2** | `902`, `903`, `934`, `935` (v1 sanity check), `1600` — Scale C26 job dispatch (ready-time index, cursors, shutdown and authority publish fence), intersect submitter effective grants, add 30-day terminal retention (`maxControlBytes` safety), run one quiet Intel idle-overhead check, and fence Git sync under the ledger lease. | `crates/sparkles-core/src/jobs.rs`, `crates/sparkles-core/src/control.rs`, `crates/sparkles-runtime/src/jobs/`, `crates/sparkles-runtime/src/git_sync.rs` | None | `CG-JOBS-CONTROL` |
+| **D3** | `14`, `848`, `849`, `1178`, `754`, `409` — Per-block delta and incremental vocab compaction with Node progress hook; `vocab.idx` key-digest check at open; `sparkles check` safe beside compaction; historical base-lookup allocation admission tests; branch transaction ownership; C29 controlled-prep per-row cost fix. | `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/vocab/`, `crates/sparkles-core/src/check.rs`, `crates/sparkles-core/src/branch.rs`, `crates/sparkles-core/src/access/`, `crates/sparkles-runtime/src/compaction.rs` | None *(serialize after `D10` on `vocab/`)* | `CG-CORE-STORE` |
+| **D4** | `442`, `1335`, `1336`, `1737`, `1755` — Backup beside failing `view.json`, restore `index-settings.json`, detect and recover shadowed S3 Object Lock versions, add create-only `PUT` object-store conformance probe and fault-injection store, and settle the FastCDC default and reserved repository-zstd decision. | `crates/sparkles-backup/src/`, `crates/sparkles-runtime/src/backup/` | None | `CG-BACKUP` |
+| **D5** | `1185`, `1187`, `1192`, `1308`, `1103`, `1104`, `1124`, `1173`, `1175`, `1051`, `441`, `1137`, `1144`, `1196` — Migrate grouping, sort-key decode and remaining cursor operators onto X19 `Charged` buffers; finish Wave 3 strict decoding; close eager/cursor admission and correctness bugs (history delete and newest-first walk, work count parity, remote parsing, top-k ties, spooled merge bounds, timezone cache). | `crates/sparkles-core/src/sparql/cursor/`, `crates/sparkles-core/src/sparql/group/`, `crates/sparkles-core/src/sparql/exec/`, `crates/sparkles-core/src/sparql/exprcache.rs`, `crates/sparkles-core/src/sparql/charged.rs` | None | `CG-SPARQL-EXEC` |
+| **D6** | `456`, `837`, `836`, `974`, `815`, `816`, `922`, `1211`, `1756` — Land F23 shared maintenance core (`Program` over F13 fixed-point, `incr/footprint.rs` and stratified negation) and compact columnar derivation records in the derived tier; fix `all-disjoint-classes` blowup, witness deletion bounds, fallback `peakBytes`, `makeSkolem` cache soundness, RDFS initial bindings and `prp-rng` literal typing. | `crates/sparkles-reasoner/src/maintain/`, `crates/sparkles-reasoner/src/engine/`, `crates/sparkles-reasoner/src/tier/`, `crates/sparkles-reasoner/src/fixpoint/`, `crates/sparkles-reasoner/src/incremental.rs`, `crates/sparkles-reasoner/src/witness.rs` | None | `CG-REASONER-CORE` |
+| **D7** | `224`, `430`, `507`, `545`, `1346`, `1347`, `1348`, `226` — Server-wide `--max-live-queries` cap, lazy chunked `ViewRows` streaming in the Rust library, `union_default_graph` checkpoint fingerprint fix, zero-length `*` hidden-graph fix, exact IRI-pattern and snapshot view-access containment (including unattached and reloaded views), and change-ring commit-path verification. | `crates/sparkles-incremental/src/`, `crates/sparkles-core/src/view_contract/`, `crates/sparkles/src/cursor.rs` | None | `CG-INCREMENTAL` |
+| **D8** | `539`, `1264`, `1299`, `1598`, `1309`, `1496`, `1497`, `1498`, `1746`, `1207`, `1164`, `1476` — Enforce F21 triple-count read budget and composed cancellation; fix F24 pre-allocation memory admission (`Gauge`, Horn ε-closure, enumerated data ranges), unmapped-triple hygiene and union-universal realization soundness (`1746`); add durable classification budget, off-writer publication and submitter recheck; land fail-closed terminology reader (`1207`) and fail-closed damaged-ID checks in SHACL and ShEx (`1164`). | `crates/sparkles-owl/src/classify/`, `crates/sparkles-owl/src/read/`, `crates/sparkles-ontology/src/`, `crates/sparkles-shacl/src/`, `crates/sparkles-shex/src/` | `D2` | `CG-OWL-CLASSIFY` |
+| **D9** | `800`, `1134`, `1240`, `527`, `762` (v1 core), `1159` — Enforce `manylinux_2_28` glibc floor and static musl server build in CI (`800`), qualify Boat/local write-screen and remove retired Namespace scripts (`1134`), unify the Intel timing and instruction-count kit (`1240`), fix load-sensitive flaky tests (`527`), add Boat disk-space watch and stable screen paths (`762`), and bump the flake `mise` version (`1159`). | `.github/workflows/`, `scripts/`, `mise.toml`, `flake.nix`, `.config/nextest.toml` | None | `CG-CI-SCRIPTS` |
+| **D10** | `453` (v1 merge), `7` (12t Intel), `1754` (>5% algorithmic regressions), `534` (v1 core), `293` (v1 core), `1195`, `84`, `854`, `855`, `1305`, `1306` — Recover real >5% algorithmic regressions (`Vocab::decode_block_with`, `expr-order-key`, eager `SUM`/`minus`, `optional-chain`, `str-pair-colleague`, dense-int BIND, `854` conditional merge), skip decode on ID-decided `FILTER`s (`855`), cut whole-row encoder overhead (`1195`), bound quadratic planning (`84`), flip the X14 unified executor merge (`453`) with 12-thread Intel gate (`7`), and move MCP (`1305`) and binding buffers (`1306`) onto unified query credit. | `crates/sparkles-core/src/sparql/`, `crates/sparkles-core/src/vocab/`, `crates/sparkles-mcp/src/`, `crates/sparkles-py/src/`, `crates/sparkles-node/src/`, `crates/sparkles-ffi/src/` | `D5`, `D9` | `CG-SPARQL-EXEC`, `CG-CORE-STORE`, `CG-BINDINGS` |
+| **D11** | `18`, `558`, `190` (v1 core), `193`, `1244`, `1740` — Wire F18 Phase 3 (`reviewedOnly` and supported visibility) onto `D6`'s `836` derivation records with allocator-exact accounting (`558`); fix F17 demand/auto dispatch and LUBM 10u cache overflow (`190`, `1244`), support `DESCRIBE` under demand (`193`), and close OWL 2 QL rewriting follow-ups (`1740`). | `crates/sparkles-reasoner/src/explain.rs`, `crates/sparkles-reasoner/src/demand.rs`, `crates/sparkles-reasoner/src/qlrewrite/`, `crates/sparkles-reasoner/src/query.rs` | `D6`, `D1` | `CG-REASONER-CORE` |
+| **D12** | `396`, `340` (Phases 1–2), `899` — Integrate A01 shared entity resolution with live C25 review/protected records, C27 availability and store SHACL shapes (`396`); deliver F22 maintained analyses (immutable run manifests, conservative read dependencies, invalidation and guarded full-recompute publication) as a C26 analysis publication job kind (`340`, `899`). | `crates/sparkles-evidence/src/`, `crates/sparkles/src/evidence/`, `crates/sparkles-runtime/src/evidence/`, `crates/sparkles-runtime/src/jobs/` | `D1`, `D2` | `CG-EVIDENCE`, `CG-JOBS-CONTROL` |
 
 ### Wave E. Competitive benchmarks and scale optimization
 
-- Use Wave D's harnesses and executor baseline for X06 and items 1, 91, 452 and
-  454 (including planner statistics in 700). Check 10M and 100M BSBM Explore and
-  BI, 100M and 1B analytical and Wikidata-shaped workloads, and sustained SPB.
-  Report unsupported queries, failures, time to first and last row, latency
-  distributions and resource limits. Measured costs guide follow-ups in 40, 88,
-  160, 170, 241, 448, 516, 572–574, 845, 1246 and 1273–1274 (cold reads, FSST,
-  front coding, checkpoint reader tail and persistent maps), plus OWL2Bench(10)
-  in 522 and incremental write-time validation at scale in 78.
-- Use authorized inputs, pinned indexes and the delivered full-text baseline for
-  hybrid search and GeoSPARQL in 24, 34, 35, 50, 82, 250, 251, 1030, 1031 and
-  464. Measure authorized recall, hit and citation precision, relevance and
-  update lag. Verify scoped top-k, indistinguishable hidden and missing results,
-  boundary geometry and unsupported coordinate systems.
-- Use 81, 341, 396 and 340 for Demo 2.1 once the authorized snapshot and
-  publication checks pass. Item 462 delivers the same IDs, errors and replay
-  over CLI, MCP, Python and TypeScript. Complete Ask caching, grounding and
-  evaluation in 6, 263, 503, 593 and 914, MCP observability and scope challenges
-  in 42 and 270, and GraphRAG evaluation and routing in 260–262 and 264. Check
-  installation through first accepted claim and withdrawal, plus temporal and
-  citation accuracy. [Pre-release fixtures](#pre-release-fixtures)
-- Finish 603, 1028, 1309, 1380, 1381, 1540, 1605, 1621, 1690, 663 and 688
-  against pinned schema and read contexts in F21 (including 559 and cold-read
-  performance in 736, 749 and 1297), F24, C30 (resource catalog 458, 1390–1391
-  and 1470–1472, required by Demo 2.4) and C31 (protected merges and gate suites
-  459, 1138, 1139, 1207, 1375, 1377, 1378 and 1455). Deliver the external DL
-  bridge and arbitrary-axiom justifications under 457, and streaming net-change
-  Git imports under 1602. Report external EL and DL agreement by fragment,
-  partial coverage and fresh and kept costs. Rehearse protected migration with
-  affected axioms and shapes, a review receipt and rollback. Use bounded checks
-  from 1730 and 1733 where a demo needs them.
-- Qualify core incremental views and events in F13 (420–422, 221, 223, 225, 227,
-  427–429, 528, 530–531 and 1294–1296), F22, 36 and 467 through edits, replay,
-  expiry and restart under current grants. Check recomputation and measure
-  baseline, asynchronous, commit-time and graph views. Deliver the maritime and
-  replay-only supply-chain demos with a stated throughput envelope. Admit
-  995–999 only when item 1000's workload shows a need.
+Wave E qualifies the integrated engine on the 6 core v1 benchmark cells (Cells
+1, 2, 4, 5, 6 and 12 in Wave F) and delivers authorized hybrid search, the
+agent memory reference workflow (Demo 2.1), resource catalog licence gates,
+merge requests, asynchronous graph/branch/inferred views, maintained SHACL
+rules, OWL default-route confirmations and the F16 derived layer across 10
+conflict-free workstreams (61 items).
+
+| Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
+|---|---|---|---|---|
+| **E1** | `1` (core cells), `452` (core cells), `700`, `91`, `40`, `88`, `996`, `600`, `1246`, `448`, `170` — Replace 44 MB `stats.json` with versioned memory-mapped binary statistics (`700`); harden sustained small-write ingestion under read load (`996`, `600`, `448`, `170`); verify `PMap` on a quiet Intel host (`1246`); settle RSS/cache allocator footprint and SP²Bench `q4` streaming (`40`, `88`, `91`); qualify core benchmark Cells 2 and 6 on the post-`453` executor. | `crates/sparkles-core/src/sparql/stats.rs`, `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/commit.rs`, `crates/sparkles-runtime/src/server_memory/`, `docs/benchmarks/` | `D10`, `D3`, `D9` | `CG-CORE-STORE`, `CG-INTEL-BENCH` |
+| **E2** | `24`, `34`, `35`, `50`, `75`, `82`, `250`, `251`, `1030`, `1031` — Fix pre-limit inferred-graph exclusion (`1031`) and embedding deadline propagation (`1030`); expose CLI `--geo-grids DIR` (`24`) and `--quantization`, vector result cache, catch-up and f16 recall (`34`, `82`); wire BM25F multi-field entity documents and CJK/Thai/Fuseki analyzer CLI (`35`, `250`, `251`); enforce partial-grant text scoring and disclosure (`50`, `75`); qualify Cell 4 ACL-aware 1M-vector hybrid search. | `crates/sparkles-text/src/`, `crates/sparkles-geometry/src/`, `crates/sparkles-core/src/text/`, `crates/sparkles-core/src/vector/`, `crates/sparkles-core/src/geo/`, `crates/sparkles-core/src/access/`, `crates/sparkles-server/src/cli/commands/serve.rs`, `crates/sparkles-server/src/cli/commands/index.rs` | `D10`, `D3` | `CG-SEARCH-GEO` |
+| **E3** | `263`, `593`, `503`, `717`, `718`, `262`, `270` — Resolve dataset redirects and aliases during Ask grounding (`593`, `263`), ground directly from structured page `about` context (`717`), pin stored Ask disclosure footprints (`718`), wire prompt-cache billing and diagnostics (`503`), fix global-versus-local GraphRAG routing (`262`), and emit `sparkles:admin` scope challenges in MCP tools (`270`). | `crates/sparkles-assist/src/ask/`, `crates/sparkles-assist/src/graphrag/`, `crates/sparkles-mcp/src/` | `D1`, `D10` | `CG-ASSIST-MCP` |
+| **E4** | `462` (v1 core) and **Demo 2.1** — Deliver C33 shape templates, composite agent tools and CLI/MCP/Python/TypeScript memory parity (`462` core); build and qualify the deterministic **Demo 2.1 (Agent Memory & Reviewed Ontology Evolution)** end-to-end replay suite over `81`, `341`, `396`, `340` and authorized search (`1030`, `1031`). | `crates/sparkles-mcp/src/memory_cmd/`, `crates/sparkles-memory-import/src/`, `crates/sparkles/`, `docs/` | `D12`, `E2`, `E3` | `CG-ASSIST-MCP` |
+| **E5** | `458` (v1 core), `1390`, `1391`, `1470`, `1472` — Complete C30 resource catalog core: resumable authenticated downloads (`1390`), persistent source manifests past commit pruning (`1391`), redistribution licence gates on catalog search and OLS4 discovery (`1470`), Graph Store licence latency Intel check (`1472`), and credentialed ingestion with vocabulary lock-bump proposals (`458` core, required by Demo 2.4). | `crates/sparkles/src/catalog/`, `crates/sparkles-runtime/src/resources/` | `D1`, `D2`, `D4` | `CG-CATALOG-GOV` |
+| **E6** | `459` (v1 core), `1138`, `1139`, `1375`, `1378`, `1455` — Deliver C31 general merge requests (`1139`), gate verdicts in merge previews (`1375`), SPARQL/SHACL lint check (`1138`), managed `urn:x-sparkles:checks:runs` graph registration and indexing (`1378`), and configurable gate budgets and timeouts with ShEx stage polling (`1455`). | `crates/sparkles/src/gate/`, `crates/sparkles-http/src/branches.rs`, `crates/sparkles-http/src/governance.rs`, `crates/sparkles-runtime/src/governance/` | `D8`, `E5` | `CG-CATALOG-GOV` |
+| **E7** | `17` (v1 core), `420`, `423`, `223`, `427`, `221`, `429` — Deliver F13 asynchronous `graph` views with format 3 and declassification policy marks (`420`), WebSocket live-query transport (`423`), multi-threaded view worker pool (`223`), per-branch views and `keepCommits` (`427`), incremental views over inferred data (`221`), and `view:witness`/`view:why` provenance (`429`). | `crates/sparkles-incremental/src/`, `crates/sparkles-core/src/view_contract/`, `crates/sparkles-http/src/live.rs` | `D7`, `D6` | `CG-INCREMENTAL` |
+| **E8** | `958`, `78`, `19` (Phase 3) — Compile and maintain remaining SHACL-AF and SPIN rules over F23 (`958`); extend incremental write-time validation to recursive SHACL shapes and non-local SHACL-SPARQL constraints (`78`, qualified at Cell 5 100M quads); maintain F17 query-time reasoning tables and `why` provenance through F13's fixed-point operator (`19` Phase 3). | `crates/sparkles-reasoner/src/shacl_af.rs`, `crates/sparkles-reasoner/src/tables.rs`, `crates/sparkles-reasoner/src/query.rs`, `crates/sparkles-shacl/src/incremental/` | `D6`, `D11`, `D7`, `D8` | `CG-REASONER-CORE` |
+| **E9** | `603` (v1 core), `1605`, `1690`, `1621`, `1380`, `1381`, `559`, `736`, `749`, `1297` — Run quiet Intel confirmations for counting, rooted and Horn-with-individuals defaults (`1605`, `1690`, `1621`, Cell 1); persist and serve kept property hierarchies and direct individual types across restarts (`1380`); wire arbitrary-axiom justification links (`1381`); extend `imports=fetch` to all ontology reads (`559`); speed up cold OWL mapping (`736`), Individuals paging (`749`) and narrow head fallbacks (`1297`). | `crates/sparkles-owl/src/`, `crates/sparkles-ontology/src/`, `crates/sparkles-http/src/ontology/` | `D8`, `D11` | `CG-OWL-CLASSIFY` |
+| **E10** | `9` — Deliver F16 Phases 2–4: separate derived-fact layer, canonical `owl:sameAs` representatives (eliminating `eq-rep-*` blowups across materialization and demand), and barrier-free and incremental-equality execution. | `crates/sparkles-reasoner/src/tier/`, `crates/sparkles-reasoner/src/equiv.rs`, `crates/sparkles-reasoner/src/engine/`, `crates/sparkles-reasoner/src/maintain/`, `crates/sparkles-core/src/store/` | `D6`, `E8`, `E1` | `CG-REASONER-CORE`, `CG-CORE-STORE` |
 
 The mixed-load pilot targets eight hours at 100M quads on a recorded 16 GiB
 machine, 1,000 durable changes per second, 16 concurrent readers and interactive
@@ -269,147 +244,266 @@ separately from regression gates.
 
 ### Wave F. Bindings parity, web UI and operational completion
 
-- Pass installed-artifact, API compatibility, runtime, diagnostics, defaults and
-  backup checks under 58–60, 800, 1735, 1739 and 1755. Finish the adopted scope
-  for reasoning and explanations in 9, 19, 53, 285–286 and 986, graph analytics
-  in 8 and 276, GeoSPARQL in 24, history and in-memory clones in 45, 52 and 401,
-  GraphQL in 37, Fuseki and ARQ in 51 and 76, SERVICE in 1125, 1340, 1341 and
-  1349, stored-query CLI in 1355, write previews and preconditions in 49 and
-  642, forms and validation UI in 612–615, 641 and 1350, multimodal ingestion in
-  15, authentication in 63, Git sync operations in 1601 and 1603–1604, ROBOT CLI
-  in 685, 687 and 691, and resource catalog completion in 458 and 1470–1472.
-- Verify binding and transport parity across 25, 32, 33, 47, 329, 405, 423–425
-  (WebSocket, MCP and Node/JVM views), 901 (durable job handles), 913
-  (query-time reasoning setting), 1339 (kept classification selectors) and 1376
-  (C31 gate management outside HTTP). Finish Workbench scope across 27, 29, 31,
-  101, 120, 121, 140–142, 426 (views UI), 457 (remaining ontology editor and
-  schema diagram), 638–639 (thesaurus editor), 657–660 (entity search), 689–690
-  (command palette and keymap), 706–707, 740 (WebGL GPU check), 741, 746, 751,
-  765, 1456–1457 (C31 gate UI and restricted MCP merges), 1630–1631 (co-editing)
-  and 1655–1659 (vocabulary governance), plus multi-audience GraphRAG report
-  configurations in 100 where Wave E demand confirms it (otherwise Wave G).
-  Compare mapped and virtual graph workloads in 43, 230, 233, 234, 236–239, 404
-  and 450 with Ontop. Compare applicable driver contracts with Jena.
-- Restore multiple datasets with a retained branch, pinned evidence, paused
-  jobs, search indexes and changed authorization. F05 catalog restore verifies
-  restored state and the delivered C01 readiness contract checks startup with
-  unavailable auxiliary indexes. Share tenant-isolation fixtures across 65, 466,
-  467, 785 and 1601 as those scopes apply. Report replay depth, recovery point
-  and time objectives, durability assumptions and elapsed time until correct
-  authorized reads and writes resume.
-- Deliver the outbreak (Demo 2.4, using C30 catalog controls in 458),
-  architecture, regulatory and literature demos as separate applications.
-  Exercise each new generic API in at least two demos. Every installable pack
-  records source licences and hashes, schemas, shapes, imports, crosswalks,
-  roles and competency queries. [Pre-release fixtures](#pre-release-fixtures)
+Wave F closes bindings and MCP parity, server/protocol gaps, streaming Git sync,
+Ontology/Thesaurus Workbench and Web UI workflows, container headroom and v1 API
+compatibility, release packaging, the installed-artifact restore gate (with
+Demos 2.1 and 2.4 and Cell 12) and final documentation across 9 conflict-free
+workstreams (71 distinct items; item `901` spans `F1` bindings/MCP and `F5` UI).
+
+| Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
+|---|---|---|---|---|
+| **F1** | `424`, `425`, `901` (bindings/MCP), `913`, `1339`, `1376`, `1355`, `1212`, `946`, `329`, `404` — MCP view tools (`424`), Node and JVM view APIs (`425`), Python/Node/JVM parity for durable jobs (`901`), query-time reasoning (`913`), kept classification selectors (`1339`), C31 gate management (`1376`), stored queries `--server` and bindings (`1355`), callback panic-payload safety (`1212`), sorted batch probe and Node checks (`946`, `329`), and Python mapping cancel (`404`), plus shared snapshot-stats binding wrappers from `8`. | `crates/sparkles-py/src/`, `crates/sparkles-node/src/`, `crates/sparkles-ffi/src/`, `js/`, `jvm/`, `crates/sparkles-mcp/src/mcp/` | `D10`, `E4`, `E6`, `E7`, `F2` | `CG-BINDINGS`, `CG-ASSIST-MCP` |
+| **F2** | `8`, `45`, `49`, `51`, `52` (v1 core), `76`, `401`, `1125`, `1340`, `1341`, `1342`, `1349`, `234`, `236`, `238`, `239`, `450`, `25` (v1 core) — F14 Graphalytics harness and shared snapshot stats (`8`); SERVICE out-of-order streaming JSON, metrics, admin route, budget reserve and `imports=fetch` cancellation (`1125`, `1340`–`1342`, `1349`); Jena/Fuseki and ARQ completion (`76`, `51`); remote/archive cloning and paused views in memory clones (`45`, `401`); v1 F06 history (`52`); write previews (`49`); P03 dynamic dispatch (`25`); F19 Phase 1 mapping fixes (`234`, `236`, `238`, `239`, `450`). | `crates/sparkles-graph/src/`, `crates/sparkles-mapping/src/`, `crates/sparkles-core/src/sparql/svcread.rs`, `crates/sparkles-core/src/sparql/arqpf.rs`, `crates/sparkles-core/src/history/`, `crates/sparkles-core/src/preview.rs`, `crates/sparkles-http/src/fuseki/`, `crates/sparkles-http/src/dry_run.rs`, `crates/sparkles-http/src/mappings.rs`, `crates/sparkles-runtime/src/clone.rs`, `crates/sparkles-runtime/src/fuseki_config/` | `D10`, `D3` | `CG-HTTP-API` |
+| **F3** | `1601`, `1602`, `1603`, `1604`, `685` — Streaming net-change Git imports (`1602`), per-dataset Git sync roots (`1601`), webhook rate limiting and run coalescing (`1603`), clone and restore tracking-branch support (`1604`), and ROBOT CLI `--server` mode (`685`). | `crates/sparkles/src/git/`, `crates/sparkles-runtime/src/git_sync.rs`, `crates/sparkles-server/src/cli/commands/git.rs`, `crates/sparkles-server/src/cli/commands/ontology.rs` | `D2`, `D4` | `CG-JOBS-CONTROL` |
+| **F4** | `457` (v1 core), `610`, `611`, `638`, `639`, `657`, `658`, `659`, `660`, `706`, `707`, `741`, `751`, `765`, `1045`, `1631`, `662` — Complete Workbench Ontology and Thesaurus core: Manchester syntax, refactoring, semantic diff, external DL bridge and read-only schema diagram (`457`), server IRI minting (`610`), branch write grants (`611`), persisted/at-commit/CJK/unified entity search (`657`–`660`), large thesaurus paging and cross-dataset labels (`638`, `639`), edit-mode forms and fast first preview (`706`, `707`), wide-level paging (`741`), deleted-entity navigation (`751`), blank-node history (`765`), mobile card order (`1045`), CoeditHub query-pool admission (`1631`), and cached RL DL-query (`662`). | `ui/src/routes/workbench/`, `ui/src/routes/browse/`, `crates/sparkles-http/src/ontology/`, `crates/sparkles-owl/src/manchester/`, `crates/sparkles-owl/src/transform/` | `E9` | `CG-UI-WORKBENCH`, `CG-OWL-CLASSIFY` |
+| **F5** | `426`, `901` (UI), `27` (v1 core), `53`, `285`, `612`, `614`, `642`, `986`, `121`, `1350`, `1456`, `689`, `690`, `140` (v1 core) — Views and Live Results UI (`426`), Durable Jobs and Delivery UI (`901`), running-query registry and cancel-by-ID (`27` core), C31 gate controls UI (`1456`), inference settings UI (`53`), `Why?` cell explanations (`285`), node-level `sh:or`/`sh:xone` and blank-named graph forms (`612`, `614`), unscoped `If-Match` preconditions (`642`), combined SHACL+ShEx guard editor (`1350`), conclusive fix previews (`121`), query-time reasoning helpers (`986`), Explore branch facets and month buckets (`140` core), and remaining command palette and keymap bindings (`689`, `690`). | `ui/src/routes/query/`, `ui/src/routes/explore/`, `ui/src/routes/admin/`, `ui/src/routes/datasets/`, `ui/src/lib/`, `crates/sparkles-shacl/src/form/`, `crates/sparkles-http/src/forms.rs` | `E7`, `E6`, `D11`, `D2` | `CG-UI-APP` |
+| **F6** | `1735`, `1739`, `60` (v1 core) — Wire cgroup v1 and v2 container memory headroom (`1735`), versioned deployment limit settings and text/spatial/vector admin API compatibility (`1739`), and X12 Phase 4 v1 HTTP, CLI, library and OpenAPI stability checks with verbose version reporting (`60` core). | `crates/sparkles-runtime/src/startup.rs`, `crates/sparkles-runtime/src/settings/`, `crates/sparkles-runtime/src/server_memory/`, `crates/sparkles-openapi/src/`, `scripts/` | `F2`, `E2`, `E6` | `CG-HTTP-API`, `CG-CI-SCRIPTS` |
+| **F7** | `58` (v1 core), `59` — Finalize release publication pipelines for PyPI, Maven Central and npm (`58` core: Linux, macOS and Windows x64/arm64 plus Python async admin coverage) and server binaries and container images with bundled CA certificates and provenance (`59`), verified against `D9`'s glibc floor (`800`). | `.github/workflows/`, `Dockerfile`, `deploy/`, `nix/`, `js/package.json`, `jvm/build.gradle.kts`, `crates/sparkles-py/` | `D9`, `F1`, `F6` | `CG-CI-SCRIPTS`, `CG-BINDINGS` |
+| **F8** | **Wave F Exit Gate & Demo 2.4** — Run full multi-dataset restore on installed artifacts from `F7` (retained branches, pinned C25 evidence, paused C26 jobs, search indexes and changed grants; report replay depth, RTO/RPO and elapsed time to authorized reads and writes); verify **Demo 2.1**, **Demo 2.4** (Public Health Outbreak Surveillance using `E5`/`E6`) and Cell 12 embedded startup on a quiet Intel host. | `testsuite/`, `scripts/`, `docs/benchmarks/` | `F7`, `E4`, `E10`, `F3`, `F4`, `F5` | `CG-RELEASE-GATE` |
+| **F9** | `742` and **v1 Docs & Release Refresh** — Refresh `docs/CAPABILITIES.md`, `docs/FEATURES.md`, `docs/ROADMAP.md`, `docs/ROADMAP-DETAILS.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md`, feature guides, spec Outcomes and pinned UI screenshots (`742`). | `docs/`, `CHANGELOG.md`, `README.md` | `F8` | `CG-DOCS` |
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
-- Implement the remaining replication phases in 66 and 74 against the delivered
-  F10 replication design. Verify asynchronous replication, bootstrap, archives
-  and authorized read routing before synchronous acknowledgement and fenced
-  failover. Check acknowledged writes, bounded lag and stale promotion. Two-way
-  Git remotes in 460 follow 45, 66 and 74. Horizontal partitioning and
-  distributed writes require a measured capacity limit and an explicit topology
-  decision.
-- After release, qualify the property-graph export pilot in 1334 with an SNB
-  answer manifest, RDF term and reifier identity, edge multiplicity and caller
-  grants. Advance 20, 72 (JSON query languages and standalone Datalog surface),
-  839 (native n-ary Datalog core) and 465 (including Bolt, GQL and remaining
-  SHACL 1.2 Core additions), and extend 43, F14, 463 and F26–F28 when a
-  measured workload qualifies. Remaining ShEx 2.2 (`RESTRICTS`, `EXACTLY`) and
-  SHACL 1.2 compatibility-boundary features (reifier constraints,
-  `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`,
-  `sh:singleLine`, custom functions and node expressions) stay explicitly
-  deferred under Wave G until the W3C drafts stabilize or an adopted workload
-  requires them.
-- Qualify post-release breadth only when evidence from Waves E and F
-  demonstrates demand: query by example and notebooks (28, 30), local-first
-  WebAssembly engine (44, kept outside the P05 release completion path),
-  multi-audience GraphRAG configurations (100, if not pulled into Wave F),
-  ChatGPT-plan model access (344), broader developer ecosystem and UI work
-  (468), and generic post-release agent/document/metric primitives (1328–1333).
-- Use 1730–1734 for conservativity, locality modules, offline derivation
-  verification, semantic SSSOM certification and coverage-aware first-order or
-  SMT export. Bring a bounded slice into Wave E or F only where a demo depends
-  on it. Follow the [extension decision records](specs/EXTENSION-DECISIONS.md)
-  to sequence portable read receipts, executable merge answer contracts and
-  lossless Arrow result batches, and keep deferred proposals gated on their
-  recorded reopen criteria. Other extensions follow the prerequisites and
-  workloads in their specs.
+Wave G retains **310 deferred post-release items** and the deferred tail phases
+of the narrowed v1 umbrellas. Work moves from Wave G into an active release
+only when post-v1 workloads demonstrate concrete demand and the prerequisites in
+each spec or in [extension decisions](specs/EXTENSION-DECISIONS.md) are met.
+
+#### Deferred post-release clusters (310 items)
+
+| Cluster | Deferred items | Scope and adoption gate |
+|---|---:|---|
+| **Distributed operation, security and platform breadth** | 30 | `20`, `28`, `30`, `44`, `65`, `66`, `72`, `74`, `92`, `460`, `463`, `464`, `465`, `466`, `467`, `468`, `785`, `1223`, `1328`–`1334`, `1730`–`1734`. Replication phases (`66`, `74`), encryption Phases 2–4 (`65`), audit and erasure (`466`), openCypher/GQL/Bolt (`20`, `465`), WASM local-first (`44`), QBE/notebooks (`28`, `30`), two-way Git remotes (`460`), formal verification (`1223`), ShEx 2.2 / SHACL 1.2 draft boundaries (`465`), TPTP/SMT export (`1734`), and extension-decision pursuits (portable read receipts, executable merge answer contracts, Arrow result batches). |
+| **Maritime sensor fusion and Demo 2.2** | 5 | `995`, `997`, `998`, `999`, `1000`. Spatiotemporal kinematic indexing, moving-window retraction, uncertainty scores and Demo 2.2 (gated on item `1000` demonstrating engine demand; sustained writes `996` stay in Wave E). |
+| **Virtual graphs and cloud mapping sources** | 4 | `43`, `230`, `233`, `237`. Ontop-class SQL/Parquet/Iceberg virtual-graph pushdown (`43`), PostgreSQL/DuckDB connectors (`230`), cloud object-store Parquet (`237`) and Mappings web UI (`233`). |
+| **Join estimation and storage-layout generations** | 12 | `454`, `697`–`699`, `875`–`878`, `455`, `847`, `1097`, `1490`. Factorized joins, characteristic pairs and sampled estimation (`454`, `697`–`699`, `875`–`878`), plus partitioned vocabularies, tiered segments (X17), fragment composition (X18) and small-load/serial-WAL follow-ups (`455`, `847`, `1097`, `1490`). |
+| **Post-merge executor, cold-read and alignment backlogs** | 40 | `160`, `241`, `276`, `291`, `292`, `495`–`497`, `510`, `513`, `516`, `572`–`574`, `696`, `763`, `852`, `857`, `947`, `949`, `952`, `1066`, `1080`, `1106`, `1128`, `1129`, `1143`, `1154`, `1155`, `1157`, `1165`, `1197`, `1235`, `1237`, `1239`, `1273`, `1274`, `1320`–`1322`. Bounded cross-pipeline exchange (`857`), ripple joins (`947`, `952`), parallel grouping tuning (`1066`), FSST and dense-export cold reads (`160`, `513`, `516`, `572`–`574`, `1273`, `1274`), confirmed pre-merge alignment/small-cost checks re-evaluated once the `453` merge settles, and minor cursor/oracle follow-ups. |
+| **Commit-time incremental views and circuit optimizations** | 18 | `225`, `227`, `421`, `422`, `428`, `528`, `530`, `531`, `543`, `544`, `546`, `548`, `904`–`906`, `1294`–`1296`. Synchronous commit-time table and graph views (`421`, `422`), compiled C12b protections (`428`), F13 benchmarks (`225`), disclosure guards in circuits (`227`), counted-tree ordered windows (`1294`–`1296`), and witness/path circuit optimizations. |
+| **N-ary Datalog, witness persistence and reasoner optimizations** | 30 | `286`, `519`, `522`, `523`, `533`, `556`, `557`, `839`, `845`, `862`–`864`, `872`, `910`, `937`, `940`–`945`, `981`, `1004`–`1006`, `1108`, `1109`, `1222`, `1226`, `1741`. Native n-ary Datalog (`839`, `1004`–`1006`, `1108`, `1109`), persisting columnar derivation records with item `9`'s derived layer (`556`), absence-atom negation witnesses (`557`), unbound `why-not` (`286`), Nemo RAM parity (`845`), OWL2Bench(10) (`522`), alternate derived-tier layouts (`862`, `863`), and rule-planner/demand micro-optimizations. |
+| **Native OWL 2 DL search, incremental DL, openCAESAR/OML and ROBOT tail** | 71 | `647`, `648`, `663`, `668`–`670`, `683`, `684`, `687`, `688`, `691`, `693`, `712`, `729`–`731`, `768`, `895`, `950`, `951`, `953`–`955`, `975`–`977`, `1010`, `1011`, `1020`, `1028`, `1220`, `1225`, `1259`, `1261`, `1278`, `1289`, `1290`, `1293`, `1301`–`1303`, `1323`, `1327`, `1365`, `1410`, `1451`, `1465`–`1467`, `1475`, `1510`, `1515`, `1516`, `1540`, `1550`–`1552`, `1556`, `1565`, `1576`, `1596`, `1597`, `1625`, `1650`, `1670`, `1705`, `1715`, `1744`, `1745`, `1748`, `1750`. Tableau counting search (`895`), rooted selection proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`), EL/Horn layout ledger (`1028`), incremental DL/EL reuse (`953`–`955`, `1010`, `1365`, `1596`), openCAESAR OML importer and wrappers (`975`–`977`, `1020`), ROBOT optional flags and benchmark host figures (`687`, `688`, `691`), and ORE outlier tuning. |
+| **Heavy Web UI, desktop shell, thesaurus and governance expansion** | 35 | `29`, `31`, `101`, `120`, `141`, `142`, `613`, `615`, `628`, `640`, `641`, `723`, `724`, `737`–`740`, `746`, `769`–`772`, `782`, `783`, `806`–`808`, `821`, `1158`, `1630`, `1655`–`1659`. Standalone desktop shell (`746`), Visual Query Builder Phase 3 (`101`), server graph layouts (`29`), quality timeline (`31`, `120`), Explore 100k-node scaling and GPU tests (`141`, `142`, `737`–`740`), separate discussion store (`769`), bulk edits (`770`, `771`), concept tagger (`628`), SKOS-XL label relations and combined guards (`640`, `641`), watch extensions (`806`–`808`, `821`), store-wide co-editing (`1630`), multi-vocabulary per-branch governance (`1655`–`1659`), and browser E2E CI (`1158`). |
+| **AI, multimodal, local models, catalog metadata and extra evaluations** | 15 | `6`, `15`, `26`, `41`, `42`, `100`, `260`, `261`, `264`, `344`, `407`, `526`, `536`, `914`, `1052`. Multimodal PNG/WAV ingestion (`15`), local GPU/ONNX/GGUF runtimes and Candle pooling (`26`, `1052`), multi-audience GraphRAG configurations (`100`), ChatGPT-plan model access (`344`), Croissant catalog export (`526`), provider model/billing catalog (`536`), paid multi-model and GraphRAG eval sweeps (`6`, `260`, `261`, `264`), software-inventory corpus review (`407`), cold CLI schema cache (`914`), and MCP/U04 telemetry coupling (`42`). |
+| **Bindings, protocol, linter and path extensions** | 25 | `32`, `33`, `36`, `37`, `47`, `55`, `63`, `69`, `79`, `80`, `444`, `445`, `491`–`493`, `900`, `936`, `1163`, `1182`, `1199`, `1345`, `1377`, `1457`, `1471`, `1736`. X10 reusable plans across bindings (`32`), per-call binding overhead (`33`, `445`), C23 batched updates and triggers (`36`, `900`), GraphQL Phase 2 (`37`), Rust client breadth (`47`), mTLS/OCSP auth (`63`), gated replays and restricted MCP merges (`1377`, `1457`), assertion-aware check (`1163`), offline backup licence gates (`1471`), clone job records (`936`), Nushell completions (`55`), ARQ extras (`69`), linter reach (`444`), and F07 path micro-variants (`79`, `80`, `491`–`493`, `1736`). |
+| **Deferred comparators, extra demos and CI/build optimizations** | 25 | `290`, `399`, `405`, `500`, `564`, `567`–`569`, `575`–`577`, `601`, `656`, `677`, `774`, `791`, `792`, `794`–`796`, `1060`, `1078`, `1082`, `1083`, `1243`. External comparator harnesses (Nemo incremental, Konclude realization, Ontop QL, GraphDB/Stardog RL, OWL API justifications, hybrid-core placement), Demos 2.2, 2.3, 2.5, 2.6 and 2.7, and build/CI optimizations revisited if CI becomes a proven bottleneck. |
+
+#### Deferred tail phases of narrowed v1 umbrellas
+
+Each narrowed umbrella item below delivers its v1 core in Waves D through F and
+retains its remaining tail phases in Wave G so no design requirement is lost.
+
+| Umbrella | v1 Core (Waves D–F) | Deferred Tail (Wave G) |
+|---|---|---|
+| `1754` | Recover genuine >5% algorithmic regressions (`expr-order-key` `1318`, eager `SUM` `1099`, eager `minus` `1252`, `optional-chain` `1202`, `str-pair-colleague` `1088`, Batch 20B `Vocab::decode_block_with`) in `D10` and re-baseline once post-`453`. | Re-baseline remaining sub-5% and zero-instruction/layout entries recorded in [item 1754's ledger](#query-costs-in-item-1754) after `453` lands. |
+| `534`, `293` | Recover dense-int BIND regressions and real >5% streaming/sub-0.3 ms overhead post-`D5` in `D10`. | Historical pre-merge commit bisects and 50M slice shortcuts. |
+| `453`, `7` | Land X14 merge, X19 charged buffers (`1185`, `1187`, `1192`), strict decode (`1308`), MCP/binding credit (`1305`, `1306`) and 12-thread Intel confirmation (`7`) in `D5`/`D10`. | Bounded cross-pipeline exchange (`857`), ripple joins (`947`, `952`) and parallel grouping tuning (`1066`). |
+| `603` | Close union-universal soundness bug (`1746`), pre-allocation admission (`1264`, `1299`, `1598`), unmapped hygiene (`1309`) and quiet Intel default confirmations (`1605`, `1690`, `1621`) in `D8`/`E9`. | Tableau counting search (`895`), rooted proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`), root-unit files (`1410`), EL/Horn layout ledger (`1028`) and ORE outlier tail. |
+| `457` | Complete Manchester syntax, refactoring, semantic diff, external DL bridge, arbitrary-axiom justifications and read-only schema diagram in `F4`. | OML textual import (`977`), locality modules (`1731`), SSSOM semantic certification (`1733`) and OWL-to-SHACL closed-world compiler (`1330`). |
+| `458` | Verified credentialed ingestion, resumable downloads (`1390`), manifest retention (`1391`) and search/OLS4 licence gates (`1470`, `1472`) for Demo 2.4 in `E5`. | Automatic remote mirroring, X18 fragment composition, offline copy licence gates (`1471`) and Croissant export (`526`). |
+| `459` | Merge requests (`1139`), preview verdicts (`1375`), lint check (`1138`), managed runs graph (`1378`), configurable bounds (`1455`), CLI/MCP/binding controls (`1376`) and UI (`1456`) in `E6`/`F1`/`F5`. | Gated replays (`1377`), graph-restricted MCP merges (`1457`), assertion-aware check (`1163`) and conservativity gates (`1730`). |
+| `17` | Containment and caps (`224`, `430`, `507`, `545`, `1346`–`1348`), async graph views (`420`), parallel passes (`223`), branch views (`427`), inferred views (`221`), provenance (`429`) and WS/MCP/bindings/UI (`423`–`426`) in `D7`/`E7`/`F1`/`F5`. | Commit-time table and graph views (`421`, `422`), compiled C12b protections (`428`) and counted-tree/seeded-path circuit optimizations (`528`, `530`, `531`, `543`, `544`, `546`, `548`, `904`–`906`, `1294`–`1296`). |
+| `340` | Phases 1–2: immutable run manifests, conservative read dependencies, invalidation and guarded full-recompute publication over C26 (`899`) in `D12`. | Phase 3 incremental analysis maintenance over F13. |
+| `462` | C33 shape templates, composite agent tools, in-process Python/TS/CLI parity and Demo 2.1 deterministic replay suite in `E4`. | A2A skills and third-party framework adapters (LangChain/LlamaIndex) under `468`. |
+| `452`, `1` | Qualify the 6 core benchmark cells on the post-`453` executor (Cells 1, 2, 4, 5, 6 and 12) plus Demos 2.1 and 2.4 across `E1`, `E2`, `E4`, `E8`, `E9` and `F8`. | Benchmark Cells 3, 7–11 and 13–16 and Demos 2.2, 2.3, 2.5, 2.6 and 2.7. |
+| `190` | Fix LUBM 10u cache overflow/latency (~2 s to bounded) and `reasoning=auto` dispatch gap over fresh materialization in `D11`. | Exhaustive schema-completeness remainder and tautology-filter micro-experiments. |
+| `52` | Pin rebasing, snapshot text-index restore from backup and concurrent indexed snapshot builds in `F2`. | Expired-state reconstruction, per-quad periods, change feeds per graph and settings history. |
+| `27` | Running-query registry and cancel-by-ID in the server and UI in `F5`. | Streaming per-operator live profiler and C18 Phase 6 verified rewrite suggestions. |
+| `25` | Rust panic-payload containment (`1212`) and dynamic registered dispatch in `F1`/`F2`. | Foreign callback batching, extra aggregate arities and native Java dispatch beside ARQ. |
+| `58` | Publish PyPI, Maven Central and npm artifacts for Linux, macOS and Windows x64/arm64 plus Python async admin coverage in `F7`. | PyPy wheels, free-threaded Python wheels and musl JVM native builds. |
+| `60` | Lock v1 HTTP, CLI and core library/binding compatibility checks and verbose version reporting in `F6`. | Extended deprecation signaling and metrics/MCP compatibility harnesses. |
+| `140` | Explore map and facets branch selector and month-bucketed date facets in `F5`. | Leiden embedding-map coloring and mobile full-screen facet tab. |
+| `762`, `935` | Boat disk-space watch and stable screen paths (`762` in `D9`), plus one quiet Intel sanity check for control-log idle overhead (`935` in `D2`). | Lighter-LTO screen profile experiments and deep control-log checkpoint threshold tuning. |
 
 ### How the waves share capacity
 
-After the delivery checks, independent work within a wave can proceed against
-pinned interfaces and fixtures. Integrate shared store and recovery hooks,
-executor changes, server registration, generated clients and release configuration
-in dependency order.
+Workstreams in Waves D through F are partitioned along crate and module
+boundaries so concurrent batches avoid merge conflicts on shared hot files.
+Two workstreams sharing a conflict-exclusion group never run concurrently even
+when they have no logical dependency.
 
 #### Parallel execution map
 
-##### D1 baseline and contracts
+##### Conflict-exclusion groups
 
-Executor, store and OWL baselines, harnesses and application fixtures can qualify
-independently. Baseline instrumentation precedes changes to evidence authorization
-and commit hooks. Shared cursor and budget changes follow the contract revision.
+* `CG-SPARQL-EXEC`: `crates/sparkles-core/src/sparql/` (`cursor.rs`, `cursor/`, `exec/`, `group/`, `exprcache.rs`, `charged.rs`)
+* `CG-CORE-STORE`: `crates/sparkles-core/src/` (`store/`, `vocab/`, `commit.rs`, `check.rs`, `branch.rs`)
+* `CG-JOBS-CONTROL`: `crates/sparkles-core/src/` (`jobs.rs`, `control.rs`), `crates/sparkles-runtime/src/` (`jobs/`, `git_sync.rs`)
+* `CG-EVIDENCE`: `crates/sparkles-evidence/src/`, `crates/sparkles-core/src/` (`holds.rs`, `evidence/`), `crates/sparkles-runtime/src/evidence/`
+* `CG-BACKUP`: `crates/sparkles-backup/src/`, `crates/sparkles-runtime/src/backup/`
+* `CG-REASONER-CORE`: `crates/sparkles-reasoner/src/` (`engine/`, `tier/`, `maintain/`, `fixpoint/`, `explain.rs`, `demand.rs`)
+* `CG-OWL-CLASSIFY`: `crates/sparkles-owl/src/`, `crates/sparkles-ontology/src/`, `crates/sparkles-http/src/ontology/`
+* `CG-INCREMENTAL`: `crates/sparkles-incremental/src/`, `crates/sparkles-core/src/view_contract/`
+* `CG-SEARCH-GEO`: `crates/sparkles-text/src/`, `crates/sparkles-geometry/src/`, `crates/sparkles-core/src/` (`text/`, `vector/`, `geo/`, `access/`)
+* `CG-ASSIST-MCP`: `crates/sparkles-assist/src/`, `crates/sparkles-mcp/src/`, `crates/sparkles-memory-import/src/`
+* `CG-CATALOG-GOV`: `crates/sparkles/src/` (`catalog/`, `gate/`), `crates/sparkles-runtime/src/` (`resources/`, `governance/`), `crates/sparkles-http/src/` (`branches.rs`, `governance.rs`)
+* `CG-BINDINGS`: `crates/sparkles-py/`, `crates/sparkles-node/`, `crates/sparkles-ffi/`, `js/`, `jvm/`
+* `CG-HTTP-API`: `crates/sparkles-http/src/` (`lib.rs`, `fuseki/`, `dry_run.rs`, `mappings.rs`), `crates/sparkles-openapi/src/`
+* `CG-UI-WORKBENCH`: `ui/src/routes/workbench/`, `ui/src/routes/browse/`
+* `CG-UI-APP`: `ui/src/routes/query/`, `ui/src/routes/explore/`, `ui/src/routes/admin/`, `ui/src/routes/datasets/`, `ui/src/lib/`
+* `CG-CI-SCRIPTS`: `.github/workflows/`, `scripts/`, `mise.toml`, `flake.nix`
 
-##### D2 evidence and reasoning
+##### Workstream dependency graph
 
-Evidence and access, incremental rules and maintenance, OWL, and release smoke
-fixtures can proceed independently. Shared commit APIs integrate at the write
-boundary. Derived visibility follows the policy and witness contracts.
+```mermaid
+flowchart TD
+    subgraph WaveD["Wave D: Core Contracts, X14 Merge and Baselines"]
+        D1["D1: C25 Evidence + C27 Valid-Time"]
+        D2["D2: C26 Jobs Scale/Fence + Git Lease"]
+        D4["D4: F05 Backup/Object Lock/Codec"]
+        D5["D5: X19 Charged Buffers + Strict Decode"]
+        D6["D6: F23 Maintenance Core + Derivations"]
+        D9["D9: Glibc Floor + Intel Kit + Flakes"]
+        D7["D7: F13 Containment + Caps + ViewRows"]
+        D8["D8: OWL Budgets + Durable Classify + Fail-Closed"]
+        D10["D10: X14 Merge + Major Regressions + Credit"]
+        D11["D11: F18 Explanations P3 + F17 Demand/QL"]
+        D12["D12: A01 Entities + F22 Maintained Analyses"]
+        D3["D3: Compaction + Storage Integrity + C29"]
+    end
 
-##### E1 product slices
+    subgraph WaveE["Wave E: Scale, Search, Memory, Governance and Views"]
+        E1["E1: Binary Stats + Sustained Writes + Cells 2/6"]
+        E2["E2: Auth Hybrid Search + Vector + BM25F + Geo"]
+        E3["E3: Ask Grounding/Redirects + Cache + MCP Scope"]
+        E4["E4: C33 Agent Controls + Demo 2.1"]
+        E5["E5: C30 Catalog + Licence Gates"]
+        E6["E6: C31 Merge Requests + Gate Controls"]
+        E7["E7: F13 Graph/Branch/Inferred Views + WS"]
+        E8["E8: SHACL Rules + Incr Validation + F17 P3"]
+        E9["E9: OWL Intel Confirm + Kept Frames + Cold Speed"]
+        E10["E10: F16 Derived Layer + sameAs Reps"]
+    end
 
-Search, agent memory, ontology surfaces, views and demos can use pinned fixtures.
-SPARQL changes follow the executor contract, inferred views share the 958 rules
-integration, and MCP and OpenAPI registration precede generated clients and
-shared UI updates.
+    subgraph WaveF["Wave F: Parity, Web UI, Packaging and Release Gate"]
+        F3["F3: Git Sync Streaming + Tenant Roots"]
+        F4["F4: Workbench Ontology + Thesaurus UI"]
+        F2["F2: Graphalytics + SERVICE + Fuseki + History"]
+        F5["F5: Web UI Views + Jobs + Forms + Gates"]
+        F1["F1: Bindings + MCP Parity"]
+        F6["F6: Cgroup Headroom + Defaults + API Compat"]
+        F7["F7: PyPI + Maven + npm + Server Releases"]
+        F8["F8: Multi-Dataset Restore + Demo 2.4 + Gate"]
+        F9["F9: Public Docs + Screenshots + Release Notes"]
+    end
 
-##### E2 and F operations and workloads
+    D5 --> D10
+    D9 --> D10
+    D2 --> D8
+    D1 --> D11
+    D6 --> D11
+    D1 --> D12
+    D2 --> D12
 
-Backup, startup, adapters and workload drivers can qualify independently. WAL,
-control, commit and recovery changes share one integration boundary. Qualify
-421 after the write baseline, then sequence replication and two-way remotes under
-their later prerequisites.
+    D10 -. "vocab/ serialization" .-> D3
+    D10 --> E1
+    D3 --> E1
+    D9 --> E1
+    D10 --> E2
+    D3 --> E2
+    D1 --> E3
+    D10 --> E3
+    D12 --> E4
+    E2 --> E4
+    E3 --> E4
+    D1 --> E5
+    D2 --> E5
+    D4 --> E5
+    D8 --> E6
+    E5 --> E6
+    D7 --> E7
+    D6 --> E7
+    D6 --> E8
+    D11 --> E8
+    D7 --> E8
+    D8 --> E8
+    D8 --> E9
+    D11 --> E9
+    D6 --> E10
+    E8 --> E10
+    E1 --> E10
 
-##### G gated follow-ups
+    D2 --> F3
+    D4 --> F3
+    E9 --> F4
+    D10 --> F2
+    D3 --> F2
+    E7 --> F5
+    E6 --> F5
+    D11 --> F5
+    D2 --> F5
+    D10 --> F1
+    E4 --> F1
+    E6 --> F1
+    E7 --> F1
+    F2 --> F1
+    F2 --> F6
+    E2 --> F6
+    E6 --> F6
+    D9 --> F7
+    F1 --> F7
+    F6 --> F7
+    F7 --> F8
+    E4 --> F8
+    E10 --> F8
+    F3 --> F8
+    F4 --> F8
+    F5 --> F8
+    F8 --> F9
+```
 
-Replica work, read-only projections and connector internals use the agreed
-replication, projection and planner interfaces. Topology, translation planning
-and disk formats follow the applicable design decisions. Integrate Bolt with
-the shared server schema and authentication boundary.
+##### Conflict-free execution batches
 
-Run both timing arms on the same quiet host. Retain raw records outside compiler
-targets and run screens of the same commit one at a time.
+| Batch | Wave focus | Concurrent workstreams | Disjoint module boundaries |
+|---|---|---|---|
+| **Batch 1** | Wave D start (6 workstreams) | `D1`, `D2`, `D4`, `D5`, `D6`, `D9` | `D1` evidence, `D2` jobs/control, `D4` backup, `D5` core SPARQL cursors/buffers, `D6` reasoner core, `D9` CI/scripts. Zero overlap. |
+| **Batch 2** | Wave D core and X14 merge (5 workstreams) | `D10`, `D7`, `D8`, `D11`, `D12` | `D10` SPARQL/vocab/MCP/bindings credit, `D7` incremental/view contract, `D8` OWL/ontology/SHACL/ShEx, `D11` reasoner explain/demand/QL, `D12` evidence/jobs integration. Zero overlap. |
+| **Batch 3** | Wave D close and Wave E start (6 workstreams) | `D3`, `E3`, `E5`, `E7`, `E8`, `E9` | `D3` core store/vocab/check/branch/access, `E3` assist/MCP, `E5` catalog/resources, `E7` incremental/HTTP live, `E8` reasoner/SHACL incremental, `E9` OWL/ontology/HTTP ontology. Zero overlap. |
+| **Batch 4** | Wave E core and early Wave F (5 workstreams) | `E1`, `E2`, `E6`, `F3`, `F4` | `E1` stats/store/commit, `E2` text/geometry/vector/geo/CLI, `E6` gate/HTTP governance, `F3` git sync/ROBOT CLI, `F4` workbench/browse UI and OWL Manchester/transform. Zero overlap. |
+| **Batch 5** | Wave E close and Wave F server/UI (4 workstreams) | `E4`, `E10`, `F2`, `F5` | `E4` memory-import/MCP memory/Demo 2.1, `E10` reasoner derived layer/sameAs, `F2` graph/mapping/SERVICE/Fuseki/history, `F5` query/explore/admin UI and SHACL forms. Zero overlap. |
+| **Batch 6** | Wave F bindings and API freeze (2 workstreams) | `F1`, `F6` | `F1` Python/Node/JVM/FFI bindings and MCP tools, `F6` runtime startup/settings/memory, OpenAPI and compatibility scripts. Zero overlap. |
+| **Batch 7** | Wave F release packaging (1 workstream) | `F7` | Publish-ready PyPI, Maven Central, npm and server binary/container candidates verified against `800`. |
+| **Batch 8** | Wave F installed-artifact exit gate (1 workstream) | `F8` | Multi-dataset restore on installed artifacts with branches, C25 evidence, paused C26 jobs, search indexes and changed grants, plus Demos 2.1 and 2.4 and Cell 12. |
+| **Batch 9** | Documentation and release refresh (1 workstream) | `F9` | Final refresh of capability matrix, feature guides, roadmap, changelog, benchmark reports and `742` screenshots. |
+
+The release critical path spans eight engineering batches to exit sign-off
+(`D5` -> `D10` -> `D3` -> `E2` -> `E4` -> `F1` -> `F7` -> `F8`), followed by
+`F9` for final documentation. Reasoning (`D6` -> `D11` -> `E8` -> `E10`),
+governance (`D2` -> `D8` -> `E6` -> `F5`/`F1`), evidence/analyses
+(`D1`+`D2` -> `D12` -> `E4`), incremental views (`D7` -> `E7` -> `F5`/`F1`) and
+the ontology workbench (`D2` -> `D8` -> `E9` -> `F4`) all converge on `F7` or
+`F8` in six batches or fewer.
+
+Run both timing arms on the same quiet Intel host. Retain raw records outside
+compiler targets and run screens of the same commit one at a time.
 
 ### Production readiness
 
-Item 800 supplies the installed-artifact checklist for 58 and 59. F05 verifies
-exact restore and retained generations, and 65 covers encryption and keys.
+Item 800 (`D9`) supplies the installed-artifact glibc and symbol checklist for
+58 and 59 (`F7`). F05 verifies exact restore and retained generations (`D4`,
+`F8`), and 65 covers post-release encryption and key workflows in Wave G.
 Startup already binds before opening datasets, reports degraded auxiliary-index
 state and publishes WAL replay progress under C01.
 
 ### Sequencing
 
-- Item 14 precedes the remaining storage layout in 455. X18 composition depends
-  on 455 and the catalog in 458.
-- Item 223 precedes branch views in 427. Items 420 and 421 precede 422, and
-  837 and 958 precede the rules portion of 999.
-- Coordinate item 693's remaining Horn costs with 603 through the shared
-  classifier index.
-- Item 462 uses the existing `ask` MCP tool and the C26 ledger for adapters and
-  triggers. Report configurations in 100, JSON query languages in 72 and model
-  access in 344 follow their own spec dependencies.
+- Item 14 (`D3`) precedes the deferred storage layout in 455 (Wave G). X18
+  composition depends on 455 and the catalog in 458.
+- Item 223 precedes branch views in 427 (`E7`). Items 420 (`E7`) and 421
+  (Wave G) precede 422 (Wave G), and 837 (`D6`) and 958 (`E8`) precede the
+  deferred rules portion of 999 (Wave G).
+- Item 462 (`E4`) uses the existing `ask` MCP tool and the C26 ledger for agent
+  controls. Post-release report configurations in 100, JSON query languages in
+  72 and model access in 344 follow their own spec dependencies in Wave G.
 
 ### Native DL acceptance
 
-Item 603 tracks the remaining Phase 7 engine work and Phase 8 coverage, proof
-and Intel acceptance. Item 1220 covers the global model-fragment and producer
-proof. Item 1705 covers the counted wine ablations, and item 1540 covers the
-remaining `shoi-022` and `part022 p01` rooted-scheduling cases. A fresh comparable sweep
-must establish coverage of accepted inputs and reference agreement, with
-complete, partial and refused results reported separately.
+For v1, native classification (`D8`, `E9`) closes the union-universal
+realization soundness fix (1746), pre-allocation memory admission (1264, 1299,
+1598), unmapped-triple hygiene (1309) and quiet Intel confirmations for
+counting, rooted and Horn-with-individuals defaults (1605, 1690, 1621), keeping
+native DL explicitly bounded with strict refusal alongside the external DL
+bridge in 457. Full Phase 8 global proof (1220), counted wine ablations (1705),
+rooted scheduling cases (1540), tableau counting search (895) and the ORE
+comparison sweep against Konclude remain explicitly deferred to Wave G.
 
 The benchmark reports hold the [held-out DL baseline](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)
 and the [incremental classification confirmation](benchmarks/el-classification/RESULTS.md#atlas-confirmation).
@@ -419,42 +513,40 @@ The F24 spec records the [split-arm comparison and its bounds](specs/F24-owl-cla
 
 | Milestone | Acceptance |
 |---|---|
-| Executor baseline | Pass the delivered X06/X14 regression gates, the isolated 534 screen, the item 1754 Intel ledger, and spec correctness and durability tests. Every query stays under the 5% slowdown threshold on forge at 12 threads. Queries below 0.3 ms pass the Intel regression gate. |
-| Classification | Complete Phase 8 results agree with references on sampled cases. Pass item 603's coverage and global proof gates and run the ORE comparison with Konclude on a quiet Intel host. The target is three to five times the fastest matched reference per stratum, with a tie as the floor. |
-| Trusted sources and analyses | Preserve source identity, authorized revisions and valid and known times. Recompute after input changes, withdrawals and permission changes. Preserve grants and pause external effects across restore. |
-| Release | Pass adopted scope, installed-artifact compatibility, multi-dataset recovery and reference workflow checks. Retain evidence and explicit recovery items for accepted benchmark costs. |
-| Replicas | Verify exact primary identity, bounded lag, restore and bootstrap before enabling synchronous acknowledgement and fenced failover. |
+| Executor baseline (`D5`, `D10`) | Pass the delivered X06/X14 regression gates, recover the >5% algorithmic regressions in items 293, 534 and 1754, and pass spec correctness and durability tests. Every query stays under the 5% slowdown threshold on a quiet Intel host at 12 threads, and queries below 0.3 ms pass the Intel regression gate. |
+| Classification (`D8`, `E9`) | Close the realization soundness bug (1746), pre-allocation admission gaps (1264, 1299, 1598) and unmapped-triple hygiene (1309), and pass quiet Intel confirmations for default counting, rooted and Horn-with-individuals routes (1605, 1690, 1621, Cell 1) with honest completeness and strict refusal. Full Phase 8 global proof (1220) and DL tableau search (895) stay in Wave G. |
+| Trusted sources and analyses (`D1`, `D12`, `E4`, `E5`) | Preserve source identity, authorized revisions and valid and known times. Recompute maintained analyses (Phases 1–2) after input changes, withdrawals and permission changes. Preserve grants and pause external effects across restore. |
+| Release (`F6`, `F7`, `F8`) | Pass v1 adopted scope, installed-artifact compatibility, multi-dataset recovery, Demos 2.1 and 2.4 and the 6 core benchmark cells. Retain evidence and explicit recovery items for accepted benchmark costs. |
+| Replicas (Wave G) | Verify exact primary identity, bounded lag, restore and bootstrap before enabling synchronous acknowledgement and fenced failover. |
 
 ## Demo portfolio
 
-Each demo uses deterministic replay with pinned inputs and expected answers, roles with
+Demos 2.1 and 2.4 are the v1 delivery demos (qualified in `E4` and `F8`), while
+Demos 2.2, 2.3, 2.5, 2.6 and 2.7 are deferred to Wave G. Each demo uses
+deterministic replay with pinned inputs and expected answers, roles with
 different grants, a late correction or withdrawal, and a one-command local run.
 An approved model-backed run can exercise extraction separately. Application adapters
 own domain rules and prompts, while the numbered items own shared primitives.
 
 ### Pre-release fixtures
 
-Wave E can ship a reference workflow over item 462 and the existing C25 and C27
-interfaces. Use application wrappers for episode and timeline reads, reviewed
-stored updates and migration receipts. Use explicitly authored SHACL guards and
-keep the generic APIs in items 1330–1332 and broader ecosystem work under 468
-in their post-release scope. Grounding, caching and evaluation follow-ups stay
-with items 6, 263, 503 and 593.
+Wave E ships the reference workflow (Demo 2.1) over item 462's v1 core and the
+C25 and C27 interfaces (`D1`, `D12`, `E4`). Use application wrappers for episode
+and timeline reads, reviewed stored updates and migration receipts. Use
+explicitly authored SHACL guards and keep the generic APIs in items 1330–1332
+and broader ecosystem work under 468 in Wave G. Grounding and caching follow-ups
+in 263, 503 and 593 land in `E3`, while broader evaluation sweeps in 6 remain in
+Wave G.
 
-In Wave F, use versioned stored queries and fixture-defined counting grain and
-allocation for item 1328's demos. Use a checked-in manifest of document or
-source structure, content digests and revision-specific anchors for the
-1329/1333 workflows. Application adapters can rerun the scripted imports and
-verify changed passages. The product metric router, structural index and
-pre-parsed import API remain post-release under those items.
+For Wave F's Demo 2.4, use versioned stored queries, C30 catalog licence locks
+(`E5`) and C31 merge requests (`E6`). Structural document trees (1329), governed
+metric routing (1328) and pre-parsed import contracts (1333) remain in Wave G.
 
-Use existing authorized F14 projections for engine Graphalytics runs and a
-pinned edge manifest for the read-only property-graph comparison. Match commit,
-allowed edges, identifiers, direction, multiplicity and weights. Reuse the
-manifest contract for FinBench and SNB read cases. Item 1334 owns the optional
-server export and the Wave G property-graph integration after release.
+Use existing authorized F14 projections for engine Graphalytics runs (`F2`) and a
+pinned edge manifest for any post-release read-only property-graph comparison.
+Item 1334 owns the optional server export and Wave G property-graph integration.
 
-### Demo 2.1 Agent Memory & Reviewed Ontology Evolution
+### Demo 2.1 Agent Memory & Reviewed Ontology Evolution (Wave E, `E4`)
 
 Replay 200 project episodes over 12 releases, 20 late or corrected instructions, a
 withdrawal, 30 schema changes and a hidden same-name project. Check known time against
@@ -463,24 +555,25 @@ inconsistent proposal and unchanged historical answers after discarding a scratc
 branch.
 
 Use C25 claims and source spans, C27 time, 396 identity, 462 typed tools and 340
-invalidation. Use 459/1730 for conservativity and 457/603 for classifier status. Replay
-guarded publication with the pre-release wrappers, versioned migration receipts and
-authored closed-world guards. Qualify permission filtering before top-k and complete,
-partial or fallback reporting across surfaces.
+invalidation (Phases 1–2). Use 459 gate suites and 457/603 classifier status.
+Replay guarded publication with the pre-release wrappers, versioned migration
+receipts and authored closed-world guards. Qualify permission filtering before
+top-k (`1031`) and complete, partial or fallback reporting across surfaces.
 
-### Demo 2.2 Maritime Sensor/Track Fusion
+### Demo 2.2 Maritime Sensor/Track Fusion (Wave G)
 
 Replay public AIS and seeded radar and camera tracks, starting at 10k observations and
 scaling to 10M. Check crossing tracks, clock skew, duplicates, delayed events and
 correction of a false join. Report association accuracy, lookup p99, expiry memory and
 catch-up lag.
 
-Use GeoSPARQL 24, source provenance, C27, reviewed identity, diff and SSE. Item 996 owns
-source cursors and backpressure, 997 watermarks and retraction, 998 uncertain
-associations, and 467/C26 broker delivery and resume. Item 1000 owns the workload and
-demonstrates demand for 995–999.
+Use GeoSPARQL 24, source provenance, C27, reviewed identity, diff and SSE. Item 996
+(Wave E) owns sustained small writes, while Wave G items 995, 997, 998, 999 and
+467 own spatiotemporal indexing, watermarks and retraction, uncertain
+associations and broker delivery. Item 1000 owns the workload and demonstrates
+demand for 995 and 997–999.
 
-### Demo 2.3 Supply Chain & Defensive Threat Monitoring
+### Demo 2.3 Supply Chain & Defensive Threat Monitoring (Wave G)
 
 Use a synthetic 10k-product BOM with EPCIS events and a 100k-component CycloneDX fixture
 with a pinned OSV snapshot. Replay withdrawn advisories, diamond and cyclic dependencies
@@ -488,25 +581,24 @@ and a vendor-only source. Check affected deployments against a component-version
 and test path witnesses, latency and grants.
 
 Use F22/340 and 17 for invalidation, 18 and 836 for witnesses, and 459 for
-protected checks. In the Wave E replay-only demo, bounded SPARQL property-path queries
-and application adapters supply temporal paths, impact traversal, version-range checks
-and static fixture delivery, while graph grants and pinned commits supply access checks.
-Engine-native temporal path and impact extensions under F26/F27 wait for Wave G, and
-purpose-limited audit and broker delivery checks under 466 and 467 wait for their
-post-release phases.
+protected checks. Engine-native temporal path and impact extensions under
+F26/F27 and purpose-limited audit and broker delivery checks under 466 and 467
+remain in Wave G.
 
-### Demo 2.4 Public Health Outbreak Surveillance
+### Demo 2.4 Public Health Outbreak Surveillance (Wave F, `F8`)
 
 Use synthetic Synthea FHIR case records and fictional county polygons alongside
 published aggregate counts and pinned MONDO or IDO. Replay a late correction and a case
 definition change. Verify authorized aggregates, suppressed cells, import versions and
 policy across queries, explanations and generated answers.
 
-Use 458 import and licence locks, 1733 crosswalk probes, 603 classifier checks and the ELK incremental parity oracle,
-459 migration receipts, C29 aggregate disclosure tests and fixture-defined metric
-grain. Use item 466 for post-release policy and audit extensions. Use C27, GeoSPARQL and maintained views for reporting cutoffs.
+Use 458 import and licence locks (`E5`), 603 classifier checks and the ELK
+incremental parity oracle, 459 migration receipts (`E6`), C29 aggregate
+disclosure tests and fixture-defined metric grain. Use item 1733 for post-release
+semantic crosswalk certification and item 466 for post-release policy and audit
+extensions. Use C27, GeoSPARQL and maintained views for reporting cutoffs.
 
-### Demo 2.5 Codebase & Architecture Memory
+### Demo 2.5 Codebase & Architecture Memory (Wave G)
 
 Compare a pinned Sparkles checkout and a second public Rust repository with build
 metadata, symbol edges and ADRs. Replay scripted renames and moves. Check cited files
@@ -516,7 +608,7 @@ Use manifest-backed selectors, a pinned edge fixture, existing SHACL checks and 
 revision identity. Use application-generated briefs and item 340 for invalidation. Keep
 language parsers in adapters.
 
-### Demo 2.6 Financial & Regulatory Lineage
+### Demo 2.6 Financial & Regulatory Lineage (Wave G)
 
 Replay SEC company facts and GLEIF identifier and parent changes for 30 issuers. Check
 amount, unit, period, filing availability and corporate parent at close after a
@@ -526,15 +618,15 @@ Use fixture-defined grain and allocation with versioned stored queries, item 43 
 bounded virtual SQL arm and 459/1733 for crosswalk review. Check exact decimals,
 C25 evidence, C27 time and existing grants after restore. Item 466 covers later audit export.
 
-### Demo 2.7 Scientific Literature Evidence Synthesis
+### Demo 2.7 Scientific Literature Evidence Synthesis (Wave G)
 
 Pin 1,000 open-license Europe PMC articles and a small GO annotation corpus. Replay a
 conflicting source and a withdrawal. Score passage support, relation semantics,
 independent evidence, contradiction and abstention at equal token budgets.
 
 Use 340 for invalidation and manifest-backed passage identity. Items 1731 and 1732 can
-add import-pinned locality modules and offline certificates where a demo depends on
-them. Use ECO/RO/GO/ChEBI links, hybrid retrieval and hypothesis branches.
+add import-pinned locality modules and offline certificates in Wave G. Use
+ECO/RO/GO/ChEBI links, hybrid retrieval and hypothesis branches.
 
 ## Open Knowledge Graphs catalog and comparators
 
@@ -569,33 +661,37 @@ validity and first-availability semantics.
 
 ## Benchmark and comparison plan
 
-Wave D pins the workload manifests and oracles for cells 1–5 and prototypes the SPB
-driver. Publish full response, coverage and resource costs together. Each run records
-edition, executable and input hashes, configuration, matching semantics, supported
-queries, synchronization, affinity, memory limits and cold or warm state. Check results
-and refusals before ranking. Separate load, preparation, computation, full consumption
-and recovery. Report distributions and retain raw runs and losing cells under the
-[benchmark rules](BENCHMARKING.md). Model-backed comparisons follow the repository's
-approval and spending cap and keep model, corpus and budget matched.
+Six core benchmark cells qualify for v1 on the post-`453` executor: **Cell 1**
+(`E9`), **Cell 2** (`E1`), **Cell 4** (`E2`), **Cell 5** (`E8`), **Cell 6**
+(`E1`, `F8`) and **Cell 12** (`F8`). Cells 3, 7–11 and 13–16 are deferred to
+Wave G so external comparator harnesses do not block release. Publish full
+response, coverage and resource costs together. Each run records edition,
+executable and input hashes, configuration, matching semantics, supported
+queries, synchronization, affinity, memory limits and cold or warm state. Check
+results and refusals before ranking. Separate load, preparation, computation,
+full consumption and recovery. Report distributions and retain raw runs and
+losing cells under the [benchmark rules](BENCHMARKING.md). Model-backed
+comparisons follow the repository's approval and spending cap and keep model,
+corpus and budget matched.
 
 | Cell | Workload and comparator | Qualification and delivery |
 |---|---|---|
-| Cell 1 | ORE/GO/ChEBI incremental classification against ELK, with held-out DL against Konclude and HermiT. | The 300-case ELK incremental parity oracle and Atlas baseline are recorded, and Wave E extends the seeded edit and fallback comparison under 603 and 955. Report consistency, coverage and edit-to-complete p95, separating parsing, JVM startup and warm edits. |
-| Cell 2 | WDBench and Wikidata Scaling against QLever, MillenniumDB and Virtuoso Open Source. | Wave D pins standard and custom slices separately, and E compares matched full responses. Report failures, RDF term identity, load and index size, and per-family tail latency. |
-| Cell 3 | Geographica 2 against Jena, QLever, Virtuoso, GraphDB and Strabon. | Waves D and E match CRS, axis order, units, predicates and geodesic semantics under 24. Report boundary cases, unsupported cells, index cost and latency. |
-| Cell 4 | Big-ANN YFCC-10M filtered ANN with a separate ACL-aware hybrid arm against Qdrant, pgvector with ParadeDB, and LanceDB. | Waves D and E test exact authorized top-k under 34, 82, 1031 and 464 with zero disallowed outputs. Match distance, recall, selectivity and concurrency, and report fill, update lag and memory. |
-| Cell 5 | Incremental SHACL at 100M quads against GraphDB, RDF4J, Jena and pySHACL. | Waves D and E pin edits and verify admission and normalized reports against fresh validation. Measure incremental tails at equal durability for deletes, broad shapes and SPARQL constraints. |
-| Cell 6 | LDBC SPB SF1 durable mixed load and recovery against GraphDB, Virtuoso and RDFox. | Waves D–G cover baseline writes, mixed load, single-node restore and replica recovery at matched sync, rules and topology. Report throughput, read p99, inference lag, acknowledged-write loss and time to authorized service. |
-| Cell 7 | LongMemEval temporal/update and Demo 2.1 withdrawal replay against Graphiti, Zep, Mem0, Cognee and TrustGraph. | Wave E qualifies fixed replay and LoCoMo, then scores temporal and update accuracy, abstention, citations and cost at matched model and token budgets. Report the withdrawal extension separately. |
-| Cell 8 | LDBC Graphalytics at two sizes and a read-only FinBench panel in Demo 2.6. | Wave E and F use item 8 and the pre-release edge manifest. Check algorithm parameters and outputs, then report projection, kernel, result materialization and memory separately. |
-| Cell 9 | Text2KGBench extraction with OWL and SHACL guardrails. | Wave E and F use authored guards and item 459. Compare guarded and unguarded accuracy, violations, refusals and provenance with the same model, schema, prompts and budget. |
-| Cell 10 | RDF 1.2 reification and Wikidata statements, qualifiers and references against QLever, GraphDB, Oxigraph, Jena and Blazegraph. | Wave E pins a statement-heavy slice and checks RDF identity and answer parity per encoding. Report import cost, storage amplification and provenance query latency. |
-| Cell 11 | Versioned graph branching and time travel against Fluree, TerminusDB, QuitStore and Dolt. | Wave F exercises history, branching, merges and rollback under 45 and 52. Wave G adds 460 remotes, with matched durability and mappings and public Fluree documentation for clean-room comparison. |
-| Cell 12 | Embedded deployment and cold startup against Oxigraph, Kùzu, LadybugDB, CozoDB, DuckDB and SQLite. | Wave F tests embedded and server paths separately on pinned artifacts. Report first checked query and durable write, package size, RSS, setup steps, adapters and storage settings. |
-| Cell 13 | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | Waves D and F measure equivalent policies under C29 across reads, history, search, inference, stale grants and repeated-query disclosure. Item 466 extends policy and audit coverage after release. |
-| Cell 14 | QALD-10 and LC-QuAD 2.0 ontology-grounded Ask against prompt-only GraphRAG and CypherQA. | Waves E and F compare under C18 and 263 with matched models, corpora and budgets. Report strict and projected scores, evidence, abstention and cost apart from execution-only measurements. |
-| Cell 15 | CityBench and CSRBench streams and incremental views against Memgraph, RDFox and Materialize. | Wave E follows the write and replay contracts under 17 and 467. Check windows, late events, retractions and replay against recomputation, and report throughput, lag, bounds and recovery. |
-| Cell 16 | RepoBench-R and SWE-bench-lite codebase retrieval against vector RAG, Zoekt and SQLite-backed retrieval. | Wave F uses Demo 2.5’s manifest and pinned gold retrieval targets under equal budgets. Score recall, citation validity after renames and staleness separately from downstream task solving. |
+| Cell 1 *(v1 core, `E9`)* | ORE/GO/ChEBI classification against ELK, with held-out DL against Konclude and HermiT. | The 300-case ELK incremental parity oracle and baseline are recorded; `E9` runs quiet Intel default-route confirmations under `603` (`1605`, `1690`, `1621`), while deeper incremental EL/DL tuning (`955`) moves to Wave G. |
+| Cell 2 *(v1 core, `E1`)* | WDBench, BSBM and Wikidata Scaling against QLever, MillenniumDB and Virtuoso Open Source. | `E1` qualifies matched full responses on the post-`453` executor with binary statistics (`700`). Report failures, RDF term identity, load and index size, and per-family tail latency. |
+| Cell 3 *(Wave G)* | Geographica 2 against Jena, QLever, Virtuoso, GraphDB and Strabon. | Deferred to Wave G. Match CRS, axis order, units, predicates and geodesic semantics under 24, reporting boundary cases, unsupported cells, index cost and latency. |
+| Cell 4 *(v1 core, `E2`)* | Big-ANN YFCC-10M filtered ANN with a separate ACL-aware hybrid arm against Qdrant, pgvector with ParadeDB, and LanceDB. | `E2` qualifies exact authorized top-k under `34`, `82`, `50`, `75`, `1030` and `1031` with zero disallowed outputs. Match distance, recall, selectivity and concurrency, and report fill, update lag and memory. |
+| Cell 5 *(v1 core, `E8`)* | Incremental SHACL at 100M quads against GraphDB, RDF4J, Jena and pySHACL. | `E8` verifies admission and normalized reports against fresh validation under `78` and measures incremental tails at equal durability for deletes, broad shapes and SPARQL constraints. |
+| Cell 6 *(v1 core, `E1`, `F8`)* | LDBC SPB SF1 durable mixed load and recovery against GraphDB, Virtuoso and RDFox. | `E1` qualifies baseline writes and mixed load (`996`, `600`, `448`, `170`) and `F8` qualifies single-node restore on installed artifacts. Replica recovery moves to Wave G (`66`). |
+| Cell 7 *(Wave G)* | LongMemEval temporal/update and Demo 2.1 withdrawal replay against Graphiti, Zep, Mem0, Cognee and TrustGraph. | Deferred to Wave G (`E4` qualifies deterministic Demo 2.1 replay without external comparator harnesses). |
+| Cell 8 *(Wave G)* | LDBC Graphalytics at two sizes and a read-only FinBench panel in Demo 2.6. | Deferred to Wave G (`F2` closes Sparkles' own F14 Graphalytics harness under `8`). |
+| Cell 9 *(Wave G)* | Text2KGBench extraction with OWL and SHACL guardrails. | Deferred to Wave G. Compare guarded and unguarded accuracy, violations, refusals and provenance with matched model, schema, prompts and budget. |
+| Cell 10 *(Wave G)* | RDF 1.2 reification and Wikidata statements, qualifiers and references against QLever, GraphDB, Oxigraph, Jena and Blazegraph. | Deferred to Wave G. Pin a statement-heavy slice and check RDF identity, answer parity, storage amplification and provenance query latency. |
+| Cell 11 *(Wave G)* | Versioned graph branching and time travel against Fluree, TerminusDB, QuitStore and Dolt. | Deferred to Wave G. Exercise history, branching, merges, rollback and `460` remotes with matched durability and public Fluree documentation. |
+| Cell 12 *(v1 core, `F8`)* | Embedded deployment and cold startup against Oxigraph, Kùzu, LadybugDB, CozoDB, DuckDB and SQLite. | `F8` tests embedded and server paths separately on installed `F7` artifacts, reporting first checked query, durable write, package size, RSS and setup steps. |
+| Cell 13 *(Wave G)* | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | Deferred to Wave G alongside `466` audit and policy extensions. |
+| Cell 14 *(Wave G)* | QALD-10 and LC-QuAD 2.0 ontology-grounded Ask against prompt-only GraphRAG and CypherQA. | Deferred to Wave G alongside `6` multi-model evaluation sweeps. |
+| Cell 15 *(Wave G)* | CityBench and CSRBench streams and incremental views against Memgraph, RDFox and Materialize. | Deferred to Wave G alongside `225`, `421` and `467`. |
+| Cell 16 *(Wave G)* | RepoBench-R and SWE-bench-lite codebase retrieval against vector RAG, Zoekt and SQLite-backed retrieval. | Deferred to Wave G alongside Demo 2.5. |
 
 ## Tracks and decisions
 
@@ -681,81 +777,68 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 
 | Spec | Remaining items | Exit condition |
 |---|---|---|
-| [C03](specs/C03-graphql/SPEC.md#outcome) | 37 | Complete Phase 2's seeded execution, bounded per-parent windows, nested connections, UI/schema editing and persisted-query controls with differential and visibility tests. Subscriptions are deferred until a workload asks for them, and then use F13. Mutations generated from the mapping are planned under item 465 and are not part of this exit condition. |
+| [C03](specs/C03-graphql/SPEC.md#outcome) | 37 *(Wave G)* | Complete Phase 2's seeded execution, bounded per-parent windows, nested connections, UI/schema editing and persisted-query controls with differential and visibility tests in Wave G. Subscriptions stay deferred until a workload asks for them, and mutations stay under item 465. |
 | [C06](specs/C06-clone-to-sandbox.md#outcome) | 45, 401 | Remote and archive clones preserve a chosen branch/commit's data, stored blank identities, prefixes and configuration while creating correct new lineage. Interrupted, corrupt or cancelled transfers publish no destination. Item 401 carries validation, stored queries and paused view definitions into in-memory clones. |
 | [C15](specs/C15-write-previews.md#outcome) | 49, 642 | Complete local `load`, `patch` and `infer` previews, remote CLI admission, general `If-Match` commit preconditions across unscoped editing forms and SPARQL Update, read-only server checks and bounded bulk previews while preserving branch and head verification. |
 | [C17](specs/C17-agent-memory.md#outcome) | 81 | Adopt the shared evidence profile with its source, review and independent-support acceptance queries; server model calls use the successor C18 contract. |
-| [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md#outcome) | 6, 15, 27, 81, 263, 503, 593, 914 | Finish evaluation, prompt-cache billing/diagnostics, redirect/alias linking, multimodal ingestion, verified rewrites, grounding and cold-process preparation. The named VALUES rewrite, compact schema prompts and multi-domain packs are available. Qualify remaining guarded cases against caller-visible data. Publish matching accuracy and latency evidence, preserving clarification for ambiguity and the original secret, budget and citation guarantees. |
-| [C25](specs/C25-evidence-and-assessments.md#outcome) | 81, 340, 781, 809, 1315, 1316 | Extend the adopted record operations and integrate maintained analyses. Close refusal coverage, stale report marking, release and scheduled reconciliation with identity, authorization, retry and crash acceptance. |
+| [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md#outcome) | 81, 263, 503, 593 *(v1 core)*; 6, 15, 27 tail, 914 *(Wave G)* | Complete redirect/alias linking, prompt-cache billing/diagnostics, structured page grounding (717) and pinned disclosure footprints (718) in Wave E. Broader multi-model evaluation (6), multimodal ingestion (15), verified rewrites (27 tail) and cold CLI schema caches (914) follow in Wave G. |
+| [C25](specs/C25-evidence-and-assessments.md#outcome) | 81, 340, 781, 809, 1315, 1316 | Extend the adopted record operations and integrate Phase 1–2 maintained analyses. Close refusal coverage, stale report marking, release and scheduled reconciliation with identity, authorization, retry and crash acceptance. |
 | [C27](specs/C27-valid-time-profiles.md#outcome) | 341 | Add the temporal projection helper, event-time controls and expiry integration with interval, visibility and recovery acceptance. |
-| [C21](specs/C21-outbound-notifications.md#outcome) | 785 | Add schema bounds and the last two events (`repository.refresh.failed` and `backup.overdue` for a new policy whose scheduled runs never start). Delivery tests retain the retry, outbound, secret, disabled-channel, independent-channel and backup-failure guarantees. |
-| [C22](specs/C22-graph-rag-community-summaries.md#outcome) | 100, 260, 261, 262, 264 | Finish person-checked and broader-corpus evaluation, and validate global-question routing and schema-order decisions. Multiple report configurations follow C22b under 100, retaining shared spending and disclosure controls. |
+| [C21](specs/C21-outbound-notifications.md#outcome) | 785 *(Wave G)* | Add schema bounds and the last two events (`repository.refresh.failed` and `backup.overdue` for a new policy whose scheduled runs never start) in Wave G, retaining the existing retry, outbound, secret, disabled-channel and backup-failure guarantees. |
+| [C22](specs/C22-graph-rag-community-summaries.md#outcome) | 262 *(v1)*; 100, 260, 261, 264 *(Wave G)* | Fix global-question routing in `E3`. Person-checked and broader-corpus evaluations (260, 261), schema property-order tests (264) and multi-audience report configurations (100) follow in Wave G. |
 | [F03](specs/F03-full-text-search/SPEC.md#outcome) | 35, 50, 250, 251 | Add multi-field documents and close the named analyzer parity gaps. Verify tokens against the adopted Lucene references and preserve restricted-view scoring and query correctness across rebuilds and pins. |
 | [F04](specs/F04-vector-search.md#outcome) | 34, 82 | Deliver the chosen quantization modes, result caching and statistics. Measure catch-up, worker sizing and binary16 recall on all named distance distributions, and verify cancellation, version invalidation and memory ownership. |
-| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 65, 401, 1336, 1755 | Complete repository encryption workflows under 65, carry paused view definitions into in-memory clones under 401, detect and recover shadowed Object Lock versions under 1336, and settle the FastCDC default and reserved repository-zstd decisions under 1755. |
-| [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52 | Complete pin rebasing, per-quad periods, graph feeds, expired-state reconstruction and settings history. Compare historical answers and diffs with fresh reconstruction through compaction and retention boundaries. |
-| [F07](specs/F07-path-search.md#outcome) | 276 | Resolve or explicitly disposition the measured control costs without weakening visit budgets or zero-weight semantics. |
-| [F09](specs/F09-branches-and-merges.md#outcome) | 45 | Finish relink from the remote CLI and remote/archive cloning. Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
-| [F10](specs/F10-replication.md#13-replication-and-high-availability-design) | 74, 66 | Complete Phase 2a VM and Intel benchmark verification, then deliver Phases 2b and 3 for branch families, archiving, synchronous quorum and failover. Item 74 covers multi-transaction patches, mapped blank nodes and patch logs. |
-| [F11](specs/F11-encryption-at-rest.md#outcome) | 65, 58, 59, 1755 | Finish key workflows and recovery, Phase 2 chunking and write-only age-recipient repositories, then live-file and derived-index encryption. Pass the remaining phase acceptance for provider outages, read-authority separation, rotation, locked states and format compatibility. Standard builds include repository encryption with protected keys on Linux and macOS; later phases remain open. |
-| [F13](specs/F13-incremental-views-and-provenance.md#outcome) | 17, 420–430, 528, 1294–1296, 530, 531, 221, 223, 224, 225, 226, 227, 1346, 1347, 1348 | Complete graph and branch views, commit-time maintenance, transports, provenance and recursion, plus the named pattern-containment, worker, guard and server-limit gaps. Differential, crash and subscriber/load tests must cover inferred data and measured commit costs. |
-| [F14](specs/F14-graph-algorithms.md#outcome) | 8 | Finish Graphalytics acceptance, completion, background progress and the remaining algorithm surfaces. The C23 writer is item 36 and openCypher procedures are item 20, and each belongs to its own capability. Items 79 and 80 extend weighted betweenness as optional work, and the exact refusal boundaries stand until a broader domain is defined and independently validated. |
-| [F16](specs/F16-materialization-at-scale.md#outcome) | 9, 941, 942, 943 | Deliver the separate derived layer, canonical equality representatives and the remaining barrier-free and incremental-equality execution. Re-run the scale, differential, datatype and kept-closure memory gates, and settle the named small-change costs with matched measurements. |
-| [F17](specs/F17-query-time-reasoning.md#outcome) | 19, 190, 193 | Finish the remaining Phase 2 follow-ups (OWL 2 QL follow-ups in 1740, query-page helpers in 986, binding parity in 913 and per-pattern `auto` selection in 910), then Phase 3 F13-maintained tables and provenance. Close Phase 1's DESCRIBE and per-query costs with demand/materialization equivalence tests. |
-| [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 18, 285, 286, 555–558 | Add F13-backed supported visibility and reviewed-only derivations, witness speed/storage/accounting follow-ups, result-cell actions and the explicitly extended unbound why-not contract. Compare filtered answers with fresh derivation after support withdrawal and policy changes, including multiple supports and truncated witnesses. |
-| [F21](specs/F21-ontology-api.md#outcome) | 457, 539, 559 | Enforce the read budget, measure A7 and fetch imports on the remaining reads. Finish the adopted syntax and refactoring work. |
-| [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457, 603, 1220, 1264, 1309, 1339, 1496–1498, 1540, 1705 | Close native DL proof, coverage, rooted scheduling, unmapped-triple hygiene, durable classification controls, binding selectors and speed. Qualify bounded incremental reuse and preserve report and fallback behavior. The external bridge and justification phases remain in 457. |
-| [C30](specs/C30-resource-catalog/SPEC.md#outcome) | 458, 526, 1390, 1391, 1470, 1471, 1472 | Complete the source store, mirrors, publication and provenance bounds. X18 composition also depends on 455. |
-| [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | 459, 1138, 1139, 1207, 1375–1378, 1455–1457, 1730 | Finish lint, general proposed merge requests, fail-closed unsatisfiable-classes checks, preview verdicts, non-HTTP/UI/MCP gate controls, managed runs-graph registration and configurable bounds, and qualify the shared semantic conservativity contract independently. |
-| [F25](specs/F25-git-sync-and-remotes/SPEC.md#outcome) | 460, 1600–1604 | Close Git import operating bounds and qualify Phase 4 server remotes after the relevant clone, patch and replication work. |
-| [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | 457, 638, 639, 657–660, 1380, 1381, 1630, 1631, 1655–1659 | Complete classifier-backed property and individual frames, explanation links, persisted/unified entity search, thesaurus scale and cross-dataset mappings, co-editing bounds, governance extensions and the schema diagram. |
-| [F19](specs/F19-mappings-and-virtual-graphs/SPEC.md#outcome) | 43, 230, 233, 234, 236, 237, 238, 239, 404, 450 | Finish the named source, UI/task, conformance, function and term-identity gaps before claiming Phase 1 complete. Phase 2 virtual graphs must match materialized SPARQL answers with pushdown, access, cancellation and source-failure behavior tested. |
-| [G01](specs/G01-geosparql/SPEC.md#outcome) | 24 | Expose the server CLI `--geo-grids DIR` flag for operator-supplied datum shift grids (the geometry, CRS, grid, index v2, metric-rewrite, per-row k-NN, and `spatialSearch:` implementation is in `sparkles-geometry` and `sparkles-core`). Keep intentional default divergences explicit, since a Jena-compatible geometry mode is not adopted. |
-| [P01](specs/P01-python-bindings.md#outcome) | 32, 33, 40, 58 | Complete release/platform and further async administration and bulk coverage, reusable plans and the remaining bounded per-call and footprint assessment. Validate package installation and the Python API suite on the claimed runtimes while preserving cancellation, term identity and snapshots. |
-| [P03](specs/P03-query-extensions.md#outcome) | 25 | Complete dynamic registered dispatch, foreign callbacks, batching and the adopted aggregate arities. Verify captured-view access, duplicate invocation, error, cancellation and transaction behavior, and measure callback costs. |
-| [P04](specs/P04-jvm-bindings/SPEC.md#outcome) | 25, 32, 33, 58, 76, 405 | Complete the named callback, plan, integration-harness, metrics and release gaps with the accepted Jena contract tests. Keep fallback BGP batching and optional module/allocator/transaction choices explicit, and substantiate performance claims with matched bridge measurements. |
-| [P05](specs/P05-node-bindings.md#outcome) | 14, 32, 33, 58, 329, 405 | Complete progress callbacks, reusable plans and publication/runtime acceptance while preserving RDF/JS terms, bounded streams and transaction hand-off. Item 44 (local-first WebAssembly engine) is scheduled separately in Wave G outside this release completion path; retain full-consumption controls for the measured query/export costs. |
-| [X01](specs/X01-compression-codecs.md#outcome) | 1755 | Record the reserved repository-zstd decision in F05. Preserve format and feature refusals and codec round-trip tests. |
-| [X05](specs/X05-streaming-query-execution.md#outcome) | 7, 84 | Finish the named fallback-demand, aggregate, early-output, UI and buffering gaps, and settle large-plan and serialization costs. Preserve eager/cursor equivalence, cumulative budgets and disconnect cancellation, widening defaults only after measured adoption gates. |
-| [X06](specs/X06-benchmark-coverage.md#outcome) | 1, 8, 91, 290, 291, 292, 293, 299, 575, 576, 577, 1082, 1083, 1754 | Finish the later benchmark batches, 100M BSBM, BI-driver reruns, noise controls, current-`main` Intel query-regression ledger and reproducible table regeneration. Retain the named cost checks and comparison inventory, accepting documented close cases without requiring every engine comparison to be a win. |
-| [X07](specs/X07-cold-sparse-reads.md#outcome) | 7, 516, 572, 573, 574, 1273, 1274 | Finish the remaining I/O reporting, the counter-cost gate and the follow-ups on the first query after an idle start, dense exports at 1.01B and the warm cost of the rebuilt binary, while treating unachieved stretch targets and read-ahead tradeoffs explicitly. |
-| [X08](specs/X08-disk-spill-and-server-memory.md#outcome) | 1, 7, 40, 88 | Spill is on by default. Complete the remaining eager fallbacks, spill execution costs, cache accounting and footprint work, preserving the passed full-scale plain/encrypted matrix and verifying ordered-join/grouping costs, disk cleanup, admission and aggregate correctness. |
-| [X09](specs/X09-group-commit-by-default.md#outcome) | 170, 448 | Settle the reader tail of the parallel checkpoint and the small costs that the gates accept. Retain durability, crash recovery and the documented legacy-header limits while testing all indexed dataset classes. |
-| [X11](specs/X11-index-compression-and-predicate-patterns.md#outcome) | 160, 241 | Address the named lookup costs. Keep FSST optional until its adoption gates pass. |
-| [X12](specs/X12-release-engineering.md#outcome) | 58, 59, 60 | Complete unified versions, artifact publication and platform coverage, then the HTTP/CLI/library stability policy and checks. Release validation must exercise installed artifacts and older-format fixtures, including verbose version/capability reporting and required feature flags. |
-| [U02](specs/U02-shape-driven-forms/SPEC.md#outcome) | 612, 613, 614, 615 | Add node-level `sh:or` and `sh:xone` sub-forms, editable nested values through complex paths, blank-named graph contexts with admission for model sources, and the remaining target and query producers. Keep previews, guards, graph-specific conflicts and branch saves tested against the candidate state. |
-| [U04](specs/U04-live-query-profiling.md#outcome) | 27 | Deliver live registry/progress, cancellation by id, hot spots and stop/explain, then integrate verified C18 rewrites. Test redaction and running/completed state transitions while retaining the shipped static overlay. |
-| [U06](specs/U06-large-graph-rendering.md#outcome) | 29 | Deliver cached server layouts and versioned binary transfer, then pass the named GPU frame-rate and large-graph limits. Verify access-filtered grouping, cancellation and bounded transfer on the supported graph sizes. |
-| [U07](specs/U07-data-quality-and-schema-diagram.md#outcome) | 31, 120, 121 | Build per-commit quality records, backfill, introducing-commit search and the schema diagram. Move overlays to the retained record and verify focus-scoped fix previews against the complete candidate validation result. |
-| [U08](specs/U08-visual-query-builder.md#outcome) | 101 | Add Phase 3's union, graph, values, minus and not-exists editing plus overview entry. Preserve text outside edited spans, shared undo, stable layout and round trips for locked syntax. |
-| [U11](specs/U11-linked-views.md#outcome) | 140, 141, 142 | Finish the named colouring, date-facet, mobile, keyboard and branch gaps, and settle persisted/filtered projection choices. Pass the GPU frame-time and lasso gates with linked selection and caller visibility preserved. |
+| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 401, 442, 1335, 1336, 1737, 1755 *(v1)*; 65 *(Wave G)* | Close failing-view backup, index-policy restore, shadowed Object Lock recovery, object-store conformance, in-memory clone view carryover and FastCDC/zstd codec decisions for v1. Later repository encryption workflows follow under 65 in Wave G. |
+| [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52 *(v1 core + Wave G tail)* | Complete pin rebasing, snapshot text-index restore from backup and concurrent indexed snapshot builds for v1 (`F2`). Per-quad periods, graph feeds, expired-state reconstruction and settings history follow in Wave G. |
+| [F07](specs/F07-path-search.md#outcome) | 276, 491–493, 1736 *(Wave G)* | Core path search is available for v1; confirmed codegen micro-cost checks (276) and pair-search/tie/fair-budget variants (491–493, 1736) follow in Wave G. |
+| [F09](specs/F09-branches-and-merges.md#outcome) | 45, 754 | Finish branch transaction ownership (`D3`), relink from the remote CLI and remote/archive cloning (`F2`). Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
+| [F10](specs/F10-replication.md#13-replication-and-high-availability-design) | 66, 74 *(Wave G)* | Complete Phase 2a VM and Intel benchmark verification, then deliver Phases 2b and 3 for branch families, archiving, synchronous quorum and failover in Wave G. Item 74 covers multi-transaction patches, mapped blank nodes and patch logs. |
+| [F11](specs/F11-encryption-at-rest.md#outcome) | 58, 59, 1755 *(v1)*; 65 *(Wave G)* | Standard builds include repository encryption with protected keys on Linux and macOS and settle the FastCDC gate under 1755 (`D4`). Key workflows, write-only age-recipient repositories, live-file encryption and derived-index encryption follow under 65 in Wave G. |
+| [F13](specs/F13-incremental-views-and-provenance.md#outcome) | 17, 221, 223, 224, 226, 420, 423–427, 429, 430, 507, 545, 1346–1348 *(v1)*; 225, 227, 421, 422, 428, 528, 530, 531, 543, 544, 546, 548, 904–906, 1294–1296 *(Wave G)* | Deliver asynchronous graph, branch and inferred views, WebSocket/MCP/Node/JVM/UI surfaces, provenance and containment/cap fixes for v1 (`D7`, `E7`, `F1`, `F5`). Synchronous commit-time views (421, 422), compiled C12b protections (428) and circuit micro-optimizations follow in Wave G. |
+| [F14](specs/F14-graph-algorithms.md#outcome) | 8 *(v1)*; 79, 80, 463 *(Wave G)* | Finish Graphalytics acceptance, completion, background progress and shared snapshot stats across bindings (`F2`, `F1`). Weighted-betweenness extensions (79, 80) and new algorithm families (463) remain in Wave G. |
+| [F16](specs/F16-materialization-at-scale.md#outcome) | 9 *(v1)*; 941–943 *(Wave G)* | Deliver the separate derived layer, canonical equality representatives and barrier-free and incremental-equality execution (`E10`). Post-836/837 micro-timing sweeps and embedded pool checks (941–943) follow in Wave G. |
+| [F17](specs/F17-query-time-reasoning.md#outcome) | 19, 190 (v1 core), 193, 913, 986, 1740 *(v1)*; 910 *(Wave G)* | Close LUBM 10u demand cache overflow and `auto` dispatch gap (190), DESCRIBE (193), OWL 2 QL follow-ups (1740), query-page helpers (986), binding parity (913) and Phase 3 F13-maintained tables and provenance (19) across `D11`, `E8`, `F1` and `F5`. Per-pattern `auto` selection (910) follows in Wave G. |
+| [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 18, 285, 558, 836 *(v1)*; 286, 556, 557 *(Wave G)* | Wire F18 Phase 3 supported visibility and `reviewedOnly` onto `836`'s inline columnar derivation records (`D6`, `D11`), add allocator-exact witness accounting (`558`) and result-cell `Why?` actions (`285`, `F5`). Storing derivation records with the derived layer (`556`), absence-atom negation witnesses (`557`) and unbound why-not (`286`) follow in Wave G. |
+| [F21](specs/F21-ontology-api.md#outcome) | 457 (v1 core), 539, 559, 1476 *(v1)*; 977 *(Wave G)* | Enforce the read budget and composed cancellation (`539`), fix repeated-operand parsing (`1476`), extend `imports=fetch` (`559`) and finish Manchester syntax and refactoring (`457` core). OML textual import (`977`) follows in Wave G. |
+| [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457 (v1 core), 603 (v1 core), 1264, 1299, 1309, 1339, 1496–1498, 1598, 1605, 1621, 1690, 1746 *(v1)*; 895, 1028, 1220, 1540, 1705 and DL tail *(Wave G)* | Close union-universal realization soundness (`1746`), pre-allocation admission (`1264`, `1299`, `1598`), unmapped hygiene (`1309`), durable classification controls (`1496`–`1498`), binding selectors (`1339`), quiet Intel default confirmations (`1605`, `1621`, `1690`) and the external bridge/justifications (`457`). Tableau counting search (`895`), global proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`) and ORE tuning remain in Wave G. |
+| [C30](specs/C30-resource-catalog/SPEC.md#outcome) | 458 (v1 core), 1390, 1391, 1470, 1472 *(v1)*; 526, 1471 *(Wave G)* | Complete verified credentialed ingestion, resumable downloads, persistent manifests and search/OLS4 licence gates (`E5`). Automatic remote mirroring, X18 composition, offline backup licence gates (`1471`) and Croissant export (`526`) follow in Wave G. |
+| [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | 459 (v1 core), 1138, 1139, 1164, 1207, 1375, 1376, 1378, 1455, 1456 *(v1)*; 1163, 1377, 1457, 1730 *(Wave G)* | Deliver lint checks, general merge requests, fail-closed unsatisfiable-classes and damaged-ID checks, preview verdicts, CLI/MCP/binding/UI gate controls, managed runs-graph registration and configurable bounds (`D8`, `E6`, `F1`, `F5`). Gated replays (`1377`), graph-restricted MCP merges (`1457`), assertion-aware checks (`1163`) and conservativity (`1730`) follow in Wave G. |
+| [F25](specs/F25-git-sync-and-remotes/SPEC.md#outcome) | 1600–1604 *(v1)*; 460 *(Wave G)* | Close lease fencing (`D2`) and streaming imports, per-dataset roots, webhook rate limits and clone/restore tracking branches (`F3`). Two-way server remotes (`460`) follow replication in Wave G. |
+| [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | 457 (v1 core), 610, 611, 638, 639, 657–660, 662, 706, 707, 736, 741, 749, 751, 765, 1045, 1297, 1380, 1381, 1631 *(v1)*; 628, 640, 641, 769–772, 782, 783, 806–808, 821, 1630, 1655–1659 *(Wave G)* | Complete classifier-backed property and individual frames, justification links, persisted/unified entity search, large thesaurus paging, cross-dataset labels, edit-mode forms, co-editing query-pool admission and the read-only schema diagram (`E9`, `F4`). Separate discussions, bulk edits, concept tagging, store-wide co-editing and multi-vocabulary per-branch governance follow in Wave G. |
+| [F19](specs/F19-mappings-and-virtual-graphs/SPEC.md#outcome) | 234, 236, 238, 239, 404, 450 *(v1)*; 43, 230, 233, 237 *(Wave G)* | Close Phase 1 materialized mapping task, CSVW, function, blank-node, JSON-number and Python cancellation gaps (`F1`, `F2`). Phase 2 virtual graphs (`43`), PostgreSQL/DuckDB connectors (`230`), cloud Parquet (`237`) and the Mappings UI (`233`) follow in Wave G. |
+| [G01](specs/G01-geosparql/SPEC.md#outcome) | 24 | Expose the server CLI `--geo-grids DIR` flag for operator-supplied datum shift grids (`E2`). Keep intentional default divergences explicit, since a Jena-compatible geometry mode is not adopted. |
+| [P01](specs/P01-python-bindings.md#outcome) | 40, 58 (v1 core) *(v1)*; 32, 33, 445 *(Wave G)* | Complete PyPI publication on Linux/macOS/Windows x64/arm64, Python async admin coverage and footprint targets (`E1`, `F7`). Reusable plans (`32`), per-call overhead (`33`, `445`), PyPy and free-threaded wheels follow in Wave G. |
+| [P03](specs/P03-query-extensions.md#outcome) | 25 (v1 core), 1212 *(v1)*; 1182, 1199 *(Wave G)* | Complete Rust panic-payload containment (`1212`) and dynamic registered dispatch (`25` core in `F1`, `F2`). Foreign callback batching, extra aggregate arities, native Java dispatch and batch-order contracts (`1182`, `1199`) follow in Wave G. |
+| [P04](specs/P04-jvm-bindings/SPEC.md#outcome) | 25 (v1 core), 58 (v1 core), 76, 946 *(v1)*; 32, 33, 405 *(Wave G)* | Complete Maven Central publication, Jena integration harness and sorted batch probe (`F1`, `F2`, `F7`). Reusable plans (`32`), per-call overhead (`33`), musl JVM natives and shared test hooks (`405`) follow in Wave G. |
+| [P05](specs/P05-node-bindings.md#outcome) | 14, 58 (v1 core), 329, 946 *(v1)*; 32, 33, 44, 405 *(Wave G)* | Complete progress callbacks (`D3`), npm publication (`F7`), sorted batch probes and borrowed-term controls (`F1`). Reusable plans (`32`), per-call overhead (`33`), WebAssembly (`44`) and shared test hooks (`405`) follow in Wave G. |
+| [X01](specs/X01-compression-codecs.md#outcome) | 1755 | Record the reserved repository-zstd decision in F05 (`D4`). Preserve format and feature refusals and codec round-trip tests. |
+| [X05](specs/X05-streaming-query-execution.md#outcome) | 7, 84, 1137, 1144, 1196 *(v1)*; 1080, 1106, 1165, 1197 *(Wave G)* | Settle large-plan quadratic bounds (`84`), 12-thread Intel cursor checks (`7`) and cursor admission/bounds fixes (`D5`, `D10`). Rare-branch EXISTS, cursor EXPLAIN counters and warm-up tuning follow in Wave G. |
+| [X06](specs/X06-benchmark-coverage.md#outcome) | 1 (v1 core), 8, 91, 293 (v1 core), 1754 (>5% regressions) *(v1)*; 290, 291, 292, 575–577, 1082, 1083 *(Wave G)* | Qualify the 6 core benchmark cells and recover >5% algorithmic regressions in `D10`/`E1`. Deferred cells, external comparators and pre-merge sub-5% checks follow in Wave G. |
+| [X07](specs/X07-cold-sparse-reads.md#outcome) | 7 *(v1)*; 513, 516, 572–574, 1273, 1274 *(Wave G)* | Keep `7`'s 12-thread Intel confirmation in `D10`. Idle-start, dense-export and lookahead follow-ups (`513`, `516`, `572`–`574`, `1273`, `1274`) stay in Wave G. |
+| [X08](specs/X08-disk-spill-and-server-memory.md#outcome) | 1, 7, 40, 88 *(v1)*; 496, 497, 510 *(Wave G)* | Complete 12-thread Intel checks (`7`), RSS/allocator footprint (`40`, `88`) and core scale runs (`1`) across `D10` and `E1`. Spilled-join order restoration (`496`), value-ordered DISTINCT (`497`) and alternative-path streaming (`510`) follow in Wave G. |
+| [X09](specs/X09-group-commit-by-default.md#outcome) | 170, 448 | Settle the reader tail of the parallel checkpoint and the small indexed group-commit checks (`E1`). |
+| [X11](specs/X11-index-compression-and-predicate-patterns.md#outcome) | 1335 *(v1)*; 160, 241, 949 *(Wave G)* | Restore `index-settings.json` in physical backups (`D4`). Keep FSST opt-in and defer FSST/front-coding lookup tuning (`160`, `241`, `949`) to Wave G. |
+| [X12](specs/X12-release-engineering.md#outcome) | 58 (v1 core), 59, 60 (v1 core), 800 | Enforce glibc floor and artifact checks (`D9`), lock v1 HTTP/CLI/library compatibility checks (`F6`) and publish packages and server images (`F7`). Extended deprecation signals and metrics/MCP compatibility harnesses follow in Wave G. |
+| [U02](specs/U02-shape-driven-forms/SPEC.md#outcome) | 612, 614 *(v1)*; 613, 615 *(Wave G)* | Deliver node-level `sh:or`/`sh:xone` sub-forms and blank-named graph contexts with source admission (`F5`). Editable complex paths (`613`) and remaining target producers (`615`) follow in Wave G. |
+| [U04](specs/U04-live-query-profiling.md#outcome) | 27 *(v1 core + Wave G tail)* | Deliver the running-query registry and cancel-by-ID in server and UI (`F5`). Live operator progress, hotspots and verified C18 rewrites follow in Wave G. |
+| [U06](specs/U06-large-graph-rendering.md#outcome) | 29 *(Wave G)* | Cached server layouts, binary transfer and GPU frame-rate tests follow in Wave G. |
+| [U07](specs/U07-data-quality-and-schema-diagram.md#outcome) | 121, 457 (read-only schema diagram) *(v1)*; 31, 120 *(Wave G)* | Deliver conclusive fix previews (`F5`) and the read-only schema diagram (`F4`). Per-commit quality history (`31`) and record-backed overlays (`120`) follow in Wave G. |
+| [U08](specs/U08-visual-query-builder.md#outcome) | 101 *(Wave G)* | Phase 3 `UNION`, `GRAPH`, inline `VALUES`, `MINUS` and `FILTER NOT EXISTS` editing follows in Wave G. |
+| [U11](specs/U11-linked-views.md#outcome) | 140 *(v1 core)*; 141, 142 *(Wave G)* | Deliver Explore map/facets branch selection and month-bucketed date facets (`F5`). Leiden coloring, mobile facet tab, GPU frame tests (`141`) and persisted/filtered projections (`142`) follow in Wave G. |
 
 ### Scope decisions for partially complete capabilities
 
-These decisions fix what completes six capabilities and boundary areas in the [capability matrix](CAPABILITIES.md#capability-status).
+These decisions fix what completes the adopted v1 capabilities and boundary areas in the [capability matrix](CAPABILITIES.md#capability-status).
 
-* Formatting, linting and command-line tools are complete. Item 55 is a follow-up
-  outside that capability.
-* Paths and graph algorithms complete with items 8 and 276. OpenCypher
-  procedures belong to item 20 under additional query languages, and the C23 writer belongs
-  to item 36 under batched updates and triggers. The weighted-betweenness extensions in
-  items 79 and 80 are optional and outside the completion path.
-* Server and Fuseki integration completes with items 76, 51 and 37. Shipped SERVICE caching and stored-query controls are the baseline for 1125, 1340, 1341, 1349 and 1355. Item 37
-  excludes subscriptions, and item 51 excludes `shortest(…)` evaluation, which ARQ does not
-  evaluate either. Item 69 adds the ARQ extensions that it lists as a lower-priority
-  extension outside the completion path.
-* GeoSPARQL completes with item 24. A Jena-compatible geometry mode is not adopted, and
-  exact arithmetic on curves, GML solids, 3D constructions and splitting lines at crossings
-  are not part of the capability.
-* Hybrid ranking completes with authorized reciprocal rank fusion over full-text and vector
-  ranks under Wave E search qualification (items 34, 35, 50, 82, 1030, 1031 and 464).
-  Integrating typeahead, spatial matches, graph paths or learned rankers stays outside the
-  completion path as an evidence-gated Wave G extension.
-* SHACL 1.2 and ShEx 2.2 compatibility boundaries (`RESTRICTS` and `EXACTLY` in ShEx 2.2;
-  reifier constraints, `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`,
-  `sh:singleLine`, custom functions and node expressions in SHACL 1.2) remain explicitly
-  deferred under Wave G (item 465) until the W3C drafts stabilize or an adopted workload
-  requires them.
+* Formatting, linting and command-line tools are complete. Item 55 is a Wave G follow-up outside that capability.
+* Paths and graph algorithms complete for v1 with item 8 (`F2`, `F1`). OpenCypher procedures belong to item 20 under additional query languages, and the C23 writer belongs to item 36 under batched updates and triggers. Weighted-betweenness extensions (79, 80) and confirmed micro-cost checks (276) stay in Wave G.
+* Server and Fuseki integration completes for v1 with items 76 and 51 (`F2`), together with SERVICE and stored-query controls in 1125, 1340–1342, 1349 and 1355. GraphQL Phase 2 (37) and ARQ extras (69) stay in Wave G.
+* GeoSPARQL completes for v1 with item 24 (`E2`). A Jena-compatible geometry mode is not adopted, and exact arithmetic on curves, GML solids, 3D constructions and splitting lines at crossings are not part of the capability.
+* Hybrid ranking completes for v1 with authorized reciprocal rank fusion over full-text and vector ranks under Wave E search qualification (`E2`: items 34, 35, 50, 75, 82, 1030 and 1031). Deeper search extensions (464), typeahead, spatial matches, graph paths and learned rankers stay in Wave G.
+* Incremental views (`17`) reach Core complete for v1 via asynchronous table, graph, branch and inferred views with provenance, containment and WebSocket/MCP/bindings/UI support (`D7`, `E7`, `F1`, `F5`). Synchronous commit-time views (421, 422) and compiled C12b protections (428) stay in Wave G.
+* OWL 2 classification (`603`) remains honestly Partial with bounded DL and strict refusal for v1 after closing soundness (1746), pre-allocation admission (1264, 1299, 1598), unmapped hygiene (1309) and quiet Intel default confirmations (1605, 1621, 1690), alongside the external DL bridge in 457. Full DL tableau search (895) and global proof completion (1220) stay in Wave G.
+* Maintained analyses (`340`) reach Core complete for v1 with Phase 1–2 immutable run manifests, invalidation and guarded full-recompute publication over C26 (`D12`), while Phase 3 incremental analysis maintenance stays in Wave G.
+* SHACL 1.2 and ShEx 2.2 compatibility boundaries (`RESTRICTS` and `EXACTLY` in ShEx 2.2; reifier constraints, `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`, `sh:singleLine`, custom functions and node expressions in SHACL 1.2) remain explicitly deferred under Wave G (item 465) until the W3C drafts stabilize or an adopted workload requires them.
 
 ### Shared acceptance and ownership
 
@@ -764,18 +847,18 @@ when related work would otherwise repeat a comparison or implementation.
 
 | Contract | Owners and separate checks |
 |---|---|
-| Parent indexes | Items 17, 453, 455, 456, 457, 458, 459, 460 and 603 index their numbered phases and gates. Schedule and count each deliverable under its owning item. |
-| Horn timing | Item 1621 owns the realness and Horn subsumer Intel confirmation cells. Item 1028 owns unchanged-input and layout cells. Use the specified historical binaries when rerunning former switch levels. |
-| EL layout and cost | Item 1028 tracks `ore_ont_13482` four-thread drift and one-thread `.text.sparkles_sat` layout cost, the wider EL cohort and Horn-era equal-conclusion costs as separately attributed cells on matched `MBX_LEARNED_INCREMENTAL=false` builds. Compare results within each matched host and build configuration. |
-| Default-route safety | Item 1605 owns the counting-default Intel checklist, with distinct few-thread, several-thread, data-attempt and small-cost cells. Item 1690 owns rooted-default qualification for EL and failed DL setup. |
-| Rooted regression cases | Item 1540 owns the `shoi-022` weighted-queue and eager merge-only gate cells and the dependent `part022 p01` default-bound cell. Items 1410 and 1715 retain the root-unit and universal-probe fixtures respectively. |
-| Incremental classification | Apply matched kept-versus-fresh taxonomy, coverage, peak and retained memory and first-edit evidence across 953, 1010 and 1596. Items 954, 955 and 1365 own residual comparison, repeat-work and EL patch costs. Identify bounds, changed data tables and index rebuilds per edit. |
-| Cold ontology preparation | Item 539 owns admission, cancellation and cold-read acceptance. Items 736, 1297 and 749 own whole-ontology mapping, fast-head fallbacks and Individuals scans respectively. |
-| Merge review | Item 1139 owns general proposed merges. Item 1730 owns the shared semantic conservativity contract. Items 1655–1659 retain the governed-vocabulary extensions and item 459 retains non-semantic usage checks. |
-| Locality and mapping | Items 1731 and 1733 own locality and semantic SSSOM certification under 457. MIREOT and import refresh are separate from locality. SSSOM interchange and candidate matching remain independent of semantic proof and clash probes. |
-| Derivation and witnesses | Items 18, 429, 836 and 555–558 share rule names, input identity and coverage tests. They retain online explanation, view provenance, record and witness obligations. Item 1732 owns offline certification. |
-| Views and live queries | Item 224 owns the cap used by 423's transport. Item 221 supplies the inferred input to 429's provenance. Exercise each check independently. |
-| Release and backup | Items 58 and 59 own package and server artifacts and share 800's platform and installed-artifact checklist. Item 1755 owns the FastCDC default and reserved repository-zstd decisions, item 1336 owns shadowed Object Lock recovery, and 65 owns encryption, key behavior and key recovery. |
+| Parent indexes | Items 17, 453, 455, 456, 457, 458, 459, 460 and 603 index their numbered phases and gates. Schedule and count each deliverable under its owning item and wave. |
+| Horn timing | Item 1621 (`E9`) owns the realness and Horn subsumer Intel confirmation cells. Item 1028 (Wave G) owns unchanged-input and layout cells. Use matched release builds on one quiet Intel host. |
+| EL layout and cost | Item 1028 (Wave G) tracks `ore_ont_13482` four-thread drift and one-thread `.text.sparkles_sat` layout cost, the wider EL cohort and Horn-era equal-conclusion costs as separately attributed cells on matched `MBX_LEARNED_INCREMENTAL=false` builds. Compare results within each matched host and build configuration. |
+| Default-route safety | Item 1605 (`E9`) owns the counting-default Intel checklist, with distinct few-thread, several-thread, data-attempt and small-cost cells. Item 1690 (`E9`) owns rooted-default qualification for EL and failed DL setup. |
+| Rooted regression cases | Wave G items 1540, 1410 and 1715 retain the `shoi-022`/`part022 p01` rooted scheduling gate, root-unit fixtures and universal-probe fixtures respectively. |
+| Incremental classification | Wave G items 953, 954, 955, 1010, 1365 and 1596 share matched kept-versus-fresh taxonomy, coverage, peak and retained memory and first-edit evidence. |
+| Cold ontology preparation | Item 539 (`D8`) owns admission, cancellation and cold-read acceptance. Items 736, 1297 and 749 (`E9`) own whole-ontology mapping, fast-head fallbacks and Individuals scans respectively. |
+| Merge review | Item 1139 (`E6`) owns general proposed merges and item 459 retains non-semantic usage checks. Wave G items 1730 and 1655–1659 own semantic conservativity and governed-vocabulary extensions. |
+| Locality and mapping | Wave G items 1731 and 1733 own locality extraction and semantic SSSOM certification. MIREOT and import refresh stay separate from locality. |
+| Derivation and witnesses | Items 18 (`D11`), 429 (`E7`), 558 (`D11`) and 836 (`D6`) share rule names, input identity and coverage tests for v1. Wave G items 556, 557 and 1732 own stored derivation persistence, absence-atom negation witnesses and offline certification. |
+| Views and live queries | Item 224 (`D7`) owns the cap used by 423's transport (`E7`). Item 221 (`E7`) supplies the inferred input to 429's provenance (`E7`). Exercise each check independently. |
+| Release and backup | Items 58 and 59 (`F7`) own package and server artifacts and share 800's (`D9`) platform and installed-artifact checklist. Item 1755 (`D4`) owns the FastCDC default and reserved repository-zstd decisions, item 1336 (`D4`) owns shadowed Object Lock recovery, and Wave G item 65 owns later encryption and key workflows. |
 
 ## Tier 1: now
 
@@ -800,14 +883,14 @@ continues within its caller-visible evidence and measured-latency scope.
 | 902 | **Job dispatch at scale.** A claim scans the committed ledger by state and reads at most 4096 runs per state, inspection has no cursor, quotas are per dataset only, a server shutdown does not fence new claims, and a grant revoked between a publication's preparation and its commit is caught by the next request rather than under the writer. Add the rebuildable ready-time index with reconciliation, cursor paging, per-principal bounds, shutdown fencing and the authority fence. | [C26](specs/C26-durable-jobs-and-delivery.md#outcome) | M | Medium |
 | 903 | **Effective-principal grants for job publications.** A run records the submitter's effective graph grants at submission, and a claim and a publication intersect the worker's grants with them as they stand then, so a worker with wider grants cannot publish on behalf of a submitter whose grants were narrowed or never reached the graph. Today a submission is refused when the submitter's own view cannot write a definition graph, and the definition's `graphs`, `submitters` and `workers` are the run's authority after that. Builds on the delivered C26 durable-jobs substrate. | [C26](specs/C26-durable-jobs-and-delivery.md#42-claim-and-renewal) | S | Medium |
 | 934 | **Retention of terminal job records.** Terminal runs, their attempts, publications and delivery headers stay in the control state until a retention rule removes them. Unresolved deliveries retain their payloads. This state grows toward the `maxControlBytes` bound that refuses new work. Add the retention of §3, which keeps a terminal run's idempotency key for at least 30 days and every record a recovery still needs, report its horizon, and test that a bounded state keeps accepting work. | [C26](specs/C26-durable-jobs-and-delivery.md#3-submission-and-idempotency) | S–M | Medium |
-| 935 | **Overhead of the control log and its checkpoints.** Measure submission, renewal and publication latency with no jobs, idle jobs and active workers, the cost of a control-only frame's synchronization, the time to write `control.bin` at the 64 MiB threshold and the recovery time at open, and the resident memory of the control state per run. Confirm on an Intel host that writer tail latency under mixed reads and writes on a store without jobs matches the build before the control keyspace, since a short screen showed one 19% p99 reading that a longer rerun did not repeat. Tune the checkpoint threshold from the measurements. | [C26](specs/C26-durable-jobs-and-delivery.md#8-acceptance-and-verification) | S | Medium |
+| 935 | **Overhead of the control log and its checkpoints (v1 core in `D2`, tail in Wave G).** Run one quiet Intel sanity check in `D2` confirming writer tail latency under mixed reads and writes on a store without jobs matches the build before the control keyspace. Deeper submission/renewal/publication latency sweeps and `control.bin` 64 MiB checkpoint threshold tuning follow in Wave G. | [C26](specs/C26-durable-jobs-and-delivery.md#8-acceptance-and-verification) | S | Medium |
 | 936 | **Clones that keep job records.** A clone starts with an empty ledger and the source's settings. Copy the source's records into the clone under new run, attempt and lease identities, paused as restored work is, so a clone used for testing or a fork can resume the source's queue on purpose. | [C26](specs/C26-durable-jobs-and-delivery.md#73-backup-restore-and-clone) | S–M | Low |
 | 341 | **Valid time and observation history.** Versioned RDF resources, SHACL shapes, typed temporal templates, and shared bitemporal contract selection and interval evaluation helpers are available. Authenticated claim proposals give each source revision a first availability equal to its commit's server time and carry each claim's validity record, so an as-known state selected by time excludes later imports and client backdating is refused. Later phases add the HTTP projection helper, event-time UI and expiry integration. | [C27](specs/C27-valid-time-profiles.md) | M–L | High |
-| 340 | **Maintained analyses and evidence dependencies.** Planned immutable run manifests, conservative read dependencies and guarded publication track when assessments need review or recomputation. Begin with bounded full recomputation and add proven incremental maintenance through item 17. | [F22](specs/F22-analysis-lifecycle.md) | L | High |
-| 58 | **Packages and async coverage.** Python async queries, bounded cursors and transactions are available. Publishing to PyPI, Maven Central and npm, Windows and Intel macOS builds, a musl JVM build, PyPy and free-threaded wheels, and further Python async administration and bulk coverage remain. The workflows exist with their publish jobs switched off. The delivered X16 Phase 1 format cutoff established the release compatibility boundary ahead of publication. | [X12](specs/X12-release-engineering.md), [P01](specs/P01-python-bindings.md#async-datasets-and-cursors), [P04](specs/P04-jvm-bindings/OUTCOME.md#roadmap-follow-ups-2026-10-12), [P05](specs/P05-node-bindings.md#roadmap-follow-ups-2026-10-12) | M–L | High |
+| 340 | **Maintained analyses and evidence dependencies (Phases 1–2 in `D12`, Phase 3 in Wave G).** Deliver immutable run manifests, conservative read dependencies, invalidation and guarded full-recompute publication over C26 (`899`) in `D12`. Phase 3 incremental analysis maintenance over item 17 follows in Wave G. | [F22](specs/F22-analysis-lifecycle.md) | L | High |
+| 58 | **Packages and async coverage (v1 core in `F7`, tail in Wave G).** Python async queries, bounded cursors and transactions are available. For v1 (`F7`), publish PyPI, Maven Central and npm packages for Linux, macOS and Windows x64/arm64 and finish Python async admin and bulk coverage against the X16 Phase 1 compatibility boundary. PyPy wheels, free-threaded Python wheels and musl JVM native builds follow in Wave G. | [X12](specs/X12-release-engineering.md), [P01](specs/P01-python-bindings.md#async-datasets-and-cursors), [P04](specs/P04-jvm-bindings/OUTCOME.md#roadmap-follow-ups-2026-10-12), [P05](specs/P05-node-bindings.md#roadmap-follow-ups-2026-10-12) | M–L | High |
 | 59 | **Server binaries and published container images.** An unpublished GNU x86_64 archive pipeline passes packaging and installed persistence checks on pinned Debian 11 and Rocky Linux 8 runtimes. Other platforms, provenance, releases and container publication remain. The HTTP client should start without a system CA store, and the candidate workflow should run on demand, on a schedule and for packaging changes, with tests that import its preflight script. The delivered X16 Phase 1 format cutoff established the release compatibility boundary ahead of publication. | [X12](specs/X12-release-engineering.md) | M | High |
 | 800 | **A glibc floor for the server and JVM native builds.** The server and the JVM native library build on GitHub's ubuntu-24.04 runners and link against its glibc 2.39, so they do not run on RHEL 8 or 9, Debian 12 or Ubuntu 22.04. The Python wheels already target manylinux_2_28 and the Node addons build for glibc and musl. Build the server and JVM natives against a stated floor, such as a manylinux_2_28 container or a glibc version target, add a static musl server build, and check each artifact's required symbol versions in CI. It lands with the release work of item 59. | [X12](specs/X12-release-engineering.md) | S | Low |
-| 60 | **API stability policy.** HTTP and standard CLI development-baseline checks run alongside output and status scenarios for query, update, check and map. Library and binding comparisons, wider CLI coverage, MCP and metrics guards, deprecation signals and release baseline integration remain under X12 Phase 4. | [X12](specs/X12-release-engineering.md) | S–M | High |
+| 60 | **API stability policy (v1 core in `F6`, tail in Wave G).** Lock v1 HTTP, CLI and core library/binding compatibility checks and verbose version reporting in `F6`. Extended deprecation signaling and metrics/MCP compatibility harnesses follow in Wave G. | [X12](specs/X12-release-engineering.md) | S–M | High |
 | 1755 | **Backup chunking and codec decisions.** Opt-in FastCDC vocabulary chunking and raw/LZ4 repository storage are available, and the reserved zstd tag refuses cleanly. Measure the F11 §6.4 30% upload-reduction gate across compactions before enabling FastCDC by default, and record either comparative evidence or a maintainer decision for the reserved repository zstd codec. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#roadmap-follow-ups-2026-10-12), [F11](specs/F11-encryption-at-rest.md#64-the-gate), [X01](specs/X01-compression-codecs.md#remaining-codec-decisions) | S | Low |
 | 1335 | **Restore dataset index policy.** Include the versioned `index-settings.json` runtime layer in physical backups. Verify that a restore preserves the choices for future builds and refuses unsupported policy versions before publication. | [X11](specs/X11-index-compression-and-predicate-patterns.md#dataset-local-settings) | S | Medium |
 | 1336 | **Object Lock version visibility.** An unconditional S3 write can shadow a protected object version. Detect shadowed backup manifests and blobs and provide a verified recovery path to the protected versions. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#object-lock-version-visibility) | M | Medium |
@@ -818,13 +901,13 @@ continues within its caller-visible evidence and measured-latency scope.
 
 | # | Item | Spec | Size | Value |
 |---|---|---|---|---|
-| 17 | **Incremental computation core.** This parent indexes [open F13 phases](#parts-of-item-17) and the [completion path](#completion-paths-for-partially-complete-specs). The F13 Outcome records delivered operators, reasoner witnesses and runtime work. Close the remaining 420–430 phases and their named permission, transport, admission and recovery checks. GraphQL subscriptions remain conditional under 37. | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | XL | Very high |
+| 17 | **Incremental computation core (v1 core in `D7`/`E7`/`F1`/`F5`, tail in Wave G).** This parent indexes [open F13 phases](#parts-of-item-17). For v1, close containment and caps (`224`, `430`, `507`, `545`, `1346`–`1348`), async graph views (`420`), parallel passes (`223`), branch views (`427`), inferred views (`221`), provenance (`429`) and WS/MCP/bindings/UI (`423`–`426`). Synchronous commit-time views (`421`, `422`), compiled C12b protections (`428`) and circuit micro-optimizations follow in Wave G. | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | XL | Very high |
 | 18 | **Explanations.** Provenance-aware protections with `reviewedOnly` over derived facts. Demand derivation trees, bounded why-not searches, entailment diffs and minimal justifications are available. Phase 3 reads the delivered F13 reasoner witnesses, which use F13's provenance algebra. | [F18](specs/F18-explanations-and-entailment-diffs.md) | M–L | High |
 | 24 | **GeoSPARQL completion (server CLI exposure).** Expose `--geo-grids DIR` in the server CLI to load operator-supplied NTv2 and NADCON datum shift grids via `sparkles_geometry::crs::register_grid_dir`. Per-row nearest-neighbour joins, QLever's `spatialSearch:` syntax, metric-property rewrites, polygon approximations in versioned index format v2, exact Helmert shifts, non-WGS 84 geographic CRSs, grid-based datum shifts, and densified curved GML segments are implemented in `sparkles-geometry` and `sparkles-core`; exact arithmetic on curves, GML solids, 3D constructions, and splitting lines at crossings are not adopted. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | S | Medium |
 | 100 | **Reports for distinct audiences.** Planned named GraphRAG configurations have separate principals, projections, guarded reports and review histories, with an explicit default and shared dataset spending limits. | [C22b](specs/C22b-report-configurations.md) | M | High |
 | 65 | **Encryption.** Finish key workflows, Vault/cloud KMS and recovery export, then Phase 2 write-only age-recipient repositories and age identities. Phase 3 live-dataset and Phase 4 derived-index encryption follow; item 1755 owns the shared chunking gate. A delayed initializer with the wrong key should remove its own leftover intent, and the marker-attachment branches should share one helper. | [F11](specs/F11-encryption-at-rest.md#roadmap-follow-ups-2026-10-12) | L–XL | High |
-| 7 | **Batch-oriented execution and disk spill.** Spill is on by default and the full-scale spill matrix passes. [Intel timing and concurrent decode-ahead checks](#remaining-work-for-item-7) remain. | [X08](specs/X08-disk-spill-and-server-memory.md) Phase 2, [X05](specs/X05-streaming-query-execution.md#roadmap-follow-ups-2026-10-12) | L | Very high |
-| 453 | **Unified executor.** This parent indexes the [numbered phases](#numbered-phases-of-items-453-455-and-456) and the [X14 plan](specs/X14-unified-executor/PLAN.md). Finish the remaining accounting, execution and merge gates after items 7, 293 and 534. | [X14](specs/X14-unified-executor/README.md) | XL | Very high |
+| 7 | **Batch-oriented execution and disk spill (v1 core in `D10`, tail in Wave G).** Spill is on by default and the full-scale spill matrix passes. Close the 12-thread quiet Intel confirmation in `D10`; concurrent decode-ahead measurements follow in Wave G. | [X08](specs/X08-disk-spill-and-server-memory.md) Phase 2, [X05](specs/X05-streaming-query-execution.md#roadmap-follow-ups-2026-10-12) | L | Very high |
+| 453 | **Unified executor (v1 merge in `D5`/`D10`, tail in Wave G).** This parent indexes the [numbered phases](#numbered-phases-of-items-453-455-and-456) and the [X14 plan](specs/X14-unified-executor/PLAN.md). For v1, land X19 charged buffers (`1185`, `1187`, `1192`), strict decode (`1308`), major regression recovery (`293`, `534`, `1754`), the X14 merge (`D10`) and MCP/binding credit (`1305`, `1306`). Bounded exchange (`857`), ripple joins (`947`, `952`) and parallel grouping tuning (`1066`) follow in Wave G. | [X14](specs/X14-unified-executor/README.md) | XL | Very high |
 | 454 | **Join algorithms and estimation.** Extend existing DPccp, leapfrog and partial factorization with scalable global plan choice and factorized results. Qualify sampling, skew and other estimates in items 697–700, adaptive re-optimization, OPTIONAL reordering and reachability indexing against the X15 cost gates. | [X15](specs/X15-join-algorithms-and-estimation/README.md) | XL | High |
 | 697 | **Characteristic pairs across a link.** Node sets estimate a join on an object or a chain link from what the joined node has, and take the far end's restrictions to be independent of it. When an input also restricts a node-set variable by a constant object, a subquery or a VALUES table, its joins over outgoing items fall back to the subject sets and its joins with incoming items to distinct values, as do the joins on the object of `?x a ?c`. BSBM BI `q1` and WatDiv `F1` are such joins. Count pairs keyed by both ends' sets, as Gubichev and Neumann do, and estimate these joins from them. | [X15](specs/X15-join-algorithms-and-estimation/README.md) | M | Medium |
 | 698 | **Sampled estimates of large inputs and subplans.** Key probes read a source of at most 1,024 rows, and a join of larger inputs that no statistic covers keeps the estimate from distinct values. Sample a large source from the first keys of its blocks and a subplan from its first rows, within the probe's decode budget, with the graph, equality and duplicate handling that scans apply. | [X15](specs/X15-join-algorithms-and-estimation/README.md) | M | Medium |
@@ -848,8 +931,10 @@ witnesses. Compare retained proofs after insertion and deletion with a fresh
 derivation. Keep only genuine supports, mark missing evidence as truncated and
 restore exactness when the unknown derivations disappear. Follow the
 [provenance rules](specs/F13-incremental-views-and-provenance.md#provenance-annotations).
-Item 836 covers derivation records, items 555–558 cover witness costs and
-accounting, and item 18 consumes the proofs.
+Item 836 (`D6`) delivers inline columnar derivation records, item 558 (`D11`)
+covers allocator-exact witness accounting, item 18 (`D11`) consumes the proofs,
+and Wave G items 556 and 557 retain stored-closure persistence and absence-atom
+negation witnesses.
 
 Stage A makes the incremental core safe and supplies what items 18 and 19 need.
 Items 18 Phase 3 and 19 Phase 3 do not need all of Phase 2 and Phase 3. Item 18
@@ -911,7 +996,6 @@ shared contracts. Dependent implementation and scale work follow the named owner
 | 855 | **Id-decided FILTER comparisons skip decoding.** `filter_mask` decodes the terms of a table over 16,384 rows once per distinct value for every expression that `needs_values` admits, which includes `?o != <term>` and `?o = <term>`, whose answer the ids and term kinds decide without a value. On the synthetic data at 1M people, `SELECT ?p ?o WHERE { ?p ex:advisor ?o FILTER(?o != ex:x) }` spends 62 ms of its 111 ms decoding the 259,374 values it never reads. Decide decoding per expression from what its evaluation reads, keep it for the string and numeric functions that read values, and measure the synthetic FILTER queries. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#one-join-kernel-library) | S | 453 |
 | 1756 | **Literal typing under datatype range subsumption.** `dt-rng-sub` and `dt-rng-meet` give a property with an XSD datatype range the ranges of the datatypes that contain it, so `prp-rng` types each literal value of the property once per range, six times for a range of `xsd:byte`. On generated data with 24,000 typed literals over three such properties the `owl-rl` run took 16 ms against 5 ms without the tables, on one thread of a development host. The typings have literal subjects, which no graph stores. Derive them once per value, or leave literal objects out of `prp-rng` where nothing reads the typings. | [F23](specs/F23-reasoner-core/SPEC.md#owl-2-rl-rules) | S |  |
 | 1097 | **Small first POST into an empty dataset.** A load into an empty store takes the bulk plan whatever the size of a file or a buffered body, so a first Graph Store POST or `sparkles load` of a few quads into a new dataset pays the rebuild's fixed cost. On `atlas` the median first POST of 10 quads took 29 ms on a persistent dataset and 24 ms in memory, and of 1,000 quads 34 ms and 28 ms, where a first PUT of the same body, which takes a transaction, took 4.2 ms and 0.7 ms, and 8.5 ms and 5.8 ms. Let small sources into an empty store take a transaction below the size at which a rebuild wins. Such a write leaves its quads in the delta until a compaction, without the base statistics, characteristic sets and base segments that the planner and the vector and spatial index builds read, so the change needs an answer for those first, such as a compaction after a small first load. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-4-one-load-plan-item-831) | S | 455 |
-| 1127 | **Recheck a first PUT of 1,000 quads in memory.** The retime of item 831 on `atlas` measured a median first PUT of 1,000 quads into an empty in-memory dataset at 1.13 times the base's time, while the other sizes and the persistent dataset matched it. Its per-round ratios swung between 0.56 and 1.79 with the order of the arms, so the result was judged to be noise. Time this case again on the benchmark host with more rounds and a randomized arm order, and fix the write path if the slowdown holds. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-4-one-load-plan-item-831) | S | 831 |
 | 836 | **Derivation records and compact provenance.** Keep for every derived fact the rule and variable bindings of the instance that first derived it, in a column of the tier, so a deletion checks only the facts whose records break, `Why` answers one real witness without a search and reviewed-only visibility has a cheap test. Counts are measured on non-recursive strata and kept only if faster. It follows item 835 and item 837's exact-mode program, to which it adds the records. | [F23](specs/F23-reasoner-core/PLAN.md#phase-3-derivation-records-and-compact-provenance-item-836) | M | 456 |
 | 837 | **Shared maintenance core.** The reasoner's rule engine over the columnar tier runs as a `Program` of the delivered F13 fixed-point operator in exact mode with batched consequences and proofs, program-owned storage and Z-set `inferred_change` output. Transitive and equivalence closure operators are maintained inside it, `incr/footprint.rs` replaces `InferredFootprint` and the reasoner's watched-graph and schema-read sets, per-list tracking handles ordinary edits to explicit RDF lists while falling back on list moves and ambiguous multi-graph branching edits, and a pre-deletion visit estimate against item 798's bound replaces the fixed `LARGE_DELETION` ratio. Stratified incremental maintenance of `noValue` and negated atoms over item 839's strata remains here, and item 836 adds derivation records on top of the exact-mode program. | [F23](specs/F23-reasoner-core/SPEC.md#shared-maintenance-core) | L | 456 |
 | 958 | **Maintained SHACL rules.** The `shacl-af` profile maintains rules whose targets, conditions and bodies read only the edges of their focus node, and materializes in full for SPIN rules, property-function calls, paths of more than one step, other reads beyond the focus node, a group of one `sh:order` that infers the class hierarchy it reads, recursive groups that are not monotonic, changes of the shapes or the class hierarchy, and input triples that name blank nodes the rules made. Maintain these cases too, for example by compiling triple rules and basic-graph-pattern SPARQL rules to engine rules with a conformance builtin and maintaining other SPARQL bodies as a recompute stratum. The evaluator takes about 11 µs per focus node and round on the development laptop, linear from 1,000 to 20,000 focus nodes, which the compiled form must beat. A maintained run must equal a full run on the differential histories. It follows item 837. | [F23](specs/F23-reasoner-core/PLAN.md#phase-5-rule-frontends-item-838) | M | 456 |
@@ -932,9 +1016,9 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | # | Item | Spec | Size | Value |
 |---|---|---|---|---|
 | 19 | **Query-time reasoning.** Phase 2 has `auto` with its cost model, the dataset setting, declared-settings lock, reuse of tables across commits, the MCP argument, the G08 mapping, the UI selector, OWL 2 QL rewriting and hybrid Jena rules under `@hybrid jena`. Item 1740 covers what the OWL 2 QL rewriting leaves out. Phase 3 keeps tables current through F13 over the delivered fixed-point operator, and adds `why` provenance on tables for F18. Items 190 and 193 cover Phase 1's remaining per-query costs and DESCRIBE support. | [F17](specs/F17-query-time-reasoning.md#outcome) | L | High |
-| 25 | **Query extension completion.** Dynamic dispatch, foreign callbacks, batching, additional aggregate arities and measurements remain, including native Java dispatch beside ARQ. | [P03](specs/P03-query-extensions.md#roadmap-follow-ups-2026-10-12) | M | Medium |
-| 27 | **Live query profiling and verified rewrites.** The static plan overlay is available. The running-query registry, live operator progress and hotspot views remain planned, followed by C18 Phase 6's result-equivalent rewrite suggestions and their integration in the live plan. | [U04](specs/U04-live-query-profiling.md), [C18](specs/C18-natural-language-questions-and-ingest/README.md) Phase 6 | M | Medium |
-| 457 | **Ontology workbench.** After the first reasoning UI phase, use the classification and explanation endpoints for semantic diff, coverage and justification. Complete syntax, refactoring, the external reasoner bridge, translation and diagrams in the [ontology prerequisites](#wave-c-ontology-and-data-platform). | [F21](specs/F21-ontology-api.md#ontology-workbench-workstream), [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | XL | High |
+| 25 | **Query extension completion (v1 core in `F1`/`F2`, tail in Wave G).** Close Rust panic-payload containment (`1212`) and dynamic registered dispatch (`F2`) for v1. Foreign callback batching, extra aggregate arities and native Java dispatch beside ARQ follow in Wave G. | [P03](specs/P03-query-extensions.md#roadmap-follow-ups-2026-10-12) | M | Medium |
+| 27 | **Live query profiling and verified rewrites (v1 core in `F5`, tail in Wave G).** The static plan overlay is available. Deliver the running-query registry and cancel-by-ID in the server and UI (`F5`). Streaming per-operator live profiling, hotspots and C18 Phase 6 verified rewrite suggestions follow in Wave G. | [U04](specs/U04-live-query-profiling.md), [C18](specs/C18-natural-language-questions-and-ingest/README.md) Phase 6 | M | Medium |
+| 457 | **Ontology workbench (v1 core in `F4`, tail in Wave G).** Complete Manchester syntax, refactoring, semantic diff, the external DL bridge, arbitrary-axiom justifications and the read-only schema diagram (`F4`), paired with classifier-backed frames (`1380`, `1381` in `E9`). OML textual import (`977`), locality modules (`1731`), semantic SSSOM certification (`1733`) and OWL-to-SHACL closed-world compilation (`1330`) follow in Wave G. | [F21](specs/F21-ontology-api.md#ontology-workbench-workstream), [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | XL | High |
 | 539 | **Ontology read budget, controls and scale.** Refuse reads above F21 §4.5's configured triple count with `507` and code `ontology-size`, and measure reads, checks and edits on LUBM and large OBO ontologies against A7. Carry primary and composed cancellation and deadlines through retained-state resolution, cache access, cold generation decoding and replay, with request and server admission accounting for complete preparation. Cold historical preparation currently polls primary cancellation and deadlines, while additional composed cancellation is checked around that preparation. | [F21](specs/F21-ontology-api.md#outcome) | S | Medium |
 | 559 | **Fetched ontology imports on every read.** The server's summary and check reads take `imports=fetch` and fetch missing imports through the outbound policy into graphs first. Extend it to the library handle, the bindings and the entity, axiom, hierarchy and kept reads. | [F21](specs/F21-ontology-api.md#outcome) | S | Medium |
 | 1339 | **Kept classification selectors in Python and Node.js.** Give the Python and Node.js `axioms` and `entity` methods the `classification`, `elOnly` and `resultId` selectors that the library, HTTP and the JVM take for kept entity reports and inferred axiom listings, with their tests. Their typed wrappers build fixed arguments, so neither binding can pass the selector. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
@@ -942,7 +1026,7 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 1497 | **Classification publication off the writer.** A `classify` publication encodes the taxonomy and scans the definition's graph while it holds the dataset writer, so other writers wait for a time that grows with the taxonomy. Compute the change against a snapshot before taking the writer, check under the writer only that the graph did not change since, and measure the writer's hold time on SNOMED CT before and after. | [F24](specs/F24-owl-classification/SPEC.md#durable-and-automatic-classification) | M | Medium |
 | 1498 | **Submitter recheck at classification publication.** The worker checks a `classify` run's submitter when it claims the run, so a grant revoked during a run of several hours does not stop the publication. Check the submitter's grants again under the writer before the publication commits, through the publish fence, and test a revocation during a run. | [F24](specs/F24-owl-classification/SPEC.md#durable-and-automatic-classification) | S | Medium |
 | 1264 | **Admission before allocation in kept and full runs.** The context table grows before its admission, changed premises are normalized and interned before the build budget is installed, the general index buffers, the role closure, the profile check's list and the roots allocate before they are counted, and `Axioms::bytes` counts each disjointness set's header twice. Admit each of them before it allocates, and make the diagnostic of `Gauge::tell` report the numeric budget's own refusal. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M | Low |
-| 603 | **Native OWL 2 DL classification at EL speed.** Qualify the Horn and DL fixture repairs and module-scoped incremental classification in Phase 7. Beyond the seven qualified stress inputs, finish items 1220 and 1705 and the [Phase 8 coverage, proof and Intel gates](#native-dl-acceptance). | [F24](specs/F24-owl-classification/SPEC.md#non-goals) | XL | High |
+| 603 | **Native OWL 2 DL classification at EL speed (v1 core in `D8`/`E9`, tail in Wave G).** For v1, close the union-universal realization soundness fix (`1746`), pre-allocation memory admission (`1264`, `1299`, `1598`), unmapped-triple hygiene (`1309`) and quiet Intel default confirmations (`1605`, `1690`, `1621`), keeping native DL explicitly bounded with strict refusal alongside the external DL bridge. Tableau counting search (`895`), rooted proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`), root-unit files (`1410`), the EL/Horn layout ledger (`1028`) and ORE outlier tuning follow in Wave G. | [F24](specs/F24-owl-classification/SPEC.md#non-goals) | XL | High |
 | 1705 | **Counted equality frontiers in the rooted wine ablations.** Extend checked finite countermodels and unrestricted proofs to recover the exact taxonomies of ablated `ore_ont_13545` and `ore_ont_9890` within 524,288 conclusions while preserving Condition C2 and Horn coverage. | [F24](specs/F24-owl-classification/SPEC.md#item-1705-inert-negative-existentials-and-orders-outside-query-contexts) | M | Medium |
 | 1410 | **Root-unit premises on the development files.** Sharing exact root atoms still exhausts 524,288 conclusions on `ore_ont_12698` and `ore_ont_9540`. Recheck marker-repair, universal and Pred work on `ore_ont_12698`, and repeated ground Hyper conclusions and context index memory on `ore_ont_9540`. Verify exact HermiT taxonomies within the fixed bound on one and four eager workers on the diagnostic rooted route, with ordinary Horn coverage preserved. | [F24](specs/F24-owl-classification/SPEC.md#the-shared-root-atom-experiment) | M | High |
 | 1220 | **Complete the rooted selection proof.** Construct fragments that allow outside witness facts and respect shared tuples despite reversed maxima. Recover outside sources, justify query equalities at names and expose successor Eq pivots hidden beneath larger root or query residues. | [F24](specs/F24-owl-classification/SPEC.md#item-804s-departures-from-the-journals-rules), [F24 Outcome](specs/F24-owl-classification/SPEC.md#outcome) | M | High |
@@ -984,14 +1068,14 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 687 | **`reason --prevent-invalid-references`.** ROBOT checks the axioms for references to deprecated and dangling entities before it reasons, logs them and fails with `--prevent-invalid-references true`. `sparkles ontology reason` accepts `false` and refuses `true`. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
 | 688 | **ROBOT's figures for `reduce`, `relax`, `materialize` and the chains on the benchmark host.** The ROBOT workflows comparison takes `robot reason` from the benchmark host and `robot reduce`, `relax`, `materialize` and `reason relax reduce` from one run on a loaded laptop. Run ROBOT 1.9.11's commands on the benchmark host with the same files and rounds as the Sparkles commands, compare their outputs axiom for axiom with the Sparkles outputs on GO, ChEBI lite and an ORE 2015 EL sample, including each option, and replace the laptop figures. For `materialize` this covers regulates on GO, every property on GO, ChEBI lite and the ORE sample, and the chain `reason materialize reduce`, whose outputs are compared with ROBOT's only on part of and has role. | [EL results](benchmarks/el-classification/RESULTS.md#robot) | S | Low |
 | 691 | **`reason --reasoner emr`.** ROBOT's `reason` with the expression materializing reasoner also asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for every object property, as `materialize` does with no term. `sparkles ontology reason` accepts `emr` with a warning and asserts named superclasses only. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
-| 458 | **Resource catalog.** Complete the source store, credentialed ingestion, mirrors, monitoring and vocabulary workflows. See the [catalog dependencies](#wave-c-ontology-and-data-platform). | [C30](specs/C30-resource-catalog/README.md) | L | High |
+| 458 | **Resource catalog (v1 core in `E5`, tail in Wave G).** Deliver verified credentialed ingestion, resumable downloads (`1390`), persistent manifests (`1391`), search/OLS4 licence gates (`1470`, `1472`) and vocabulary lock-bump proposals for Demo 2.4 (`E5`). Automatic remote mirroring, X18 fragment composition, offline copy licence gates (`1471`) and Croissant export (`526`) follow in Wave G. | [C30](specs/C30-resource-catalog/README.md) | L | High |
 | 1390 | **Resume catalog distribution downloads.** Keep authenticated partial files by pinned digest, resume with HTTP Range through the outbound policy, and verify the finished stream. Exercise interruption and a server that changes its response before satisfying C30’s second acceptance gate. | [C30](specs/C30-resource-catalog/SPEC.md#phase-2-verified-source-loads-and-vocabulary-policies) | S–M | Medium |
 | 1391 | **Keep the current source manifest past commit pruning.** A historical manifest follows its retained commit annotation. Keep commit-bound graph provenance so a dataset can reload from its sources and apply their terms when the original annotation ages out. | [C30](specs/C30-resource-catalog/SPEC.md#phase-2-verified-source-loads-and-vocabulary-policies) | S–M | Medium |
 | 1470 | **Licence gates for catalog search and OLS4 discovery.** Apply the redistribution verdict when JSON discovery routes expose restricted ontology data. Keep inaccessible terms and graphs from affecting the verdict. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | M | Medium |
 | 1471 | **Licence gates for offline repository copies.** Repository copies have no catalog association and do not check Phase 2 manifests retained in backups. Give copies a way to resolve the applicable catalog terms and check every selected backup before transfer. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | M | Medium |
 | 1472 | **Confirm Graph Store licence check latency on Intel.** Time named-graph GETs with empty and populated catalogs, one retained source manifest and about 128 retained manifests. Compare the pre-525 base `a599af6a` against the landed item 525 revision on one Intel worker with release binaries. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | S | Medium |
 | 526 | **Croissant export of the resource catalog.** ML consumers read dataset metadata as MLCommons Croissant, and the catalog describes itself only in DCAT 3. | [C30](specs/C30-resource-catalog/SPEC.md#description-in-dcat-3-prov-o-spdx-vann-and-void) | S | Low |
-| 459 | **Checks and protected merges.** Items 1138, 1139 and 1730 own lint, general proposed merges and conservativity. The [ontology prerequisites](#wave-c-ontology-and-data-platform) track broader review and check work. | [C31](specs/C31-checks-and-protected-merges/README.md) | L | Medium–high |
+| 459 | **Checks and protected merges (v1 core in `E6`/`F1`/`F5`, tail in Wave G).** Deliver merge requests (`1139`), preview verdicts (`1375`), lint checks (`1138`), managed runs-graph registration (`1378`), configurable gate bounds (`1455`), CLI/MCP/binding controls (`1376`) and UI controls (`1456`). Gated replays (`1377`), graph-restricted MCP merges (`1457`), assertion-aware checks (`1163`) and conservativity gates (`1730`) follow in Wave G. | [C31](specs/C31-checks-and-protected-merges/README.md) | L | Medium–high |
 | 1138 | **C31 lint check.** Gate suites have no lint check, since lint reads document text and not a dataset state. Add a check that lints the SPARQL of stored queries and the `sh:select` and `sh:ask` literals of the target's shapes as a gate check. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#candidate-phases) | S | Low |
 | 1139 | **Merge requests.** Gate results attach to the merge response, the task detail and the record in the merge commit, and no object describes a proposed merge before it runs. Item 627's change requests hold a proposal and its review state for governed vocabularies. Add a merge request for any protected branch that also holds the gate results of the proposal before it merges. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#candidate-phases) | M | Medium |
 | 1375 | **Gate verdicts in merge previews.** The merge preview `GET /$/merge` does not run the target's required gate suites, so a caller learns of a failing gate only from the merge or its dry run. Build the candidate for a preview of a gated target and return the verdict it would meet, bounded like the merge. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | S | Medium |
@@ -1026,7 +1110,7 @@ numbered item when it is ready to start.
 
 | # | Item | Spec | Size |
 |---|---|---|---|
-| 462 | **Agent platform.** Shape templates, composite agent tools, Python and JavaScript framework adapters, in-process binding memory APIs and A2A skills remain open under C33. | [C33](specs/C33-agent-platform-controls/README.md) | L |
+| 462 | **Agent platform (v1 core in `E4`, tail in Wave G).** Deliver C33 shape templates, composite agent tools, in-process Python/TypeScript/CLI memory parity and the Demo 2.1 deterministic replay suite (`E4`). A2A skills and third-party framework adapters (LangChain/LlamaIndex) follow in Wave G (`468`). | [C33](specs/C33-agent-platform-controls/README.md) | L |
 | 1030 | **Embedding requests under the query's deadline.** Apply the shared request controls to `spk:vectorSearch`, `search_semantic`, `recall` and `link_entities`, including retry waits. A stalled provider must release its slot and report a timeout at the caller's deadline. | [F08](specs/F08-embeddings-on-write.md#outcome) | S |
 | 1031 | **Inferred hits before the search limit.** The memory search helpers that `search_semantic`, `recall` and `link_entities` share leave out the inferred graph with a filter after the text and vector searches have taken their best 50 hits, so with `reasoning: false` strong inferred hits can push asserted ones out of the ranking. Exclude the inferred graph from the searched graphs before the limit. | [C17](specs/C17-agent-memory.md#outcome) | S |
 | 463 | **Analytics library.** Use item 8's Graphalytics results and projection fixtures to select the first missing F14 operation. Give CSR layout, other algorithms, commit comparisons and F26–F28 extensions their own measured gates. Incremental results follow 456. | [F14](specs/F14-graph-algorithms.md#analytics-library-workstream) | XL |
@@ -1113,7 +1197,7 @@ spec sections.
 | 1293 | **Anonymous individuals that other axioms name.** Item 1281 classifies the axioms with anonymous individuals that the classifier left out, and on four files whose anonymous individuals occur in several axioms, so that they stay individuals of the run, it takes longer. On `atlas` with four threads, 3c7d0eb0 against 0779d666 takes 1.21 to 1.27 times as long on `ore_ont_4510`, `ore_ont_12901`, `ore_ont_14375` and `ore_ont_9654`, 4 to 86 ms more, in the default and the rooted run, while taking their 479 to 3,981 axioms in place of leaving them out. The review fixes after 781da4c8 also cost 16 to 18 ms on `ore_ont_10073` and `ore_ont_5481`, which take 105 to 107 ms against the base's 761 to 775 ms, and 70 ms on `ore_ont_5857` by default. Find whether the individuals' contexts, the Horn rules with individuals or the bounded scan for shared individuals take the time, and whether individuals with the same assertions can share one beyond item 1281's class assertions. | [F24](specs/F24-owl-classification/SPEC.md#anonymous-individuals-and-top-property-inclusions) | S |
 | 1237 | **Small costs of DISTINCT on charged buffers.** On `forge`, 62f72e53 against 74f229b9 takes 1.008 times as long on streamed `distinct-two`, 51 µs more, and 1.033 times on streamed `distinct-two-wide`, 1.07 ms more, with every round above 1. Count both queries with `mise run bench:request-insn` and profile the two-column set's insert and growth in `sparql/cursor/distinct.rs` and `sparql/charged.rs`, until a rerun of the same A/B shows no real cost by the end of batch 48. | [X19](specs/X19-charged-buffers/SPEC.md#outcome), [measurements](benchmarks/memory/RESULTS.md#memory-and-disk) | S |
 | 1246 | **Persistent map (`PMap`) costs from storage consolidation Phase 5.** On Boat worker `bx_4xarzecx`, the [collection harness](benchmarks/writes/RESULTS.md#persistent-collections-of-the-commit-path) timed `PMap` against `imbl` 7.0.2 and measured slower rounds for single-predicate updates (1.14×, 465 vs 409 ns), adding a predicate among 10,000 (1.16×, 552.5 vs 474.7 ns), unshared random inserts at 10,000 (1.13×) and 1,000,000 predicates (1.60–1.98×), and byte-string control lookups among 10,000 keys (1.039×, 102.4 vs 98.5 ns). Time these cases on `atlas`. If they hold, make `get_or_insert_with` insert and return its path in one descent, reduce plain-map descent and leaf-insert cost, add bottom-up construction from sorted input, retest 16-entry nodes at medium sizes and profile byte-string control lookups before Wave E write-path qualification (2026-12-31). The query half of Phase 5 is tracked under item 1754. | [X16](specs/X16-storage-consolidation/SPEC.md#outcome) | S |
-| 1754 | **Current-`main` Intel query-regression ledger (`atlas` and `forge`)** (absorbs 306, 328, 499, 504, 524, 571, 585, 680, 682, 747, 748, 750, 752, 756, 759, 856, 873, 884, 1063, 1067, 1074, 1088, 1089, 1099, 1160–1162, 1201–1204, query half of 1246, 1252, 1253, 1255, 1267, 1318, 1680). Consolidates every open synthetic, integration, history-lookup and sub-0.3 ms query micro-regression obligation onto one current-`main` ledger while keeping items 534, 293 and 696 distinct. Every confirmed small cost retains its host, commit range, query, named recovery and Wave D deadline (2026-12-31) without pooling across hosts. See the [item 1754 ledger](#query-costs-in-item-1754). | [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline), [X14](specs/X14-unified-executor/SPEC.md#outcome) | M |
+| 1754 | **Current-`main` Intel query-regression ledger (v1 >5% core in `D10`, sub-5% re-baseline in Wave G)** (absorbs 306, 328, 499, 504, 524, 571, 585, 680, 682, 747, 748, 750, 752, 756, 759, 856, 873, 884, 1063, 1067, 1074, 1088, 1089, 1099, 1160–1162, 1201–1204, query half of 1246, 1252, 1253, 1255, 1267, 1318, 1680). In `D10`, recover the genuine >5% algorithmic regressions (`expr-order-key` `1318`, eager `SUM` `1099`, eager `minus` `1252`, `optional-chain` `1202`, `str-pair-colleague` `1088`, Batch 20B `Vocab::decode_block_with`) before the `453` merge and re-baseline once post-merge. All confirmed small-cost observations remain intact in the [item 1754 ledger](#query-costs-in-item-1754) for post-`453` re-baseline in Wave G without pooling across hosts. | [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline), [X14](specs/X14-unified-executor/SPEC.md#outcome) | M |
 | 693 | **The cost of the Horn rules on GO and Uberon.** GO's inverse properties take the Horn rules. On the benchmark host GO classifies in 304 ms on one thread with a peak resident set of 247.2 MiB, and on `atlas` in 300 ms against 255 ms for the EL rules alone, 17% slower, with 248 against 196 MiB. On `atlas` on one thread the Horn rules took 1.76 and 2.47 s on ore_ont_14817 and ore_ont_9663 of the ORE 2015 DL sample with the range universals left out and before the unfolded existentials left the table, measured without their disjunctive attempt, with peak resident sets of 638 and 910 MiB. They now derive 18.7 and 30.7 million conclusions on the two files against 12.5 and 8.7 million for the EL rules alone. The range of a property that chains reach is left out as a universal restriction on `owl:Thing` when the ranges of the links that end the property's paths give it, which removes 6 of 6 and 13 of 16 such universals and 5.8% and 4.5% of the time on one thread, as the [measurements](benchmarks/el-classification/RESULTS.md#classification-time-and-memory) record. The negative existential restrictions that the automata unfold leave the table of existentials, which removes 4.1% of GO's conclusions and 7.7% and 7.1% of the two files' and 0.4% to 1.1% of the instructions, as the [counts](benchmarks/el-classification/RESULTS.md#classification-time-and-memory) record. On the benchmark host on one thread the three runs take 0.5%, 1.0% and 0.8% less time than when the comparison kept unfolded existentials, below it in every round. On Horn runs that pass their memory budget, retrying with deferred automaton states cuts dynamic conjunctions by 11 to 20 times on symmetric transitive parthood (`ore_ont_9835`) and Uberon taxon disjointness (`ore_ont_11196`, `ore_ont_11553`) without touching eager Horn codegen. On `ore_ont_14817` and `ore_ont_9663`, which stay within budget, the 70,687 and 97,110 contexts of conjunctions still come from R3 extending successors by parthood automaton states and apply 66% and 69% of the conclusions. Reading the conclusions of a conjunction's largest member would save at most 1.2% and 1.0% of the conclusions, since it skips only the told subsumers and conjunctions of the subsumers the member holds, and at most 4.2% and 5.2% if the member left out the classes that no rule takes as a premise, before the cost of the messages between contexts. Such classes make 1.28 and 2.30 million of the conjunction contexts' subsumers, and the contexts apply 6.5 and 11.4 million conclusions that they do not store. The next measurement counts those repeats by the rule that sends them, on GO and the two files on one thread. | [F24](specs/F24-owl-classification/SPEC.md#the-horn-rules) | M |
 | 1299 | **The ε-closure of the Horn automata outside the budget.** A run with the Horn rules closes each automaton over its ε-transitions before it unfolds a universal by it, and that closure is neither charged to the run's memory budget nor polled for its deadline. Its transitions can grow with the square of the automaton's states. With a transitive property `r` and 2,000 transitive subproperties `s_i` of a ranged `t` in chains `q ∘ s_i ⊑ r`, the unfolding of the range universal of `r` holds 70.7 MB of heap at its peak against an estimate of 1.8 MB. The reading of the labels into the final states, which decides whether a range universal can be left out, refuses its own scratch past the limit, but it compares that scratch with the whole limit rather than with what remains, and the automata, the cached labels and the closure are not charged to the run's pool or its reported peak. Charge and poll the closure, or unfold from the automaton without it, and admit every allocation of the automata against the remaining budget. | [F24](specs/F24-owl-classification/SPEC.md#the-horn-rules) | S |
 | 712 | **BioTop with the disjunctive rules at three times Konclude's speed.** ore_ont_12141 of the ORE 2015 DL sample, BioTop, classifies in 31.0 ms on one thread and 14.3 ms on four on `atlas` with the reduced automata. Konclude 0.7.0 took about 23 ms on the laptop, Measure the remaining ratio on one quiet Intel host with both builds and Konclude. The subsumption check runs before a clause is built, since item 1291. The subsumption buckets keep each clause's signature and a dead hint, and a product of single premises folds in place, which together remove 3.1% of BioTop's one-thread instructions. An Intel A/B of the bucket and fold changes against their base, and Konclude on the same host, decide the item. The serialized memory admission that remains in the profile is item 1650. Sharing `owl:Thing`'s clauses with every context waits for an ontology that keeps such clauses, which no development file does without counting. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | S |
@@ -1135,7 +1219,6 @@ spec sections.
 | 729 | **Counting fixtures past the bound.** `shiq-028` of the generated counting fixtures passes a bound of 8 million derived conclusions with the order between number restrictions and without it, and `shiq-038` finishes in 821,347, past the default bound. [F24](specs/F24-owl-classification/SPEC.md#compound-qualifiers-of-number-restrictions) records the trace of `shiq-038` and of two generated ontologies, whose work is in the at-most rule, in paramodulation and in the clauses derived again for a successor term, on every schedule. Find which inference makes the clauses and cut it, for example with the certificates of 731, or show that they need the simplification of the paper's Section 5.2 in full. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | M |
 | 730 | **The reflexive closure of a transitive role in the EL tier (`ore_ont_3215` budget)** (absorbs 713). `∃R.D ⊔ D` over a transitive R is `∃R'.D` for the reflexive closure R' of R, the form of the 36,646 definitions of `ore_ont_3215` that previously exceeded the disjunctive rules' budget. Take reflexive roles in the EL tier and rewrite a union of an existential restriction and its filler into it, so that the definitions need no case analysis. Reflexive roles also need the `S(x, x)` literals and equality with the predecessor in Tier D, which it still leaves out. Compare the taxonomy against Konclude 0.7.0. Check the derived-work cap and the sound Horn fallback that runs in 4.4–4.6 s on four Atlas threads and reports 18,323 axioms. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | M |
 | 731 | **Certificates for the predecessor in Tier D.** A certificate that two successor terms differ cuts the equality between them, but the equalities of a successor with the predecessor `y` are not cut, since they are neither indexed nor simplified, and the clauses that carry them become partners of Eq and Factor. Index the equalities of successors with `y`, cut a complementary equality and inequality in both directions, and index the certificates of `y` by their class so that a certificate for a successor atom inspects only the classes disjoint with it. Keep the guards, and keep simplification apart from the premises of the rules. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | M |
-| 732 | **The smallest disjunctive files after counting.** Against the build before counting, interleaved runs on the laptop show five disjunctive-tier files that take 4 to 10 ms 12 to 39% slower, 1 to 2 ms each, while the 20 that take 30 ms or more are 14% faster by geometric mean. Against the current main, GO and ChEBI lite on the benchmark host are within 1.3% on one and eight threads over three interleaved rounds, except ChEBI lite on eight threads at 0.92 with the rounds ranging 382 to 459 ms. A run with counting off differs from main in the EL path by one test in the saturation's check, so the cause of any remaining slowdown is the layout of the disjunctive worker or the clause store. Measure the small files on the benchmark host with the bench units, count instructions, and look at the inlining of the disjunctive worker's activation. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | S |
 | 668 | **The reverse mapping on several threads.** A classification of a file of triples spends most of its time in the reverse mapping of the OWL 2 mapping, which runs on one thread. On `atlas` it takes 1.4 s of GO's 2.9 s and 2.9 s of ChEBI lite's 5.7 s from RDF/XML, after the parse on several threads, and the store path pays it too. Group the triples' structures by subject in parallel, read independent axioms on several threads and merge their axioms in the order one thread gives. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M |
 | 669 | **RDF/XML loads on several threads.** The loader parses RDF/XML on one thread. The file path of `sparkles ontology classify` cuts a document between the top-level elements of `rdf:RDF` and parses the pieces on several threads with the sequential parse's triples and errors. Give `sparkles load` and the other loaders the same cut, with each piece's blank node scope kept apart as the whole document keeps it. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S–M |
 | 670 | **More functional-style documents without a store.** A functional-style document goes through a store in memory when the reverse mapping of its triples could read it otherwise, such as one with an anonymous individual, an undeclared entity, an `ObjectInverseOf` outside a plain property assertion, an n-ary equivalence with an expression, or an axiom that an annotated copy shares a triple with. Each such document pays for the store, about three times the file path on ChEBI lite. Read these documents into the axioms that the mapping's round trip gives, with the store's labels and typing, so that they keep the file path. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M |
@@ -1146,7 +1229,6 @@ spec sections.
 | 600 | **Mixed-load writes on forge with load-based placement.** The forge mixed-load rows of the writes benchmark were measured while every request ran on the performance cores. Run the 1.05M and 10.5M mixed loads on `forge` again with the placement of item 583 and update the writes results and the BENCHMARKS row. | [X06](specs/X06-benchmark-coverage.md#request-placement-under-concurrent-load) | S |
 | 601 | **Two commit speeds under mixed load.** With 16 readers on `atlas`, a durable single-triple commit took either about 2.4 ms or 3.2 to 3.9 ms, in runs of each, under every request placement. Find whether the drive's state, the WAL's sync or the group-commit fence sets the slower speed, and remove it if the engine causes it, since it widens the write rows' run-to-run spread. | [X06](specs/X06-benchmark-coverage.md#request-placement-under-concurrent-load) | S–M |
 | 510 | **Streaming alternative closures with two unbound ends.** A path such as `?s (ex:p\|ex:q)* ?t` still reads its whole edge relation before the first row, so an `ASK` of it on DBpedia fails the 2 GiB budget where the simple-predicate form answers in under a second. Walk such an alternative by index lookups from chunked start nodes under a `LIMIT` or `ASK`, and measure whether the full closure should keep the edge relation. | [X08](specs/X08-disk-spill-and-server-memory.md#property-path-closures-2026-10-31), [Querying](querying/README.md#planning-and-execution) | S |
-| 511 | **Edge relation cost of an alternative closure with two unbound ends.** `?a (ex:advisor\|ex:worksFor)+ ?b` at 100,000 people measured 2.8% slower on Namespace after its edge relation was charged as it is built, at 79.2 ms against 77.1 ms with every round between 1.02 and 1.03. Confirm on an Intel host or forge and, if it holds, build the charged adjacency lists without the per-graph lookup for each edge. | [X08](specs/X08-disk-spill-and-server-memory.md#property-path-closures-2026-10-31) | S |
 | 519 | **Charged predicate counts in the reasoner.** The reasoner's base caches the stored count of each predicate it probes for the whole run without a charge to the memory budget, and the closure operators charge their share only while they hold it, so a run that starts again without operators leaves those entries uncharged. Charge the cache where it grows. | [F23](specs/F23-reasoner-core/SPEC.md#closure-operators) | S |
 | 522 | **OWL2Bench at 10 universities.** With closure operators, OWL 2 RL materialization of OWL2Bench completes at 5 universities in 44 s at 9.5 GiB, but at 10 universities it exceeded a 28 GiB limit. The profile of item 835 found the peak of the 5-university run in the operators' first step, which held 52 million outputs and the merge's buffers for all of them at once while the derived tier held 2.1 GB, and item 865 merges an operator's pairs in batches. Profile the 10-university run with that step bounded, and bring it within the memory of a 32 GiB host. | [results](benchmarks/reasoning/RESULTS.md#owl2bench) | M |
 | 523 | **Entailment analysis with the full OWL 2 RL rule set.** The rules added to `owl-rl` raise its rule count from 108 to 152, and each oracle run of a justification evaluates all of them, so the class-support justification test with about 3,000 checks went from 5.9 to 7.5 s in a development build. Evaluate only the rules relevant to the analysed target in each oracle run, or reuse one run's closure across the checks that share it. | [F23](specs/F23-reasoner-core/SPEC.md#owl-2-rl-rules) | S–M |
@@ -1154,8 +1236,8 @@ spec sections.
 | 1226 | **Closed relations across the runs of a demand session.** Within one run, a closure operator skips a relation that a copy binding neither end closed, until an edge that is not a merged pair arrives. A later staged run of the session still scans the closed relation once, with a copy that binds neither end, which at OWL2Bench(1) q12 reads 1.3 million edges and merges nothing. Keep the closed rows and merged pairs across the session's runs, clear them on a restart without operators, and measure q2, q7, q12 and q19 and the reasoning latency gate. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half) | S |
 | 1244 | **Small costs of the closure operators in demand programs.** It holds one line per accepted small cost. On `forge`, `owl-rl` uncached demand `q6` of `5ef06e3f` was 2.5 to 3.6% slower than `5f3f69c2` in 29 of 30 rounds at about 1.6 s. On `forge`, `owl-rl` uncached demand `q5` of `5ef06e3f` was 4 to 8% slower than `5f3f69c2` in 27 of 30 rounds at about 35 ms. Count instructions for both queries, and if the sort of a session's exported facts causes the cost, sort only the tables that are cached or reused, by the next F23 Phase 2 change or Wave D reasoning integration (2026-12-31), whichever comes first. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [measurements](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench) | S |
 | 445 | **First-call cost of a Python file-object load.** A one-triple load from a file object in a new process measured 6.4 ms on atlas, against 2.7 ms for the previous binding's transaction. Find where the 4 ms go, such as the start of the signal watcher and of the request's thread, and remove the fixed cost. | [Loading results](benchmarks/loading/RESULTS.md#python-file-objects) | S |
-| 1 | **Benchmark refresh.** Later X06 batches, BSBM at 100M, a rerun of the BSBM BI driver cells and the regeneration of the published tables remain. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
-| 452 | **Benchmark coverage.** Use the delivered X06/X14 benchmark gates. Wave E starts with the weakest comparisons, including reasoning and BSBM Explore throughput, and assigns measured losses to the relevant implementation owners. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
+| 1 | **Benchmark refresh (v1 core cells in `E1`/`F8`, remainder in Wave G).** Qualify the 6 core benchmark cells (Cells 1, 2, 4, 5, 6 and 12) on the post-`453` executor and regenerate the published v1 tables across `E1`, `E2`, `E8`, `E9` and `F8`. Remaining X06 batches, Cells 3, 7–11 and 13–16 and extra comparator reruns follow in Wave G. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
+| 452 | **Benchmark coverage (6 core cells + Demos 2.1 & 2.4 in Waves E–F, remainder in Wave G).** Use the delivered X06/X14 gates to qualify Cells 1, 2, 4, 5, 6 and 12 and Demos 2.1 and 2.4 for v1. Cells 3, 7–11 and 13–16 and Demos 2.2, 2.3, 2.5, 2.6 and 2.7 follow in Wave G. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
 | 791 | **An OWL 2 RL reference engine.** Konclude, HermiT and ELK do not materialize OWL 2 RL. Nemo, an open-source Rust Datalog engine, is the reference, with the OWL 2 RL/RDF rules written as a Nemo program, and its closures equal Sparkles' triple for triple on LUBM, OWL2Bench and the W3C OWL 2 RL test cases. `mise run bench:rl-reference` times full materialization on one and all threads, incremental insertion and deletion and peak memory. [Full materialization times and memory](benchmarks/reasoning/RESULTS.md#against-nemo) on a benchmark worker are published for LUBM(10), LUBM(100) and OWL2Bench(1) and (5) under the `owl-rl` and `rdfs` profiles, and Sparkles is ahead of Nemo on every row. The remaining work runs the same measurement on the benchmark host, adds OWL2Bench(2) to (4) and the incremental runs, and records each loss as its own item. | [X06](specs/X06-benchmark-coverage.md#owl-2-rl-reference-engine), [Reasoning methodology](benchmarks/reasoning/README.md#the-owl-2-rl-reference) | S |
 | 815 | **Witness preparation within the deletion's bound.** An incremental run with witnesses prepares them for the removed facts before the deletion starts, and the bound on the deletion's visits and memory leaves that work out and counts what it keeps as part of its starting point. A deletion whose witness preparation reaches most of a large closure can therefore exceed a full run's memory before the bound applies. Count the preparation's rule instances and charges against the same bound, or fall back before a preparation that cannot be bounded. | [Reasoning](reasoning/README.md#reasoning-and-validation), [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | S |
 | 816 | **The memory of an update that falls back.** When the maintenance of an incremental run passes its bound and the run materializes in full, `peakBytes` reports the full run's peak and not the abandoned update's, which can be higher. On a clique of 600 people the update reached 101 MB of charges and the run reported the full run's 79 MB. Report the higher of the two, or both, so that a memory limit chosen from `peakBytes` holds for the next run. | [Reasoning](reasoning/README.md#reasoning-and-validation) | S |
@@ -1165,7 +1247,7 @@ spec sections.
 | 795 | **Query-time OWL 2 RL reasoning against a backward-chaining engine.** RDFox and Nemo materialize and do not reason at query time. After item 190 fixes the per-query cost, compare on-demand OWL 2 RL answers and latency on LUBM with GraphDB or Stardog, whichever license allows publishing the numbers. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream), [F17](specs/F17-query-time-reasoning.md#outcome) | M |
 | 796 | **Justification cost against the OWL API explanation tools.** Item 18's minimal justifications have no outside comparison. Compare the justifications found and the time per entailment with the OWL API's explanation module over HermiT on GO, ChEBI lite and a sample of ORE 2015 entailments, after F24's justifications are available for classification. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream), [F24](specs/F24-owl-classification/SPEC.md#outcome) | S |
 | 533 | **Equality-stage fixtures in the reasoning latency gate.** Add the soundness fixture, the selective OWL RL views with and without `owl:sameAs`, the schema-heavy view and the tiny feedback view of item 190's local measurements to `bench:reasoning-latency`, so that the equality table and rule index have a gate on forge. | [F17](specs/F17-query-time-reasoning.md#local-measurements-of-the-equality-table-and-rule-index) | S |
-| 534 | **Streamed response cost.** Resolve the remaining eager sub-0.3 ms gate misses alongside [item 1754's ledger](#query-costs-in-item-1754), reconcile the harness store arrangement with X14's plan, and complete valid multi-thread confirmation. | [X14 plan](specs/X14-unified-executor/PLAN.md#the-hand-off-of-a-streamed-response-item-534), [X14 outcome](specs/X14-unified-executor/SPEC.md#the-streamed-response-cost), [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline) | M |
+| 534 | **Streamed response cost (v1 core in `D10`, tail in Wave G).** Recover genuine >5% sub-0.3 ms streaming overhead post-`D5` alongside [item 1754's ledger](#query-costs-in-item-1754) and reconcile the harness store arrangement before the `453` merge (`D10`). Pre-merge historical commit bisects follow in Wave G. | [X14 plan](specs/X14-unified-executor/PLAN.md#the-hand-off-of-a-streamed-response-item-534), [X14 outcome](specs/X14-unified-executor/SPEC.md#the-streamed-response-cost), [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline) | M |
 | 572 | **First query after an idle start.** A first query that arrives a while after readiness is slower, as X07 records for `path-plus` at 10.5M. At 1.05M the added time of cold `count-all` is in its one vocabulary read, consistent with the NVMe drive waking. Find where the 10.5M time goes, and decide whether plan-time lookups such as `rdf:type` should be resolved at open, which X07's rule against reads before readiness must allow. | [X07](specs/X07-cold-sparse-reads.md#first-request-after-a-start) | S |
 | 573 | **Dense export reads at 1.01B.** Cold `export-1m` on the 1.01B store in format 3 takes 1,293 ms, 4% above the 1,239 ms that X07 §9 took from a format 2 store, and 22,118 ms with `SPARKLES_IO_HINTS=off`, where on format 2 the export without hints took 1,231 to 1,239 ms and was the faster of the two. Find whether the export reads more pages in format 3 and why the reads without hints are 17 times slower, before item 513 makes the switch test-only. | [X07](specs/X07-cold-sparse-reads.md#dense-reads-at-101b) | S |
 | 574 | **Warm `regex-iri` and `lang-filter` in the build with the startup warm-up.** On forge at 10.5M the build that added the warm-up and the code mapping runs warm `regex-iri` 8.1% and `lang-filter` 5.3% slower than main in each of eight rounds, and the same binary with both steps turned off runs them as fast as with them on. Count instructions and cycles per request to tell added work from code placement, and fix the placement if it is placement. | [X07](specs/X07-cold-sparse-reads.md#first-request-after-a-start) | S |
@@ -1197,9 +1279,7 @@ spec sections.
 | 906 | **Scoping a correlated EXISTS through its joins.** The `ExistsFilter` operator finds the rows a change touches by scanning its rows against the bindings the changed quads give, and a pattern of the condition without an outer variable sends every row to the engine again. Index the rows by their correlated bindings when a view holds many, and follow a changed quad through the condition's joins to the outer variables it reaches, so an age inserted for one person touches the rows of the people who know that person rather than every row. Measure on the `knows-older` view first. | [F13](specs/F13-incremental-views-and-provenance.md#aggregates-and-correlated-exists) | M |
 | 530 | **Estimate-ordered probes in plain passes.** A plain pass extends a changed quad by the pattern with most bound positions, so a new member of a large team in `colleagues-known` can scan the whole team. The annotated path reads the pattern with the fewest estimated quads and passes 9 times faster on that view. Use the same order for plain passes, and measure it on forge. | [Writes benchmark](benchmarks/writes/RESULTS.md#provenance-annotations) | S |
 | 531 | **Faster annotated builds.** An annotated build matches its patterns with nested index probes, because the query engine does not report the quads behind a row. A three-pattern join over 200,000 people takes 2.2 seconds against 9 ms without annotations. Join the patterns with hash or merge joins that keep each row's quads. | [F13](specs/F13-incremental-views-and-provenance.md#provenance-annotations) | M |
-| 554 | **Witness option check on an Intel host.** With witnesses off, a Namespace host measured OWL 2 RL materialization of OWL2Bench with one university 7% slower in median and LUBM with 10 universities 5% slower than the build before item 416, though means were within 3% and the path only checks an option. The latency gate on the same host flagged five queries under 0.6 ms, `owl-rl` materialized `q4`, `q5` and `q12`, `rdfs` on read `q13` and `rdfs` demand-cached `q7`. Repeat both A/Bs pinned on forge and find the cause if a difference holds. | [results](benchmarks/reasoning/RESULTS.md#reasoner-witnesses) | S |
-| 555 | **Faster reasoner witnesses.** At a bound of 8, witnesses make an OWL 2 RL materialization of LUBM with 10 universities about forty times slower, and a change of 1,000 triples over a kept RDFS closure takes 5.3 s against 12 ms. Evaluate witnesses in parallel, find rule instances without a join per fact, and narrow the truncated region that an update evaluates again. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | M |
-| 556 | **Compact and stored reasoner witnesses.** The witnesses of LUBM with 10 universities hold 574 MiB under RDFS and 1.75 GiB under OWL 2 RL, OWL2Bench with one university does not fit in 11 GB, and a closure read back from the dataset builds them again. Store them in columnar form, charge them as they grow, and keep them with the stored closure in a versioned format. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | M |
+| 556 | **Stored reasoner derivation records (Wave G).** Item 836 (`D6`) delivers compact in-memory columnar derivation records in the F23 derived tier (superseding pre-F23 antichain witness speed optimization). This item retains persisting those columnar records with the stored closure in a versioned format after item 9 Phase 2's derived layer lands. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416), [F23](specs/F23-reasoner-core/PLAN.md#phase-3-derivation-records-and-compact-provenance-item-836) | M |
 | 557 | **Exact witnesses through negation and hidden supports.** Every fact of a program with `noValue`, `listNotContains`, GeoSPARQL default geometries, head actions or a list of the closure that is not plain is always truncated, and the truncation of a premise marks every fact it reaches. Absence atoms for `noValue`, as F13 defines them, a stratified treatment of negation, and witnesses for default geometries would make more facts exact. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | M |
 | 558 | **Allocator-exact witness accounting.** The witnesses charge the nodes and supports they keep and their tables by capacity, but not the spare capacity of the node list and of each fact's support list, nor the old table while a table grows, and the search before a deletion charges its visited set per entry. The rule plans are charged once they are built, as incremental updates charge theirs, though their forward plans grow with the square of a rule's body. Charge allocated capacities, both tables during a move and each plan as it is built, so that a run cannot pass `max_memory` by the size of its largest growing container. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | S |
 | 543 | **Complete witness sets for fixed-point rows.** A row of the fixed-point operator reports the one witness of its recorded derivation and counts one derivation, so a reachable pair with several paths names only one. Keep bounded witness sets by rederivation and report them minimal with the algebra's `report`. | [F13](specs/F13-incremental-views-and-provenance.md#fixed-point-operator) | M |
@@ -1211,7 +1291,7 @@ spec sections.
 | 290 | **Durable write costs.** Preserve synchronization before acknowledgement and compare unsynced commits as a distinct durability class. Revisit serial storage waits and mixed-reader tails only when a material persistent cost or simple broad improvement justifies it, keeping completed read work in the comparison. | [X06](specs/X06-benchmark-coverage.md#outcome) | M |
 | 291 | **Guard costs after secondary-key probes.** Recheck the accepted small LUBM and synthetic-query increases with more pinned Intel rounds, particularly LUBM `q10` and `q13` and the microsecond `path-plus` case. Separate instruction cost from code placement and remove any confirmed cost. | [X06](specs/X06-benchmark-coverage.md#secondary-index-probe-spans) | S |
 | 292 | **Small costs after pure ASK demand.** Recheck the small accepted changes in SP²Bench `q8`, `q12a`, `q12c` and false and empty controls, together with the pinned small-query checks recorded in X06. Include repeated full join builds when tight resource limits require exact demand. Keep these low priority unless a material persistent cost or a simple broad fix emerges. | [X06](specs/X06-benchmark-coverage.md#pure-ask-comparison-and-small-costs) | S |
-| 293 | **Cursor BIND reuse costs and admission follow-ups** (absorbs 1319). Recover the 15 one-thread dense-integer regressions measured on forge, confirm any small costs of cursor BIND reuse admission, and complete valid multi-thread and eager confirmation there. The 50M slice shortcut and later reuse remain deferred. Recover or attribute each cost in the X14 ledger before Wave D executor integration, preserving the host and both revisions. Keep 1320–1322 as independent correctness checks. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | M |
+| 293 | **Cursor BIND reuse costs and admission follow-ups (v1 core in `D10`, tail in Wave G)** (absorbs 1319). Recover the dense-integer BIND regressions post-`D5` before the `453` merge (`D10`). Pre-merge commit bisects, the 50M slice shortcut and later reuse follow in Wave G, with 1320–1322 retained as Wave G correctness checks. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | M |
 | 1082 | **STR of IRIs on all threads with efficiency cores.** With every server thread on a mask of `atlas` that includes its efficiency cores, STR over 65,536 unique IRIs took 174 ms against 49 ms on one pinned core, in the cursor's parallel evaluation of the expression. The mask of the performance cores alone took 45 ms, and one Rayon thread on the full mask took 52 ms. Find whether interning computed terms from several threads or the split decision of the batch evaluation causes it, and fix it. | [X06](specs/X06-benchmark-coverage.md#observed-admission-across-batches) | S |
 | 1083 | **Probe cost of cursor BIND reuse.** The sketch of observed admission costs 0.3% to 0.9% on inputs whose keys never repeat, until the sketch fills after about 65,536 rows, and 1% to 2% on inputs whose repetition starts after 65,536 rows. Bound the probe's cost per query, for example by sampling fewer rows once a window shows no repeat, without losing the late-repeat admissions, and recover the cost of `str-stride-8-65536` in item 293’s cost ledger. | [X06](specs/X06-benchmark-coverage.md#observed-admission-across-batches) | S |
 | 1320 | **Charges of cursor BIND reuse above its heap.** A batch that the cursor's BIND map answers is charged 68 bytes a row, which bounds its vectors and the hash table of its pending entries, and the map's retained charge grows in reservation steps. In the memory audit's `bind` fixture, a map of 97 dense integers at batches of 4,096 rows peaks at 514 KB of ledger for 163 KB of heap, and its ledger stays 55 KB above the heap after a pull. Charge the pending table as it grows and the vectors at their capacities, and remove the fixture's allowance. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | S |
@@ -1219,7 +1299,6 @@ spec sections.
 | 1322 | **Intra-row retry headroom after a refused BIND miss.** When an unfinished miss in cursor BIND reuse takes a large transient allocation such as decoding a long triple term, interns an intermediate query-local term, and then meets a memory refusal later in the same expression, retrying that unfinished row after releasing the map repeats the transient allocation while the intermediate term remains charged. Release speculative intermediate terms from an unfinished miss, preserve enough intra-row progress to avoid repeating the transient allocation, or restrict admission for such expressions. | [X14](specs/X14-unified-executor/SPEC.md#cursor-bind-reuse-admission-item-293) | S |
 | 441 | **Tie order when ordered top-k reads a whole piece.** The whole-piece path of ordered top-k, and its cursor form, cut a piece to k rows in the order of the reordered scan before the generic tie order applies. Equal values with different ids, such as `"01"^^xsd:int` and `"001"^^xsd:int`, can then keep a different row at the cut than the generic plan, for example under `ORDER BY DESC(?v) LIMIT 1`. Truncation should use the generic tie keys or keep every tie at the boundary until the final ranking. | [Optimizations](internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations) | S |
 | 442 | **Backups beside a view that fails its check.** A backup or persistent clone captures every stored `view.json` and refuses the whole capture when one fails its check, for example a view listed as failed with `unsupported-option` after a hand edit. One such view therefore blocks every backup of its dataset. The capture should keep a failed definition byte for byte as a failed entry that restores paused, and refuse only a file it cannot read or that exceeds the size limit. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#recovery-of-managed-definitions) | S |
-| 299 | **Short-query checks after keyed inner groups.** Verify the small Namespace guard increases for `class-predicates`, `exists-join` and `two-hop-count` on a quiet Intel host with matching compilers. Profile and remove any confirmed cost while retaining the keyed ASK and singleton-binding improvements. | [X06](specs/X06-benchmark-coverage.md#short-query-checks-after-keyed-inner-groups) | S |
 | 754 | **Logical transaction ownership in branch administration.** Finish caller ownership checks for Node.js manual transactions and raw FFI administration, nested upstream heads, Python and Node.js branch information listings, and deletion cleanup that encounters an unrelated transaction worker. Refuse before mutation when a call would wait for its caller's transaction, while retaining genuine other-thread serialization and independent dataset behavior. | [F09](specs/F09-branches-and-merges.md#remaining-binding-transaction-dependencies) | S–M |
 | 763 | **Remaining cost of checked result output.** On atlas at 100,000 people, the checked eager SELECT writers take 3.9% to 7.9% more server cycles per request than the unchecked writer of `6fba19d6` on `optional-chain`, `order-by-full` and `star-join`, and a build without the front-coded rebuild's per-step admission check keeps most of that difference. `optional-chain` also has 44% more branch misses, which no variant of the check changed. Profile the branch misses of `ScratchRow::load` and the single-key checked decode, and remove the cycle cost that they or another cause hold without weakening admission. | [X14](specs/X14-unified-executor/SPEC.md#checked-result-output) | S |
 | 575 | **Two request times per BSBM BI instance.** On forge, BSBM BI `q1`, `q2` and `q5` instances at 10M take one of two times in each server process, such as 11 to 13 ms or 16 to 17 ms for a `q2` instance, under every thread placement and pool size that item 449 measured. Their work runs on the request thread. With request threads on the performance cores, the pooled `q2` median took 15.25 ms against 13.15 ms in one comparison and matched in another. Find what selects the slower time, such as a plan choice, memory placement or code layout, and remove it. | [X06](specs/X06-benchmark-coverage.md#query-threads-on-hybrid-cores) | S |
@@ -1263,10 +1342,12 @@ spec sections.
 
 #### Classification costs in item 1028
 
-Measurements from `atlas` and `forge` stay separate below and are never pooled
-across hosts. Use matched `MBX_LEARNED_INCREMENTAL=false` release builds on one
-quiet Intel host, verify equal taxonomies and recover or attribute every cell
-by Wave E classification qualification (2026-12-31) under the Intel rules in the
+This ledger is deferred intact to Wave G alongside the F24 DL optimization tail
+so every confirmed Intel observation is preserved for post-v1 recovery without
+blocking v1 release. Measurements from `atlas` and `forge` stay separate below
+and are never pooled across hosts. Use matched `MBX_LEARNED_INCREMENTAL=false`
+release builds on one quiet Intel host, verify equal taxonomies and recover or
+attribute every cell under the Intel rules in the
 [classification benchmark report](benchmarks/el-classification/RESULTS.md#guarded-horn-rules-with-individuals).
 
 - `ore_ont_13482` on `forge` (one thread, `59834007` against `9390dcc5`,
@@ -1302,8 +1383,14 @@ by Wave E classification qualification (2026-12-31) under the Intel rules in the
 
 #### Query costs in item 1754
 
-Measurements from `atlas` and `forge` are kept separate below and are never
-pooled across hosts.
+In Wave D (`D10`), recovery targets the genuine >5% algorithmic regressions
+below (`Vocab::decode_block_with` Batch 20B, `expr-order-key` `1318`, eager
+`SUM` `1099`, eager `minus` `1252`, `optional-chain` `1202` and
+`str-pair-colleague` `1088`), followed by a single post-`453` re-baseline. All
+remaining confirmed sub-5% and zero-instruction/layout entries stay intact in
+this ledger for Wave G re-baseline once the `453` merge settles. Measurements
+from `atlas` and `forge` are kept separate below and are never pooled across
+hosts.
 
 On `atlas`, the three-pair isolating bisect (four A,B,B,A rounds, 20 counted
 requests per query and process, server CPU 2, client CPU 3,
@@ -1665,7 +1752,7 @@ Rows that need backend work name it first.
 | 101 | **Visual query builder, Phase 3.** `UNION`, `GRAPH`, inline `VALUES`, `MINUS` and `FILTER NOT EXISTS` join the editable subset, and **Build a query** opens the pane from a class of the Explore overview. | [U08](specs/U08-visual-query-builder.md#outcome) | L |
 | 120 | **The validation overlay on the quality record.** Once item 31 Phase 1 records the guard's results per commit, add `focus=` to `GET /$/validation/{ds}/results` and read the record at the head instead of validating. | [U07](specs/U07-data-quality-and-schema-diagram.md#outcome) §11 | S |
 | 121 | **Conclusive previews of a suggested fix.** Let a dry run name focus nodes to validate in full against the candidate state, so that the overlay can say a fix resolves a result while other results remain. | [U07](specs/U07-data-quality-and-schema-diagram.md#outcome) §11, [C15](specs/C15-write-previews.md) | S |
-| 140 | **Linked views remainder in the UI.** Colour the embedding map by a kept Leiden run and open it with `Shift+M`, count date facets by month for short spans, give the facets a full-screen tab on phones, and let Explore's map and facets read a branch. | [U11](specs/U11-linked-views.md#outcome) | M |
+| 140 | **Linked views remainder in the UI (v1 core in `F5`, tail in Wave G).** For v1 (`F5`), add the branch selector for Explore's map and facets and count date facets by month for short spans. Leiden embedding-map coloring (`Shift+M`) and the mobile full-screen facet tab follow in Wave G. | [U11](specs/U11-linked-views.md#outcome) | M |
 | 141 | **Frame times of the linked views on a GPU.** Run U11's A9 frame-rate and lasso targets in a Playwright performance project on a GPU runner, since they were measured only in software rendering. | [U11](specs/U11-linked-views.md#outcome) | S |
 | 142 | **Projections on disk and for partial callers.** Decide whether to write projections beside the index in a versioned file, and whether to serve a projection filtered to what a caller can read instead of answering `403`. | [U11](specs/U11-linked-views.md#10-open-questions) | M |
 | 491 | **Pair searches for a few bound targets.** A source with several bound targets runs one search from the source for unweighted queries and for weighted queries without `path:maxLength`, while a search from both ends per pair settles far fewer nodes when the targets are few and distant. Choose between them from the number of targets and the work of the first pair searches, and keep one search from the source for many targets. | [F07](specs/F07-path-search.md#every-cheapest-path-from-both-ends-2026-10-31) | S–M |
@@ -1708,8 +1795,6 @@ Rows that need backend work name it first.
 | 740 | **Explore's WebGL view on a graphics card.** The pan and zoom of 5,000 drawn nodes took 350 ms a frame at the median, but only in software WebGL in headless Chromium, where the force layout and the drawing share the processor. That figure needs a measurement on a host with a graphics card before it is treated as real. Measure the view there, stop the layout while the camera moves if it still stalls, and choose the default budget of drawn nodes from the frame times. | [Web UI](visualization/explore-and-query.md#explore) | S |
 | 741 | **Opening a class far into a wide level.** The hierarchy route pages a level from its start, so a link to a class at row 47,000 of 100,000 children reads 47 pages, which took 15.7 s in the interactive time and 8.4 MB. Give the route a page around a named child, so that the tree reads the page that holds the selection. | [U12](specs/U12-ontology-workbench/SPEC.md#ontology-browser) | S |
 | 742 | **Screenshots of the changed views.** After the ontology reasoning UI is qualified, use the shared screenshot pipeline with pinned state for Explore's filter panel, group node and WebGL view and the Workbench trees. Publish them in the visualization guide. | [Web UI](visualization/explore-and-query.md#explore) | S |
-| 743 | **Images on term pages.** The Browse term page shows no image that an ontology names, and the server's content security policy admits images only from its own origin, `data:` and `blob:` URLs and the map style's host. Read `foaf:depiction`, `foaf:img` and `schema:image`, show the image as a figure beside the term's metadata, and fall back to a plain link when it cannot load. Choose between a per-server list of allowed image hosts, like the origin of `--map-style-url`, and an image proxy in the server. Allowed hosts are the smaller change, but each view reveals the reader to the image's host. A proxy serves any image and hides the reader, but it fetches URLs taken from the data, so it needs protection against server-side request forgery, size limits and a cache. | [Web UI](visualization/ontology-workbench.md#browse-and-the-workbench) | M |
-| 744 | **Card moves in the column balancer.** `balance.ts` can still move a `data-movable` card to the shorter column, but no page marks a card that way since the term page's rail. Remove the moves and keep the sticky column, or give them a page that needs them. | [Web UI](visualization/ontology-workbench.md#ontology-browser) | S |
 | 1045 | **Card order on the one-column term page.** On a phone and at about 900px the Browse term page puts the inferred-hierarchy card above the counts and the definition, because it has no `order` rule like the Metadata and Hierarchy cards. Give it the same rule so it follows them. | [Web UI](visualization/ontology-workbench.md#ontology-browser) | S |
 | 689 | **Palette commands on the remaining pages.** Register command palette commands on the Explore, Similar, Memory, Embedding, Backups, Server and Tokens pages, such as opening a resource, a lens or a review item, and give their own search fields to `/`, as the Query, Ontology and Thesaurus pages do. | [Web UI](visualization/README.md#app-shell) | S |
 | 690 | **One keymap for page shortcuts and the palette.** Use the shared keymap for the displayed bindings. Exercise real page shortcuts and verify every binding appears in the palette. Item 689 adds missing commands. | [Web UI](visualization/README.md#app-shell) | S |
@@ -1751,27 +1836,25 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 1078 | **A smaller server candidate store.** The server candidate build saves no Boxington store, because its store of about 3.4 GB pushed the CI test build's caches out of GitHub's 10 GB repository cache. Without it the build step takes about 35 min on GitHub's runner instead of about 22 min. Measure a store of the dependencies alone, or one under a lower `MBX_GC_MAX_SIZE`, and keep it if the repository cache still holds every workflow's newest entries with room for one push. | [DEVELOPMENT.md](DEVELOPMENT.md#server-artifact-candidates) | S |
 | 50 | **Restricted views.** Check validation and statistics with partial graph grants. Restrict token scopes to the selected graphs and score text using only the data visible to the caller. | [C12](specs/C12-graph-access-control.md#roadmap-follow-ups-2026-10-12) | M |
 | 51 | **ARQ.** Parallel LATERAL, user DESCRIBE handlers, and the remaining client options and builder methods. Sparkles does not evaluate `shortest(…)`, and ARQ does not either. | [G06](specs/G06-arq-query-extensions.md#roadmap-follow-ups-2026-10-12) | M |
-| 52 | **History.** Pin rebasing, periods per quad, change feeds per graph, reconstruction of expired states, and history of settings. Restore the derived text index of a named snapshot from backup. Let indexed snapshot builds run while RDF commits continue. | [F06](specs/F06-snapshots-and-point-in-time.md#roadmap-follow-ups-2026-10-12) | M |
+| 52 | **History (v1 core in `F2`, tail in Wave G).** For v1 (`F2`), deliver pin rebasing, snapshot text-index restore from backup and concurrent indexed snapshot builds while RDF commits continue. Per-quad periods, change feeds per graph, reconstruction of expired states and history of settings follow in Wave G. | [F06](specs/F06-snapshots-and-point-in-time.md#roadmap-follow-ups-2026-10-12) | M |
 | 53 | **Inference settings.** Input-graph and RDFS settings in the UI, the remaining RDFS-on-read surfaces, and controls for the import policy. | [C08](specs/C08-inference-freshness.md#roadmap-follow-ups-2026-10-12) | S–M |
 | 55 | **Completions and OpenAPI.** Dynamic and Nushell completions, and an OpenAPI "try it" page with named schemas. This follow-up is outside the completion of formatting, linting and command-line tools. | [X03](specs/X03-openapi-and-completions.md#roadmap-follow-ups-2026-10-12) | S–M |
-| 56 | **Legacy MCP resource subscriptions.** Reserve this ID for a demonstrated client requirement for the legacy transport. Evaluate that requirement through item 424. | [C11](specs/C11-mcp-server.md#roadmap-follow-ups-2026-10-12) | S |
 | 74 | **RDF Patch.** Patches with several transactions applied as several commits, blank-node identity across datasets, and patch logs. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12) | M |
 | 75 | **Access control.** Item 50 owns partial-grant validation. Keep separate checks for data-dependent protections on the change feed and for disclosure of hidden IRIs mentioned by visible triples. | [C12](specs/C12-graph-access-control.md#roadmap-follow-ups-2026-10-12), [C12b](specs/C12b-triple-access-control.md#roadmap-follow-ups-2026-10-12) | M–L |
 | 76 | **Jena integration completion.** Complete assembler bodies, direct Graph Store naming per dataset, JVM metrics and batched fallback graph patterns. Expand the standalone HTTP harness to its full accepted cases, and record decisions for optional JVM module, allocator and transaction extensions. | [G08](specs/G08-fuseki-configuration.md#roadmap-follow-ups-2026-10-12), [P04](specs/P04-jvm-bindings/OUTCOME.md#remaining-integration-contract) | M |
 | 79 | **Nonnegative weighted betweenness.** Define zero-weight path counting and validate an algorithm before extending the current finite, strictly positive domain. This optional extension is outside the completion path of paths and graph algorithms. | [F14](specs/F14-graph-algorithms.md#nonnegative-weighted-betweenness-semantics) | M–L |
 | 80 | **Positive-weight numerical robustness.** Extend the refused mixed-scale domain and define approximation guarantees for distances and path counts in weighted betweenness. This optional extension is outside the completion path of paths and graph algorithms. | [F14](specs/F14-graph-algorithms.md#positive-weight-numerical-robustness) | M–L |
 | 92 | **Per-crate Nix builds.** Compare the crate2nix prototype with Crane under matched settings, measure which crates rebuild after source changes, and validate packaging and platforms before deciding whether to migrate. | [X13](specs/X13-per-crate-nix-builds.md) | S–M |
-| 762 | **Boat worker and remote-CI hardening** (absorbs 803, 813, 814, 858, 1092, 1169, 1170). Provide reliable Boat worker dispatch, shared remote-CI contracts and cleanup across build, query, write, Jena, test and gate commands, preserving denominators, reruns, thresholds, worker records and job, lease and stop closure. Compute Boat gate-unit expiry on the worker from a fixed deadline and use stable per-commit build paths for local screen builds. Evaluate lighter LTO and debuginfo screen profiles to reduce 17-minute one-file server rebuilds on 8-vCPU workers, prune `~/lanes` or lower store budgets to keep saved files below the 111 GB restore cap, and reconcile host-memory admission for 13 GiB screen builds on resumed 16 GiB workers. Enforce a continuous disk-space watch inside gate runs with worktree creation under the heavy lock, and key `scripts/remote-ci.sh` results by start ID on reserved storage with inactive-unit directory cleanup. | [Remote executors](REMOTE-EXECUTORS.md) | M–L |
+| 762 | **Boat worker and remote-CI hardening (v1 core in `D9`, tail in Wave G)** (absorbs 803, 813, 814, 858, 1092, 1169, 1170). For v1 (`D9`), enforce continuous disk-space watches inside gate runs, stable per-commit local screen build paths, worktree creation under the heavy lock and reliable Boat worker dispatch/cleanup. Lighter LTO and debuginfo screen profile experiments follow in Wave G. | [Remote executors](REMOTE-EXECUTORS.md) | M–L |
 | 848 | **Full key check of `vocab.idx` at open.** The open compares the sparse index's first and last data offsets with the vocabulary and `check` compares every entry's offset and first key, so an index whose boundary keys are wrong while its offsets agree passes the open and misdirects a lookup until `check` runs. Measure a key check of every group at open on a cold store against the open time of the 10.5M and billion-scale indexes, and adopt it or a cheaper binding, such as a digest of the keys in the index header, under the Boat query screen. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) | S |
 | 1178 | **`sparkles check` beside a compaction.** The configuration-history check reads generations by path, so a compaction or history upkeep that retires a generation or its linked segments while it reads can report a missing identity as an error. A fix must not turn damage that persists across attempts into a warning, and must not rely on `CURRENT` alone, since a compaction retires the old generation after it publishes `CURRENT` and history upkeep retires generations without a switch. | [Usage](USAGE.md#checking-a-database) | S |
 | 847 | **Required index structures without an `Option`.** After the format cutoff every generation has a `.seg` directory for each permutation and a `vocab.idx`. The in-memory fields stay optional for empty indexes, the whole-column test decoder and vocabulary reads whose budget cannot hold the sparse index. Give empty indexes empty directories, make the structures required while preserving budgeted offset lookups and measure the read paths under `bench:insn` and the Boat query screen. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) | S |
 | 849 | **Allocation admission of the historical base lookup on the segmented layout.** The two tests that held a cold and a backward replay to a read budget while the base index was decoded used the whole-column layout, which the format cutoff refuses, and went with it. The remaining tests start from an empty base or exercise the permission scan, so the order of allocations in the base lookup that `wal::apply_forward_limited` and `wal::apply_backward_limited` make through `PermIndex::contains_limited` is unobserved. Add both tests on a compacted format 5 generation with the block cache off, with a cap that admits the selector, WAL and seed work and refuses the segment workspace of the lookup, asserting `BudgetExceeded`, the largest and cumulative caller allocations under the cap, unchanged durable bytes and the exact state on a larger retry. | [X16](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) | S |
 | 1060 | **Re-measure server unit-test compile memory after crate extraction.** `sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime` and `sparkles-mcp` were extracted from `sparkles-server` (`a0ce442d6`), reducing the monolithic binary that previously peaked at 11.4 GiB under the 12 GiB Boat worker cap. Re-measure peak `rustc` RSS for workspace unit-test builds at full parallelism and split further only if the margin under 10 GiB remains insufficient. | [Remote executors](REMOTE-EXECUTORS.md) | S–M |
 | 1134 | **Write-screen qualification on Boat or local hosts and Namespace script removal** (absorbs 840, 1135). Qualify `bench:remote-writes` on an admitted Boat worker or local host with the full scenario inventory, receipts, rounds, `delay-us` calibration and an A/A noise record for F13 write-path items. Fix variadic argument quoting (`$usage_variants` and other `var=#true` tasks) in mise tasks, and remove the remaining Namespace scripts, `bench:jena-remote` fallback, `nsc-*` script names and `SPARKLES_NSC_*` settings once unreferenced. | [Benchmarking](BENCHMARKING.md#write-screens), [Remote executors](REMOTE-EXECUTORS.md) | S–M |
-| 841 | **Writer latency after the shared publish tail.** The writes screen of item 484 accepted ratios under its 10% rule that are worth a pinned check. With group commit, serial-literal writer p99 measured 1.072 with overlapping ranges while the writers and mixed throughput improved by 6 to 7%. Without group commit, writers p50 measured about 1.06 and mixed writer p99 about 1.07 against the serial base, with the mixed reader p99 at about 0.80. Recheck both arms on an Intel benchmark worker with the pinned commit pair of the screen, since the tail moved only bookkeeping and no write. | [X16](specs/X16-storage-consolidation/SPEC.md#outcome) | S |
 | 399 | **Build and benchmark tooling upkeep.** Check Nix shell evaluation on toolchain or flake lock changes and derive Boxington pins from `mise.toml`. Retain normalized benchmark records, manifests and checksums with digest-backed raw storage. Item 1134 owns remaining executor migration and Namespace removal. | [DEVELOPMENT](DEVELOPMENT.md#continuous-integration), [BENCHMARKING](BENCHMARKING.md) | S |
 | 527 | **Load-sensitive and flaky test determinism** (absorbs 563, 579, 666, 924, 930). Replace wall-clock sleeps, host-load timing assumptions and fragile thresholds with event-driven waits, work counters and portable temp paths across the workspace: `store::group::tests::a_fence_releases_its_reservation_with_its_growth`, `a_build_can_be_held_to_a_write_rate` (and remove its retry from `.config/nextest.toml`), `streams_end_when_their_credential_expires`, `memory_import_sync_and_brief`, `sparkles-fmt` JSON-LD deadline tests, `spill_is_on_by_default_and_an_unusable_directory_only_fails_an_explicit_request` on tmpfs `/tmp`, `ordered_top_k_memory_does_not_grow_with_its_unordered_pieces` memory ratio, and high-load or slow tests approaching nextest's 600 s limit (`flat_hash_joins_give_the_rows_of_a_nested_loop_join`, `power_loss` crash images, reasoner justification and demand tests, server MCP, observability and budgets tests, backup and restore concurrent-write lock-hold tests, and `jobs::tests::a_restart_interrupts_leases_whose_records_pass_one_frame`). | [DEVELOPMENT](DEVELOPMENT.md#known-flaky-tests), [X09](specs/X09-group-commit-by-default.md) | M |
-| 190 | **Per-query cost of OWL 2 RL derivation on demand and `auto` dispatch** (absorbs 532, 911, 912, 923). Reduce OWL 2 RL demand specialization, planning, schema-completeness, cache and dispatch overhead across small views and LUBM(10). Measure and optimize the equality stage tables, rule index, schema-completeness rule remainder (589 vs 501 specialized rules on LUBM 10u), bounded temporary closure for tiny positive-feedback views, LUBM 10u demand latency (~2 s and 256 MiB cache overflow) and cache size default, the 0.2–1.0 ms gap of `reasoning=auto` over a fresh materialization compared with `reasoning=materialized`, and a quiet Intel interleaved A/B of the specialization tautology filter (recording the outcome in `PERFORMANCE-EXPERIMENTS.md` either way). Maintain F17 A2 answer equivalence with materialization across all differential tests. | [F17](specs/F17-query-time-reasoning.md#outcome), [Reasoning results](benchmarks/reasoning/RESULTS.md#query-time-reasoning-latency) | M–L |
+| 190 | **Per-query cost of OWL 2 RL derivation on demand and `auto` dispatch (v1 core in `D11`, tail in Wave G)** (absorbs 532, 911, 912, 923). For v1 (`D11`), fix the LUBM 10u demand cache overflow and ~2 s latency and close the 0.2–1.0 ms `reasoning=auto` dispatch gap over fresh materialization while preserving F17 A2 equivalence. Exhaustive schema-completeness rule remainder work and specialization tautology-filter micro-experiments follow in Wave G. | [F17](specs/F17-query-time-reasoning.md#outcome), [Reasoning results](benchmarks/reasoning/RESULTS.md#query-time-reasoning-latency) | M–L |
 | 193 | **DESCRIBE under derivation on demand.** `reasoning=demand` refuses DESCRIBE with `501`. Turn each described resource into demands for the facts the dataset's DESCRIBE mode follows before the description runs. | [F17](specs/F17-query-time-reasoning.md#outcome) | S |
 | 221 | **Incremental views over inferred data.** A view or live query on a dataset with RDFS on read evaluates its whole query again at each commit that touches it. With materialized inferences, a query that is a basic graph pattern without a dataset clause, property-function calls or computed GeoSPARQL predicates follows the changed triples of the merged default graph, and other queries, large changes and joins past their work or memory bound evaluate again. Incremental maintenance of the other queries needs circuit scans that read the inferred graph, and the RDFS rewrite compiled into the circuit again when the schema changes. | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | M |
 | 224 | **Global `--max-live-queries` enforcement across datasets.** `--max-live-queries` and `--max-live-queries-per-principal` are wired in the CLI and runtime, but currently enforce limits per dataset rather than globally across the server. Enforce a single server-wide live-query cap across all open datasets. | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | S |
@@ -1798,7 +1881,6 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 821 | **More sources of a verified address for watches.** A watch's mail goes to a configured user's `email`, an OIDC `email` claim with `email_verified` or a trusted proxy header. Take the `email` of a Cloudflare Access assertion, and read UserInfo for `email` when the ID token leaves it out. Low priority. | [U12](specs/U12-ontology-workbench/SPEC.md#watches), [C21](specs/C21-outbound-notifications.md) | S |
 | 949 | **Long shared prefixes in vocabulary lookups.** Two long keys that share a long prefix are still rebuilt to it for a short key later in their block. A checked lookup by key rebuilds every key before the probe. Decode an unwanted key only up to the least shared prefix before the next wanted key, give the lookup by key the unchecked suffix comparison, and measure both on the instruction screen. | [X11](specs/X11-index-compression-and-predicate-patterns.md#item-948-front-coded-lookups) | S |
 | 1052 | **Candle's own thread pool within the embedding limits.** Candle 0.11 runs elementwise operations of 65,536 elements or more on a process-wide pool, which the server turns off with `CANDLE_NUM_THREADS=1` because its threads ignore a model's thread count, nice value and release hook. With the pool, all-MiniLM-L6-v2 embedded 119 documents per second on `atlas` against 90 without it. Size and prioritize that pool from the local provider's settings, or move the operations onto the embedding pool, and drop the `CANDLE_CPU_MASK` setting once Candle caches its thread count. | [F12](specs/F12-local-embeddings.md#outcome) | S |
-| 1049 | **SvelteKit 3 for the web UI.** The UI stays on SvelteKit 2.70.4, so the advisories that only 3.0.0 and 3.1.1 fix stay open. They cover remote functions, prerendered cache headers and enhanced forms, none of which the static single-page UI uses. The migration moves the configuration into the Vite plugin, rewrites the `$lib` imports to `#lib` with file extensions, replaces `$app/paths` `base` and the shallow-routing and `goto` options, and moves to adapter-static 4. | [Web UI](visualization/README.md#web-ui) | M |
 | 1165 | **The logged status of a timed-out body that the client drops.** When a finite body's idle or transfer limit fires and the client drops the unread body before the timer has run the body's observation callback, the access log records status 499. When the callback runs first, it records the response's own status. The outcome is Timeout either way. Record the body end that the timer latched first, so that one cause gives one logged status. | [X05](specs/X05-streaming-query-execution.md#finite-http-body-limits) | S |
 | 1328 | **Governed metrics and curated query routing.** Extend C16 stored queries in administrator configuration with a metric definition carrying a measure, unit, counting grain with fan-out refusal or allocation, allowed dimensions, aliases, review policy and optional F13 incremental-view backing. Route matching Ask and MCP requests deterministically to the approved definition and return the metric version and dataset commit beside the value. Follows the initial release. | [C16](specs/C16-stored-queries.md), [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md) | M |
 | 1329 | **Hierarchical document trees and deterministic structural chunk context.** Model ingested documents as an RDF structural tree from document through sections, headings and passages or table cells with optional bounding-box and cell anchors. Prepend deterministic structural context, including the title, heading path, source date and linked entity labels, before BM25 and vector chunk indexing, and expose section-tree navigation in MCP alongside hybrid search. Follows the initial release. | [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md), [C25](specs/C25-evidence-and-assessments.md) | M |
@@ -1823,7 +1905,6 @@ does not waive a required phase or delay an independent accepted capability.
 | # | Item | Spec | Size |
 |---|---|---|---|
 | 63 | **Authentication additions.** Require a supported deployment need and separate interoperability and failure fixtures for mutual TLS, OCSP, opaque-token introspection, front-channel logout and Cloudflare group lookup. | [C09](specs/C09-dataset-access-control.md#roadmap-follow-ups-2026-10-12) | M |
-| 402 | **Optional Intel startup timing check for one-dataset readiness.** Degraded auxiliary-index reporting and WAL replay progress in `/$/ready` have shipped (`C01` complete). Optionally confirm on a quiet Intel host whether the ~8 ms (6%) one-dataset startup difference observed on a loaded laptop reproduces, and remove any confirmed cost. | [C01](specs/C01-observability-and-budgets.md#roadmap-follow-ups-2026-10-12) | S |
 | 66 | **Replication (Phase 2a verification, Phases 2b and 3).** Finish R17 NixOS VM and R18/V7 Intel benchmark checks for Phase 2a, then add branch families, encrypted captures, archiving, lease-owned forward-only object-store publication, multiplexed peer SSE commit-frontier push, three-state replica liveness (`fresh`, `grace`, `shed`), opaque causal read-your-writes bookmarks, synchronous quorum and lease failover. | [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design), [gates](specs/F10-replication.md#138-verification-and-failure-injection-gates) | XL |
 | 1737 | **Object-store conformance probe, metrics and fault injection.** Add a create-only `PUT` conformance probe (`If-None-Match: *`) for remote snapshot and replication stores, per-operation object-store metrics and a per-operation backdating fault-injection store for deterministic lease and lock expiry tests. Follows the initial release. | [F05](specs/F05-snapshot-repositories.md), [F10](specs/F10-replication.md) | S |
 
