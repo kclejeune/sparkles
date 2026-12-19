@@ -2078,28 +2078,50 @@ impl Vocab {
         id: u64,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
-        mut checkpoint: impl FnMut(&'static str) -> Result<(), E>,
+        checkpoint: impl FnMut(&'static str) -> Result<(), E>,
         mut read: impl FnMut(&[u8]) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        self.get_with_shared_prefix_controlled_in(
+            id,
+            &mut Vec::new(),
+            grow,
+            settled,
+            checkpoint,
+            |_, key| read(key),
+        )
+    }
+
+    /// Reuse admitted scratch and report the prefix shared with the preceding key
+    /// in the same block. The controlled walk polls even when no growth is needed.
+    pub(crate) fn get_with_shared_prefix_controlled_in<T, E: From<crate::error::Error>>(
+        &self,
+        id: u64,
+        key: &mut Vec<u8>,
+        grow: impl FnMut(usize, usize) -> Result<(), E>,
+        settled: impl FnMut(usize) -> Result<(), E>,
+        mut checkpoint: impl FnMut(&'static str) -> Result<(), E>,
+        read: impl FnOnce(Option<usize>, &[u8]) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         checkpoint("starting vocabulary reconstruction")?;
         if id >= self.len {
             return Ok(None);
         }
+        let mut read = Some(read);
         let mut result = None;
         let mut scratch = ControlledScratch {
             grow,
             settled,
             checkpoint,
         };
-        let mut key = Vec::new();
         let _timer = ioacct::timer(Phase::VocabRead);
         self.decode_block_dispatch::<true, _, E>(
             id as usize / FC_BLOCK,
             1 << (id as usize % FC_BLOCK),
-            &mut key,
+            key,
             &mut scratch,
-            &mut |_, _, k, _| {
-                result = Some(read(k)?);
+            &mut |at, shared, k, _| {
+                let read = read.take().expect("one selected vocabulary key");
+                result = Some(read((at != 0).then_some(shared), k)?);
                 Ok(false)
             },
         )?;
@@ -5724,6 +5746,7 @@ mod tests {
             write_codec(dir.path(), &keys, fsst);
             let v = Vocab::open(dir.path()).unwrap();
             assert_eq!(v.is_fsst(), fsst);
+            let mut scratch = Vec::new();
             for (i, expected) in keys.iter().enumerate() {
                 let shared = (!i.is_multiple_of(FC_BLOCK)).then(|| {
                     keys[i - 1]
@@ -5736,6 +5759,15 @@ mod tests {
                     assert_eq!(key, expected, "fsst {fsst} id {i}");
                     assert_eq!(prefix, shared, "fsst {fsst} id {i}");
                 };
+                let controlled = v.get_with_shared_prefix_controlled_in(
+                    i as u64,
+                    &mut scratch,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                    |prefix, key| Ok::<_, crate::Error>(check(prefix, key)),
+                );
+                assert_eq!(controlled.unwrap(), Some(()));
                 assert_eq!(v.get_with_shared_prefix(i as u64, check), Some(()));
                 assert_eq!(
                     v.get_with_shared_prefix_checked(i as u64, |_| Ok::<_, ()>(()), check),
@@ -6797,6 +6829,52 @@ mod tests {
                 );
                 let fallible = v.get_with_fallible(id, |_| Ok(()), |b| b.to_vec()).unwrap();
                 assert_eq!(fallible.as_deref(), Some(k.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_shared_prefix_polls_with_reused_scratch() {
+        let keys: Vec<_> = (0..8)
+            .map(|i| format!("\"{i} {}", "payload words ".repeat(12000)).into_bytes())
+            .collect();
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_codec(dir.path(), &keys, fsst);
+            let v = Vocab::open(dir.path()).unwrap();
+            let mut scratch = Vec::with_capacity(keys[1].len());
+            let phase = if fsst {
+                "decoding vocabulary suffix"
+            } else {
+                "copying vocabulary suffix"
+            };
+            for timeout in [false, true] {
+                let mut polls = 0;
+                let result: crate::error::Result<Option<()>> = v
+                    .get_with_shared_prefix_controlled_in(
+                        1,
+                        &mut scratch,
+                        |_, _| panic!("scratch already fits"),
+                        |_| Ok(()),
+                        |at| {
+                            if at == phase {
+                                polls += 1;
+                                if polls == 2 {
+                                    return Err(if timeout {
+                                        crate::Error::Timeout
+                                    } else {
+                                        crate::Error::Cancelled
+                                    });
+                                }
+                            }
+                            Ok(())
+                        },
+                        |_, _| panic!("interrupted key published"),
+                    );
+                assert!(matches!(
+                    (timeout, result),
+                    (true, Err(crate::Error::Timeout)) | (false, Err(crate::Error::Cancelled))
+                ));
             }
         }
     }

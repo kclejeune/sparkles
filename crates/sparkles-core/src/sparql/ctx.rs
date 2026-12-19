@@ -5745,19 +5745,17 @@ impl Ctx {
         let vocab = &self.snap.generation.vocab;
         if self.is_strict_decode() {
             self.check()?;
-            let mut f = Some(f);
-            return vocab
-                .get_with_controlled(
-                    id,
-                    |need| self.reserve_decode_checked(need),
-                    |_| self.check(),
-                    |k| {
-                        id::validate_key_framing(k)?;
-                        Ok(f.take().map(|f| f(None, k)))
-                    },
-                )
-                .and_then(|opt| opt.transpose())
-                .map(Option::flatten);
+            return vocab.get_with_shared_prefix_controlled_in(
+                id,
+                key,
+                |_, need| self.reserve_decode_checked(need),
+                |_| Ok(()),
+                |_| self.check(),
+                |shared, k| {
+                    id::validate_key_framing(k)?;
+                    Ok(f(shared, k))
+                },
+            );
         }
         vocab.get_with_shared_prefix_checked_in(
             id,
