@@ -51,32 +51,50 @@ evidence forward and test only the gaps.
 ### Wave D. Core database and standards completeness
 
 Make a revision mean the same thing across queries, search, inference and
-history. Check that an incremental edit produces the same conclusions as a
-fresh calculation and that an explanation traces them to the right facts.
-Establish repeatable baselines for writes, backup and recovery.
-[Wave D requirements](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
+history across twelve conflict-free workstreams (`D1` through `D12`). Finish
+commit-pinned evidence, valid time, durable job scaling, compaction integrity,
+backup conformance, charged query buffers and the unified executor merge. Land
+the shared reasoner maintenance core, derivation records, view containment,
+ontology read and memory budgets, fail-closed terminology checks, explanations,
+shared entity integration and Phase 1–2 maintained analyses alongside release
+build baselines.
+[Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization
 
-Run those workloads under sustained reads and writes. Compare search results
-with the best matches the reader is allowed to see. Exercise a memory
-application from the first accepted claim through correction and withdrawal,
-checking citations through the command line and language clients.
-[Wave E workloads and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
+Qualify the integrated engine under sustained reads and writes across ten
+workstreams (`E1` through `E10`). Replace JSON planner statistics with a
+versioned memory-mapped binary format, run the core benchmark cells and verify
+authorized hybrid search against the best matches the caller may see. Deliver
+the agent memory reference workflow (Demo 2.1), resource catalog licence gates,
+merge requests and gate suites, asynchronous graph, branch and inferred views,
+maintained SHACL rules, default-route classification confirmations and the
+derived materialization layer with canonical `owl:sameAs` representatives.
+[Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
 
-Verify the packages people actually install. Run the same workflows across
-supported clients, then restore several datasets with branches, paused jobs
-and changed permissions. Measure how long it takes to resume correct reads
-and writes.
-[Wave F release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)
+Verify the packages and server images that deployments install across nine
+workstreams (`F1` through `F9`). Close language-binding and MCP parity,
+Graphalytics, SERVICE, Fuseki, history and mapping gaps, streaming Git sync,
+Ontology and Thesaurus Workbench workflows, web UI views, jobs and gates,
+container memory headroom and v1 API compatibility checks. Publish candidate
+packages and images, restore multiple datasets with branches, pinned evidence,
+paused jobs, search indexes and changed permissions alongside Demos 2.1 and 2.4
+and embedded startup checks, then finalize the release documentation.
+[Wave F workstreams and release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
-Use the workloads above to decide where a distributed deployment, additional
-graph models or stronger ontology checks would solve a demonstrated problem.
-[Wave G decisions](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
+Defer high-effort breadth, multi-quarter engine rewrites and long-tail
+optimizations until v1 workloads demonstrate demand. Wave G retains deferred
+work across replication and two-way Git remotes, virtual graphs, factorized
+join estimation and tiered storage layouts, commit-time views, full native
+OWL 2 DL tableau search and outlier tuning, desktop and heavy UI expansion,
+multimodal and local model runtimes, additional query languages, extra
+comparators and demos, and post-merge optimization backlogs, alongside the
+deferred tail phases of narrowed v1 umbrellas.
+[Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
 ## Engineering reference
 

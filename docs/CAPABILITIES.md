@@ -165,6 +165,13 @@ store, dump RDF with that build and load a fresh store.
 These guides describe the limits that affect adoption. The [engine comparison](COMPARISON.md)
 covers migration. The [benchmark summary](BENCHMARKS.md#known-tradeoffs)
 covers measured costs, including [reader latency during group commit](benchmarks/writes/RESULTS.md#reader-tail-of-group-commit).
+The [roadmap scope decisions](ROADMAP-DETAILS.md#scope-decisions-for-partially-complete-capabilities)
+and [Wave G post-release scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
+record which capabilities remain intentionally bounded for the initial release,
+including bounded OWL 2 DL classification with strict refusal, asynchronous
+incremental views without commit-time triggers, full-recompute maintained
+analyses and deferred replication, virtual graphs and additional query
+languages.
 
 | Decision | What to check |
 |---|---|

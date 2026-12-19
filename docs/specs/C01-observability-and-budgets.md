@@ -1137,8 +1137,8 @@ in each log. With four datasets the median fell from 0.430 s to 0.163 s over 30 
 each, because the datasets open in parallel. The process used more CPU time, 0.52 s
 against 0.40 s. With one dataset the median rose from 0.134 s to 0.142 s over 60 starts
 each, and the fastest start from 0.114 s to 0.123 s. That is about 8 ms, or 6%, which
-the loaded host cannot separate from noise. Item 402 repeats the one-dataset
-measurement on a quiet Intel host and removes the cost if it holds.
+the loaded host cannot separate from noise. The optional noise recheck was closed
+without further action.
 
 ### Roadmap follow-ups (2026-10-12)
 
@@ -1159,7 +1159,6 @@ measurement on a quiet Intel host and removes the cost if it holds.
   concurrency limit stays with the rate limiter's per-class caps, as written above.
 * Item 64 delivered bind-before-open with opening, open and failed dataset
   states. Item 402 added degraded derived-index state and WAL replay progress.
-  The quiet-host startup timing check remains open.
   The [Outcome](#outcome) records startup behavior and item 342 metrics parity.
 
 ### Metrics parity
