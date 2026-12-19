@@ -36,6 +36,7 @@ REPLY = {
 BODY = json.dumps(REPLY).encode()
 HAIKU_COST = 10 * 100 + 2 * 500
 EPHEMERAL = {"type": "ephemeral"}
+NO_WRITE = {"google": {"cache_control": {"mode": "off"}}}
 
 
 def request(model=HAIKU, text="q", **extra):
@@ -1037,6 +1038,7 @@ class Requests(Base):
             raw(messages=[{"role": "user", "content": "q", "cache_control": {}}]),
             raw(service_tier="priority"),
             raw(prompt_cache_key="sparkles-ask-test"),
+            raw(extra_body=NO_WRITE),
             raw(messages=[{"role": "user", "content": [{"type": "image"}]}]),
             raw(system=[{"type": "text", "text": "s", "citations": []}]),
             raw(system=[{"type": "text", "text": "s", "cache_control": {"type": "x"}}]),
@@ -1289,6 +1291,9 @@ class OpenAI(Base):
             chat(prompt_cache_key=123),
             chat(prompt_cache_key=""),
             chat(prompt_cache_key="a" * 65),
+            chat(prompt_cache_key="café"),
+            chat(prompt_cache_key="\ud800"),
+            chat(extra_body=NO_WRITE),
             chat(messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
             chat(messages=[{"role": "tool", "content": "x"}]),
             chat(response_format={"type": "text"}),
@@ -1422,10 +1427,35 @@ class Gemini(Base):
         upstream = Upstream()
         proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
         proxy.server_port = 5
-        self.assertNotIn("headers", proxy.config()["models"]["providers"]["evaluation"])
+        provider = proxy.config()["models"]["providers"]["evaluation"]
+        self.assertEqual(provider["headers"], {"X-Sparkles-Upstream": px.GEMINI.host})
         body = chat(model=px.GEMINI_MODELS[0], prompt_cache_key="sparkles-ask-test")
         self.assertEqual(proxy.handle(body)[0], 400)
         self.assertEqual(upstream.calls, [])
+
+    def test_only_the_exact_google_cache_write_opt_out_is_forwarded(self):
+        model = px.GEMINI_MODELS[2]
+        reply = dict(CHAT_REPLY, model=model, usage={
+            "prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140,
+        })
+        upstream = Upstream((200, [], json.dumps(reply).encode()))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        for extra in [
+            None, [], {}, "off", {"cache_control": {"mode": "off"}},
+            {"google": {}},
+            {"google": {"cache_control": {"mode": "on"}}},
+            {"google": {"cache_control": {"mode": "off", "ttl": "1h"}}},
+            {"google": {"cache_control": {"mode": "off"}, "tools": []}},
+            dict(NO_WRITE, other={}),
+        ]:
+            with self.subTest(extra=extra):
+                self.assertEqual(proxy.handle(chat(model=model, extra_body=extra))[0], 400)
+        self.assertEqual(proxy.handle(chat(model=model, cache_control={"mode": "off"}))[0], 400)
+        self.assertEqual(upstream.calls, [])
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(proxy.handle(chat(model=model, extra_body=NO_WRITE))[0], 200)
+        self.assertEqual(upstream.calls[0][1]["extra_body"], NO_WRITE)
+        self.assertEqual(px.GEMINI.preflight_request(model, proxy)["extra_body"], NO_WRITE)
 
     def test_cost_uses_cached_input_and_all_output_including_thinking(self):
         usage = {
@@ -1461,6 +1491,7 @@ class Gemini(Base):
         self.assertEqual(path, "/v1beta/openai/chat/completions")
         self.assertEqual(proxy.api.child_path, "/v1/chat/completions")
         self.assertEqual(body["max_tokens"], 1024)
+        self.assertNotIn("extra_body", body)
         self.assertEqual(body["reasoning_effort"], "medium")
         self.assertFalse(body["stream"])
         self.assertNotIn("max_completion_tokens", body)
