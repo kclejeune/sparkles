@@ -1169,7 +1169,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-LUNA, TERRA, SOL = px.OPENAI_MODELS
+LUNA, TERRA, SOL, SOL_62 = px.OPENAI_MODELS
 CHAT_REPLY = {
     "id": "chatcmpl-x",
     "object": "chat.completion",
@@ -1217,7 +1217,7 @@ class OpenAI(Base):
     def test_the_rate_table_is_pinned(self):
         # OpenAI's pricing page of 2026-11-01, standard tier, in nanodollars per token:
         # input, 30 minute write, 12 hour write, cache read, output, up to 272K and above.
-        self.assertEqual(px.OPENAI_MODELS, ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol"))
+        self.assertEqual(px.OPENAI_MODELS, ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol"))
         self.assertEqual(px.OPENAI_LONG_CONTEXT, 272000)
         self.assertEqual(
             px.OPENAI_RATES,
@@ -1225,6 +1225,7 @@ class OpenAI(Base):
                 LUNA: ((100, 125, 250, 10, 500), (200, 250, 500, 20, 750)),
                 TERRA: ((1000, 1250, 2500, 50, 5000), (2000, 2500, 5000, 100, 7500)),
                 SOL: ((2000, 2500, 5000, 100, 10000), (4000, 5000, 10000, 200, 15000)),
+                SOL_62: ((2000, 2500, 5000, 100, 10000), (4000, 5000, 10000, 200, 15000)),
             },
         )
         self.assertEqual(

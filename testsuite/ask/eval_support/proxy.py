@@ -75,7 +75,7 @@ ALLOWED_FIELDS = {
 }
 REPLY_HEADERS = ("content-type", "retry-after", "request-id", "x-request-id")
 
-OPENAI_MODELS = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol")
+OPENAI_MODELS = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6.2-sol")
 # Integer USD nanodollars per token as input, 30 minute cache write, 12 hour cache
 # write, cache read and output. A second row applies above 272000 prompt tokens.
 # Source: OpenAI's API pricing page, https://developers.openai.com/api/docs/pricing,
@@ -83,13 +83,15 @@ OPENAI_MODELS = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol")
 # https://developers.openai.com/api/docs/guides/prompt-caching, read the same day.
 # GPT-6 Luna is $0.10 input, $0.01 cached input and $0.50 output per million up to
 # 272K input tokens, and $0.20, $0.02 and $0.75 above. GPT-6.1 Terra is $1, $0.05 and
-# $5, and $2, $0.10 and $7.50 above. GPT-6.1 Sol is $2, $0.10 and $10, and $4, $0.20
-# and $15 above. A 30 minute cache write is 1.25 times input and a 12 hour one 2.5
-# times. Reasoning tokens are billed as output. A test pins this table.
+# $5, and $2, $0.10 and $7.50 above. GPT-6.1 Sol and GPT-6.2 Sol are $2, $0.10 and
+# $10, and $4, $0.20 and $15 above. A 30 minute cache write is 1.25 times input and
+# a 12 hour one 2.5 times. Reasoning tokens are billed as output. A test pins this
+# table.
 OPENAI_RATES = {
     OPENAI_MODELS[0]: ((100, 125, 250, 10, 500), (200, 250, 500, 20, 750)),
     OPENAI_MODELS[1]: ((1000, 1250, 2500, 50, 5000), (2000, 2500, 5000, 100, 7500)),
     OPENAI_MODELS[2]: ((2000, 2500, 5000, 100, 10000), (4000, 5000, 10000, 200, 15000)),
+    OPENAI_MODELS[3]: ((2000, 2500, 5000, 100, 10000), (4000, 5000, 10000, 200, 15000)),
 }
 OPENAI_LONG_CONTEXT = 272000
 OPENAI_FIELDS = {
