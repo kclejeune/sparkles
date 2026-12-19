@@ -91,7 +91,9 @@ pub struct BuildOptions {
     /// the codec of the generation it replaces for a compaction or a bulk commit.
     pub vocab_codec: Option<VocabCodec>,
     /// Distinct node signatures the node-set pass counts exactly at most
-    /// ([`correlations::MAX_NODE_SETS_SEEN`] by default). With more in the data it keeps
+    /// ([`correlations::MAX_NODE_SETS_SEEN`] by default). If the subject
+    /// candidates fill their allowance, the node pass caps candidates at
+    /// [`correlations::MAX_NODE_SETS`]. Beyond its cap it keeps
     /// the ones with the most nodes by a sketch, so the statistics stay the same at every
     /// thread count.
     pub node_sets_seen: usize,
@@ -1067,13 +1069,19 @@ impl Builder {
         };
         // statistics in Perm::ALL order: POS adds to the predicates PSO found
         built.sort_by_key(|(p, _, _)| p.index());
+        let mut node_sets_seen = self.opts.node_sets_seen;
+        let subject_items = built
+            .iter()
+            .find_map(|(_, col, _)| col.as_ref()?.subject_item_bound())
+            .expect("POS statistics");
         let mut stats = Stats::default();
         let mut rows = 0;
         let mut patterns = None;
         let mut stats_credit = Vec::new();
         for (perm, col, n) in built {
             if let Some(col) = col {
-                let (scratch, retained) = col.finalization_bytes();
+                node_sets_seen = col.node_set_limit(node_sets_seen);
+                let (scratch, retained) = col.finalization_bytes(subject_items);
                 let _scratch = self
                     .collector_pool
                     .reserve(scratch)
@@ -1125,7 +1133,7 @@ impl Builder {
                 &self.dir,
                 rdf_type,
                 self.opts.threads,
-                self.opts.node_sets_seen,
+                node_sets_seen,
                 available,
                 &|| self.interrupted(),
             )?;
@@ -1473,6 +1481,7 @@ impl Builder {
                                 .reserve(0)
                                 .expect("zero-byte reservation"),
                         );
+                        c.limit_charsets(self.memory);
                         if perm == Perm::Spo && self.opts.patterns {
                             c.patterns = Some(crate::patterns::PatternCollector::new(
                                 self.tmp.path(),

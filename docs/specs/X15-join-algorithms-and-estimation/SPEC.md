@@ -113,11 +113,15 @@ phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-
   count, so a load of data without blank nodes writes the same `stats.json` at any
   thread count. A load numbers blank nodes in the order its parser threads meet them, so
   their identifiers in the statistics can differ between loads, as they did before.
-  When the data has at most 2^20 distinct node signatures, the node pass counts
-  them all exactly. Otherwise its first pass also fills a count-min sketch of the nodes
-  per signature, and a second pass counts exactly the 2^20 signatures with the most nodes
-  by the sketch, with ties broken by a stable hash of the signature. None of the
-  benchmark stores has that many signatures, so none pays for the second pass.
+  The subject pass admits up to 2^20 distinct signatures in SPO order. The builder
+  budgets three quarters of the collector pool for these candidates, including table
+  growth and ranking. Once either limit is reached, new signatures go to the remainder.
+  The node pass normally counts up to 2^20 distinct signatures exactly. When the
+  subject pass has sent new signatures directly to the remainder, the node pass
+  limits candidates to 32,768 because they also include incoming predicates.
+  Above its candidate limit, the node pass uses a count-min sketch from the first
+  pass to choose the most frequent signatures, with ties broken by a stable hash.
+  A second pass counts the chosen signatures and the remainder exactly.
 * **Several keys.** A join on several keys divides by the key tuples of the larger side,
   from its distinct counts with exponents 1, 1/2, 1/4 and 1/8, at most its rows when each
   side has one input binding every key.
