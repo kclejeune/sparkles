@@ -572,3 +572,37 @@ fn renamed_blank_nodes_cannot_meet_query_variables() {
     let without = run(None).map_err(|e| e.to_string());
     assert_eq!(run(schema(sub_class)).map_err(|e| e.to_string()), without);
 }
+
+#[test]
+fn initial_bindings_only_substitute_original_variables_under_rdfs() {
+    let s = store();
+    update(
+        &s,
+        "INSERT DATA { <urn:head> <urn:tag> 9 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let q = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        SELECT ?x WHERE {
+            ?s <urn:p> ?v .
+            _:args rdf:first ?s ; rdf:rest rdf:nil ; <urn:tag> ?tag ; <urn:callback> ?x .
+            FILTER EXISTS { ?s <urn:p> ?nested }
+        }";
+    let o = QueryOptions {
+        extensions: Some(registry_of(CALLBACK, ArgumentShape::List(1..=4), &opens)),
+        initial_bindings: vec![
+            (
+                "?__rdfs-b_args".into(),
+                NamedNode::new("urn:absent").unwrap().into(),
+            ),
+            ("$nested".into(), oxrdf::Literal::from(2).into()),
+        ],
+        ..options(&opens, true)
+    };
+    let expected = vec![vec![Some(Term::NamedNode(
+        NamedNode::new("urn:s:2").unwrap(),
+    ))]];
+    assert_eq!(eager(&s, q, &o).unwrap(), expected);
+    assert_eq!(streamed(&s, q, &o).unwrap(), expected);
+}

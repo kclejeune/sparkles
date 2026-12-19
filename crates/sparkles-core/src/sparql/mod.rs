@@ -2466,9 +2466,7 @@ fn prepare_query_input_policy(
     }
     let mut planner = Planner::new(&ctx);
     planner.source = Some(parsed);
-    let bound: Vec<_> = opts
-        .initial_bindings
-        .iter()
+    let bound: Vec<_> = rdfs::initial_bindings(&ctx, pattern, &opts.initial_bindings)
         .map(|(name, term)| planner.bind_initial(name, term))
         .collect();
     let saved_pattern = pattern;
@@ -2813,7 +2811,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         crate::geo::validate_query(pattern, &mut |w| ctx.warn(w))?;
         let mut planner = Planner::new(&ctx);
         planner.source = Some(parsed);
-        for (name, term) in &opts.initial_bindings {
+        for (name, term) in rdfs::initial_bindings(&ctx, pattern, &opts.initial_bindings) {
             planner.bind_initial(name, term);
         }
         refuse_list_bindings(opts)?;
