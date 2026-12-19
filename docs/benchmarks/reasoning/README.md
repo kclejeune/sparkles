@@ -50,7 +50,9 @@ See [results](RESULTS.md#derived-table-cache-calibration).
 
 Nemo 0.10.1 (Apache-2.0/MIT, pinned as `.#nemo`) serves as the correctness and speed
 reference for `owl-rl` and `rdfs` materialization. RDFox is excluded because its evaluation
-license restricts publishing named results, and VLog lacks pinned release binaries.
+license restricts publishing named results without written approval, and VLog lacks pinned
+release binaries. RDFox would be reconsidered only if Nemo proved inadequate and written
+permission to publish named results were obtained.
 
 `scripts/rl-reference/owl2rl.rls` and `rdfs.rls` transcribe the W3C OWL 2 RL/RDF and RDFS
 rules into Nemo. `scripts/rl-reference/rl_terms.py` encodes literals and blank nodes as
