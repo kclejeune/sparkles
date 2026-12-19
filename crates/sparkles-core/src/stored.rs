@@ -836,6 +836,68 @@ fn text_of(v: &Value) -> std::result::Result<String, String> {
     }
 }
 
+/// Fast lexical shape check before `SparqlParser` so a malformed multi-term `VALUES`
+/// payload (such as `p:a p:b ...` or `p:a<urn:b>p:c`) cannot expand unbounded prefixed
+/// names before `bindings.len() != 1` rejects it.
+fn single_sparql_term_shape(t: &str) -> bool {
+    let is_delim = |c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';' | '#')
+    };
+    if let Some(rest) = t.strip_prefix('<') {
+        return rest.ends_with('>') && !rest[..rest.len() - 1].contains(['<', '>']);
+    }
+    if t.starts_with('"') || t.starts_with('\'') {
+        let bytes = t.as_bytes();
+        let quote = bytes[0];
+        let triple = bytes.len() >= 3 && bytes[1] == quote && bytes[2] == quote;
+        let mut i = if triple { 3 } else { 1 };
+        let mut closed = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if triple {
+                if i + 2 < bytes.len()
+                    && bytes[i] == quote
+                    && bytes[i + 1] == quote
+                    && bytes[i + 2] == quote
+                {
+                    let mut end = i + 3;
+                    while end < bytes.len() && bytes[end] == quote && end - i < 5 {
+                        end += 1;
+                    }
+                    closed = Some(end);
+                    break;
+                }
+            } else if bytes[i] == quote {
+                closed = Some(i + 1);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = closed else {
+            return false;
+        };
+        let suffix = t[end..].trim_start();
+        if suffix.is_empty() {
+            return true;
+        }
+        if let Some(lang) = suffix.strip_prefix('@') {
+            return !lang.is_empty() && !lang.contains(is_delim) && !lang.contains(':');
+        }
+        if let Some(dt) = suffix.strip_prefix("^^") {
+            let dt = dt.trim_start();
+            if let Some(iri) = dt.strip_prefix('<') {
+                return iri.ends_with('>') && !iri[..iri.len() - 1].contains(['<', '>']);
+            }
+            return !dt.is_empty() && !dt.contains(is_delim);
+        }
+        return false;
+    }
+    !t.is_empty() && !t.contains(is_delim)
+}
+
 /// One term in SPARQL syntax: an IRI, a prefixed name or a literal. It is parsed as the
 /// only value of a `VALUES` block, and anything but exactly one term is refused.
 fn sparql_term(
@@ -843,8 +905,11 @@ fn sparql_term(
     prefixes: &BTreeMap<String, String>,
 ) -> std::result::Result<Term, String> {
     let t = text.trim();
-    if t.is_empty() || t.contains(['{', '}', '\n', '\r']) && !t.starts_with('"') {
-        return Err(format!("'{text}' is not a term"));
+    if t.is_empty()
+        || (t.contains(['{', '}', '\n', '\r']) && !t.starts_with('"') && !t.starts_with('\''))
+        || !single_sparql_term_shape(t)
+    {
+        return Err(format!("'{text}' is not a single IRI or literal"));
     }
     let mut parser = SparqlParser::new();
     for (p, ns) in prefixes {

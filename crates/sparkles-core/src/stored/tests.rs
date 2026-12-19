@@ -1298,3 +1298,37 @@ fn prepared_bindings_charge_expanded_values_and_poll_mid_list() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
+    use crate::access::Preparation;
+    use crate::task::Control;
+
+    let definition = def(
+        "SELECT ?claim WHERE { ?claim <http://ex.org/p> ?v }",
+        json!({"v":{"type":"term"}}),
+    );
+    let store = store();
+    store
+        .set_prefix("ex", &format!("urn:{}:", "x".repeat(4000)))
+        .unwrap();
+
+    // A malformed multi-term VALUES payload with repeated prefixed names (both
+    // whitespace- and delimiter-separated) must be rejected without expanding each
+    // prefix inside SparqlParser, staying strictly within a tight memory grant.
+    let spaced = vec!["ex:a"; 256].join(" ");
+    let tight_delims = vec!["ex:a<urn:b>"; 128].join("");
+    let trailing_literal = format!("\"ok\"^^ex:a {}", vec!["ex:b"; 128].join(" "));
+    for payload in [spaced, tight_delims, trailing_literal] {
+        let params = given(json!({ "v": payload }));
+        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let err = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_) | Error::BudgetExceeded(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+}
