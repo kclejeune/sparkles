@@ -53,7 +53,7 @@ def iri(value):
 
 class Prefixes(unittest.TestCase):
     def test_the_well_known_prefixes_match_the_engine(self):
-        src = (HERE.parents[1] / "crates/sparkles-core/src/io.rs").read_text()
+        src = (HERE.parents[1] / "crates/sparkles-io/src/io.rs").read_text()
         body = src[src.index("pub fn standard_prefixes") : src.index("pub fn well_known_prefixes")]
         import re
 
@@ -402,6 +402,34 @@ class Processes(unittest.TestCase):
                 str(self.root / "report"),
             ]
         )
+
+    def test_data_files_in_load_order(self):
+        args = self.fixture()
+        path = pathlib.Path(args.set)
+        qset = json.loads(path.read_text())
+        other = self.root / "other.trig"
+        other.write_text("GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> }")
+        qset["data"] = ["other.trig", "data.ttl"]
+        path.write_text(json.dumps(qset))
+        loaded, out = eval_ask.validate_args(args)
+        runner = eval_ask.Runner(args, loaded, out)
+        expected = ["--data", str(other), "--data", str(self.root / "data.ttl")]
+        self.assertEqual(runner.source_args(), expected)
+        self.assertEqual(runner.source_args(ask=True), expected + ["--text"])
+        self.assertEqual(eval_ask.data_digest([other]), digest(other))
+        self.assertNotEqual(
+            eval_ask.data_digest(runner.data), eval_ask.data_digest(runner.data[::-1])
+        )
+
+    def test_invalid_data_lists_fail_preflight(self):
+        args = self.fixture()
+        path = pathlib.Path(args.set)
+        qset = json.loads(path.read_text())
+        for data in ([], ["data.ttl", 1], ["data.ttl", "missing.ttl"], [str(path)]):
+            with self.subTest(data=data), self.assertRaises(Invalid):
+                path.write_text(json.dumps(dict(qset, data=data)))
+                eval_ask.validate_args(args)
+        self.assertFalse(pathlib.Path(args.out).exists())
 
     def test_setup_refusals_no_invocations(self):
         for field, value in [

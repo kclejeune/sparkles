@@ -166,6 +166,27 @@ class Rescore(unittest.TestCase):
         with self.assertRaises(Invalid):
             rescore.rescore(self.report, self.binary, self.root / "c")
 
+    def test_rescore_checks_every_data_file(self):
+        second = self.root / "extra.trig"
+        second.write_text("GRAPH <urn:g> { <urn:a> <urn:b> <urn:c> }")
+        files = [self.root / "d.ttl", second]
+        qset = json.loads(self.set.read_text())
+        qset["data"] = [path.name for path in files]
+        self.set.write_text(json.dumps(qset))
+        source = json.loads(self.report.read_text())
+        source.update(
+            setSha256=sha(self.set), dataSha256=rescore.eval_ask.data_digest(files)
+        )
+        self.report.write_text(json.dumps(source))
+
+        report = rescore.rescore(self.report, self.binary, self.root / "matching")
+        self.assertTrue(report["cases"][0]["correct"])
+        second.write_text("GRAPH <urn:g> { <urn:a> <urn:b> <urn:d> }")
+        out = self.root / "mismatch"
+        with self.assertRaisesRegex(Invalid, "data.*differ"):
+            rescore.rescore(self.report, self.binary, out)
+        self.assertFalse(out.exists())
+
     def test_a_run_on_a_database_directory_needs_that_directory(self):
         db = self.root / "db"
         db.mkdir()
