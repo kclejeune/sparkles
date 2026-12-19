@@ -97,6 +97,7 @@ OPENAI_LONG_CONTEXT = 272000
 OPENAI_FIELDS = {
     "model",
     "messages",
+    "prompt_cache_key",
     "max_completion_tokens",
     "reasoning_effort",
     "response_format",
@@ -991,9 +992,8 @@ class AnthropicAPI:
 class OpenAIAPI:
     """The Chat Completions API: its route, headers, request checks, bound and cost.
 
-    Requests carry text messages and a structured-output format, never tools or
-    explicit cache options, so OpenAI's default prompt caching with its 30 minute TTL
-    applies. Every request asks for the default service tier.
+    Requests may route a shared prefix with a prompt cache key. They keep the
+    default cache lifetime and service tier and never carry tools.
     """
 
     name = "openai"
@@ -1002,6 +1002,7 @@ class OpenAIAPI:
     key_env = "OPENAI_API_KEY"
     models = OPENAI_MODELS
     rates = OPENAI_RATES
+    fields = OPENAI_FIELDS
     dropped_headers = (
         "openai-organization",
         "openai-project",
@@ -1023,8 +1024,12 @@ class OpenAIAPI:
         return value[len("Bearer ") :] if value.startswith("Bearer ") else ""
 
     def prepare(self, body, proxy):
-        if body.keys() - OPENAI_FIELDS:
+        if body.keys() - self.fields:
             raise Refused("unsupported request field, tools are not allowed")
+        if "prompt_cache_key" in body:
+            key = body["prompt_cache_key"]
+            if not isinstance(key, str) or not 1 <= len(key) <= 64:
+                raise Refused("prompt_cache_key must be a string of 1 to 64 characters")
         if body.get("model") not in proxy.models:
             raise Refused("model not allowed")
         max_tokens = body.get("max_completion_tokens")
@@ -1093,6 +1098,10 @@ class OpenAIAPI:
             "endpoint": f"http://127.0.0.1:{port}/v1",
             "promptCaching": {"enabled": True},
         }
+        # Both chat providers use the same loopback URL. Only OpenAI accepts
+        # Ask's routing key. The proxy builds its own headers for the upstream.
+        if self.name == "openai":
+            out["headers"] = {"X-Sparkles-Upstream": self.host}
         if proxy.effort:
             out["reasoningEffort"] = proxy.effort
         return out
@@ -1121,6 +1130,7 @@ class GeminiAPI(OpenAIAPI):
     key_env = "GEMINI_API_KEY"
     models = GEMINI_MODELS
     rates = GEMINI_RATES
+    fields = OPENAI_FIELDS - {"prompt_cache_key"}
     dropped_headers = OpenAIAPI.dropped_headers + ("x-goog", "x-cloud", "x-guploader")
 
     def prepare(self, body, proxy):
