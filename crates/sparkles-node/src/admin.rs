@@ -484,7 +484,7 @@ impl NativeDataset {
             opts.initial_bindings.extend(bindings.initial);
             opts.list_bindings.extend(bindings.lists);
             match open_cursor_with(&shared.ds, &stored.definition.query, &v, opts, mode)? {
-                (sparkles::sparql::QueryExecution::Eager(result), _) => {
+                sparkles::sparql::QueryExecution::Eager(result) => {
                     NativeResult::query(result.into_result()).with_first(first)
                 }
                 cursor => NativeResult::streaming(cursor, flag),

@@ -19,21 +19,21 @@ impl StreamResult {
     fn kind(&self) -> QueryKind {
         match self {
             Self::Eager(result) => result.kind,
-            Self::Streaming((execution, _)) => execution.kind(),
+            Self::Streaming(execution) => execution.kind(),
         }
     }
 
     fn budget(&self) -> Budget {
         match self {
             Self::Eager(result) => Budget::Query(result.output_budget()),
-            Self::Streaming((execution, graph)) => Budget::for_execution(execution, graph.clone()),
+            Self::Streaming(execution) => Budget::for_execution(execution),
         }
     }
 
     fn source(&mut self) -> results::Source<'_> {
         match self {
             Self::Eager(result) => results::Source::Result(result),
-            Self::Streaming((execution, _)) => match execution {
+            Self::Streaming(execution) => match execution {
                 QueryExecution::Eager(r) => results::Source::Result(r.result()),
                 QueryExecution::Ask(r) => results::Source::Result(r.result()),
                 QueryExecution::Select(c) => results::Source::Select(c),
@@ -972,7 +972,7 @@ impl NativeDataset {
         let workerflag = flag.clone();
         let opened = Instant::now();
         let (deadline, pause) = match &result {
-            StreamResult::Streaming((execution, _)) => {
+            StreamResult::Streaming(execution) => {
                 (execution.deadline(), execution.deadline_pause())
             }
             StreamResult::Eager(_) => (deadline, Default::default()),
@@ -986,7 +986,7 @@ impl NativeDataset {
             let completion = sender.clone();
             let result = (|| {
                 let mut sink = Sink::new(sender, Some(slot), result.budget());
-                if let StreamResult::Streaming((execution, _)) = &result {
+                if let StreamResult::Streaming(execution) = &result {
                     sink.pause = Some(execution.deadline_pause());
                 }
                 let prefixes = if matches!(fmt, results::Format::Rdf(_)) {

@@ -21,7 +21,7 @@ mod utilities;
 mod wire;
 pub use utilities::utility;
 
-use credit::{Budget, GraphGrant};
+use credit::Budget;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use parking_lot::Mutex;
@@ -482,7 +482,7 @@ fn execution(v: &Value, in_transaction: bool) -> napi::Result<sparkles::sparql::
     })
     .map_err(|e| invalid(e.message()))
 }
-type OpenCursor = (sparkles::sparql::QueryExecution, GraphGrant);
+type OpenCursor = sparkles::sparql::QueryExecution;
 
 /// Open a query that the policy runs as a cursor or automatically (`mode`).
 fn open_query_cursor(
@@ -501,7 +501,7 @@ fn open_cursor_with(
     ds: &Dataset,
     text: &str,
     v: &Value,
-    mut opts: QueryOptions,
+    opts: QueryOptions,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<OpenCursor> {
     let cursor_opts = sparkles::sparql::CursorOptions {
@@ -521,16 +521,13 @@ fn open_cursor_with(
             sparkles::sparql::FallbackPolicy::AllowMaterialization
         },
     };
-    let graph = GraphGrant::attach(&mut opts);
-    let execution = sparkles::sparql::query_execution(
+    sparkles::sparql::query_execution(
         query_snapshot(ds, v, &opts)?,
         text,
         &opts,
         &cursor_opts,
         mode,
     )
-    .map_err(|e| graph.error(e))?;
-    Ok((execution, graph))
 }
 fn normalize_store_options(mut v: Value) -> Value {
     let defaults = sparkles::store::StoreOptions::default();
@@ -796,7 +793,7 @@ impl NativeDataset {
                 let cancellation = flag.clone();
                 let result = blocking(move || {
                     match open_query_cursor(deadline, &shared.ds, &text, &v, flag, mode)? {
-                        (sparkles::sparql::QueryExecution::Eager(result), _) => {
+                        sparkles::sparql::QueryExecution::Eager(result) => {
                             NativeResult::query(result.into_result()).with_first(first)
                         }
                         cursor => NativeResult::streaming(cursor, cancellation),
@@ -1530,7 +1527,7 @@ fn encode_batch(
                     state.batch = None;
                     state.row = 0;
                     state.batch = cursor_batch(
-                        state.cursor.next_batch().map_err(|e| state.grant.error(e)),
+                        state.cursor.next_batch(),
                         &mut state.closed_by_cancel,
                         close_requested,
                         cancel,
@@ -1649,7 +1646,6 @@ impl SelectCursor {
     }
 }
 struct GraphStream {
-    grant: GraphGrant,
     cursor: sparkles::sparql::GraphCursor,
     batch: Option<sparkles::sparql::GraphBatch>,
     row: usize,
@@ -1687,7 +1683,7 @@ impl Rows {
     fn budget(&self) -> Budget {
         match self {
             Self::Streaming(state) => Budget::Query(state.cursor.output_budget()),
-            Self::Graph(state) => Budget::Graph(state.grant.clone()),
+            Self::Graph(state) => Budget::Query(state.cursor.output_budget()),
             Self::Query(result) => Budget::Query(result.output_budget()),
             Self::Collected(result) | Self::Ask(result) => {
                 Budget::Query(result.result().output_budget())
@@ -1776,10 +1772,7 @@ impl NativeResult {
             first: Mutex::new(None),
         }
     }
-    fn streaming(
-        (execution, graph): OpenCursor,
-        cancel: Arc<AtomicBool>,
-    ) -> sparkles::Result<Self> {
+    fn streaming(execution: OpenCursor, cancel: Arc<AtomicBool>) -> sparkles::Result<Self> {
         use sparkles::sparql::QueryExecution;
         let (kind, variables, value) = match &execution {
             QueryExecution::Eager(r) => {
@@ -1825,7 +1818,6 @@ impl NativeResult {
                 closed_by_cancel: false,
             })),
             QueryExecution::Graph(cursor) => Rows::Graph(Box::new(GraphStream {
-                grant: graph,
                 cursor: *cursor,
                 batch: None,
                 row: 0,
@@ -2434,7 +2426,7 @@ mod history_error_tests {
         )
         .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (exec, _) = open_query_cursor(
+        let exec = open_query_cursor(
             None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",
@@ -2499,7 +2491,7 @@ mod history_error_tests {
         // and the receiving cursor. The wire header and unbound row must
         // still be admitted so that cancellation occurs inside batch.term().
         let stream = |flag| {
-            let (exec, _) = open_query_cursor(
+            let exec = open_query_cursor(
                 None,
                 &ds3,
                 "SELECT ?b WHERE { ?s <http://e/a> ?v OPTIONAL { ?s <http://e/b> ?b } } ORDER BY ?v",
@@ -2569,7 +2561,7 @@ mod history_error_tests {
             sparkles::io::RdfFormat::NTriples,
         )
         .unwrap();
-        let (exec, _) = open_query_cursor(
+        let exec = open_query_cursor(
             None,
             &ds,
             "SELECT ?o WHERE { <http://e/s> <http://e/p> ?o }",

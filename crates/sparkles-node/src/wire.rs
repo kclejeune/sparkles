@@ -718,14 +718,14 @@ mod tests {
                 ExecutionMode::Streaming,
             )
             .unwrap();
-            let live: Box<dyn Fn() -> u64> = match &opened.0 {
+            let live: Box<dyn Fn() -> u64> = match &opened {
                 QueryExecution::Select(c) => {
                     let meter = c.memory_meter();
                     Box::new(move || meter.live_bytes())
                 }
-                QueryExecution::Graph(_) => {
-                    let graph = opened.1.clone();
-                    Box::new(move || graph.used())
+                QueryExecution::Graph(c) => {
+                    let meter = c.memory_meter();
+                    Box::new(move || meter.live_bytes())
                 }
                 _ => panic!("expected a streaming query"),
             };

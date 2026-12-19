@@ -154,7 +154,7 @@ impl NativePreparedQuery {
             let cancellation = flag.clone();
             let result = blocking(move || {
                 match open_prepared_cursor(deadline, &shared.ds, &text, kind, &v, flag, mode)? {
-                    (sparkles::sparql::QueryExecution::Eager(result), _) => {
+                    sparkles::sparql::QueryExecution::Eager(result) => {
                         NativeResult::query(result.into_result()).with_first(first)
                     }
                     cursor => NativeResult::streaming(cursor, cancellation),

@@ -363,6 +363,12 @@ impl GraphCursor {
         self.where_cursor.output_budget()
     }
 
+    /// Observe graph batch and binding buffer lifetimes as for a SELECT cursor.
+    #[doc(hidden)]
+    pub fn memory_meter(&self) -> super::MemoryMeter {
+        self.where_cursor.memory_meter()
+    }
+
     pub fn kind(&self) -> QueryKind {
         self.spec.kind()
     }
