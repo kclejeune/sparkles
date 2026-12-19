@@ -154,6 +154,39 @@ fn find<'a>(ev: &'a [(String, Value)], name: &str) -> &'a Value {
     &ev.iter().find(|(n, _)| n == name).unwrap().1
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_only_graph_metadata_excludes_literal_labels_and_comments() {
+    let m = scripted(vec![draft(EASY)]);
+    let (state, app) = app(
+        [&m.url(), &m.url(), &m.url()],
+        json!({ "draft": [pair("cheap")], "summarize": [pair("cheap")] }),
+    );
+    let data = br#"PREFIX g: <https://graphs.example/>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+        g:main rdfs:label "private graph label" ; rdfs:comment "private graph comment" .
+        g:main { g:item a g:Record ; g:property 1 }"#;
+    state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(data.to_vec(), RdfFormat::TriG, None)])
+        .unwrap();
+    let (s, v) = put_settings(&app, json!({ "enabled": true, "send": "schema" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ev = ask_sse(&app, json!({ "question": "Which teams are there?" })).await;
+    assert!(find(&ev, "result")["results"].is_object());
+    let requests = m.requests();
+    let prompt = mock::prompt_of(&requests[0]);
+    assert!(
+        prompt.lines().any(|l| l.starts_with("g:main (2 quads)")
+            && l.contains("g:Record")
+            && l.contains("g:property")),
+        "{prompt}"
+    );
+    for request in requests {
+        let body = request.body.to_string();
+        assert!(!body.contains("private graph label") && !body.contains("private graph comment"));
+    }
+}
+
 /// A12: with `send: "schema"` the stream has no summary, and no request carries rows.
 /// A22 on the server: `run: false` stops after the check.
 #[tokio::test(flavor = "multi_thread")]

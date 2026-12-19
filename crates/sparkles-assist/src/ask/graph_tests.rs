@@ -52,6 +52,7 @@ fn prompt(s: &McpServer, p: &Principal, tokens: u64) -> String {
     let m = models(&mock.url(), json!({"contextTokens":tokens}));
     let o = AskOptions {
         summary: false,
+        report_context: true,
         ..opts("list the objects")
     };
     let out = ask(s, &m, p, &o, &mut |_, _| {});
@@ -328,6 +329,61 @@ fn graph_detection_uses_algebra_including_nested_exists() {
             omitted
         );
     }
+}
+
+#[test]
+fn graph_counts_use_metadata_and_skip_inferred_before_the_inventory_limit() {
+    fn uses_graph_sizes(plan: &sparkles::sparql::PlanInfo) -> bool {
+        plan.operator == "GraphSizesFromMetadata" || plan.children.iter().any(uses_graph_sizes)
+    }
+    let s = server("");
+    let mut data = format!(
+        "PREFIX g: <https://graphs.example/>\n<{}> {{ g:x g:derived 1, 2 }}\n",
+        crate::http::INFERRED_GRAPH
+    );
+    for i in 0..10 {
+        data.push_str(&format!("g:graph{i} {{ g:item g:property {i} }}\n"));
+    }
+    let store = &s.state.datasets()["org"].store;
+    store
+        .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    let (_, plan) = sparkles::sparql::explain(
+        store.snapshot(),
+        &graphs::graph_counts(10),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(uses_graph_sizes(&plan), "{plan:#?}");
+    let text = prompt(&s, &Principal::local(), 4096);
+    let inventory = text.split_once("Named graphs:\n").unwrap().1;
+    assert_eq!(inventory.matches(" quads)").count(), 10, "{inventory}");
+    assert!(!inventory.contains(crate::http::INFERRED_GRAPH));
+    assert!(!inventory.contains("Additional named graphs omitted."));
+}
+
+#[test]
+fn small_graph_cues_survive_a_large_graph_with_over_200_frequent_terms() {
+    let s = server("");
+    let mut data = String::from(
+        "PREFIX g: <https://graphs.example/>\ng:small { g:x a g:Rare ; g:rare 1 }\ng:large {\n",
+    );
+    for i in 0..210 {
+        data.push_str(&format!(
+            "g:a{i} a g:K{i} ; g:p{i} 1 . g:b{i} a g:K{i} ; g:p{i} 2 .\n"
+        ));
+    }
+    data.push('}');
+    s.state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    let text = prompt(&s, &Principal::local(), 200000);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("g:small (2 quads)"))
+        .unwrap();
+    assert!(line.contains("g:Rare") && line.contains("g:rare"), "{line}");
 }
 
 #[test]

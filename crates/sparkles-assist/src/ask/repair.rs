@@ -51,9 +51,13 @@ pub(super) fn usage_line(
     skip: &[&str],
 ) -> Option<String> {
     let result_prefixes = &rows["prefixes"];
-    let graph_column = rows["vars"]
-        .as_array()
-        .and_then(|vars| vars.iter().position(|name| name == "g"));
+    let column = |name: &str| {
+        rows["vars"]
+            .as_array()
+            .and_then(|vars| vars.iter().position(|v| v == name))
+    };
+    let graph_column = column("g");
+    let sample_column = column("x").filter(|_| samples);
     // The tool returns up to 200 groups by frequency. Truncating that order
     // can discard a rare relation even when the question names it exactly.
     // Preserve the tool's order within a score and never rank by sample text.
@@ -83,9 +87,8 @@ pub(super) fn usage_line(
     let items: Vec<String> = ranked
         .into_iter()
         .map(|(_, p, n, row)| {
-            let sample = row
-                .get(2)
-                .filter(|_| samples)
+            let sample = sample_column
+                .and_then(|i| row.get(i))
                 .and_then(Value::as_str)
                 .map(|s| format!(", such as {}", super::prompts::cut(s, 80)))
                 .unwrap_or_default();
@@ -353,6 +356,7 @@ mod tests {
     fn exploration_preserves_rare_question_matches_and_their_own_samples() {
         let rows = json!({
             "prefixes": {"src":"http://example.org/"},
+            "vars": ["p", "n", "x"],
             "rows": [
                 ["src:visited", "900", "launch date"],
                 ["src:address", "500", "other"],
@@ -382,13 +386,20 @@ mod tests {
 
     #[test]
     fn samples_and_rows_only_when_rows_may_leave() {
-        let rows = json!({ "rows": [["<http://ex.org/p>", "3", "Secret value"]], "prefixes": {} });
+        let rows = json!({
+            "vars": ["p", "n", "g", "x"],
+            "rows": [["<http://ex.org/p>", "3", "<urn:graph>", "Secret value"]],
+            "prefixes": {}
+        });
         let p = serde_json::Map::new();
         let with = usage_line("e", &rows, &p, &Default::default(), 5, true, &[]).unwrap();
         let without = usage_line("e", &rows, &p, &Default::default(), 5, false, &[]).unwrap();
-        assert!(with.contains("Secret value"), "{with}");
         assert!(
-            !without.contains("Secret value") && without.contains("(3)"),
+            with.contains("(3 in <urn:graph>, such as Secret value)"),
+            "{with}"
+        );
+        assert!(
+            !without.contains("Secret value") && without.contains("(3 in <urn:graph>)"),
             "{without}"
         );
         assert!(shape_text("SELECT ?x {}", "Hint.", Some("Secret row")).contains("Secret row"));

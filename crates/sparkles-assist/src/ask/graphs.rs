@@ -5,6 +5,16 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// A bare GRAPH pattern lets the planner read graph sizes for the caller's
+/// view. Allow one row for the inferred graph and one to detect overflow.
+pub(super) fn graph_counts(limit: usize) -> String {
+    format!(
+        "SELECT ?g (COUNT(*) AS ?n) WHERE {{ GRAPH ?g {{ ?s ?p ?o }} }}
+         GROUP BY ?g ORDER BY DESC(?n) ?g LIMIT {}",
+        limit + 2
+    )
+}
+
 impl UsageScope {
     pub(super) fn schema_args(&self, limit: usize, question: Option<&str>) -> Value {
         let mut args = json!({"section":"summary","limit":limit});
@@ -83,44 +93,73 @@ impl Asking<'_, '_> {
             }
             None => out.push_str("Default graph: unknown\n"),
         }
-        let counts = self.usage_query(format!(
-            "SELECT ?g (COUNT(*) AS ?n) WHERE {{ GRAPH ?g {{ ?s ?p ?o }}{} }} GROUP BY ?g ORDER BY DESC(?n) ?g LIMIT {}",
-            scope.inferred.replace("{g}", "g"), limit + 1
-        )).unwrap_or_default();
+        let counts = self.usage_query(graph_counts(limit)).unwrap_or_default();
         let mut graphs = vec![];
-        let mut values = String::new();
         let mut omitted = !counts["truncated"].is_null();
         for row in counts["rows"].as_array().into_iter().flatten() {
-            let Some(g) = grounding::result_iri(&row[0], &counts["prefixes"])
-                .filter(|g| grounding::safe_iri(g) && g.len() <= 512 && graphs.len() < limit)
-            else {
+            let Some(g) = grounding::result_iri(&row[0], &counts["prefixes"]) else {
                 omitted = true;
                 continue;
             };
+            if !scope.inferred.is_empty() && g == crate::http::INFERRED_GRAPH {
+                continue;
+            }
+            if !grounding::safe_iri(&g) || g.len() > 512 || graphs.len() >= limit {
+                omitted = true;
+                continue;
+            }
             let Some(n) = grounding::result_count(&row[1]) else {
                 continue;
             };
-            let _ = write!(values, "<{g}> ");
+            if let Some((name, _)) = row[0].as_str().and_then(|s| s.split_once(':'))
+                && let Some(ns) = counts["prefixes"].get(name)
+            {
+                prefixes.insert(name.to_owned(), ns.clone());
+            }
             graphs.push((g, n));
         }
         if graphs.is_empty() {
             out.push_str("Named graphs present, inventory unavailable.\n");
             return out;
         }
-        if let Some(p) = counts["prefixes"].as_object() {
-            prefixes.extend(p.clone());
-        }
-        // Probe the default vocabulary separately so a large default graph
-        // cannot crowd the named graphs out of the bounded results.
-        let mut cues = BTreeMap::new();
-        self.graph_terms(
-            Some(&values),
-            if small { 4 } else { 14 },
-            prefixes,
-            &mut cues,
-        );
         if default != Some(0) {
-            self.graph_terms(None, if small { 4 } else { 24 }, prefixes, &mut cues);
+            self.graph_terms(None, if small { 4 } else { 24 }, prefixes, &mut out);
+        }
+        let metadata = if self.o.report_context {
+            self.graph_metadata(scope, &graphs, small)
+        } else {
+            BTreeMap::new()
+        };
+        out.push_str("Named graphs:\n");
+        for (g, n) in graphs {
+            let mut line = format!("{} ({n} quads)", grounding::compact(&g, prefixes));
+            if let Some(text) = metadata.get(&g) {
+                line.push_str(text);
+            }
+            self.graph_terms(Some(&g), if small { 4 } else { 14 }, prefixes, &mut line);
+            if out.len() + line.len() > bytes {
+                omitted = true;
+                break;
+            }
+            out.push_str(&line);
+        }
+        if omitted {
+            out.push_str("Additional named graphs omitted.\n");
+        }
+        out
+    }
+
+    /// Labels and comments are data. Only probe them when rows may leave.
+    fn graph_metadata(
+        &self,
+        scope: &UsageScope,
+        graphs: &[(String, u64)],
+        small: bool,
+    ) -> BTreeMap<String, String> {
+        let mut labels = BTreeMap::<String, String>::new();
+        let mut values = String::new();
+        for (g, _) in graphs {
+            let _ = write!(values, "<{g}> ");
         }
         let metadata = scope.view("?g ?p ?text", "source");
         let query = format!(
@@ -146,75 +185,37 @@ impl Asking<'_, '_> {
                 };
                 let text = serde_json::from_str::<String>(text).unwrap_or_else(|_| text.to_owned());
                 let literal = Value::from(prompts::cut(&text, if small { 60 } else { 160 }));
-                let _ = write!(cues.entry(g).or_default().metadata, " {kind} {literal}");
+                let _ = write!(labels.entry(g).or_default(), " {kind} {literal}");
             }
         }
-        if let Some(cue) = cues.get("") {
-            cue.write(&mut out);
-        }
-        out.push_str("Named graphs:\n");
-        for (g, n) in graphs {
-            let mut line = format!("{} ({n} quads)", grounding::compact(&g, prefixes));
-            if let Some(cue) = cues.get(&g) {
-                cue.write(&mut line);
-            } else {
-                line.push('\n');
-            }
-            if out.len() + line.len() > bytes {
-                omitted = true;
-                break;
-            }
-            out.push_str(&line);
-        }
-        if omitted {
-            out.push_str("Additional named graphs omitted.\n");
-        }
-        out
+        labels
     }
 
-    /// Frequency-ordered cues per graph. Break ties by term and graph so a
-    /// different question or execution order cannot move the cache boundary.
+    /// Bound the input to each aggregation independently so a large graph
+    /// cannot crowd another graph's vocabulary out of the inventory.
     fn graph_terms(
         &self,
-        graphs: Option<&str>,
+        graph: Option<&str>,
         limit: usize,
         prefixes: &mut Map<String, Value>,
-        cues: &mut BTreeMap<String, Cues>,
+        out: &mut String,
     ) {
-        for (classes, pattern) in [(true, "?s a ?t"), (false, "?s ?t ?o")] {
-            let (col, body, max) = match graphs {
-                Some(values) => (
-                    " ?g",
-                    format!("VALUES ?g {{ {values} }} GRAPH ?g {{ {pattern} }}"),
-                    200,
-                ),
-                None => ("", pattern.to_owned(), limit),
+        const SAMPLE: usize = 512;
+        for (kind, pattern) in [("classes", "?s a ?t"), ("predicates", "?s ?t ?o")] {
+            let body = match graph {
+                Some(g) => format!("GRAPH <{g}> {{ {pattern} }}"),
+                None => pattern.to_owned(),
             };
             let query = format!(
-                "SELECT ?t{col} (COUNT(*) AS ?n) WHERE {{ {body} }}
-                 GROUP BY ?t{col} ORDER BY DESC(?n) ?t{col} LIMIT {max}"
+                "SELECT ?t (COUNT(*) AS ?n) WHERE {{
+                    {{ SELECT ?t WHERE {{ {body} }} LIMIT {SAMPLE} }}
+                }} GROUP BY ?t ORDER BY DESC(?n) ?t LIMIT {limit}"
             );
             let Some(v) = self.usage_query(query) else {
                 continue;
             };
+            let mut first = true;
             for row in v["rows"].as_array().into_iter().flatten() {
-                let graph = if graphs.is_some() {
-                    let Some(g) = grounding::result_iri(&row[1], &v["prefixes"]) else {
-                        continue;
-                    };
-                    g
-                } else {
-                    String::new()
-                };
-                let cue = cues.entry(graph).or_default();
-                let list = if classes {
-                    &mut cue.classes
-                } else {
-                    &mut cue.predicates
-                };
-                if list.len() >= limit {
-                    continue;
-                }
                 let Some(iri) = grounding::result_iri(&row[0], &v["prefixes"])
                     .filter(|i| grounding::safe_iri(i))
                 else {
@@ -229,10 +230,15 @@ impl Asking<'_, '_> {
                 }
                 let term = grounding::compact(&iri, prefixes);
                 if term.len() <= 160 {
-                    list.push(term);
+                    if first {
+                        let _ = write!(out, " {kind}:");
+                        first = false;
+                    }
+                    let _ = write!(out, " {term}");
                 }
             }
         }
+        out.push('\n');
     }
 
     /// The linker already searches every visible graph, but displays triples
@@ -288,25 +294,6 @@ impl Asking<'_, '_> {
             }
         }
         out
-    }
-}
-
-#[derive(Default)]
-struct Cues {
-    metadata: String,
-    classes: Vec<String>,
-    predicates: Vec<String>,
-}
-
-impl Cues {
-    fn write(&self, out: &mut String) {
-        out.push_str(&self.metadata);
-        for (kind, names) in [("classes", &self.classes), ("predicates", &self.predicates)] {
-            if !names.is_empty() {
-                let _ = write!(out, " {kind}: {}", names.join(" "));
-            }
-        }
-        out.push('\n');
     }
 }
 

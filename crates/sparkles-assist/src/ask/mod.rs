@@ -1684,11 +1684,11 @@ impl Asking<'_, '_> {
         for e in &iris {
             let name = grounding::compact(e, &ground.prefixes);
             let outgoing = format!(
-                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?o) AS ?x){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?o) AS ?x){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 scope.view(&format!("<{e}> ?p ?o"), "g")
             );
             let incoming = format!(
-                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?s) AS ?x){graph} WHERE {{ {{ SELECT ?p ?s{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?s) AS ?x){graph} WHERE {{ {{ SELECT ?p ?s{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 scope.view(&format!("?s ?p <{e}>"), "g")
             );
             for (q, side, max) in [
@@ -1749,11 +1749,11 @@ impl Asking<'_, '_> {
         for e in entities.iter().filter(|e| grounding::safe_iri(e)) {
             let name = grounding::compact(e, prefixes);
             let outgoing = format!(
-                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("<{e}> ?p ?o"), "g")
             );
             let incoming = format!(
-                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {{ SELECT ?p{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {{ SELECT ?p{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("?s ?p <{e}>"), "g")
             );
             if let Some(l) =
@@ -1770,7 +1770,7 @@ impl Asking<'_, '_> {
         for c in classes.iter().filter(|c| grounding::safe_iri(c)) {
             let name = grounding::compact(c, prefixes);
             let q = format!(
-                "SELECT ?p (COUNT(DISTINCT ?s) AS ?n){graph} WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ {} }} LIMIT {USAGE_SAMPLE_INSTANCES} }} {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(DISTINCT ?s) AS ?n){graph} WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ {} }} LIMIT {USAGE_SAMPLE_INSTANCES} }} {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("?s a <{c}>"), "g1"),
                 view("?s ?p ?o", "g")
             );
