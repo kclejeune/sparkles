@@ -26,6 +26,7 @@ use super::acc::{
     Accumulator, Arg, Batch, FinishMemory, Running, hbtable_backing_for_buckets,
     hbtable_next_backing, vec_overlap,
 };
+use super::op::compute_column;
 use super::op::{
     BatchBudget, CHUNK_ROWS, Index, RETAIN_STEP, Source, accumulator, accumulators,
     group_bytes_per_entry, sources_of, whole_sequential_with_computed,
@@ -33,7 +34,7 @@ use super::op::{
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge, table_bytes};
-use crate::sparql::exec::{PAR_MIN_LEN, PAR_THRESHOLD, compute_column, stat_aggregate};
+use crate::sparql::exec::{PAR_MIN_LEN, PAR_THRESHOLD, stat_aggregate};
 use crate::sparql::exprcache::Report as ExprReport;
 use crate::sparql::plan::Agg;
 use crate::sparql::table::{Table, VarId};
