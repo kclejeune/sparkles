@@ -70,13 +70,35 @@ def bucket(score):
     return "simple" if score < 4 else "medium" if score < 8 else "complex"
 
 
+def data_files(args, qset):
+    if args.loc:
+        return ()
+    names = qset.get("data")
+    if isinstance(names, str):
+        names = [names]
+    elif not isinstance(names, list) or not names or any(
+        not isinstance(name, str) or pathlib.Path(name).is_absolute() for name in names
+    ):
+        raise Invalid("data must be a file or a non-empty list of relative paths")
+    parent = pathlib.Path(args.set).resolve().parent
+    files = tuple((parent / name).resolve() for name in names)
+    if not all(path.is_file() for path in files):
+        raise Invalid("data file required")
+    return files
+
+
+def data_digest(files):
+    if not files:
+        return None
+    if len(files) == 1:
+        return digest(files[0])
+    # Fixed-width hashes preserve file boundaries and load order.
+    return hashlib.sha256(b"".join(bytes.fromhex(digest(p)) for p in files)).hexdigest()
+
+
 def load_questions(args):
     qset = strict_json(bounded_file(args.set, 4 * 1024 * 1024))
-    if (
-        not isinstance(qset, dict)
-        or not isinstance(qset.get("questions"), list)
-        or not (isinstance(qset.get("data"), str) or args.loc)
-    ):
+    if not isinstance(qset, dict) or not isinstance(qset.get("questions"), list):
         raise Invalid("invalid question set")
     ids = []
     for q in qset["questions"]:
@@ -107,9 +129,7 @@ def load_questions(args):
         if not pathlib.Path(args.loc).is_dir():
             raise Invalid("database directory required for --loc")
     else:
-        data = (pathlib.Path(args.set).resolve().parent / qset["data"]).resolve()
-        if not data.is_file():
-            raise Invalid("data file required")
+        data_files(args, qset)
     return qset
 
 
@@ -261,11 +281,7 @@ class Runner:
             time.monotonic() + args.phase_deadline if args.phase_deadline else math.inf
         )
         self.loc = pathlib.Path(args.loc).resolve() if args.loc else None
-        self.data = (
-            None
-            if self.loc
-            else (pathlib.Path(args.set).parent / qset["data"]).resolve()
-        )
+        self.data = data_files(args, qset)
         self.header = prefix_header(qset.get("prefixes", {}))
         self.gold_cache, self.serial = {}, 0
         self._tl = threading.local()
@@ -315,7 +331,8 @@ class Runner:
     def source_args(self, ask=False):
         if self.loc:
             return ["--loc", str(self.loc)]
-        return ["--data", str(self.data)] + (["--text"] if ask else [])
+        files = [arg for path in self.data for arg in ("--data", str(path))]
+        return files + (["--text"] if ask else [])
 
     def spawn(self, argv, label, child_limit=None, wrap=False):
         """Run one child. `wrap` puts an Ask child in its own memory-limited scope;
@@ -1487,7 +1504,7 @@ def run_matrix(args, proxy=None, prepared=None, admit=None):
         "clarificationPolicy": runner.clarifications,
         "set": str(args.set),
         "setSha256": digest(args.set),
-        "dataSha256": digest(runner.data) if runner.data else None,
+        "dataSha256": data_digest(runner.data),
         "dataLoc": str(runner.loc) if runner.loc else None,
         "binary": args.sparkles,
         "binarySha256": digest(args.sparkles),
@@ -1719,7 +1736,7 @@ def parse_args(argv=None):
     ap.add_argument("--out")
     ap.add_argument("--sparkles", required=True)
     ap.add_argument("--sparkles-sha256")
-    ap.add_argument("--loc", help="database directory instead of the set's data file")
+    ap.add_argument("--loc", help="database directory instead of the set's data files")
     ap.add_argument(
         "--batch",
         action="store_true",
