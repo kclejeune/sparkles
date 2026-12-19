@@ -1,0 +1,377 @@
+{
+ "description": "Six fictional datasets share a store. Single-domain questions test retrieval amid unrelated records. Named graphs link the threat and software inventories to engineering decisions, operations memory, catalogue orders and trial analysis. Short names can refer to unrelated entities.",
+ "dataset": "multi-domain-combined",
+ "data": [
+  "../../memory/agent-memory/ontology/v1/ops-memory.ttl",
+  "../../memory/agent-memory/data/entities.ttl",
+  "../../memory/agent-memory/data/claims-dataset.trig",
+  "agent-context.trig",
+  "software-sbom.ttl",
+  "bio-kg.ttl",
+  "cyber-cti.trig",
+  "ecommerce-stress.ttl",
+  "multi-domain-bridges.trig"
+ ],
+ "prefixes": {
+  "ops": "urn:x-sparkles:demo:agent-memory:vocab#",
+  "ex": "urn:x-sparkles:demo:agent-memory:data:",
+  "ev": "urn:x-sparkles:evidence:",
+  "vt": "urn:x-sparkles:valid-time:",
+  "opsg": "urn:x-sparkles:demo:agent-memory:graph:",
+  "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "xsd": "http://www.w3.org/2001/XMLSchema#",
+  "prov": "http://www.w3.org/ns/prov#",
+  "oa": "http://www.w3.org/ns/oa#",
+  "c": "https://engineering.example/context/",
+  "eng": "https://engineering.example/graphs/",
+  "si": "https://example.invalid/sparkles-fixture/software-sbom/vocab/",
+  "sw": "https://example.invalid/sparkles-fixture/software-sbom/resource/",
+  "bio": "https://example.invalid/sparkles-fixture/bio-kg/vocab/",
+  "lab": "https://example.invalid/sparkles-fixture/bio-kg/resource/",
+  "cti": "https://example.invalid/sparkles-fixture/cyber-cti/vocab/",
+  "threat": "https://example.invalid/sparkles-fixture/cyber-cti/resource/",
+  "src": "https://example.invalid/sparkles-fixture/cyber-cti/graph/",
+  "shop": "https://example.invalid/sparkles-fixture/ecommerce-stress/vocab/",
+  "store": "https://example.invalid/sparkles-fixture/ecommerce-stress/resource/",
+  "bridge": "https://example.invalid/sparkles-fixture/multi-domain/"
+ },
+ "questions": [
+  {
+   "id": "combined-memory-owner",
+   "kind": "answerable",
+   "category": "recall-agent-memory",
+   "question": "Which team does public accepted memory name as the owner of Ledger Service, and what is its escalation email?",
+   "gold": "SELECT ?team ?email WHERE { GRAPH opsg:accepted { ex:svc-ledger ops:ownedBy ?team } ?team ops:escalationEmail ?email }",
+   "complexity": 1
+  },
+  {
+   "id": "combined-memory-transfer",
+   "kind": "answerable",
+   "category": "recall-agent-memory",
+   "question": "Which public claims in any review state were definitely valid at the start of 10 February 2026 UTC, using revisions available by 09:00 UTC on 11 February? Treat validity intervals as inclusive at the start and exclusive at the end.",
+   "gold": "SELECT ?claim WHERE { GRAPH opsg:sources-public { ?revision ev:firstAvailableAt ?available } GRAPH opsg:proposals-public { ?claim a ev:Claim ; prov:wasDerivedFrom ?revision ; vt:validDuring ?interval . ?interval vt:normalization/vt:status vt:Normalized ; vt:start/vt:latest ?start ; vt:end ?end . ?end vt:kind ?kind . OPTIONAL { ?end vt:earliest ?until } } FILTER(?available <= \"2026-02-11T09:00:00Z\"^^xsd:dateTime && ?start <= \"2026-02-10T00:00:00Z\"^^xsd:dateTime && (?kind = vt:Unbounded || (?kind = vt:Known && \"2026-02-10T00:00:00Z\"^^xsd:dateTime < ?until))) } ORDER BY ?claim",
+   "complexity": 16
+  },
+  {
+   "id": "combined-memory-lag",
+   "kind": "answerable",
+   "category": "recall-agent-memory",
+   "question": "Which public source revisions had been published by 08:00 UTC on 11 February 2026 but were still unavailable then? Give their first availability times.",
+   "gold": "SELECT ?revision ?available WHERE { GRAPH opsg:sources-public { ?revision ev:publishedAt ?published ; ev:firstAvailableAt ?available . FILTER(?published <= \"2026-02-11T08:00:00Z\"^^xsd:dateTime && ?available > \"2026-02-11T08:00:00Z\"^^xsd:dateTime) } }",
+   "complexity": 1
+  },
+  {
+   "id": "combined-memory-reversal",
+   "kind": "answerable",
+   "category": "recall-agent-memory",
+   "question": "In the public review decisions graph, which claim moved from NeedsEvidence to Accepted? Give the earlier and superseding decision IDs.",
+   "gold": "SELECT ?claim ?earlier ?later WHERE { GRAPH opsg:decisions { ?earlier ev:target ?claim ; ev:disposition ev:NeedsEvidence . ?later ev:target ?claim ; ev:supersedes ?earlier ; ev:disposition ev:Accepted } }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-context-boundary",
+   "kind": "answerable",
+   "category": "recall-agent-context",
+   "question": "Which ADR and retry rule applied to Relay Gateway on 4 June 2026? Treat each start date as inclusive and each end date as exclusive.",
+   "gold": "SELECT ?adr ?rule WHERE { GRAPH eng:decisions { ?adr c:appliesTo c:edge ; c:topic \"retries\" ; c:decision ?rule ; c:effectiveFrom ?start . OPTIONAL { ?adr c:effectiveUntil ?end } FILTER(?start <= \"2026-06-04\"^^xsd:date && (!BOUND(?end) || \"2026-06-04\"^^xsd:date < ?end)) } }",
+   "complexity": 6
+  },
+  {
+   "id": "combined-context-postmortem",
+   "kind": "answerable",
+   "category": "recall-agent-context",
+   "question": "What root cause and mitigation did the Queue starvation postmortem record? Include the fix PR.",
+   "gold": "SELECT ?cause ?mitigation ?pr WHERE { GRAPH eng:incidents { ?incident rdfs:label \"Queue starvation\" ; c:postmortem ?report . ?report c:rootCause ?cause ; c:mitigation ?mitigation ; c:fix ?pr } }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-context-impact",
+   "kind": "answerable",
+   "category": "recall-agent-context",
+   "question": "Which active tasks would be affected by a delay to PLAT-108? Include PLAT-108 itself and all active tasks that transitively depend on it.",
+   "gold": "SELECT ?task WHERE { GRAPH eng:work { ?task a c:Task ; c:status c:active ; c:dependsOn* c:plat-108 } } ORDER BY ?task",
+   "complexity": 2
+  },
+  {
+   "id": "combined-context-recall",
+   "kind": "answerable",
+   "category": "recall-agent-context",
+   "question": "Give the text of each verified note recalled by engineering session S5, the session that generated it and the source it came from.",
+   "gold": "SELECT ?text ?session ?source WHERE { GRAPH eng:sessions { c:s5 c:recalled ?note } GRAPH eng:memory { ?note c:review c:verified ; c:text ?text ; prov:wasGeneratedBy ?session ; prov:wasDerivedFrom ?source } } ORDER BY ?session ?text",
+   "complexity": 4
+  },
+  {
+   "id": "combined-software-sbom-01",
+   "kind": "answerable",
+   "category": "recall-software-sbom",
+   "question": "Which repository holds the Checkout service in the software inventory, and what language does it use?",
+   "gold": "SELECT ?repo ?language WHERE { sw:Checkout si:repository ?repo . ?repo si:language ?language }",
+   "complexity": 1
+  },
+  {
+   "id": "combined-software-sbom-07",
+   "kind": "answerable",
+   "category": "recall-software-sbom",
+   "question": "Which software inventory services depend on transport 3.1.0 indirectly but have no direct dependency on that release?",
+   "gold": "SELECT ?service WHERE { ?service a si:Service ; si:dependsOn+ sw:Transport FILTER NOT EXISTS { ?service si:dependsOn sw:Transport } }",
+   "complexity": 3
+  },
+  {
+   "id": "combined-software-sbom-16",
+   "kind": "answerable",
+   "category": "recall-software-sbom",
+   "question": "For which software inventory advisories is the first fixed release of the affected package also in the inventory? Give the CVE identifier and fixed release.",
+   "gold": "SELECT ?id ?release WHERE { ?c si:advisoryId ?id ; si:affects ?old ; si:fixedIn ?v . ?old si:packageName ?name . ?release si:packageName ?name ; si:rawVersion ?v }",
+   "complexity": 5
+  },
+  {
+   "id": "combined-software-sbom-20",
+   "kind": "answerable",
+   "category": "recall-software-sbom",
+   "question": "For each software inventory service with copyleft dependencies, count its distinct copyleft releases at any depth.",
+   "gold": "SELECT ?service (COUNT(DISTINCT ?p) AS ?releases) WHERE { ?service a si:Service ; si:dependsOn+ ?p . ?p si:license ?lic . ?lic si:copyleft true } GROUP BY ?service",
+   "complexity": 7
+  },
+  {
+   "id": "combined-bio-kg-02",
+   "kind": "answerable",
+   "category": "recall-bio-kg",
+   "question": "Which genes encode proteins expressed in both skin and blood?",
+   "gold": "SELECT ?gene WHERE { ?gene bio:encodes ?protein . ?protein bio:expressedIn lab:Skin, lab:Blood }",
+   "complexity": 2
+  },
+  {
+   "id": "combined-bio-kg-14",
+   "kind": "answerable",
+   "category": "recall-bio-kg",
+   "question": "For each pathway with at least one drug target, how many distinct drugs target a protein in that pathway?",
+   "gold": "SELECT ?pathway (COUNT(DISTINCT ?drug) AS ?drugs) WHERE { ?drug bio:target ?protein . ?protein bio:inPathway ?pathway } GROUP BY ?pathway",
+   "complexity": 5
+  },
+  {
+   "id": "combined-bio-kg-16",
+   "kind": "answerable",
+   "category": "recall-bio-kg",
+   "question": "Which drugs target the protein Beacon without a recorded severe hepatotoxicity event?",
+   "gold": "SELECT ?drug WHERE { ?drug bio:target lab:Beacon FILTER NOT EXISTS { ?drug bio:adverseEvent ?event . ?event rdfs:label \"Hepatotoxicity\" ; bio:severity \"severe\" } }",
+   "complexity": 2
+  },
+  {
+   "id": "combined-bio-kg-24",
+   "kind": "answerable",
+   "category": "recall-bio-kg",
+   "question": "Which drugs in phase 2 or later trials for Lumen syndrome have a measured IC50 below 10 nM against a protein in Relay signaling? Include the protein and IC50 in nM.",
+   "gold": "SELECT DISTINCT ?drug ?protein ?n WHERE { ?trial bio:condition lab:Lumen ; bio:drug ?drug ; bio:phase ?phase . ?m bio:drug ?drug ; bio:protein ?protein ; bio:ic50nM ?n . ?protein bio:inPathway lab:Relay FILTER(?phase >= 2 && ?n < 10) }",
+   "complexity": 6
+  },
+  {
+   "id": "combined-cyber-cti-10",
+   "kind": "answerable",
+   "category": "recall-cyber-cti",
+   "question": "For each campaign marked active in a threat feed, list the internal assets with an unpatched CVE linked to the campaign by that feed and scoring at least 7 on CVSS. Give the campaign, asset and CVE identifier.",
+   "gold": "SELECT DISTINCT ?campaign ?asset ?id WHERE { GRAPH ?feed { ?campaign cti:active true ; cti:relatedCVE ?cve } GRAPH src:Assets { ?asset cti:internetFacing false ; cti:unpatched ?cve } ?cve cti:cvss ?score ; cti:cveId ?id FILTER(?score >= 7) }",
+   "complexity": 5
+  },
+  {
+   "id": "combined-cyber-cti-16",
+   "kind": "answerable",
+   "category": "recall-cyber-cti",
+   "question": "Which threat feeds associate which indicator values with the Chime malware family?",
+   "gold": "SELECT ?feed ?value WHERE { GRAPH ?feed { threat:Chime cti:indicator ?ioc } ?ioc cti:value ?value }",
+   "complexity": 1
+  },
+  {
+   "id": "combined-cyber-cti-21",
+   "kind": "answerable",
+   "category": "recall-cyber-cti",
+   "question": "Which actors are linked to sightings on Portal through a campaign and its malware family in the same feed? Show each actor, campaign and family once.",
+   "gold": "SELECT DISTINCT ?actor ?campaign ?family WHERE { GRAPH src:Log { ?s cti:asset threat:Portal ; cti:indicator ?ioc } GRAPH ?feed { ?campaign cti:actor ?actor ; cti:malware ?family . ?family cti:indicator ?ioc } }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-cyber-cti-24",
+   "kind": "answerable",
+   "category": "recall-cyber-cti",
+   "question": "How many sightings did each internet-facing asset with sightings have from April 1, 2025 UTC onward?",
+   "gold": "SELECT ?asset (COUNT(?s) AS ?n) WHERE { GRAPH src:Assets { ?asset cti:internetFacing true } GRAPH src:Log { ?s cti:asset ?asset ; cti:seenAt ?time FILTER(?time >= \"2025-04-01T00:00:00Z\"^^xsd:dateTime) } } GROUP BY ?asset",
+   "complexity": 6
+  },
+  {
+   "id": "combined-ecommerce-stress-04",
+   "kind": "answerable",
+   "category": "recall-ecommerce-stress",
+   "question": "Which USD offers for waterproof wireless speakers were valid on June 15, 2025, cost under 100 dollars and promised delivery within two days? Treat the start and end dates as inclusive. Give the offer, product, vendor and price.",
+   "gold": "SELECT ?offer ?product ?vendor ?price WHERE { ?product a store:Speaker ; shop:feature store:Waterproof, store:Wireless . ?offer shop:product ?product ; shop:vendor ?vendor ; shop:price ?price ; shop:currency \"USD\" ; shop:deliveryDays ?days ; shop:validFrom ?start ; shop:validTo ?end FILTER(?price < 100 && ?days <= 2 && ?start <= \"2025-06-15\"^^xsd:date && ?end >= \"2025-06-15\"^^xsd:date) }",
+   "complexity": 13
+  },
+  {
+   "id": "combined-ecommerce-stress-14",
+   "kind": "answerable",
+   "category": "recall-ecommerce-stress",
+   "question": "List every suitcase with its reviews and overall scores, keeping suitcases with no reviews.",
+   "gold": "SELECT ?product ?review ?score WHERE { ?product a store:Suitcase OPTIONAL { ?review shop:product ?product ; shop:rating1 ?score } }",
+   "complexity": 2
+  },
+  {
+   "id": "combined-ecommerce-stress-20",
+   "kind": "answerable",
+   "category": "recall-ecommerce-stress",
+   "question": "Which reviews by Canadian reviewers were written in June 2025? Include the product and review date.",
+   "gold": "SELECT ?review ?product ?date WHERE { ?review shop:reviewer ?person ; shop:reviewDate ?date ; shop:product ?product . ?person shop:country \"CA\" FILTER(?date >= \"2025-06-01\"^^xsd:date && ?date < \"2025-07-01\"^^xsd:date) }",
+   "complexity": 3
+  },
+  {
+   "id": "combined-ecommerce-stress-23",
+   "kind": "answerable",
+   "category": "recall-ecommerce-stress",
+   "question": "For each producer, how many distinct products have a review by someone outside the producer’s country? Omit producers with none.",
+   "gold": "SELECT ?producer (COUNT(DISTINCT ?product) AS ?n) WHERE { ?product shop:producer ?producer . ?producer shop:country ?home . ?review shop:product ?product ; shop:reviewer ?person . ?person shop:country ?country FILTER(?country != ?home) } GROUP BY ?producer",
+   "complexity": 8
+  },
+  {
+   "id": "combined-north-releases",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "For each campaign marked active in the North bulletin, which package releases are affected by the CVEs that bulletin links to it? Give the campaign, CVE identifier and release.",
+   "gold": "SELECT ?campaign ?id ?release WHERE { GRAPH src:North { ?campaign cti:active true ; cti:relatedCVE ?cve } ?cve cti:cveId ?id . GRAPH bridge:links { ?cve bridge:affectsRelease ?release } ?release a si:Package }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-hosted-exposure",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which internet-facing assets run a software service that depends directly or indirectly on a release affected by a CVE still unpatched on that asset? Give the asset, service and CVE identifier.",
+   "gold": "SELECT DISTINCT ?asset ?service ?id WHERE { GRAPH src:Assets { ?asset cti:internetFacing true ; cti:unpatched ?cve } GRAPH bridge:links { ?asset bridge:runsService ?service . ?cve bridge:affectsRelease ?release } ?service si:dependsOn+ ?release . ?cve cti:cveId ?id }",
+   "complexity": 5
+  },
+  {
+   "id": "combined-west-owners",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "For each active campaign in the West bulletin, how many distinct software teams own services depending at any depth on a release affected by a CVE linked to that campaign in West?",
+   "gold": "SELECT ?campaign (COUNT(DISTINCT ?team) AS ?teams) WHERE { GRAPH src:West { ?campaign cti:active true ; cti:relatedCVE ?cve } GRAPH bridge:links { ?cve bridge:affectsRelease ?release } ?service si:dependsOn+ ?release ; si:owner ?team } GROUP BY ?campaign",
+   "complexity": 8
+  },
+  {
+   "id": "combined-retry-backends",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which software services written in Go are called directly by an engineering service with an accepted retry ADR? Give the software service and the ADR.",
+   "gold": "SELECT DISTINCT ?service ?adr WHERE { GRAPH eng:decisions { ?adr c:status c:accepted ; c:topic \"retries\" ; c:appliesTo ?caller } GRAPH bridge:links { ?caller bridge:calls ?service } ?service si:repository/si:language \"Go\" }",
+   "complexity": 5
+  },
+  {
+   "id": "combined-incident-packages",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which severity 1 engineering incidents affected a service that directly calls software with GPL-3.0-only dependencies? Give each incident and each such package release, including indirect dependencies.",
+   "gold": "SELECT DISTINCT ?incident ?release WHERE { GRAPH eng:incidents { ?incident c:severity 1 ; c:service ?caller } GRAPH bridge:links { ?caller bridge:calls ?service } ?service si:dependsOn+ ?release . ?release si:license sw:GPL }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-campaign-adr",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "The North bulletin links Glint to a CVE. Which accepted retry ADRs apply to engineering services that directly call software with a direct or indirect dependency affected by that CVE? Include the ADR author.",
+   "gold": "SELECT DISTINCT ?adr ?author WHERE { GRAPH src:North { threat:Glint cti:relatedCVE ?cve } GRAPH bridge:links { ?cve bridge:affectsRelease ?release . ?caller bridge:calls ?service } ?service si:dependsOn+ ?release . GRAPH eng:decisions { ?adr c:appliesTo ?caller ; c:topic \"retries\" ; c:status c:accepted ; c:author ?author } }",
+   "complexity": 8
+  },
+  {
+   "id": "combined-asset-postmortem",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which severity 1 engineering incidents affected a service that directly calls a Go service hosted on an internet-facing asset? Give the incident, asset and postmortem mitigation.",
+   "gold": "SELECT DISTINCT ?incident ?asset ?mitigation WHERE { GRAPH src:Assets { ?asset cti:internetFacing true } GRAPH bridge:links { ?asset bridge:runsService ?service . ?caller bridge:calls ?service } ?service si:repository/si:language \"Go\" . GRAPH eng:incidents { ?incident c:severity 1 ; c:service ?caller ; c:postmortem/c:mitigation ?mitigation } }",
+   "complexity": 11
+  },
+  {
+   "id": "combined-runbook-clients",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which Go services in the software inventory use an operations service with a runbook in public accepted memory? Give the Go service and the runbook title.",
+   "gold": "SELECT ?service ?title WHERE { ?service si:repository/si:language \"Go\" . GRAPH bridge:links { ?service bridge:usesOpsService ?ops } GRAPH opsg:accepted { ?ops ops:hasRunbook ?book } ?book rdfs:label ?title }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-on-call",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which Rust services in the software inventory use an operations service with a public accepted on-call assignment? Give the Rust service and the on-call team’s escalation email.",
+   "gold": "SELECT ?service ?email WHERE { ?service si:repository/si:language \"Rust\" . GRAPH bridge:links { ?service bridge:usesOpsService ?ops } GRAPH opsg:accepted { ?ops ops:onCallTeam ?team } ?team ops:escalationEmail ?email }",
+   "complexity": 4
+  },
+  {
+   "id": "combined-order-dependencies",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which vendors offering Pico Mini in USD, regardless of dates, route orders through a service that depends directly or indirectly on ledger 4.0.0? Include each vendor’s offer price in USD.",
+   "gold": "SELECT ?vendor ?price WHERE { ?offer shop:product store:PicoMini ; shop:currency \"USD\" ; shop:vendor ?vendor ; shop:price ?price . GRAPH bridge:links { ?vendor bridge:orderService ?service } ?service si:dependsOn+ sw:Ledger }",
+   "complexity": 5
+  },
+  {
+   "id": "combined-trial-licenses",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which phase 3 or later trials for immune disease or any subclass use an analysis service that depends directly or indirectly on a copyleft release? List the trial and the distinct copyleft licenses it uses through that service.",
+   "gold": "SELECT DISTINCT ?trial ?license WHERE { ?trial bio:phase ?phase ; bio:condition ?condition . ?condition rdfs:subClassOf* lab:Immune . FILTER(?phase >= 3) GRAPH bridge:links { ?trial bridge:analysisService ?service } ?service si:dependsOn+ ?release . ?release si:license ?license . ?license si:copyleft true }",
+   "complexity": 6
+  },
+  {
+   "id": "combined-trial-assets",
+   "kind": "answerable",
+   "category": "cross-domain-join",
+   "question": "Which drugs in Lumen syndrome trials have trial data analysed by a software service hosted on an internal asset with an unpatched CVE affecting one of that service’s direct or indirect dependencies? Give the drug, service and asset.",
+   "gold": "SELECT DISTINCT ?drug ?service ?asset WHERE { ?trial bio:condition lab:Lumen ; bio:drug ?drug . GRAPH bridge:links { ?trial bridge:analysisService ?service . ?asset bridge:runsService ?service . ?cve bridge:affectsRelease ?release } ?service si:dependsOn+ ?release . GRAPH src:Assets { ?asset cti:internetFacing false ; cti:unpatched ?cve } }",
+   "complexity": 8
+  },
+  {
+   "id": "combined-atlas-owner",
+   "kind": "clarify",
+   "category": "cross-domain-homonym",
+   "question": "Who owns Atlas?"
+  },
+  {
+   "id": "combined-atlas-repo",
+   "kind": "clarify",
+   "category": "cross-domain-homonym",
+   "question": "Which repository holds Atlas?"
+  },
+  {
+   "id": "combined-meridian-dependencies",
+   "kind": "clarify",
+   "category": "cross-domain-homonym",
+   "question": "What are the direct dependencies of Meridian?"
+  },
+  {
+   "id": "combined-harbor-owner",
+   "kind": "clarify",
+   "category": "cross-domain-homonym",
+   "question": "Who owns Harbor?"
+  },
+  {
+   "id": "combined-patch-approval",
+   "kind": "unanswerable",
+   "category": "cross-domain-missing",
+   "question": "Which engineering PR approved the rollout of the CVE-2099-8001 patch for Checkout on EdgeA?"
+  },
+  {
+   "id": "combined-outage-loss",
+   "kind": "unanswerable",
+   "category": "cross-domain-missing",
+   "question": "How much revenue in USD did NorthMart lose during the Duplicate dispatches incident?"
+  },
+  {
+   "id": "combined-trial-consent",
+   "kind": "unanswerable",
+   "category": "cross-domain-missing",
+   "question": "Which engineer signed the data processing agreement for the service analysing the Avetra trial for Lumen syndrome?"
+  },
+  {
+   "id": "combined-on-call-delay",
+   "kind": "unanswerable",
+   "category": "cross-domain-missing",
+   "question": "How many minutes did the public Billing API on-call team take to acknowledge the Drift North alert on EdgeA?"
+  }
+ ]
+}

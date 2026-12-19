@@ -1,0 +1,102 @@
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX bridge: <https://example.invalid/sparkles-fixture/multi-domain/>
+PREFIX cti: <https://example.invalid/sparkles-fixture/cyber-cti/vocab/>
+PREFIX threat: <https://example.invalid/sparkles-fixture/cyber-cti/resource/>
+PREFIX si: <https://example.invalid/sparkles-fixture/software-sbom/vocab/>
+PREFIX sw: <https://example.invalid/sparkles-fixture/software-sbom/resource/>
+PREFIX c: <https://engineering.example/context/>
+PREFIX ops: <urn:x-sparkles:demo:agent-memory:vocab#>
+PREFIX ex: <urn:x-sparkles:demo:agent-memory:data:>
+PREFIX shop: <https://example.invalid/sparkles-fixture/ecommerce-stress/vocab/>
+PREFIX store: <https://example.invalid/sparkles-fixture/ecommerce-stress/resource/>
+PREFIX bio: <https://example.invalid/sparkles-fixture/bio-kg/vocab/>
+PREFIX lab: <https://example.invalid/sparkles-fixture/bio-kg/resource/>
+
+GRAPH bridge:links {
+    bridge:affectsRelease a rdf:Property ;
+        rdfs:label "affects package release" ;
+        rdfs:comment "A threat bulletin CVE affects this exact release in the software inventory. The inventory also lists separate advisories for some releases." ;
+        rdfs:domain cti:CVE ; rdfs:range si:Package .
+    bridge:runsService a rdf:Property ;
+        rdfs:label "runs service" ;
+        rdfs:comment "An asset in the security inventory hosts this software service. The asset inventory records patch status separately." ;
+        rdfs:domain cti:Asset ; rdfs:range si:Service .
+    bridge:calls a rdf:Property ;
+        rdfs:label "calls software service" ;
+        rdfs:comment "An engineering service makes direct runtime calls to this service in the software inventory." ;
+        rdfs:domain c:Service ; rdfs:range si:Service .
+    bridge:usesOpsService a rdf:Property ;
+        rdfs:label "uses operations service" ;
+        rdfs:comment "A software service uses this Northwind operations service. Its reviewed assignments live in the accepted memory graphs." ;
+        rdfs:domain si:Service ; rdfs:range ops:Service .
+    bridge:orderService a rdf:Property ;
+        rdfs:label "order processing service" ;
+        rdfs:comment "A vendor routes orders for its catalogue offers through this software service." ;
+        rdfs:domain shop:Vendor ; rdfs:range si:Service .
+    bridge:analysisService a rdf:Property ;
+        rdfs:label "trial analysis service" ;
+        rdfs:comment "The study team uses this software service to analyse data from this trial." ;
+        rdfs:domain bio:Trial ; rdfs:range si:Service .
+
+    threat:CVE1 bridge:affectsRelease sw:Codec .
+    threat:CVE2 bridge:affectsRelease sw:Transport .
+    threat:CVE3 bridge:affectsRelease sw:Charts .
+    threat:CVE4 bridge:affectsRelease sw:Store .
+    threat:CVE5 bridge:affectsRelease sw:Index .
+    threat:CVE6 bridge:affectsRelease sw:ArchiveIO .
+    threat:CVE7 bridge:affectsRelease sw:CodecNext .
+
+    threat:EdgeA bridge:runsService sw:Checkout .
+    threat:EdgeB bridge:runsService sw:Billing .
+    threat:Portal bridge:runsService sw:Catalog, sw:Dispatch .
+    threat:Mirror bridge:runsService sw:Reports .
+    threat:Proxy bridge:runsService sw:Sessions .
+    threat:Cache bridge:runsService sw:Metrics .
+    threat:DeskA bridge:runsService sw:Billing .
+    threat:DeskB bridge:runsService sw:Archive .
+    threat:DeskC bridge:runsService sw:Billing .
+    threat:Vault bridge:runsService sw:Reports .
+    threat:Relay bridge:runsService sw:Sessions .
+    threat:Build bridge:runsService sw:Metrics .
+
+    c:edge bridge:calls sw:Checkout, sw:Sessions .
+    c:worker bridge:calls sw:Dispatch, sw:Reports .
+    c:queue bridge:calls sw:Dispatch .
+    c:identity bridge:calls sw:Sessions .
+
+    sw:Checkout bridge:usesOpsService ex:svc-billing-api .
+    sw:Billing bridge:usesOpsService ex:svc-ledger .
+    sw:Reports bridge:usesOpsService ex:svc-ledger .
+    sw:Dispatch bridge:usesOpsService ex:svc-billing-api .
+
+    store:NorthMart bridge:orderService sw:Checkout .
+    store:EasyCart bridge:orderService sw:Billing .
+    store:Lake bridge:orderService sw:Dispatch .
+    store:Berg bridge:orderService sw:Checkout .
+    store:City bridge:orderService sw:Dispatch .
+
+    lab:Trial1 bridge:analysisService sw:Metrics .
+    lab:Trial2 bridge:analysisService sw:Archive .
+    lab:Trial3 bridge:analysisService sw:Archive .
+    lab:Trial4 bridge:analysisService sw:Metrics .
+    lab:Trial5 bridge:analysisService sw:Archive .
+    lab:Trial6 bridge:analysisService sw:Reports .
+    lab:Trial7 bridge:analysisService sw:Metrics .
+    lab:Trial8 bridge:analysisService sw:Archive .
+    lab:Trial9 bridge:analysisService sw:Reports .
+    lab:Trial10 bridge:analysisService sw:Reports .
+    lab:Trial11 bridge:analysisService sw:Archive .
+    lab:Trial12 bridge:analysisService sw:Metrics .
+    lab:Trial13 bridge:analysisService sw:Archive .
+    lab:Trial14 bridge:analysisService sw:Metrics .
+}
+
+GRAPH bridge:names {
+    sw:Checkout rdfs:label "Atlas" .
+    c:worker rdfs:label "Atlas" .
+    sw:Metrics rdfs:label "Meridian" .
+    c:edge rdfs:label "Meridian" .
+    threat:Portal rdfs:label "Harbor" .
+    sw:Archive rdfs:label "Harbor" .
+}
