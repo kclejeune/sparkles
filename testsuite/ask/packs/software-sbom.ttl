@@ -1,0 +1,120 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix si: <https://example.invalid/sparkles-fixture/software-sbom/vocab/> .
+@prefix res: <https://example.invalid/sparkles-fixture/software-sbom/resource/> .
+
+# All releases, services and CVE records are fictional. Each Package is one release.
+res:Commerce a si:Team ; rdfs:label "Commerce" .
+res:Platform a si:Team ; rdfs:label "Platform" .
+res:Insights a si:Team ; rdfs:label "Insights" .
+res:Trust a si:Team ; rdfs:label "Trust" .
+
+res:MIT a si:License ; rdfs:label "MIT" ; si:copyleft false .
+res:Apache a si:License ; rdfs:label "Apache-2.0" ; si:copyleft false .
+res:MPL a si:License ; rdfs:label "MPL-2.0" ; si:copyleft true .
+res:GPL a si:License ; rdfs:label "GPL-3.0-only" ; si:copyleft true .
+
+res:Checkout a si:Service ; rdfs:label "Checkout" ; si:owner res:Commerce ;
+    si:repository res:CheckoutRepo ; si:dependsOn res:Basket, res:Gateway .
+res:CheckoutRepo a si:Repository ; rdfs:label "apps/checkout" ; si:language "Rust" .
+res:Catalog a si:Service ; rdfs:label "Catalog" ; si:owner res:Commerce ;
+    si:repository res:CatalogRepo ; si:dependsOn res:Search, res:GatewayNext .
+res:CatalogRepo a si:Repository ; rdfs:label "apps/catalog" ; si:language "Rust" .
+res:Billing a si:Service ; rdfs:label "Billing" ; si:owner res:Commerce ;
+    si:repository res:BillingRepo ; si:dependsOn res:Ledger, res:Transport .
+res:BillingRepo a si:Repository ; rdfs:label "apps/billing" ; si:language "Go" .
+res:Metrics a si:Service ; rdfs:label "Metrics" ; si:owner res:Insights ;
+    si:repository res:MetricsRepo ; si:dependsOn res:Charts, res:Stream .
+res:MetricsRepo a si:Repository ; rdfs:label "apps/metrics" ; si:language "Rust" .
+res:Reports a si:Service ; rdfs:label "Reports" ; si:owner res:Insights ;
+    si:repository res:ReportsRepo ; si:dependsOn res:Charts, res:Export .
+res:ReportsRepo a si:Repository ; rdfs:label "apps/reports" ; si:language "Go" .
+res:Sessions a si:Service ; rdfs:label "Sessions" ; si:owner res:Trust ;
+    si:repository res:SessionsRepo ; si:dependsOn res:Identity, res:GatewayNext .
+res:SessionsRepo a si:Repository ; rdfs:label "apps/sessions" ; si:language "Rust" .
+res:Dispatch a si:Service ; rdfs:label "Dispatch" ; si:owner res:Platform ;
+    si:repository res:DispatchRepo ; si:dependsOn res:Stream, res:Transport .
+res:DispatchRepo a si:Repository ; rdfs:label "apps/dispatch" ; si:language "Go" .
+res:Archive a si:Service ; rdfs:label "Archive" ; si:owner res:Platform ;
+    si:repository res:ArchiveRepo ; si:dependsOn res:Export, res:StoreNext .
+res:ArchiveRepo a si:Repository ; rdfs:label "apps/archive" ; si:language "Rust" .
+
+res:Basket a si:Package ; rdfs:label "basket 3.0.1" ; si:packageName "basket" ;
+    si:rawVersion "3.0.1" ; si:license res:MIT ; si:maintainer res:Commerce ;
+    si:dependsOn res:Ledger, res:Store .
+res:Gateway a si:Package ; rdfs:label "gateway 1.6.0" ; si:packageName "gateway" ;
+    si:rawVersion "1.6.0" ; si:license res:Apache ; si:maintainer res:Platform ;
+    si:dependsOn res:Transport, res:Codec .
+res:GatewayNext a si:Package ; rdfs:label "gateway 2.0.0" ; si:packageName "gateway" ;
+    si:rawVersion "2.0.0" ; si:license res:Apache ; si:maintainer res:Platform ;
+    si:dependsOn res:TransportNext, res:CodecNext .
+res:Search a si:Package ; rdfs:label "search 1.4.2" ; si:packageName "search" ;
+    si:rawVersion "1.4.2" ; si:license res:MPL ; si:maintainer res:Commerce ;
+    si:dependsOn res:StoreNext, res:Index .
+res:Ledger a si:Package ; rdfs:label "ledger 4.0.0" ; si:packageName "ledger" ;
+    si:rawVersion "4.0.0" ; si:license res:Apache ; si:maintainer res:Commerce ;
+    si:dependsOn res:Store, res:Decimal .
+res:Charts a si:Package ; rdfs:label "charts 2.5.0" ; si:packageName "charts" ;
+    si:rawVersion "2.5.0" ; si:license res:GPL ; si:maintainer res:Insights ;
+    si:dependsOn res:Palette, res:Codec .
+res:Stream a si:Package ; rdfs:label "stream 1.8.0" ; si:packageName "stream" ;
+    si:rawVersion "1.8.0" ; si:license res:MIT ; si:maintainer res:Platform ;
+    si:dependsOn res:Transport, res:Queue .
+res:Export a si:Package ; rdfs:label "export 2.1.0" ; si:packageName "export" ;
+    si:rawVersion "2.1.0" ; si:license res:MPL ; si:maintainer res:Insights ;
+    si:dependsOn res:CodecNext, res:ArchiveIO .
+res:Identity a si:Package ; rdfs:label "identity 3.4.0" ; si:packageName "identity" ;
+    si:rawVersion "3.4.0" ; si:license res:Apache ; si:maintainer res:Trust ;
+    si:dependsOn res:Keys, res:StoreNext .
+res:Store a si:Package ; rdfs:label "store 1.9.0" ; si:packageName "store" ;
+    si:rawVersion "1.9.0" ; si:license res:MIT ; si:maintainer res:Platform ;
+    si:dependsOn res:Codec, res:Lock .
+res:StoreNext a si:Package ; rdfs:label "store 2.1.0" ; si:packageName "store" ;
+    si:rawVersion "2.1.0" ; si:license res:MIT ; si:maintainer res:Platform ;
+    si:dependsOn res:CodecNext, res:Lock .
+res:Transport a si:Package ; rdfs:label "transport 3.1.0" ; si:packageName "transport" ;
+    si:rawVersion "3.1.0" ; si:license res:Apache ; si:maintainer res:Platform ;
+    si:dependsOn res:Codec, res:Keys .
+res:TransportNext a si:Package ; rdfs:label "transport 3.2.0" ; si:packageName "transport" ;
+    si:rawVersion "3.2.0" ; si:license res:Apache ; si:maintainer res:Platform ;
+    si:dependsOn res:CodecNext, res:Keys .
+res:Codec a si:Package ; rdfs:label "codec 1.3.0" ; si:packageName "codec" ;
+    si:rawVersion "1.3.0" ; si:license res:MPL ; si:maintainer res:Platform ;
+    si:dependsOn res:Bytes .
+res:CodecNext a si:Package ; rdfs:label "codec 1.4.0" ; si:packageName "codec" ;
+    si:rawVersion "1.4.0" ; si:license res:MPL ; si:maintainer res:Platform ;
+    si:dependsOn res:Bytes .
+res:Keys a si:Package ; rdfs:label "keys 2.3.1" ; si:packageName "keys" ;
+    si:rawVersion "2.3.1" ; si:license res:Apache ; si:maintainer res:Trust ;
+    si:dependsOn res:Bytes .
+res:Queue a si:Package ; rdfs:label "queue 1.0.0" ; si:packageName "queue" ;
+    si:rawVersion "1.0.0" ; si:license res:MIT ; si:maintainer res:Platform ;
+    si:dependsOn res:Lock .
+res:ArchiveIO a si:Package ; rdfs:label "archive-io 1.3.0" ; si:packageName "archive-io" ;
+    si:rawVersion "1.3.0" ; si:license res:MIT ;
+    si:dependsOn res:Bytes .
+res:Bytes a si:Package ; rdfs:label "bytes 5.0.0" ; si:packageName "bytes" ;
+    si:rawVersion "5.0.0" ; si:license res:MIT ; si:maintainer res:Platform .
+res:Lock a si:Package ; rdfs:label "lock 2.0.0" ; si:packageName "lock" ;
+    si:rawVersion "2.0.0" ; si:license res:MIT ; si:maintainer res:Platform .
+res:Index a si:Package ; rdfs:label "index 1.2.0" ; si:packageName "index" ;
+    si:rawVersion "1.2.0" ; si:license res:GPL ;
+    si:dependsOn res:Bytes .
+res:Decimal a si:Package ; rdfs:label "decimal 1.4.0" ; si:packageName "decimal" ;
+    si:rawVersion "1.4.0" ; si:license res:Apache ; si:maintainer res:Commerce .
+res:Palette a si:Package ; rdfs:label "palette 1.0.0" ; si:packageName "palette" ;
+    si:rawVersion "1.0.0" ; si:license res:GPL .
+
+res:CVE1 a si:CVE ; si:advisoryId "CVE-2099-7001" ; si:severity 9.4 ;
+    si:affects res:Codec ; si:fixedIn "1.4.0" .
+res:CVE2 a si:CVE ; si:advisoryId "CVE-2099-7002" ; si:severity 7.6 ;
+    si:affects res:Transport ; si:fixedIn "3.2.0" .
+res:CVE3 a si:CVE ; si:advisoryId "CVE-2099-7003" ; si:severity 6.1 ;
+    si:affects res:Charts ; si:fixedIn "2.5.2" .
+res:CVE4 a si:CVE ; si:advisoryId "CVE-2099-7004" ; si:severity 8.2 ;
+    si:affects res:Store ; si:fixedIn "2.1.0" .
+res:CVE5 a si:CVE ; si:advisoryId "CVE-2099-7005" ; si:severity 4.6 ;
+    si:affects res:Index .
+res:CVE6 a si:CVE ; si:advisoryId "CVE-2099-7006" ; si:severity 5.0 ;
+    si:affects res:Transport ; si:fixedIn "3.1.1" .
+res:CVE7 a si:CVE ; si:advisoryId "CVE-2099-7007" ; si:severity 5.8 ;
+    si:affects res:CodecNext ; si:fixedIn "1.4.1" .

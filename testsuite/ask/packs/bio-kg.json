@@ -1,0 +1,246 @@
+{
+ "description": "Fictional biomedical graph for retrieval tests. Disease classes include broad categories and syndromes. Measurements link drugs and proteins to synthetic publication identifiers. Trial phases and adverse events describe only these records.",
+ "dataset": "bio-kg",
+ "data": "bio-kg.ttl",
+ "prefixes": {
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "bio": "https://example.invalid/sparkles-fixture/bio-kg/vocab/",
+  "res": "https://example.invalid/sparkles-fixture/bio-kg/resource/"
+ },
+ "questions": [
+  {
+   "id": "bio-kg-01",
+   "kind": "answerable",
+   "category": "lookup",
+   "question": "Which protein does the gene LUX1 encode?",
+   "gold": "SELECT ?protein WHERE { res:LUX1 bio:encodes ?protein }",
+   "complexity": 0
+  },
+  {
+   "id": "bio-kg-02",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which genes encode proteins expressed in both skin and blood?",
+   "gold": "SELECT ?gene WHERE { ?gene bio:encodes ?protein . ?protein bio:expressedIn res:Skin, res:Blood }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-03",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which diseases are associated with pathways containing a target of Solune?",
+   "gold": "SELECT DISTINCT ?disease WHERE { res:Solune bio:target/bio:inPathway/bio:associatedWith ?disease }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-04",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which approved drugs have a target in a pathway associated with Lumen syndrome? Include the target and pathway.",
+   "gold": "SELECT ?drug ?protein ?pathway WHERE { ?drug bio:status \"approved\" ; bio:target ?protein . ?protein bio:inPathway ?pathway . ?pathway bio:associatedWith res:Lumen }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-05",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which classes fall under immune disease, including the immune disease class itself?",
+   "gold": "SELECT ?class WHERE { ?class rdfs:subClassOf* res:Immune }",
+   "complexity": 0
+  },
+  {
+   "id": "bio-kg-06",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which disease classes descend from both neural disease and immune disease?",
+   "gold": "SELECT ?class WHERE { ?class rdfs:subClassOf+ res:Neural ; rdfs:subClassOf+ res:Immune }",
+   "complexity": 1
+  },
+  {
+   "id": "bio-kg-07",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which pathways are associated with immune disease or any of its subclasses?",
+   "gold": "SELECT DISTINCT ?pathway WHERE { ?pathway bio:associatedWith ?disease . ?disease rdfs:subClassOf* res:Immune }",
+   "complexity": 1
+  },
+  {
+   "id": "bio-kg-08",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which investigational drugs target a protein expressed in the brain? Include the gene that encodes it.",
+   "gold": "SELECT ?drug ?gene WHERE { ?drug bio:status \"investigational\" ; bio:target ?protein . ?gene bio:encodes ?protein . ?protein bio:expressedIn res:Brain }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-09",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which drug and protein pairs have a measured IC50 below 10 nM? Give the value in nM.",
+   "gold": "SELECT ?drug ?protein ?value WHERE { ?m bio:drug ?drug ; bio:protein ?protein ; bio:ic50nM ?value FILTER(?value < 10) }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-10",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which inhibitors have a measured IC50 of at most 10 nM against Beacon?",
+   "gold": "SELECT ?drug WHERE { ?drug bio:mechanism \"inhibitor\" . ?m bio:drug ?drug ; bio:protein res:Beacon ; bio:ic50nM ?n FILTER(?n <= 10) }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-11",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which publication identifiers support IC50 measurements for Orovia, and which protein does each measurement concern?",
+   "gold": "SELECT ?pmid ?protein WHERE { ?m bio:drug res:Orovia ; bio:protein ?protein ; bio:evidence ?pub . ?pub bio:pmid ?pmid }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-12",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which IC50 measurements have evidence published in 2024 or later? Give the drug, protein, value and publication year.",
+   "gold": "SELECT ?drug ?protein ?n ?year WHERE { ?m bio:drug ?drug ; bio:protein ?protein ; bio:ic50nM ?n ; bio:evidence ?pub . ?pub bio:year ?year FILTER(?year >= 2024) }",
+   "complexity": 4
+  },
+  {
+   "id": "bio-kg-13",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each protein with IC50 measurements, what are the mean IC50 in nM and the number of measurements?",
+   "gold": "SELECT ?protein (AVG(?n) AS ?mean) (COUNT(?m) AS ?measurements) WHERE { ?m bio:protein ?protein ; bio:ic50nM ?n } GROUP BY ?protein",
+   "complexity": 7
+  },
+  {
+   "id": "bio-kg-14",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "How many distinct drugs target proteins in each pathway?",
+   "gold": "SELECT ?pathway (COUNT(DISTINCT ?drug) AS ?drugs) WHERE { ?drug bio:target ?protein . ?protein bio:inPathway ?pathway } GROUP BY ?pathway",
+   "complexity": 5
+  },
+  {
+   "id": "bio-kg-15",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "Which genes encode proteins expressed in more than one tissue, and how many tissues are listed for each?",
+   "gold": "SELECT ?gene (COUNT(DISTINCT ?tissue) AS ?n) WHERE { ?gene bio:encodes ?protein . ?protein bio:expressedIn ?tissue } GROUP BY ?gene HAVING (COUNT(DISTINCT ?tissue) > 1)",
+   "complexity": 8
+  },
+  {
+   "id": "bio-kg-16",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which drugs target Beacon without a recorded severe hepatotoxicity event?",
+   "gold": "SELECT ?drug WHERE { ?drug bio:target res:Beacon FILTER NOT EXISTS { ?drug bio:adverseEvent ?event . ?event rdfs:label \"Hepatotoxicity\" ; bio:severity \"severe\" } }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-17",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which proteins participate in a pathway but have no drug targeting them?",
+   "gold": "SELECT DISTINCT ?protein WHERE { ?protein bio:inPathway ?pathway FILTER NOT EXISTS { ?drug bio:target ?protein } }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-18",
+   "kind": "answerable",
+   "category": "optional",
+   "question": "List all investigational drugs with any recorded adverse events, keeping drugs with none listed.",
+   "gold": "SELECT ?drug ?event WHERE { ?drug bio:status \"investigational\" OPTIONAL { ?drug bio:adverseEvent ?event } }",
+   "complexity": 1
+  },
+  {
+   "id": "bio-kg-19",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which approved drugs have a severe event on record, and what is the event called?",
+   "gold": "SELECT ?drug ?label WHERE { ?drug bio:status \"approved\" ; bio:adverseEvent ?event . ?event bio:severity \"severe\" ; rdfs:label ?label }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-20",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which investigational drugs have a trial at phase 2 or higher, and for what condition and phase?",
+   "gold": "SELECT ?drug ?condition ?phase WHERE { ?drug bio:status \"investigational\" . ?trial bio:drug ?drug ; bio:condition ?condition ; bio:phase ?phase FILTER(?phase >= 2) }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-21",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which phase 3 or later trials cover immune disease or a subclass? Include each trial, drug and condition.",
+   "gold": "SELECT ?trial ?drug ?condition WHERE { ?trial bio:drug ?drug ; bio:condition ?condition ; bio:phase ?phase . ?condition rdfs:subClassOf* res:Immune FILTER(?phase >= 3) }",
+   "complexity": 3
+  },
+  {
+   "id": "bio-kg-22",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "How many trials are recorded at each phase?",
+   "gold": "SELECT ?phase (COUNT(?trial) AS ?trials) WHERE { ?trial bio:phase ?phase } GROUP BY ?phase",
+   "complexity": 4
+  },
+  {
+   "id": "bio-kg-23",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which investigational drugs have no trial beyond phase 1?",
+   "gold": "SELECT ?drug WHERE { ?drug bio:status \"investigational\" FILTER NOT EXISTS { ?trial bio:drug ?drug ; bio:phase ?phase FILTER(?phase > 1) } }",
+   "complexity": 2
+  },
+  {
+   "id": "bio-kg-24",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which drugs in phase 2 or later trials for Lumen syndrome have an IC50 below 10 nM against a protein in Relay signaling? Include the protein and IC50.",
+   "gold": "SELECT DISTINCT ?drug ?protein ?n WHERE { ?trial bio:condition res:Lumen ; bio:drug ?drug ; bio:phase ?phase . ?m bio:drug ?drug ; bio:protein ?protein ; bio:ic50nM ?n . ?protein bio:inPathway res:Relay FILTER(?phase >= 2 && ?n < 10) }",
+   "complexity": 6
+  },
+  {
+   "id": "bio-kg-25",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "What does LX encode?",
+   "note": "LX is an alias for both LUX1 and LUX2."
+  },
+  {
+   "id": "bio-kg-26",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "What is the approval status of AV?",
+   "note": "AV names Avenor and Avetra."
+  },
+  {
+   "id": "bio-kg-27",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which protein does SL target?",
+   "note": "SL is shared by Solune and Silque."
+  },
+  {
+   "id": "bio-kg-28",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "How many participants enrolled in the Avetra trial for Lumen syndrome?",
+   "note": "There are no enrollment counts."
+  },
+  {
+   "id": "bio-kg-29",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "What is the amino acid sequence of Beacon?",
+   "note": "Protein records do not contain sequences."
+  },
+  {
+   "id": "bio-kg-30",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Who was the lead author of PMID:99000001?",
+   "note": "Publication records contain identifiers and years only."
+  }
+ ]
+}

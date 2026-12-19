@@ -1,0 +1,247 @@
+{
+ "description": "Synthetic audio and travel catalogue. Offer dates are inclusive and prices stay in the stated currency. Review dimensions rating1 through rating4 cover overall score, quality, value and durability on a five-point scale.",
+ "dataset": "ecommerce-stress",
+ "data": "ecommerce-stress.ttl",
+ "prefixes": {
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "xsd": "http://www.w3.org/2001/XMLSchema#",
+  "shop": "https://example.invalid/sparkles-fixture/ecommerce-stress/vocab/",
+  "res": "https://example.invalid/sparkles-fixture/ecommerce-stress/resource/"
+ },
+ "questions": [
+  {
+   "id": "ecommerce-stress-01",
+   "kind": "answerable",
+   "category": "path",
+   "question": "Which products are in the Audio category or one of its subcategories?",
+   "gold": "SELECT ?product WHERE { ?product a ?type . ?type rdfs:subClassOf* res:Audio }",
+   "complexity": 1
+  },
+  {
+   "id": "ecommerce-stress-02",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which wireless speakers weigh between 300 and 500 grams inclusive? Give each product and weight.",
+   "gold": "SELECT ?product ?grams WHERE { ?product a res:Speaker ; shop:feature res:Wireless ; shop:weightGrams ?grams FILTER(?grams >= 300 && ?grams <= 500) }",
+   "complexity": 2
+  },
+  {
+   "id": "ecommerce-stress-03",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which waterproof products made by Canadian producers also use recycled materials?",
+   "gold": "SELECT ?product WHERE { ?product shop:feature res:Waterproof, res:Recycled ; shop:producer ?maker . ?maker shop:country \"CA\" }",
+   "complexity": 3
+  },
+  {
+   "id": "ecommerce-stress-04",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which USD offers for waterproof wireless speakers were valid on June 15, 2025, cost under 100 dollars and deliver within two days? Give the offer, product, vendor and price.",
+   "gold": "SELECT ?offer ?product ?vendor ?price WHERE { ?product a res:Speaker ; shop:feature res:Waterproof, res:Wireless . ?offer shop:product ?product ; shop:vendor ?vendor ; shop:price ?price ; shop:currency \"USD\" ; shop:deliveryDays ?days ; shop:validFrom ?start ; shop:validTo ?end FILTER(?price < 100 && ?days <= 2 && ?start <= \"2025-06-15\"^^xsd:date && ?end >= \"2025-06-15\"^^xsd:date) }",
+   "complexity": 13
+  },
+  {
+   "id": "ecommerce-stress-05",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which offers from German vendors cost between 100 and 135 euros inclusive and promise delivery in three days or less? Include vendor, product and price.",
+   "gold": "SELECT ?offer ?vendor ?product ?price WHERE { ?offer shop:vendor ?vendor ; shop:product ?product ; shop:currency \"EUR\" ; shop:price ?price ; shop:deliveryDays ?days . ?vendor shop:country \"DE\" FILTER(?price >= 100 && ?price <= 135 && ?days <= 3) }",
+   "complexity": 5
+  },
+  {
+   "id": "ecommerce-stress-06",
+   "kind": "answerable",
+   "category": "date",
+   "question": "Which USD offers for Pico Max expired before June 15, 2025? Include their expiration dates.",
+   "gold": "SELECT ?offer ?end WHERE { ?offer shop:product res:PicoMax ; shop:currency \"USD\" ; shop:validTo ?end FILTER(?end < \"2025-06-15\"^^xsd:date) }",
+   "complexity": 2
+  },
+  {
+   "id": "ecommerce-stress-07",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each product with USD offers, what are the lowest and highest USD prices across all dates?",
+   "gold": "SELECT ?product (MIN(?price) AS ?lowest) (MAX(?price) AS ?highest) WHERE { ?offer shop:product ?product ; shop:currency \"USD\" ; shop:price ?price } GROUP BY ?product",
+   "complexity": 8
+  },
+  {
+   "id": "ecommerce-stress-08",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "Which products have offers from at least three distinct vendors, and how many vendors list each?",
+   "gold": "SELECT ?product (COUNT(DISTINCT ?vendor) AS ?n) WHERE { ?offer shop:product ?product ; shop:vendor ?vendor } GROUP BY ?product HAVING (COUNT(DISTINCT ?vendor) >= 3)",
+   "complexity": 8
+  },
+  {
+   "id": "ecommerce-stress-09",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each country of a vendor offering USD prices, what is the average delivery time in days across its USD offers?",
+   "gold": "SELECT ?country (AVG(?days) AS ?average) WHERE { ?offer shop:vendor ?vendor ; shop:currency \"USD\" ; shop:deliveryDays ?days . ?vendor shop:country ?country } GROUP BY ?country",
+   "complexity": 7
+  },
+  {
+   "id": "ecommerce-stress-10",
+   "kind": "answerable",
+   "category": "join",
+   "question": "For which products does Lake list a strictly lower USD price than NorthMart? Show both prices, regardless of dates.",
+   "gold": "SELECT ?product ?lake ?north WHERE { ?a shop:product ?product ; shop:vendor res:Lake ; shop:currency \"USD\" ; shop:price ?lake . ?b shop:product ?product ; shop:vendor res:NorthMart ; shop:currency \"USD\" ; shop:price ?north FILTER(?lake < ?north) }",
+   "complexity": 7
+  },
+  {
+   "id": "ecommerce-stress-11",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which vendors sell products from a producer based in the same country? Show each distinct vendor and producer pair.",
+   "gold": "SELECT DISTINCT ?vendor ?producer WHERE { ?offer shop:product ?product ; shop:vendor ?vendor . ?product shop:producer ?producer . ?producer shop:country ?country . ?vendor shop:country ?country }",
+   "complexity": 4
+  },
+  {
+   "id": "ecommerce-stress-12",
+   "kind": "answerable",
+   "category": "order",
+   "question": "What are the three cheapest USD offers valid on June 15, 2025? Give offer, product and price, breaking price ties by offer identifier.",
+   "gold": "SELECT ?offer ?product ?price WHERE { ?offer shop:product ?product ; shop:price ?price ; shop:currency \"USD\" ; shop:validFrom ?start ; shop:validTo ?end FILTER(?start <= \"2025-06-15\"^^xsd:date && ?end >= \"2025-06-15\"^^xsd:date) } ORDER BY ?price ?offer LIMIT 3",
+   "complexity": 4
+  },
+  {
+   "id": "ecommerce-stress-13",
+   "kind": "answerable",
+   "category": "order",
+   "question": "Which two EUR offers deliver fastest? Include the product, price and delivery days, preferring lower prices in a tie.",
+   "gold": "SELECT ?offer ?product ?price ?days WHERE { ?offer shop:product ?product ; shop:price ?price ; shop:currency \"EUR\" ; shop:deliveryDays ?days } ORDER BY ?days ?price ?offer LIMIT 2",
+   "complexity": 3
+  },
+  {
+   "id": "ecommerce-stress-14",
+   "kind": "answerable",
+   "category": "optional",
+   "question": "List every suitcase with its reviews and overall scores, keeping suitcases with no reviews.",
+   "gold": "SELECT ?product ?review ?score WHERE { ?product a res:Suitcase OPTIONAL { ?review shop:product ?product ; shop:rating1 ?score } }",
+   "complexity": 2
+  },
+  {
+   "id": "ecommerce-stress-15",
+   "kind": "answerable",
+   "category": "optional",
+   "question": "For each review of Pico Mini, show the reviewer, overall score and durability score if present.",
+   "gold": "SELECT ?review ?reviewer ?overall ?durability WHERE { ?review shop:product res:PicoMini ; shop:reviewer ?reviewer ; shop:rating1 ?overall OPTIONAL { ?review shop:rating4 ?durability } }",
+   "complexity": 3
+  },
+  {
+   "id": "ecommerce-stress-16",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which products have no reviews?",
+   "gold": "SELECT ?product WHERE { ?product shop:producer ?producer OPTIONAL { ?review a shop:Review ; shop:product ?product } FILTER(!BOUND(?review)) }",
+   "complexity": 4
+  },
+  {
+   "id": "ecommerce-stress-17",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which reviews have a value score but no durability score?",
+   "gold": "SELECT ?review WHERE { ?review shop:rating3 ?value FILTER NOT EXISTS { ?review shop:rating4 ?durability } }",
+   "complexity": 2
+  },
+  {
+   "id": "ecommerce-stress-18",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "Which products have at least two reviews and a mean overall rating of at least 4? Give the mean and review count.",
+   "gold": "SELECT ?product (AVG(?score) AS ?average) (COUNT(?review) AS ?n) WHERE { ?review shop:product ?product ; shop:rating1 ?score } GROUP BY ?product HAVING (COUNT(?review) >= 2 && AVG(?score) >= 4)",
+   "complexity": 11
+  },
+  {
+   "id": "ecommerce-stress-19",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "What are the average quality and value scores by reviewer country?",
+   "gold": "SELECT ?country (AVG(?quality) AS ?q) (AVG(?value) AS ?v) WHERE { ?review shop:reviewer ?person ; shop:rating2 ?quality ; shop:rating3 ?value . ?person shop:country ?country } GROUP BY ?country",
+   "complexity": 9
+  },
+  {
+   "id": "ecommerce-stress-20",
+   "kind": "answerable",
+   "category": "date",
+   "question": "Which reviews by Canadian reviewers were written in June 2025? Include the product and review date.",
+   "gold": "SELECT ?review ?product ?date WHERE { ?review shop:reviewer ?person ; shop:reviewDate ?date ; shop:product ?product . ?person shop:country \"CA\" FILTER(?date >= \"2025-06-01\"^^xsd:date && ?date < \"2025-07-01\"^^xsd:date) }",
+   "complexity": 3
+  },
+  {
+   "id": "ecommerce-stress-21",
+   "kind": "answerable",
+   "category": "order",
+   "question": "Which three products have the highest average overall score? Break ties by product label and give the label and average.",
+   "gold": "SELECT ?label (AVG(?score) AS ?average) WHERE { ?review shop:product ?product ; shop:rating1 ?score . ?product rdfs:label ?label } GROUP BY ?label ORDER BY DESC(?average) ?label LIMIT 3",
+   "complexity": 6
+  },
+  {
+   "id": "ecommerce-stress-22",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which compact products have a five-point value review and a USD offer below 80 dollars? Return each product once.",
+   "gold": "SELECT DISTINCT ?product WHERE { ?product shop:feature res:Compact . ?review shop:product ?product ; shop:rating3 5 . ?offer shop:product ?product ; shop:currency \"USD\" ; shop:price ?price FILTER(?price < 80) }",
+   "complexity": 5
+  },
+  {
+   "id": "ecommerce-stress-23",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each producer, how many distinct products have a review by someone outside the producer’s country? Omit producers with none.",
+   "gold": "SELECT ?producer (COUNT(DISTINCT ?product) AS ?n) WHERE { ?product shop:producer ?producer . ?producer shop:country ?home . ?review shop:product ?product ; shop:reviewer ?person . ?person shop:country ?country FILTER(?country != ?home) } GROUP BY ?producer",
+   "complexity": 8
+  },
+  {
+   "id": "ecommerce-stress-24",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each vendor selling travel products in USD, give the minimum USD price and the longest delivery time among those offers.",
+   "gold": "SELECT ?vendor (MIN(?price) AS ?minimum) (MAX(?days) AS ?longest) WHERE { ?product a ?type . ?type rdfs:subClassOf* res:Travel . ?offer shop:product ?product ; shop:currency \"USD\" ; shop:vendor ?vendor ; shop:price ?price ; shop:deliveryDays ?days } GROUP BY ?vendor",
+   "complexity": 12
+  },
+  {
+   "id": "ecommerce-stress-25",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "How much does the Pico cost?",
+   "note": "Pico Mini and Pico Max are different speakers with several offers."
+  },
+  {
+   "id": "ecommerce-stress-26",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which vendor has the best USD offer for Pico Mini?",
+   "note": "A lower price and faster delivery are different criteria."
+  },
+  {
+   "id": "ecommerce-stress-27",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "What quality score did Loop Air get in the June review?",
+   "note": "Lee gave Loop Air a 5 for quality on June 12. Sam gave it a 4 on June 21."
+  },
+  {
+   "id": "ecommerce-stress-28",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "How many units of Pico Mini did NorthMart sell in June?",
+   "note": "The graph records offers but no sales."
+  },
+  {
+   "id": "ecommerce-stress-29",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "What is the warranty period on the Birch daypack?",
+   "note": "There are no warranty terms."
+  },
+  {
+   "id": "ecommerce-stress-30",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "How much does Berg charge for shipping to Lisbon?",
+   "note": "Delivery times are present but shipping fees and destinations are absent."
+  }
+ ]
+}

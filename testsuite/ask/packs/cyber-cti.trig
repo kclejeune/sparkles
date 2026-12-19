@@ -1,0 +1,150 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix cti: <https://example.invalid/sparkles-fixture/cyber-cti/vocab/> .
+@prefix res: <https://example.invalid/sparkles-fixture/cyber-cti/resource/> .
+@prefix src: <https://example.invalid/sparkles-fixture/cyber-cti/graph/> .
+
+# Synthetic defensive inventory. All actors, campaigns, assets, CVEs and indicators are fictional.
+src:North a cti:Feed ; rdfs:label "North bulletin" .
+src:West a cti:Feed ; rdfs:label "West bulletin" .
+src:Assets a cti:Inventory ; rdfs:label "Asset inventory" .
+src:Log a cti:SightingLog ; rdfs:label "Sighting log" .
+
+src:North {
+    res:Oriole a cti:Actor ; rdfs:label "Gold Oriole" ; cti:alias "Finch", "Comet" .
+    res:Heron a cti:Actor ; rdfs:label "Grey Heron" ; cti:alias "Crane", "Slate" .
+    res:Drift a cti:Campaign ; rdfs:label "Drift North" ; cti:alias "Drift" ;
+        cti:actor res:Oriole ; cti:active true ; cti:technique res:T1059, res:T1082 ;
+        cti:malware res:Chime ; cti:relatedCVE res:CVE1, res:CVE2 .
+    res:Winter a cti:Campaign ; rdfs:label "Winter Lantern" ; cti:alias "Lantern" ;
+        cti:actor res:Heron ; cti:active false ; cti:technique res:T1059, res:T1105 ;
+        cti:malware res:Silk ; cti:relatedCVE res:CVE3 .
+    res:Glint a cti:Campaign ; rdfs:label "Glint" ; cti:actor res:Heron ;
+        cti:active true ; cti:technique res:T1082, res:T1105 ;
+        cti:malware res:Silk ; cti:relatedCVE res:CVE4 .
+    res:Chime a cti:Malware ; rdfs:label "Chime" ; cti:indicator res:I1, res:I2 .
+    res:Silk a cti:Malware ; rdfs:label "Silk" ; cti:indicator res:I3, res:I4 .
+}
+
+src:West {
+    res:Kite a cti:Actor ; rdfs:label "Red Kite" ; cti:alias "Finch", "Ember" .
+    res:Oriole a cti:Actor ; rdfs:label "Gold Oriole" ; cti:alias "Crane" .
+    res:Drift a cti:Campaign ; rdfs:label "Drift North" ; cti:alias "Drift" ;
+        cti:actor res:Oriole ; cti:active true ; cti:technique res:T1059, res:T1071 ;
+        cti:malware res:Chime ; cti:relatedCVE res:CVE1 .
+    res:South a cti:Campaign ; rdfs:label "Drift South" ; cti:alias "Drift" ;
+        cti:actor res:Kite ; cti:active true ; cti:technique res:T1059, res:T1041 ;
+        cti:malware res:Plume ; cti:relatedCVE res:CVE5 .
+    res:Summer a cti:Campaign ; rdfs:label "Summer Lantern" ; cti:alias "Lantern" ;
+        cti:actor res:Oriole ; cti:active false ; cti:technique res:T1005, res:T1071 ;
+        cti:malware res:Chime ; cti:relatedCVE res:CVE6 .
+    res:Fog a cti:Campaign ; rdfs:label "Morning Fog" ; cti:actor res:Kite ;
+        cti:active true ; cti:technique res:T1082, res:T1005 ;
+        cti:malware res:Echo ; cti:relatedCVE res:CVE2, res:CVE7 .
+    res:Chime a cti:Malware ; rdfs:label "Chime" ; cti:indicator res:I1, res:I5 .
+    res:Plume a cti:Malware ; rdfs:label "Plume" ; cti:indicator res:I6, res:I7 .
+    res:Echo a cti:Malware ; rdfs:label "Echo" ; cti:indicator res:I8, res:I9 .
+}
+
+# Shared terminology lives in the default graph.
+res:T1059 a cti:Technique ; cti:techniqueId "T1059" ; cti:tactic res:Execution .
+res:T1082 a cti:Technique ; cti:techniqueId "T1082" ; cti:tactic res:Discovery .
+res:T1105 a cti:Technique ; cti:techniqueId "T1105" ; cti:tactic res:CommandAndControl .
+res:T1071 a cti:Technique ; cti:techniqueId "T1071" ; cti:tactic res:CommandAndControl .
+res:T1041 a cti:Technique ; cti:techniqueId "T1041" ; cti:tactic res:Exfiltration .
+res:T1005 a cti:Technique ; cti:techniqueId "T1005" ; cti:tactic res:Collection .
+res:Execution a cti:Tactic ; rdfs:label "Execution" .
+res:Discovery a cti:Tactic ; rdfs:label "Discovery" .
+res:CommandAndControl a cti:Tactic ; rdfs:label "Command and Control" .
+res:Exfiltration a cti:Tactic ; rdfs:label "Exfiltration" .
+res:Collection a cti:Tactic ; rdfs:label "Collection" .
+
+res:CVE1 a cti:CVE ; cti:cveId "CVE-2099-8001" ; cti:cvss 9.8 .
+res:CVE2 a cti:CVE ; cti:cveId "CVE-2099-8002" ; cti:cvss 7.5 .
+res:CVE3 a cti:CVE ; cti:cveId "CVE-2099-8003" ; cti:cvss 9.1 .
+res:CVE4 a cti:CVE ; cti:cveId "CVE-2099-8004" ; cti:cvss 6.4 .
+res:CVE5 a cti:CVE ; cti:cveId "CVE-2099-8005" ; cti:cvss 8.6 .
+res:CVE6 a cti:CVE ; cti:cveId "CVE-2099-8006" ; cti:cvss 4.5 .
+res:CVE7 a cti:CVE ; cti:cveId "CVE-2099-8007" ; cti:cvss 7.0 .
+
+res:I1 a cti:Indicator ; cti:value "signal-1.invalid" .
+res:I2 a cti:Indicator ; cti:value "signal-2.invalid" .
+res:I3 a cti:Indicator ; cti:value "signal-3.invalid" .
+res:I4 a cti:Indicator ; cti:value "signal-4.invalid" .
+res:I5 a cti:Indicator ; cti:value "signal-5.invalid" .
+res:I6 a cti:Indicator ; cti:value "signal-6.invalid" .
+res:I7 a cti:Indicator ; cti:value "signal-7.invalid" .
+res:I8 a cti:Indicator ; cti:value "signal-8.invalid" .
+res:I9 a cti:Indicator ; cti:value "signal-9.invalid" .
+
+src:Assets {
+    res:EdgeA a cti:Asset ; rdfs:label "EdgeA" ; cti:owner "Web" ;
+        cti:internetFacing true ; cti:unpatched res:CVE1, res:CVE4 ; cti:patched res:CVE2 .
+    res:EdgeB a cti:Asset ; rdfs:label "EdgeB" ; cti:owner "Web" ;
+        cti:internetFacing true ; cti:patched res:CVE1, res:CVE2 .
+    res:Portal a cti:Asset ; rdfs:label "Portal" ; cti:owner "Web" ;
+        cti:internetFacing true ; cti:unpatched res:CVE2, res:CVE5 ; cti:patched res:CVE3 .
+    res:Mirror a cti:Asset ; rdfs:label "Mirror" ; cti:owner "Ops" ;
+        cti:internetFacing true ; cti:unpatched res:CVE3 ; cti:patched res:CVE1 .
+    res:Proxy a cti:Asset ; rdfs:label "Proxy" ; cti:owner "Ops" ;
+        cti:internetFacing true ; cti:unpatched res:CVE5, res:CVE7 ; cti:patched res:CVE4 .
+    res:Cache a cti:Asset ; rdfs:label "Cache" ; cti:owner "Ops" ;
+        cti:internetFacing false ; cti:unpatched res:CVE1, res:CVE5 .
+    res:DeskA a cti:Asset ; rdfs:label "DeskA" ; cti:owner "Finance" ;
+        cti:internetFacing false ; cti:unpatched res:CVE2, res:CVE4 ; cti:patched res:CVE1 .
+    res:DeskB a cti:Asset ; rdfs:label "DeskB" ; cti:owner "Finance" ;
+        cti:internetFacing false ; cti:patched res:CVE4, res:CVE5 .
+    res:DeskC a cti:Asset ; rdfs:label "DeskC" ; cti:owner "Finance" ;
+        cti:internetFacing false ; cti:unpatched res:CVE6, res:CVE7 .
+    res:Vault a cti:Asset ; rdfs:label "Vault" ; cti:owner "Ops" ;
+        cti:internetFacing false ; cti:unpatched res:CVE3, res:CVE4 ; cti:patched res:CVE7 .
+    res:Relay a cti:Asset ; rdfs:label "Relay" ; cti:owner "Web" ;
+        cti:internetFacing true ; cti:unpatched res:CVE7 ; cti:patched res:CVE5 .
+    res:Build a cti:Asset ; rdfs:label "Build" ; cti:owner "Ops" ;
+        cti:internetFacing false ; cti:patched res:CVE1, res:CVE3 .
+}
+
+src:Log {
+    res:Sighting1 a cti:Sighting ; cti:asset res:EdgeA ; cti:indicator res:I1 ;
+        cti:seenAt "2025-03-30T09:00:00Z"^^xsd:dateTime .
+    res:Sighting2 a cti:Sighting ; cti:asset res:Portal ; cti:indicator res:I6 ;
+        cti:seenAt "2025-03-31T22:00:00Z"^^xsd:dateTime .
+    res:Sighting3 a cti:Sighting ; cti:asset res:Mirror ; cti:indicator res:I3 ;
+        cti:seenAt "2025-03-31T23:00:00Z"^^xsd:dateTime .
+    res:Sighting4 a cti:Sighting ; cti:asset res:EdgeA ; cti:indicator res:I1 ;
+        cti:seenAt "2025-04-01T00:00:00Z"^^xsd:dateTime .
+    res:Sighting5 a cti:Sighting ; cti:asset res:EdgeA ; cti:indicator res:I2 ;
+        cti:seenAt "2025-04-01T09:00:00Z"^^xsd:dateTime .
+    res:Sighting6 a cti:Sighting ; cti:asset res:DeskA ; cti:indicator res:I4 ;
+        cti:seenAt "2025-04-01T10:00:00Z"^^xsd:dateTime .
+    res:Sighting7 a cti:Sighting ; cti:asset res:Portal ; cti:indicator res:I6 ;
+        cti:seenAt "2025-04-01T11:00:00Z"^^xsd:dateTime .
+    res:Sighting8 a cti:Sighting ; cti:asset res:Proxy ; cti:indicator res:I7 ;
+        cti:seenAt "2025-04-01T15:00:00Z"^^xsd:dateTime .
+    res:Sighting9 a cti:Sighting ; cti:asset res:Cache ; cti:indicator res:I5 ;
+        cti:seenAt "2025-04-01T18:00:00Z"^^xsd:dateTime .
+    res:Sighting10 a cti:Sighting ; cti:asset res:EdgeA ; cti:indicator res:I1 ;
+        cti:seenAt "2025-04-02T04:00:00Z"^^xsd:dateTime .
+    res:Sighting11 a cti:Sighting ; cti:asset res:Relay ; cti:indicator res:I8 ;
+        cti:seenAt "2025-04-02T12:00:00Z"^^xsd:dateTime .
+    res:Sighting12 a cti:Sighting ; cti:asset res:Portal ; cti:indicator res:I6 ;
+        cti:seenAt "2025-04-02T20:00:00Z"^^xsd:dateTime .
+    res:Sighting13 a cti:Sighting ; cti:asset res:DeskB ; cti:indicator res:I3 ;
+        cti:seenAt "2025-04-02T21:00:00Z"^^xsd:dateTime .
+    res:Sighting14 a cti:Sighting ; cti:asset res:EdgeB ; cti:indicator res:I2 ;
+        cti:seenAt "2025-04-02T23:00:00Z"^^xsd:dateTime .
+    res:Sighting15 a cti:Sighting ; cti:asset res:Cache ; cti:indicator res:I1 ;
+        cti:seenAt "2025-04-03T00:00:00Z"^^xsd:dateTime .
+    res:Sighting16 a cti:Sighting ; cti:asset res:Portal ; cti:indicator res:I7 ;
+        cti:seenAt "2025-04-03T02:00:00Z"^^xsd:dateTime .
+    res:Sighting17 a cti:Sighting ; cti:asset res:DeskA ; cti:indicator res:I4 ;
+        cti:seenAt "2025-04-03T13:00:00Z"^^xsd:dateTime .
+    res:Sighting18 a cti:Sighting ; cti:asset res:Vault ; cti:indicator res:I3 ;
+        cti:seenAt "2025-04-04T05:00:00Z"^^xsd:dateTime .
+    res:Sighting19 a cti:Sighting ; cti:asset res:EdgeA ; cti:indicator res:I5 ;
+        cti:seenAt "2025-04-05T16:00:00Z"^^xsd:dateTime .
+    res:Sighting20 a cti:Sighting ; cti:asset res:Relay ; cti:indicator res:I8 ;
+        cti:seenAt "2025-04-06T09:00:00Z"^^xsd:dateTime .
+    res:Sighting21 a cti:Sighting ; cti:asset res:Proxy ; cti:indicator res:I6 ;
+        cti:seenAt "2025-04-06T12:00:00Z"^^xsd:dateTime .
+}

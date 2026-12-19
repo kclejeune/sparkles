@@ -1,0 +1,127 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix bio: <https://example.invalid/sparkles-fixture/bio-kg/vocab/> .
+@prefix res: <https://example.invalid/sparkles-fixture/bio-kg/resource/> .
+
+# Fictional entities and evidence identifiers for retrieval tests only.
+res:Disease a rdfs:Class ; rdfs:label "Disease" .
+res:Immune a rdfs:Class ; rdfs:label "Immune disease" ; rdfs:subClassOf res:Disease .
+res:Inflammatory a rdfs:Class ; rdfs:label "Inflammatory disease" ; rdfs:subClassOf res:Immune .
+res:Metabolic a rdfs:Class ; rdfs:label "Metabolic disease" ; rdfs:subClassOf res:Disease .
+res:Neural a rdfs:Class ; rdfs:label "Neural disease" ; rdfs:subClassOf res:Disease .
+res:Lumen a rdfs:Class ; rdfs:label "Lumen syndrome" ; rdfs:subClassOf res:Inflammatory .
+res:Wisp a rdfs:Class ; rdfs:label "Wisp syndrome" ; rdfs:subClassOf res:Immune .
+res:Vale a rdfs:Class ; rdfs:label "Vale syndrome" ; rdfs:subClassOf res:Metabolic .
+res:Crest a rdfs:Class ; rdfs:label "Crest syndrome" ; rdfs:subClassOf res:Neural, res:Inflammatory .
+res:Dune a rdfs:Class ; rdfs:label "Dune syndrome" ; rdfs:subClassOf res:Neural .
+
+res:Relay a bio:Pathway ; rdfs:label "Relay signaling" ; bio:associatedWith res:Lumen, res:Wisp .
+res:Switch a bio:Pathway ; rdfs:label "Switch signaling" ; bio:associatedWith res:Crest, res:Immune .
+res:Flux a bio:Pathway ; rdfs:label "Flux regulation" ; bio:associatedWith res:Vale, res:Lumen .
+res:Pulse a bio:Pathway ; rdfs:label "Pulse signaling" ; bio:associatedWith res:Dune, res:Crest .
+res:Storage a bio:Pathway ; rdfs:label "Storage regulation" ; bio:associatedWith res:Vale .
+
+res:Liver a bio:Tissue ; rdfs:label "Liver" .
+res:Brain a bio:Tissue ; rdfs:label "Brain" .
+res:Skin a bio:Tissue ; rdfs:label "Skin" .
+res:Blood a bio:Tissue ; rdfs:label "Blood" .
+res:Kidney a bio:Tissue ; rdfs:label "Kidney" .
+
+res:LUX1 a bio:Gene ; rdfs:label "LUX1" ; bio:alias "LX" ; bio:encodes res:Beacon .
+res:Beacon a bio:Protein ; rdfs:label "Beacon" ; bio:inPathway res:Relay, res:Switch ;
+    bio:expressedIn res:Skin, res:Blood .
+res:LUX2 a bio:Gene ; rdfs:label "LUX2" ; bio:alias "LX" ; bio:encodes res:Lantern .
+res:Lantern a bio:Protein ; rdfs:label "Lantern" ; bio:inPathway res:Relay ;
+    bio:expressedIn res:Skin, res:Liver .
+res:ORA1 a bio:Gene ; rdfs:label "ORA1" ; bio:alias "OR" ; bio:encodes res:Orbit .
+res:Orbit a bio:Protein ; rdfs:label "Orbit" ; bio:inPathway res:Switch, res:Pulse ;
+    bio:expressedIn res:Brain, res:Blood .
+res:FEN3 a bio:Gene ; rdfs:label "FEN3" ; bio:alias "FN" ; bio:encodes res:Fen .
+res:Fen a bio:Protein ; rdfs:label "Fen" ; bio:inPathway res:Flux ;
+    bio:expressedIn res:Liver, res:Kidney .
+res:NIM2 a bio:Gene ; rdfs:label "NIM2" ; bio:alias "NM" ; bio:encodes res:Nimbus .
+res:Nimbus a bio:Protein ; rdfs:label "Nimbus" ; bio:inPathway res:Pulse ;
+    bio:expressedIn res:Brain .
+res:FEN4 a bio:Gene ; rdfs:label "FEN4" ; bio:alias "FN" ; bio:encodes res:Marsh .
+res:Marsh a bio:Protein ; rdfs:label "Marsh" ; bio:inPathway res:Storage, res:Flux ;
+    bio:expressedIn res:Liver, res:Blood .
+res:TIL1 a bio:Gene ; rdfs:label "TIL1" ; bio:alias "TL" ; bio:encodes res:Tiller .
+res:Tiller a bio:Protein ; rdfs:label "Tiller" ; bio:inPathway res:Storage ;
+    bio:expressedIn res:Kidney .
+res:NIM5 a bio:Gene ; rdfs:label "NIM5" ; bio:alias "NS" ; bio:encodes res:Mist .
+res:Mist a bio:Protein ; rdfs:label "Mist" ; bio:inPathway res:Pulse, res:Switch ;
+    bio:expressedIn res:Brain, res:Skin .
+
+res:LiverSevere a bio:AdverseEvent ; rdfs:label "Hepatotoxicity" ; bio:severity "severe" .
+res:LiverMild a bio:AdverseEvent ; rdfs:label "Hepatotoxicity" ; bio:severity "mild" .
+res:Rash a bio:AdverseEvent ; rdfs:label "Rash" ; bio:severity "mild" .
+res:Fatigue a bio:AdverseEvent ; rdfs:label "Fatigue" ; bio:severity "moderate" .
+res:Nausea a bio:AdverseEvent ; rdfs:label "Nausea" ; bio:severity "mild" .
+res:Vertigo a bio:AdverseEvent ; rdfs:label "Vertigo" ; bio:severity "severe" .
+
+res:Avenor a bio:Drug ; rdfs:label "Avenor" ; bio:alias "AV" ; bio:status "approved" ;
+    bio:mechanism "inhibitor" ; bio:target res:Beacon, res:Lantern ; bio:adverseEvent res:LiverMild, res:Rash .
+res:Avetra a bio:Drug ; rdfs:label "Avetra" ; bio:alias "AV" ; bio:status "investigational" ;
+    bio:mechanism "inhibitor" ; bio:target res:Beacon ; bio:adverseEvent res:LiverSevere, res:Fatigue .
+res:Solune a bio:Drug ; rdfs:label "Solune" ; bio:alias "SL" ; bio:status "investigational" ;
+    bio:mechanism "antagonist" ; bio:target res:Beacon, res:Orbit ; bio:adverseEvent res:Nausea .
+res:Kestrel a bio:Drug ; rdfs:label "Kestrel" ; bio:alias "KT" ; bio:status "approved" ;
+    bio:mechanism "agonist" ; bio:target res:Nimbus ; bio:adverseEvent res:Vertigo .
+res:Mireva a bio:Drug ; rdfs:label "Mireva" ; bio:alias "MR" ; bio:status "approved" ;
+    bio:mechanism "inhibitor" ; bio:target res:Marsh, res:Fen ; bio:adverseEvent res:Fatigue .
+res:Ternol a bio:Drug ; rdfs:label "Ternol" ; bio:alias "TN" ; bio:status "investigational" ;
+    bio:mechanism "agonist" ; bio:target res:Tiller .
+res:Silque a bio:Drug ; rdfs:label "Silque" ; bio:alias "SL" ; bio:status "approved" ;
+    bio:mechanism "antagonist" ; bio:target res:Orbit ; bio:adverseEvent res:Rash .
+res:Orovia a bio:Drug ; rdfs:label "Orovia" ; bio:alias "OV" ; bio:status "investigational" ;
+    bio:mechanism "inhibitor" ; bio:target res:Lantern, res:Fen ; bio:adverseEvent res:LiverSevere .
+res:Dorsen a bio:Drug ; rdfs:label "Dorsen" ; bio:alias "DS" ; bio:status "investigational" ;
+    bio:mechanism "inhibitor" ; bio:target res:Nimbus .
+res:Quilla a bio:Drug ; rdfs:label "Quilla" ; bio:alias "QL" ; bio:status "approved" ;
+    bio:mechanism "inhibitor" ; bio:target res:Beacon ; bio:adverseEvent res:Nausea .
+
+# Each measurement belongs to a single drug and protein pair.
+res:Measure1 a bio:Measurement ; bio:drug res:Avenor ; bio:protein res:Beacon ;
+    bio:ic50nM 8.5 ; bio:evidence res:Paper1 .
+res:Measure2 a bio:Measurement ; bio:drug res:Avenor ; bio:protein res:Lantern ;
+    bio:ic50nM 23.5 ; bio:evidence res:Paper1 .
+res:Measure3 a bio:Measurement ; bio:drug res:Avetra ; bio:protein res:Beacon ;
+    bio:ic50nM 12.0 ; bio:evidence res:Paper2 .
+res:Measure4 a bio:Measurement ; bio:drug res:Solune ; bio:protein res:Beacon ;
+    bio:ic50nM 7.0 ; bio:evidence res:Paper3 .
+res:Measure5 a bio:Measurement ; bio:drug res:Solune ; bio:protein res:Orbit ;
+    bio:ic50nM 45.0 ; bio:evidence res:Paper3 .
+res:Measure6 a bio:Measurement ; bio:drug res:Mireva ; bio:protein res:Marsh ;
+    bio:ic50nM 30.0 ; bio:evidence res:Paper4 .
+res:Measure7 a bio:Measurement ; bio:drug res:Mireva ; bio:protein res:Fen ;
+    bio:ic50nM 10.0 ; bio:evidence res:Paper4 .
+res:Measure8 a bio:Measurement ; bio:drug res:Orovia ; bio:protein res:Fen ;
+    bio:ic50nM 40.0 ; bio:evidence res:Paper5 .
+res:Measure9 a bio:Measurement ; bio:drug res:Orovia ; bio:protein res:Lantern ;
+    bio:ic50nM 6.5 ; bio:evidence res:Paper5 .
+res:Measure10 a bio:Measurement ; bio:drug res:Dorsen ; bio:protein res:Nimbus ;
+    bio:ic50nM 90.0 ; bio:evidence res:Paper6 .
+res:Measure11 a bio:Measurement ; bio:drug res:Quilla ; bio:protein res:Beacon ;
+    bio:ic50nM 4.5 ; bio:evidence res:Paper7 .
+
+res:Paper1 a bio:Publication ; bio:pmid "PMID:99000001" ; bio:year 2020 .
+res:Paper2 a bio:Publication ; bio:pmid "PMID:99000002" ; bio:year 2023 .
+res:Paper3 a bio:Publication ; bio:pmid "PMID:99000003" ; bio:year 2024 .
+res:Paper4 a bio:Publication ; bio:pmid "PMID:99000004" ; bio:year 2019 .
+res:Paper5 a bio:Publication ; bio:pmid "PMID:99000005" ; bio:year 2024 .
+res:Paper6 a bio:Publication ; bio:pmid "PMID:99000006" ; bio:year 2025 .
+res:Paper7 a bio:Publication ; bio:pmid "PMID:99000007" ; bio:year 2021 .
+
+res:Trial1 a bio:Trial ; bio:drug res:Avenor ; bio:condition res:Lumen ; bio:phase 3 .
+res:Trial2 a bio:Trial ; bio:drug res:Avenor ; bio:condition res:Wisp ; bio:phase 4 .
+res:Trial3 a bio:Trial ; bio:drug res:Avetra ; bio:condition res:Lumen ; bio:phase 2 .
+res:Trial4 a bio:Trial ; bio:drug res:Solune ; bio:condition res:Crest ; bio:phase 2 .
+res:Trial5 a bio:Trial ; bio:drug res:Solune ; bio:condition res:Wisp ; bio:phase 1 .
+res:Trial6 a bio:Trial ; bio:drug res:Kestrel ; bio:condition res:Dune ; bio:phase 4 .
+res:Trial7 a bio:Trial ; bio:drug res:Mireva ; bio:condition res:Vale ; bio:phase 3 .
+res:Trial8 a bio:Trial ; bio:drug res:Ternol ; bio:condition res:Vale ; bio:phase 1 .
+res:Trial9 a bio:Trial ; bio:drug res:Silque ; bio:condition res:Crest ; bio:phase 3 .
+res:Trial10 a bio:Trial ; bio:drug res:Orovia ; bio:condition res:Lumen ; bio:phase 3 .
+res:Trial11 a bio:Trial ; bio:drug res:Dorsen ; bio:condition res:Dune ; bio:phase 2 .
+res:Trial12 a bio:Trial ; bio:drug res:Quilla ; bio:condition res:Wisp ; bio:phase 3 .
+res:Trial13 a bio:Trial ; bio:drug res:Mireva ; bio:condition res:Lumen ; bio:phase 2 .
+res:Trial14 a bio:Trial ; bio:drug res:Dorsen ; bio:condition res:Crest ; bio:phase 1 .

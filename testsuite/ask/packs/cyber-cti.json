@@ -1,0 +1,248 @@
+{
+ "description": "Fictional threat reports from North and West, an asset inventory with per-CVE patch status and a UTC sighting log. The default graph holds shared identifiers, tactics and CVSS scores. A campaign exposure means a matching unpatched CVE in the inventory.",
+ "dataset": "cyber-cti",
+ "data": "cyber-cti.trig",
+ "prefixes": {
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "xsd": "http://www.w3.org/2001/XMLSchema#",
+  "cti": "https://example.invalid/sparkles-fixture/cyber-cti/vocab/",
+  "res": "https://example.invalid/sparkles-fixture/cyber-cti/resource/",
+  "src": "https://example.invalid/sparkles-fixture/cyber-cti/graph/"
+ },
+ "questions": [
+  {
+   "id": "cyber-cti-01",
+   "kind": "answerable",
+   "category": "lookup",
+   "question": "Which named graphs are intelligence feeds, and what are their labels?",
+   "gold": "SELECT ?graph ?label WHERE { ?graph a cti:Feed ; rdfs:label ?label }",
+   "complexity": 1
+  },
+  {
+   "id": "cyber-cti-02",
+   "kind": "answerable",
+   "category": "graph",
+   "question": "Which feeds attribute Drift North to Gold Oriole?",
+   "gold": "SELECT ?feed WHERE { GRAPH ?feed { res:Drift cti:actor res:Oriole } }",
+   "complexity": 0
+  },
+  {
+   "id": "cyber-cti-03",
+   "kind": "answerable",
+   "category": "graph",
+   "question": "Which aliases does each feed report for Gold Oriole?",
+   "gold": "SELECT ?feed ?alias WHERE { GRAPH ?feed { res:Oriole cti:alias ?alias } }",
+   "complexity": 0
+  },
+  {
+   "id": "cyber-cti-04",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "Which campaigns appear in at least two feeds, and in how many distinct feeds?",
+   "gold": "SELECT ?campaign (COUNT(DISTINCT ?feed) AS ?n) WHERE { GRAPH ?feed { ?campaign a cti:Campaign } } GROUP BY ?campaign HAVING (COUNT(DISTINCT ?feed) >= 2)",
+   "complexity": 7
+  },
+  {
+   "id": "cyber-cti-05",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which techniques are listed for Drift North by North but not West?",
+   "gold": "SELECT ?technique WHERE { GRAPH src:North { res:Drift cti:technique ?technique } FILTER NOT EXISTS { GRAPH src:West { res:Drift cti:technique ?technique } } }",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-06",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Across all feeds, which techniques occur in Gold Oriole campaigns but in no Grey Heron campaign?",
+   "gold": "SELECT DISTINCT ?technique WHERE { GRAPH ?feed { ?c cti:actor res:Oriole ; cti:technique ?technique } FILTER NOT EXISTS { GRAPH ?other { ?d cti:actor res:Heron ; cti:technique ?technique } } }",
+   "complexity": 3
+  },
+  {
+   "id": "cyber-cti-07",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which tactics are represented in Red Kite campaigns?",
+   "gold": "SELECT DISTINCT ?tactic WHERE { GRAPH ?feed { ?campaign cti:actor res:Kite ; cti:technique ?technique } ?technique cti:tactic ?tactic }",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-08",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which active campaigns use a technique in the Discovery tactic? Include each distinct campaign and actor pair.",
+   "gold": "SELECT DISTINCT ?campaign ?actor WHERE { GRAPH ?feed { ?campaign cti:actor ?actor ; cti:active true ; cti:technique ?t } ?t cti:tactic res:Discovery }",
+   "complexity": 3
+  },
+  {
+   "id": "cyber-cti-09",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which internet-facing assets have an unpatched CVE linked to an active campaign using T1059? List each asset once.",
+   "gold": "SELECT DISTINCT ?asset WHERE { GRAPH ?feed { ?campaign cti:active true ; cti:technique res:T1059 ; cti:relatedCVE ?cve } GRAPH src:Assets { ?asset cti:internetFacing true ; cti:unpatched ?cve } }",
+   "complexity": 4
+  },
+  {
+   "id": "cyber-cti-10",
+   "kind": "answerable",
+   "category": "join",
+   "question": "For each active campaign and exposed internal asset, which matching unpatched CVE has a CVSS score of at least 7?",
+   "gold": "SELECT DISTINCT ?campaign ?asset ?id WHERE { GRAPH ?feed { ?campaign cti:active true ; cti:relatedCVE ?cve } GRAPH src:Assets { ?asset cti:internetFacing false ; cti:unpatched ?cve } ?cve cti:cvss ?score ; cti:cveId ?id FILTER(?score >= 7) }",
+   "complexity": 5
+  },
+  {
+   "id": "cyber-cti-11",
+   "kind": "answerable",
+   "category": "filter",
+   "question": "Which CVE identifiers have a CVSS score of at least 9, and what are their scores?",
+   "gold": "SELECT ?id ?score WHERE { ?cve cti:cveId ?id ; cti:cvss ?score FILTER(?score >= 9) }",
+   "complexity": 1
+  },
+  {
+   "id": "cyber-cti-12",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "What is the maximum CVSS score for each asset with an unpatched CVE?",
+   "gold": "SELECT ?asset (MAX(?score) AS ?max) WHERE { GRAPH src:Assets { ?asset cti:unpatched ?cve } ?cve cti:cvss ?score } GROUP BY ?asset",
+   "complexity": 5
+  },
+  {
+   "id": "cyber-cti-13",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "For each owner, how many distinct assets have at least one unpatched CVE scoring 7 or higher?",
+   "gold": "SELECT ?owner (COUNT(DISTINCT ?asset) AS ?assets) WHERE { GRAPH src:Assets { ?asset cti:owner ?owner ; cti:unpatched ?cve } ?cve cti:cvss ?score FILTER(?score >= 7) } GROUP BY ?owner",
+   "complexity": 6
+  },
+  {
+   "id": "cyber-cti-14",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which internet-facing assets have no recorded unpatched CVEs?",
+   "gold": "SELECT ?asset WHERE { GRAPH src:Assets { ?asset cti:internetFacing true FILTER NOT EXISTS { ?asset cti:unpatched ?cve } } }",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-15",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which assets have patched CVE-2099-8001 but still have another CVE unpatched? Include the outstanding CVE identifier.",
+   "gold": "SELECT ?asset ?id WHERE { GRAPH src:Assets { ?asset cti:patched res:CVE1 ; cti:unpatched ?other } ?other cti:cveId ?id FILTER(?other != res:CVE1) }",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-16",
+   "kind": "answerable",
+   "category": "graph",
+   "question": "Which feeds associate which indicator values with the Chime family?",
+   "gold": "SELECT ?feed ?value WHERE { GRAPH ?feed { res:Chime cti:indicator ?ioc } ?ioc cti:value ?value }",
+   "complexity": 1
+  },
+  {
+   "id": "cyber-cti-17",
+   "kind": "answerable",
+   "category": "date",
+   "question": "Which sightings occurred on April 1 and 2, 2025 UTC? Give the asset, indicator and timestamp.",
+   "gold": "SELECT ?asset ?indicator ?time WHERE { GRAPH src:Log { ?s cti:asset ?asset ; cti:indicator ?indicator ; cti:seenAt ?time FILTER(?time >= \"2025-04-01T00:00:00Z\"^^xsd:dateTime && ?time < \"2025-04-03T00:00:00Z\"^^xsd:dateTime) } }",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-18",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "What are the earliest and latest sightings of each observed indicator?",
+   "gold": "SELECT ?indicator (MIN(?time) AS ?first) (MAX(?time) AS ?last) WHERE { GRAPH src:Log { ?s cti:indicator ?indicator ; cti:seenAt ?time } } GROUP BY ?indicator",
+   "complexity": 7
+  },
+  {
+   "id": "cyber-cti-19",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "Which assets have more than one sighting of the same indicator? Include the indicator and sighting count.",
+   "gold": "SELECT ?asset ?indicator (COUNT(?s) AS ?n) WHERE { GRAPH src:Log { ?s cti:asset ?asset ; cti:indicator ?indicator } } GROUP BY ?asset ?indicator HAVING (COUNT(?s) > 1)",
+   "complexity": 8
+  },
+  {
+   "id": "cyber-cti-20",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which internal assets have sightings of indicators associated with Chime in either feed?",
+   "gold": "SELECT DISTINCT ?asset WHERE { GRAPH ?feed { res:Chime cti:indicator ?ioc } GRAPH src:Log { ?s cti:asset ?asset ; cti:indicator ?ioc } GRAPH src:Assets { ?asset cti:internetFacing false } }",
+   "complexity": 3
+  },
+  {
+   "id": "cyber-cti-21",
+   "kind": "answerable",
+   "category": "join",
+   "question": "Which actors are linked to sightings on Portal through a campaign and its malware family in the same feed? Show each actor, campaign and family once.",
+   "gold": "SELECT DISTINCT ?actor ?campaign ?family WHERE { GRAPH src:Log { ?s cti:asset res:Portal ; cti:indicator ?ioc } GRAPH ?feed { ?campaign cti:actor ?actor ; cti:malware ?family . ?family cti:indicator ?ioc } }",
+   "complexity": 4
+  },
+  {
+   "id": "cyber-cti-22",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which indicator values reported for malware in West have no sightings?",
+   "gold": "SELECT DISTINCT ?value WHERE { GRAPH src:West { ?family a cti:Malware ; cti:indicator ?ioc } ?ioc cti:value ?value FILTER NOT EXISTS { GRAPH src:Log { ?s cti:indicator ?ioc } } }",
+   "complexity": 4
+  },
+  {
+   "id": "cyber-cti-23",
+   "kind": "answerable",
+   "category": "date",
+   "question": "Which three sightings occurred most recently? Give each asset, indicator and timestamp.",
+   "gold": "SELECT ?asset ?ioc ?time WHERE { GRAPH src:Log { ?s cti:asset ?asset ; cti:indicator ?ioc ; cti:seenAt ?time } } ORDER BY DESC(?time) ?s LIMIT 3",
+   "complexity": 2
+  },
+  {
+   "id": "cyber-cti-24",
+   "kind": "answerable",
+   "category": "aggregate",
+   "question": "How many sightings did each internet-facing asset with sightings have from April 1, 2025 UTC onward?",
+   "gold": "SELECT ?asset (COUNT(?s) AS ?n) WHERE { GRAPH src:Assets { ?asset cti:internetFacing true } GRAPH src:Log { ?s cti:asset ?asset ; cti:seenAt ?time FILTER(?time >= \"2025-04-01T00:00:00Z\"^^xsd:dateTime) } } GROUP BY ?asset",
+   "complexity": 6
+  },
+  {
+   "id": "cyber-cti-25",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which campaigns are attributed to Finch?",
+   "note": "Gold Oriole and Red Kite share this alias."
+  },
+  {
+   "id": "cyber-cti-26",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Who is behind Drift?",
+   "note": "Drift North and Drift South have different attributed actors."
+  },
+  {
+   "id": "cyber-cti-27",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which malware family does Lantern use?",
+   "note": "The alias covers Winter Lantern and Summer Lantern."
+  },
+  {
+   "id": "cyber-cti-28",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "When was the patch for CVE-2099-8001 installed on EdgeB?",
+   "note": "The inventory has patch status but no installation dates."
+  },
+  {
+   "id": "cyber-cti-29",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Which analyst wrote the North bulletin?",
+   "note": "Feed authors are absent."
+  },
+  {
+   "id": "cyber-cti-30",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "What operating system runs on DeskA?",
+   "note": "The asset graph contains no operating system information."
+  }
+ ]
+}
