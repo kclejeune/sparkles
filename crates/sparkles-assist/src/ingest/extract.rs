@@ -464,7 +464,7 @@ pub fn extract(
                 &prompt,
                 &schema,
                 r.ctx.deadline,
-                None,
+                Default::default(),
             ) {
                 Ok(ans) => {
                     r.usage.steps.push(ans.record);

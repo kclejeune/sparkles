@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::models::mock::{self, MockModel, Received};
-use crate::models::{Models, ModelsConfig, OutputSchema, Pair, Role, StepError, fenced};
+use crate::models::{
+    CallOptions, Models, ModelsConfig, OutputSchema, Pair, Prompt, Role, StepError, fenced,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -59,14 +61,16 @@ fn call(
     provider: &str,
     a: &BuildAdmission,
 ) -> Result<crate::models::Answer, crate::models::Failure> {
-    m.call_admitted(
+    m.call_prompt(
         Some(Role::Community),
         &pair(provider),
-        "system text",
-        "user text",
+        &Prompt::plain("system text", "user text"),
         &schema(),
         Instant::now() + Duration::from_secs(10),
-        Some(a),
+        CallOptions {
+            admission: Some(a),
+            ..Default::default()
+        },
     )
 }
 
@@ -473,14 +477,16 @@ fn counting_stays_within_the_deadline() {
     let l = ledger(1_000_000, 1_000_000);
     let a = BuildAdmission::new(l.clone(), Tokenizers::default(), &budget(true));
     let started = Instant::now();
-    let r = m.call_admitted(
+    let r = m.call_prompt(
         Some(Role::Community),
         &pair("p"),
-        "system text",
-        "user text",
+        &Prompt::plain("system text", "user text"),
         &schema(),
         Instant::now() + Duration::from_millis(300),
-        Some(&a),
+        CallOptions {
+            admission: Some(&a),
+            ..Default::default()
+        },
     );
     assert!(r.is_err(), "the deadline passed while counting");
     assert!(

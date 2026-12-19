@@ -9,7 +9,7 @@
 
 use super::{AskMode, Asking, prompts};
 use crate::mcp::errors::ToolError;
-use crate::models::{OutputSchema, Pair, Prompt, Role};
+use crate::models::{CallOptions, OutputSchema, Pair, Prompt, Role};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -964,15 +964,18 @@ impl Asking<'_, '_> {
                                 if fenced { Some(&fence) } else { None };
                             (
                                 gi,
-                                models.call_prompt_with_cancel_and_abandoned(
+                                models.call_prompt(
                                     Some(Role::Summarize),
                                     &pair,
                                     &Prompt::plain(MAP_SYSTEM, &user),
                                     schema,
                                     deadline,
-                                    admission,
-                                    Some(cancel),
-                                    Some(on_abandoned),
+                                    CallOptions {
+                                        admission,
+                                        cancel: Some(cancel),
+                                        on_abandoned: Some(on_abandoned),
+                                        ..Default::default()
+                                    },
                                 ),
                             )
                         })

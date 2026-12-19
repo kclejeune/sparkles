@@ -435,9 +435,31 @@ impl ProviderConfig {
         }
     }
 
+    fn is_gemini_model(model: &str) -> bool {
+        model.starts_with("gemini-")
+    }
+
+    /// Gemini turns require an explicit opt-in, including on compatible proxies.
+    pub fn gemini_turns(&self, model: &str) -> bool {
+        Self::is_gemini_model(model) && self.follows_up()
+    }
+
+    /// Only Google's endpoint and its evaluation proxy accept this extension.
+    pub(super) fn gemini_cache_opt_out(&self, model: &str, role: Option<Role>) -> bool {
+        // Probes and single answers have no reusable follow-up. Extraction and
+        // community batches can share prefixes just like drafts and repairs.
+        let one_off = matches!(
+            role,
+            None | Some(Role::Summarize | Role::Explain | Role::Optimize)
+        );
+        (one_off || self.prompt_caching.and_then(|c| c.enabled) == Some(false))
+            && Self::is_gemini_model(model)
+            && self.chat_upstream("generativelanguage.googleapis.com")
+    }
+
     /// Whether Ask should use OpenAI's shared system prefix and routing key.
     pub fn accepts_prompt_cache_key(&self, model: &str) -> bool {
-        !model.starts_with("gemini-")
+        !Self::is_gemini_model(model)
             && self.prompt_caching.and_then(|c| c.enabled) != Some(false)
             && self.chat_upstream("api.openai.com")
     }

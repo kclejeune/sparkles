@@ -46,9 +46,12 @@ pub use cli::{AskArgs, run_cli};
 use crate::auth::Principal;
 use crate::mcp::errors::ToolError;
 use crate::mcp::{Call, McpServer};
-use crate::models::{Level, Models, Pair, Prompt, Role, StepError, StepRecord};
+use crate::models::{
+    AbandonedUsage, CallOptions, Level, Models, Pair, Prompt, Role, StepError, StepRecord,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -368,35 +371,41 @@ struct Answered {
     by: Option<(Role, Pair)>,
 }
 
-/// Keep the ordinary prompt intact through provider escalation and output-level
-/// detection. Only copy the bounded context if the Gemini turn layout differs.
+/// Store common text once. Only predicate order and clarification evidence
+/// can differ for Gemini. Fallbacks always see the original context.
 #[derive(Default)]
 struct QuestionContext {
     ordinary: String,
-    gemini: Option<String>,
+    /// Slices in Gemini order, followed by the unchanged tail.
+    turn_parts: Vec<Range<usize>>,
+    shared_from: usize,
 }
 
 impl QuestionContext {
     fn push_str(&mut self, text: &str) {
         self.ordinary.push_str(text);
-        if let Some(turn) = &mut self.gemini {
-            turn.push_str(text);
-        }
     }
 
-    fn push_variants(&mut self, ordinary: &str, gemini: &str) {
-        if ordinary == gemini {
-            self.push_str(ordinary);
-            return;
-        }
-        self.gemini
-            .get_or_insert_with(|| self.ordinary.clone())
-            .push_str(gemini);
-        self.ordinary.push_str(ordinary);
+    /// Append a section whose Gemini turn reorders or omits some of its text.
+    fn push_section(&mut self, text: &str, parts: impl IntoIterator<Item = Range<usize>>) {
+        let offset = self.ordinary.len();
+        self.turn_parts.push(self.shared_from..offset);
+        self.turn_parts
+            .extend(parts.into_iter().map(|r| offset + r.start..offset + r.end));
+        self.push_str(text);
+        self.shared_from = self.ordinary.len();
     }
 
-    fn for_turns(&self) -> &str {
-        self.gemini.as_deref().unwrap_or(&self.ordinary)
+    fn for_turns(&self) -> std::borrow::Cow<'_, str> {
+        if self.turn_parts.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.ordinary);
+        }
+        let mut text = String::with_capacity(self.ordinary.len());
+        for part in &self.turn_parts {
+            text.push_str(&self.ordinary[part.clone()]);
+        }
+        text.push_str(&self.ordinary[self.shared_from..]);
+        std::borrow::Cow::Owned(text)
     }
 }
 
@@ -575,11 +584,7 @@ impl Asking<'_, '_> {
 
     /// Callback that records late usage reported by an in-flight provider HTTP request
     /// that completes after this ask was cancelled or timed out.
-    #[allow(clippy::type_complexity)]
-    fn abandoned_usage_cb(
-        &self,
-        pair: &Pair,
-    ) -> Arc<dyn Fn(crate::models::admission::Usage, u64, Option<f64>) + Send + Sync> {
+    fn abandoned_usage_cb(&self, pair: &Pair) -> AbandonedUsage {
         // Capture only the in-memory usage tracker, never `Arc<AppState>`: the detached
         // `model-http` worker thread retains this callback until it exits, so capturing
         // `AppState` would keep open persistent stores and their process locks alive past
@@ -686,17 +691,19 @@ impl Asking<'_, '_> {
                     (&rendered, turns.filter(|_| self.gemini_turns(&pair)), key)
                 }
             };
-            match self.models.call_prompt_with_routing(
+            match self.models.call_prompt(
                 Some(role),
                 &pair,
                 prompt,
-                turns,
-                cache_key,
                 out,
                 self.deadline,
-                admission,
-                Some(&self.cancel),
-                Some(on_abandoned),
+                CallOptions {
+                    admission,
+                    cancel: Some(&self.cancel),
+                    on_abandoned: Some(on_abandoned),
+                    turns,
+                    prompt_cache_key: cache_key,
+                },
             ) {
                 Ok(a) => {
                     self.push_step(role, a.record);
@@ -1157,10 +1164,16 @@ impl Asking<'_, '_> {
             String::new()
         };
         let question_classes = specific.classes(rest_classes);
-        let ordinary = specific.predicates(rest_predicates);
+        let rank = split && rest_predicates.len() >= max_predicates / 2;
+        let mut rows = Vec::new();
+        let ordinary = specific.predicate_rows(rest_predicates, |range, predicate| {
+            if rank {
+                rows.push((range, predicate));
+            }
+        });
         let prefixes = schema_prefixes.as_object_mut().expect("schema prefix map");
         prefixes.extend(common_prefixes.clone());
-        prefixes.extend(specific.prefixes.clone());
+        prefixes.extend(specific.prefixes);
         let extra_prefixes = prefixes
             .iter()
             .filter(|(k, _)| !common_prefixes.contains_key(*k))
@@ -1188,12 +1201,15 @@ impl Asking<'_, '_> {
         stable.push_str(&shared_classes);
         stable.push_str(&shared_predicates);
         ctx.push_str(&question_classes);
-        if split && rest_predicates.len() >= max_predicates / 2 {
-            let mut ranked: Vec<_> = rest_predicates.iter().collect();
-            grounding::rank_question_predicates(&mut ranked, &self.o.question, &schema_prefixes);
-            ctx.push_variants(&ordinary, &specific.predicates(ranked));
-        } else {
+        let header = rows.first().map_or(0, |(range, _)| range.start);
+        if rank {
+            grounding::rank_question_predicates(&mut rows, &self.o.question, &schema_prefixes);
+        }
+        if rows.is_sorted_by_key(|(range, _)| range.start) {
             ctx.push_str(&ordinary);
+        } else {
+            let parts = std::iter::once(0..header).chain(rows.into_iter().map(|(range, _)| range));
+            ctx.push_section(&ordinary, parts);
         }
         ground_event["classes"] = classes.iter().map(|c| c["iri"].clone()).collect();
         ground_event["predicates"] = predicates.iter().map(|c| c["iri"].clone()).collect();
@@ -1300,9 +1316,9 @@ impl Asking<'_, '_> {
                     ctx.push_str(HEADER);
                 } else {
                     clarification_use = format!("{HEADER}{selected}");
-                    ctx.push_variants(
+                    ctx.push_section(
                         &clarification_use,
-                        if other.is_empty() { "" } else { HEADER },
+                        (!other.is_empty()).then_some(0..HEADER.len()),
                     );
                 }
                 ctx.push_str(&other);
@@ -1905,11 +1921,9 @@ impl Asking<'_, '_> {
     }
 
     fn gemini_turns(&self, pair: &Pair) -> bool {
-        pair.model.starts_with("gemini-")
-            && self
-                .models
-                .provider(&pair.provider)
-                .is_some_and(|p| p.follows_up())
+        self.models
+            .provider(&pair.provider)
+            .is_some_and(|p| p.gemini_turns(&pair.model))
     }
 
     fn has_gemini_turns(&self) -> bool {
@@ -1956,7 +1970,7 @@ impl Asking<'_, '_> {
                 let mut messages = prompts::draft_turns(
                     &self.o.question,
                     &ground.stable,
-                    ground.context.for_turns(),
+                    &ground.context.for_turns(),
                     notes,
                     scoped,
                 );

@@ -5,7 +5,7 @@
 //! message or a response.
 
 use super::admission::Usage;
-use super::config::{CacheTtl, DEFAULT_ANTHROPIC_VERSION, Kind, Level, ProviderConfig};
+use super::config::{CacheTtl, DEFAULT_ANTHROPIC_VERSION, Kind, Level, ProviderConfig, Role};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,8 +83,8 @@ pub struct ChatRequest {
     pub model: String,
     /// Opaque routing hint for an OpenAI prompt prefix.
     pub prompt_cache_key: Option<String>,
-    /// Skip implicit cache writes on a one-off request where the provider supports it.
-    pub cache_write_opt_out: bool,
+    /// The step that issued this request, or `None` for a provider probe.
+    pub role: Option<Role>,
     pub system: Vec<Part>,
     pub messages: Vec<Message>,
     /// the JSON Schema the answer must match, with a name for the protocols that need
@@ -308,10 +308,7 @@ pub fn build(p: &ProviderConfig, req: &ChatRequest) -> (String, Value) {
             {
                 body["prompt_cache_key"] = json!(key);
             }
-            if (req.cache_write_opt_out || p.prompt_caching.and_then(|c| c.enabled) == Some(false))
-                && req.model.starts_with("gemini-")
-                && p.chat_upstream("generativelanguage.googleapis.com")
-            {
+            if p.gemini_cache_opt_out(&req.model, req.role) {
                 body["extra_body"] = json!({"google": {"cache_control": {"mode": "off"}}});
             }
             // a reasoning model counts its reasoning in max_completion_tokens and
