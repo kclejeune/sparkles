@@ -85,6 +85,8 @@ pub struct GraphRule {
     /// patterns whose graphs are in the set only when a guard exempts them, on top of
     /// every other rule (made by [`Graphs::guarded`])
     pub guards: Vec<GraphGuard>,
+    /// Materialized triples require a proof over readable input quads (F18).
+    pub supported_inferences: bool,
 }
 
 /// Snapshot identity recorded when an undecided [`GraphGuard`] is bound to a snapshot,
@@ -409,6 +411,7 @@ impl GraphRule {
 
     /// Add `other`'s graphs.
     pub fn extend(&mut self, other: &GraphRule) {
+        self.supported_inferences |= other.supported_inferences;
         self.default_graph |= other.default_graph;
         self.blank_nodes |= other.blank_nodes;
         self.iris.extend(other.iris.iter().cloned());
@@ -456,6 +459,25 @@ pub enum Graphs {
 }
 
 impl Graphs {
+    /// Keep graph membership and require support for materialized inferences.
+    pub fn supported(self) -> Self {
+        let mut rule = match self {
+            Graphs::All => GraphRule {
+                default_graph: true,
+                blank_nodes: true,
+                patterns: vec!["*".into()],
+                ..Default::default()
+            },
+            Graphs::Only(rule) => rule,
+        };
+        rule.supported_inferences = true;
+        Graphs::Only(rule)
+    }
+
+    fn requires_support(&self) -> bool {
+        matches!(self, Graphs::Only(r) if r.supported_inferences)
+    }
+
     /// No graph at all.
     pub fn none() -> Graphs {
         Graphs::Only(GraphRule::default())
@@ -743,6 +765,14 @@ impl GraphAccess {
         let rules = rules.in_force();
         let read = if rules.hides_inferences() {
             read.without_iri(triples::INFERRED_GRAPH)
+        } else if rules.rules.iter().any(|r| {
+            !r.read.is_all()
+                && r.protection
+                    .graphs
+                    .as_ref()
+                    .is_some_and(Graphs::requires_support)
+        }) {
+            read.supported()
         } else {
             read
         };
@@ -948,7 +978,7 @@ impl GraphAccess {
 
     /// Whether some protection hides triples from reads.
     pub fn hides_triples(&self) -> bool {
-        self.triples.as_ref().is_some_and(|t| t.hides())
+        self.read.requires_support() || self.triples.as_ref().is_some_and(|t| t.hides())
     }
 
     /// Whether reads see everything: every graph, and every triple of them.
@@ -1052,11 +1082,12 @@ impl GraphAccess {
     /// Prefer [`crate::store::Store::prepare_read`] or [`Self::masked_controlled`] for
     /// budgeted read paths so mask storage stays bound to a [`Preparation`].
     pub fn masked(&self, snap: &Arc<Snapshot>) -> Result<Arc<Snapshot>> {
-        if snap.mask.is_some() {
+        if snap.mask.is_some() && !self.read.requires_support() {
             return Ok(snap.clone());
         }
         let rules = self.triples.as_ref().filter(|t| t.hides());
         if rules.is_some()
+            || self.read.requires_support()
             || (!self.reads_everything() && snap.has_evidence_projection_or_unavailable())
         {
             triples::masked(self, rules.map(Arc::as_ref), snap)

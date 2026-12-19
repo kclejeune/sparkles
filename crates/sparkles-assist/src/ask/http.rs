@@ -246,7 +246,7 @@ async fn ask_route(
     // reviewedOnly: the query does not see agent memory that nobody reviewed (§8.8)
     let principal = if b.reviewed_only {
         let m = crate::assist::memory_settings(&st, &ds);
-        p.clone().hiding_graphs(&m.agent_graphs)
+        p.clone().reviewed_only(&m.agent_graphs)
     } else {
         p.clone()
     };

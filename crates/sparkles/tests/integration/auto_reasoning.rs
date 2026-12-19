@@ -1466,3 +1466,24 @@ mod named_freshness {
         assert!(!decoded.load(Ordering::Relaxed));
     }
 }
+
+#[test]
+fn owl_ql_checks_a_terminology_edit_even_when_undone_before_the_next_read() {
+    let (_dir, ds) = open();
+    ds.set_query_reasoning(Some(QuerySetting {
+        profile: Some("owl-ql".into()),
+        ..Default::default()
+    }))
+    .unwrap();
+    let status = || ds.owl_ql_status(&QueryOptions::default()).unwrap().unwrap();
+    let initial = status();
+    let axiom = "<urn:p> a <http://www.w3.org/2002/07/owl#TransitiveProperty>";
+    ds.update(&format!("INSERT DATA {{ {axiom} }}")).unwrap();
+    ds.update(&format!("DELETE DATA {{ {axiom} }}")).unwrap();
+    let latest = status();
+    assert_eq!(initial["outsideCount"], latest["outsideCount"]);
+    assert_eq!(latest["checkedAt"], ds.head_commit().seq);
+    ds.update("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
+        .unwrap();
+    assert_eq!(status()["checkedAt"], latest["checkedAt"]);
+}

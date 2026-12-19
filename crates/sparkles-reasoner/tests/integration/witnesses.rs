@@ -834,3 +834,119 @@ fn moving_a_blank_premise_updates_provenance_and_splitting_a_cycle_matches_fresh
         want.iter().map(ToString::to_string).collect()
     );
 }
+
+#[test]
+fn supported_visibility_checks_records_and_alternative_witnesses() {
+    use sparkles_core::access::{GraphAccess, Graphs, Preparation};
+    use sparkles_core::id::Id;
+    use sparkles_core::task::Control;
+
+    for witnesses in [None, Some(8)] {
+        let store = Store::in_memory(StoreOptions::default());
+        change(
+            &store,
+            Some("reviewed"),
+            &[
+                t("public", &ty(), "A"),
+                t("A", &sub(), "B"),
+                t("B", &sub(), "C"),
+                t("other", &ty(), "A"),
+            ],
+            &[],
+        );
+        change(
+            &store,
+            Some("agent"),
+            &[t("private", &ty(), "A"), t("other", &ty(), "B")],
+            &[],
+        );
+        let cache = Cache::default();
+        let opts = ReasonOptions {
+            witnesses,
+            inputs: Inputs {
+                data_graphs: ["reviewed", "agent"]
+                    .map(|g| GraphRef::Named(iri(g).into_string()))
+                    .to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        run(&store, None, &cache, &opts);
+        let snap = store.snapshot();
+        let policy = GraphAccess::graphs(
+            Graphs::All.without_iri(iri("agent").as_str()).supported(),
+            Graphs::none(),
+        );
+        let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+        let graph = snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap();
+        let inferred = |name: &str| -> [Id; 4] { [id(name), id(&ty()), id("C"), graph] };
+        let masked = policy.masked(&snap).unwrap();
+        let prep = Preparation::new(Control::none(), 32 << 20).unwrap();
+        let checked = policy.masked_controlled_read_only(&snap, &prep).unwrap();
+        for subject in ["public", "private", "other"] {
+            let q = inferred(subject);
+            assert!(snap.contains(&q).unwrap());
+            if subject != "other" || witnesses.is_some() {
+                let expected = subject != "private";
+                assert_eq!(
+                    masked.contains(&q).unwrap(),
+                    expected,
+                    "{subject} {witnesses:?}"
+                );
+                let mut found = false;
+                checked
+                    .for_each_visible_quad(|quad| {
+                        found |= quad == q;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(found, expected);
+            }
+        }
+        // Protect the schema edge, leaving both the data graph and the
+        // inferred predicate readable. No physical C membership may survive.
+        use sparkles_core::access::{Protection, Rule, TripleRules};
+        let protected = GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::none(),
+            TripleRules {
+                rules: vec![Rule {
+                    protection: std::sync::Arc::new(Protection {
+                        name: "schema".into(),
+                        predicates: Some(vec![sub()]),
+                        classes: None,
+                        subclasses: false,
+                        graphs: Some(Graphs::All.supported()),
+                        pattern: None,
+                        prefixes: Default::default(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::none(),
+                    write: Graphs::All,
+                }],
+                caller: Default::default(),
+                limits: Default::default(),
+            },
+        );
+        assert!(protected.masked(&masked).is_err());
+        let restricted = protected.masked(&snap).unwrap();
+        assert!(!restricted.contains(&inferred("public")).unwrap());
+        assert!(!restricted.contains(&inferred("other")).unwrap());
+        let checked = protected.masked_controlled_read_only(&snap, &prep).unwrap();
+        checked
+            .for_each_visible_quad(|q| {
+                assert_ne!(q, inferred("public"));
+                assert_ne!(q, inferred("other"));
+                Ok(())
+            })
+            .unwrap();
+        change(&store, Some("agent"), &[t("new", &ty(), "A")], &[]);
+        assert!(
+            !policy
+                .masked(&store.snapshot())
+                .unwrap()
+                .contains(&inferred("public"))
+                .unwrap()
+        );
+    }
+}

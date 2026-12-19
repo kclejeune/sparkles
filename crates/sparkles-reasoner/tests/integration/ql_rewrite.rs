@@ -1423,3 +1423,22 @@ fn residual_overflow_discards_only_overflowing_bgp_and_retains_sibling() {
         "overflowing BGP must fall back: {text}"
     );
 }
+
+#[test]
+fn fallback_closes_the_named_schema_of_the_ql_fragment() {
+    let s = store(
+        "ex:A rdfs:subClassOf ex:B . ex:B rdfs:subClassOf ex:C .
+        ex:p rdfs:domain ex:A . ex:q rdfs:subPropertyOf ex:p .
+        ex:r rdfs:subPropertyOf ex:q . ex:z owl:inverseOf ex:r .
+        ex:bad a owl:TransitiveProperty .",
+    );
+    for pattern in [
+        "ex:A rdfs:subClassOf ex:C",
+        "ex:r rdfs:subPropertyOf ex:p",
+        "ex:r rdfs:domain ex:C",
+        "ex:z rdfs:range ex:C",
+    ] {
+        let q = format!("PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ASK {{ {pattern} }}");
+        assert!(run(&s, &q, &ql(None)).boolean, "{pattern}");
+    }
+}

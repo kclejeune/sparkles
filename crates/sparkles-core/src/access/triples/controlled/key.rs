@@ -143,7 +143,9 @@ impl Key<'_> {
             })?;
             self.raw(" }")?;
         }
-        self.raw("] })")
+        self.raw("], supported_inferences: ")?;
+        self.boolean(rule.supported_inferences)?;
+        self.raw(" })")
     }
 
     fn protection(&mut self, value: &Protection) -> Result<()> {
@@ -306,6 +308,7 @@ mod tests {
             "ascii".repeat(200),
         ];
         let graphs = Graphs::Only(GraphRule {
+            supported_inferences: true,
             default_graph: true,
             iris: strings.clone(),
             patterns: strings.clone(),

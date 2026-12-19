@@ -629,7 +629,12 @@ impl QueryResult {
 
     /// Borrow query-time reasoning metadata while the actual result stays live.
     pub fn reasoning(&self) -> Option<&reasoning::Applied> {
-        self.inner.ctx.reasoning.as_deref()
+        self.inner
+            .ctx
+            .description
+            .as_ref()
+            .and_then(|d| d.completed.get())
+            .or(self.inner.ctx.reasoning.as_deref())
     }
 
     /// Decode an ID into an immutable owner of its original query credit.
@@ -2460,10 +2465,7 @@ fn prepare_query_input_policy(
         ));
     }
     let rewritten = match &opts.reasoning {
-        Some(provider) => {
-            reasoning::check_form(parsed)?;
-            reasoning::rewrite(&ctx, provider, parsed, opts)?
-        }
+        Some(provider) => reasoning::rewrite(&ctx, provider, parsed, opts)?,
         None => None,
     };
     if let Some(r) = &rewritten {
@@ -2477,6 +2479,7 @@ fn prepare_query_input_policy(
             &mut ctx,
             provider,
             pattern,
+            matches!(parsed, Query::Describe { .. }),
             rewritten
                 .as_ref()
                 .map(reasoning::GuardedRewritten::rewritten),
@@ -2670,7 +2673,9 @@ fn execute_prepared_parts(
         Err(e) => return Err(failed(e, None, None)),
     };
     ioacct::mark("executed");
-    if let Some(a) = &ctx.reasoning {
+    if ctx.description.is_none()
+        && let Some(a) = &ctx.reasoning
+    {
         plan = a.wrap(plan);
     }
     plan.warnings = ctx.warnings();
@@ -2736,6 +2741,16 @@ fn execute_prepared_parts(
                 Ok(d) => d,
                 Err(e) => return Err(failed(e, Some(where_plan), Some(stage))),
             };
+            let where_plan =
+                if let Some(a) = ctx.description.as_ref().and_then(|d| d.completed.get()) {
+                    let mut plan = a.wrap(where_plan);
+                    if ctx.should_redact_plan() {
+                        plan.redact();
+                    }
+                    plan
+                } else {
+                    where_plan
+                };
             result.describe_truncated = d.truncated;
             let (triples, credit) = match d.into_output(&ctx) {
                 Ok(output) => output,
@@ -2822,10 +2837,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         let (demand_opts, rdfs_skipped) = demand_options(opts);
         let mut ctx = make_ctx(snap, demand_opts.as_ref().unwrap_or(opts), dataset, base)?;
         let rewritten = match &opts.reasoning {
-            Some(provider) => {
-                reasoning::check_form(&parsed)?;
-                reasoning::rewrite(&ctx, provider, &parsed, opts)?
-            }
+            Some(provider) => reasoning::rewrite(&ctx, provider, &parsed, opts)?,
             None => None,
         };
         if let Some(r) = &rewritten {
@@ -2839,6 +2851,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
                 &mut ctx,
                 provider,
                 pattern,
+                matches!(parsed, Query::Describe { .. }),
                 rewritten
                     .as_ref()
                     .map(reasoning::GuardedRewritten::rewritten),

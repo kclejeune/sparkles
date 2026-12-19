@@ -354,7 +354,7 @@ pub fn run_ask_tool(
     // reviewedOnly hides agent memory graphs from every step (§8.8).
     let ask_principal = if a.reviewed_only {
         let m = crate::assist::memory_settings(st, &main_ds);
-        call.principal.clone().hiding_graphs(&m.agent_graphs)
+        call.principal.clone().reviewed_only(&m.agent_graphs)
     } else {
         call.principal.clone()
     };

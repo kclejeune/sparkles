@@ -1677,7 +1677,7 @@ fn search(
     opts: &ExplainOptions,
     rounds: &[u32],
 ) -> anyhow::Result<Explained> {
-    let plans = Plans::new(g, rs.rules)?;
+    let (plans, _plans_held) = Plans::charged(g, rs.rules, budget, |_| false)?;
     let g: &Graph = g;
     let max_trees = opts.max_trees.clamp(1, MAX_TREES_LIMIT);
     let mut s = Search {

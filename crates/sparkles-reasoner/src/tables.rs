@@ -750,6 +750,13 @@ pub fn set_capacity(bytes: u64) {
     }
 }
 
+/// A secondary index is optional. Reserve at least half of the bounded
+/// cache for compact results and schema tables as the working set grows.
+pub(crate) fn overlay_fits(bytes: u64) -> bool {
+    let stats = snapshot();
+    stats.estimated_bytes.saturating_add(bytes) <= stats.capacity_bytes / 2
+}
+
 /// The cache's capacity in bytes.
 pub fn capacity() -> u64 {
     CACHE.capacity.load(Ordering::Relaxed)

@@ -179,6 +179,16 @@ impl Store {
         self.publish_configured(seq, c.configuration, c.snapshot.clone());
         self.commits.send_replace(seq);
         self.failpoint("commit-published");
+        // A watch receiver can miss a terminology edit undone by the next
+        // commit in the group. Check this exact snapshot after publication.
+        if let Some(check) = self.terminology_check.load_full()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (check.0)(c.snapshot.clone());
+            }))
+            .is_err()
+        {
+            tracing::warn!(seq, "terminology check panicked after commit");
+        }
         // after the publication: a worker that takes these pairs reads this state
         if let Some(changes) = c.changes {
             self.embed_noted(&c.snapshot, changes, seq, c.info.kind);

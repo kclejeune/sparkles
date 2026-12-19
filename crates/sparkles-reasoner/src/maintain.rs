@@ -35,6 +35,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod support;
+
+struct ProofSlot(Mutex<CacheSlot>);
+
+impl std::ops::Deref for ProofSlot {
+    type Target = Mutex<CacheSlot>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct CacheSlot {
     kept: Option<Kept>,
     /// the state of the last `shacl-af` run: a run of either kind replaces the other's
@@ -49,7 +60,7 @@ struct CacheSlot {
 /// one back after its commit. Only closures of at most `max_triples` derived facts are
 /// kept.
 pub struct Cache {
-    kept: Mutex<CacheSlot>,
+    kept: Arc<ProofSlot>,
     max_triples: AtomicUsize,
     retained_parent: Option<crate::ParentHandle>,
     #[cfg(test)]
@@ -90,11 +101,11 @@ impl Cache {
     /// none).
     pub fn new(max_triples: usize) -> Cache {
         Cache {
-            kept: Mutex::new(CacheSlot {
+            kept: Arc::new(ProofSlot(Mutex::new(CacheSlot {
                 kept: None,
                 shacl: None,
                 generation: 0,
-            }),
+            }))),
             max_triples: AtomicUsize::new(max_triples),
             retained_parent: None,
             #[cfg(test)]
@@ -454,6 +465,9 @@ impl Cache {
         }
         let old = {
             let mut slot = self.kept.lock();
+            let provider: Arc<dyn sparkles_core::access::triples::support::Supports> =
+                self.kept.clone();
+            sparkles_core::access::triples::support::register(&k.snap, &provider);
             slot.generation = slot.generation.wrapping_add(1);
             (slot.kept.replace(k), slot.shacl.take())
         };

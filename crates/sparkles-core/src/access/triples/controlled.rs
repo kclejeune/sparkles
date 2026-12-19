@@ -185,7 +185,7 @@ fn prepare_input(
         None => false,
     };
     if let Some(mask) = snap.mask.as_ref() {
-        if rules.is_none() && !ev_policy_applicable {
+        if rules.is_none() && !ev_policy_applicable && !access.read.requires_support() {
             // A policy that hides no triples keeps an existing mask, which only hides more.
             preparation.check()?;
             return finish(access, snap.clone(), held, preparation, input);
@@ -210,7 +210,7 @@ fn prepare_input(
         }
         _ => false,
     };
-    if rules.is_none() && !ev_active {
+    if rules.is_none() && !ev_active && !access.read.requires_support() {
         preparation.check()?;
         return finish(access, snap.clone(), held, preparation, input);
     }
@@ -282,6 +282,7 @@ fn prepare_input(
             hidden.truncate(kept);
         }
     }
+    super::support::filter(&access, snap, preparation, &mut hidden)?;
     let (mut snapshot, derived) = apply_controlled(snap, hidden, &key, preparation)?;
     if matches!(&input, Input::Session { .. }) {
         // Still unpublished. The fixed snapshot admission covers the Arc
@@ -351,7 +352,7 @@ pub(super) fn prepare_stored_fact_snapshot(
         Some(cfg) => cfg.has_applicable_output(access, snap, preparation)?,
         None => false,
     };
-    if rules.is_none() && !ev_active {
+    if rules.is_none() && !ev_active && !access.read.requires_support() {
         return Ok((snap.clone(), preparation.reserve(0)?));
     }
     let mut hid = match rules {
@@ -395,6 +396,7 @@ pub(super) fn prepare_stored_fact_snapshot(
             hid.truncate(kept);
         }
     }
+    super::support::filter(access, snap, preparation, &mut hid)?;
     apply_controlled(snap, hid, "", preparation)
 }
 
@@ -762,6 +764,7 @@ fn bind_graphs(
     held.merge(charge);
     let mut rule = GraphRule {
         default_graph: rule.default_graph,
+        supported_inferences: rule.supported_inferences,
         blank_nodes: rule.blank_nodes,
         iris,
         patterns,

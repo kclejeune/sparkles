@@ -814,6 +814,7 @@ pub struct Principal {
     /// graph IRIs or `*` patterns hidden from this principal's reads on top of its
     /// grants (`reviewedOnly` of `POST /{ds}/ask` hides agent memory)
     hidden: Option<Arc<[String]>>,
+    reviewed_only: bool,
     /// the disclosure guard of reports graphs (spec C22 §6); without one, no guarded
     /// graph is proven for a restricted view
     guard: Option<Arc<crate::graphrag::guard::Guard>>,
@@ -849,6 +850,7 @@ impl Principal {
             info: Arc::default(),
             branch: None,
             hidden: None,
+            reviewed_only: false,
             guard: None,
             epoch: None,
             stored_owner: None,
@@ -867,6 +869,7 @@ impl Principal {
             info: Arc::default(),
             branch: None,
             hidden: None,
+            reviewed_only: false,
             guard: None,
             epoch: None,
             stored_owner,
@@ -1000,6 +1003,13 @@ impl Principal {
         self
     }
 
+    /// Hide unreviewed inputs and any materialized facts that depend on them.
+    pub fn reviewed_only(self, patterns: &[String]) -> Principal {
+        let mut principal = self.hiding_graphs(patterns);
+        principal.reviewed_only = true;
+        principal
+    }
+
     /// This principal for a request that chose branch `branch`.
     pub fn on_branch(mut self, branch: Option<&str>) -> Principal {
         self.branch = branch.map(Arc::from);
@@ -1078,6 +1088,9 @@ impl Principal {
             None => view?,
             Some(hidden) => {
                 let mut v = view.unwrap_or_else(sparkles::access::GraphAccess::all);
+                if self.reviewed_only {
+                    v.read = v.read.supported();
+                }
                 for p in hidden.iter() {
                     v.read = v.read.without_pattern(p);
                     v.write = v.write.without_pattern(p);
@@ -1251,6 +1264,16 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_questions_require_inference_support_and_exclude_agent_graphs() {
+        let principal = Principal::local().reviewed_only(&["urn:agent:*".into()]);
+        let view = principal.view("ds", Endpoint::Query).unwrap();
+        assert!(!view.read.allows_named_iri("urn:agent:memory"));
+        assert!(view.read.allows_named_iri(INFERRED_GRAPH));
+        assert!(view.hides_triples());
+        assert!(Principal::local().view("ds", Endpoint::Query).is_none());
+    }
 
     #[test]
     fn stored_query_owners_carry_their_kind() {

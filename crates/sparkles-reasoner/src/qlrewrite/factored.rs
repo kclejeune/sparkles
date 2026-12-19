@@ -2594,7 +2594,7 @@ fn lower_fconj(
             }
             for v in shapes.tops {
                 let x = names[v as usize].clone();
-                slot_alts.push(BgpAlt::Complex(individuals(&x, bgp, rw)));
+                slot_alts.push(BgpAlt::Complex(individuals(&x, bgp, rw)?));
             }
             pf_slots.push(slot_alts);
             continue;
@@ -2692,7 +2692,7 @@ fn lower_fconj(
 
         for v in shapes.tops {
             let x = names[v as usize].clone();
-            alts.push(individuals(&x, bgp, rw));
+            alts.push(individuals(&x, bgp, rw)?);
         }
 
         if let Some(local) = balanced_union(alts) {

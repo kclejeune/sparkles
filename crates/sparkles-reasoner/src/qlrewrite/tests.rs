@@ -806,6 +806,7 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         warnings: Vec::new(),
         emitted_held: crate::budget::Held::new(&budget),
         snap: None,
+        store_default: false,
         budget: budget.clone(),
     };
     let mut needed = Needed::default();
@@ -4702,4 +4703,113 @@ fn shared_rewrite_work_and_memory_against_flat() {
         assert!(factored.2 < flat.2);
         assert_eq!(measure(body, true, 1).3, 1);
     }
+}
+
+#[test]
+fn ql_followup_work_against_unfactored_answers() {
+    let mut schema = String::from(
+        "ex:A a owl:Class . ex:B a owl:Class . ex:P a owl:ObjectProperty . ex:Q a owl:ObjectProperty . ",
+    );
+    for i in 0..8 {
+        schema.push_str(&format!(
+            "ex:A{i} rdfs:subClassOf ex:A . ex:B{i} rdfs:subClassOf ex:B .
+            ex:r{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:P, ex:Q . "
+        ));
+    }
+    schema.push_str("ex:s a ex:A1, ex:A2, ex:B3 ; ex:r2 ex:o, ex:o2 . ex:t a ex:A0 ; ex:P ex:one ; ex:Q ex:two .");
+    let t = tbox(&format!("{PREFIXES}{schema}"));
+    let s = test_store(&schema);
+    for (case, text, cap) in [
+        (
+            "slot pruning",
+            "SELECT ?x { ?x ex:P ?y . ?x ex:Q ?y }",
+            1024,
+        ),
+        ("single-atom overflow", "SELECT ?x { ?x a ex:A }", 1),
+        (
+            "reconstruction sharing",
+            "SELECT ?x { ?x a ex:A . ?x a ex:B }",
+            1024,
+        ),
+    ] {
+        let expected = sorted_rows(&run_flat_ql(&s, text, 4096, vec![]));
+        let got = sorted_rows(&run_sparql(&s, text, &ql_opts(cap)));
+        assert!(!expected.is_empty());
+        assert_eq!(expected, got, "{case}");
+        let query = parse(&format!("PREFIX ex: <{EX}> {text}"));
+        let measure = |flat, limit| {
+            let budget = crate::budget::Budget::new(Some(16 << 20));
+            let old = DISABLE_FACTORING.replace(flat);
+            let result = rewrite_query_in_budget(&query, &[], &t, limit, &budget, &|| Ok(()));
+            DISABLE_FACTORING.set(old);
+            let guarded = result.unwrap().unwrap();
+            assert!(guarded.rewritten.derive.is_empty());
+            let sizes = (branches(&guarded.rewritten), budget.peak(), budget.used());
+            drop(guarded);
+            assert_eq!(budget.used(), 0);
+            sizes
+        };
+        let flat = measure(true, 4096);
+        let shared = measure(false, cap);
+        eprintln!(
+            "QL {case}, {} answers, (branches, peak bytes, retained bytes) flat {flat:?}, factored {shared:?}",
+            expected.len()
+        );
+    }
+}
+
+#[test]
+fn indexed_individuals_match_the_scan_and_observe_dataset_boundaries() {
+    let mut data = String::from(
+        "ex:A a owl:Class . owl:Thing rdfs:subClassOf ex:A .
+        ex:a a owl:NamedIndividual . ex:b a ex:Ordinary . ex:c ex:p ex:d . ",
+    );
+    for i in 0..40 {
+        for j in 0..40 {
+            data.push_str(&format!("ex:s{i} ex:p ex:s{j} . "));
+        }
+    }
+    let s = test_store(&data);
+    let snap = s.snapshot();
+    let t = tbox(&format!("{PREFIXES}{data}"));
+    let text = "SELECT ?x { ?x a ex:A }";
+    let query = parse(&format!("PREFIX ex: <{EX}> {text}"));
+    let budget = crate::budget::Budget::new(None);
+    let rewrite = |index| {
+        let n = std::cell::Cell::new(0);
+        let result = rewrite_scoped(
+            &query,
+            &[],
+            &t,
+            &[],
+            1024,
+            &budget,
+            None,
+            Some(&snap),
+            index,
+            &|| {
+                n.set(n.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let sse = result.rewritten.query.to_sse();
+        assert_eq!(sse.contains("strstarts"), !index);
+        result.rewritten.query.to_string()
+    };
+    let opts = sparkles_core::sparql::QueryOptions::default();
+    let reference = sorted_rows(&run_sparql(&s, &rewrite(false), &opts));
+    assert_eq!(reference.len(), 44);
+    assert_eq!(
+        sorted_rows(&run_sparql(&s, &rewrite(true), &opts)),
+        reference
+    );
+    assert_eq!(
+        sorted_rows(&run_sparql(&s, text, &ql_opts(1024))),
+        reference
+    );
+    let scoped = "SELECT ?x FROM <urn:empty> WHERE { ?x a ex:A }";
+    assert!(sorted_rows(&run_sparql(&s, scoped, &ql_opts(1024))).is_empty());
+    assert_eq!(budget.used(), 0);
 }
