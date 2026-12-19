@@ -182,7 +182,7 @@ pub(crate) struct Grouping {
     writer_charge: Option<RetainedCharge>,
     /// The partitions later passes read, each with how many times its rows were
     /// partitioned, which seeds the hash of its own partitions.
-    pending: Vec<(Arc<SpillRun>, u64)>,
+    pending: Charged<Vec<(Arc<SpillRun>, u64)>, Option<RetainedCharge>>,
     /// How many times the rows of this pass were partitioned.
     depth: u64,
     /// The bytes written to spill files, and the passes after the first.
@@ -485,7 +485,7 @@ impl Grouping {
             frozen: false,
             writers: Vec::new(),
             writer_charge: None,
-            pending: Vec::new(),
+            pending: Charged::empty(ctx.retained_charge(0)?)?,
             depth: 0,
             spilled: 0,
             passes: 0,
@@ -807,10 +807,8 @@ impl Grouping {
             parts[(hash >> 60) as usize % PARTITIONS].push(row)?;
         }
         if self.writers.is_empty() {
-            self.writer_charge = ctx.retained_charge(
-                PARTITIONS as u64
-                    * (size_of::<Option<SpillWriter>>() as u64 + query.file_key_bytes()),
-            )?;
+            self.writer_charge =
+                ctx.retained_charge((PARTITIONS * size_of::<Option<SpillWriter>>()) as u64)?;
             self.writers.resize_with(PARTITIONS, || None);
         }
         for (part, rows) in parts.iter().enumerate() {
@@ -824,7 +822,8 @@ impl Grouping {
                 .collect();
             let writer = &mut self.writers[part];
             if writer.is_none() {
-                *writer = Some(query.create(SpillKind::GroupPartition, table.cols.len())?);
+                *writer =
+                    Some(query.create_charged(ctx, SpillKind::GroupPartition, table.cols.len())?);
             }
             let slices: Vec<&[Id]> = columns.iter().map(Vec::as_slice).collect();
             let writer = writer.as_mut().expect("an open spill file");
@@ -849,7 +848,7 @@ impl Grouping {
         for writer in std::mem::take(&mut self.writers).into_iter().flatten() {
             let run = writer.finish()?;
             self.spilled = self.spilled.saturating_add(run.bytes());
-            self.pending.push((Arc::new(run), self.depth + 1));
+            self.pending.push((Arc::new(run), self.depth + 1))?;
         }
         self.writer_charge = None;
         if let Some(deferred) = &mut self.deferred {
@@ -860,13 +859,13 @@ impl Grouping {
         Ok(())
     }
 
-    /// Up to `cap` groups of the pass not yet output, as rows of the keys and then the
-    /// aggregates' values, or `None` once the pass is output.
     /// The exact number of rows for which the next output reserves columns.
     pub(crate) fn output_rows(&self, cap: usize) -> usize {
         cap.min(self.groups - self.at)
     }
 
+    /// Up to `cap` groups of the pass not yet output, as rows of the keys and then the
+    /// aggregates' values, or `None` once the pass is output.
     pub(crate) fn output(
         &mut self,
         ctx: &Ctx,
@@ -1792,6 +1791,38 @@ mod tests {
     fn test_ctx() -> Ctx {
         let store = Store::in_memory(Default::default());
         Ctx::new(store.snapshot())
+    }
+
+    #[test]
+    fn encrypted_group_partition_stays_charged_until_its_reader_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: true,
+        })
+        .unwrap();
+        let mut ctx = test_ctx();
+        ctx.spill = Some(Arc::new(spill.query(None)));
+        let ctx = ctx.into_shared();
+        let baseline = ctx.live_bytes();
+        let mut grouping = Grouping::new(&ctx, &[0], &[], &[0], true, true).unwrap();
+        let mut table = Table::new(vec![0]);
+        table.cols[0].push(Id::UNDEF);
+        table.len = 1;
+        let before = ctx.live_bytes();
+        grouping.pass_on(&ctx, &table, &[PASSED], 1).unwrap();
+        grouping.end_input().unwrap();
+        let file = ctx.spill.as_ref().unwrap().file_key_bytes()
+            + (size_of::<SpillRun>() + 2 * size_of::<usize>()) as u64;
+        assert_eq!(ctx.live_bytes() - before, grouping.pending.bytes() + file);
+        let reader = grouping.next_pass(&ctx).unwrap().unwrap();
+        drop(grouping);
+        assert_eq!(ctx.live_bytes() - baseline, file);
+        drop(reader);
+        assert_eq!(ctx.live_bytes(), baseline);
     }
 
     fn make_agg(func: AggregateFunction, expr: Option<Expr>, distinct: bool) -> Agg {

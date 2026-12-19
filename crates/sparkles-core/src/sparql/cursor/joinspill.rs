@@ -199,6 +199,7 @@ impl Parts {
     /// Add row `row` of `columns`, and `extra` after its columns, to file `part`.
     fn push(
         &mut self,
+        ctx: &Ctx,
         part: usize,
         columns: &[Vec<Id>],
         row: usize,
@@ -213,19 +214,19 @@ impl Parts {
         }
         target.rows += 1;
         if target.rows >= self.frame_rows {
-            self.flush(part)?;
+            self.flush(ctx, part)?;
         }
         Ok(())
     }
 
-    fn flush(&mut self, part: usize) -> Result<()> {
+    fn flush(&mut self, ctx: &Ctx, part: usize) -> Result<()> {
         let target = &mut self.parts[part];
         let rows = target.rows;
         if rows == 0 {
             return Ok(());
         }
         if target.writer.is_none() {
-            let mut writer = self.query.create(self.kind, self.width)?;
+            let mut writer = self.query.create_charged(ctx, self.kind, self.width)?;
             writer.set_frame_rows(self.frame_rows);
             target.writer = Some(writer);
         }
@@ -244,11 +245,11 @@ impl Parts {
 
     /// The finished files, `None` for a partition that received no row, and the bytes
     /// they take.
-    fn finish(mut self) -> Result<(Vec<Option<Arc<SpillRun>>>, u64)> {
+    fn finish(mut self, ctx: &Ctx) -> Result<(Vec<Option<Arc<SpillRun>>>, u64)> {
         let mut runs = Vec::with_capacity(self.parts.len());
         let mut bytes = 0;
         for part in 0..self.parts.len() {
-            self.flush(part)?;
+            self.flush(ctx, part)?;
             let run = match self.parts[part].writer.take() {
                 Some(writer) => {
                     let run = writer.finish()?;
@@ -266,7 +267,6 @@ impl Parts {
 /// One partition's join: probe rows and the build files whose rows are their
 /// candidates.
 struct Job {
-    _files: Option<RetainedCharge>,
     builds: Vec<Arc<SpillRun>>,
     /// The probe files, read one after the other. Only the job of an inner join's
     /// unbound build rows has more than one.
@@ -279,15 +279,14 @@ struct Job {
     /// candidates and the job may partition again. The unbound probe rows meet every
     /// build row.
     keyed: bool,
+    _files: Option<RetainedCharge>,
 }
 
 impl Job {
-    /// The vectors of file handles stay with a job through its last
-    /// chunk. Unbound jobs also borrow the keyed jobs' files.
-    fn files(ctx: &Ctx, owned: usize, shared: usize) -> Result<Option<RetainedCharge>> {
-        let handle = size_of::<Arc<SpillRun>>();
-        let run = size_of::<SpillRun>() + 2 * size_of::<usize>();
-        ctx.retained_charge(((owned + shared) * handle + owned * run) as u64)
+    /// Only the handle vectors belong to the job. Each file carries its
+    /// own run and key credit across jobs, repartitioning and active readers.
+    fn files(ctx: &Ctx, handles: usize) -> Result<Option<RetainedCharge>> {
+        ctx.retained_charge((handles * size_of::<Arc<SpillRun>>()) as u64)
     }
 
     fn build_rows(&self) -> u64 {
@@ -403,15 +402,15 @@ impl Spooler {
         self.frame_rows.saturating_sub(self.out.table.len).max(1)
     }
 
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self, ctx: &Ctx) -> Result<()> {
         let rows = self.out.table.len;
         if rows == 0 {
             return Ok(());
         }
         if self.writer.is_none() {
-            let mut writer = self
-                .query
-                .create(SpillKind::JoinPartition, self.width + 1)?;
+            let mut writer =
+                self.query
+                    .create_charged(ctx, SpillKind::JoinPartition, self.width + 1)?;
             writer.set_frame_rows(self.frame_rows);
             self.writer = Some(writer);
         }
@@ -431,7 +430,7 @@ impl Spooler {
 
     /// End the current file: rows that follow may have smaller numbers.
     fn boundary(&mut self, ctx: &Arc<Ctx>) -> Result<()> {
-        self.flush()?;
+        self.flush(ctx)?;
         if let Some(writer) = self.writer.take() {
             let run = writer.finish()?;
             self.bytes += run.bytes();
@@ -477,7 +476,7 @@ impl Spooler {
             level = level.max(run.level + 1);
             selected.push(run.run);
         }
-        let mut merge = SeqMerge::new(ctx, &selected, self.width, self.frame_rows)?;
+        let mut merge = SeqMerge::new(ctx, &selected, self.width)?;
         let _charge = ctx.retained_charge(Self::writer_bytes(self.width, self.frame_rows))?;
         let mut out = Buffer::new(ctx, &self.out.table.vars, self.frame_rows)?;
         let mut seq = Vec::with_capacity(self.frame_rows);
@@ -485,9 +484,9 @@ impl Spooler {
         // Selected readers share their runs' handles; only the writer adds one.
         let output_handles = self.runs.len() + selected.len() + 1;
         debug_assert!(output_handles <= MAX_OUTPUT_RUNS + 1);
-        let mut writer = self
-            .query
-            .create(SpillKind::JoinPartition, self.width + 1)?;
+        let mut writer =
+            self.query
+                .create_charged(ctx, SpillKind::JoinPartition, self.width + 1)?;
         writer.set_frame_rows(self.frame_rows);
         loop {
             let more = merge.pull(ctx, &mut out.table, Some(&mut seq), self.frame_rows)?;
@@ -533,23 +532,37 @@ struct MergeInput {
     frame: Vec<Vec<Id>>,
     len: usize,
     at: usize,
+    charge: Option<RetainedCharge>,
 }
 
 impl MergeInput {
-    /// Move to the next row, reading a frame when the current one is spent. False at
-    /// the end of the file.
-    fn advance(&mut self, ctx: &Ctx) -> Result<bool> {
-        self.at += 1;
-        while self.at >= self.len {
-            ctx.check()?;
-            match self.reader.next_frame()? {
-                Some((frame, len)) => {
-                    self.frame = frame;
-                    self.len = len;
-                    self.at = 0;
-                }
-                None => return Ok(false),
+    /// Only one reader at a time holds decode scratch. Release the previous
+    /// columns before admitting the next frame, including its varints.
+    fn load(&mut self, ctx: &Ctx) -> Result<bool> {
+        ctx.check()?;
+        self.frame = Vec::new();
+        let next = self.reader.next_frame_with(|bytes| {
+            if let Some(charge) = &mut self.charge {
+                charge.resize(bytes)?;
             }
+            Ok(())
+        })?;
+        let Some((frame, len)) = next else {
+            self.reader.release_buffer();
+            self.charge = None;
+            return Ok(false);
+        };
+        self.frame = frame;
+        self.len = len;
+        self.at = 0;
+        if let Some(charge) = &mut self.charge {
+            let columns = self.frame.capacity() * size_of::<Vec<Id>>()
+                + self
+                    .frame
+                    .iter()
+                    .map(|c| c.capacity() * size_of::<Id>())
+                    .sum::<usize>();
+            charge.resize(self.reader.buffer_capacity() + columns as u64)?;
         }
         Ok(true)
     }
@@ -560,9 +573,9 @@ impl MergeInput {
 }
 
 impl SeqMerge {
-    fn new(ctx: &Ctx, runs: &[Arc<SpillRun>], width: usize, frame_rows: usize) -> Result<Self> {
+    fn new(ctx: &Ctx, runs: &[Arc<SpillRun>], width: usize) -> Result<Self> {
         let charge = ctx.retained_charge(
-            runs.len() as u64 * (frame_rows as u64 * (width as u64 + 1) * 8 * 2 + 1024),
+            (runs.len() * (size_of::<MergeInput>() + size_of::<Reverse<(u64, usize)>>())) as u64,
         )?;
         let mut inputs = Vec::with_capacity(runs.len());
         let mut heap = BinaryHeap::with_capacity(runs.len());
@@ -572,8 +585,9 @@ impl SeqMerge {
                 frame: Vec::new(),
                 len: 0,
                 at: 0,
+                charge: ctx.retained_charge(0)?,
             };
-            if input.advance_first(ctx)? {
+            if input.load(ctx)? {
                 heap.push(Reverse((input.seq(), inputs.len())));
                 inputs.push(input);
             }
@@ -609,29 +623,12 @@ impl SeqMerge {
             }
             out.len += 1;
             n += 1;
-            if input.advance(ctx)? {
+            input.at += 1;
+            if input.at < input.len || input.load(ctx)? {
                 self.heap.push(Reverse((input.seq(), i)));
             }
         }
         Ok(!self.heap.is_empty())
-    }
-}
-
-impl MergeInput {
-    fn advance_first(&mut self, ctx: &Ctx) -> Result<bool> {
-        loop {
-            ctx.check()?;
-            match self.reader.next_frame()? {
-                Some((frame, len)) if len > 0 => {
-                    self.frame = frame;
-                    self.len = len;
-                    self.at = 0;
-                    return Ok(true);
-                }
-                Some(_) => {}
-                None => return Ok(false),
-            }
-        }
     }
 }
 
@@ -801,11 +798,11 @@ impl JoinSpill {
         while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
             spill.route_build(ctx, &mut parts, &batch.table)?;
         }
-        let (builds, bytes) = parts.finish()?;
+        let (builds, bytes) = parts.finish(ctx)?;
         spill.stats.written += bytes;
         spill.builds = builds;
         if let Some(writer) = spill.unbound_writer.take() {
-            let (mut runs, bytes) = writer.finish()?;
+            let (mut runs, bytes) = writer.finish(ctx)?;
             spill.stats.written += bytes;
             spill.unbound_run = runs.pop().flatten();
         }
@@ -827,7 +824,7 @@ impl JoinSpill {
                 self.fanout,
             )? {
                 None => unbound.push(row),
-                Some(part) => parts.push(part, &table.cols, row, None)?,
+                Some(part) => parts.push(ctx, part, &table.cols, row, None)?,
             }
         }
         if unbound.is_empty() {
@@ -840,14 +837,14 @@ impl JoinSpill {
             let mut writer = Parts::new(ctx, &self.query, table.width(), 1, self.frame_rows)?;
             let held = std::mem::replace(&mut self.unbound, Buffer::new(ctx, &table.vars, 0)?);
             for row in 0..held.table.len {
-                writer.push(0, &held.table.cols, row, None)?;
+                writer.push(ctx, 0, &held.table.cols, row, None)?;
             }
             self.unbound_writer = Some(writer);
         }
         match &mut self.unbound_writer {
             Some(writer) => {
                 for &row in &unbound {
-                    writer.push(0, &table.cols, row, None)?;
+                    writer.push(ctx, 0, &table.cols, row, None)?;
                 }
             }
             None => {
@@ -880,7 +877,7 @@ impl JoinSpill {
         while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
             self.route_probe(ctx, binary, &mut parts, &batch.table, 0)?;
         }
-        let (mut probes, bytes) = parts.finish()?;
+        let (mut probes, bytes) = parts.finish(ctx)?;
         self.stats.written += bytes;
         let unbound_probe = probes.pop().flatten();
         let builds = std::mem::take(&mut self.builds);
@@ -910,7 +907,7 @@ impl JoinSpill {
                 continue;
             }
             self.jobs.push(Job {
-                _files: Job::files(ctx, 1 + usize::from(build.is_some()), 0)?,
+                _files: Job::files(ctx, 1 + usize::from(build.is_some()))?,
                 builds: build.iter().cloned().collect(),
                 probes: vec![probe],
                 unbound: in_jobs,
@@ -927,7 +924,7 @@ impl JoinSpill {
             let all: Vec<_> = builds.into_iter().flatten().collect();
             if !all.is_empty() || has_unbound || alone {
                 self.jobs.push(Job {
-                    _files: Job::files(ctx, 1, all.len())?,
+                    _files: Job::files(ctx, 1 + all.capacity())?,
                     builds: all,
                     probes: vec![probe],
                     unbound: in_jobs,
@@ -941,7 +938,7 @@ impl JoinSpill {
             self.jobs.insert(
                 0,
                 Job {
-                    _files: Job::files(ctx, 0, every_probe.len() + 1)?,
+                    _files: Job::files(ctx, every_probe.capacity() + 1)?,
                     builds: self.unbound_run.iter().cloned().collect(),
                     probes: every_probe,
                     unbound: false,
@@ -977,7 +974,7 @@ impl JoinSpill {
                 self.seq += 1;
                 Id(self.seq)
             });
-            parts.push(part, &table.cols, row, seq)?;
+            parts.push(ctx, part, &table.cols, row, seq)?;
         }
         Ok(())
     }
@@ -1012,11 +1009,11 @@ impl JoinSpill {
                         self.fanout,
                     )?
                     .expect("repartitioned build row has bound key");
-                    builds.push(part, &columns, row, None)?;
+                    builds.push(ctx, part, &columns, row, None)?;
                 }
             }
         }
-        let (builds, bytes) = builds.finish()?;
+        let (builds, bytes) = builds.finish(ctx)?;
         self.stats.written += bytes;
         let probe_width = binary.probe_vars.len() + usize::from(self.numbers_probes(binary));
         let mut probes = Parts::new(ctx, &self.query, probe_width, self.fanout, self.frame_rows)?;
@@ -1036,13 +1033,13 @@ impl JoinSpill {
                         self.fanout,
                     )?
                     .expect("repartitioned probe row has bound key");
-                    probes.push(part, &columns, row, None)?;
+                    probes.push(ctx, part, &columns, row, None)?;
                 }
             }
         }
         let unbound = job.unbound;
         drop(job);
-        let (probes, bytes) = probes.finish()?;
+        let (probes, bytes) = probes.finish(ctx)?;
         self.stats.written += bytes;
         let alone = matches!(binary.mode, Mode::Optional | Mode::Anti | Mode::Minus);
         let has_unbound = self.unbound.table.len > 0 || unbound;
@@ -1053,7 +1050,7 @@ impl JoinSpill {
             }
             let rows = build.as_ref().map_or(0, |b| b.rows());
             self.jobs.push(Job {
-                _files: Job::files(ctx, 1 + usize::from(build.is_some()), 0)?,
+                _files: Job::files(ctx, 1 + usize::from(build.is_some()))?,
                 builds: build.into_iter().collect(),
                 probes: vec![probe],
                 unbound,
@@ -1531,7 +1528,7 @@ impl JoinSpill {
                 // all from before it.
                 spooler.boundary(ctx)?;
             } else if spooler.out.table.len >= spooler.frame_rows {
-                spooler.flush()?;
+                spooler.flush(ctx)?;
             }
         }
         let mut spooler = self.spooler.take().expect("a spooler");
@@ -1550,7 +1547,7 @@ impl JoinSpill {
             .collect();
         drop(spooler);
         self.stats.merge_passes += 1;
-        self.merge = Some(SeqMerge::new(ctx, &runs, width, frame_rows)?);
+        self.merge = Some(SeqMerge::new(ctx, &runs, width)?);
         Ok(())
     }
 }
@@ -1999,6 +1996,33 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_join_file_credit_follows_the_last_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: true,
+        })
+        .unwrap();
+        let ctx = context(512 << 10, Some(&spill));
+        let baseline = ctx.live_bytes();
+        let query = ctx.spill.as_ref().unwrap();
+        let mut parts = Parts::new(&ctx, query, 1, 1, 1).unwrap();
+        parts.push(&ctx, 0, &[vec![Id::UNDEF]], 0, None).unwrap();
+        let (runs, _) = parts.finish(&ctx).unwrap();
+        let reader = runs[0].as_ref().unwrap().reader().unwrap();
+        drop(runs);
+        assert_eq!(
+            ctx.live_bytes() - baseline,
+            query.file_key_bytes() + (size_of::<SpillRun>() + 2 * size_of::<usize>()) as u64
+        );
+        drop(reader);
+        assert_eq!(ctx.live_bytes(), baseline);
+    }
+
+    #[test]
     fn leading_optional_spills_a_zero_column_probe() {
         let tmp = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
@@ -2014,9 +2038,9 @@ mod tests {
         let ctx = context(512 << 10, Some(&spill));
         let mut parts = Parts::new(&ctx, ctx.spill.as_ref().unwrap(), 0, 1, 2).unwrap();
         for row in 0..5 {
-            parts.push(0, &[], row, None).unwrap();
+            parts.push(&ctx, 0, &[], row, None).unwrap();
         }
-        let (runs, _) = parts.finish().unwrap();
+        let (runs, _) = parts.finish(&ctx).unwrap();
         let mut reader = runs[0].as_ref().unwrap().reader().unwrap();
         for count in [2, 2, 1] {
             let (columns, rows) = reader.next_frame().unwrap().unwrap();
@@ -2278,7 +2302,7 @@ mod tests {
             spooler.combine(&ctx, spooler.smallest_window()).unwrap();
         }
         let runs: Vec<_> = spooler.runs.iter().map(|run| run.run.clone()).collect();
-        let mut merge = SeqMerge::new(&ctx, &runs, 1, 16).unwrap();
+        let mut merge = SeqMerge::new(&ctx, &runs, 1).unwrap();
         let mut out = Table::new(vec![RIGHT]);
         while merge.pull(&ctx, &mut out, None, 7).unwrap() {}
         assert_eq!(out.cols[0], expected.concat());
@@ -2367,7 +2391,7 @@ mod tests {
             }
             assert!(spooler.merge_passes > 0);
             let runs: Vec<_> = spooler.runs.iter().map(|run| run.run.clone()).collect();
-            let mut merge = SeqMerge::new(&ctx, &runs, 1, 16).unwrap();
+            let mut merge = SeqMerge::new(&ctx, &runs, 1).unwrap();
             let mut out = Table::new(vec![LEFT]);
             while merge.pull(&ctx, &mut out, None, 512).unwrap() {}
             let expected: Vec<_> = (0..512).map(|i| Id::from_i64(i).unwrap()).collect();
