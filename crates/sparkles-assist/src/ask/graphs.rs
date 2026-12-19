@@ -15,6 +15,29 @@ pub(super) fn graph_counts(limit: usize) -> String {
     )
 }
 
+pub(super) fn graph_term_query(graph: Option<&str>, classes: bool, limit: usize) -> String {
+    const SAMPLE: usize = 512;
+    // Sample a graph prefix before selecting rdf:type. Binding the predicate
+    // inside GRAPH instead reads the type index across every graph.
+    let (sample, filter) = match (graph, classes) {
+        (Some(g), true) => (
+            format!("SELECT ?p ?t WHERE {{ GRAPH <{g}> {{ ?s ?p ?t }} }}"),
+            "FILTER(?p = <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>)",
+        ),
+        (Some(g), false) => (
+            format!("SELECT ?t WHERE {{ GRAPH <{g}> {{ ?s ?t ?o }} }}"),
+            "",
+        ),
+        (None, true) => ("SELECT ?t WHERE { ?s a ?t }".to_owned(), ""),
+        (None, false) => ("SELECT ?t WHERE { ?s ?t ?o }".to_owned(), ""),
+    };
+    format!(
+        "SELECT ?t (COUNT(*) AS ?n) WHERE {{
+            {{ {sample} LIMIT {SAMPLE} }} {filter}
+        }} GROUP BY ?t ORDER BY DESC(?n) ?t LIMIT {limit}"
+    )
+}
+
 impl UsageScope {
     pub(super) fn schema_args(&self, limit: usize, question: Option<&str>) -> Value {
         let mut args = json!({"section":"summary","limit":limit});
@@ -200,17 +223,8 @@ impl Asking<'_, '_> {
         prefixes: &mut Map<String, Value>,
         out: &mut String,
     ) {
-        const SAMPLE: usize = 512;
-        for (kind, pattern) in [("classes", "?s a ?t"), ("predicates", "?s ?t ?o")] {
-            let body = match graph {
-                Some(g) => format!("GRAPH <{g}> {{ {pattern} }}"),
-                None => pattern.to_owned(),
-            };
-            let query = format!(
-                "SELECT ?t (COUNT(*) AS ?n) WHERE {{
-                    {{ SELECT ?t WHERE {{ {body} }} LIMIT {SAMPLE} }}
-                }} GROUP BY ?t ORDER BY DESC(?n) ?t LIMIT {limit}"
-            );
+        for (kind, classes) in [("classes", true), ("predicates", false)] {
+            let query = graph_term_query(graph, classes, limit);
             let Some(v) = self.usage_query(query) else {
                 continue;
             };

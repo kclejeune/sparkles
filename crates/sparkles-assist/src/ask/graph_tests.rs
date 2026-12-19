@@ -331,11 +331,156 @@ fn graph_detection_uses_algebra_including_nested_exists() {
     }
 }
 
-#[test]
-fn graph_counts_use_metadata_and_skip_inferred_before_the_inventory_limit() {
-    fn uses_graph_sizes(plan: &sparkles::sparql::PlanInfo) -> bool {
-        plan.operator == "GraphSizesFromMetadata" || plan.children.iter().any(uses_graph_sizes)
+/// Execute through the same prepared, authorized source as Ask, keeping the
+/// full result as well as the compact rows so we can check the actual plan.
+fn mcp_plan(s: &McpServer, principal: Principal, query: String) -> (Value, Value) {
+    let mut call = Call {
+        arrived: Instant::now(),
+        cancel: Arc::default(),
+        request_id: "ask".into(),
+        principal,
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+        stored_writes: None,
+    };
+    let args = json!({"dataset":"org","query":query,"format":"json","maxRows":200});
+    let (compact, full) =
+        crate::mcp::tools::sparql_query_full(s, args.as_object().unwrap().clone(), &mut call)
+            .unwrap();
+    (compact.into_json_value(), full["meta"]["plan"].clone())
+}
+
+fn plan_node<'a>(plan: &'a Value, operator: &str) -> Option<&'a Value> {
+    if plan["operator"] == operator {
+        return Some(plan);
     }
+    plan["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| plan_node(child, operator))
+}
+
+#[test]
+fn mcp_inventory_respects_graph_and_triple_visibility() {
+    use crate::auth::{Access, Grants, Kind, Level, Protections, Scheme};
+    let s = server("");
+    let data = b"<urn:visible> { <urn:s> <urn:p> 1 ; <urn:protected> 2 }
+                 <urn:hidden> { <urn:s> <urn:protected> 3 }";
+    s.state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(data.to_vec(), RdfFormat::TriG, None)])
+        .unwrap();
+    let reader = |protections| {
+        Principal::new(
+            Kind::User,
+            "reader",
+            Scheme::Basic,
+            Access::of(Grants {
+                datasets: vec![("org".into(), Level::Read)],
+                protections,
+                ..Default::default()
+            }),
+        )
+    };
+    let protections = Protections {
+        list: vec![(
+            "org".into(),
+            Arc::new(sparkles::access::Protection {
+                name: "sensitive".into(),
+                predicates: Some(vec!["urn:protected".into()]),
+                classes: None,
+                subclasses: false,
+                graphs: None,
+                pattern: None,
+                prefixes: Default::default(),
+                hide_inferences: false,
+            }),
+        )],
+        limits: Default::default(),
+    };
+    for (p, expected, metadata) in [
+        (
+            reader(Some(Arc::new(protections))),
+            vec![("urn:visible", 1)],
+            false,
+        ),
+        (
+            reader(None).hiding_graphs(&["urn:hidden".into()]),
+            vec![("urn:visible", 2)],
+            true,
+        ),
+        (
+            Principal::local(),
+            vec![("urn:visible", 2), ("urn:hidden", 1)],
+            true,
+        ),
+    ] {
+        let (doc, plan) = mcp_plan(&s, p, graphs::graph_counts(10));
+        let counts: Vec<_> = doc["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    grounding::result_iri(&r[0], &doc["prefixes"]).unwrap(),
+                    grounding::result_count(&r[1]).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            expected
+                .into_iter()
+                .map(|(g, n)| (g.to_owned(), n))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            plan_node(&plan, "GraphSizesFromMetadata").is_some(),
+            metadata,
+            "{plan}"
+        );
+    }
+}
+
+#[test]
+fn mcp_inventory_scans_only_the_sparse_graph_prefix() {
+    let s = server("");
+    let mut data = String::from(
+        "PREFIX g: <https://graphs.example/>\ng:small { g:x a g:Rare ; g:rare 1 }\ng:large {\n",
+    );
+    for i in 0..2048 {
+        data.push_str(&format!("g:x{i} a g:Common ; g:other {i} .\n"));
+    }
+    data.push('}');
+    s.state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    for classes in [true, false] {
+        let query = graphs::graph_term_query(Some("https://graphs.example/small"), classes, 14);
+        let (doc, plan) = mcp_plan(&s, Principal::local(), query);
+        assert!(
+            doc["rows"]
+                .to_string()
+                .contains(if classes { "g:Rare" } else { "g:rare" }),
+            "{doc}"
+        );
+        let scan = plan_node(&plan, "IndexScan").unwrap();
+        assert!(
+            scan["description"].as_str().unwrap().starts_with("GSPO "),
+            "{scan}"
+        );
+        // The prefix cardinality comes from the exact index count. A global
+        // scan with a graph filter would also emit two rows, but read 4098.
+        assert_eq!(scan["estimatedRows"].as_f64(), Some(2.0), "{scan}");
+        assert_eq!(scan["actualRows"], 2, "{scan}");
+    }
+}
+
+#[test]
+fn graph_counts_skip_inferred_before_the_inventory_limit() {
     let s = server("");
     let mut data = format!(
         "PREFIX g: <https://graphs.example/>\n<{}> {{ g:x g:derived 1, 2 }}\n",
@@ -348,13 +493,6 @@ fn graph_counts_use_metadata_and_skip_inferred_before_the_inventory_limit() {
     store
         .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
         .unwrap();
-    let (_, plan) = sparkles::sparql::explain(
-        store.snapshot(),
-        &graphs::graph_counts(10),
-        &Default::default(),
-    )
-    .unwrap();
-    assert!(uses_graph_sizes(&plan), "{plan:#?}");
     let text = prompt(&s, &Principal::local(), 4096);
     let inventory = text.split_once("Named graphs:\n").unwrap().1;
     assert_eq!(inventory.matches(" quads)").count(), 10, "{inventory}");
