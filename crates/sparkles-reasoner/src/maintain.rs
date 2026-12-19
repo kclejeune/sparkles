@@ -192,16 +192,7 @@ impl Cache {
         let Some(k) = slot.kept.as_ref() else {
             return Ok(None);
         };
-        let c = &k.closure;
-        let id = |term: &Term| c.terms.lookup_id(term);
-        let (Some(s), Some(p), Some(o)) = (
-            id(&t.subject.clone().into()),
-            id(&t.predicate.clone().into()),
-            id(&t.object),
-        ) else {
-            return Ok(None);
-        };
-        crate::explain::budget_errors(crate::explain::recorded_witness(c, [s, p, o], opts))
+        crate::explain::budget_errors(crate::explain::recorded_witness(&k.closure, t, opts))
             .map(|w| w.map(|w| (k.commit, w)))
     }
 
@@ -213,20 +204,15 @@ impl Cache {
         let k = slot.kept.as_ref()?;
         let c = &k.closure;
         let id = |term: &Term| c.terms.lookup_id(term);
-        let row = c.graph.position(&[
+        let fact = [
             id(&t.subject.clone().into())?,
             id(&t.predicate.clone().into())?,
             id(&t.object)?,
-        ])?;
-        if c.flagged(row) {
+        ];
+        if c.flagged(c.graph.position(&fact)?) {
             return None;
         }
-        let (schema, bindings) = c
-            .graph
-            .tier()
-            .records
-            .as_ref()?
-            .get((row - c.graph.offset()) as usize)?;
+        let (schema, bindings) = c.graph.live_record(&fact).ok()??;
         let premises = crate::tier::records::premises(schema, bindings)
             .map(|[s, p, o]| {
                 let subject = match c.terms.term(s)? {

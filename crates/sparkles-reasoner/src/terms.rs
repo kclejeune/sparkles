@@ -629,6 +629,60 @@ impl Terms {
         self.locals.read().unwrap().map.get(&key).copied()
     }
 
+    /// Resolve a cached explanation root without interning or charging
+    /// temporary keys to the retained closure.
+    pub(crate) fn lookup_triple_admitted(
+        &self,
+        t: &oxrdf::Triple,
+        budget: &Arc<Budget>,
+        mut check: impl FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<[u64; 3]>> {
+        let mut ids = [0; 3];
+        for (i, term) in [
+            t.subject.as_ref().into(),
+            t.predicate.as_ref().into(),
+            t.object.as_ref(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check()?;
+            if let oxrdf::TermRef::BlankNode(b) = term {
+                if let Some(id) = sparkles_core::store::parse_bnode_label(b.as_str()) {
+                    ids[i] = id.0;
+                    continue;
+                }
+                let len = 3 + b.as_str().len();
+                let _held = Held::try_new(budget, len)?;
+                let mut key = Vec::with_capacity(len);
+                key.extend_from_slice(b"\0bn");
+                key.extend_from_slice(b.as_str().as_bytes());
+                let Some(&id) = self.locals.read().unwrap().map.get(&key) else {
+                    return Ok(None);
+                };
+                ids[i] = id;
+                continue;
+            }
+            if i == 2 {
+                let _scratch = Held::try_new(budget, id::inline_id_scratch_bytes(&t.object))?;
+                if let Some(id) = id::inline_id(&t.object) {
+                    ids[i] = id.0;
+                    continue;
+                }
+            }
+            let key = key::WorkingKey::from_ref(term, budget, true)?;
+            let Some(id) = self
+                .lookup_key_controlled(key.as_slice(), &mut check)?
+                .map(|id| id.0)
+                .or_else(|| self.locals.read().unwrap().map.get(key.as_slice()).copied())
+            else {
+                return Ok(None);
+            };
+            ids[i] = id;
+        }
+        Ok(Some(ids))
+    }
+
     pub fn id_for(&self, t: &Term) -> Result<u64, BudgetFailure> {
         self.id_charged(t, false)
     }

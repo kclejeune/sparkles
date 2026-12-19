@@ -2503,3 +2503,128 @@ fn a_broken_record_uses_a_grounded_alternative_instead_of_a_cycle() {
     check(&s, &rules, &r, "ungrounded cycle");
     assert!(cache.derivation(&target).is_none());
 }
+
+#[test]
+fn operator_survivor_replaces_the_deleted_diamond_route() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(
+        &s,
+        "ex:a ex:p ex:b, ex:c . ex:b ex:p ex:d . ex:c ex:p ex:d .",
+    );
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]"
+    ));
+    let opts = ReasonOptions {
+        witnesses: Some(4),
+        ..Default::default()
+    };
+    let build = |store: &Store, cache: &Cache, since| {
+        materialize_incremental(
+            store,
+            &rules,
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(cache),
+            },
+            &opts,
+        )
+        .unwrap()
+    };
+    let cache = Cache::default();
+    let mut since = build(&s, &cache, None).receipt.unwrap().commit.seq;
+    let target = t("ex:a", "ex:p", "ex:d");
+    let proof = |c: &Cache| {
+        c.derivation(&target)
+            .map(|d| (d.rule, d.bindings, d.premises))
+    };
+    let witnesses = |c: &Cache| c.witnesses(&target).map(|w| w.annotation);
+    for remaining in [true, false] {
+        let edge = cache.derivation(&target).unwrap().premises.remove(0);
+        change(&s, &[], &[edge]);
+        let report = build(&s, &cache, Some(since));
+        assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
+        since = report.receipt.unwrap().commit.seq;
+        let fresh = Store::in_memory(StoreOptions::default());
+        change(&fresh, &base(&s), &[]);
+        let rebuilt = Cache::default();
+        build(&fresh, &rebuilt, None);
+        assert_eq!(inferred(&s), inferred(&fresh));
+        assert_eq!(proof(&rebuilt).is_some(), remaining);
+        assert_eq!(proof(&cache), proof(&rebuilt));
+        assert_eq!(witnesses(&cache), witnesses(&rebuilt));
+    }
+}
+
+#[test]
+fn operator_survivor_expires_when_ambiguous_literals_disable_equivalence() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b . ex:b ex:p ex:c .");
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]
+        [reverse: (?x ex:p ?y) -> (?y ex:p ?x)]"
+    ));
+    let cache = Cache::default();
+    let first = run(&s, &rules, None, Some(&cache));
+    // The middle node's self-loop survives the loss of its recorded route.
+    let b = t("ex:b", "ex:p", "ex:b");
+    let mut edges = [t("ex:a", "ex:p", "ex:b"), t("ex:b", "ex:p", "ex:c")];
+    if cache.derivation(&b).unwrap().premises.contains(&edges[1]) {
+        edges.reverse();
+    }
+    change(&s, &[], &edges[..1]);
+    let mid = run(
+        &s,
+        &rules,
+        Some(first.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    assert_eq!(mid.method, Method::Incremental);
+    check(&s, &rules, &mid, "first split");
+    let ambiguous = ["1", "01"].map(|v| {
+        Triple::new(
+            iri(format!("{EX}x")),
+            iri(format!("{EX}p")),
+            oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::xsd::INTEGER),
+        )
+    });
+    change(&s, &ambiguous, &edges[1..]);
+    let last = run(
+        &s,
+        &rules,
+        Some(mid.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    assert_eq!(last.method, Method::Incremental, "{:?}", last.fallback);
+    check(&s, &rules, &last, "equivalence disabled");
+    assert!(!inferred(&s).contains(&b.to_string()));
+}
+
+#[test]
+fn recorded_why_admits_large_leaf_keys() {
+    let s = Store::in_memory(StoreOptions::default());
+    let leaf = Triple::new(
+        iri(format!("{EX}a")),
+        iri(format!("{EX}p")),
+        oxrdf::Literal::new_simple_literal("x".repeat(128 * 1024)),
+    );
+    change(&s, &[leaf], &[]);
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> . [copy: (?s ex:p ?o) -> (?s ex:q ex:b)]"
+    ));
+    let cache = Cache::default();
+    run(&s, &rules, None, Some(&cache));
+    let target = t("ex:a", "ex:q", "ex:b");
+    assert!(cache.why(&target, &Default::default()).unwrap().is_some());
+    let opts = sparkles_reasoner::explain::ExplainOptions {
+        max_memory: Some(8192),
+        ..Default::default()
+    };
+    let err = cache.why(&target, &opts).unwrap_err();
+    assert!(
+        err.is::<sparkles_reasoner::explain::ExplainBudgetExceeded>(),
+        "{err:#}"
+    );
+}

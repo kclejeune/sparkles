@@ -639,8 +639,13 @@ impl<'a> Cx<'a> {
         let mut f = Found::default();
         // Start with the grounded merge instance, even if the enumeration
         // reaches its cap before it would encounter that instance.
-        if let Some((schema, bindings)) = self.c.graph.record(&t) {
-            let mut body: Vec<_> = crate::tier::records::premises(schema, bindings).collect();
+        if let Some((schema, bindings)) = g.live_record(&t)? {
+            // Deduplication can shrink a wide rule to one premise. Admit the
+            // original vector until its conversion to the retained box finishes.
+            let n = schema.atoms.len();
+            let _scratch = Held::try_new(self.budget, n * size_of::<Triple>())?;
+            let mut body = Vec::with_capacity(n);
+            body.extend(crate::tier::records::premises(schema, bindings));
             body.sort_unstable();
             body.dedup();
             charge(body_bytes(body.len()) as isize)?;

@@ -1199,7 +1199,7 @@ pub(crate) struct TierProgram<'a> {
     /// facts deleted during Phase 1 whose proof search encountered an unproved live fact
     /// of an operator-governed predicate, checked for 1-step revival after saturation
     overdeleted_touching_op: Vec<Triple>,
-    /// budget charge for `overdeleted_touching_op`
+    /// budget charge for `overdeleted_touching_op` and `invalidated`
     overdeleted_held: Option<Held>,
     _store: PhantomData<TierStore<'a>>,
 }
@@ -1332,31 +1332,20 @@ impl<'a> Program for TierProgram<'a> {
         let Some(bound) = d.bound.as_ref() else {
             anyhow::bail!("the consequences of facts that no round decided");
         };
-        // A second instance of a recorded head can lose a premise without
-        // invalidating the chosen proof. Only the lost facts of this round
-        // matter. A later break reaches the same head in its own round.
-        let mut removed_held = Held::new(&cx.limits.budget);
-        let mut removed = FxHashSet::default();
-        if c.graph.tier().records.is_some() && facts.len() > 8 {
-            removed_held.try_grow(table_bytes(
-                table_capacity(facts.len()),
-                size_of::<Triple>(),
-            ))?;
-            removed.reserve(facts.len());
-            removed.extend(facts.iter().copied());
-            bound.add(0)?;
-        }
-        let broken = |t: &Triple| {
+        // A derived premise can still be live while its last support is
+        // being retracted. In particular, a cycle through an unrecorded
+        // operator proof need not reach this head a second time. Only
+        // explicit survivors and axioms can bypass the backward search.
+        let broken = |t: &Triple| -> anyhow::Result<bool> {
             let Some((schema, bindings)) = c.graph.record(t) else {
-                return true;
+                return Ok(true);
             };
-            crate::tier::records::premises(schema, bindings).any(|u| {
-                if removed.is_empty() {
-                    facts.contains(&u)
-                } else {
-                    removed.contains(&u)
+            for u in crate::tier::records::premises(schema, bindings) {
+                if !c.explicit_held(&u) || !c.graph.try_contains(&u)? {
+                    return Ok(true);
                 }
-            })
+            }
+            Ok(false)
         };
         consequences_into(
             c,
@@ -1367,7 +1356,7 @@ impl<'a> Program for TierProgram<'a> {
             cx.limits,
             Some(bound),
             &mut |t| {
-                if broken(&t) {
+                if broken(&t)? {
                     out.push((t, ()))
                 } else {
                     Ok(())
@@ -1776,9 +1765,19 @@ impl<'a> Program for TierProgram<'a> {
         let mut dirty_preds: Option<(FxHashSet<u64>, Held)> = None;
         let mut saved_plans: Option<(Plans, Held)> = None;
         if let Some(d) = self.del.as_ref()
-            && !self.invalidated.is_empty()
+            && c.graph.tier().records.is_some()
         {
-            repair_records(c, &std::mem::take(&mut self.invalidated), rules, d, limits)?;
+            let held = self
+                .overdeleted_held
+                .get_or_insert_with(|| Held::new(budget));
+            repair_records(
+                c,
+                std::mem::take(&mut self.invalidated),
+                held,
+                rules,
+                d,
+                limits,
+            )?;
         }
         if let Some(d) = self.del.take() {
             cx.out.checked = d.search.checked;
@@ -2055,7 +2054,8 @@ impl<'a> Program for TierProgram<'a> {
 /// because its immediate premises survive could create a cycle of records.
 fn repair_records(
     c: &mut Closure,
-    rows: &[u32],
+    mut rows: Vec<u32>,
+    held: &mut Held,
     rules: &[CRule],
     d: &Deletion,
     limits: &Limits,
@@ -2063,19 +2063,66 @@ fn repair_records(
     let Some(bound) = d.bound.as_ref() else {
         return Ok(());
     };
-    for &row in rows {
+    // Operator proofs can skip the deletion frontier entirely. Check the
+    // final live rows once per affected predicate, including losses after
+    // the operator switched to a single full scan.
+    if let (Some(ops), Some(records)) = (&d.ops, &c.graph.tier().records) {
+        let g = &c.graph;
+        for pred in ops.dirty_preds() {
+            let (cands, spill) =
+                g.try_cands_charged(None, Some(pred), None, g.offset(), g.len(), held)?;
+            bound.add(0)?;
+            for row in cands.iter() {
+                check_dispatch(limits)?;
+                bound.add(1)?;
+                if !g.alive(row) || g.triple(row)[1] != pred {
+                    continue;
+                }
+                let Some((schema, bindings)) = records.get((row - g.offset()) as usize) else {
+                    continue;
+                };
+                for premise in crate::tier::records::premises(schema, bindings) {
+                    bound.add(1)?;
+                    if !g.try_contains(&premise)? {
+                        push_charged(&mut rows, row, held)?;
+                        bound.add(0)?;
+                        break;
+                    }
+                }
+            }
+            held.shrink(spill);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    for &row in &rows {
         c.graph.forget_record(row);
     }
+    // Deletion plans omit the rules replaced by closure operators. The
+    // record needs an actual grounded instance even for an operator proof.
+    let complete;
+    let _plans_held;
+    let plans = if d.ops.is_some() {
+        complete = Plans::new(&mut c.graph, rules)?;
+        _plans_held = Held::try_new(&limits.budget, complete.bytes)?;
+        bound.add(0)?;
+        &complete
+    } else {
+        &d.plans
+    };
     let mut memo = Memo::default();
-    for &row in rows {
+    for row in rows {
         check_dispatch(limits)?;
         if !c.graph.alive(row) || c.flagged(row) {
             continue;
         }
         let t = c.graph.triple(row);
-        for (ri, hi) in d.plans.heads(t[1]) {
+        for (ri, hi) in plans.heads(t[1]) {
             let rule = &rules[ri];
-            let Some((steps, pre)) = &d.plans.back[ri][hi] else {
+            let Some((steps, pre)) = &plans.back[ri][hi] else {
                 continue;
             };
             if !crate::tier::records::recordable(rule) {

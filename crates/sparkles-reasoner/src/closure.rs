@@ -3690,6 +3690,10 @@ impl DeletionOps {
         Ok(())
     }
 
+    pub(crate) fn dirty_preds(&self) -> impl Iterator<Item = u64> + '_ {
+        self.dirty.iter().copied()
+    }
+
     /// Move out the operator predicates that lost facts during deletion together with
     /// their budget charge, so forward saturation resets their marks without copying into
     /// an uncharged buffer.

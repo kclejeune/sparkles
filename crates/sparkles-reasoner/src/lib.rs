@@ -3637,16 +3637,29 @@ fn materialize_admitted(
     // Return the detached entry to its retained budget before a full
     // fallback starts with a fresh work budget.
     drop(cache_guard);
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+    let keep_records = inc.cache.is_some_and(|cache| cache.limit() > 0);
     let d = exec.install(|| {
-        derive_here(
-            snap.clone(),
-            profile,
-            extras,
-            &resolved.ids(&snap),
-            opts,
-            Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
-            inc.cache.is_some_and(|cache| cache.limit() > 0),
-        )
+        let derive = |capture| {
+            derive_here(
+                snap.clone(),
+                profile,
+                extras,
+                &resolved.ids(&snap),
+                opts,
+                budget.clone(),
+                capture,
+            )
+        };
+        // Records are optional. A local admission failure before writing
+        // anything can retry without capture on the same peak ledger.
+        match derive(keep_records) {
+            Err(e) if keep_records && e.is::<budget::MemoryExceeded>() => {
+                check_run_controls(opts)?;
+                derive(false)
+            }
+            result => result,
+        }
     })?;
     laps.lap("derive");
     // Validate witness options before staging or interning any terms into `txn`.

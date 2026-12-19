@@ -16,9 +16,7 @@ pub(crate) fn capture(
     held: &mut Held,
 ) -> Result<(), BudgetFailure> {
     let len = buf.len() + 3 + bindings.len();
-    if len > buf.capacity() {
-        reserve(buf, len.max(buf.capacity().saturating_mul(2)), held)?;
-    }
+    reserve(buf, len, held)?;
     buf.extend_from_slice(&t);
     buf.extend_from_slice(bindings);
     Ok(())
@@ -121,10 +119,7 @@ impl Records {
         if len > u32::MAX as usize {
             return Ok(());
         }
-        if len > self.values.capacity() {
-            let next = len.max(self.values.capacity().saturating_mul(2));
-            reserve(&mut self.values, next, held)?;
-        }
+        reserve(&mut self.values, len, held)?;
         self.values.extend_from_slice(vals);
         self.offsets[row] = start;
         self.rules[row] = ri as u16;
@@ -226,6 +221,9 @@ impl Records {
 
 fn reserve<T>(v: &mut Vec<T>, n: usize, held: &mut Held) -> Result<(), BudgetFailure> {
     if n > v.capacity() {
+        // A fresh column or compacted copy starts at its exact size. Later
+        // appends double capacity, charging the replacement beside the old one.
+        let n = n.max(v.capacity().saturating_mul(2));
         let old = v.capacity() * size_of::<T>();
         held.try_grow(n.saturating_mul(size_of::<T>()))?;
         v.reserve_exact(n - v.len());
@@ -266,6 +264,18 @@ pub(crate) fn premises<'a>(
 mod tests {
     use super::*;
     use crate::budget::Budget;
+
+    #[test]
+    fn growing_columns_charge_spare_capacity() {
+        let budget = Budget::new(None);
+        let mut held = Held::new(&budget);
+        let mut records = Records::default();
+        for rows in 1..=33 {
+            records.resize(rows, &mut held).unwrap();
+            assert_eq!(records.bytes(), held.bytes());
+            assert_eq!(records.bytes(), 6 * rows.next_power_of_two());
+        }
+    }
 
     #[test]
     fn cached_columns_use_six_bytes_per_row_plus_eight_per_binding() {

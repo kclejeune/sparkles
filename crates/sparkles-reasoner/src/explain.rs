@@ -1199,18 +1199,61 @@ impl Builder<'_, '_> {
     }
 }
 
+/// Resolve the smallest key of an actual input quad. A failed membership
+/// probe can change which key wins, even after finding a containing graph.
+fn recorded_fact_key(
+    terms: &Terms,
+    t: Triple,
+    graphs: impl Iterator<Item = Id>,
+    mut contains: impl FnMut(Id) -> anyhow::Result<bool>,
+    budget: &Arc<Budget>,
+) -> anyhow::Result<Option<sparkles_incremental::FactKey>> {
+    use sparkles_core::id;
+    use sparkles_incremental::FactKey;
+
+    let key = |raw| -> anyhow::Result<(Vec<u8>, Held)> {
+        let (term, _decoded) = terms.term_admitted(raw, budget)?;
+        let term = term.ok_or_else(|| anyhow::anyhow!("missing recorded input term"))?;
+        let len = id::term_key_len(term.as_ref()).ok_or_else(|| budget.overflow())?;
+        let held = Held::try_new(budget, len)?;
+        let mut bytes = Vec::with_capacity(len);
+        id::write_term_ref_key(term.as_ref(), &mut bytes);
+        Ok((bytes, held))
+    };
+    let (s, _s) = key(t[0])?;
+    let (p, _p) = key(t[1])?;
+    let (o, _o) = key(t[2])?;
+    let mut best = None;
+    for graph in graphs {
+        if contains(graph)? {
+            let g = (graph != Id::DEFAULT_GRAPH)
+                .then(|| key(graph.0))
+                .transpose()?;
+            let candidate = FactKey::of_keys(&s, &p, &o, g.as_ref().map(|(k, _)| k.as_slice()));
+            best = Some(best.map_or(candidate, |old: FactKey| old.min(candidate)));
+        }
+    }
+    Ok(best)
+}
+
 /// Follow only the retained instances. A missing or cyclic branch gives no
 /// answer, so a caller can use the bounded rule search instead. Check every
 /// leaf against the explicit tier before attributing an input quad to it.
 pub(crate) fn recorded_witness(
     c: &crate::incremental::Closure,
-    t: Triple,
+    root: &oxrdf::Triple,
     opts: &ExplainOptions,
 ) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
     use crate::incremental::{insert_set_charged, push_charged};
     use sparkles_incremental::prov::{Atom, Witness};
 
     let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let Some(t) = c
+        .terms
+        .lookup_triple_admitted(root, &budget, || check_controls(opts))?
+    else {
+        return Ok(None);
+    };
     let mut held = Held::new(&budget);
     let mut stack = Vec::new();
     let mut done = FxHashSet::default();
@@ -1226,15 +1269,28 @@ pub(crate) fn recorded_witness(
         } else if done.contains(&fact) {
             continue;
         } else if c.graph.position(&fact).is_none() {
-            if !c.graph.try_contains(&fact)? {
+            let Some(base) = c.graph.base() else {
+                return Ok(None);
+            };
+            if fact.iter().any(|&x| Id(x).tag() == Tag::Local) {
                 return Ok(None);
             }
+            let [s, p, o] = fact.map(Id);
+            let Some(key) = recorded_fact_key(
+                &c.terms,
+                fact,
+                base.iter_graph_ids(),
+                |graph| {
+                    check_controls(opts)?;
+                    Ok(base.snap.contains(&[s, p, o, graph])?)
+                },
+                &budget,
+            )?
+            else {
+                return Ok(None);
+            };
             insert_set_charged(&mut done, fact, &mut held)?;
-            push_charged(
-                &mut atoms,
-                Atom::Fact(crate::witness::fact_key(c, &fact)),
-                &mut held,
-            )?;
+            push_charged(&mut atoms, Atom::Fact(key), &mut held)?;
         } else {
             let Some((schema, bindings)) = c.graph.record(&fact) else {
                 return Ok(None);

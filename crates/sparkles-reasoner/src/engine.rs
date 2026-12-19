@@ -1906,7 +1906,9 @@ impl<'a> Eval<'a> {
                 known |= 1 << i;
             }
         }
-        if k + 1 == self.steps.len() {
+        // The leaf shortcut emits only heads. Capturing a derivation needs
+        // the bindings installed by row(), which can reuse the probes below.
+        if self.capture.is_none() && k + 1 == self.steps.len() {
             for (i, _) in ids.iter().enumerate() {
                 if self.aborted() {
                     return (false, matched.count_ones(), probes);
@@ -5008,7 +5010,17 @@ mod tests {
                         relations: crate::engine::RelationRows::Bounded,
                         chase_mode: crate::ChaseMode::Restricted,
                     };
+                    if threads == 4 {
+                        g.enable_records(rules.iter()).unwrap();
+                    }
                     run(&mut g, &rules, &t, &lim, None).unwrap();
+                    if threads == 4 {
+                        for i in 1..25 {
+                            let (schema, values) = g.record(&[i, p_reach, i + 1]).unwrap();
+                            assert_eq!(schema.name.as_ref(), "base_reach");
+                            assert_eq!(values, [i, i + 1]);
+                        }
+                    }
                     let in_order: Vec<Triple> = g.live_facts().collect();
                     let mut sorted = in_order.clone();
                     sorted.sort_unstable();

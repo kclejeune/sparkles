@@ -931,3 +931,59 @@ fn a_large_deletion_is_refused_as_it_is_collected() {
     assert!(rekeyed <= 4, "{rekeyed} of {}", removed.len());
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn repeated_record_premises_are_admitted_before_deduplication() {
+    let terms = Terms::new(sparkles_core::store::Store::in_memory(Default::default()).snapshot());
+    let mut g = Graph::default();
+    let premise = [1, 2, 3];
+    let head = [1, 4, 3];
+    let width = 4096;
+    let rule = CRule {
+        name: "wide".into(),
+        nvars: 0,
+        atoms: vec![
+            engine::Atom {
+                s: Slot::Const(1),
+                p: Slot::Const(2),
+                o: Slot::Const(3)
+            };
+            width
+        ],
+        builtins: vec![],
+        head: vec![CHead::Triple(
+            Slot::Const(1),
+            Slot::Const(4),
+            Slot::Const(3),
+        )],
+    };
+    g.enable_records(std::iter::once(&rule)).unwrap();
+    g.add_batch([premise, head]);
+    g.record_instance(g.position(&head).unwrap(), 0, &[])
+        .unwrap();
+    let mut c = Closure::new(g, terms).unwrap();
+    // Isolate the record seed from rule enumeration.
+    let plans = Plans::new(&mut c.graph, &[]).unwrap();
+    let abort = AtomicBool::new(false);
+    let mut lim = limits();
+    let scratch = width * size_of::<Triple>();
+    lim.budget = Budget::new(Some(scratch - 1));
+    let resolve = |c: &Closure, lim: &Limits| {
+        let cx = Cx::new(c, &[], &plans, &abort, lim).unwrap();
+        cx.instances(head, &mut Memo::default(), &mut |n| {
+            if n > 0 {
+                assert_eq!(n as usize, body_bytes(1));
+                assert!(lim.budget.used() >= scratch);
+            }
+            Ok(())
+        })
+    };
+    let (result, _, largest) = crate::alloc_probe::peak_and_largest_of(|| resolve(&c, &lim));
+    assert!(result.err().unwrap().is::<crate::budget::MemoryExceeded>());
+    assert!(largest < scratch);
+    lim.budget = Budget::unlimited();
+    assert_eq!(resolve(&c, &lim).unwrap().bodies[0].as_ref(), &[premise]);
+    assert_eq!(lim.budget.used(), 0);
+    c.graph.kill(&premise).unwrap();
+    assert!(resolve(&c, &lim).unwrap().bodies.is_empty());
+}

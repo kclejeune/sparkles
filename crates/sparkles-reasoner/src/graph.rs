@@ -287,6 +287,23 @@ impl Graph {
         records.get((row - self.offset()) as usize)
     }
 
+    /// A retained instance is usable as evidence only while every premise
+    /// is in the current closure. Propagate a failed base read to the caller.
+    pub(crate) fn live_record(
+        &self,
+        t: &Triple,
+    ) -> anyhow::Result<Option<(&crate::tier::records::Schema, &[u64])>> {
+        let Some((schema, bindings)) = self.record(t) else {
+            return Ok(None);
+        };
+        for premise in crate::tier::records::premises(schema, bindings) {
+            if !self.try_contains(&premise)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some((schema, bindings)))
+    }
+
     pub(crate) fn record_instance(
         &mut self,
         row: u32,
