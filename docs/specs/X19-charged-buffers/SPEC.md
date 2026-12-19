@@ -390,7 +390,7 @@ spooled merge writer and acceptance criterion 4 timing:
   `crates/sparkles-core/src/sparql/cursor/merge.rs`,
   `crates/sparkles-core/src/sparql/cursor/extsort.rs`). `crates/sparkles-core/src/sparql/cursor/bind.rs`
   admits distinct BIND misses as they grow and caps retained reservation steps
-  (closing item 1320). Every fixture in
+  (closing item 1320). Every cursor heap-parity fixture in
   `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` passes
   `Allowance::EXACT` with per-operator excess allowances removed. The spooled
   merge writer in `crates/sparkles-core/src/sparql/cursor/merge.rs` still calls

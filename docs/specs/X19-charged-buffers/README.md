@@ -9,7 +9,7 @@ shared by every cursor operator.
 writer charging and [criterion 4](SPEC.md#acceptance-criteria) Intel timing
 confirmations.
 
-The `Charged` buffer type and the audit harness are in place, and every fixture
+The `Charged` buffer type and the audit harness are in place, and every cursor heap-parity fixture
 in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` passes
 `Allowance::EXACT` across DISTINCT, external sort, grouping, decoded sort/filter
 keys, BIND reuse and the audited cursor operators. The spooled merge writer in

@@ -69,7 +69,7 @@
   1187, 1192 cores; item 1103 earlier in `1c0c1e065`).** Landed in `ccf486be6`
   (`9fd93a818`–`47003aca5`). Moved grouping, sort/filter key decoding, spill
   reading, BIND miss admission and the audited cursor operators onto pre-allocation
-  `Charged` buffers so every fixture in `cursor_memory_audit.rs` passes
+  `Charged` buffers so every cursor heap-parity fixture in `cursor_memory_audit.rs` passes
   `Allowance::EXACT` (item 1320 closed; narrowed items 1144, 1185, 1187 and 1192
   remain open in `D10` for the spooled merge writer's `create_charged` migration
   and `cursor_alloc_audit.rs` `SPOOLED_ALLOWED` tightening plus X19 criterion 4
