@@ -2529,6 +2529,10 @@ impl Drop for OutboxRetirement<'_, '_> {
         if credit > 0 {
             self.run.credit(credit);
         }
+        if !self.outbox.fillers.is_empty() {
+            drop(std::mem::take(&mut self.outbox.fillers));
+            self.run.credit(super::horn_rules::FILLER_BYTES);
+        }
         let comp = std::mem::take(&mut self.marks.comp_charged);
         if comp > 0 {
             self.run.credit(comp);
@@ -4086,6 +4090,9 @@ struct Outbox {
     local_credit: usize,
     /// whether this outbox is owned by `worker_body` under `OutboxRetirement` and may cache slabs
     use_credit_slab: bool,
+    /// Only worker outboxes have a retirement guard to return this reservation.
+    cache_fillers: bool,
+    fillers: Vec<super::horn_rules::FillerEntry>,
 }
 
 /// The bits of a destination that one pass of the outbox's radix sort reads.
@@ -4280,6 +4287,9 @@ pub trait Sink {
     /// over an index with the Horn normalization and the tests send as before.
     fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
         false
+    }
+    fn filler_entry(&mut self, _slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
+        None
     }
     /// Positive proofs from the first settled stratum, if this run froze one.
     fn proven(&self, _e: Ex) -> Option<&[Ex]> {
@@ -4899,6 +4909,27 @@ impl Sink for Out<'_, '_> {
         }
     }
 
+    fn filler_entry(&mut self, slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
+        use super::horn_rules::{FILLER_BYTES, FILLER_SLOTS, FillerEntry};
+        if !self.outbox.cache_fillers {
+            return None;
+        }
+        if self.outbox.fillers.is_empty() {
+            if self.run.bounds.max_memory.is_some_and(|m| {
+                self.run
+                    .memory
+                    .load(Ordering::Relaxed)
+                    .saturating_add(64 << 20)
+                    > m
+            }) || !self.admit_data(FILLER_BYTES)
+            {
+                self.outbox.cache_fillers = false;
+                return None;
+            }
+            self.outbox.fillers = vec![FillerEntry::default(); FILLER_SLOTS];
+        }
+        self.outbox.fillers.get_mut(slot)
+    }
     fn proven(&self, e: Ex) -> Option<&[Ex]> {
         self.run.proofs.get().map(|p| p.row(e))
     }
@@ -6888,6 +6919,12 @@ impl<'a> Run<'a> {
         let mut local: Vec<Concl> = Vec::new();
         let mut outbox = Outbox {
             use_credit_slab: self.credit_slab > 0,
+            cache_fillers: self.horn
+                && self.ctx.len() >= 10_000
+                && self.bounds.charge.is_none()
+                && self.bounds.dl.is_none()
+                && self.bounds.cancelled.is_none()
+                && self.bounds.deadline.is_none(),
             ..Outbox::default()
         };
         let mut marks = Marks::default();
@@ -12063,6 +12100,55 @@ mod horn_accounting_tests {
         );
         assert!(r.r3_links[0].get().unwrap().is_empty());
         assert_eq!(r.held_head.load(Ordering::SeqCst), END);
+    }
+
+    #[test]
+    fn worker_filler_table_respects_headroom_and_releases_its_grant() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        for (headroom, admitted) in [(1 << 20, false), (128 << 20, true)] {
+            let b = Bounds {
+                base_memory: 1024,
+                max_memory: Some(1024 + headroom),
+                ..bounds(false)
+            };
+            let run = &run(&f.ix, &ctx, &b);
+            let root = f.root;
+            let mut outbox = Outbox {
+                cache_fillers: true,
+                ..Outbox::default()
+            };
+            let retirement = OutboxRetirement {
+                run,
+                outbox: &mut outbox,
+                tally: &mut Tally::default(),
+                marks: &mut Marks::default(),
+            };
+            let mut out = Out {
+                run,
+                me: root,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut *retirement.outbox,
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: std::thread::panicking(),
+                meter: Default::default(),
+            };
+            for slot in [0, 1] {
+                assert_eq!(out.filler_entry(slot).is_some(), admitted);
+                let bytes = usize::from(admitted) * super::super::horn_rules::FILLER_BYTES;
+                assert_eq!(run.memory.load(Ordering::Relaxed), 1024 + bytes);
+            }
+            drop(out);
+            drop(retirement);
+            assert_eq!(run.memory.load(Ordering::Relaxed), 1024);
+            assert!(!run.stopped());
+        }
     }
 
     #[test]
