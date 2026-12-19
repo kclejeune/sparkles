@@ -548,21 +548,18 @@ fn big_shapes(bytes: usize, queries: usize) -> String {
 }
 
 #[test]
-fn a_large_json_ld_document_keeps_to_a_short_deadline() {
+fn an_expired_deadline_stops_before_json_ld_expansion() {
     let doc = big_shapes(7 << 20, 20);
     let opts = LintOptions {
-        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(25)),
+        deadline: Some(std::time::Instant::now()),
         ..LintOptions::default()
     };
-    let start = std::time::Instant::now();
-    let r = lint(&doc, Language::JsonLd, &opts);
-    assert!(matches!(r, Ok(_) | Err(LintError::Timeout)));
-    // generous slack over the 25 ms deadline
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(500),
-        "{:?}",
-        start.elapsed()
-    );
+    super::EXPANDED.with(|e| e.set(0));
+    assert!(matches!(
+        lint(&doc, Language::JsonLd, &opts),
+        Err(LintError::Timeout)
+    ));
+    assert_eq!(super::EXPANDED.with(std::cell::Cell::get), 0);
 }
 
 /// With no deadline, linting expands the document once and then only as much as the
@@ -600,7 +597,7 @@ fn probes_without_a_deadline_stay_within_their_work_budget() {
 }
 
 #[test]
-fn a_probe_stops_at_the_deadline_inside_the_expansion() {
+fn a_probe_skips_expansion_when_the_remaining_time_is_too_short() {
     let doc = big_shapes(7 << 20, 1);
     let at = doc.find("SELECT").unwrap() - 1;
     let end = at + doc[at + 1..].find('"').unwrap() + 2;
@@ -609,10 +606,7 @@ fn a_probe_stops_at_the_deadline_inside_the_expansion() {
         start: at,
         end,
     };
-    // what one whole expansion of the document takes here, the measure of the slack
-    let t0 = std::time::Instant::now();
     let quads = jsonld_quads(&doc).unwrap();
-    let whole = t0.elapsed();
     let target = quads
         .iter()
         .find(|q| q.predicate.as_str() == "http://www.w3.org/ns/shacl#select")
@@ -622,16 +616,15 @@ fn a_probe_stops_at_the_deadline_inside_the_expansion() {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(25);
     let deadline = Some(end);
     let mut work = jsonld::Work::new(doc.len());
-    work.expansion_takes(whole, end);
-    let start = std::time::Instant::now();
+    // An expansion costing 50 ms cannot fit in at most 25 ms. The decision
+    // must happen before the probe spends work or starts a parser.
+    work.expansion_takes(std::time::Duration::from_millis(50), end);
+    jsonld::PROBED.with(|p| p.set(0));
+    super::EXPANDED.with(|e| e.set(0));
     let r = jsonld::probe(&doc, &s, &target, &mut base, 1, deadline, &mut work);
-    assert!(matches!(r, Ok(false) | Err(LintError::Timeout)), "{r:?}");
-    // the probe stops well before it could have expanded the whole document
-    let took = start.elapsed();
-    assert!(
-        took < std::time::Duration::from_millis(25) + whole / 2,
-        "{took:?} against {whole:?} for one expansion"
-    );
+    assert!(matches!(r, Ok(false)), "{r:?}");
+    assert_eq!(jsonld::PROBED.with(std::cell::Cell::get), 0);
+    assert_eq!(super::EXPANDED.with(std::cell::Cell::get), 0);
 }
 
 #[test]

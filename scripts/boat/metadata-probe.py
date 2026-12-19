@@ -255,7 +255,7 @@ def validate_pressure(events,swap):
 
 # A job of BOAT_JOB_MEMORY_GIB, the 512 MiB metadata service and a 1 GiB host reserve.
 # Every job unit on a Boat worker has this MemoryMax: remote-ci.sh, remote-screen.sh,
-# gate/remote/gate-start.sh and the Boat build of nsc-build-host.sh. A test checks them.
+# gate/remote/gate-start.sh and the Boat build of build-host.sh. A test checks them.
 BOAT_JOB_MEMORY_GIB=12
 JOB_HEADROOM=BOAT_JOB_MEMORY_GIB*2**30+512*2**20+2**30
 HOST_NONRECLAIMABLE=['AnonPages','Shmem','Unevictable','KernelStack','PageTables','SecPageTables','Percpu','SUnreclaim']

@@ -9,10 +9,7 @@
 # Doctests cannot be archived, so `mise run test` still runs them.
 #
 # Usage: scripts/test-partitioned.sh [options] [-- nextest filter arguments]
-#   --hosts "A B"    remote machines. An entry is an ssh host, or nsc or nsc:MACHINE for an
-#                    ephemeral Namespace instance that the script creates and destroys
-#                    (MACHINE as nsc create takes it, default 16x32). boat:bx_ID uses an
-#                    already admitted warm worker through SPARKLES_BOAT_ADMISSION.
+#   --hosts "A B"    SSH hosts or admitted boat:bx_ID workers
 #   --no-local       run no share on this machine
 #   --partition K    hash, count or slice (default slice)
 #   --transport T    ssh (default) or hc, which starts each ssh host's share as a named hc
@@ -31,7 +28,7 @@
 # The hosts come from --hosts, then TEST_PARTITION_HOSTS, then a TEST_PARTITION_HOSTS line
 # in ${SPARKLES_TEST_PARTITION_CONFIG:-~/.config/sparkles/test-partition.env}. With no
 # hosts every test runs here in one share. The same file may set TEST_PARTITION_TRANSPORT,
-# TEST_PARTITION_MIN_FREE_GB, TEST_PARTITION_NSC_DURATION and TEST_PARTITION_ENV_FILE.
+# TEST_PARTITION_MIN_FREE_GB and TEST_PARTITION_ENV_FILE.
 #
 # Test binaries keep the absolute paths of the checkout that built them, from
 # CARGO_MANIFEST_DIR, CARGO_BIN_EXE_* and CARGO_TARGET_TMPDIR, so every share runs at
@@ -40,8 +37,7 @@
 # exists without the mark, so it never writes into another checkout. It copies the tracked
 # files, ui/build and the conformance suite directories this checkout's tests read, and it
 # extracts the archive's target directory there. A suite directory that already exists on
-# the machine is used as it is. A machine needs bash, tar and zstd. A Namespace instance
-# gets a C compiler, Python and Node.js from its package manager. On an ssh host the share
+# the machine is used as it is. A machine needs bash, tar and zstd. On an ssh host the share
 # sources TEST_PARTITION_ENV_FILE when that file exists there, uses the checkout's mise
 # tools when mise is installed, waits for ~/lanes/.heavy.lock when that file exists, and
 # runs under a systemd memory cap when systemd-run --user works.
@@ -66,7 +62,7 @@ main() {
   if [ -f "$config" ]; then
     while IFS='=' read -r k v; do
       case $k in
-        TEST_PARTITION_HOSTS | TEST_PARTITION_TRANSPORT | TEST_PARTITION_MIN_FREE_GB | TEST_PARTITION_NSC_DURATION | TEST_PARTITION_ENV_FILE | TEST_PARTITION_TIMEOUT)
+        TEST_PARTITION_HOSTS | TEST_PARTITION_TRANSPORT | TEST_PARTITION_MIN_FREE_GB | TEST_PARTITION_ENV_FILE | TEST_PARTITION_TIMEOUT)
           [ -n "${!k+x}" ] || export "$k=$v"
           ;;
       esac
@@ -76,7 +72,7 @@ main() {
   hosts=${TEST_PARTITION_HOSTS:-}
   transport=${TEST_PARTITION_TRANSPORT:-ssh}
   min_free=${TEST_PARTITION_MIN_FREE_GB:-40}
-  nsc_duration=${TEST_PARTITION_NSC_DURATION:-2h}
+
   env_file=${TEST_PARTITION_ENV_FILE:-}
   share_timeout=${TEST_PARTITION_TIMEOUT:-7200}
   local_share=1
@@ -153,23 +149,14 @@ main() {
   declare -A seen_host=()
   for h in $hosts; do
     case ${h#*@} in forge | forge.* | vault | vault.*) die "$h cannot run test shares" ;; esac
-    case $h in
-      nsc | nsc:*) ;;
-      *)
-        # Two shares on one host would share its run directory.
-        [ -z "${seen_host[$h]:-}" ] || die "host $h is listed twice"
-        seen_host[$h]=1
-        ;;
-    esac
+    # Two shares on one host would share its run directory.
+    [ -z "${seen_host[$h]:-}" ] || die "host $h is listed twice"
+    seen_host[$h]=1
     case $h in
       boat:*)
         rx_admit "$h" --minimum "$share_timeout" > "$out/boat-admission-${h#boat:}.json" || die "Boat share admission failed"
         share_host+=("$h")
         share_kind+=(boat)
-        ;;
-      nsc | nsc:*)
-        share_host+=("$h")
-        share_kind+=(nsc)
         ;;
       *)
         if [ "$busy" = skip ]; then
@@ -378,37 +365,14 @@ suite_env() {
 }
 
 # run_remote K N HOST KIND: copy the share's inputs to HOST, run share K of N there, and
-# bring back its report. KIND is ssh or nsc. Writes exit, junit.xml and share.log into
+# bring back its report. KIND is ssh or boat. Writes exit, junit.xml and share.log into
 # the share's results directory. Every remote command is one string for the remote shell,
 # and the paths in it are this checkout's, which have no spaces (checked in main).
 run_remote() {
-  local k=$1 n=$2 h=$3 how=$4 id='' machine d runas=
+  local k=$1 n=$2 h=$3 how=$4 d
   d=$out/share-$k
   local s=$root/.artifacts/test-share
-  if [ "$how" = nsc ]; then
-    machine=${h#nsc}
-    machine=${machine#:}
-    machine=${machine:-16x32}
-    if ! nsc create --bare --machine_type "$machine" --duration "$nsc_duration" \
-      --purpose "sparkles test share $k/$n" --cidfile "$d/instance.id" > "$d/create.log" 2>&1; then
-      [ -s "$d/instance.id" ] && cat "$d/instance.id" >> "$out/nsc-ids"
-      echo 97 > "$d/exit"
-      return
-    fi
-    id=$(cat "$d/instance.id")
-    echo "$id" >> "$out/nsc-ids"
-    echo "nsc instance $id ($machine)" > "$d/host"
-    rsh() { nsc ssh -T "$id" -- "$1"; }
-    # A bare instance has no C compiler, which the crash tests use, no Python, Node.js or
-    # rustfmt, and no patchelf, which the share script uses to give the binaries the
-    # instance's loader. Its shell is root's, and tests of permission checks fail as root,
-    # so the share runs as the unprivileged user share.
-    rsh "apk add -q gcc python-3 nodejs patchelf rustup && adduser -D share" < /dev/null > "$d/packages.log" 2>&1 || true
-    runas="su share -c"
-  else
-    # shellcheck disable=SC2029
-    rsh() { rx_exec "$h" "$1"; }
-  fi
+  rsh() { rx_exec "$h" "$1"; }
 
   # The run directory has the checkout's absolute path. Refuse one that is not ours, and one
   # that another run holds: the lock directory beside it is created atomically and goes
@@ -421,9 +385,7 @@ run_remote() {
     echo 96 > "$d/exit"
     return
   fi
-  # An ssh share holds the lock until a cleanup stops it. A Namespace share is released by
-  # destroying its instance.
-  [ "$how" = nsc ] || echo "$h" > "$d/remote-locked"
+  echo "$h" > "$d/remote-locked"
   # Tracked files and the built UI, then each suite directory the machine lacks.
   if ! {
     git -C "$root" ls-files -z
@@ -452,9 +414,7 @@ run_remote() {
       }
     fi
   done < <(suite_dirs)
-  # The archive is extracted as it arrives, so the machine never stores it whole. nextest
-  # writes GNU tar entries that BusyBox tar refuses, so a machine without GNU tar, such as a
-  # bare Namespace instance, extracts it with Python.
+  # The archive is extracted as it arrives, so the machine never stores it whole.
   local untar
   untar=$(python3 "$RX_DIR/remote-executor.py" extract-command "$root" --max-bytes "${TEST_PARTITION_ARCHIVE_MAX_BYTES:-34359738368}") || return 97
   if ! rsh "zstd -dcq | { $untar; }" < "$archive" || ! rsh "cat > $s/cargo-nextest && chmod +x $s/cargo-nextest" < "$nextest"; then
@@ -495,7 +455,7 @@ if systemd-run --user --scope -q true 2> /dev/null; then
   cap=(systemd-run --user --scope -q -p MemoryMax=\${mem}G -p MemorySwapMax=2G -p OOMPolicy=continue --)
 fi
 # A binary built against a loader that this machine lacks, such as one in a Nix store,
-# gets the machine's own loader, as scripts/nsc-bench.sh runs its servers.
+# gets the machine's own loader, as scripts/bench-remote.sh runs its servers.
 if command -v patchelf > /dev/null; then
   find target/debug -maxdepth 2 -type f -perm -u+x | while read -r f; do
     i=\$(patchelf --print-interpreter "\$f" 2> /dev/null) || continue
@@ -531,11 +491,7 @@ EOF
     [ -n "$addr" ] && echo "$addr" > "$d/hc-address"
   fi
   if [ -z "$addr" ]; then
-    if [ -n "$runas" ]; then
-      rsh "chown -R share $root && touch $s/launched && nohup setsid $runas 'bash $s/run.sh' > /dev/null 2>&1 < /dev/null &" < /dev/null
-    else
-      rsh "touch $s/launched && nohup setsid bash $s/run.sh > /dev/null 2>&1 < /dev/null &" < /dev/null
-    fi
+    rsh "touch $s/launched && nohup setsid bash $s/run.sh > /dev/null 2>&1 < /dev/null &" < /dev/null
   fi
   # Poll for the exit file. A lost connection only delays the collection, but a share that
   # does not start within 30 minutes, a host unreachable for 10 minutes or a share that runs
@@ -578,15 +534,8 @@ EOF
 }
 
 # remote_cleanup (in run_remote's scope): stop the share's processes, remove its directory
-# unless --keep, release its lock, and destroy a Namespace instance at once.
+# unless --keep and release its lock.
 remote_cleanup() {
-  if [ "$how" = nsc ]; then
-    if nsc destroy --force "$id" > /dev/null 2>&1; then
-      sed -i "/^$id\$/d" "$out/nsc-ids"
-      mv "$d/instance.id" "$d/instance.destroyed"
-    fi
-    return 0
-  fi
   if rsh "bash -s" <<< "$(stop_share)"; then
     rm -f "$d/remote-locked"
   else
@@ -645,10 +594,10 @@ EOF
 }
 
 # Stop every share's process group and wait for it, then stop the remote shares that were
-# still running and destroy every Namespace instance whose creation had begun.
+# still running.
 # shellcheck disable=SC2329
 cleanup() {
-  local pid id f h
+  local pid f h
   for pid in $(jobs -p); do kill -TERM -- "-$pid" 2> /dev/null || kill "$pid" 2> /dev/null || true; done
   wait 2> /dev/null || true
   [ -n "${out:-}" ] || return 0
@@ -660,11 +609,6 @@ cleanup() {
       echo "test-partitioned.sh: could not confirm that the share on $h stopped; check it and remove $root.share-lock there" >&2
     fi
   done
-  while read -r id; do
-    [ -n "$id" ] || continue
-    nsc destroy --force "$id" > /dev/null 2>&1 || echo "test-partitioned.sh: destroying $id failed; run nsc destroy $id" >&2
-  done < <(cat "$out"/nsc-ids "$out"/share-*/instance.id 2> /dev/null | sort -u)
-  rm -f "$out/nsc-ids"
 }
 
 main "$@"

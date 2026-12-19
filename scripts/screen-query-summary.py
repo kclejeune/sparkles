@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Summarize an interleaved A/B run of scripts/nsc-bench-remote.sh.
+"""Summarize an interleaved A/B run of scripts/screen-query-worker.sh.
 
-    scripts/nsc-bench-summary.py [--pair X,Y] OUT
-    scripts/nsc-bench-summary.py --check SUMMARY_JSON first|rerun [FLAGGED]
+    scripts/screen-query-summary.py [--pair X,Y] OUT
+    scripts/screen-query-summary.py --check SUMMARY_JSON first|rerun [FLAGGED]
 
 Reads OUT/manifest.txt and OUT/results/{samples,answers,load}.tsv and env.txt, prints a
 Markdown summary and writes OUT/summary.json. For each query and metric (the server's
@@ -188,8 +188,8 @@ def check(path, kind, flagged):
     s = json.load(open(path))
     v = s.get("validity")
     if "answers" not in s or "answers_all_arms" not in s:
-        print(f"{path} has no answer checks, since an older nsc-bench-summary.py wrote it. "
-              f"Regenerate it with nsc-bench-summary.py on its run directory.", file=sys.stderr)
+        print(f"{path} has no answer checks, since an older screen-query-summary.py wrote it. "
+              f"Regenerate it with screen-query-summary.py on its run directory.", file=sys.stderr)
         return 1
     need = flagged.split() if kind == "rerun" else list(s["answers"])
     bad = answer_problems(s["answers"], need)
@@ -207,8 +207,8 @@ def check(path, kind, flagged):
     if any("exec_ms" in q and "epochs_a" not in q["exec_ms"] for q in s.get("queries", {}).values()):
         # a summary written before the epoch counts cannot show that a query has two server
         # processes of each variant, so it may not decide
-        print(f"{path} has no epoch counts, since an older nsc-bench-summary.py wrote it. "
-              f"Regenerate it with nsc-bench-summary.py on its run directory.", file=sys.stderr)
+        print(f"{path} has no epoch counts, since an older screen-query-summary.py wrote it. "
+              f"Regenerate it with screen-query-summary.py on its run directory.", file=sys.stderr)
         return 1
     if kind == "rerun":
         for q in flagged.split():

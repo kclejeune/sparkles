@@ -51,6 +51,10 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "scripts/jvm-native.sh"
+      - "scripts/ci-linux-artifact.sh"
+      - "scripts/install-mbx-container.sh"
+      - "scripts/server-artifact.py"
+      - "scripts/server-artifact-images.json"
       - ".github/workflows/jvm-bindings.yml"
   pull_request:
     paths: *paths
@@ -86,7 +90,7 @@ env:
 
 jobs:
   natives:
-    timeout-minutes: 45
+    timeout-minutes: 90
     # Pushes to main and pull requests build and test linux-x86_64 only. Tags and manual
     # runs build every platform, which the release jars need.
     strategy:
@@ -144,7 +148,11 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/jvm-v* ]]; then
             test "${GITHUB_REF_NAME#jvm-v}" = "$(sed -n 's/^version=//p' jvm/gradle.properties)"
           fi
-          scripts/jvm-native.sh
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            scripts/ci-linux-artifact.sh jvm gnu
+          else
+            scripts/jvm-native.sh
+          fi
       - name: Disk space after build
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
@@ -170,9 +178,12 @@ jobs:
           mkdir -p "dist/${{ matrix.platform }}"
           dir=release
           [ "$JVM_PROFILE" = dev ] && dir=debug
-          for library in target/$dir/libsparkles_ffi.so target/$dir/libsparkles_ffi.dylib target/$dir/sparkles_ffi.dll; do
-            if [ -f "$library" ]; then cp "$library" "dist/${{ matrix.platform }}/"; fi
-          done
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            library=".artifacts/jvm-$(uname -m)-unknown-linux-gnu/libsparkles_ffi.so"
+          else
+            library="target/$dir/libsparkles_ffi.dylib"
+          fi
+          cp "$library" "dist/${{ matrix.platform }}/"
       - uses: actions/upload-artifact@v4
         with:
           name: jvm-native-${{ matrix.platform }}

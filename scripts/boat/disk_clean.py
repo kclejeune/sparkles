@@ -14,7 +14,7 @@ store directly. One cleanup runs at a time under ~/gate/.disk-clean.lock, and a 
 holds that lock from before it creates its worktree until its unit runs, so the unit list
 that a cleanup reads stays true until it has removed what it chose.
 
-The remote build checkouts under ~/lanes/nsc-build-work are left alone. A build moves its
+The remote build checkouts under ~/lanes/screen-build-work are left alone. A build moves its
 sources there before its scope is listed, and their managed targets are in the store,
 which `mbx gc` bounds.
 

@@ -98,7 +98,7 @@ class KitTests(unittest.TestCase):
         arms = json.loads((s / "kit.json").read_text())["arms"]
         self.assertEqual([(a["variant"], a["label"]) for a in arms], [("A", "base"), ("B", "fast"), ("C", "slow")])
         self.assertEqual(len((s / "binaries.sha256").read_text().splitlines()), 3)
-        for f in ("nsc-bench-remote.sh", "nsc-bench-summary.py", "timing-kit.py"):
+        for f in ("screen-query-worker.sh", "screen-query-summary.py", "timing-kit.py"):
             self.assertTrue((s / f).is_file(), f)
         r = kit("stage", "--out", s, "--base", "x=y", "--data", "z")
         self.assertIn("exists", r.stderr)
@@ -251,7 +251,7 @@ class KitTests(unittest.TestCase):
         d = self.d / "rerun"
         (d / "queries").mkdir(parents=True)
         (d / "queries" / "q.rq").write_text("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }\n")
-        shutil.copy(SCRIPTS / "nsc-bench-remote.sh", d)
+        shutil.copy(SCRIPTS / "screen-query-worker.sh", d)
         for v, answer in (("A", "1"), ("B", "2")):
             shutil.copy(stub(self.d, v, 1.0, answer), d / f"bin-{v}")
         shutil.copy(self.d / "data.nt.zst", d)
@@ -262,15 +262,15 @@ class KitTests(unittest.TestCase):
         for extra, want_status, want_rc in ((listed, "changed", 0), ("", "differ", 1), (listed, "changed", 0),
                                             ("EXPECTED_ANSWER_CHANGE=\nEXPECTED_ANSWER_CHANGE_REASON=\n", "differ", 1)):
             (d / "run.env").write_text(base + extra)
-            r = subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True,
+            r = subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True,
                                env=clean, timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual((d / "results" / "done").read_text().strip(), "ok")
             self.assertEqual((d / "results" / "expected-answer-change.txt").exists(), bool(extra == listed), extra)
-            subprocess.run([sys.executable, str(SCRIPTS / "nsc-bench-summary.py"), str(d)],
+            subprocess.run([sys.executable, str(SCRIPTS / "screen-query-summary.py"), str(d)],
                            capture_output=True, check=True)
             self.assertEqual(json.loads((d / "summary.json").read_text())["answers"]["q"], want_status, extra)
-            check = subprocess.run([sys.executable, str(SCRIPTS / "nsc-bench-summary.py"), "--check",
+            check = subprocess.run([sys.executable, str(SCRIPTS / "screen-query-summary.py"), "--check",
                                     str(d / "summary.json"), "first"], capture_output=True, text=True)
             self.assertEqual(check.returncode, want_rc, extra + check.stdout + check.stderr)
 
@@ -296,7 +296,7 @@ class KitTests(unittest.TestCase):
         for v in "AB":
             shutil.copy(stub(self.d, v, 1.0), s / f"bin-{v}")
         shutil.copy(self.d / "data.nt.zst", s)
-        for f in ("nsc-bench-remote.sh", "nsc-bench-summary.py"):
+        for f in ("screen-query-worker.sh", "screen-query-summary.py"):
             shutil.copy(SCRIPTS / f, s)
         subprocess.run("sha256sum bin-A bin-B > binaries.sha256", shell=True, cwd=s, check=True)
         (s / "run.env").write_text("DYNAMIC_A=0\nDYNAMIC_B=0\nROUNDS=8\nREPS=20\nWARMUP=3\nRAYON_THREADS=1\n"

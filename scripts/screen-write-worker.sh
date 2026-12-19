@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The remote half of scripts/nsc-writes.sh: runs on the Namespace instance, in the directory
+# The remote half of scripts/writes-remote.sh: runs on the worker, in the directory
 # that holds it, with bash, busybox, curl and zstd only.
 #
-#   bash nsc-writes-remote.sh   (settings come from ./run.env)
+#   bash screen-write-worker.sh   (settings come from ./run.env)
 #
 # Expects bin-<id>.zst (the binaries), data.nt.zst and write-bench next to it. Each binary
 # loads its own store from the same data. Then ROUNDS rounds run, in which every variant of
@@ -33,14 +33,14 @@ fail() {
 trap 'fail "line $LINENO"' ERR
 
 loader() { # <dynamic flag> <path>
-  if [ "$1" = 1 ]; then echo "/lib64/ld-linux-x86-64.so.2 $2"; else echo "$2"; fi
+  if [ "$1" = 1 ] && [ "${NATIVE:-0}" != 1 ]; then echo "/lib64/ld-linux-x86-64.so.2 $2"; else echo "$2"; fi
 }
 {
   echo "kernel: $(uname -r)"
   echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
   echo "cpus: $NCPU"
   echo "memory: $(free -m | awk '/Mem:/ {print $2}') MiB"
-  echo "loader: $(/lib64/ld-linux-x86-64.so.2 --version | head -1)"
+  [ "${NATIVE:-0}" = 1 ] || echo "loader: $(/lib64/ld-linux-x86-64.so.2 --version | head -1)"
   echo "root file system: $(df -T / | awk 'NR==2 {print $2, $1}')"
 } > "$R/env.txt"
 
@@ -129,6 +129,7 @@ for round in $(seq "$ROUNDS"); do
     order=$(echo "$VARIANTS" | tr ' ' '\n' | tac | tr '\n' ' ')
   fi
   for sc in $SCENARIOS; do
+    args=$(scenario_args "$sc") || fail "unknown scenario $sc"
     for v in $order; do
       run=$((run + 1))
       b=V_${v}_BIN
@@ -154,13 +155,18 @@ for round in $(seq "$ROUNDS"); do
       taskset -c "$SERVER_CPUS" env ${venv[@]+"${venv[@]}"} $(loader "${!d}" "$b/sparkles") --result-cache-mb 0 $flags serve --data srv \
         --loc bench=work/store --port "$PORT" --timeout 600 --no-access-log $sflags > "$R/server-$run.log" 2>&1 &
       SPID=$!
+      ready=0
       for _ in $(seq 300); do
-        curl -sf -o /dev/null "localhost:$PORT/\$/ready" && break
+        curl -sf -o /dev/null "localhost:$PORT/\$/ready" && {
+          ready=1
+          break
+        }
         kill -0 "$SPID" 2> /dev/null || fail "server $v exited, see server-$run.log"
         sleep 0.1
       done
+      [ "$ready" = 1 ] || fail "server $v did not become ready"
       # shellcheck disable=SC2046,SC2086 # scenario_args is a list of arguments
-      out=$(taskset -c "$CLIENT_CPUS" $(loader "$DYNAMIC_CLIENT" ./write-bench) --addr "127.0.0.1:$PORT" --ds bench --people "$PEOPLE" $(scenario_args "$sc") | tail -1) || {
+      out=$(taskset -c "$CLIENT_CPUS" $(loader "$DYNAMIC_CLIENT" ./write-bench) --addr "127.0.0.1:$PORT" --ds bench --people "$PEOPLE" $args | tail -1) || {
         log "run $run ($v $sc) FAILED: $out"
         out="{\"error\":true}"
       }

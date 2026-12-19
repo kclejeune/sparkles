@@ -297,7 +297,7 @@ class BoatJobMemory(unittest.TestCase):
         self.assertEqual(set(re.findall(r'MemoryMax=(\S+)',screen)),{f'{g}G'})
         gate=(scripts/'gate/remote/gate-start.sh').read_text()
         self.assertEqual(re.findall(r'^boat_mem_g=(\S+)$',gate,re.M),[str(g)])
-        build=(scripts/'nsc-build-host.sh').read_text()
+        build=(scripts/'build-host.sh').read_text()
         self.assertEqual(re.findall(r'^BH_BOAT_BUILD_MEMORY_MAX=(\S+)$',build,re.M),[f'{g}G'])
 
     def test_the_admission_edge(self):
@@ -860,7 +860,7 @@ class JobClosureProgram(unittest.TestCase):
         # A partition share under setsid, a gate unit and a timeout wrapper.
         rows.update({40:{'pid':40,'ppid':1,'uid':uid,'comm':'bash','start':9,'group':40},41:{'pid':41,'ppid':40,'uid':uid,'comm':'cargo-nextest','start':9,'group':40},
                      42:{'pid':42,'ppid':41,'uid':uid,'comm':'store_tests-1a','start':9,'group':40},50:{'pid':50,'ppid':1,'uid':uid,'comm':'timeout','start':9,'group':50}})
-        q=self.run_program(rows,['gate-batch.service','sparkles-screen-run-a.service','nsc-build-b.scope','dbus.service'])
+        q=self.run_program(rows,['gate-batch.service','sparkles-screen-run-a.service','screen-build-b.scope','dbus.service'])
         self.assertEqual(q['unit_count'],3);self.assertEqual({x['pid'] for x in q['processes']},{40,41,42,50})
         self.assertNotIn('python3',[x['comm'] for x in q['processes']])
 
@@ -1528,7 +1528,7 @@ class WatchIO(ExtendIO):
         state=self.checks.pop(0) if self.checks else 'closed'
         if state=='error':raise OSError('provider said /home/private')
         row={'list_exit':0,'units':[],'unit_count':0,'processes':[],'process_count':0,'boot_id':WORKER_BOOT_ID,'local_units_closed':{u:True for u in local_units}}
-        if state=='unit':row.update(units=['nsc-build-a1.scope'],unit_count=1)
+        if state=='unit':row.update(units=['screen-build-a1.scope'],unit_count=1)
         if state=='process':row.update(processes=[[4242,'rustc']],process_count=1)
         if state=='boot':row['boot_id']='11111111-2222-3333-4444-555555555555'
         if state=='local':row['local_units_closed']={u:False for u in local_units}

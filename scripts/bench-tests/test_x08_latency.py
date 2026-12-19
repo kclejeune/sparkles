@@ -210,7 +210,7 @@ class LatencyTests(unittest.TestCase):
         (w / "queries").mkdir(parents=True)
         (w / "queries" / "count-all.rq").write_text("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }")
         (w / "data.nt.zst").write_bytes(subprocess.run(["zstd", "-q", "-c"], input=b"", capture_output=True).stdout)
-        shutil.copy(SCRIPTS / "nsc-bench-remote.sh", w)
+        shutil.copy(SCRIPTS / "screen-query-worker.sh", w)
         bins = {}
         for name in ("base", "tip"):
             p = Path(d) / name / "sparkles"

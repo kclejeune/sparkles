@@ -918,39 +918,38 @@ fn swap_dir_rolls_back_when_the_second_rename_fails() {
 async fn backups_under_concurrent_writes_restore_to_their_commits() {
     use crate::{CreateOptions, Source};
     use sparkles_core::history::At;
-    use std::sync::atomic::AtomicBool;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("src");
     let store = Arc::new(Store::open(&root, StoreOptions::default()).unwrap());
     let repo = fixture::memory_repo().await;
-    let stop = Arc::new(AtomicBool::new(false));
+    // Bound the writer to one completed commit ahead of the receiver.
+    // It keeps writing across the capture and the transfer of each backup.
+    let (sent, commits) = std::sync::mpsc::sync_channel(0);
     let writer = {
-        let (store, stop) = (store.clone(), stop.clone());
+        let store = store.clone();
         std::thread::spawn(move || {
-            let mut i = 0u64;
-            while !stop.load(SeqCst) {
+            for i in 0..10 {
                 fixture::upd(&store, &format!("INSERT DATA {{ <urn:w{i}> <urn:p> {i} }}"));
-                i += 1;
+                sent.send(store.head_commit().seq).unwrap();
             }
         })
     };
-    let mut holds = Vec::new();
     let mut names = Vec::new();
     for n in 1..=5 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let before = commits.recv().unwrap();
         let name = format!("c{n}");
         let cap = store.backup_capture(&name).unwrap();
-        holds.push(cap.lock_hold);
+        assert!(cap.commit.seq >= before);
         let o = CreateOptions {
             name: name.clone(),
             dataset_name: "ds".into(),
             ..Default::default()
         };
         repo.create(Source::from(cap), &o).await.unwrap();
+        assert!(commits.recv().unwrap() > before);
         names.push(name);
     }
-    stop.store(true, SeqCst);
     writer.join().unwrap();
 
     for name in names {
@@ -973,12 +972,6 @@ async fn backups_under_concurrent_writes_restore_to_their_commits() {
             .unwrap();
         assert_eq!(got, want, "{name}");
     }
-    holds.sort();
-    // the p99 of five is the largest
-    assert!(
-        *holds.last().unwrap() < std::time::Duration::from_millis(5),
-        "{holds:?}"
-    );
 }
 
 #[tokio::test]

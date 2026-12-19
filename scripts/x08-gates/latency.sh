@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The latency gate for queries under 0.3 ms, through scripts/nsc-bench-remote.sh on this
+# The latency gate for queries under 0.3 ms, through scripts/screen-query-worker.sh on this
 # host, in two forms.
 #
 #   scripts/x08-gates/latency.sh WORK BIN [ROUNDS] [REPS]   (after prepare.sh WORK)
@@ -107,7 +107,7 @@ else
   REPS=${4:-300}
 fi
 [[ $ROUNDS =~ ^[0-9]+$ ]] && [ "$ROUNDS" -ge 10 ] || die "at least 10 rounds, as combine.py requires"
-[ -f "$W/nsc-bench-remote.sh" ] && [ -f "$W/data.nt.zst" ] || die "run prepare.sh $W first"
+[ -f "$W/screen-query-worker.sh" ] && [ -f "$W/data.nt.zst" ] || die "run prepare.sh $W first"
 read -r -a QUERIES <<< "$QS"
 [ ${#QUERIES[@]} -gt 0 ] || die "no queries"
 # each query's file, staged under its own name, which must be unique
@@ -141,7 +141,7 @@ run() { # <name> <binary A> <binary B> <env lines>
   zstd -q -1 -f "$2" -o "$d/bin-A.zst"
   zstd -q -1 -f "$3" -o "$d/bin-B.zst"
   ln -s "$W/data.nt.zst" "$d/data.nt.zst"
-  cp "$W/nsc-bench-remote.sh" "$d/"
+  cp "$W/screen-query-worker.sh" "$d/"
   # the build runs on the host it was built for, so it needs no other loader
   cat > "$d/run.env" << ENV
 DYNAMIC_A=0
@@ -161,7 +161,7 @@ ENV
   echo "$1: $(uptime)"
   # a clean environment, so that nothing inherited, such as BINARY_OF_B, changes a variant
   env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C.UTF-8}" \
-    bash "$d/nsc-bench-remote.sh" > /dev/null || die "$1 failed, see $d/results/progress.log"
+    bash "$d/screen-query-worker.sh" > /dev/null || die "$1 failed, see $d/results/progress.log"
   rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d"/bin-*.zst
 }
 if [ -z "$BASE" ]; then

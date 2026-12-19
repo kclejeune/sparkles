@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class NativeBuildContract(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="sparkles-nsc-build-")
+        temporary = tempfile.TemporaryDirectory(prefix="sparkles-screen-build-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.project = self.root / "source"
@@ -58,7 +58,7 @@ raise SystemExit(subprocess.run([os.environ['BUILD_TEST_CP'],*sys.argv[1:]]).ret
         self.output = self.root / "staged binaries" / "sparkles"
 
     def build(self, *args, env=None):
-        return subprocess.run(["bash", str(ROOT / "scripts/nsc-build.sh"), str(self.output), *args],
+        return subprocess.run(["bash", str(ROOT / "scripts/screen-build.sh"), str(self.output), *args],
                               cwd=self.project, env=env or self.env, capture_output=True,
                               text=True, timeout=15)
 
@@ -109,14 +109,17 @@ class RevisionBinaryCache(unittest.TestCase):
     """A cached revision binary is reused only for the cargo arguments it was built with."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="sparkles-nsc-cache-")
+        temporary = tempfile.TemporaryDirectory(prefix="sparkles-screen-cache-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.repo = self.root / "repo"
         (self.repo / "scripts").mkdir(parents=True)
         (self.repo / "scripts" / "gate").mkdir()
-        for name in ("remote-executor.sh", "remote-executor.py", "remote-screen.sh", "nsc-bench.sh", "nsc-build.sh", "nsc-build-host.sh", "gate/config.sh"):
+        for name in ("remote-executor.sh", "remote-executor.py", "remote-screen.sh", "bench-remote.sh", "screen-build.sh", "build-host.sh", "gate/config.sh"):
             shutil.copy(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        # Exercise staging and stop before contacting any real worker.
+        with (self.repo / "scripts/remote-screen.sh").open("a") as script:
+            script.write("\nscreen_check() { :; }\nscreen_create() { return 1; }\n")
         shutil.copytree(ROOT / "scripts/boat", self.repo / "scripts/boat", ignore=shutil.ignore_patterns("__pycache__"))
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t",
                "-c", "commit.gpgsign=false"]
@@ -143,7 +146,6 @@ pathlib.Path('target/release/sparkles').chmod(0o755)
 """,
             # Stop the run at the compiler check, after both binaries are staged.
             "readelf": "#!/bin/sh\nexit 0\n",
-            "nsc": "#!/bin/sh\necho 'nsc must not run' >&2\nexit 99\n",
             "cargo": "#!/bin/sh\nexit 0\n",
             "rustc": "#!/bin/sh\necho 'rustc test'\n",
             "zstd": """#!/usr/bin/env python3
@@ -156,11 +158,11 @@ a=sys.argv[1:];shutil.copyfile([x for x in a if not x.startswith('-') and x!=a[a
             (self.bin / name).chmod(0o755)
         self.calls = self.root / "calls.jsonl"
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        SPARKLES_NSC_CACHE=str(self.cache), CACHE_TEST_CALLS=str(self.calls),
+                        SPARKLES_SCREEN_CACHE=str(self.cache), CACHE_TEST_CALLS=str(self.calls),
                         # These builds stay local whatever the machine's build-host settings.
-                        SPARKLES_NSC_BUILD_CONFIG=str(self.root / "no-build.env"),
+                        SPARKLES_SCREEN_BUILD_CONFIG=str(self.root / "no-build.env"),
                         SPARKLES_GATE_CONFIG=str(self.root / "no-gate.env"))
-        self.env.pop("SPARKLES_NSC_BUILD_HOSTS", None)
+        self.env.pop("SPARKLES_SCREEN_BUILD_HOSTS", None)
         self.env.pop("CARGO_TARGET_DIR", None)
         self.env.pop("CARGO_BUILD_TARGET", None)
         self.runs = 0
@@ -168,7 +170,7 @@ a=sys.argv[1:];shutil.copyfile([x for x in a if not x.startswith('-') and x!=a[a
     def bench(self, *args):
         self.runs += 1
         out = self.root / f"out-{self.runs}"
-        result = subprocess.run(["bash", str(self.repo / "scripts/nsc-bench.sh"), "--out", str(out),
+        result = subprocess.run(["bash", str(self.repo / "scripts/bench-remote.sh"), "--out", str(out),
                                  *args, self.sha, self.sha], env=self.env, capture_output=True,
                                 text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
@@ -207,7 +209,7 @@ a=sys.argv[1:];shutil.copyfile([x for x in a if not x.startswith('-') and x!=a[a
         self.assertIn("cargo args: \n", (entry / "build.txt").read_text())
 
     def test_a_build_reclaims_trees_left_by_killed_runs(self):
-        abandoned = self.cache / "src" / f"{self.sha}.abandon1"
+        abandoned = self.cache / "src" / self.sha
         abandoned.mkdir(parents=True)
         (abandoned / "partial").write_text("archive of a run killed with SIGKILL")
         self.assertEqual(self.bench()[0], "built with ")
@@ -226,7 +228,7 @@ a=sys.argv[1:];shutil.copyfile([x for x in a if not x.startswith('-') and x!=a[a
     def start(self, tag):
         out = self.root / f"out-{tag}"
         return out, subprocess.Popen(
-            ["bash", str(self.repo / "scripts/nsc-bench.sh"), "--out", str(out), self.sha, self.sha],
+            ["bash", str(self.repo / "scripts/bench-remote.sh"), "--out", str(out), self.sha, self.sha],
             env=dict(self.env, CACHE_TEST_DELAY="1.5"), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
 

@@ -637,7 +637,7 @@ class GateDiskFloor(unittest.TestCase):
 
     def test_an_ssh_gate_checks_its_floor_under_the_heavy_lock(self):
         inner = (ROOT / 'scripts/gate/remote/gate-inner.sh').read_text().splitlines()
-        lock = inner.index('flock 9')
+        lock = inner.index('flock 9 || exit 3')
         check = next(i for i, l in enumerate(inner) if 'ssh_admit "${GATE_MIN_FREE_GIB:-110}"' in l)
         self.assertLess(lock, check); self.assertTrue(inner[check].startswith('if [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = ssh ]'))
         self.assertEqual([l.strip() for l in inner[check + 1:check + 3]], ['echo disk-below-floor > "$out/outcome"', 'finish 4'])

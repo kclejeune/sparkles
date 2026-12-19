@@ -2,7 +2,7 @@
 # Prepares a work directory for the X08 Phase 1 gates
 # (docs/specs/X08-disk-spill-and-server-memory.md): the 1.05M triple dataset of
 # scripts/gen-data.py, the queries of scripts/bench.sh without export-500k, and a copy of
-# scripts/nsc-bench-remote.sh, which latency.sh and a1.sh use.
+# scripts/screen-query-worker.sh, which latency.sh and a1.sh use.
 #
 #   scripts/x08-gates/prepare.sh WORK
 set -euo pipefail
@@ -17,5 +17,5 @@ while IFS=$'\t' read -r n q; do
   [ "$n" = export-500k ] && continue
   printf '%s%s' "$P" "$q" > "$W/queries/$n.rq"
 done < <(sed -n "s/^add \([a-z0-9-]*\) '\(.*\)'$/\1\t\2/p" "$ROOT/scripts/bench.sh")
-cp "$ROOT/scripts/nsc-bench-remote.sh" "$W/"
+cp "$ROOT/scripts/screen-query-worker.sh" "$W/"
 echo "prepared $W"

@@ -3,7 +3,7 @@
 
 usage: answers.py --queries "q ..." RUN_DIR...
 
-Each RUN_DIR holds the results of one scripts/nsc-bench-remote.sh run with ORDER_DIGEST
+Each RUN_DIR holds the results of one scripts/screen-query-worker.sh run with ORDER_DIGEST
 and WARM_DIGEST set. Every variant of every run must give each query one untimed TSV
 answer, the same rows and order digest as every other, and every timed request of every
 variant must have exactly one native digest, the same for all of a query's requests,

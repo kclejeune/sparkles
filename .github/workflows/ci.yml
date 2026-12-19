@@ -99,8 +99,8 @@ env:
   # refuses the filter. A new test in the timing group needs its binary in TIMING_BINARIES.
   HEAVY_1: binary_id(/^(sparkles-core::(spill_join|power_loss|w3c|geo_join)|sparkles-fmt::w3c_turtle)$/)
   HEAVY_2: binary_id(/^(sparkles-core::query_cursor|sparkles-reasoner::(explain_demand|demand)|sparkles-fmt::turtle_stream)$/)
-  TIMING: test(planning_at_the_limit_stops_at_the_timeout) | test(a_large_json_ld_document_keeps_to_a_short_deadline)
-  TIMING_BINARIES: binary_id(/^(sparkles::nesting|sparkles-fmt)$/)
+  TIMING: test(planning_at_the_limit_stops_at_the_timeout)
+  TIMING_BINARIES: binary_id(=sparkles::nesting)
 
 jobs:
   # Whether the change can affect the Rust jobs. Changes only to the UI, the JavaScript

@@ -434,7 +434,7 @@ class Admission(unittest.TestCase):
         self.assertEqual(set(RX.boat_environment.environment(self.fixtures['profile']))-{'PATH'},names)
         self.assertIn('[ -z "${!n+x}" ] || forward+=("--setenv=$n=${!n}")',text)
         self.assertIn('systemd-run --user --unit "$unit" --collect -q "${forward[@]}"',text)
-        build=(ROOT/'scripts/nsc-build-remote.sh').read_text()
+        build=(ROOT/'scripts/screen-build-worker.sh').read_text()
         self.assertNotIn('MBX_REMOTE_TOKEN_FILE=',build)
         self.assertIn('MBX_REMOTE_URL MBX_CACHE_DIR MBX_GC_MAX_TOTAL_SIZE MBX_GC_MIN_FREE_SIZE; do',build)
 
@@ -463,7 +463,7 @@ class Admission(unittest.TestCase):
         first=lambda p:next(i for i,l in enumerate(lines) if p(l))
         umask=first(lambda l:l=='umask 022')
         self.assertLess(umask,first(lambda l:l.startswith('mkdir ')))
-        self.assertLess(umask,first(lambda l:'worktree add' in l))
+        self.assertNotIn('worktree add',text)
         unit=first(lambda l:l.startswith('systemd-run --user --unit "$unit"'))
         self.assertIn('-p UMask=0022',lines[unit+1])
 
@@ -487,17 +487,15 @@ class Admission(unittest.TestCase):
         self.assertIn('--setenv=GATE_MIN_FREE_GIB="${min_free:-110}"',(ROOT/'scripts/gate/remote/gate-start.sh').read_text())
         # The check runs again under the heavy lock, before the build.
         inner=(ROOT/'scripts/gate/remote/gate-inner.sh').read_text().splitlines()
-        lock=inner.index('flock 9');recheck=next(i for i,l in enumerate(inner) if '--need-free-gib "${GATE_MIN_FREE_GIB:-110}"' in l)
+        lock=inner.index('flock 9 || exit 3');recheck=next(i for i,l in enumerate(inner) if '--need-free-gib "${GATE_MIN_FREE_GIB:-110}"' in l)
         self.assertLess(lock,recheck);self.assertEqual([l.strip() for l in inner[recheck+2:recheck+4]],['echo disk-below-floor > "$out/outcome"','finish 4'])
         self.assertLess(next(i for i,l in enumerate(start) if l.startswith('mkdir -p "$out"')),call)
-        self.assertLess(call,next(i for i,l in enumerate(start) if 'worktree add' in l))
-        # The start holds the cleanup's lock from before its worktree until its unit runs.
-        lock=next(i for i,l in enumerate(start) if l.strip()=='flock -w 300 7')
-        self.assertEqual(start[lock-1].strip(),'exec 7>> "$G/.disk-clean.lock"');self.assertLess(call,lock)
-        self.assertLess(lock,next(i for i,l in enumerate(start) if 'worktree add' in l))
-        self.assertEqual(start[-2:],['[ "$executor" != boat ] || exec 7>&-','echo "$unit"'])
-        self.assertLess(next(i for i,l in enumerate(start) if l.startswith('systemd-run --user --unit')),len(start)-2)
-        inner=(ROOT/'scripts/gate/remote/gate-inner.sh').read_text().splitlines()
+        self.assertNotIn('worktree add','\n'.join(start))
+        cleanup=inner.index('flock -w 300 7 || finish 3')
+        checkout=next(i for i,l in enumerate(inner) if 'worktree add' in l)
+        self.assertLess(recheck,cleanup)
+        self.assertLess(cleanup,checkout)
+        self.assertLess(checkout,inner.index('exec 7>&-'))
         call=next(i for i,l in enumerate(inner) if 'disk_clean.py' in l and '--if-above 90' in l)
         self.assertEqual(inner[call-1].strip(),'if [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = boat ]; then')
         self.assertTrue(inner[call].rstrip().endswith('|| true'));self.assertEqual(inner[-1],'finish $fail')
@@ -598,23 +596,23 @@ class Admission(unittest.TestCase):
         if not shutil.which('shfmt'):self.skipTest('shfmt is needed to parse the worker scripts')
         found={}
         scripts=Path(__file__).resolve().parents[1]
-        for name in ('nsc-bench-remote.sh','nsc-writes-remote.sh','nsc-build-remote.sh','nsc-build.sh','cargo-sparkles-task'):
+        for name in ('screen-query-worker.sh','screen-write-worker.sh','screen-build-worker.sh','screen-build.sh','cargo-sparkles-task'):
             for word in shell_commands((scripts/name).read_text()):found.setdefault(word,set()).add(name)
-        # nsc-jena.sh writes its worker script, remote.sh, from a heredoc.
-        for name in ('remote-screen.sh','nsc-build-host.sh','nsc-bench.sh','nsc-writes.sh','nsc-jena.sh'):
+        # jena-remote.sh writes its worker script, remote.sh, from a heredoc.
+        for name in ('remote-screen.sh','build-host.sh','bench-remote.sh','writes-remote.sh','jena-remote.sh'):
             for word in shell_commands((scripts/name).read_text(),remote_only=True):found.setdefault(word,set()).add(name)
         # The command strings remote-executor.py itself sends for put, get, sync and bundle.
         for word in ('bash','env','python3','mkdir','mktemp','cat','sha256sum','cut','mv','tar','git','rm','dirname'):found.setdefault(word,set()).add('remote-executor.py')
         # mbx and rustc are pinned by tool_check, and c++ only feeds the build's info.txt.
-        # nsc-build-remote.sh starts the detached build with setsid and nohup.
+        # screen-build-worker.sh starts the detached build with setsid and nohup.
         exempt={'mbx','rustc','c++'}
         missing={w:f for w,f in found.items() if w not in RX.WORKER_TOOLS and w not in exempt}
         self.assertEqual(missing,{})
         self.assertIn('realpath',found);self.assertIn('setsid',found);self.assertIn('nohup',found);self.assertIn('tee',found);self.assertIn('gzip',RX.WORKER_TOOLS)
         self.assertIn('/lib64/ld-linux-x86-64.so.2',found)
         # The build body reaches bash -s through a heredoc of mbx sparkles-task.
-        self.assertIn('nsc-build.sh',found['cp'])
-        self.assertIn('nsc-writes-remote.sh',found['tac']);self.assertIn('nsc-jena.sh',found['ls'])
+        self.assertIn('screen-build.sh',found['cp'])
+        self.assertIn('screen-write-worker.sh',found['tac']);self.assertIn('jena-remote.sh',found['ls'])
 
     def test_admit_reports_the_worker_refusal_reason(self):
         self.assertEqual(RX.refusal_reason(b'noise\nADMIT-REFUSAL: mbx is not on the job PATH\n'),'mbx is not on the job PATH')
@@ -1035,7 +1033,7 @@ REMOTE=/home/user/lanes/remote-screens/owned
 OUT=$RESULTS
 screen_exec() { printf '%s\n' "$1" >> "$OUT/commands"; return 255; }
 code=0
-screen_launch nsc-bench-remote.sh nohup.log || code=$?
+screen_launch screen-query-worker.sh nohup.log || code=$?
 test "$code" = 255
 test "$(wc -l < "$OUT/workload-units")" = 1
 screen_destroy && exit 1
@@ -1072,7 +1070,7 @@ SCREEN_LOCK=sparkles-screen-lock-owned
 REMOTE=/home/user/lanes/remote-screens/owned
 OUT=$RESULTS
 screen_exec() { printf '%s\n' "$1" > "$OUT/command"; }
-screen_launch nsc-bench-remote.sh nohup.log
+screen_launch screen-query-worker.sh nohup.log
 '''
             result = subprocess.run(['bash', '-c', program], env=dict(os.environ, SCRIPTS=str(ROOT/'scripts'), RESULTS=tmp),
                                     capture_output=True, text=True, timeout=10)
@@ -1167,7 +1165,7 @@ screen_create test || true
 
 class JenaStaging(unittest.TestCase):
     def test_unique_remote_root_rebases_classpath_and_extra_library_and_records_exit(self):
-        source = (ROOT/'scripts/nsc-jena.sh').read_text()
+        source = (ROOT/'scripts/jena-remote.sh').read_text()
         body = source.split('cat > "$STAGE/remote.sh" << \'EOF\'\n', 1)[1].split('\nEOF', 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -624,6 +624,23 @@ class RuntimeTrustAndReadiness(unittest.TestCase):
 
 
 class ElfContracts(unittest.TestCase):
+    def test_linux_candidate_architecture_linkage_and_versions(self):
+        header = "ELF64 AArch64 DYN"
+        program = "[Requesting program interpreter: /lib/ld-linux-aarch64.so.1]"
+        needed = "(NEEDED) Shared library: [libc.so.6]"
+        artifact.parse_elf(header, program, needed, "GLIBC_2.28", "aarch64")
+        artifact.parse_elf(header, "", needed, "GLIBC_2.17", "aarch64", "jvm")
+        artifact.parse_elf(header, "", "", "", "aarch64", "musl")
+        for kind, interp, dynamic, versions in (
+                ("gnu", "", needed, "GLIBC_2.28"), ("jvm", program, needed, "GLIBC_2.17"),
+                ("jvm", "", needed, "GLIBC_2.30"), ("musl", program, "", ""),
+                ("musl", "", needed, ""), ("musl", "", "", "GLIBC_2.28")):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                artifact.parse_elf(header, interp, dynamic, versions, "aarch64", kind)
+        with self.assertRaises(ValueError):
+            artifact.parse_elf(header, "", "", "", "x86_64", "musl")
+
+
     def test_gnu_floor_and_dependency_audit(self):
         header = "ELF64 Advanced Micro Devices X86-64"
         program = "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]"
@@ -798,7 +815,7 @@ esac
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "10"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "90", "10"])
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),

@@ -215,6 +215,8 @@ WORKFLOWS = [
         "!crates/sparkles*/tests/**",
         "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**", "crates/sparkles-ffi/examples/**",
         "vendor/**", "jvm/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/jvm-native.sh",
+        "scripts/ci-linux-artifact.sh", "scripts/install-mbx-container.sh", "scripts/server-artifact.py",
+        "scripts/server-artifact-images.json",
         ".github/workflows/jvm-bindings.yml",
     ]),
     (".github/workflows/node-packages.yml", "node", [
@@ -294,7 +296,7 @@ PREP_TASKS = {
 # The packages whose code the conformance suites check.
 CONFORMANCE_PACKAGES = {"sparkles-core", "sparkles-geometry", "sparkles-io", "sparkles-shacl", "sparkles-shaclc", "sparkles-shex"}
 
-# The batch query screen (`bench:remote`, or `bench:nsc` as the fallback) times SPARQL
+# The batch query screen (`bench:remote`) times SPARQL
 # queries against a release build of the server, so it runs for any change that can reach
 # that build or the screen itself. It is skipped only when every changed file matches
 # SCREEN_SKIP and none matches SCREEN_RUN. A file that neither list names runs it.
@@ -309,7 +311,7 @@ SCREEN_RUN = [
     "scripts/bench.sh", "scripts/bench-lib.sh", "scripts/bench-answers.py", "scripts/bench_hyperfine.py",
     "scripts/bench-summary.py", "scripts/bench-writes.py", "scripts/gen-data.py", "scripts/rss-probe.sh",
     "scripts/bench-remote.sh", "scripts/bench-gate.py", "scripts/bench-docs.py", "scripts/bench-executors.sh",
-    "scripts/nsc-*", "scripts/remote-*", "scripts/build-remote.sh", "scripts/build-host.sh", "scripts/boat/*",
+    "scripts/screen-*", "scripts/remote-*", "scripts/build-remote.sh", "scripts/build-host.sh", "scripts/boat/*",
     "scripts/gate/config.sh", "scripts/mbx-policy-key.py", "scripts/cargo-sparkles-task", "scripts/latency.sh",
     # Files that the server's build reads from outside its crates.
     "docs/openapi.json", "docs/openapi-*.json", "docs/API.md", "ui/*",

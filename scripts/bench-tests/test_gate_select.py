@@ -114,7 +114,7 @@ class Selection(unittest.TestCase):
         ci = self.ci(["scripts/install-mbx-container.sh"])
         for t in ["py:test", "node:test"]:
             self.assertIn(t, ci)
-        self.assertNotIn("jvm:test", ci)
+        self.assertIn("jvm:test", ci)
         # The other workflows and the documentation select no binding.
         for f in [".github/workflows/ci.yml", ".github/workflows/server-artifacts.yml", "docs/FEATURES.md"]:
             for t in ["py:test", "jvm:test", "node:test"]:
@@ -228,7 +228,7 @@ class Selection(unittest.TestCase):
                                    "scripts/gate/gate.sh", "crates/sparkles-py/src/lib.rs"])["screen"][0], False)
         for f in ["crates/sparkles-core/src/sparql/plan.rs", "crates/sparkles-server/src/http.rs",
                   "crates/sparkles/src/lib.rs", "crates/sparkles-reasoner/src/lib.rs", "Cargo.lock",
-                  "Cargo.toml", "rust-toolchain.toml", "mise.toml", "scripts/bench.sh", "scripts/nsc-bench.sh",
+                  "Cargo.toml", "rust-toolchain.toml", "mise.toml", "scripts/bench.sh", "scripts/bench-remote.sh",
                   "scripts/boat/controller.py", "docs/openapi.json", "ui/src/x.svelte", "examples/new.rs",
                   "crates/sparkles-new/src/lib.rs"]:
             run, why = self.sel(BATCH_31 + [f])["screen"]
@@ -277,7 +277,7 @@ class Selection(unittest.TestCase):
             by_name.setdefault(os.path.basename(p), set()).add(p)
         match = lambda p, pats: any(gs.fnmatch.fnmatchcase(p, pat) for pat in pats)
         skipped = lambda p: match(p, gs.SCREEN_SKIP) and not match(p, gs.SCREEN_RUN)
-        todo, seen, reached = ["scripts/bench-remote.sh", "scripts/nsc-bench.sh"], set(), set()
+        todo, seen, reached = ["scripts/bench-remote.sh", "scripts/screen-query-worker.sh"], set(), set()
         while todo:
             p = todo.pop()
             if p in seen:
@@ -293,7 +293,7 @@ class Selection(unittest.TestCase):
             "scripts/ci.sh", "scripts/gate/gate.sh", "scripts/gate/remote/ci-job.sh",
             "scripts/gate/remote/gate-start.sh", "scripts/gate/setup-host.sh", "scripts/premerge.sh",
         ])
-        for f in ["scripts/bench.sh", "scripts/nsc-bench.sh", "scripts/bench-remote.sh", "scripts/gate/config.sh",
+        for f in ["scripts/bench.sh", "scripts/bench-remote.sh", "scripts/screen-query-worker.sh", "scripts/gate/config.sh",
                   "scripts/new-tool.sh"]:
             self.assertTrue(self.sel([f])["screen"][0], f)
 

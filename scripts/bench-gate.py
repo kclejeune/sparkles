@@ -398,7 +398,7 @@ def executors(args):
                      "runtime_env": manifest.get("runtime env"),
                      "metric": "medians per request of the server's execMs (/exec) and of curl's time_total (/wall)",
                      "variants": manifest.get("variants"), "run": manifest.get("settings"),
-                     "harness": "scripts/bench-executors.sh with scripts/nsc-bench-remote.sh"},
+                     "harness": "scripts/bench-executors.sh with scripts/screen-query-worker.sh"},
         "metrics": metrics, "checks": checks,
     }
     write_record(record, args.out)

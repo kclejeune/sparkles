@@ -3,9 +3,10 @@
 # Boat workers are admitted once by the lifecycle owner and reused without starts.
 # shellcheck source=scripts/remote-executor.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/remote-executor.sh"
-EXECUTOR=nsc
+EXECUTOR=
 SCREEN_UNIT=
 SCREEN_LOCK=
+REMOTE=
 SCREEN_RUN=0
 
 # screen_expiry: the Unix time by which a Boat screen's units have stopped, their stop
@@ -27,26 +28,16 @@ screen_expiry_guard() {
 
 screen_check() {
   case $EXECUTOR in
-    nsc) command -v nsc > /dev/null || die 'nsc is not on PATH' ;;
     boat:*)
       command -v boat > /dev/null || die 'boat is not on PATH'
       python3 "$RX_DIR/remote-executor.py" admit "$EXECUTOR" --minimum "${SPARKLES_REMOTE_MIN_LIFETIME:-1800}" > /dev/null || die 'Boat admission failed'
       ;;
-    *) die '--executor takes nsc or boat:bx_ID' ;;
+    *) die '--executor requires an admitted boat:bx_ID' ;;
   esac
 }
 
 screen_create() {
-  local purpose=$1 ttl token dir expiry
-  if [ "$EXECUTOR" = nsc ]; then
-    nsc create --bare --machine_type "$MACHINE" --duration "$DURATION" --purpose "$purpose" \
-      --cidfile "$OUT/instance.id" --output_json_to "$OUT/instance.json" > "$OUT/logs/create.log" 2>&1 || {
-      [ ! -s "$OUT/instance.id" ] || ID=$(cat "$OUT/instance.id")
-      return 1
-    }
-    ID=$(cat "$OUT/instance.id")
-    return
-  fi
+  local ttl token dir expiry
   rx_admit "$EXECUTOR" --minimum "${SPARKLES_REMOTE_MIN_LIFETIME:-1800}" > "$OUT/admission.json" || return
   # The lock ends by the screen's expiry (screen_expiry). Its RuntimeMaxSec bounds it from
   # its activation. When it begins, the lock refuses within 30 seconds of the expiry and
@@ -83,21 +74,13 @@ screen_create() {
 }
 
 screen_exec() {
-  if [ "$EXECUTOR" = nsc ]; then nsc ssh -T "$ID" -- "$@"; else rx_exec "$EXECUTOR" "$1"; fi
+  rx_exec "$EXECUTOR" "$1"
 }
 screen_upload() {
-  if [ "$EXECUTOR" = nsc ]; then
-    nsc instance upload "$ID" "$1" "$2" --mkdir
-  else
-    python3 "$RX_DIR/remote-executor.py" put "$EXECUTOR" "$1" "$2"
-  fi
+  python3 "$RX_DIR/remote-executor.py" put "$EXECUTOR" "$1" "$2"
 }
 screen_download() {
-  if [ "$EXECUTOR" = nsc ]; then
-    nsc instance download "$ID" "$1" "$2"
-  else
-    python3 "$RX_DIR/remote-executor.py" get "$EXECUTOR" "$1" "$2"
-  fi
+  python3 "$RX_DIR/remote-executor.py" get "$EXECUTOR" "$1" "$2"
 }
 screen_unpack() {
   python3 - "$RX_DIR" "$1" "$2" << 'PY'
@@ -112,41 +95,53 @@ PY
 screen_launch() {
   local script=$1 logfile=$2 prepare=${3:-:} text expiry
   text="cd $REMOTE && $prepare && exec bash $script > $logfile 2>&1"
-  if [ "$EXECUTOR" = nsc ]; then
-    screen_exec "cd $REMOTE && $prepare && setsid nohup bash $script > $logfile 2>&1 < /dev/null &"
-  else
-    SCREEN_RUN=$((SCREEN_RUN + 1))
-    SCREEN_UNIT=${SCREEN_LOCK/lock-/run-}-$SCREEN_RUN
-    printf '%s\n' "$SCREEN_UNIT" >> "$OUT/workload-units"
-    # An empty RuntimeMaxSec would mean no limit, so an exhausted lifetime stops here. The
-    # unit's guard holds it to the screen's expiry however late it began.
-    local runtime
-    expiry=$(screen_expiry) || return
-    runtime=$((expiry - 30 - $(date +%s)))
-    [ "$runtime" -gt 0 ] || return
-    text="$(screen_expiry_guard "$SCREEN_UNIT" "$expiry") $text"
-    # The cap is the job that qualification admits, BOAT_JOB_MEMORY_GIB in
-    # scripts/boat/metadata-probe.py.
-    screen_exec "systemd-run --user --unit=$SCREEN_UNIT --collect -q -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue -p RuntimeMaxSec=$runtime -p TimeoutStopSec=30 bash -c $(printf '%q' "$text")"
-  fi
+  SCREEN_RUN=$((SCREEN_RUN + 1))
+  SCREEN_UNIT=${SCREEN_LOCK/lock-/run-}-$SCREEN_RUN
+  printf '%s\n' "$SCREEN_UNIT" >> "$OUT/workload-units"
+  # An empty RuntimeMaxSec would mean no limit, so an exhausted lifetime stops here. The
+  # unit's guard holds it to the screen's expiry however late it began.
+  local runtime
+  expiry=$(screen_expiry) || return
+  runtime=$((expiry - 30 - $(date +%s)))
+  [ "$runtime" -gt 0 ] || return
+  text="$(screen_expiry_guard "$SCREEN_UNIT" "$expiry") $text"
+  # The cap is the job that qualification admits, BOAT_JOB_MEMORY_GIB in
+  # scripts/boat/metadata-probe.py.
+  screen_exec "systemctl --user is-active --quiet $SCREEN_LOCK && systemd-run --user --unit=$SCREEN_UNIT --collect -q -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue -p RuntimeMaxSec=$runtime -p TimeoutStopSec=30 bash -c $(printf '%q' "$text")"
 }
+# A transport or manager failure cannot prove that a unit is gone.
+screen_stop() {
+  screen_exec "systemctl --user stop $1 2>/dev/null || true
+    state=\$(systemctl --user show $1 -p ActiveState --value) || exit 97
+    case \$state in inactive|failed) ;; *) exit 97 ;; esac"
+}
+
+screen_progress() {
+  local dir=$1 first=$2
+  # Check the marker after observing an inactive unit, so a fast normal
+  # exit between two probes cannot be mistaken for a lost worker.
+  screen_exec "tail -n +$first $REMOTE/$dir/progress.log 2>/dev/null || true
+    state=\$(systemctl --user show $SCREEN_UNIT -p ActiveState --value) || exit 97
+    if [ -s $REMOTE/$dir/done ]; then echo __DONE__ \$(cat $REMOTE/$dir/done)
+    elif [ \"\$state\" != active ] && [ \"\$state\" != activating ]; then
+      echo __DONE__ worker stopped without a result
+    fi"
+}
+
 screen_destroy() {
-  if [ "$EXECUTOR" = nsc ]; then
-    [ -z "$ID" ] || nsc destroy --force "$ID"
-    return
-  fi
   # Stop each exact named workload and confirm quiescence before releasing its
   # host lock. Keep source/results for inspection, including interrupted runs.
   local unit failed=0
   if [ -f "$OUT/workload-units" ]; then
     while read -r unit; do
-      screen_exec "systemctl --user stop $unit; ! systemctl --user is-active --quiet $unit" || failed=1
+      [[ $unit == "${SCREEN_LOCK/lock-/run-}-"* && ${unit##*-} =~ ^[0-9]+$ ]] || return 97
+      screen_stop "$unit" || failed=1
     done < "$OUT/workload-units"
   fi
   [ "$failed" = 0 ] || {
     echo "Boat workload outcome uncertain; retaining $SCREEN_LOCK and $REMOTE" >&2
     return 97
   }
-  [ -z "$SCREEN_LOCK" ] || screen_exec "systemctl --user stop $SCREEN_LOCK; ! systemctl --user is-active --quiet $SCREEN_LOCK" || return
+  [ -z "$SCREEN_LOCK" ] || screen_stop "$SCREEN_LOCK" || return 97
   echo "Boat worker $ID retained warm; owned results at $REMOTE"
 }

@@ -796,7 +796,7 @@ class GateTests(unittest.TestCase):
                 "round\tepoch\tvariant\tquery\trep\texec_ms\twall_ms\n"
                 "1\t1\tA\tsorted\t1\t1\t2\n1\t2\tB\tsorted\t1\t1\t2\n")
             res.joinpath("answers.tsv").write_text("A\tsorted\t2\tx\tkeys:k\nB\tsorted\t2\tx\tkeys:j\n")
-            r = subprocess.run([sys.executable, str(SCRIPTS / "nsc-bench-summary.py"), d],
+            r = subprocess.run([sys.executable, str(SCRIPTS / "screen-query-summary.py"), d],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("Answers differ or failed for: sorted", r.stdout)
@@ -816,7 +816,7 @@ class GateTests(unittest.TestCase):
                         lines.append(f"{rnd}\t{epoch}\t{v}\tq\t{rep}\t{x}\t{x + 1}")
             res.joinpath("samples.tsv").write_text("\n".join(lines) + "\n")
             res.joinpath("answers.tsv").write_text("A\tq\t1\tx\nB\tq\t1\tx\nC\tq\t1\ty\n")
-            summary = SCRIPTS / "nsc-bench-summary.py"
+            summary = SCRIPTS / "screen-query-summary.py"
             r = subprocess.run([sys.executable, str(summary), "--pair", "A,C", d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("Variant A is A and variant C is B", r.stdout)
@@ -836,7 +836,7 @@ class GateTests(unittest.TestCase):
             self.assertIn("two different variants", r.stderr)
 
     def test_cell_summary_refuses_incomplete_comparisons(self):
-        summary = SCRIPTS / "nsc-bench-summary.py"
+        summary = SCRIPTS / "screen-query-summary.py"
         with tempfile.TemporaryDirectory() as d:
             res = Path(d) / "results"
             res.mkdir()
@@ -893,10 +893,10 @@ class GateTests(unittest.TestCase):
             r = subprocess.run([sys.executable, str(summary), "--check", str(Path(d) / "old.json"), "rerun", "control"],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 1)
-            self.assertIn("Regenerate it with nsc-bench-summary.py", r.stderr)
+            self.assertIn("Regenerate it with screen-query-summary.py", r.stderr)
 
     def test_cell_summary_refuses_answers_that_differ_fail_or_are_missing(self):
-        summary = SCRIPTS / "nsc-bench-summary.py"
+        summary = SCRIPTS / "screen-query-summary.py"
 
         def check(d, name, kind, flagged=""):
             return subprocess.run([sys.executable, str(summary), "--check", str(Path(d) / name), kind, flagged],
@@ -978,7 +978,7 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(ab["missing"], ["r"])
                 self.assertEqual(check(d, "summary-A-B.json", "first").returncode, 1)
                 self.assertEqual(check(d, "summary-A-B.json", "rerun", "p").returncode, 0)
-            # the harness's own list of the queries it timed decides, as in nsc-bench.sh's layout,
+            # the harness's own list of the queries it timed decides, as in bench-remote.sh's layout,
             # whose staged queries are not in the summarized directory
             shutil.rmtree(Path(d) / "queries")
             res.joinpath("queries.txt").write_text("p\nq\nr\n")
@@ -1004,10 +1004,10 @@ class GateTests(unittest.TestCase):
             (Path(d) / "old.json").write_text(json.dumps(old))
             r = check(d, "old.json", "first")
             self.assertEqual(r.returncode, 1)
-            self.assertIn("Regenerate it with nsc-bench-summary.py", r.stderr)
+            self.assertIn("Regenerate it with screen-query-summary.py", r.stderr)
 
     def test_cell_summary_reports_an_expected_answer_change_of_listed_queries_only(self):
-        summary = SCRIPTS / "nsc-bench-summary.py"
+        summary = SCRIPTS / "screen-query-summary.py"
 
         def check(d, name, kind, flagged=""):
             return subprocess.run([sys.executable, str(summary), "--check", str(Path(d) / name), kind, flagged],

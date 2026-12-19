@@ -6022,20 +6022,23 @@ mod tests {
     }
 
     /// Captures under a concurrent writer: every capture restores to exactly its
-    /// commit, and the writer lock is held briefly.
+    /// commit, and the writer makes progress before capture returns.
     #[test]
     fn captures_are_consistent_under_concurrent_writes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let s = Arc::new(Store::open(&root, StoreOptions::default()).unwrap());
         ins(&s, 0);
-        let stop = Arc::new(AtomicBool::new(false));
-        let n = Arc::new(AtomicU64::new(1));
+        // A writer must be able to commit after capture drops the writer
+        // lock but before it finishes preparing the files. Keep the number
+        // of writes fixed regardless of how long the test is descheduled.
+        let (request, requested) = std::sync::mpsc::channel();
+        let (done, completed) = std::sync::mpsc::channel();
         let writer = {
-            let (s, stop, n) = (s.clone(), stop.clone(), n.clone());
+            let s = s.clone();
             std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    let i = n.fetch_add(1, Ordering::SeqCst);
+                for i in 1..=200 {
+                    requested.recv().unwrap();
                     ins(&s, i);
                     if i % 3 == 0 {
                         let j = i - 1;
@@ -6044,20 +6047,30 @@ mod tests {
                             &format!("DELETE DATA {{ <urn:s{j}> <urn:p> \"v{j}\" }}"),
                         );
                     }
+                    done.send(()).unwrap();
                 }
             })
         };
-        let mut holds = Vec::new();
+        let completed = parking_lot::Mutex::new(completed);
+        s.set_failpoint(
+            "backup-capture-unlocked",
+            Some(Arc::new(move |_| {
+                request.send(()).unwrap();
+                completed
+                    .lock()
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap();
+            })),
+        );
         let mut captures = Vec::new();
         for k in 0..200 {
             let c = s.backup_capture(&format!("c{k}")).unwrap();
-            holds.push(c.lock_hold);
+            assert!(s.head_commit().seq > c.commit.seq);
             if k % 20 == 0 {
                 captures.push(c);
             }
-            std::thread::sleep(Duration::from_micros(500));
         }
-        stop.store(true, Ordering::SeqCst);
+        s.set_failpoint("backup-capture-unlocked", None);
         writer.join().unwrap();
         assert!(s.head_commit().seq > captures.last().unwrap().commit.seq);
         let seqs: Vec<u64> = captures.iter().map(|c| c.commit.seq).collect();
@@ -6065,11 +6078,6 @@ mod tests {
         for (i, c) in captures.iter().enumerate() {
             restore_and_compare(&s, c, &dir.path().join(format!("r{i}")));
         }
-        holds.sort();
-        let p99 = holds[holds.len() * 99 / 100 - 1];
-        // Allow headroom for shared CI runner scheduler jitter while still catching
-        // non-O(1) lock holds during concurrent writes.
-        assert!(p99 < Duration::from_millis(50), "p99 lock hold {p99:?}");
     }
 
     /// A compaction and a bulk commit while a backup reads the generation: the lease

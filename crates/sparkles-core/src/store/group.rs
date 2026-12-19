@@ -3471,13 +3471,12 @@ mod tests {
         s.set_failpoint(
             "group-synced",
             Some(Arc::new(move |st: &Store| {
-                let until = Instant::now() + Duration::from_secs(2);
-                while st.quota.queued() > 0 && Instant::now() < until {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                // write_prefix has already settled the fence at group-synced.
+                // Waiting here could hide a reservation released too late.
+                let queued = st.quota.queued();
                 let counted = st.quota.used();
                 st.quota.remeasure();
-                let _ = seen_tx.send((st.quota.queued(), counted, st.quota.used()));
+                let _ = seen_tx.send((queued, counted, st.quota.used()));
             })),
         );
         let mut t = s.write_with(
