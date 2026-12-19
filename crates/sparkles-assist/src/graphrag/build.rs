@@ -28,7 +28,7 @@ use super::store::{
     self, Activity, Body, CommunityRecord, NewReport, Status, community_quads, report_quads,
 };
 use crate::auth::{Endpoint, Principal};
-use crate::models::{Models, Pair, Role, StepError};
+use crate::models::{CallOptions, Models, Pair, Prompt, Role, StepError};
 use crate::state::{AppState, Dataset, TaskHandle};
 use oxrdf::Term;
 use serde_json::{Value, json};
@@ -3340,14 +3340,16 @@ impl Run<'_> {
             self.check().map_err(|_| Stop::Cancelled)?;
             let started = now_rfc3339();
             *requests += 1;
-            match models.call_admitted(
+            match models.call_prompt(
                 Some(Role::Community),
                 pair,
-                system,
-                &input.text,
+                &Prompt::plain(system, &input.text),
                 &schema,
                 Instant::now() + CALL_DEADLINE,
-                Some(admission),
+                CallOptions {
+                    admission: Some(admission),
+                    ..Default::default()
+                },
             ) {
                 Ok(ans) => {
                     let activity = Activity {

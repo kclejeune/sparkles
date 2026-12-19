@@ -95,7 +95,7 @@ fn req(level: Level) -> ChatRequest {
     ChatRequest {
         model: "m".into(),
         prompt_cache_key: None,
-        cache_write_opt_out: false,
+        role: Some(Role::Draft),
         system: vec![Part::cached("sys")],
         messages: vec![Message::user("q")],
         schema: Some(("Draft".into(), json!({"type": "object"}))),
@@ -135,6 +135,33 @@ fn prompt_cache_routing_requires_openai_as_the_upstream() {
 }
 
 #[test]
+fn gemini_cache_writes_depend_on_the_role() {
+    let mut p = provider(Kind::Openai);
+    p.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+    let mut r = req(Level::JsonSchema);
+    r.model = "gemini-helium".into();
+    for (role, off) in [
+        (None, true),
+        (Some(Role::Summarize), true),
+        (Some(Role::Explain), true),
+        (Some(Role::Optimize), true),
+        (Some(Role::Draft), false),
+        (Some(Role::Repair), false),
+        (Some(Role::Extract), false),
+        (Some(Role::Community), false),
+    ] {
+        r.role = role;
+        let body = build(&p, &r).1;
+        assert_eq!(
+            body.get("extra_body"),
+            off.then(|| json!({"google":{"cache_control":{"mode":"off"}}}))
+                .as_ref(),
+            "{role:?}"
+        );
+    }
+}
+
+#[test]
 fn only_gemini_on_google_or_its_eval_proxy_gets_the_write_opt_out() {
     let mut r = req(Level::JsonSchema);
     r.model = "gemini-4-neon".into();
@@ -145,7 +172,7 @@ fn only_gemini_on_google_or_its_eval_proxy_gets_the_write_opt_out() {
     p.prompt_caching = Some(serde_json::from_value(json!({"enabled":false})).unwrap());
     assert_eq!(build(&p, &r).1["extra_body"], off);
     p.prompt_caching = None;
-    r.cache_write_opt_out = true;
+    r.role = None;
     assert_eq!(build(&p, &r).1["extra_body"], off);
     r.model = "gpt-6.2-sol".into();
     assert!(build(&p, &r).1.get("extra_body").is_none());
@@ -206,7 +233,7 @@ fn redirects_cannot_replay_provider_specific_cache_fields() {
         let mut r = req(Level::JsonSchema);
         r.model = model.into();
         r.prompt_cache_key = Some("sparkles-ask-test".into());
-        r.cache_write_opt_out = true;
+        r.role = None;
         let result = send_admitted_cancellable(
             &transport,
             "test",

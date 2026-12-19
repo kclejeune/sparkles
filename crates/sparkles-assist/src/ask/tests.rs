@@ -264,6 +264,25 @@ fn answers_and_summarizes() {
 /// The wire representation matters. A shared substring inside two distinct user
 /// messages does not give a message-based cache a reusable turn.
 #[test]
+fn gemini_reorders_predicates_and_defers_evidence_without_changing_the_fallback() {
+    let mut ctx = QuestionContext::default();
+    ctx.push_str("classes\n");
+    assert!(matches!(ctx.for_turns(), std::borrow::Cow::Borrowed(_)));
+    ctx.push_section("a\n猫\n", [2..6, 0..2]);
+    ctx.push_str("examples\n");
+    ctx.push_section("use\nselected\n", Some(0..4));
+    ctx.push_str("other\nreports\n");
+    assert_eq!(
+        ctx.for_turns(),
+        "classes\n猫\na\nexamples\nuse\nother\nreports\n"
+    );
+    assert_eq!(
+        ctx.ordinary,
+        "classes\na\n猫\nexamples\nuse\nselected\nother\nreports\n"
+    );
+}
+
+#[test]
 fn gemini_reuses_complete_grounding_question_and_repair_messages() {
     let s = server(ORG);
     let mut clarify: Value = serde_json::from_str(&draft("")).unwrap();

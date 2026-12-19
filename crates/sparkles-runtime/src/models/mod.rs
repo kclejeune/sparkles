@@ -273,6 +273,25 @@ impl Prompt {
     }
 }
 
+/// Receives late usage, incremental budget tokens and estimated cost when an
+/// in-flight request finishes after cancellation or deadline expiry.
+pub type AbandonedUsage = Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>;
+
+/// Optional controls shared by every attempt of a [`Models::call_prompt`] step.
+#[derive(Default)]
+pub struct CallOptions<'a> {
+    /// Check each HTTP attempt, including retries and structured-output fallback.
+    pub admission: Option<&'a dyn admission::Admission>,
+    /// Interrupt slot waits, pacing, retry backoff and HTTP I/O.
+    pub cancel: Option<&'a Arc<AtomicBool>>,
+    pub on_abandoned: Option<AbandonedUsage>,
+    /// Complete user turns for an opted-in provider at the strict schema level.
+    /// Lower levels need the ordinary prompt with format instructions.
+    pub turns: Option<&'a [String]>,
+    /// Opaque routing key for the shared prompt prefix.
+    pub prompt_cache_key: Option<String>,
+}
+
 /// A step's answer.
 #[derive(Debug)]
 pub struct Answer {
@@ -757,58 +776,7 @@ impl Models {
             &Prompt::plain(system, user),
             out,
             deadline,
-            None,
-        )
-    }
-
-    /// [`Models::call`] with an admission asked before every HTTP attempt it makes:
-    /// the client's retries, the retry with validation errors and the requests at other
-    /// structured-output levels (spec C22 §3.5). A refusal for the budget ends the step
-    /// with [`StepError::Budget`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_admitted(
-        &self,
-        role: Option<Role>,
-        pair: &Pair,
-        system: &str,
-        user: &str,
-        out: &OutputSchema,
-        deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-    ) -> Result<Answer, Failure> {
-        let prompt = Prompt::plain(system, user);
-        self.call_prompt(role, pair, &prompt, out, deadline, admission)
-    }
-
-    /// [`Models::call_admitted`] with a prompt in parts, whose marked parts end the
-    /// prefixes a provider with prompt caching keeps.
-    pub fn call_prompt(
-        &self,
-        role: Option<Role>,
-        pair: &Pair,
-        prompt: &Prompt,
-        out: &OutputSchema,
-        deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-    ) -> Result<Answer, Failure> {
-        self.call_prompt_with_cancel(role, pair, prompt, out, deadline, admission, None)
-    }
-
-    /// [`Models::call_prompt`] with an optional cancellation flag observed during slot
-    /// waits, RPM pacing, retry backoff, and HTTP I/O.
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_prompt_with_cancel(
-        &self,
-        role: Option<Role>,
-        pair: &Pair,
-        prompt: &Prompt,
-        out: &OutputSchema,
-        deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-        cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<Answer, Failure> {
-        self.call_prompt_with_cancel_and_abandoned(
-            role, pair, prompt, out, deadline, admission, cancel, None,
+            CallOptions::default(),
         )
     }
 
@@ -820,82 +788,25 @@ impl Models {
             .map_or(0, |rt| rt.slots.waiters.load(Ordering::SeqCst))
     }
 
-    /// [`Models::call_prompt_with_cancel`] with an optional callback that receives late
-    /// provider-reported usage, incremental rounded budget tokens for this step, and
-    /// estimated cost if an in-flight HTTP request completes after cancellation or
-    /// deadline expiry.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn call_prompt_with_cancel_and_abandoned(
+    /// Like [`Models::call`] with a multipart prompt, cache boundaries and
+    /// optional per-step controls. An admission refusal ends the step with
+    /// [`StepError::Budget`] when the caller's budget is exhausted.
+    pub fn call_prompt(
         &self,
         role: Option<Role>,
         pair: &Pair,
         prompt: &Prompt,
         out: &OutputSchema,
         deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-        cancel: Option<&Arc<AtomicBool>>,
-        on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
+        options: CallOptions<'_>,
     ) -> Result<Answer, Failure> {
-        self.call_prompt_with_turns(
-            role,
-            pair,
-            prompt,
-            None,
-            out,
-            deadline,
+        let CallOptions {
             admission,
             cancel,
             on_abandoned,
-        )
-    }
-
-    /// Like [`Self::call_prompt_with_cancel_and_abandoned`], with an optional sequence
-    /// of complete user turns for a provider that opted into follow-ups. Only a strict
-    /// schema needs no extra instructions appended to the final turn. At lower levels
-    /// use the ordinary prompt so the format instructions remain part of every draft.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn call_prompt_with_turns(
-        &self,
-        role: Option<Role>,
-        pair: &Pair,
-        prompt: &Prompt,
-        turns: Option<&[String]>,
-        out: &OutputSchema,
-        deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-        cancel: Option<&Arc<AtomicBool>>,
-        on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
-    ) -> Result<Answer, Failure> {
-        self.call_prompt_with_routing(
-            role,
-            pair,
-            prompt,
             turns,
-            None,
-            out,
-            deadline,
-            admission,
-            cancel,
-            on_abandoned,
-        )
-    }
-
-    /// Like [`Self::call_prompt_with_turns`], with an opaque cache routing key
-    /// shared by all attempts for the same prompt prefix.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn call_prompt_with_routing(
-        &self,
-        role: Option<Role>,
-        pair: &Pair,
-        prompt: &Prompt,
-        turns: Option<&[String]>,
-        prompt_cache_key: Option<String>,
-        out: &OutputSchema,
-        deadline: Instant,
-        admission: Option<&dyn admission::Admission>,
-        cancel: Option<&Arc<AtomicBool>>,
-        on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
-    ) -> Result<Answer, Failure> {
+            prompt_cache_key,
+        } = options;
         let mut rec = StepRecord {
             role,
             provider: pair.provider.clone(),
@@ -939,7 +850,7 @@ impl Models {
                 rec,
             );
         }
-        if pair.model.is_empty() || !p.allows(&pair.model) {
+        if pair.model.is_empty() {
             return fail(
                 StepError::UnknownPair(format!(
                     "provider {} does not allow the model {:?}",
@@ -1104,12 +1015,7 @@ impl Models {
                 let req = ChatRequest {
                     model: pair.model.clone(),
                     prompt_cache_key: prompt_cache_key.clone(),
-                    // Probes and single-answer tasks have no reusable follow-up.
-                    // Extraction and community batches can share prefixes.
-                    cache_write_opt_out: matches!(
-                        role,
-                        None | Some(Role::Summarize | Role::Explain | Role::Optimize)
-                    ),
+                    role,
                     system: prompt.system.clone(),
                     messages: messages.clone(),
                     schema: Some((out.name.to_string(), out.schema.clone())),

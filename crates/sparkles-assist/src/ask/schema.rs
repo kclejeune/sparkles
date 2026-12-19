@@ -54,6 +54,15 @@ impl Terms {
     }
 
     pub fn predicates<'a>(&mut self, predicates: impl IntoIterator<Item = &'a Value>) -> String {
+        self.predicate_rows(predicates, |_, _| {})
+    }
+
+    /// Record row boundaries while rendering so a second order can reuse the text.
+    pub fn predicate_rows<'a>(
+        &mut self,
+        predicates: impl IntoIterator<Item = &'a Value>,
+        mut row: impl FnMut(std::ops::Range<usize>, &'a Value),
+    ) -> String {
         let mut out = String::new();
         for p in predicates {
             if out.is_empty() {
@@ -61,6 +70,7 @@ impl Terms {
                     "\nPredicates (IRI, label, triples, kinds or classes of the values):\n",
                 );
             }
+            let start = out.len();
             let iri = self.term(p["iri"].as_str().unwrap_or_default());
             let _ = write!(out, "{iri} {} {} ", label(p), p["triples"]);
             // MCP sorts by frequency. Even sampled kinds have already been
@@ -92,6 +102,7 @@ impl Terms {
                 }
             }
             out.push('\n');
+            row(start..out.len(), p);
         }
         out
     }

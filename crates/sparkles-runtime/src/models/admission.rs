@@ -1,10 +1,9 @@
 //! Admission of each HTTP attempt of a model call (spec C22 §3.5).
 //!
-//! A caller that enforces a strict token budget passes an [`Admission`] to
-//! [`super::Models::call_admitted`]. The client asks it before every HTTP attempt,
-//! including its own retries of a `429` or `5xx` answer, and every request that
-//! `Models::call` makes for a schema-correction retry or another structured-output level
-//! goes through the client, so no attempt escapes the check. The admission returns a
+//! A caller that enforces a strict token budget passes an [`Admission`] in the
+//! [`super::CallOptions`] of [`super::Models::call_prompt`]. The client asks it before
+//! every HTTP attempt, including retries after a `429` or `5xx` response, schema
+//! corrections and changes of structured-output level. The admission returns a
 //! [`Ticket`] for the attempt, and the client settles the ticket with the usage the
 //! provider reported, or leaves it unsettled when the usage is unknown.
 

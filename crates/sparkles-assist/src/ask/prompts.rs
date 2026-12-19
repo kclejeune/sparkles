@@ -529,62 +529,96 @@ pub(super) const KNOWN_PREFIXES: &[(&str, &str)] = &[
     ("wikibase", "http://wikiba.se/ontology#"),
 ];
 
+/// Read the same one-based parser location as MCP's syntax diagnostics.
+fn missing_prefix(q: &str, error: &sparkles::Error) -> Option<String> {
+    use crate::mcp::memory::check::prefix_at;
+
+    let sparkles::Error::SparqlSyntax(error) = error else {
+        return None;
+    };
+    let text = error.to_string();
+    let (line, rest) = text.strip_prefix("error at ")?.split_once(':')?;
+    let (col, reason) = rest.split_once(':')?;
+    let line = line.parse::<usize>().ok()?.checked_sub(1)?;
+    let col = col.parse::<usize>().ok()?.checked_sub(1)?;
+    let start: usize = q.split_inclusive('\n').take(line).map(str::len).sum();
+    let end = q[start..]
+        .char_indices()
+        .nth(col)
+        .map_or(q.len(), |(i, _)| start + i);
+    let before = &q[start..end];
+    if !reason.contains("Prefix not found") && !before.ends_with('.') {
+        // spargebra's case-insensitive keyword rule reads the entire keyword
+        // before comparing. For a short name like dbo:p the furthest error
+        // can therefore be "expected ... DISTINCT, SHORTEST" eight chars later.
+        let expected = reason.trim().strip_prefix("expected ")?;
+        return expected
+            .strip_prefix("one of ")
+            .unwrap_or(expected)
+            .split(", ")
+            .find_map(|keyword| {
+                if !keyword
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'_')
+                {
+                    return None;
+                }
+                let (at, _) = q[..end]
+                    .char_indices()
+                    .rev()
+                    .nth(keyword.len().checked_sub(1)?)?;
+                prefix_at(&q[at..end], 1, 1)
+            });
+    }
+    // Stop at the colon so a combining mark in the local part cannot hide
+    // the prefix from MCP's narrower alphanumeric token boundaries.
+    let token = &before[..=before.rfind(':')?];
+    let name = prefix_at(token, 1, token.chars().count())?;
+    // A dot can occur inside a prefix, but never in a variable name. MCP
+    // sees the whole of a tight triple boundary such as ?o.nope:x.
+    if let Some((head, tail)) = name.split_once('.') {
+        let (left, _) = before.rsplit_once(&format!("{name}:"))?;
+        if head.is_empty()
+            || left.ends_with(['?', '$'])
+            || head.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Some(tail.to_owned());
+        }
+    }
+    Some(name)
+}
+
 /// Return a standalone draft. MCP checks and runs with dataset bindings, but
 /// the caller may execute the returned text with an empty prefix map.
 pub fn complete_prefixes(q: &str, dataset: &std::collections::BTreeMap<String, String>) -> String {
-    use sparkles::sparql::parse_query;
     use std::fmt::Write;
 
-    if q.is_empty() || parse_query(q, None, &[]).is_ok() {
-        return q.to_owned();
-    }
-    // A textual match is only a candidate. Ask the parser which bindings
-    // are necessary, so explicit declarations, comments, strings and IRIs
-    // never introduce a conflicting or unused PREFIX.
-    let mut bindings: Vec<_> = dataset
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .chain(
-            KNOWN_PREFIXES
-                .iter()
-                .copied()
-                .filter(|(k, _)| !dataset.contains_key(*k)),
-        )
-        .filter(|(k, _)| q.contains(&format!("{k}:")))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect();
-    let candidates = bindings.len();
-    if candidates == 0 {
-        return q.to_owned();
-    }
-    if parse_query(q, None, &bindings).is_err() {
-        // An unknown prefix can mask missing declarations for known ones.
-        // Overestimate possible names for this probe only. The parser still
-        // decides which known bindings are used, and check_query sees the
-        // real unknown names because we never emit these extra bindings.
-        let mut names = std::collections::BTreeSet::new();
-        for (i, _) in q.match_indices(':') {
-            let name = q[..i]
-                .rsplit(|c: char| {
-                    c.is_ascii() && !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                })
-                .next()
-                .unwrap_or_default();
-            if names.insert(name) && !bindings[..candidates].iter().any(|(k, _)| k == name) {
-                bindings.push((name.to_owned(), "urn:ask:unresolved:".to_owned()));
-            }
-        }
-        if parse_query(q, None, &bindings).is_err() {
+    // Give keyword lookahead room at the end of short drafts. Otherwise a
+    // truncated probe reports only "expected [_]" at EOF.
+    let mut probe = format!("{q}{:16}", "");
+    let mut bindings = Vec::new();
+    let mut out = String::new();
+    while let Err(error) = sparkles::sparql::parse_query(&probe, None, &bindings) {
+        let Some(name) = missing_prefix(&probe, &error) else {
+            return q.to_owned();
+        };
+        if bindings.iter().any(|(key, _)| key == &name) {
             return q.to_owned();
         }
-    }
-    let mut out = String::new();
-    for i in (0..candidates).rev() {
-        let (name, ns) = bindings.swap_remove(i);
-        if parse_query(q, None, &bindings).is_err() {
+        let ns = dataset.get(&name).map(String::as_str).or_else(|| {
+            KNOWN_PREFIXES
+                .iter()
+                .find_map(|&(k, v)| (k == name).then_some(v))
+        });
+        if let Some(ns) = ns {
             let _ = writeln!(out, "PREFIX {name}: <{ns}>");
-            bindings.push((name, ns));
         }
+        // Look past an unknown name without hiding it from check_query.
+        bindings.push((name, ns.unwrap_or("urn:ask:unresolved:").to_owned()));
+    }
+    if out.is_empty() {
+        probe.truncate(q.len());
+        return probe;
     }
     out.push_str(q);
     out
@@ -705,6 +739,64 @@ SELECT * WHERE {
             sparkles::sparql::parse_query(&repaired, None, &[]).is_ok(),
             "{repaired}"
         );
+    }
+
+    #[test]
+    fn unknown_prefix_after_tight_triple_separator_does_not_hide_known_prefixes() {
+        let q = "SELECT * WHERE { ?s ?p ?o.nope:x dbo:country dbr:Germany }";
+        let out = complete_prefixes(q, &Default::default());
+        assert!(out.contains("PREFIX dbo:"), "{out}");
+        assert!(out.contains("PREFIX dbr:"), "{out}");
+        assert!(!out.contains("urn:ask:unresolved:"), "{out}");
+        assert!(sparkles::sparql::parse_query(&out.replace("nope:x", "?x"), None, &[]).is_ok());
+    }
+
+    #[test]
+    fn dotted_prefixes_and_unknowns_survive_tight_triple_boundaries() {
+        let dataset = std::collections::BTreeMap::from([("my.ns".into(), "urn:example:".into())]);
+        for q in [
+            "SELECT * WHERE { ?s ?p ?o.my.ns:x dbo:country ?v }",
+            "SELECT * WHERE { ?s ?p <urn:o>.nope:x my.ns:東京 ?v . ?s dbo:city ?v }",
+            "SELECT * WHERE { ?s ?p ?o .nope:x my.ns:東京 other:y . ?s dbo:city ?v }",
+        ] {
+            let out = complete_prefixes(q, &dataset);
+            assert!(out.contains("PREFIX my.ns: <urn:example:>"), "{out}");
+            assert!(out.contains("PREFIX dbo:"), "{out}");
+            assert_eq!(out.matches("PREFIX ").count(), 2, "{out}");
+            assert_eq!(complete_prefixes(&out, &dataset), out);
+        }
+        let broken = "SELECT * WHERE { ?s dbo:p ?o . ?s ?p }";
+        assert_eq!(complete_prefixes(broken, &dataset), broken);
+    }
+
+    #[test]
+    fn short_names_survive_keyword_lookahead_and_trailing_dots() {
+        let dataset = std::collections::BTreeMap::from([("e".into(), "urn:example:".into())]);
+        for q in [
+            "ASK{?s e:p ?o}",
+            "ASK { ?s e:p\n?o }",
+            "ASK { ?s a dbo:City. }",
+            "ASK { ?s a dbo:City . }",
+            "ASK { ?s a dbo:Cafe\u{301} }",
+            "ASK { ?s ?p e:x. }",
+            "ASK { ?s e:p ?o. }",
+            "ASK { ?s e:p ?o.FILTER (true) }",
+            "ASK { ?s e:p ?o . ?s e:q ?o }",
+            "ASK { ?s ?p ?o.unknown:longName e:p ?v }",
+            "SELECT * WHERE { ?s e:p ?o FILTER(?o = e:x) }",
+        ] {
+            let out = complete_prefixes(q, &dataset);
+            assert!(
+                out.starts_with("PREFIX "),
+                "{out} {:?}",
+                sparkles::sparql::parse_query(q, None, &[])
+            );
+            assert!(
+                sparkles::sparql::parse_query(&out.replace("unknown:longName", "?x"), None, &[])
+                    .is_ok(),
+                "{out}"
+            );
+        }
     }
 
     #[test]

@@ -100,8 +100,8 @@ pub(super) fn content_words(
 
 /// Rank only the question-specific tail. Even a grammatical word like "from"
 /// can be an entire predicate name, so keep every entry and preserve ties.
-pub(super) fn rank_question_predicates(
-    predicates: &mut [&Value],
+pub(super) fn rank_question_predicates<T>(
+    predicates: &mut [(T, &Value)],
     question: &str,
     prefixes: &Value,
 ) {
@@ -111,7 +111,7 @@ pub(super) fn rank_question_predicates(
     if content.is_empty() || content == all {
         return;
     }
-    predicates.sort_by_cached_key(|p| {
+    predicates.sort_by_cached_key(|(_, p)| {
         let iri = expanded(p["iri"].as_str().unwrap_or_default(), prefixes);
         let score = |q| entry_score(&iri, p["label"].as_str().into_iter(), q);
         (score(&content) == 0, score(&all) == 0)
@@ -338,6 +338,28 @@ pub(super) fn preferred_display_candidate(
     Some(*index)
 }
 
+/// The plain-name subset used in prompts. Keep punctuation and escapes in
+/// full IRIs, and intersect Unicode alphanumerics with SPARQL 1.1 PN_LOCAL.
+/// Mirror querybuilder/term.rs through U+FFFD. The query parser does not
+/// accept supplementary characters in prefixed names.
+fn plain_local(local: &str) -> bool {
+    !local.is_empty()
+        && local.char_indices().all(|(i, c)| {
+            if c.is_ascii() {
+                return c.is_ascii_alphanumeric() || c == '_' || (i != 0 && c == '-');
+            }
+            let base = matches!(c,
+                '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+                | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+                | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+                | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}'
+            );
+            let continuation =
+                matches!(c, '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}');
+            c.is_alphanumeric() && (base || (i != 0 && continuation))
+        })
+}
+
 /// The compact form of `iri` under the longest matching namespace of `prefixes`, when
 /// its local part is a plain name, else the IRI in angle brackets.
 pub(super) fn compact(iri: &str, prefixes: &serde_json::Map<String, Value>) -> String {
@@ -349,17 +371,7 @@ pub(super) fn compact(iri: &str, prefixes: &serde_json::Map<String, Value>) -> S
         .max_by_key(|(_, ns)| ns.len());
     if let Some((p, ns)) = best {
         let local = &iri[ns.len()..];
-        // Alphanumeric alone includes characters such as ² outside
-        // SPARQL's PN_CHARS. Check unusual names against the actual grammar.
-        let plain = local
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-            && !local.starts_with('-')
-            && (local.is_ascii()
-                || spargebra::SparqlParser::new()
-                    .parse_query(&format!("PREFIX p: <urn:p:> ASK {{ ?s a p:{local} }}"))
-                    .is_ok());
-        if plain {
+        if plain_local(local) {
             return format!("{p}:{local}");
         }
     }
@@ -490,14 +502,7 @@ pub(super) fn matched_classes(
 
 /// Whether `iri` is absolute and can stand between angle brackets in a query.
 pub(super) fn safe_iri(iri: &str) -> bool {
-    iri.split_once(':').is_some_and(|(scheme, _)| {
-        !scheme.is_empty()
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-    }) && !iri
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || "<>\"{}|^`\\".contains(c))
+    oxiri::Iri::parse(iri).is_ok() && !iri.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// An absolute IRI that a clarification answer names, in angle brackets or under one

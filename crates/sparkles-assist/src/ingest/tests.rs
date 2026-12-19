@@ -3363,7 +3363,7 @@ async fn narrowing_the_model_allow_list_blocks_a_stale_extract_override() {
             text_instruction: "",
         },
         std::time::Instant::now() + Duration::from_secs(5),
-        None,
+        Default::default(),
     );
     assert!(
         matches!(failure, Err(f) if matches!(f.error, crate::models::StepError::UnknownPair(_)))

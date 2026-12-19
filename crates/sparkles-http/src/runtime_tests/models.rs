@@ -149,7 +149,7 @@ fn the_follow_up_form_reaches_only_an_openai_provider_that_asks_for_it() {
             &prompt,
             &draft_schema(),
             Instant::now() + Duration::from_secs(10),
-            None,
+            CallOptions::default(),
         )
         .unwrap();
         let body = &mock.requests()[0].body;
@@ -957,14 +957,17 @@ fn delayed_send_past_absolute_deadline_does_not_post() {
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let err = m
-        .call_prompt_with_cancel(
+        .call_prompt(
             Some(Role::Draft),
             &Pair::new("p", "m1"),
             &Prompt::plain("system text", "user text"),
             &draft_schema(),
             Instant::now() + Duration::from_millis(30),
-            Some(&admit),
-            Some(&cancel),
+            CallOptions {
+                admission: Some(&admit),
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
         )
         .unwrap_err();
     assert_eq!(err.error.code(), "deadline", "{:?}", err.error);
@@ -1063,14 +1066,17 @@ fn cancelled_http_holds_slot_and_settles_admission_ticket() {
         let cancel = cancel.clone();
         std::thread::spawn(move || {
             let admit = TrackAdmit(settled);
-            m.call_prompt_with_cancel(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                Some(&admit),
-                Some(&cancel),
+                CallOptions {
+                    admission: Some(&admit),
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1093,7 +1099,7 @@ fn cancelled_http_holds_slot_and_settles_admission_ticket() {
             &Prompt::plain("system text", "user text"),
             &draft_schema(),
             Instant::now() + Duration::from_millis(120),
-            None,
+            CallOptions::default(),
         )
         .unwrap_err();
     assert_eq!(err2.error.code(), "deadline", "{:?}", err2.error);
@@ -1156,14 +1162,16 @@ fn queued_call_refused_after_late_settlement_exhausts_provider_cap() {
         let m = m.clone();
         let cancel = cancel.clone();
         std::thread::spawn(move || {
-            m.call_prompt_with_cancel(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
-                Some(&cancel),
+                CallOptions {
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1185,7 +1193,7 @@ fn queued_call_refused_after_late_settlement_exhausts_provider_cap() {
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
+                CallOptions::default(),
             )
         })
     };
@@ -1259,14 +1267,17 @@ fn paused_worker_during_http_setup_aborts_without_posting() {
         let cancel = cancel.clone();
         std::thread::spawn(move || {
             let admit = TrackAdmit(settled);
-            m.call_prompt_with_cancel(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                Some(&admit),
-                Some(&cancel),
+                CallOptions {
+                    admission: Some(&admit),
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1320,14 +1331,17 @@ fn paused_worker_during_http_setup_aborts_without_posting() {
         let cancel = cancel_dl.clone();
         std::thread::spawn(move || {
             let admit = TrackAdmit(settled);
-            m.call_prompt_with_cancel(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_millis(600),
-                Some(&admit),
-                Some(&cancel),
+                CallOptions {
+                    admission: Some(&admit),
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1406,14 +1420,17 @@ fn completed_response_observed_after_deadline_fails_and_settles_usage() {
     let admit = TrackAdmit(settled.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     let err = m
-        .call_prompt_with_cancel(
+        .call_prompt(
             Some(Role::Draft),
             &Pair::new("p", "m1"),
             &Prompt::plain("system text", "user text"),
             &draft_schema(),
             deadline,
-            Some(&admit),
-            Some(&cancel),
+            CallOptions {
+                admission: Some(&admit),
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
         )
         .unwrap_err();
     assert!(
@@ -1503,15 +1520,17 @@ fn late_abandoned_usage_rounds_cache_reads_once_per_step() {
             let cb = Arc::new(move |u: Usage, budget: u64, cost: Option<f64>| {
                 let _ = abandoned_tx.send((u, budget, cost));
             });
-            m.call_prompt_with_cancel_and_abandoned(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
-                Some(&cancel),
-                Some(cb),
+                CallOptions {
+                    cancel: Some(&cancel),
+                    on_abandoned: Some(cb),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1619,14 +1638,16 @@ fn queued_call_refused_after_abandoned_retry_with_prior_usage_exhausts_cap() {
         let m = m.clone();
         let cancel = cancel.clone();
         std::thread::spawn(move || {
-            m.call_prompt_with_cancel(
+            m.call_prompt(
                 Some(Role::Draft),
                 &Pair::new("p", "m1"),
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
-                Some(&cancel),
+                CallOptions {
+                    cancel: Some(&cancel),
+                    ..Default::default()
+                },
             )
         })
     };
@@ -1645,7 +1666,7 @@ fn queued_call_refused_after_abandoned_retry_with_prior_usage_exhausts_cap() {
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
+                CallOptions::default(),
             )
         })
     };
@@ -1726,7 +1747,7 @@ fn queued_call_refused_after_completed_call_exhausts_provider_cap() {
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
+                CallOptions::default(),
             )
         })
     };
@@ -1742,7 +1763,7 @@ fn queued_call_refused_after_completed_call_exhausts_provider_cap() {
                 &Prompt::plain("system text", "user text"),
                 &draft_schema(),
                 Instant::now() + Duration::from_secs(5),
-                None,
+                CallOptions::default(),
             )
         })
     };
@@ -1921,7 +1942,10 @@ fn dns_deadline_settles_not_sent_on_initial_hop_and_unknown_on_redirect_hop() {
             &Prompt::plain("system text", "user text"),
             &draft_schema(),
             dl1,
-            Some(&admit1),
+            CallOptions {
+                admission: Some(&admit1),
+                ..Default::default()
+            },
         )
         .unwrap_err();
     assert!(paused1.load(Ordering::SeqCst), "initial resolver must run");
@@ -1969,7 +1993,10 @@ fn dns_deadline_settles_not_sent_on_initial_hop_and_unknown_on_redirect_hop() {
             &Prompt::plain("system text", "user text"),
             &draft_schema(),
             dl2,
-            Some(&admit2),
+            CallOptions {
+                admission: Some(&admit2),
+                ..Default::default()
+            },
         )
         .unwrap_err();
     assert!(paused2.load(Ordering::SeqCst), "redirect resolver must run");

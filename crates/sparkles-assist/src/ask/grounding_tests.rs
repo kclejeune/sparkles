@@ -220,6 +220,47 @@ fn display_preference_respects_type_namespaces_and_rival_match_evidence() {
 }
 
 #[test]
+fn compact_names_keep_the_plain_sparql_subset() {
+    let prefixes = json!({"ex":"urn:example:"});
+    let prefixes = prefixes.as_object().unwrap();
+    for local in ["9Lives", "_猫", "São_Paulo", "東-京", "a\u{345}"] {
+        let iri = format!("urn:example:{local}");
+        let short = compact(&iri, prefixes);
+        assert_eq!(short, format!("ex:{local}"));
+        let query = format!("PREFIX ex: <urn:example:> ASK {{ ?s a {short} }}");
+        assert!(
+            sparkles::sparql::parse_query(&query, None, &[]).is_ok(),
+            "{query}"
+        );
+    }
+    for local in [
+        "-bad", "metre²", "ª", "𐐀", "\u{345}a", "A(B)", "x.", "x:y", "a%20b",
+    ] {
+        let iri = format!("urn:example:{local}");
+        assert_eq!(compact(&iri, prefixes), format!("<{iri}>"));
+    }
+}
+
+#[test]
+fn safe_iris_are_absolute_and_safe_in_a_sparql_iriref() {
+    assert!(safe_iri("urn:example:東京"));
+    assert!(safe_iri("https://example.org/a%20b"));
+    for bad in [
+        "1bad:scheme",
+        "urn:x%zz",
+        "http://[bad",
+        "urn:a>b",
+        "urn:a\\b",
+        "urn:a\nb",
+        "urn:a\u{85}b",
+        "urn:a\u{a0}b",
+        "urn:a\u{2003}b",
+    ] {
+        assert!(!safe_iri(bad), "{bad:?}");
+    }
+}
+
+#[test]
 fn usage_lines_rank_question_words_then_counts_and_compact_iris() {
     let prefixes = json!({"ex": "http://example.org/", "exv": "http://example.org/v/"});
     let p = prefixes.as_object().unwrap();
@@ -330,11 +371,11 @@ fn content_matches_rank_before_grammatical_matches_without_dropping_entries() {
         json!({"iri":"ex:inChargeOf"}),
         json!({"iri":"ex:projectCode"}),
     ];
-    let mut predicates: Vec<_> = entries.iter().collect();
+    let mut predicates: Vec<_> = entries.iter().enumerate().collect();
     rank_question_predicates(&mut predicates, "Who was the project manager?", &prefixes);
     assert_eq!(
-        predicates,
-        [&entries[1], &entries[3], &entries[0], &entries[2]]
+        predicates.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [1, 3, 0, 2]
     );
     let original = predicates.clone();
     rank_question_predicates(&mut predicates, "Who was there?", &prefixes);
@@ -357,16 +398,16 @@ fn direct_from_predicate_survives_a_full_page() {
         json!({"iri":"ex:from"}),
         json!({"iri":"ex:message"}),
     ];
-    let mut predicates: Vec<_> = entries.iter().collect();
+    let mut predicates: Vec<_> = entries.iter().enumerate().collect();
     rank_question_predicates(
         &mut predicates[1..],
         "Which messages are from Alice?",
         &json!({"ex":"https://example.org/"}),
     );
     assert_eq!(predicates.len(), 4);
-    assert_eq!(predicates[0]["iri"], "ex:head");
-    assert_eq!(predicates[1]["iri"], "ex:message");
-    assert_eq!(predicates[2]["iri"], "ex:from");
+    assert_eq!(predicates[0].1["iri"], "ex:head");
+    assert_eq!(predicates[1].1["iri"], "ex:message");
+    assert_eq!(predicates[2].1["iri"], "ex:from");
 }
 
 #[test]
