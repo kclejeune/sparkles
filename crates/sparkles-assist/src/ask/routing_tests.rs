@@ -498,3 +498,44 @@ fn gemini_fallback_and_text_detection_use_the_ordinary_grounding() {
     run(json!([g("top")]), true);
     assert_eq!(plain, mock::prompt_of(text.requests().last().unwrap()));
 }
+
+#[test]
+fn openai_system_context_is_scoped_to_the_keyed_attempt() {
+    let s = server(ORG);
+    let openai = MockModel::start(|_, _| (503, json!({"error":"down"})));
+    let anthropic = MockModel::start(|_, _| (200, mock::anthropic(&draft(EASY))));
+    let o = AskOptions {
+        summary: false,
+        ..opts("List the teams")
+    };
+    for disabled in [false, true] {
+        let mut m = three(
+            [&openai.url(), &anthropic.url(), &openai.url()],
+            json!({"draft":[pair("cheap"), pair("mid")]}),
+            json!({
+                "cheap":{"headers":{"X-Sparkles-Upstream":"api.openai.com"}},
+                "mid":{"kind":"anthropic"}
+            }),
+        );
+        if disabled {
+            m.config.providers.get_mut("cheap").unwrap().prompt_caching =
+                Some(serde_json::from_value(json!({"enabled":false})).unwrap());
+        }
+        assert_eq!(run_events(&s, &m, &o).0["outcome"], "answered");
+        let requests = openai.requests();
+        let body = &requests.last().unwrap().body;
+        assert_eq!(body.get("prompt_cache_key").is_none(), disabled);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(system.contains("Prefixes:"), !disabled);
+        assert_eq!(user.contains("Prefixes:"), disabled);
+    }
+    let requests = anthropic.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[0].body["system"][0]["text"], prompts::SYSTEM);
+    assert_eq!(
+        requests[0].body["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}

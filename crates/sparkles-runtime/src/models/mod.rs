@@ -1104,6 +1104,12 @@ impl Models {
                 let req = ChatRequest {
                     model: pair.model.clone(),
                     prompt_cache_key: prompt_cache_key.clone(),
+                    // Probes and single-answer tasks have no reusable follow-up.
+                    // Extraction and community batches can share prefixes.
+                    cache_write_opt_out: matches!(
+                        role,
+                        None | Some(Role::Summarize | Role::Explain | Role::Optimize)
+                    ),
                     system: prompt.system.clone(),
                     messages: messages.clone(),
                     schema: Some((out.name.to_string(), out.schema.clone())),

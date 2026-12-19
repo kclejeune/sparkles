@@ -110,13 +110,16 @@ OPENAI_ROLES = {"system", "developer", "user", "assistant"}
 
 GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-4-neon", "gemini-helium")
 # AI Studio Standard rates in USD nanodollars per input, cached input and output
-# token, including thinking in output. Implicit caching has no write charge.
+# token, including thinking in output. December 2026 rates have no write charge.
+# Gemini 4 cache writes cost 1.25× base input from January 12, 2027. Update
+# both reservations and settlement when the surcharge takes effect.
 # https://aistudio.google.com/docs/pricing, read on 2026-11-30 and 2026-12-18.
 GEMINI_RATES = {
     GEMINI_MODELS[0]: (1500, 75, 7500),
     GEMINI_MODELS[1]: (3000, 150, 15000),
     GEMINI_MODELS[2]: (1500, 75, 7500),
 }
+GEMINI_NO_WRITE = {"google": {"cache_control": {"mode": "off"}}}
 PROVIDER_RATES = {"anthropic": RATES, "openai": OPENAI_RATES, "gemini": GEMINI_RATES}
 
 
@@ -1028,8 +1031,8 @@ class OpenAIAPI:
             raise Refused("unsupported request field, tools are not allowed")
         if "prompt_cache_key" in body:
             key = body["prompt_cache_key"]
-            if not isinstance(key, str) or not 1 <= len(key) <= 64:
-                raise Refused("prompt_cache_key must be a string of 1 to 64 characters")
+            if not isinstance(key, str) or not key.isascii() or not 1 <= len(key) <= 64:
+                raise Refused("prompt_cache_key must contain 1 to 64 ASCII characters")
         if body.get("model") not in proxy.models:
             raise Refused("model not allowed")
         max_tokens = body.get("max_completion_tokens")
@@ -1098,10 +1101,9 @@ class OpenAIAPI:
             "endpoint": f"http://127.0.0.1:{port}/v1",
             "promptCaching": {"enabled": True},
         }
-        # Both chat providers use the same loopback URL. Only OpenAI accepts
-        # Ask's routing key. The proxy builds its own headers for the upstream.
-        if self.name == "openai":
-            out["headers"] = {"X-Sparkles-Upstream": self.host}
+        # Both chat providers use the same loopback URL. Identify the upstream
+        # for provider-specific cache fields. The proxy builds its own headers.
+        out["headers"] = {"X-Sparkles-Upstream": self.host}
         if proxy.effort:
             out["reasoningEffort"] = proxy.effort
         return out
@@ -1130,11 +1132,13 @@ class GeminiAPI(OpenAIAPI):
     key_env = "GEMINI_API_KEY"
     models = GEMINI_MODELS
     rates = GEMINI_RATES
-    fields = OPENAI_FIELDS - {"prompt_cache_key"}
+    fields = (OPENAI_FIELDS - {"prompt_cache_key"}) | {"extra_body"}
     dropped_headers = OpenAIAPI.dropped_headers + ("x-goog", "x-cloud", "x-guploader")
 
     def prepare(self, body, proxy):
         body = super().prepare(body, proxy)
+        if "extra_body" in body and body["extra_body"] != GEMINI_NO_WRITE:
+            raise Refused("only the Google cache write opt-out is allowed")
         body.pop("service_tier")
         # Google's max_tokens limits visible output and thinking together.
         body["max_tokens"] = body.pop("max_completion_tokens")
@@ -1153,6 +1157,7 @@ class GeminiAPI(OpenAIAPI):
     def preflight_request(self, name, proxy):
         request = super().preflight_request(name, proxy)
         request["max_completion_tokens"] = min(256, proxy.max_output_tokens)
+        request["extra_body"] = GEMINI_NO_WRITE
         return request
 
 

@@ -95,6 +95,7 @@ fn req(level: Level) -> ChatRequest {
     ChatRequest {
         model: "m".into(),
         prompt_cache_key: None,
+        cache_write_opt_out: false,
         system: vec![Part::cached("sys")],
         messages: vec![Message::user("q")],
         schema: Some(("Draft".into(), json!({"type": "object"}))),
@@ -131,6 +132,106 @@ fn prompt_cache_routing_requires_openai_as_the_upstream() {
     assert_eq!(build(&p, &r).1["prompt_cache_key"], "sparkles-ask-test");
     r.model = "gemini-helium".into();
     assert!(build(&p, &r).1.get("prompt_cache_key").is_none());
+}
+
+#[test]
+fn only_gemini_on_google_or_its_eval_proxy_gets_the_write_opt_out() {
+    let mut r = req(Level::JsonSchema);
+    r.model = "gemini-4-neon".into();
+    let mut p = provider(Kind::Openai);
+    p.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+    let off = json!({"google": {"cache_control": {"mode": "off"}}});
+    assert!(build(&p, &r).1.get("extra_body").is_none());
+    p.prompt_caching = Some(serde_json::from_value(json!({"enabled":false})).unwrap());
+    assert_eq!(build(&p, &r).1["extra_body"], off);
+    p.prompt_caching = None;
+    r.cache_write_opt_out = true;
+    assert_eq!(build(&p, &r).1["extra_body"], off);
+    r.model = "gpt-6.2-sol".into();
+    assert!(build(&p, &r).1.get("extra_body").is_none());
+    r.model = "gemini-helium".into();
+    for endpoint in [
+        "https://api.openai.com/v1",
+        "http://generativelanguage.googleapis.com/v1beta/openai",
+        "https://generativelanguage.googleapis.com.example.org/v1",
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:11434/v1",
+    ] {
+        p.endpoint = endpoint.into();
+        assert!(build(&p, &r).1.get("extra_body").is_none(), "{endpoint}");
+    }
+    p.headers
+        .insert("x-sparkles-upstream".into(), "api.openai.com".into());
+    assert!(build(&p, &r).1.get("extra_body").is_none());
+    p.headers.insert(
+        "x-sparkles-upstream".into(),
+        "generativelanguage.googleapis.com".into(),
+    );
+    assert_eq!(build(&p, &r).1["extra_body"], off);
+    p.endpoint = "https://gateway.example.org/v1".into();
+    assert!(build(&p, &r).1.get("extra_body").is_none());
+    p.endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+    for kind in [Kind::Anthropic, Kind::Ollama] {
+        p.kind = kind;
+        assert!(build(&p, &r).1.get("extra_body").is_none());
+    }
+}
+
+#[test]
+fn redirects_cannot_replay_provider_specific_cache_fields() {
+    use crate::models::mock::{self, MockModel};
+
+    let target = MockModel::start(|_, _| (200, mock::openai("{}")));
+    let location = target.url();
+    let redirect = MockModel::start(move |_, _| (307, json!({"location": location})));
+    let outbound = sparkles::outbound::OutboundPolicy {
+        allow_private: true,
+        ..Default::default()
+    };
+    let transport = Transport {
+        outbound: &outbound,
+        key: None,
+    };
+    let mut p = provider(Kind::Openai);
+    p.endpoint = redirect.url();
+    for (host, model, field) in [
+        ("api.openai.com", "gpt-6.2-sol", "prompt_cache_key"),
+        (
+            "generativelanguage.googleapis.com",
+            "gemini-helium",
+            "extra_body",
+        ),
+    ] {
+        p.headers.insert("X-Sparkles-Upstream".into(), host.into());
+        let mut r = req(Level::JsonSchema);
+        r.model = model.into();
+        r.prompt_cache_key = Some("sparkles-ask-test".into());
+        r.cache_write_opt_out = true;
+        let result = send_admitted_cancellable(
+            &transport,
+            "test",
+            &p,
+            &r,
+            Instant::now() + r.timeout,
+            None,
+            None,
+            &mut None,
+            Usage::default(),
+            None,
+            None,
+        );
+        assert!(result.is_err());
+        assert!(
+            redirect
+                .requests()
+                .last()
+                .unwrap()
+                .body
+                .get(field)
+                .is_some()
+        );
+        assert!(target.requests().is_empty());
+    }
 }
 
 #[test]

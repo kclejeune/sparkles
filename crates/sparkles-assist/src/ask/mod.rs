@@ -46,7 +46,7 @@ pub use cli::{AskArgs, run_cli};
 use crate::auth::Principal;
 use crate::mcp::errors::ToolError;
 use crate::mcp::{Call, McpServer};
-use crate::models::{Level, Models, Pair, Part, Prompt, Role, StepError, StepRecord};
+use crate::models::{Level, Models, Pair, Prompt, Role, StepError, StepRecord};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -426,6 +426,20 @@ struct Ground {
     prefixes: Map<String, Value>,
 }
 
+/// Delay rendering until the provider is known. A fallback may use different
+/// boundaries for the shared dataset, the question and the repair.
+#[derive(Clone, Copy)]
+enum AskPrompt<'a> {
+    Fixed(&'a Prompt),
+    Draft {
+        ground: &'a Ground,
+        notes: &'a [String],
+        repair: Option<&'a str>,
+        scoped: bool,
+        turns: Option<&'a [String]>,
+    },
+}
+
 /// The linker's result for the question's mentions.
 #[derive(Default)]
 struct Linked {
@@ -608,15 +622,14 @@ impl Asking<'_, '_> {
         prompt: &Prompt,
         out: &crate::models::OutputSchema,
     ) -> Result<(Value, Level, Pair), (&'static str, String)> {
-        self.call_with_turns(role, prompt, out, None)
+        self.dispatch(role, AskPrompt::Fixed(prompt), out)
     }
 
-    fn call_with_turns(
+    fn dispatch(
         &mut self,
         role: Role,
-        prompt: &Prompt,
+        input: AskPrompt<'_>,
         out: &crate::models::OutputSchema,
-        turns: Option<&[String]>,
     ) -> Result<(Value, Level, Pair), (&'static str, String)> {
         loop {
             if self.cancelled() {
@@ -643,21 +656,41 @@ impl Asking<'_, '_> {
             let admission: Option<&dyn crate::models::admission::Admission> =
                 if self.fenced { Some(&fence) } else { None };
             let on_abandoned = self.abandoned_usage_cb(&pair);
-            // A fallback provider gets its own prompt layout, even after a failure.
-            let cache_key = self
-                .models
-                .provider(&pair.provider)
-                .filter(|p| {
-                    p.kind == crate::models::Kind::Openai
-                        && !pair.model.starts_with("gemini-")
-                        && matches!(role, Role::Draft | Role::Repair)
-                })
-                .map(|_| prompts::draft_cache_key(&self.o.dataset, prompt));
+            let rendered;
+            let (prompt, turns, cache_key) = match input {
+                AskPrompt::Fixed(prompt) => (prompt, None, None),
+                AskPrompt::Draft {
+                    ground,
+                    notes,
+                    repair,
+                    scoped,
+                    turns,
+                } => {
+                    let keyed = self
+                        .models
+                        .provider(&pair.provider)
+                        .is_some_and(|p| p.accepts_prompt_cache_key(&pair.model));
+                    rendered = prompts::draft_prompt(
+                        &self.o.question,
+                        ground,
+                        notes,
+                        repair,
+                        scoped,
+                        keyed,
+                    );
+                    let key = if keyed {
+                        prompts::draft_cache_key(&self.o.dataset, &rendered)
+                    } else {
+                        None
+                    };
+                    (&rendered, turns.filter(|_| self.gemini_turns(&pair)), key)
+                }
+            };
             match self.models.call_prompt_with_routing(
                 Some(role),
                 &pair,
                 prompt,
-                turns.filter(|_| self.gemini_turns(&pair)),
+                turns,
                 cache_key,
                 out,
                 self.deadline,
@@ -1811,8 +1844,7 @@ impl Asking<'_, '_> {
     fn vote_drafts(
         &mut self,
         first: Drafted,
-        prompt: &Prompt,
-        turns: Option<&[String]>,
+        prompt: AskPrompt<'_>,
         schema: &crate::models::OutputSchema,
     ) -> Drafted {
         if normalize(&first.0).clarify.is_some() && self.o.clarification.is_none() {
@@ -1820,7 +1852,7 @@ impl Asking<'_, '_> {
         }
         let mut drafted = vec![first];
         while drafted.len() < self.o.drafts.min(MAX_DRAFTS) && self.room() {
-            match self.call_with_turns(Role::Draft, prompt, schema, turns) {
+            match self.dispatch(Role::Draft, prompt, schema) {
                 Ok(x) => drafted.push((x.0, x.1, x.2, None)),
                 Err(_) => break,
             }
@@ -1914,43 +1946,10 @@ impl Asking<'_, '_> {
             }
             // the first draft also classifies the question when reports could answer it
             let scoped = attempt == 1 && self.reports.is_some();
-            let mut user = prompts::draft_user(
-                &self.o.question,
-                &ground.stable,
-                &ground.context.ordinary,
-                notes,
-                repair.as_deref(),
-            );
-            if scoped {
-                // the scoped schema differs from the repairs' schema, which changes the
-                // whole cached prompt, so no repair could read the question's part
-                user[1].cache = false;
-                user[2].text.push_str(prompts::SCOPE_FORMAT);
-            }
             let schema = if scoped {
                 prompts::draft_scoped()
             } else {
                 prompts::draft()
-            };
-            // a repair also offers its follow-up form, which an OpenAI provider with
-            // prompt caching receives so that it reads the first draft's cached prefix
-            let follow = repair.as_deref().filter(|_| !scoped).map(|r| {
-                prompts::draft_follow(
-                    &self.o.question,
-                    &ground.stable,
-                    &ground.context.ordinary,
-                    notes,
-                    r,
-                )
-            });
-            let prompt = Prompt {
-                system: vec![Part::cached(if ground.scope.named {
-                    format!("{}\n{}", prompts::SYSTEM, prompts::NAMED_GRAPHS)
-                } else {
-                    prompts::SYSTEM.to_owned()
-                })],
-                user,
-                follow,
             };
             // Scope changes the output schema. Start a fresh transcript in that case.
             if split && (attempt == 1 || was_scoped != scoped) {
@@ -1974,11 +1973,17 @@ impl Asking<'_, '_> {
             if let (Some(turns), Some(r)) = (&mut turns, &repair) {
                 turns.push(r.clone());
             }
-            let (value, level, pair) =
-                match self.call_with_turns(role, &prompt, &schema, turns.as_deref()) {
-                    Ok(x) => x,
-                    Err((code, message)) => return self.error(code, message),
-                };
+            let prompt = AskPrompt::Draft {
+                ground,
+                notes,
+                repair: repair.as_deref(),
+                scoped,
+                turns: turns.as_deref(),
+            };
+            let (value, level, pair) = match self.dispatch(role, prompt, &schema) {
+                Ok(x) => x,
+                Err((code, message)) => return self.error(code, message),
+            };
             let mut ran: Option<(String, RunResult)> = None;
             if scoped && value["scope"].as_str() == Some("global") {
                 let _ = self.reports.take();
@@ -2015,12 +2020,8 @@ impl Asking<'_, '_> {
             }
             // the vote runs each draft's query, so a preview that runs nothing asks once
             let (value, level, pair) = if attempt == 1 && self.o.drafts > 1 && self.o.run {
-                let (value, level, pair, result) = self.vote_drafts(
-                    (value, level, pair, None),
-                    &prompt,
-                    turns.as_deref(),
-                    &schema,
-                );
+                let (value, level, pair, result) =
+                    self.vote_drafts((value, level, pair, None), prompt, &schema);
                 ran = result;
                 (value, level, pair)
             } else {

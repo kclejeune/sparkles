@@ -204,8 +204,7 @@ impl CacheTtl {
     }
 }
 
-/// Prompt caching of an anthropic provider (spec C18 §3.6): on unless `enabled` is
-/// false, with the 5-minute TTL unless `ttl` is `1h`.
+/// Provider-specific prompt caching (spec C18 §3.6). Only Anthropic takes a TTL.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PromptCaching {
@@ -346,8 +345,8 @@ pub struct ProviderConfig {
     pub headers: BTreeMap<String, String>,
     /// Anthropic: the `anthropic-version` header value
     pub version: Option<String>,
-    /// Anthropic: whether stable prompt prefixes are marked for the provider's cache,
-    /// and for how long; on with the 5-minute TTL when unset
+    /// Controls Anthropic breakpoints, OpenAI routing, Gemini writes and
+    /// follow-up message boundaries for the OpenAI protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<PromptCaching>,
     /// how the provider's certificate is checked (https endpoints only)
@@ -408,10 +407,8 @@ impl ProviderConfig {
         }
     }
 
-    /// The TTL of the prompt prefixes this provider is asked to cache, or `None` when
-    /// it is asked to cache none: the anthropic kind caches unless
-    /// `promptCaching.enabled` is false, and the other kinds are never asked (the
-    /// OpenAI protocol's providers cache on their own).
+    /// The TTL of Anthropic cache breakpoints, or `None` for other providers and
+    /// when the configuration disables caching.
     pub fn cache_ttl(&self) -> Option<CacheTtl> {
         if self.kind != Kind::Anthropic {
             return None;
@@ -420,11 +417,36 @@ impl ProviderConfig {
         c.enabled.unwrap_or(true).then(|| c.ttl.unwrap_or_default())
     }
 
+    /// The protocol alone does not identify the provider. The evaluation proxy
+    /// names its upstream explicitly on the shared loopback route.
+    pub(super) fn chat_upstream(&self, host: &str) -> bool {
+        if self.kind != Kind::Openai {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(&self.endpoint) else {
+            return false;
+        };
+        match (url.scheme(), url.host_str()) {
+            ("https", Some(h)) => h == host,
+            ("http", Some("127.0.0.1")) => self.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("X-Sparkles-Upstream") && value == host
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether Ask should use OpenAI's shared system prefix and routing key.
+    pub fn accepts_prompt_cache_key(&self, model: &str) -> bool {
+        !model.starts_with("gemini-")
+            && self.prompt_caching.and_then(|c| c.enabled) != Some(false)
+            && self.chat_upstream("api.openai.com")
+    }
+
     /// Whether an `openai` provider receives a prompt's follow-up form, in which a repair
     /// repeats the first draft's user message unchanged and adds its own text as a second
-    /// user message. OpenAI caches a prefix only where the latest user message ends, so
-    /// the repair can then read the prefix that the first draft wrote. It is off unless
-    /// `promptCaching.enabled` is true, since it changes the prompt's shape.
+    /// user message. This lets the repair reuse the question as well as the common
+    /// dataset context. It is off unless `promptCaching.enabled` is true, since
+    /// it changes the prompt's shape.
     pub fn follows_up(&self) -> bool {
         self.kind == Kind::Openai && self.prompt_caching.and_then(|c| c.enabled) == Some(true)
     }

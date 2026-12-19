@@ -15931,23 +15931,24 @@ and Haiku 5.5 and up to 4,096 on older models, is not cached and costs nothing e
 `promptCaching.ttl` is `5m` by default, and `1h` keeps a prefix for an hour at twice
 the write price.
 
-Ask sends OpenAI a `prompt_cache_key` to route drafts and repairs that share a
-prefix. The key contains a truncated SHA-256 digest of the dataset name, system
-instructions and common dataset context. Questions, clarification answers and
-repair notes leave it unchanged. The key is enabled by default on
-`https://api.openai.com` and omitted when `promptCaching.enabled` is `false`.
-The evaluation proxy identifies OpenAI explicitly on loopback. Other compatible
-servers receive no key.
+Ask sends OpenAI the instructions and common dataset context in one system
+message for drafts and repairs. The context stays inside an escaped `<data>`
+block marked as untrusted. The user messages carry the question, its evidence,
+clarifications and repairs. The `prompt_cache_key` contains a truncated SHA-256
+digest of the dataset name and the exact system message. Questions about the
+same dataset share the key while that message stays the same.
 
-OpenAI writes a cached prefix only where the latest user message ends, so a repair that
-changes the text after the question cannot read the prefix that the first draft wrote
-when the whole prompt is one message. An `openai` provider whose `promptCaching` sets
-`enabled` to `true` therefore receives an Ask repair as the first draft's user message,
-unchanged, followed by a second user message with the repair and the answer format.
-Every message keeps the user role. It is off by default because it changes the shape of
-the prompt, and `promptCaching.ttl` applies to the `anthropic` kind only. The settings
-form offers prompt caching for the `anthropic` kind only, so an `openai` provider sets
-it in its JSON configuration.
+This layout and key apply by default to `https://api.openai.com` and the
+OpenAI evaluation proxy. Setting `promptCaching.enabled` to `false` keeps all
+dataset context in the user message and omits the key. Other compatible servers
+receive no key.
+
+An `openai` provider with `promptCaching.enabled` set to `true` also receives
+a repair as the first draft's user message, unchanged, followed by a second
+user message with the repair and the answer format. This lets the provider
+reuse the question as well as the common context. The settings form offers
+prompt caching for the `anthropic` kind only, so an `openai` provider sets it
+in its JSON configuration. Only the `anthropic` kind accepts `promptCaching.ttl`.
 
 For `gemini-*` models on an `openai` provider with `promptCaching.enabled` set to
 `true` and JSON Schema output, Ask sends the answer format and common vocabulary
@@ -15956,6 +15957,13 @@ Clarifications and repairs append user messages while the grounding and schema
 stay the same. Each request still sends the full text. The provider decides
 whether to reuse a prefix. Sparkles creates no explicit Gemini cache and holds
 no cache identifier between questions.
+
+On Google's endpoint and its evaluation proxy, Sparkles asks Gemini to skip
+implicit cache writes for summaries, explanations, optimizations and connectivity
+tests. Drafts and repairs allow writes by default. Setting `promptCaching.enabled`
+to `false` skips writes for every Gemini request. The opt-out still allows
+cached reads. Requests with this Google option or an OpenAI routing key do
+not follow redirects.
 
 ```json
 "claude": {
