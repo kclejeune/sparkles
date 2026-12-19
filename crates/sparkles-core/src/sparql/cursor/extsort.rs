@@ -196,12 +196,10 @@ impl External {
             len
         };
         let data = (capacity as u64).saturating_mul(width * 8).max(paid);
-        let peak = data
-            .saturating_mul(3)
-            .saturating_add(1024)
-            .saturating_add((len as u64).saturating_mul(
-                32 + 24 * self.hidden.len() as u64 + 160 * self.key_count() as u64,
-            ));
+        let peak = data.saturating_mul(3).saturating_add(1024).saturating_add(
+            (len as u64)
+                .saturating_mul(32 + 24 * self.hidden.len() as u64 + self.key_work_bytes(len)),
+        );
         let room = ctx.memory_room().saturating_add(paid);
         let spill_room = room
             .saturating_sub(self.writer_bytes())
@@ -215,6 +213,20 @@ impl External {
             spill_room.max(room / 2)
         };
         data > 256 << 20 || peak >= self.threshold.min(available)
+    }
+
+    /// Run sizing is a hint. Each decoder separately admits any heap
+    /// payloads, and falls back to smaller pieces under pressure.
+    fn key_work_bytes(&self, len: usize) -> u64 {
+        // A short run evaluates row by row and keeps its original
+        // per-key allowance. Only bulk sorts use the distinct decoder.
+        if len < crate::sparql::exprcache::MIN_ROWS {
+            return 160 * self.key_count() as u64;
+        }
+        let slot = size_of::<Option<crate::sparql::value::Value>>();
+        let ids = 2 * size_of::<Id>() + size_of::<u32>();
+        let lookup = size_of::<(u8, u64)>() + size_of::<crate::vocab::numeric::Numeric>();
+        (slot + ids + lookup) as u64 * self.key_count() as u64
     }
 
     fn raw_scratch_bytes(bytes: u64, rows: usize) -> u64 {
@@ -274,7 +286,7 @@ impl External {
             table.cols.push(column);
         }
         charge.resize(capacity_bytes(&table))?;
-        let per_row = (self.columns.len() as u64 * 24 + 32 + 160 * self.key_count() as u64).max(1);
+        let per_row = (self.columns.len() as u64 * 24 + 32 + self.key_work_bytes(table.len)).max(1);
         let mut piece = usize::MAX;
         let mut at = 0;
         while at < table.len {

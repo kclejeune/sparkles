@@ -10526,15 +10526,11 @@ pub(super) fn spill_order_keys<'c>(
 /// The bytes an ORDER key's value holds beyond its slot.
 fn key_payload(value: &Option<Value>) -> u64 {
     match value {
-        Some(Value::Iri(s) | Value::BNode(s) | Value::Str(s)) => s.len() as u64 + 64,
-        Some(Value::Lang(s, lang) | Value::LangDir(s, lang, _)) => {
-            (s.len() + lang.len()) as u64 + 128
-        }
-        Some(Value::Other { lex, dt }) => (lex.len() + dt.len()) as u64 + 128,
         Some(Value::BigInteger(i)) => i.heap_bytes() + 32,
         Some(Value::BigDecimal(d)) => d.heap_bytes() + 32,
         Some(Value::Triple(triple)) => super::graph_triple_bytes(triple),
-        _ => 0,
+        Some(value) => value.text_heap_bytes().unwrap_or(0),
+        None => 0,
     }
 }
 
@@ -10938,19 +10934,13 @@ fn sort_rows(
         ctx.check_output(idx.len(), t.width())?;
         return Ok(t.take_rows(&idx));
     }
-    // A spill run already holds its input on the cursor ledger. The position
-    // vector overlaps comparison scratch or the reordered copy, never both.
-    // Radix sort admits its additional buffers separately.
-    let scratch = if run {
-        (t.len() as u64)
-            .saturating_mul(size_of::<usize>() as u64)
-            .saturating_add(t.mem_bytes())
-            .saturating_add(t.width() as u64 * 40)
-    } else {
-        (t.len() as u64)
-            .saturating_mul(24)
-            .saturating_add(t.mem_bytes().saturating_mul(2))
-    };
+    // The input is already held by the caller. Positions coexist with
+    // either the stable sort's temporary positions or the reordered
+    // columns. Radix sort admits its additional buffers separately.
+    let positions = (t.len() as u64).saturating_mul(size_of::<usize>() as u64);
+    let scratch = positions
+        .saturating_add(positions.max(t.mem_bytes()))
+        .saturating_add(t.width() as u64 * 40);
     let metadata = keys.len() as u64 * 128 + 1024;
     let sort_charge = ctx.charge(if run {
         metadata

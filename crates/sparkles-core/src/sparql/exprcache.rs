@@ -166,12 +166,12 @@ impl Report {
 
 /// Why `e` may differ between two evaluations on the same input, if it may.
 pub fn impurity(e: &Expr) -> Option<&'static str> {
-    impurity_with(e, false, &|_| Some("EXISTS"))
+    impurity_with(e, &|_| Some("EXISTS"))
 }
 
 /// Whether evaluation on the same row can be retried after a handoff.
 pub(super) fn repeatable(e: &Expr) -> bool {
-    impurity_with(e, true, &|_| Some("EXISTS")).is_none()
+    impurity(e).is_none()
 }
 
 /// Why the order or the grouping of the rows that `e` is evaluated on can be observed
@@ -190,7 +190,7 @@ pub fn observable(ctx: &Ctx, e: &Expr) -> Option<&'static str> {
     if ctx.calls_extensions {
         return Some("a registered extension in the query");
     }
-    impurity_with(e, true, &|spec| {
+    impurity_with(e, &|spec| {
         (super::cursor::pattern_observable(spec.pattern())
             || ctx
                 .extensions
@@ -200,16 +200,12 @@ pub fn observable(ctx: &Ctx, e: &Expr) -> Option<&'static str> {
     })
 }
 
-/// [`impurity`] with the reason, if any, that `exists` gives for an EXISTS. With
-/// `live`, a function that reads the system's timezone counts as well: its value can
-/// change while a query runs, which the caches that [`impurity`] guards do not treat
-/// as a difference (roadmap item 1196).
+/// [`impurity`] with the caller's classification of EXISTS patterns.
 fn impurity_with(
     e: &Expr,
-    live: bool,
     exists: &dyn Fn(&super::expr::ExistsSpec) -> Option<&'static str>,
 ) -> Option<&'static str> {
-    let impurity = |e: &Expr| impurity_with(e, live, exists);
+    let impurity = |e: &Expr| impurity_with(e, exists);
     match e {
         Expr::Exists(spec) => exists(spec),
         Expr::Call(Func::Registered(_), _) => Some("application function"),
@@ -221,7 +217,7 @@ fn impurity_with(
                 Some("struuid") => Some("STRUUID"),
                 Some("wait" | "print" | "execTime") => Some("side effects"),
                 Some("eval") => Some("dynamic function"),
-                Some("system-timezone" | "nowtz") if live => Some("the system's timezone"),
+                Some("system-timezone" | "nowtz") => Some("the system's timezone"),
                 _ if iri.strip_prefix(super::expr::FN) == Some("apply") => Some("dynamic function"),
                 _ => args.iter().find_map(impurity),
             }
@@ -1083,16 +1079,38 @@ fn batch_filter(
     };
     let key_bytes =
         v.and_then(|v| super::keyfilter::KeyFilter::cursor_scratch_bytes(exprs, v, t.len()));
-    let bytes = (t.len() as u64)
-        .saturating_mul(128)
-        .saturating_add(1024)
-        .saturating_add(key_bytes.unwrap_or(0));
-    let Ok(_held) = ctx.charge(bytes) else {
+    // A dense integer map holds at most half a batch of positions and
+    // distinct IDs, plus one slot per input. The unsorted fallback also
+    // holds the input IDs paired with their row numbers.
+    let n = t.len() as u64;
+    let dense = n * 14 + 1024;
+    let Ok(_held) = ctx.charge(dense) else {
         return Ok(None);
     };
-    let d = match (key_bytes, v) {
-        (Some(_), Some(v)) => cursor_key_distinct(ctx, t, &refs, v, true, report)?,
-        _ => distinct(ctx, t, &refs, false, report)?,
+    let d = if let Some(v) = v {
+        let scan = if key_bytes.is_none() {
+            cursor_integer_distinct_scan(ctx, t, &refs, v, report)?
+        } else {
+            IntDistinct::NotInt
+        };
+        match scan {
+            IntDistinct::Dense(d) => Some(d),
+            other => {
+                let runs = match (other, t.col_of(v)) {
+                    (IntDistinct::NonDense { runs }, _) => runs,
+                    (_, Some(c)) => non_decreasing_runs(ctx, &t.cols[c])?,
+                    _ => None,
+                };
+                let pairs =
+                    n * (size_of::<(Id, u32)>() + size_of::<Id>() + size_of::<u32>()) as u64;
+                if runs.is_none() && _held.resize(pairs + 1024).is_err() {
+                    return Ok(None);
+                }
+                cursor_key_distinct_with_runs(ctx, t, &refs, v, key_bytes.is_some(), runs, report)?
+            }
+        }
+    } else {
+        distinct(ctx, t, &refs, false, report)?
     };
     let Some(d) = d else {
         drop(_held);
@@ -1105,6 +1123,19 @@ fn batch_filter(
             Ok(None)
         };
     };
+    let retained = d.values.capacity_bytes()
+        + d.slot
+            .as_ref()
+            .map_or(0, |slots| slots.capacity() as u64 * 4)
+        + n
+        + d.values.len() as u64
+        + 1024;
+    if _held
+        .resize(retained.saturating_add(key_bytes.unwrap_or(0)))
+        .is_err()
+    {
+        return Ok(None);
+    }
     let vals = match (key_bytes, v) {
         // The shape admits key tests, but a pattern that does not compile or a charge
         // that does not fit leaves the values to the general evaluator, where an
@@ -1421,6 +1452,7 @@ fn par_integer_distinct(
     }))
 }
 
+#[cfg(test)]
 fn cursor_key_distinct(
     ctx: &Ctx,
     t: &Table,
@@ -1806,6 +1838,17 @@ fn decode_sorted_keys(
     )
 }
 
+/// Bytes left in a decoded key after its temporary parse storage is gone.
+fn value_payload(value: &super::value::Value, bound: u64) -> u64 {
+    use super::value::Value;
+    match value {
+        Value::BigInteger(n) => n.heap_bytes() + 32,
+        Value::BigDecimal(n) => n.heap_bytes() + 32,
+        Value::Triple(_) => bound,
+        _ => value.text_heap_bytes().unwrap_or(0),
+    }
+}
+
 /// The one sorted pre-decode of a column: its distinct ids sorted, each base-vocabulary
 /// term decoded once in key order with its storage admitted before it is built, and a
 /// slot per row. Its callers differ only in the parameters of [`SortedDecode`].
@@ -1871,17 +1914,23 @@ fn sorted_values(
             _charge: charge,
         }));
     }
-    let base = count as u64 * 128 + table.len as u64 * 8 + 4096;
+    // The sorting pairs coexist with IDs and slots, then go before
+    // allocating any values. Size the latter from the distinct count.
+    let base = (count * size_of::<(Id, u32)>()
+        + (count + 1) * size_of::<Id>()
+        + table.len * size_of::<u32>()) as u64
+        + 4096;
     let Ok(mut charge) = ctx.retained_charge(base) else {
         return Ok(None);
     };
-    let mut pairs = table.cols[column]
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|&(_, id)| !dictionary_only || dictionary(id))
-        .map(|(row, id)| (id, row as u32))
-        .collect::<Vec<_>>();
+    let mut pairs = Vec::with_capacity(count);
+    pairs.extend(
+        ids.iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, id)| !dictionary_only || dictionary(id))
+            .map(|(row, id)| (id, row as u32)),
+    );
     if pairs.len() >= 16_384 {
         pairs.par_sort_unstable();
     } else {
@@ -1903,14 +1952,32 @@ fn sorted_values(
         slots[position as usize] = (unique.len() - 1) as u32;
     }
     drop(pairs);
-    let mut vals = vec![None; unique.len()];
     let lo = unique.partition_point(|id| id.tag() < Tag::Vocab);
     let hi = lo + unique[lo..].partition_point(|id| id.tag() == Tag::Vocab);
+    let base = (unique.capacity() * size_of::<Id>()
+        + slots.capacity() * size_of::<u32>()
+        + unique.len() * size_of::<Option<super::value::Value>>()
+        + (hi - lo) * size_of::<u64>()) as u64
+        + 4096;
+    if let Some(charge) = &mut charge
+        && let Err(e) = charge.resize(base)
+    {
+        if super::ctx::is_memory_refusal(&e) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    let mut vals = vec![None; unique.len()];
     let mut payloads = unique[lo..hi]
         .iter()
         .map(|id| id.payload())
         .collect::<Vec<_>>();
-    let numeric = ctx.snap.generation.vocab.numeric();
+    let numeric = ctx
+        .snap
+        .generation
+        .vocab
+        .numeric()
+        .filter(|num| payloads.iter().any(|&id| num.may_hold(id)));
     // The keys of the ids outside the numeric column's segments are asked for before the
     // column is read, so that a cold vocabulary reads them meanwhile. The hint is
     // optional, and a budget that does not hold its ids skips it.
@@ -1936,9 +2003,15 @@ fn sorted_values(
     let mut bytes = base;
     let mut retained_base = base;
     let step = ctx.reservation_step();
-    let parallel_bytes = (payloads.len() as u64)
-        .saturating_mul(std::mem::size_of::<Option<super::value::Value>>() as u64 * 2)
-        .saturating_add(rayon::current_num_threads() as u64 * 2048);
+    // A numeric lookup holds its located entries and result, then its
+    // result and two miss lists. Pieces without a numeric column borrow IDs.
+    let lookup = if numeric.is_some() {
+        payloads.len() as u64
+            * (size_of::<(u8, u64)>() + size_of::<crate::vocab::numeric::Numeric>()) as u64
+    } else {
+        0
+    };
+    let parallel_bytes = lookup + payloads.len().div_ceil(DECODE_PIECE) as u64 * 256;
     let parallel = (payloads.len() > DECODE_PIECE)
         .then(|| ctx.charge(parallel_bytes).ok())
         .flatten();
@@ -1948,18 +2021,13 @@ fn sorted_values(
             None => return Ok(None),
         }
     } else {
-        // The 128 bytes per ID cover unique, vals, payloads and the
-        // numeric lookup. Its located pairs overlap its result. Only
-        // after the pairs are gone do we allocate the miss positions.
-        const {
-            assert!(
-                size_of::<Id>()
-                    + size_of::<Option<super::value::Value>>()
-                    + size_of::<u64>()
-                    + size_of::<(u8, u64)>()
-                    + size_of::<crate::vocab::numeric::Numeric>()
-                    <= 128
-            );
+        if let Some(charge) = &mut charge
+            && let Err(e) = charge.resize(base + lookup)
+        {
+            if super::ctx::is_memory_refusal(&e) {
+                return Ok(None);
+            }
+            return Err(e);
         }
         let positions = if let Some(num) = numeric
             && !payloads.is_empty()
@@ -1981,21 +2049,14 @@ fn sorted_values(
         } else {
             None
         };
-        // While writing a sort run, keep only the vectors still live
-        // after numeric lookup. The located pairs have already dropped.
-        let spill_order = ctx.spill.is_some() && decode.ids == DecodeIds::Every;
-        if spill_order && let Some(charge) = &mut charge {
-            retained_base = (unique.capacity() * size_of::<Id>()
-                + slots.capacity() * size_of::<u32>()
-                + vals.capacity() * size_of::<Option<super::value::Value>>()
-                + payloads.capacity() * size_of::<u64>()
-                + positions
-                    .as_ref()
-                    .map_or(0, |p| p.capacity() * size_of::<usize>()))
-                as u64;
+        retained_base = base
+            + positions
+                .as_ref()
+                .map_or(0, |p| (p.capacity() * size_of::<usize>()) as u64);
+        if let Some(charge) = &mut charge {
             charge.resize(retained_base)?;
-            bytes = retained_base;
         }
+        bytes = retained_base;
         let mut at = 0usize;
         let decoded = decode_sorted_keys(ctx, &payloads, |_, key| {
             if at.is_multiple_of(1024) {
@@ -2009,11 +2070,7 @@ fn sorted_values(
             }
             let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
             let value = super::value::Value::from_key(key);
-            let kept = if spill_order {
-                value.text_heap_bytes().unwrap_or(bound)
-            } else {
-                bound
-            };
+            let kept = value_payload(&value, bound);
             bytes = bytes.saturating_add(kept);
             vals[pos] = Some(value);
             at += 1;
@@ -2036,11 +2093,13 @@ fn sorted_values(
         if row.is_multiple_of(1024) {
             ctx.check()?;
         }
+        let mut bound = 0;
         if !matches!(
             unique[row].tag(),
             Tag::Undef | Tag::Special | Tag::Int | Tag::Double | Tag::Decimal | Tag::Bool
         ) {
-            bytes = bytes.saturating_add(ctx.decoded_bytes(unique[row])?);
+            bound = ctx.decoded_bytes(unique[row])?;
+            bytes = bytes.saturating_add(bound);
             if let Some(charge) = &mut charge
                 && let Err(error) = charge.cover(bytes, step)
             {
@@ -2063,6 +2122,10 @@ fn sorted_values(
             }
             result => result?,
         };
+        if bound > 0 {
+            let kept = vals[row].as_ref().map_or(0, |v| value_payload(v, bound));
+            bytes = bytes.saturating_sub(bound).saturating_add(kept);
+        }
     }
     ctx.check()?;
     drop(unique);
@@ -2108,7 +2171,7 @@ fn decode_in_pieces(
     charge: &mut Option<super::ctx::RetainedCharge>,
 ) -> Result<Option<u64>> {
     debug_assert_eq!(payloads.len(), out.len());
-    let step = ctx.reservation_step();
+    let step = ctx.reservation_step().min(4096);
     let refused = std::sync::atomic::AtomicBool::new(false);
     let owner = charge.as_ref();
     // Every piece runs to its end or its first error and returns its charge with it, so
@@ -2126,9 +2189,10 @@ fn decode_in_pieces(
                 let (rest, rest_at): (std::borrow::Cow<'_, [u64]>, Option<Vec<usize>>) =
                     match numeric {
                         Some(num) => {
-                            let mut rest = Vec::new();
-                            let mut rest_at = Vec::new();
-                            for (i, (&p, n)) in piece.iter().zip(num.get_many(piece)).enumerate() {
+                            let found = num.get_many(piece);
+                            let mut rest = Vec::with_capacity(piece.len());
+                            let mut rest_at = Vec::with_capacity(piece.len());
+                            for (i, (&p, n)) in piece.iter().zip(found).enumerate() {
                                 match n.value() {
                                     Some(v) => out[i] = Some(v),
                                     None => {
@@ -2146,7 +2210,8 @@ fn decode_in_pieces(
                     if at.is_multiple_of(1024) {
                         ctx.check()?;
                     }
-                    bytes = bytes.saturating_add(key.len() as u64 * 8 + 128);
+                    let bound = key.len() as u64 * 8 + 128;
+                    bytes = bytes.saturating_add(bound);
                     if let Some(part) = &part
                         && bytes > covered
                     {
@@ -2162,7 +2227,11 @@ fn decode_in_pieces(
                         }
                     }
                     let i = rest_at.as_ref().map_or(at, |r| r[at]);
-                    out[i] = Some(super::value::Value::from_key(key));
+                    let value = super::value::Value::from_key(key);
+                    bytes = bytes
+                        .saturating_sub(bound)
+                        .saturating_add(value_payload(&value, bound));
+                    out[i] = Some(value);
                     at += 1;
                     Ok::<_, crate::error::Error>(())
                 })?;
@@ -2605,9 +2674,9 @@ mod tests {
             .unwrap();
         workers.install(|| {
             for pooled in [false, true] {
-                // The retained payload fits at 2,400,000. A separate
+                // The retained payload fits at 860,000. A separate
                 // 264,224-byte decode envelope needs the extra room.
-                for room in [2_400_000, 2_700_000, 400_000] {
+                for room in [860_000, 1_300_000, 400_000] {
                     if decode_only && room == 400_000 {
                         continue;
                     }
@@ -2617,7 +2686,11 @@ mod tests {
                     } else {
                         ctx.mem_limit
                     };
-                    let sort = if decode_only { 0 } else { 165_160 };
+                    let sort = if decode_only {
+                        0
+                    } else {
+                        4097 * 16 + 40 + 1152
+                    };
                     let hold = ctx.charge(limit - ctx.live_bytes() - room - sort).unwrap();
                     let before = ctx.live_bytes();
                     let grows = Arc::new(AtomicUsize::new(0));
@@ -2627,7 +2700,7 @@ mod tests {
                     });
                     if decode_only {
                         let values = cursor_variable_values(&ctx, &table, &Expr::Var(var)).unwrap();
-                        assert_eq!(values.is_some(), room == 2_700_000);
+                        assert_eq!(values.is_some(), room == 1_300_000);
                         assert_eq!(grows.load(Ordering::Relaxed), 1);
                         if let Some(values) = values {
                             assert_eq!(values.get(0).as_ref().unwrap().to_term(), term);
@@ -2666,7 +2739,7 @@ mod tests {
                             // fallback attempts its reservation twice.
                             assert_eq!(
                                 grows.load(Ordering::Relaxed),
-                                if room == 2_400_000 { 2 } else { 1 }
+                                if room == 860_000 { 2 } else { 1 }
                             );
                         }
                     }
@@ -2724,11 +2797,13 @@ mod tests {
             .build()
             .unwrap();
         pool.install(|| {
-            for (extra, bulk) in [(0, false), (262_144, true)] {
+            for (extra, bulk) in [(0, false), (1_000_000, true)] {
                 let (ctx, _) = owned(&store, 1 << 30, &[]);
                 let (table, var) = column(&ctx, input.clone());
                 if decode_only {
-                    let _hold = ctx.charge(ctx.memory_room() - (2_575_240 + extra)).unwrap();
+                    let boundary = least_room(&ctx, &table);
+                    let room = if bulk { boundary } else { boundary - 1 };
+                    let _hold = ctx.charge(ctx.memory_room() - room).unwrap();
                     let before = ctx.live_bytes();
                     let result = cursor_variable_values(&ctx, &table, &Expr::Var(var)).unwrap();
                     assert_eq!(result.is_some(), bulk);
@@ -2747,8 +2822,10 @@ mod tests {
                     table.len() as f64,
                     String::new(),
                 );
-                // The full sort holds another 247,040 bytes while decoding.
-                let _hold = ctx.charge(ctx.memory_room() - (2_822_280 + extra)).unwrap();
+                // Position and output buffers overlap the decoded values.
+                let _hold = ctx
+                    .charge(ctx.memory_room() - (690_000 + 6144 * 16 + 40 + 1152 + extra))
+                    .unwrap();
                 let before = ctx.live_bytes();
                 let sorted =
                     super::super::exec::apply_blocking(&ctx, &node, table, &mut Report::default())
@@ -2803,13 +2880,15 @@ mod tests {
             .expect("a large column decodes per term");
         assert_eq!(values.vals.len(), n + n / 8);
         let held = ctx.live_bytes() - before;
-        // each simple literal's key is its text between a quote and a 0xFF byte
+        // Arc<str> retains the text, its two counters and alignment padding.
         let payload: u64 = values
             .vals
             .iter()
             .flatten()
             .filter_map(|value| match value {
-                super::super::value::Value::Str(s) => Some((s.len() as u64 + 2) * 8 + 128),
+                super::super::value::Value::Str(s) => {
+                    Some((s.len() as u64 + 16).next_multiple_of(8))
+                }
                 _ => None,
             })
             .sum();
@@ -2817,7 +2896,7 @@ mod tests {
             + values.vals.capacity() as u64
                 * std::mem::size_of::<Option<super::super::value::Value>>() as u64;
         assert!(
-            held >= payload,
+            held >= slots + payload,
             "{held} bytes held for {payload} of payload"
         );
         assert!(
@@ -3047,15 +3126,16 @@ mod tests {
         let ucase = Expression::FunctionCall(Function::UCase, Vec::new());
         assert_eq!(observable(&exists(Some(ucase))), None);
         assert_eq!(observable(&Expr::Var(0)), None);
-        // The system's timezone can change between two calls. The caches do not treat
-        // that as a difference, and the order of the calls can still show it.
+        // The offset is read at each call, including inside a larger expression.
         for name in ["system-timezone", "nowtz"] {
             let zone = Expr::Call(
                 Func::Ext(format!("{}{name}", super::super::expr::AFN)),
                 vec![],
             );
             let beside = Expr::And(Box::new(Expr::Var(0)), Box::new(zone));
-            assert_eq!(impurity(&beside), None, "{name}");
+            assert_eq!(impurity(&beside), Some("the system's timezone"), "{name}");
+            assert!(!repeatable(&beside));
+            assert!(input(&[&beside]).is_err());
             assert_eq!(observable(&beside), Some("the system's timezone"), "{name}");
         }
     }
@@ -3228,8 +3308,10 @@ mod tests {
         let store = crate::store::Store::in_memory(Default::default());
         let mut ctx = Ctx::new(store.snapshot());
         ctx.mem_limit = 16 << 20;
-        let short = ctx.intern_value(&super::super::value::Value::Str("s".into()));
-        let long = ctx.intern_value(&super::super::value::Value::Str("long".into()));
+        // Both decode envelopes must exceed the earlier row-pair sort
+        // allocation, so the late three-byte increase sets the peak.
+        let short = ctx.intern_value(&super::super::value::Value::Str("s".repeat(4096).into()));
+        let long = ctx.intern_value(&super::super::value::Value::Str("l".repeat(4099).into()));
         assert_eq!((short.tag(), long.tag()), (Tag::Local, Tag::Local));
         let var = ctx.var("key");
         ctx.enable_cursor_accounting().unwrap();
@@ -3247,9 +3329,9 @@ mod tests {
         // Measure actual admitted column/decode ownership in a separate real
         // cursor; do not duplicate the bulk decoder's estimate in the fixture.
         let (measure, measured_table, [short, long]) = cursor_with_late_longer_local_key();
-        assert!(measure.value(short).is_some());
+        assert!(measure.cursor_value_checked(short).unwrap().is_some());
         let before_long = measure.live_bytes();
-        assert!(measure.value(long).is_some());
+        assert!(measure.cursor_value_checked(long).unwrap().is_some());
         let increment = measure.live_bytes() - before_long;
         assert_eq!(increment, 24);
         let column_bytes = least_room(&measure, &measured_table);
@@ -3257,7 +3339,7 @@ mod tests {
 
         let (ctx, table, [short, _]) = cursor_with_late_longer_local_key();
         let input = ctx.charge(table.mem_bytes()).unwrap();
-        assert!(ctx.value(short).is_some());
+        assert!(ctx.cursor_value_checked(short).unwrap().is_some());
         let trial_storage = ctx.charge(ctx.memory_room() - column_bytes).unwrap();
         let before_trial = ctx.live_bytes();
         let result = cursor_variable_values(&ctx, &table, &Expr::Var(table.vars[0]));
@@ -3277,7 +3359,11 @@ mod tests {
             .unwrap()
             .unwrap();
         for row in 0..table.len {
-            let expected = if row + 1 == table.len { "long" } else { "s" };
+            let expected = if row + 1 == table.len {
+                "l".repeat(4099)
+            } else {
+                "s".repeat(4096)
+            };
             assert_eq!(
                 values.get(row).as_ref().unwrap().to_term(),
                 oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(expected))
