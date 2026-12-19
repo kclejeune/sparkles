@@ -78,7 +78,7 @@ pub(crate) use history_limited::SnapshotCharge;
 pub(crate) mod append_vec;
 mod history_query;
 mod index_health;
-pub use index_health::DegradedIndex;
+pub use index_health::{AuxiliaryIndex, DegradedIndex};
 mod index_settings;
 pub use index_settings::{INDEX_SETTINGS_FILE, IndexSettings, IndexSettingsSource};
 pub(crate) use index_settings::{INDEX_SETTINGS_TEMP_FILE, read as read_index_settings};
@@ -2805,6 +2805,8 @@ pub fn parse_bnode_label(label: &str) -> Option<Id> {
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
+    /// Observes WAL replay during this open. Use a fresh handle for each opening.
+    pub replay_progress: Option<Arc<ReplayProgress>>,
     pub cache_bytes: u64,
     /// Budget for cached query (sub)results; 0 disables the cache.
     pub result_cache_bytes: u64,
@@ -3046,6 +3048,7 @@ pub const MAX_PREFIX_IRI_BYTES: usize = 4096;
 impl Default for StoreOptions {
     fn default() -> Self {
         StoreOptions {
+            replay_progress: None,
             cache_bytes: 1 << 30,
             result_cache_bytes: 256 << 20,
             result_cache_min_ms: 1.0,
@@ -4586,23 +4589,13 @@ impl Store {
         opts: StoreOptions,
         source: Option<IndexSettingsSource>,
     ) -> Result<Store> {
-        Self::open_with_index_settings_and_progress(root, opts, source, None)
-    }
-
-    #[doc(hidden)]
-    pub fn open_with_index_settings_and_progress(
-        root: &Path,
-        opts: StoreOptions,
-        source: Option<IndexSettingsSource>,
-        progress: Option<&ReplayProgress>,
-    ) -> Result<Store> {
         if branching::read_branch_file(root)?.is_some() {
             return Err(crate::branch::invalid_branch(format!(
                 "{} is a branch of a dataset; open the dataset's directory and choose the branch",
                 root.display()
             )));
         }
-        Self::open_inner(root, opts, None, OpenMode::Create, source, progress, true)
+        Self::open_inner(root, opts, None, OpenMode::Create, source, true)
     }
 
     /// Open only an existing root, optionally requiring its original dataset UUID.
@@ -4614,30 +4607,12 @@ impl Store {
         opts: StoreOptions,
         expected: Option<uuid::Uuid>,
     ) -> Result<Store> {
-        Self::open_existing_and_progress(root, opts, expected, None)
-    }
-
-    #[doc(hidden)]
-    pub fn open_existing_and_progress(
-        root: &Path,
-        opts: StoreOptions,
-        expected: Option<uuid::Uuid>,
-        progress: Option<&ReplayProgress>,
-    ) -> Result<Store> {
         if branching::read_branch_file(root)?.is_some() {
             return Err(crate::branch::invalid_branch(
                 "an existing dataset root cannot be a member branch",
             ));
         }
-        Self::open_inner(
-            root,
-            opts,
-            None,
-            OpenMode::Existing(expected),
-            None,
-            progress,
-            true,
-        )
+        Self::open_inner(root, opts, None, OpenMode::Existing(expected), None, true)
     }
 
     /// Open the store of a branch (by the dataset's [`BranchSet`]).
@@ -4647,18 +4622,20 @@ impl Store {
         ctx: branching::OpenCtx,
         mode: OpenMode,
     ) -> Result<Store> {
-        Self::open_inner(root, opts, Some(ctx), mode, None, None, true)
+        Self::open_inner(root, opts, Some(ctx), mode, None, true)
     }
 
     fn open_inner(
         root: &Path,
-        opts: StoreOptions,
+        mut opts: StoreOptions,
         mut ctx: Option<branching::OpenCtx>,
         mode: OpenMode,
         index_settings_source: Option<IndexSettingsSource>,
-        progress: Option<&ReplayProgress>,
         collect_on_open: bool,
     ) -> Result<Store> {
+        // Do not retain startup hooks in the store or propagate them to branch opens.
+        let progress = opts.replay_progress.take();
+        let progress = progress.as_deref();
         // A database whose migration stopped part way is refused, before this open
         // creates the directory a missing root would get, and again under the lock
         // in case a migration started in between. Branch stores live inside the root.
@@ -5397,7 +5374,7 @@ impl Store {
             tracing::warn!(target: "sparkles::store", error = %e, "could not recover the change log");
         }
         if let Err(error) = store.open_text(&wal_text) {
-            store.index_open_failed("text", error);
+            store.index_open_failed(AuxiliaryIndex::Text, error);
         }
         // Open vector settings before geo can start publishing snapshots.
         store.open_vectors();
@@ -7789,7 +7766,7 @@ impl Store {
         self.text.store(None);
         let mut s = (*self.snapshot()).clone();
         s.text = None;
-        s.clear_index_failure("text");
+        s.clear_index_failure(AuxiliaryIndex::Text);
         self.current.store(Arc::new(s));
         if let Some(root) = &self.root {
             let _ = std::fs::remove_dir_all(root.join("text"));
@@ -7813,7 +7790,7 @@ impl Store {
     /// automatic job, joining any admitted directory publication fence.
     #[cfg(feature = "text")]
     pub fn rebuild_text(&self) -> Result<crate::text::TextStatus> {
-        self.snapshot().check_index_config("text")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Text)?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let lifecycle = self.text_lifecycle.lock();
         if let Some(job) = self.retry_text_recovery() {
@@ -12392,11 +12369,11 @@ impl WriteTxn<'_> {
         let txn = bound_read_source::PreparedTxn::new(snap, self.store, held);
         let all = crate::access::GraphAccess::all();
         let access = self.opts.graphs.as_deref().unwrap_or(&all);
-        let view = crate::access::triples::controlled::prepare_txn(
+        let view = crate::access::triples::controlled::Input::Transaction {
             txn,
-            access,
-            &preparation.without_selection_scope(),
-        )?;
+            original: access,
+        }
+        .prepare(&preparation.without_selection_scope())?;
         Ok(PreparedTxnView::new(self.store, view))
     }
 
@@ -15214,6 +15191,14 @@ pub struct ReplayProgress {
     scanned: AtomicU64,
     #[cfg(feature = "failpoints")]
     hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ReplayProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayProgress")
+            .field("bytes", &self.bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReplayProgress {

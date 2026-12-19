@@ -1,6 +1,8 @@
 //! Full-text index administration and search HTTP handlers.
 
 use super::*;
+#[cfg(feature = "text")]
+use sparkles::store::AuxiliaryIndex;
 
 #[cfg(feature = "text")]
 pub(super) async fn text_status(
@@ -13,7 +15,7 @@ pub(super) async fn text_status(
         Some(s) => serde_json::to_value(s).unwrap(),
         None => {
             let mut doc = json!({ "enabled": false });
-            sparkles_runtime::obs::index_health(&mut doc, &ds, &p, Some("text"));
+            sparkles_runtime::obs::index_health(&mut doc, &ds, &p, Some(AuxiliaryIndex::Text));
             doc
         }
     }))
@@ -69,7 +71,9 @@ pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> Api
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
-    ds.store.snapshot().check_index_config("text")?;
+    ds.store
+        .snapshot()
+        .check_index_config(AuxiliaryIndex::Text)?;
     if !ds.dataset.indexes().text().enabled() {
         return Err(err(
             StatusCode::BAD_REQUEST,

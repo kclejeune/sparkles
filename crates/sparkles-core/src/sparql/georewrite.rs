@@ -120,7 +120,9 @@ pub fn computed_predicate(iri: &str, rewrite: bool) -> bool {
 /// unreadable. Treating that case as disabled would silently read asserted
 /// triples only, including in shortcuts for EXISTS and lateral joins.
 pub fn rewrite_enabled(ctx: &Ctx) -> bool {
-    ctx.snap.index_failure("geo").is_some()
+    ctx.snap
+        .index_failure(crate::store::AuxiliaryIndex::Geo)
+        .is_some()
         || (cfg!(feature = "geo")
             && ctx
                 .snap

@@ -18,6 +18,7 @@ use crate::access::{
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{G, O, P, Perm, S};
+use crate::store::AuxiliaryIndex;
 use oxrdf::vocab::xsd;
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -3188,7 +3189,7 @@ impl<'a> Planner<'a> {
                     )?))?;
                 }
                 if !scalls.is_empty() || !rcalls.is_empty() {
-                    self.ctx.snap.check_index_config("geo")?;
+                    self.ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
                 }
                 for c in scalls {
                     items.push(Item::Node(super::geopf::spatial_leaf(self, c, g)?))?;
@@ -3610,7 +3611,7 @@ impl<'a> Planner<'a> {
         // Without a predicate id, execution would return no rows before
         // resolving a configured embedding provider.
         if metric.is_none() || pred.is_none() {
-            self.ctx.snap.check_index_config("vector")?;
+            self.ctx.snap.check_index_config(AuxiliaryIndex::Vector)?;
         }
         // the metric of the predicate's configured index, else cosine
         let metric = metric.unwrap_or_else(|| {
@@ -3674,7 +3675,7 @@ impl<'a> Planner<'a> {
     /// A text query needs an index on `pred` with an embedding provider that embeds
     /// query text.
     fn check_text_query(&self, pred: &str) -> Result<()> {
-        self.ctx.snap.check_index_config("vector")?;
+        self.ctx.snap.check_index_config(AuxiliaryIndex::Vector)?;
         let configured = self.ctx.snap.generation.vectors.configured();
         let emb = configured
             .values()
@@ -3774,7 +3775,7 @@ impl<'a> Planner<'a> {
 
     /// A `text:query` call as a search leaf.
     pub(super) fn text_leaf(&self, c: super::textpf::TextCall, g: &ActiveGraph) -> Result<Node> {
-        self.ctx.snap.check_index_config("text")?;
+        self.ctx.snap.check_index_config(AuxiliaryIndex::Text)?;
         let slot = |t: &Option<TermPattern>| -> Option<VarId> {
             match t.as_ref().map(|t| self.term_pattern(t)) {
                 Some(PT::V(v)) => Some(v),

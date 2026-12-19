@@ -268,8 +268,11 @@ impl SessionRequest {
         let mut req = SessionRead::from(self);
         if let Some(policy) = &self.readable {
             let prep = crate::access::Preparation::for_session(self)?;
-            let view =
-                crate::access::triples::controlled::prepare_session(policy, &self.snap, &prep)?;
+            let view = crate::access::triples::controlled::Input::Session {
+                original: policy,
+                snap: &self.snap,
+            }
+            .prepare(&prep)?;
             req.snap = view.snapshot_arc();
             req.readable =
                 (!view.reads_everything()).then(|| SessionPolicy(Policy::Prepared(view.clone())));

@@ -107,7 +107,7 @@ fn prepared_group_labels_are_admitted_before_model_copy() {
         "the ordinary model did not exercise the label copy"
     );
     drop(ordinary.unwrap());
-    built.limits.preparation = Some(nested::Preparation::of(&QueryOptions {
+    built.limits.controls.preparation = Some(nested::Preparation::of(&QueryOptions {
         max_memory_bytes: Some(128_000),
         ..Default::default()
     }));
@@ -190,7 +190,7 @@ fn c29_flat_retention_accepts_deep_triple_terms() {
             term,
         )));
     }
-    limits.retained_term(&term, 0).unwrap();
+    limits.retained_term(&term).unwrap();
 }
 
 #[test]
@@ -217,5 +217,31 @@ fn c29_flat_sort_refuses_before_rendering_a_large_key() {
     let (result, largest, _) = measured(|| read.sort_values(&mut values));
     assert!(largest < 8192, "unadmitted sort key of {largest} bytes");
     assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+    assert_eq!(limits.read.used(), before);
+}
+
+#[test]
+fn c29_render_formats_once_and_transfers_live_capacity() {
+    struct Key(Cell<usize>);
+    impl std::fmt::Display for Key {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.set(self.0.get() + 1);
+            for _ in 0..25 {
+                f.write_str("é☃")?;
+            }
+            Ok(())
+        }
+    }
+    let limits = Limits::of(&QueryOptions::default()).unwrap();
+    let before = limits.read.used();
+    let mut held = limits.read.reserve(7).unwrap();
+    let key = Key(Cell::new(0));
+    let text = render(&key, &limits.read, &mut held).unwrap();
+    assert_eq!(key.0.get(), 1);
+    assert_eq!(text, "é☃".repeat(25));
+    assert_eq!(held.bytes(), 7 + text.capacity() as u64);
+    assert_eq!(limits.read.used(), before + held.bytes());
+    drop(text);
+    drop(held);
     assert_eq!(limits.read.used(), before);
 }

@@ -2,6 +2,7 @@
 
 use super::{FormSettings, ShapesSource};
 use crate::Dataset;
+use crate::access::preparation::{Buffer, Text, term_heap_bytes};
 use crate::access::{GraphAccess, Preparation, PreparedView, Reservation};
 use crate::commit::{CommitKind, Receipt};
 use crate::error::{Error, Result};
@@ -19,9 +20,14 @@ use serde_json::{Value as J, json};
 use sparkles_core::sparql::results::term_json;
 use sparkles_shacl::form::{FieldGroup, FieldPath, FormField, FormLayout, form_layout, pick_lang};
 use sparkles_shacl::{Shapes, ValidateOptions, ValidationReport};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+// Conservative charge for one B-tree node, including split space.
+const BTREE_NODE_BYTES: u64 = 768;
 
 /// The version of the form model's JSON.
 pub const FORM_FORMAT: u32 = 1;
@@ -397,7 +403,7 @@ impl Forms {
     ) -> Result<Built> {
         let store = self.ds.store();
         let mut limits = Limits::of(opts)?;
-        limits.preparation = preparation;
+        limits.controls.preparation = preparation;
         let snap = match &req.at {
             Some(at) if limits.controlled() => {
                 // Keep the unmasked selection through permission binding. Edits
@@ -405,7 +411,7 @@ impl Forms {
                 let policy = Arc::new(GraphAccess::all());
                 let selected = store.prepare_read_at(at, policy, &limits.read)?;
                 let snap = selected.snapshot_arc();
-                limits.history = Some(selected);
+                limits.controls.history = Some(selected);
                 snap
             }
             None => store.snapshot(),
@@ -483,7 +489,9 @@ impl Forms {
         let mut conflicts = guard
             .differ(txn.base(), opts.graphs.as_ref(), &built.limits)?
             .0;
-        conflicts.append(&mut plan.lost, &limits.read)?;
+        for lost in plan.lost.drain(..) {
+            conflicts.push(lost)?;
+        }
         let fresh = edit::apply(&mut txn, &plan, &built.limits)?;
         let (mut results, mut conforms, mut timed_out) = (None, None, false);
         if !withheld && !built.shapes.is_empty() {
@@ -534,7 +542,7 @@ impl Forms {
         let preview = txn.preview(dry)?;
         Ok(FormCheck {
             preview,
-            conflicts: conflicts.values,
+            conflicts: conflicts.into_parts().0,
             update: plan.update(),
             results,
             conforms,
@@ -566,13 +574,13 @@ impl Forms {
             }
             let guard = Arc::new(Guard::of(&built, &mut plan, change)?);
             let access = opts.graphs.clone();
-            let lim = built.limits.clone();
+            let lim = built.limits.controls.clone();
             let differ =
                 Arc::new(move |snap: &Arc<Snapshot>| guard.differ(snap, access.as_ref(), &lim));
             // a conflict already at the head: no need to wait for the writer
             let (early, _) = differ(&head)?;
             if !early.is_empty() {
-                return Ok(FormSaved::Conflict(early.values));
+                return Ok(FormSaved::Conflict(early.into_parts().0));
             }
             let found = Arc::new(Mutex::new(None));
             let moved: Arc<Mutex<bool>> = Default::default();
@@ -602,7 +610,7 @@ impl Forms {
                 Ok(t) => t,
                 Err(Error::PreconditionFailed(m)) => {
                     if let Some(c) = found.lock().take() {
-                        return Ok(FormSaved::Conflict(c.values));
+                        return Ok(FormSaved::Conflict(c.into_parts().0));
                     }
                     if *moved.lock() {
                         head = store.snapshot();
@@ -631,7 +639,8 @@ impl Forms {
         // the nested nodes a change edits come from the same bounded pool discovery as
         // the nested read model
         let mut limits = request.for_state()?;
-        limits.preparation = (!change.nested.is_empty()).then(|| nested::Preparation::of(opts));
+        limits.controls.preparation =
+            (!change.nested.is_empty()).then(|| nested::Preparation::of(opts));
         self.build_prepared(
             snap,
             &change.focus,
@@ -748,7 +757,7 @@ impl Forms {
                     if let Some(iri) = iri
                         && !limits.read.allows_named_graph_iri(&a.read, iri)?
                     {
-                        let mut held = limits.held.lock();
+                        let mut held = limits.held.borrow_mut();
                         held.grow_by(128)?;
                         vopts
                             .exclude_graphs
@@ -1195,14 +1204,14 @@ impl Built {
         for value in &self.types {
             self.limits.lexical(value)?;
         }
-        self.limits.retained_term(&self.focus, 0)?;
+        self.limits.retained_term(&self.focus)?;
         self.limits.lexical(branch)?;
         if let Some(value) = &self.target {
             self.limits.lexical(value)?;
         }
         for shape in &self.node_shapes {
             self.limits
-                .retained_term(&self.shapes.shapes()[*shape].node, 0)?;
+                .retained_term(&self.shapes.shapes()[*shape].node)?;
         }
         Ok(FormModel {
             form_format: FORM_FORMAT,
@@ -1372,7 +1381,7 @@ fn writable_in(access: Option<&GraphAccess>, g: Option<&str>) -> bool {
 fn describes(read: &Reader<'_>, focus: &Term) -> Result<bool> {
     Ok(match read.lookup_term(focus)? {
         None => false,
-        Some(id) => !read.scan(Perm::Spo, &[id.0], 1)?.values.is_empty(),
+        Some(id) => !read.scan(Perm::Spo, &[id.0], 1)?.is_empty(),
     })
 }
 
@@ -1382,46 +1391,53 @@ fn used_iri(focus: &Term) -> Error {
     ))
 }
 
-/// All readers of one operation share controls, retained storage and the
-/// backing pool grant. A reader pinned to a new state replaces its own mask.
+/// Only these request controls cross into the writer precondition. Each
+/// invocation owns its copies locally, including any retry on a new snapshot.
 #[derive(Clone)]
-struct Limits {
+struct Controls {
     read: Preparation,
-    view: Option<PreparedView>,
     history: Option<PreparedView>,
-    held: Arc<Mutex<Reservation>>,
     bounded: bool,
     deadline: Option<Instant>,
     preparation: Option<nested::Preparation>,
 }
 
+impl Controls {
+    fn for_state(&self) -> Result<Limits> {
+        Ok(Limits {
+            controls: self.clone(),
+            view: None,
+            held: Rc::new(RefCell::new(self.read.reserve(512)?)),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Limits {
+    controls: Controls,
+    view: Option<PreparedView>,
+    held: Rc<RefCell<Reservation>>,
+}
+
+impl std::ops::Deref for Limits {
+    type Target = Controls;
+
+    fn deref(&self) -> &Controls {
+        &self.controls
+    }
+}
+
 impl Limits {
     fn of(opts: &QueryOptions) -> Result<Self> {
         let read = Preparation::for_request(opts)?;
-        let held = Self::copy_storage(&read)?;
-        Ok(Self {
+        Controls {
             deadline: read.control().deadline,
             read,
-            view: None,
             history: None,
-            held,
             bounded: opts.has_preparation_controls(),
             preparation: None,
-        })
-    }
-
-    fn copy_storage(read: &Preparation) -> Result<Arc<Mutex<Reservation>>> {
-        Ok(Arc::new(Mutex::new(read.reserve(512)?)))
-    }
-
-    // A retry or conflict check owns its own copies while sharing the same
-    // root. Releasing a prior model frees its copies before the next retry.
-    fn for_state(&self) -> Result<Self> {
-        Ok(Self {
-            held: Self::copy_storage(&self.read)?,
-            view: None,
-            ..self.clone()
-        })
+        }
+        .for_state()
     }
 
     fn controlled(&self) -> bool {
@@ -1430,7 +1446,7 @@ impl Limits {
 
     fn bind(&self, policy: &Arc<GraphAccess>, snap: &Arc<Snapshot>) -> Result<Arc<GraphAccess>> {
         if self.controlled() {
-            self.held.lock().bind_policy(policy, snap)
+            self.held.borrow_mut().bind_policy(policy, snap)
         } else {
             Ok(policy.bound(snap))
         }
@@ -1440,7 +1456,7 @@ impl Limits {
         self.check()?;
         if let Some(preparation) = &self.preparation {
             preparation.unit()?;
-            self.held.lock().grow_by(128)?;
+            self.held.borrow_mut().grow_by(128)?;
         }
         Ok(())
     }
@@ -1451,30 +1467,30 @@ impl Limits {
                 self.unit()?;
             }
         } else if self.bounded {
-            self.held.lock().grow_by(value.len() as u64)?;
+            self.held.borrow_mut().grow_by(value.len() as u64)?;
         }
         Ok(())
     }
 
-    fn retained_term(&self, value: &Term, depth: usize) -> Result<()> {
-        if !self.controlled() {
-            return Ok(());
+    fn retained_term(&self, value: &Term) -> Result<()> {
+        if self.preparation.is_some() {
+            return self.nested_term(value, 0);
         }
-        if self.preparation.is_none() {
-            let bytes = if depth == 0 {
-                size_of::<Term>()
-            } else {
-                size_of::<oxrdf::Triple>()
-            };
-            self.held.lock().grow_by(bytes as u64)?;
+        if self.bounded {
+            crate::nesting::check_triple_term(value)
+                .map_err(|_| Error::invalid("form term preparation nesting exceeded"))?;
+            self.held
+                .borrow_mut()
+                .grow_by(size_of::<Term>().saturating_add(term_heap_bytes(value)) as u64)?;
         }
+        Ok(())
+    }
+
+    // Nested forms meter each lexical component in 128-byte work units,
+    // independently of the byte charge used by flat reads.
+    fn nested_term(&self, value: &Term, depth: usize) -> Result<()> {
         self.unit()?;
-        let max_depth = if self.preparation.is_some() {
-            64
-        } else {
-            crate::nesting::MAX_TRIPLE_TERMS
-        };
-        if depth > max_depth {
+        if depth > 64 {
             return Err(Error::invalid("form term preparation nesting exceeded"));
         }
         match value {
@@ -1494,7 +1510,7 @@ impl Limits {
                     oxrdf::NamedOrBlankNode::BlankNode(n) => self.lexical(n.as_str())?,
                 }
                 self.lexical(triple.predicate.as_str())?;
-                self.retained_term(&triple.object, depth + 1)
+                self.nested_term(&triple.object, depth + 1)
             }
         }
     }
@@ -1685,68 +1701,32 @@ struct Reader<'a> {
     limits: Limits,
 }
 
-/// Admit both allocations while the vector may relocate. Its existing
-/// capacity is already in this owner's reservation.
-fn room_for<T>(
-    values: &mut Vec<T>,
-    additional: usize,
-    read: &Preparation,
-    held: &mut Reservation,
-) -> Result<()> {
-    let need = values
-        .len()
-        .checked_add(additional)
-        .ok_or_else(|| read.exhausted())?;
-    if need <= values.capacity() {
-        return read.check();
-    }
-    let target = need.max(values.capacity().saturating_mul(2)).max(4);
-    let bytes = target
-        .checked_mul(size_of::<T>())
-        .ok_or_else(|| read.exhausted())?;
-    let old = values.capacity() * size_of::<T>();
-    held.grow_by(bytes as u64)?;
-    values
-        .try_reserve_exact(target - values.len())
-        .map_err(|_| read.exhausted())?;
-    held.release_to(held.bytes() - old as u64);
-    Ok(())
-}
-
-/// Count escaped RDF syntax without first allocating a rendered key.
-fn rendered_len(value: &impl std::fmt::Display, read: &Preparation) -> Result<usize> {
-    use std::fmt::Write;
-    struct Count(usize);
-    impl Write for Count {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-            Ok(())
-        }
-    }
-    read.check()?;
-    let mut count = Count(0);
-    write!(&mut count, "{value}").map_err(|_| read.exhausted())?;
-    Ok(count.0)
-}
-
 fn render(
     value: &impl std::fmt::Display,
     read: &Preparation,
     held: &mut Reservation,
 ) -> Result<String> {
     use std::fmt::Write;
-    let bytes = rendered_len(value, read)?;
-    held.grow_by(bytes as u64)?;
-    let mut key = String::new();
-    key.try_reserve_exact(bytes).map_err(|_| read.exhausted())?;
-    write!(&mut key, "{value}").map_err(|_| read.exhausted())?;
-    read.check()?;
+    let mut text = Text::new(read)?;
+    let result = write!(&mut text, "{value}");
+    // Recover the original refusal before handling a formatter's own error.
+    let (key, charge) = text.finish()?;
+    result.map_err(|_| read.exhausted())?;
+    held.merge(charge);
     Ok(key)
 }
 
-struct Rows {
-    values: Vec<[Id; 4]>,
-    held: Reservation,
+/// Comparison values are local to one field. The guard and conflicts own
+/// their copies separately. Drop the inputs before returning their credit.
+struct Comparison<'a> {
+    held: &'a RefCell<Reservation>,
+    before: u64,
+}
+
+impl Drop for Comparison<'_> {
+    fn drop(&mut self) {
+        self.held.borrow_mut().release_to(self.before);
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -1777,19 +1757,11 @@ impl<'a> Reader<'a> {
         })
     }
 
-    // A comparison borrows the same selected view. Only its input values
-    // are temporary. Placement keys and conflict copies have their own owners.
-    fn for_comparison(&self) -> Result<Self> {
-        Ok(Self {
-            scope: self.scope,
-            snap: self.snap.clone(),
-            access: self.access,
-            masked: self.masked,
-            limits: Limits {
-                held: Limits::copy_storage(&self.limits.read)?,
-                ..self.limits.clone()
-            },
-        })
+    fn comparison(&self) -> Comparison<'_> {
+        Comparison {
+            held: &self.limits.held,
+            before: self.limits.held.borrow().bytes(),
+        }
     }
 
     fn select(&mut self, graph: Option<&str>) -> Result<()> {
@@ -1821,7 +1793,7 @@ impl<'a> Reader<'a> {
     fn term(&self, id: Id) -> Result<Option<Term>> {
         self.limits.read.with_term(&self.snap, id, |term| {
             if let Some(value) = term {
-                self.limits.retained_term(value, 0)?;
+                self.limits.retained_term(value)?;
             }
             Ok(term.cloned())
         })
@@ -1832,7 +1804,7 @@ impl<'a> Reader<'a> {
             iri.map(|name| {
                 self.limits
                     .read
-                    .copy_string(name, &mut self.limits.held.lock())
+                    .copy_string(name, &mut self.limits.held.borrow_mut())
             })
             .transpose()
         })
@@ -1873,27 +1845,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The scan owns its backing until the caller finishes consuming it.
-    fn scan(&self, perm: Perm, prefix: &[u64], limit: usize) -> Result<Rows> {
+    fn scan(&self, perm: Perm, prefix: &[u64], limit: usize) -> Result<Buffer<[Id; 4]>> {
         let read = &self.limits.read;
-        let mut out = Rows {
-            values: Vec::new(),
-            held: read.reserve(0)?,
-        };
+        let mut out = Buffer::new(read)?;
         read.scan(&self.snap, perm, prefix, |q| {
             self.limits.unit()?;
             if self.scope.is_none_or(|g| g == q[3]) {
-                if out.values.len() == out.values.capacity() {
-                    let n = (out.values.len() * 2).max(4).min(limit);
-                    let bytes = (n * size_of::<[Id; 4]>()) as u64;
-                    out.held.grow_by(bytes)?;
-                    out.values
-                        .try_reserve_exact(n - out.values.len())
-                        .map_err(|_| read.exhausted())?;
-                    out.held.release_to(bytes);
-                }
-                out.values.push(q);
+                out.push_capped(q, limit)?;
             }
-            Ok(out.values.len() < limit)
+            Ok(out.len() < limit)
         })?;
         Ok(out)
     }
@@ -1915,9 +1875,9 @@ impl<'a> Reader<'a> {
             FieldPath::Inverse(_) => self.scan(Perm::Pos, &[p.0, f.0], 100_000)?,
             FieldPath::Complex(_) => return Ok(Vec::new()),
         };
-        let mut out = Vec::new();
-        for q in &quads.values {
-            let Some(graph) = self.graph(q[3], &mut self.limits.held.lock())? else {
+        let mut out = Buffer::new(&self.limits.read)?;
+        for q in quads.iter() {
+            let Some(graph) = self.graph(q[3], &mut self.limits.held.borrow_mut())? else {
                 continue;
             };
             let id = if matches!(path, FieldPath::Inverse(_)) {
@@ -1928,17 +1888,17 @@ impl<'a> Reader<'a> {
             let Some(term) = self.term(id)? else {
                 continue;
             };
-            let mut held = self.limits.held.lock();
-            room_for(&mut out, 1, &self.limits.read, &mut held)?;
             out.push(FormValue {
                 term,
                 graph,
                 label: None,
                 read_only: false,
                 items: None,
-            });
+            })?;
         }
         drop(quads);
+        let (mut out, charge) = out.into_parts();
+        self.limits.held.borrow_mut().merge(charge);
         self.sort_values(&mut out)?;
         Ok(out)
     }
@@ -1958,7 +1918,7 @@ impl<'a> Reader<'a> {
         let read = &self.limits.read;
         let mut scratch = read.reserve(0)?;
         let mut keyed = Vec::new();
-        room_for(&mut keyed, values.len(), read, &mut scratch)?;
+        Buffer::reserve_in(&mut keyed, values.len(), &mut scratch)?;
         for value in values.drain(..) {
             self.limits.unit()?;
             keyed.push((render(&value.term, read, &mut scratch)?, value));
@@ -1983,15 +1943,19 @@ impl<'a> Reader<'a> {
         };
         let prep = &self.limits.read;
         let mut scratch = prep.reserve(0)?;
-        let mut items = Vec::new();
+        let mut items = Buffer::new(prep)?;
         let mut seen = BTreeSet::new();
         let mut cell = std::borrow::Cow::Borrowed(head);
         loop {
             self.limits.unit()?;
             match cell.as_ref() {
-                Term::NamedNode(n) if n.as_str() == edit::RDF_NIL => return Ok(Some(items)),
+                Term::NamedNode(n) if n.as_str() == edit::RDF_NIL => {
+                    let (items, charge) = items.into_parts();
+                    self.limits.held.borrow_mut().merge(charge);
+                    return Ok(Some(items));
+                }
                 Term::BlankNode(b) => {
-                    scratch.grow_by(768)?;
+                    scratch.grow_by(BTREE_NODE_BYTES)?;
                     if !seen.insert(prep.copy_string(b.as_str(), &mut scratch)?)
                         || items.len() >= MAX_LIST_ITEMS
                     {
@@ -2006,8 +1970,7 @@ impl<'a> Reader<'a> {
             ) else {
                 return Ok(None);
             };
-            room_for(&mut items, 1, prep, &mut self.limits.held.lock())?;
-            items.push(item);
+            items.push(item)?;
             cell = std::borrow::Cow::Owned(next.term);
         }
     }
@@ -2024,7 +1987,7 @@ impl<'a> Reader<'a> {
             let prep = &self.limits.read;
             let mut scratch = prep.reserve(0)?;
             let mut lits = Vec::new();
-            for q in &self.scan(Perm::Spo, &[s.0, p.0], 50)?.values {
+            for q in self.scan(Perm::Spo, &[s.0, p.0], 50)?.iter() {
                 if self
                     .graph(q[3], &mut self.limits.read.reserve(0)?)?
                     .is_none()
@@ -2032,10 +1995,10 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 prep.with_term(&self.snap, q[2], |term| {
-                    if let Some(Term::Literal(literal)) = term {
+                    if let Some(value @ Term::Literal(literal)) = term {
                         self.limits.unit()?;
-                        room_for(&mut lits, 1, prep, &mut scratch)?;
-                        scratch.grow_by(rendered_len(literal, prep)? as u64)?;
+                        Buffer::reserve_in(&mut lits, 1, &mut scratch)?;
+                        scratch.grow_by(term_heap_bytes(value) as u64)?;
                         lits.push(literal.clone());
                     }
                     Ok(())
@@ -2061,8 +2024,8 @@ impl<'a> Reader<'a> {
         let read = &self.limits.read;
         let mut nodes = read.reserve(0)?;
         let mut by: BTreeMap<String, Vec<FormValue>> = BTreeMap::new();
-        for q in &self.scan(Perm::Spo, &[f.0], 100_000)?.values {
-            let mut held = self.limits.held.lock();
+        for q in self.scan(Perm::Spo, &[f.0], 100_000)?.iter() {
+            let mut held = self.limits.held.borrow_mut();
             let before = held.bytes();
             let Some(graph) = self.graph(q[3], &mut held)? else {
                 continue;
@@ -2081,7 +2044,7 @@ impl<'a> Reader<'a> {
                 }
                 // One leaf and one branch per distinct key cover BTreeMap
                 // splits, including a new root.
-                nodes.grow_by(1536)?;
+                nodes.grow_by(2 * BTREE_NODE_BYTES)?;
                 let name = read.copy_string(p, &mut held)?;
                 Ok(Some(by.entry(name).or_default()))
             })?;
@@ -2095,8 +2058,8 @@ impl<'a> Reader<'a> {
                 continue;
             };
             self.limits.unit()?;
-            let mut held = self.limits.held.lock();
-            room_for(list, 1, read, &mut held)?;
+            let mut held = self.limits.held.borrow_mut();
+            Buffer::reserve_in(list, 1, &mut held)?;
             list.push(FormValue {
                 term,
                 graph,
@@ -2106,7 +2069,7 @@ impl<'a> Reader<'a> {
             });
         }
         let mut out = Vec::new();
-        room_for(&mut out, by.len(), read, &mut self.limits.held.lock())?;
+        Buffer::reserve_in(&mut out, by.len(), &mut self.limits.held.borrow_mut())?;
         out.extend(by);
         Ok(out)
     }

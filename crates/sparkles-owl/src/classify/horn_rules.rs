@@ -31,7 +31,7 @@
 
 use super::horn::{DOWN_BIT, Defer, HornIx, is_down, is_zig, token, token_key, zig_token};
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
-use super::saturate::{Concl, Out, Sink, Small, State, role_sub_sup, sort_expression_ids};
+use super::saturate::{Concl, Out, Sink, Small, State, role_sub_sup};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-context dominance tracking for runs without individuals (`HornIx::dominate`).
@@ -2195,59 +2195,6 @@ fn compact_fillers<const WORDS: usize, const N: usize>(
     Ok(end)
 }
 
-// For one worker and one frozen proof table the same raw fillers give
-// the same sorted, pruned result, regardless of the successor role.
-// A slot collision costs a miss. Always compare the entire input before
-// using a hit, and invalidate the old result before sorting on a miss.
-pub(super) const FILLER_SLOTS: usize = 256;
-pub(super) const FILLER_BYTES: usize = FILLER_SLOTS * size_of::<FillerEntry>();
-
-#[derive(Clone)]
-pub(super) struct FillerEntry {
-    input: [Ex; 256],
-    result: [Ex; 256],
-    len: usize,
-    end: usize,
-}
-
-impl Default for FillerEntry {
-    fn default() -> Self {
-        Self {
-            input: [0; 256],
-            result: [0; 256],
-            len: 0,
-            end: 0,
-        }
-    }
-}
-
-impl FillerEntry {
-    fn slot(fs: &[Ex]) -> usize {
-        let n = fs.len();
-        let sample = fs[0].wrapping_mul(7)
-            ^ fs[n / 2].wrapping_mul(37)
-            ^ fs[n - 1].wrapping_mul(59)
-            ^ n as u32;
-        (sample.wrapping_mul(0x9E37_79B9) >> (32 - FILLER_SLOTS.ilog2())) as usize
-    }
-
-    fn lookup(&mut self, fs: &mut [Ex]) -> Option<usize> {
-        if self.len == fs.len() && self.input[..self.len] == *fs {
-            fs[..self.end].copy_from_slice(&self.result[..self.end]);
-            return Some(self.end);
-        }
-        self.len = 0;
-        self.input[..fs.len()].copy_from_slice(fs);
-        None
-    }
-
-    fn finish(&mut self, len: usize, result: &[Ex]) {
-        self.result[..result.len()].copy_from_slice(result);
-        self.len = len;
-        self.end = result.len();
-    }
-}
-
 fn flush_r3<S: Sink, const DEFER: bool>(
     ix: &Index,
     st: &mut State,
@@ -2411,22 +2358,6 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         } else {
             spill.as_mut_slice()
         };
-        // Only the bounded stack path uses the worker cache. Until
-        // proofs are frozen a subsequent flush can prune differently.
-        let mut memo = None;
-        if (8..=256).contains(&fs.len()) && defer(ix).is_none() && scratch.out.proven(TOP).is_some()
-        {
-            let slot = FillerEntry::slot(fs);
-            if let Some(entry) = scratch.out.filler_entry(slot) {
-                if let Some(end) = entry.lookup(fs) {
-                    if !scratch.out.proof_poll() || !scratch.admit(end * size_of::<Ex>()) {
-                        return None;
-                    }
-                    return Some(fs[..end].to_vec());
-                }
-                memo = Some((slot, fs.len()));
-            }
-        }
         let mut end = fs.len();
         if fs.len() > 1 {
             // The stack buffer bounds one in-place sort. A spill can be
@@ -2437,7 +2368,8 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 }
                 fs.sort_unstable();
             } else {
-                sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
+                super::dl_rules::sort_polled_keys(fs, &mut |_| proof_step(scan_work, scratch.out))
+                    .ok()?;
             }
             end = 1;
             for i in 1..fs.len() {
@@ -2489,11 +2421,6 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 out_len += 1;
             }
             end = out_len;
-        }
-        if let Some((slot, len)) = memo
-            && let Some(entry) = scratch.out.filler_entry(slot)
-        {
-            entry.finish(len, &fs[..end]);
         }
         if !spill.is_empty() {
             spill.truncate(end);
@@ -5466,24 +5393,6 @@ mod tests {
         sink.0.clear();
         flush(&ix, cs[4], &mut st, &mut sink);
         assert_eq!(sink.0, [0, 1, 0]);
-    }
-
-    #[test]
-    fn filler_cache_resolves_collisions_and_never_reuses_unfinished_results() {
-        let mut entry = FillerEntry::default();
-        let mut first = [3, 9, 4, 3, 5, 4, 6, 8];
-        let mut second = [3, 2, 4, 3, 5, 4, 6, 8];
-        assert_eq!(FillerEntry::slot(&first), FillerEntry::slot(&second));
-        assert_eq!(entry.lookup(&mut first), None);
-        entry.finish(first.len(), &[3, 6]);
-        let mut hit = first;
-        assert_eq!(entry.lookup(&mut hit), Some(2));
-        assert_eq!(&hit[..2], &[3, 6]);
-        assert_eq!(entry.lookup(&mut second), None);
-        assert_eq!(entry.lookup(&mut second), None);
-        entry.finish(second.len(), &[]);
-        assert_eq!(entry.lookup(&mut second), Some(0));
-        assert_eq!(entry.lookup(&mut first), None);
     }
 
     #[test]

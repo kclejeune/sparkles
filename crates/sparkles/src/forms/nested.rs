@@ -239,7 +239,7 @@ impl Pool {
                                 "nested form identity or depth allowance exceeded",
                             ));
                         }
-                        built.limits.retained_term(&value.term, 0)?;
+                        built.limits.retained_term(&value.term)?;
                         built.limits.lexical(blank.as_str())?;
                         let index = self.entries.len();
                         self.indices.insert(blank.as_str().to_string(), index);
@@ -461,7 +461,7 @@ impl Built {
         shapes: &[usize],
         target: Option<String>,
     ) -> Result<Built> {
-        self.limits.retained_term(focus, 0)?;
+        self.limits.retained_term(focus)?;
         let layout = sparkles_shacl::form::form_layout_with(&self.shapes, shapes, &mut || {
             self.limits.unit().map_err(anyhow::Error::new)
         })
@@ -504,7 +504,7 @@ impl Built {
             self.limits.lexical(literal.value())?;
         }
         if let Some(group) = &field.group {
-            self.limits.retained_term(group.node(), 0)?;
+            self.limits.retained_term(group.node())?;
             match group {
                 FieldGroup::Group(term) => {
                     if let Some(info) = self.shapes.group(term) {
@@ -537,7 +537,7 @@ impl Built {
         for shape in &field.sources {
             for _ in 0..6 {
                 self.limits
-                    .retained_term(&self.shapes.shapes()[*shape].node, 0)?;
+                    .retained_term(&self.shapes.shapes()[*shape].node)?;
             }
         }
         let constraints = &field.constraints;
@@ -570,7 +570,7 @@ impl Built {
             .chain(field.default_value.iter())
         {
             for _ in 0..6 {
-                self.limits.retained_term(term, 0)?;
+                self.limits.retained_term(term)?;
             }
         }
         for bound in [
@@ -583,7 +583,7 @@ impl Built {
         .flatten()
         {
             for _ in 0..6 {
-                self.limits.retained_term(&bound.term, 0)?;
+                self.limits.retained_term(&bound.term)?;
             }
         }
         Ok(())
@@ -597,7 +597,7 @@ impl Built {
         shapes: &[usize],
         anchor: Option<Option<String>>,
     ) -> Result<Built> {
-        self.limits.retained_term(focus, 0)?;
+        self.limits.retained_term(focus)?;
         for _ in shapes {
             self.limits.unit()?;
         }
@@ -669,7 +669,7 @@ pub(super) fn child_target(
             // The reader already admitted the string which moves into this set.
             read.limits.unit()?;
             if !types.contains(iri.as_str()) {
-                read.limits.held.lock().grow_by(768)?;
+                read.limits.held.borrow_mut().grow_by(BTREE_NODE_BYTES)?;
                 types.insert(iri.into_string());
             }
         }

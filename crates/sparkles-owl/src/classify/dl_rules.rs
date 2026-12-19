@@ -534,8 +534,8 @@ pub(super) fn sort_polled_by<T, E>(
 /// every application. It polls `tick` on every element step, as [`sort_polled`] does on
 /// every sift step, so a long list still observes cancellation and deadlines, and a
 /// poll that stops it leaves the keys permuted and none lost. The sort
-/// partitions three ways around a median of three, which takes a run of equal keys out
-/// in one pass, and sorts short ranges by insertion. A range that keeps partitioning
+/// partitions around a median of three, using a three-way split for repeated samples
+/// to remove equal keys in one pass. Short ranges use insertion sort. A range that keeps partitioning
 /// unevenly goes to the heapsort, so the worst case stays `O(n log n)`.
 pub(super) fn sort_polled_keys<T: Ord + Copy, E>(
     slice: &mut [T],
@@ -564,25 +564,52 @@ pub(super) fn sort_polled_keys<T: Ord + Copy, E>(
                 }
             }
         } else {
-            let (a, b, c) = (slice[lo], slice[lo + (hi - lo) / 2], slice[hi - 1]);
+            let mid = lo + (hi - lo) / 2;
+            let last = hi - 1;
+            let (a, b, c) = (slice[lo], slice[mid], slice[last]);
             let pivot = a.max(b).min(a.min(b).max(c));
-            // `[lo, lt)` is below the pivot, `[lt, i)` equals it and `[gt, hi)` is above
-            let (mut lt, mut i, mut gt) = (lo, lo, hi);
-            while i < gt {
-                tick(1)?;
-                match slice[i].cmp(&pivot) {
-                    std::cmp::Ordering::Less => {
-                        slice.swap(lt, i);
-                        lt += 1;
-                        i += 1;
-                    }
-                    std::cmp::Ordering::Greater => {
-                        gt -= 1;
-                        slice.swap(i, gt);
-                    }
-                    std::cmp::Ordering::Equal => i += 1,
+            let (lt, gt) = if a != b && b != c && a != c {
+                // For mostly distinct keys, swap unconditionally. On a miss
+                // both keys are at least the pivot, so only hits advance lt.
+                slice.swap(
+                    if pivot == b {
+                        mid
+                    } else if pivot == a {
+                        lo
+                    } else {
+                        last
+                    },
+                    last,
+                );
+                let mut lt = lo;
+                for i in lo..last {
+                    tick(1)?;
+                    let small = slice[i] < pivot;
+                    slice.swap(lt, i);
+                    lt += usize::from(small);
                 }
-            }
+                slice.swap(lt, last);
+                (lt, lt + 1)
+            } else {
+                // `[lo, lt)` is below the pivot, `[lt, i)` equals it and `[gt, hi)` is above
+                let (mut lt, mut i, mut gt) = (lo, lo, hi);
+                while i < gt {
+                    tick(1)?;
+                    match slice[i].cmp(&pivot) {
+                        std::cmp::Ordering::Less => {
+                            slice.swap(lt, i);
+                            lt += 1;
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            gt -= 1;
+                            slice.swap(i, gt);
+                        }
+                        std::cmp::Ordering::Equal => i += 1,
+                    }
+                }
+                (lt, gt)
+            };
             let (small, mut large) = if lt - lo <= hi - gt {
                 ((lo, lt), (gt, hi))
             } else {

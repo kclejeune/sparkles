@@ -2045,6 +2045,36 @@ fn ground(term: &Term) -> bool {
     }
 }
 
+/// Owned string and boxed triple payloads of a cloned term. The enclosing
+/// term slot is accounted for separately. Walk the object spine without cloning.
+#[doc(hidden)]
+pub fn term_heap_bytes(mut t: &Term) -> usize {
+    let mut bytes = 0usize;
+    loop {
+        match t {
+            Term::NamedNode(n) => return bytes.saturating_add(n.as_str().len()),
+            Term::BlankNode(b) => return bytes.saturating_add(b.as_str().len()),
+            Term::Literal(l) => {
+                return bytes
+                    .saturating_add(l.value().len())
+                    .saturating_add(l.datatype().as_str().len())
+                    .saturating_add(l.language().map_or(0, str::len));
+            }
+            Term::Triple(triple) => {
+                let subj = match &triple.subject {
+                    oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                    oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+                };
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<oxrdf::Triple>())
+                    .saturating_add(subj)
+                    .saturating_add(triple.predicate.as_str().len());
+                t = &triple.object;
+            }
+        }
+    }
+}
+
 /// An upper bound of the vocabulary key bytes of `term`.
 fn term_bytes(term: &Term) -> u64 {
     match term {
@@ -2129,14 +2159,15 @@ fn memory(limit: u64) -> Error {
 }
 
 /// A formatter whose old and replacement string allocations share the cap.
-pub(crate) struct Text {
+#[doc(hidden)]
+pub struct Text {
     pub(crate) value: String,
     held: Reservation,
     failure: Option<Error>,
 }
 
 impl Text {
-    pub(crate) fn new(preparation: &Preparation) -> Result<Self> {
+    pub fn new(preparation: &Preparation) -> Result<Self> {
         Ok(Self {
             value: String::new(),
             held: preparation.reserve(0)?,
@@ -2175,7 +2206,7 @@ impl Text {
         copy_str(&mut self.value, text, &self.held.preparation)
     }
 
-    pub(crate) fn finish(self) -> Result<(String, Reservation)> {
+    pub fn finish(self) -> Result<(String, Reservation)> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -2277,48 +2308,12 @@ pub(crate) fn sort_keys(values: &mut [crate::index::Key], preparation: &Preparat
     preparation.check()
 }
 
-/// In-place heapsort can propagate a refusal during ordering, without unwinding or
-/// leaving an uninterruptible library sort running after cancellation.
 pub(crate) fn sort_by<T>(
     values: &mut [T],
     preparation: &Preparation,
-    mut compare: impl FnMut(&T, &T) -> Result<std::cmp::Ordering>,
+    compare: impl FnMut(&T, &T) -> Result<std::cmp::Ordering>,
 ) -> Result<()> {
-    fn sift<T>(
-        a: &mut [T],
-        mut root: usize,
-        preparation: &Preparation,
-        compare: &mut impl FnMut(&T, &T) -> Result<std::cmp::Ordering>,
-    ) -> Result<()> {
-        loop {
-            preparation.check()?;
-            let Some(mut child) = root
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(1))
-                .filter(|&n| n < a.len())
-            else {
-                break;
-            };
-            if child + 1 < a.len() && compare(&a[child], &a[child + 1])?.is_lt() {
-                child += 1;
-            }
-            if !compare(&a[root], &a[child])?.is_lt() {
-                break;
-            }
-            a.swap(root, child);
-            root = child;
-        }
-        Ok(())
-    }
-    for root in (0..values.len() / 2).rev() {
-        sift(values, root, preparation, &mut compare)?;
-    }
-    for end in (1..values.len()).rev() {
-        preparation.check()?;
-        values.swap(0, end);
-        sift(&mut values[..end], 0, preparation, &mut compare)?;
-    }
-    preparation.check()
+    sparkles_budget::sort_checked_by(values, || preparation.check(), compare)
 }
 
 pub(crate) fn compare_text(
@@ -2388,7 +2383,8 @@ impl Reservation {
         }
     }
 
-    pub(crate) fn merge(&mut self, mut other: Self) {
+    #[doc(hidden)]
+    pub fn merge(&mut self, mut other: Self) {
         assert!(self.preparation.inner.same(&other.preparation.inner));
         assert_eq!(
             self.preparation.in_selection,
@@ -2456,62 +2452,100 @@ impl crate::history::ReadControl for PreparationReadControl<'_> {
     }
 }
 
-// Storage is declared first, so it drops before its reservation.
-pub(crate) struct Buffer<T> {
+/// A growing vector whose storage drops before its reservation.
+#[doc(hidden)]
+pub struct Buffer<T> {
     values: Vec<T>,
     held: Reservation,
 }
 
 impl<T> Buffer<T> {
-    pub(crate) fn new(preparation: &Preparation) -> Result<Self> {
+    pub fn new(preparation: &Preparation) -> Result<Self> {
         Ok(Self {
             values: Vec::new(),
             held: preparation.reserve(0)?,
         })
     }
 
-    pub(crate) fn push(&mut self, value: T) -> Result<()> {
+    pub fn push(&mut self, value: T) -> Result<()> {
         self.push_staged(value, None)
     }
 
     pub(crate) fn push_staged(&mut self, value: T, stage: Option<&str>) -> Result<()> {
-        let preparation = self.held.preparation.clone();
-        preparation.check()?;
-        if self.values.len() == self.values.capacity() {
-            if let Some(stage) = stage {
-                preparation.stage(stage)?;
-            }
-            let capacity = self
-                .values
-                .capacity()
-                .checked_mul(2)
-                .map(|n| n.max(4))
-                .ok_or_else(|| preparation.exhausted())?;
-            let bytes = capacity
-                .checked_mul(std::mem::size_of::<T>())
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| preparation.exhausted())?;
-            let held = preparation.reserve(bytes)?;
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(capacity)
-                .map_err(|_| preparation.exhausted())?;
-            if std::mem::size_of::<T>() != 0 && values.capacity() != capacity {
-                return Err(preparation.exhausted());
-            }
-            for value in self.values.drain(..) {
-                preparation.check()?;
-                values.push(value);
-            }
-            let old = std::mem::replace(&mut self.values, values);
-            drop(old);
-            self.held = held;
+        if let Some(stage) = stage
+            && self.values.len() == self.values.capacity()
+        {
+            self.held.preparation.stage(stage)?;
         }
+        self.push_capped(value, usize::MAX)
+    }
+
+    /// Limit the final growth of a bounded scan to its row limit.
+    pub fn push_capped(&mut self, value: T, limit: usize) -> Result<()> {
+        Self::grow(&mut self.values, 1, limit, &mut self.held)?;
         self.values.push(value);
         Ok(())
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<T>, Reservation) {
+    /// Grow a vector embedded in a larger result. Its current capacity must
+    /// already be charged to the same owner, which retains the replacement.
+    pub fn reserve_in(
+        values: &mut Vec<T>,
+        additional: usize,
+        held: &mut Reservation,
+    ) -> Result<()> {
+        Self::grow(values, additional, usize::MAX, held)
+    }
+
+    fn grow(
+        values: &mut Vec<T>,
+        additional: usize,
+        limit: usize,
+        held: &mut Reservation,
+    ) -> Result<()> {
+        let preparation = &held.preparation;
+        preparation.check()?;
+        let needed = values
+            .len()
+            .checked_add(additional)
+            .filter(|&n| n <= limit)
+            .ok_or_else(|| preparation.exhausted())?;
+        if needed <= values.capacity() {
+            return Ok(());
+        }
+        let capacity = values
+            .capacity()
+            .saturating_mul(2)
+            .max(4)
+            .max(needed)
+            .min(limit);
+        let bytes = capacity
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| preparation.exhausted())?;
+        let replacement = preparation.reserve(bytes as u64)?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(capacity)
+            .map_err(|_| preparation.exhausted())?;
+        if next.capacity() != capacity {
+            return Err(preparation.exhausted());
+        }
+        let old = values.capacity() * size_of::<T>();
+        for value in values.drain(..) {
+            preparation.check()?;
+            next.push(value);
+        }
+        *values = next;
+        held.release_to(held.bytes() - old as u64);
+        held.merge(replacement);
+        Ok(())
+    }
+
+    /// Retain payload allocations alongside the vector's slots.
+    pub fn reservation(&mut self) -> &mut Reservation {
+        &mut self.held
+    }
+
+    pub fn into_parts(self) -> (Vec<T>, Reservation) {
         (self.values, self.held)
     }
 

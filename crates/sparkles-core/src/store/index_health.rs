@@ -6,17 +6,48 @@ use super::{Snapshot, Store};
 use crate::error::{ComponentError, Error, Result};
 use std::sync::Arc;
 
+/// A derived index whose configuration or live build can fail independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuxiliaryIndex {
+    Text,
+    Geo,
+    Vector,
+}
+
+impl AuxiliaryIndex {
+    /// Stable name in component errors and dataset readiness responses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Geo => "geo",
+            Self::Vector => "vector",
+        }
+    }
+
+    pub(crate) fn from_component(name: &str) -> Option<Self> {
+        [Self::Text, Self::Geo, Self::Vector]
+            .into_iter()
+            .find(|index| index.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for AuxiliaryIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The reason a configured auxiliary index is unavailable. Reasons can name paths.
 #[derive(Clone, Debug)]
 pub struct DegradedIndex {
-    pub index: &'static str,
+    pub index: AuxiliaryIndex,
     /// The individual vector index, when its configuration could be read.
     pub name: Option<String>,
     pub reason: String,
 }
 
 impl DegradedIndex {
-    pub(super) fn new(index: &'static str, reason: String) -> Self {
+    pub(super) fn new(index: AuxiliaryIndex, reason: String) -> Self {
         Self {
             index,
             name: None,
@@ -24,9 +55,9 @@ impl DegradedIndex {
         }
     }
 
-    pub(crate) fn error(index: &'static str) -> Error {
+    pub(crate) fn error(index: AuxiliaryIndex) -> Error {
         Error::Component(Box::new(ComponentError::new(
-            index,
+            index.as_str(),
             "index-degraded",
             format!(
                 "the {index} index is degraded and unavailable. Check dataset readiness or repair the index"
@@ -59,7 +90,7 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn index_failure(&self, index: &str) -> Option<&DegradedIndex> {
+    pub(crate) fn index_failure(&self, index: AuxiliaryIndex) -> Option<&DegradedIndex> {
         self.index_failures
             .as_ref()?
             .iter()
@@ -68,14 +99,14 @@ impl Snapshot {
 
     /// Refuse operations that need the configuration instead of silently applying
     /// defaults. Never include a possibly sensitive startup error in a query response.
-    pub fn check_index_config(&self, index: &str) -> Result<()> {
+    pub fn check_index_config(&self, index: AuxiliaryIndex) -> Result<()> {
         if let Some(failure) = self.index_failure(index) {
             return Err(DegradedIndex::error(failure.index));
         }
         Ok(())
     }
 
-    pub(super) fn clear_index_failure(&mut self, index: &str) {
+    pub(super) fn clear_index_failure(&mut self, index: AuxiliaryIndex) {
         if let Some(failures) = &mut self.index_failures {
             Arc::make_mut(failures).retain(|f| f.index != index);
             if failures.is_empty() {
@@ -87,8 +118,8 @@ impl Snapshot {
 
 impl Store {
     /// Called only during open, before background snapshot publishers start.
-    pub(super) fn index_open_failed(&self, index: &'static str, error: Error) {
-        tracing::error!(target: "sparkles::store", root = ?self.root, index, %error, "opening without auxiliary index");
+    pub(super) fn index_open_failed(&self, index: AuxiliaryIndex, error: Error) {
+        tracing::error!(target: "sparkles::store", root = ?self.root, %index, %error, "opening without auxiliary index");
         let mut snap = (*self.snapshot()).clone();
         Arc::make_mut(snap.index_failures.get_or_insert_with(Default::default))
             .push(DegradedIndex::new(index, error.to_string()));
@@ -106,7 +137,7 @@ impl Store {
                 .text
                 .as_ref()
                 .is_none_or(|view| !view.is_available() || view.seq != snap.commit)
-            && snap.index_failure("text").is_none()
+            && snap.index_failure(AuxiliaryIndex::Text).is_none()
         {
             let reason = self
                 .text_recovery
@@ -120,7 +151,7 @@ impl Store {
                         "full-text index is recovering".into()
                     }
                 });
-            failures.push(DegradedIndex::new("text", reason));
+            failures.push(DegradedIndex::new(AuxiliaryIndex::Text, reason));
         }
         #[cfg(feature = "geo")]
         if let Some(view) = &snap.geo
@@ -137,7 +168,7 @@ impl Store {
                     || (info.finished >= idx.epoch() && info.message.is_some())
                 {
                     failures.push(DegradedIndex::new(
-                        "geo",
+                        AuxiliaryIndex::Geo,
                         info.message
                             .clone()
                             .unwrap_or_else(|| format!("spatial index is {state}")),
@@ -156,6 +187,29 @@ mod tests {
     use crate::io::{RdfFormat, Source};
 
     #[test]
+    fn auxiliary_index_names_round_trip_through_component_errors() {
+        for (index, name) in [
+            (AuxiliaryIndex::Text, "text"),
+            (AuxiliaryIndex::Geo, "geo"),
+            (AuxiliaryIndex::Vector, "vector"),
+        ] {
+            assert_eq!(index.as_str(), name);
+            let Error::Component(error) = DegradedIndex::error(index) else {
+                panic!("expected an index component error");
+            };
+            assert_eq!(error.code, "index-degraded");
+            assert_eq!(error.component, name);
+            assert_eq!(AuxiliaryIndex::from_component(error.component), Some(index));
+            assert_eq!(
+                error.message,
+                format!(
+                    "the {name} index is degraded and unavailable. Check dataset readiness or repair the index"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn simultaneous_configuration_failures_survive_generation_changes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -167,7 +221,11 @@ mod tests {
         let check = || {
             let failures = store.degraded_indexes();
             assert_eq!(failures.len(), 3, "{failures:?}");
-            for index in ["text", "vector", "geo"] {
+            for index in [
+                AuxiliaryIndex::Text,
+                AuxiliaryIndex::Vector,
+                AuxiliaryIndex::Geo,
+            ] {
                 assert!(
                     failures
                         .iter()
@@ -196,8 +254,13 @@ mod tests {
         check();
         let held = store.snapshot();
         store.disable_geo().unwrap();
-        assert!(store.snapshot().check_index_config("geo").is_ok());
-        assert!(held.check_index_config("geo").is_err());
+        assert!(
+            store
+                .snapshot()
+                .check_index_config(AuxiliaryIndex::Geo)
+                .is_ok()
+        );
+        assert!(held.check_index_config(AuxiliaryIndex::Geo).is_err());
         assert_eq!(store.degraded_indexes().len(), 2);
         assert_eq!(
             store.rebuild_vector_index("items").unwrap_err().code(),
@@ -220,7 +283,7 @@ mod tests {
         let store = Store::open(root, Default::default()).unwrap();
         let failures = store.degraded_indexes();
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].index, "text");
+        assert_eq!(failures[0].index, AuxiliaryIndex::Text);
         assert!(failures[0].reason.contains("888"));
         assert!(crate::formats::check_dataset_dir(root).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), br#"{"format":888}"#);

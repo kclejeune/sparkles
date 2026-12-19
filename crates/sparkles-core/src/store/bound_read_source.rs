@@ -1,6 +1,7 @@
 //! Genuine physical input ownership. Checked query/read integration must retain
 //! this source before preparing work and through each final physical output.
 use super::BoundEvidenceView;
+use crate::access::triples::controlled::{Binding, Input};
 use crate::access::{GraphAccess, Preparation, PreparedView, Reservation};
 use crate::history::{At, ReadLimit};
 use crate::{Error, Result};
@@ -355,8 +356,15 @@ impl super::Store {
         preparation: &Preparation,
         inherited: bool,
     ) -> Result<PreparedView> {
-        self.prepare_physical_read_with_metadata(logical, at, policy, preparation, inherited, true)
-            .map(|(view, _, _)| view)
+        self.prepare_physical_read_with_metadata(
+            logical,
+            at,
+            policy,
+            preparation,
+            inherited,
+            Binding::ReadWrite,
+        )
+        .map(|(view, _, _)| view)
     }
 
     pub(crate) fn prepare_physical_read_with_metadata(
@@ -366,7 +374,7 @@ impl super::Store {
         policy: Arc<GraphAccess>,
         preparation: &Preparation,
         inherited: bool,
-        bind_write: bool,
+        binding: Binding,
     ) -> Result<(PreparedView, crate::history::Resolved, uuid::Uuid)> {
         let selection = preparation.selection_scope();
         selection.check()?;
@@ -426,11 +434,7 @@ impl super::Store {
             _held: held,
         };
         let prep = preparation.without_selection_scope();
-        let view = if bind_write {
-            crate::access::triples::controlled::prepare_selected(selected, &prep)?
-        } else {
-            crate::access::triples::controlled::prepare_selected_read_only(selected, &prep)?
-        };
+        let view = Input::Selected(selected, binding).prepare(&prep)?;
         Ok((view, resolved, serving_branch))
     }
 }

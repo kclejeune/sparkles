@@ -1113,11 +1113,12 @@ impl Catalog {
                     Some(p) => p.to_path_buf(),
                     None => self.database_dir(name)?,
                 };
-                let store = Store::open_with_index_settings_and_progress(
+                let mut opening = opts.opening_store();
+                opening.replay_progress = self.replay_progress(name);
+                let store = Store::open_with_index_settings(
                     &root,
-                    opts.opening_store(),
+                    opening,
                     self.index_settings_source(name),
-                    self.replay_progress(name).as_deref(),
                 )?;
                 Dataset::try_from_store_with(store, opts)
             }
@@ -1153,12 +1154,9 @@ impl Catalog {
         if let Some(caches) = &self.inner.caches {
             opts.store.shared = Some(caches.scope());
         }
-        let store = Store::open_existing_and_progress(
-            root,
-            opts.opening_store(),
-            expected,
-            self.replay_progress(name).as_deref(),
-        )?;
+        let mut opening = opts.opening_store();
+        opening.replay_progress = self.replay_progress(name);
+        let store = Store::open_existing(root, opening, expected)?;
         self.apply_index_settings_source(name, &store);
         Dataset::try_from_store_with(store, opts)
     }

@@ -25,7 +25,7 @@
 //!   again. A generation being replaced is retired first: its files are written no
 //!   more, so a compaction never races a write into the directory it removes.
 
-use super::{Snapshot, Store};
+use super::{AuxiliaryIndex, Snapshot, Store};
 use crate::error::Result;
 use crate::geo::{GeoConfig, GeoStatus, GeoView};
 use crate::id::Id;
@@ -107,10 +107,10 @@ impl Store {
             #[cfg(not(feature = "geo"))]
             self.geo.store(None);
             let snap = self.snapshot();
-            if snap.geo.is_some() || snap.index_failure("geo").is_some() {
+            if snap.geo.is_some() || snap.index_failure(AuxiliaryIndex::Geo).is_some() {
                 let mut s = (*snap).clone();
                 s.geo = None;
-                s.clear_index_failure("geo");
+                s.clear_index_failure(AuxiliaryIndex::Geo);
                 self.current.store(Arc::new(s));
             }
             // the index files go with the index (a build still running writes none: its
@@ -130,7 +130,7 @@ impl Store {
     /// Rebuild the spatial index of the current generation from RDF (after a failure,
     /// for instance). Writes go on meanwhile.
     pub fn rebuild_geo(&self) -> Result<GeoStatus> {
-        self.snapshot().check_index_config("geo")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Geo)?;
         if !self.geo_enabled() {
             return Err(crate::error::Error::invalid("spatial index is not enabled"));
         }
@@ -226,7 +226,7 @@ impl Store {
         };
         #[cfg(not(feature = "geo"))]
         if root.join(crate::geo::CONFIG_FILE).exists() {
-            self.index_open_failed("geo", crate::geo::not_built());
+            self.index_open_failed(AuxiliaryIndex::Geo, crate::geo::not_built());
         }
         #[cfg(feature = "geo")]
         {
@@ -237,7 +237,7 @@ impl Store {
                 Ok(Some(c)) => c,
                 Ok(None) => return,
                 Err(e) => {
-                    self.index_open_failed("geo", e);
+                    self.index_open_failed(AuxiliaryIndex::Geo, e);
                     return;
                 }
             };
@@ -542,7 +542,7 @@ impl Store {
     /// Publish `snap` with view `v` (writer lock held).
     fn publish_geo(&self, snap: &Snapshot, v: GeoView) -> Arc<Snapshot> {
         let mut s = snap.clone();
-        s.clear_index_failure("geo");
+        s.clear_index_failure(AuxiliaryIndex::Geo);
         s.geo = Some(Arc::new(v));
         let s = Arc::new(s);
         self.current.store(s.clone());
@@ -1422,7 +1422,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         assert!(
             ds.degraded_indexes()
                 .iter()
-                .any(|f| f.index == "geo" && f.reason.contains("budget"))
+                .any(|f| f.index == AuxiliaryIndex::Geo && f.reason.contains("budget"))
         );
         assert!(s.message.unwrap().contains("budget"));
         let (rows, st, _) = window(ds.snapshot(), WORLD, GraphFilter::All);

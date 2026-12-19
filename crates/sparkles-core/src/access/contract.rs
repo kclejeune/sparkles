@@ -412,8 +412,14 @@ pub fn prepare_bounded_view(
     preparation: &Preparation,
 ) -> Result<(PreparedView, Resolved, Uuid)> {
     preparation.check()?;
-    let out =
-        main.prepare_physical_read_with_metadata(logical, at, policy, preparation, true, false)?;
+    let out = main.prepare_physical_read_with_metadata(
+        logical,
+        at,
+        policy,
+        preparation,
+        true,
+        super::triples::controlled::Binding::ReadOnly,
+    )?;
     preparation.check()?;
     Ok(out)
 }

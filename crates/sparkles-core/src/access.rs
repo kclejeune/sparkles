@@ -14,7 +14,8 @@
 pub mod authority;
 mod contain;
 pub mod contract;
-pub(crate) mod preparation;
+#[doc(hidden)]
+pub mod preparation;
 pub mod triples;
 pub use contain::Gap;
 pub use contract::{
@@ -29,6 +30,7 @@ pub(crate) use preparation::{
 };
 pub use preparation::{Exemptions, Preparation, PreparedView, Reservation};
 pub use triples::controlled::GuardRetention;
+use triples::controlled::{Binding, Input};
 pub use triples::{Caller, Limits, Mask, Protection, Rule, TripleRules};
 
 use crate::error::{Error, Result};
@@ -1076,7 +1078,12 @@ impl GraphAccess {
         snap: &Arc<Snapshot>,
         preparation: &Preparation,
     ) -> Result<PreparedView> {
-        triples::controlled::prepare(self, snap, preparation)
+        Input::Legacy {
+            original: self,
+            snap,
+            binding: Binding::ReadWrite,
+        }
+        .prepare(preparation)
     }
 
     /// Like [`Self::masked_controlled`], but prepares a read-only view without
@@ -1088,7 +1095,12 @@ impl GraphAccess {
         snap: &Arc<Snapshot>,
         preparation: &Preparation,
     ) -> Result<PreparedView> {
-        triples::controlled::prepare_read_only(self, snap, preparation)
+        Input::Legacy {
+            original: self,
+            snap,
+            binding: Binding::ReadOnly,
+        }
+        .prepare(preparation)
     }
 
     /// Keep the rebuilt mask and its charge together without installing a raw
@@ -1098,7 +1110,11 @@ impl GraphAccess {
         snap: &Arc<Snapshot>,
         preparation: &Preparation,
     ) -> Result<PreparedView> {
-        triples::controlled::prepare_rebuild(self, snap, preparation)
+        Input::Rebuild {
+            original: self,
+            snap,
+        }
+        .prepare(preparation)
     }
 
     /// The error of a write outside the write graphs.

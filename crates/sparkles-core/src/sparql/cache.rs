@@ -870,7 +870,11 @@ fn raw_key(n: &Node, ctx: &Ctx) -> Option<String> {
     // a spatial plan node. Held and repaired snapshots can share a commit and
     // cache, so distinguish unreadable settings from defaults and key the two
     // settings used by scalar evaluation without hashing the full index config.
-    if ctx.snap.index_failure("geo").is_some() {
+    if ctx
+        .snap
+        .index_failure(crate::store::AuxiliaryIndex::Geo)
+        .is_some()
+    {
         s.push_str("geo:degraded|");
     } else if let Some(view) = &ctx.snap.geo {
         let cfg = &view.config;

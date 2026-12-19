@@ -20,6 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value as J, json};
 use sparkles::id::Id;
+use sparkles::store::AuxiliaryIndex;
 use sparkles::vector::{VectorIndexRequest, VectorIndexStatus};
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ async fn status(
             .collect::<Vec<_>>(),
         "predicates": predicates,
     });
-    crate::obs::index_health(&mut doc, &ds, &p, Some("vector"));
+    crate::obs::index_health(&mut doc, &ds, &p, Some(AuxiliaryIndex::Vector));
     Ok(Json(doc))
 }
 
@@ -111,7 +112,9 @@ async fn index_status(
     Path((ds_name, name)): Path<(String, String)>,
 ) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
-    ds.store.snapshot().check_index_config("vector")?;
+    ds.store
+        .snapshot()
+        .check_index_config(AuxiliaryIndex::Vector)?;
     ds.dataset
         .indexes()
         .vector()
@@ -132,7 +135,9 @@ async fn create(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
-    ds.store.snapshot().check_index_config("vector")?;
+    ds.store
+        .snapshot()
+        .check_index_config(AuxiliaryIndex::Vector)?;
     let request: VectorIndexRequest = serde_json::from_slice(&body).map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
@@ -285,7 +290,9 @@ async fn reembed(State(st): St, Path((ds_name, name)): Path<(String, String)>) -
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
-    ds.store.snapshot().check_index_config("vector")?;
+    ds.store
+        .snapshot()
+        .check_index_config(AuxiliaryIndex::Vector)?;
     let vectors = ds.dataset.indexes().vector();
     let index = vectors.get(&name).ok_or_else(|| unknown(&name))?;
     if index.embedding.is_none() {

@@ -304,29 +304,6 @@ pub struct ExplainLimits {
 }
 
 /// The heap a decoded term holds, including nested RDF-star triple terms.
-pub fn term_bytes(mut t: &Term) -> usize {
-    let mut bytes = std::mem::size_of::<Term>();
-    loop {
-        match t {
-            Term::NamedNode(n) => return bytes.saturating_add(n.as_str().len()),
-            Term::BlankNode(b) => return bytes.saturating_add(b.as_str().len()),
-            Term::Literal(l) => {
-                return bytes
-                    .saturating_add(l.value().len())
-                    .saturating_add(l.datatype().as_str().len())
-                    .saturating_add(l.language().map_or(0, str::len));
-            }
-            Term::Triple(triple) => {
-                let subj = match &triple.subject {
-                    oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
-                    oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
-                };
-                bytes = bytes
-                    .saturating_add(std::mem::size_of::<oxrdf::Triple>())
-                    .saturating_add(subj)
-                    .saturating_add(triple.predicate.as_str().len());
-                t = &triple.object;
-            }
-        }
-    }
+pub fn term_bytes(t: &Term) -> usize {
+    size_of::<Term>().saturating_add(crate::access::preparation::term_heap_bytes(t))
 }
