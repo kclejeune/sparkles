@@ -71,7 +71,7 @@
    "category": "aggregate",
    "question": "Which products have offers from at least three distinct vendors, and how many vendors list each?",
    "gold": "SELECT ?product (COUNT(DISTINCT ?vendor) AS ?n) WHERE { ?offer shop:product ?product ; shop:vendor ?vendor } GROUP BY ?product HAVING (COUNT(DISTINCT ?vendor) >= 3)",
-   "complexity": 7
+   "complexity": 8
   },
   {
    "id": "ecommerce-stress-09",
@@ -151,7 +151,7 @@
    "category": "aggregate",
    "question": "Which products have at least two reviews and a mean overall rating of at least 4? Give the mean and review count.",
    "gold": "SELECT ?product (AVG(?score) AS ?average) (COUNT(?review) AS ?n) WHERE { ?review shop:product ?product ; shop:rating1 ?score } GROUP BY ?product HAVING (COUNT(?review) >= 2 && AVG(?score) >= 4)",
-   "complexity": 9
+   "complexity": 11
   },
   {
    "id": "ecommerce-stress-19",

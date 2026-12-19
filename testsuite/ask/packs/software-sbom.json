@@ -174,7 +174,7 @@
    "category": "aggregate",
    "question": "Which package names occur at more than one version, and how many versions of each are there?",
    "gold": "SELECT ?name (COUNT(DISTINCT ?v) AS ?versions) WHERE { ?p si:packageName ?name ; si:rawVersion ?v } GROUP BY ?name HAVING (COUNT(DISTINCT ?v) > 1)",
-   "complexity": 7
+   "complexity": 8
   },
   {
    "id": "software-sbom-22",

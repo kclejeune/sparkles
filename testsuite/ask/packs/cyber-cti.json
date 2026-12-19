@@ -40,7 +40,7 @@
    "category": "aggregate",
    "question": "Which campaigns appear in at least two feeds, and in how many distinct feeds?",
    "gold": "SELECT ?campaign (COUNT(DISTINCT ?feed) AS ?n) WHERE { GRAPH ?feed { ?campaign a cti:Campaign } } GROUP BY ?campaign HAVING (COUNT(DISTINCT ?feed) >= 2)",
-   "complexity": 6
+   "complexity": 7
   },
   {
    "id": "cyber-cti-05",
@@ -160,7 +160,7 @@
    "category": "aggregate",
    "question": "Which assets have more than one sighting of the same indicator? Include the indicator and sighting count.",
    "gold": "SELECT ?asset ?indicator (COUNT(?s) AS ?n) WHERE { GRAPH src:Log { ?s cti:asset ?asset ; cti:indicator ?indicator } } GROUP BY ?asset ?indicator HAVING (COUNT(?s) > 1)",
-   "complexity": 7
+   "complexity": 8
   },
   {
    "id": "cyber-cti-20",

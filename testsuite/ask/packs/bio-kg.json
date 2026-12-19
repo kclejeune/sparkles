@@ -126,7 +126,7 @@
    "category": "aggregate",
    "question": "Which genes encode proteins expressed in more than one tissue, and how many tissues are listed for each?",
    "gold": "SELECT ?gene (COUNT(DISTINCT ?tissue) AS ?n) WHERE { ?gene bio:encodes ?protein . ?protein bio:expressedIn ?tissue } GROUP BY ?gene HAVING (COUNT(DISTINCT ?tissue) > 1)",
-   "complexity": 7
+   "complexity": 8
   },
   {
    "id": "bio-kg-16",
