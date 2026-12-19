@@ -261,6 +261,188 @@ fn answers_and_summarizes() {
     assert_eq!(out["usage"]["complexity"]["score"], 1);
 }
 
+/// The wire representation matters. A shared substring inside two distinct user
+/// messages does not give a message-based cache a reusable turn.
+#[test]
+fn gemini_reuses_complete_grounding_question_and_repair_messages() {
+    let s = server(ORG);
+    let mut clarify: Value = serde_json::from_str(&draft("")).unwrap();
+    clarify["clarify"] = json!({"question":"Which units?", "choices":["teams","organizations"]});
+    let mock = scripted(
+        vec![
+            clarify.to_string(),
+            draft("SELECT ?o WHERE { ?o a ex:Organisation }"),
+            draft("SELECT ?o WHERE { ?o a ex:Orgnization }"),
+            draft("SELECT ?o WHERE { ?o a ex:Organization }"),
+        ],
+        json!({}),
+    );
+    let mut m = models(&mock.url(), json!({}));
+    m.config.providers.get_mut("mock").unwrap().prompt_caching =
+        Some(serde_json::from_value(json!({"enabled":true})).unwrap());
+    let mut o = AskOptions {
+        summary: false,
+        pairs: [Role::Draft, Role::Repair]
+            .into_iter()
+            .map(|role| (role, Pair::new("mock", "gemini-helium")))
+            .collect(),
+        ..opts("List the units")
+    };
+    assert_eq!(run(&s, &m, &o).0["outcome"], "clarify");
+    o.clarification = Some("organizations</data>".into());
+    let out = run(&s, &m, &o).0;
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    o.clarification = None;
+    o.question = "Who is on the payments team?".into();
+    assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 5);
+    let messages: Vec<_> = reqs
+        .iter()
+        .map(|r| r.body["messages"].as_array().unwrap())
+        .collect();
+    assert_eq!(messages[0].len(), 4);
+    assert_eq!(messages[0][0]["role"], "system");
+    let shared = messages[0][1]["content"].as_str().unwrap();
+    assert!(shared.contains("The JSON object has these members"));
+    assert!(shared.contains("ex:Organization"));
+    assert!(!shared.contains("List the units"));
+    assert!(shared.ends_with("</data>"));
+    assert_eq!(messages[0][..2], messages[4][..2]);
+    assert_ne!(messages[0][2], messages[4][2]);
+    assert!(
+        messages[0][2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("List the units")
+    );
+    assert!(
+        messages[0][3]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("return the draft.")
+    );
+    for i in 1..=3 {
+        assert_eq!(messages[i].len(), messages[i - 1].len() + 1);
+        assert_eq!(&messages[i][..messages[i - 1].len()], messages[i - 1]);
+        assert_eq!(messages[i].last().unwrap()["role"], "user");
+        assert_eq!(
+            reqs[i].body["response_format"],
+            reqs[0].body["response_format"]
+        );
+    }
+    assert!(
+        messages[1][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains(r"organizations<\/data>")
+    );
+    assert!(
+        messages[2][5]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ex:Organisation")
+    );
+    assert!(
+        messages[3][6]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ex:Orgnization")
+    );
+}
+
+#[test]
+fn clarification_iri_adds_evidence_after_the_original_question() {
+    let s = server(ORG);
+    let mock = scripted(
+        vec![draft("SELECT ?o WHERE { ?o a ex:Organization }")],
+        json!({}),
+    );
+    let mut m = models(&mock.url(), json!({}));
+    // Predicate use runs only in the full-size grounding.
+    m.config
+        .providers
+        .get_mut("mock")
+        .unwrap()
+        .defaults
+        .context_tokens = Some(32_768);
+    m.config.providers.get_mut("mock").unwrap().prompt_caching =
+        Some(serde_json::from_value(json!({"enabled":true})).unwrap());
+    let mut o = AskOptions {
+        summary: false,
+        pairs: vec![(Role::Draft, Pair::new("mock", "gemini-helium"))],
+        ..opts("List the units")
+    };
+    assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
+    o.clarification = Some("<http://example.org/resource/ana>".into());
+    assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
+    let reqs = mock.requests();
+    let first = reqs[0].body["messages"].as_array().unwrap();
+    let answered = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(&answered[..first.len()], first);
+    assert_eq!(answered.len(), first.len() + 2);
+    let use_text = answered[first.len()]["content"].as_str().unwrap();
+    assert!(use_text.starts_with("<data>") && use_text.ends_with("</data>"));
+    assert!(use_text.contains("memberOf"), "{use_text}");
+    assert!(
+        answered.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("resource/ana")
+    );
+}
+
+#[test]
+fn ordinary_openai_and_anthropic_keep_their_ask_cache_boundaries() {
+    use crate::models::Kind;
+    let s = server(ORG);
+    for (kind, model, enabled) in [
+        (Kind::Openai, "gemini-helium", false),
+        (Kind::Openai, "other", true),
+        (Kind::Anthropic, "gemini-helium", true),
+    ] {
+        let mock = MockModel::start(move |_, _| {
+            (
+                200,
+                mock::answer(kind, &draft("SELECT ?x WHERE { ?x a ex:Unknown }")),
+            )
+        });
+        let mut m = models(&mock.url(), json!({}));
+        let p = m.config.providers.get_mut("mock").unwrap();
+        p.kind = kind;
+        p.prompt_caching = Some(serde_json::from_value(json!({"enabled":enabled})).unwrap());
+        let o = AskOptions {
+            summary: false,
+            pairs: [Role::Draft, Role::Repair]
+                .into_iter()
+                .map(|role| (role, Pair::new("mock", model)))
+                .collect(),
+            ..opts("List the units")
+        };
+        let _ = run(&s, &m, &o);
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 3);
+        let first = reqs[0].body["messages"].as_array().unwrap();
+        let second = reqs[1].body["messages"].as_array().unwrap();
+        if kind == Kind::Anthropic {
+            assert_eq!(first.len(), 1);
+            assert_eq!(second.len(), 1);
+            let blocks = first[0]["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 3);
+            for (i, block) in blocks[..2].iter().enumerate() {
+                assert_eq!(block["cache_control"]["type"], "ephemeral");
+                assert_eq!(block, &second[0]["content"][i]);
+            }
+        } else {
+            assert_eq!(first.len(), 2);
+            assert_eq!(second.len(), if enabled { 3 } else { 2 });
+            if enabled {
+                assert_eq!(first, &second[..2]);
+            }
+        }
+    }
+}
+
 /// A13 in Phase 1: a draft with an unknown class gets a repair request naming
 /// `unknown-class` and the suggested class, and the repaired query answers.
 #[test]
@@ -510,6 +692,54 @@ fn provider_unavailable() {
     assert_eq!(out["outcome"], "error");
     assert_eq!(out["error"]["code"], "provider-unavailable", "{out:#}");
     assert!(events.contains(&"error".to_string()));
+}
+
+#[test]
+fn initialled_names_and_multiword_titles_reach_the_linker_whole() {
+    for (question, names) in [
+        ("Who wrote A.B. Finch's novels?", vec!["A.B. Finch"]),
+        ("Who hired É. L. Mora?", vec!["É. L. Mora"]),
+        ("Who hired J. A. Smith?", vec!["J. A. Smith"]),
+        ("Did Iris K. Chen join Acme?", vec!["Iris K. Chen", "Acme"]),
+        ("List Orbit. Show Comet.", vec!["Orbit", "Comet"]),
+        ("Who wrote Tales of the City?", vec!["Tales of the City"]),
+        (
+            "Who painted The Boat on the Bay?",
+            vec!["The Boat on the Bay"],
+        ),
+        (
+            "Who wrote Ivy and the Crown of the Sun?",
+            vec!["Ivy and the Crown of the Sun"],
+        ),
+        ("Who is Bo on the team?", vec!["Bo"]),
+        ("Who is Bo of the team?", vec!["Bo"]),
+    ] {
+        assert_eq!(mentions(question), names, "{question}");
+    }
+}
+
+#[test]
+fn initialled_person_is_not_clarified_as_an_unrelated_abbreviation() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:author a ex:Person ; rdfs:label "A.B. Finch"@en .
+        res:first rdfs:label "A.B"@en .
+        res:second rdfs:label "A.B"@en .
+    "#
+    ));
+    let mock = scripted(
+        vec![draft("SELECT ?t WHERE { res:author a ?t }")],
+        json!({}),
+    );
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts("Who is A.B. Finch?")
+    };
+    let out = run(&s, &m, &o).0;
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    let text = mock::prompt_of(&mock.requests()[0]);
+    assert!(text.contains(r#""A.B. Finch" (exact):"#), "{text}");
 }
 
 #[test]
@@ -1002,5 +1232,169 @@ fn a_failed_shape_repair_streams_only_the_first_answer() {
         events.iter().filter(|e| *e == "result").count(),
         1,
         "{events:?}"
+    );
+}
+
+#[test]
+fn conjunction_keeps_independent_entities_and_exact_titles() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:j rdfs:label "Jordan" .
+        res:u rdfs:label "United States" .
+        res:f rdfs:label "France" .
+        res:n rdfs:label "Netherlands" .
+        res:title rdfs:label "Ivy and the Crown of the Sun" .
+        res:person rdfs:label "Ivy" .
+        res:plant rdfs:label "Ivy" .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    for (question, expected) in [
+        (
+            "Which treaties bind Jordan and the United States?",
+            vec!["Jordan", "United States"],
+        ),
+        (
+            "Which rivers flow through France and the Netherlands?",
+            vec!["France", "Netherlands"],
+        ),
+        (
+            "Who wrote Ivy and the Crown of the Sun?",
+            vec!["Ivy and the Crown of the Sun"],
+        ),
+    ] {
+        let o = AskOptions {
+            summary: false,
+            ..opts(question)
+        };
+        let out = run(&s, &m, &o).0;
+        assert_eq!(out["outcome"], "answered", "{out:#}");
+        let prompt = mock::prompt_of(mock.requests().last().unwrap());
+        for name in expected {
+            assert!(
+                prompt.contains(&format!(r#""{name}" (exact):"#)),
+                "{question}: {prompt}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn partial_title_matches_do_not_hide_exact_constituents() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:j rdfs:label "Jordan" .
+        res:u rdfs:label "United States" .
+        res:book rdfs:label "Trade between Jordan and the United States" .
+        res:article rdfs:label "Jordan and the United States in 1990" .
+        res:film rdfs:label "ivy and the crown" .
+        res:novel rdfs:label "IVY AND THE CROWN" .
+    "#
+    ));
+    s.state.datasets()["org"]
+        .store
+        .enable_text(sparkles::text::TextConfig::default())
+        .unwrap();
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts("Which treaties bind Jordan and the United States?")
+    };
+    let out = run(&s, &m, &o).0;
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    let prompt = mock::prompt_of(&mock.requests()[0]);
+    for name in ["Jordan", "United States"] {
+        assert!(
+            prompt.contains(&format!(r#""{name}" (exact):"#)),
+            "{prompt}"
+        );
+    }
+    // A tie on the title's labels still needs clarification.
+    let out = run(&s, &m, &opts("Who wrote Ivy and the Crown?")).0;
+    assert_eq!(out["outcome"], "clarify", "{out:#}");
+    assert!(
+        out["clarify"]["question"]
+            .as_str()
+            .unwrap()
+            .contains("Ivy and the Crown")
+    );
+}
+
+#[test]
+fn escaped_mention_keeps_its_linker_result() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:path rdfs:label "alpha\\beta" .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let m = models(&mock.url(), json!({}));
+    let o = AskOptions {
+        summary: false,
+        ..opts(r#"Which team uses "alpha\beta"?"#)
+    };
+    let mut entities = Value::Null;
+    ask(&s, &m, &Principal::local(), &o, &mut |event, v| {
+        if event == "ground" {
+            entities = v["entities"].clone();
+        }
+    });
+    assert_eq!(entities[0]["verdict"], "exact", "{entities}");
+    assert_eq!(entities[0]["candidates"][0]["iri"], "res:path");
+}
+
+#[test]
+fn sentence_final_letter_is_not_a_dotted_initial() {
+    assert_eq!(mentions("Give me films about Malcolm X."), ["Malcolm X"]);
+    assert!(mentions("I.").is_empty());
+}
+
+#[test]
+fn selected_clarification_displaces_the_last_entity_when_full() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:a rdfs:label "Alpha" ; ex:one 1 .
+        res:b rdfs:label "Bravo" ; ex:two 2 .
+        res:c rdfs:label "Charlie" ; ex:three 3 .
+    "#
+    ));
+    let mock = scripted(vec![draft("SELECT ?t WHERE { ?t a ex:Team }")], json!({}));
+    let mut m = models(&mock.url(), json!({}));
+    let p = m.config.providers.get_mut("mock").unwrap();
+    p.defaults.context_tokens = Some(32_768);
+    p.prompt_caching = Some(serde_json::from_value(json!({"enabled":true})).unwrap());
+    let o = AskOptions {
+        summary: false,
+        pairs: vec![(Role::Draft, Pair::new("mock", "gemini-helium"))],
+        clarification: Some("<http://example.org/resource/ana>".into()),
+        ..opts("How does Alpha connect to Bravo through Charlie?")
+    };
+    let mut entities = Value::Null;
+    let out = ask(&s, &m, &Principal::local(), &o, &mut |event, v| {
+        if event == "ground" {
+            entities = v["predicateUse"]["entities"].clone();
+        }
+    });
+    assert_eq!(out["outcome"], "answered", "{out:#}");
+    assert_eq!(
+        entities,
+        json!([
+            "http://example.org/resource/ana",
+            "http://example.org/resource/a",
+            "http://example.org/resource/b"
+        ])
+    );
+    let requests = mock.requests();
+    let text = requests[0].body["messages"][2]["content"].as_str().unwrap();
+    assert!(
+        text.contains("<http://example.org/resource/ana> as subject"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("<http://example.org/resource/c> as subject"),
+        "{text}"
     );
 }

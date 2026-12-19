@@ -15912,6 +15912,14 @@ the prompt, and `promptCaching.ttl` applies to the `anthropic` kind only. The se
 form offers prompt caching for the `anthropic` kind only, so an `openai` provider sets
 it in its JSON configuration.
 
+For `gemini-*` models on an `openai` provider with `promptCaching.enabled` set to
+`true` and JSON Schema output, Ask sends the answer format and common vocabulary
+as one user message. The question and its grounding follow in a separate message.
+Clarifications and repairs append user messages while the grounding and schema
+stay the same. Each request still sends the full text. The provider decides
+whether to reuse a prefix. Sparkles creates no explicit Gemini cache and holds
+no cache identifier between questions.
+
 ```json
 "claude": {
   "kind": "anthropic", "endpoint": "https://api.anthropic.com",

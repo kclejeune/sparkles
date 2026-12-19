@@ -402,6 +402,43 @@ pub fn draft_follow(
     )
 }
 
+/// Interpret the bounded schema and predicate-use samples before choosing a path.
+const GROUNDING_GUIDE: &str = "Read the predicate counts in context. For an entity shown as subject, follow the predicate out of it. For an entity shown as object, follow it in reverse. When two namespaces use the same name, check which predicate connects the intended subjects to the right kind of value (IRI, tagged text, number or date).
+The lists and samples are incomplete. A missing entry alone does not rule out a query. Check for paths through intermediate entities. If a chosen resource is a redirect or a disambiguation page, follow a supported link to the intended kind of entity. Respect the chosen reading and do not invent facts.
+Check each condition against the question. Extra type restrictions and required joins can drop valid answers. For the same relation on both sides of a join, prefer the same predicate. For counts, count distinct requested entities when joins can repeat them. For a ranking, order by the requested measure and apply a limit only when the question calls for one.";
+
+/// Complete user messages for implicit caching. A message boundary after the common
+/// vocabulary lets the provider reuse it without matching any of the question. Each
+/// data block closes in its own message. In particular, no dataset text is promoted
+/// to a system instruction. Conversation notes and clarification answers come last.
+pub(super) fn draft_turns(
+    question: &str,
+    stable: &str,
+    context: &str,
+    notes: &[String],
+    scoped: bool,
+) -> Vec<String> {
+    let scope = if scoped { SCOPE_FORMAT } else { "" };
+    let mut turns = vec![format!(
+        "{DRAFT_FORMAT}{scope}\n\n{GROUNDING_GUIDE}\n\nCommon dataset context:\n{}",
+        data_block(stable)
+    )];
+    turns.push(format!(
+        "Context for this question:\n{}\n\nQuestion: {}",
+        data_block(context),
+        question.trim()
+    ));
+    // Gemini inserts the response schema immediately before the latest user turn.
+    // End with a short task so that a subsequent clarification or repair can move
+    // that insertion point without moving the question's evidence behind it.
+    turns.push(
+        "Check the answer variables, relation directions and constraints, then return the draft."
+            .into(),
+    );
+    turns.extend_from_slice(notes);
+    turns
+}
+
 /// The user message of a summary.
 pub fn summary_user(question: &str, query: &str, rows: &str, total: &str) -> String {
     format!(

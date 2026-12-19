@@ -45,29 +45,45 @@ pub(super) fn usage_line(
     subject: &str,
     rows: &Value,
     prefixes: &serde_json::Map<String, Value>,
+    words: &std::collections::BTreeSet<String>,
     max: usize,
     samples: bool,
 ) -> Option<String> {
     let result_prefixes = &rows["prefixes"];
-    let items: Vec<String> = rows["rows"]
-        .as_array()
+    // The tool returns up to 200 groups by frequency. Truncating that order
+    // can discard a rare relation even when the question names it exactly.
+    // Preserve the tool's order within a score and never rank by sample text.
+    let mut ranked: Vec<(usize, String, u64, &Value)> = Vec::new();
+    for row in rows["rows"].as_array()?.iter() {
+        let Some(p) = row
+            .get(0)
+            .and_then(|v| super::grounding::result_iri(v, result_prefixes))
+        else {
+            continue;
+        };
+        let Some(n) = row.get(1).and_then(super::grounding::result_count) else {
+            continue;
+        };
+        let score = crate::mcp::relevance::entry_score(&p, std::iter::empty(), words);
+        let pos = ranked.partition_point(|(above, ..)| *above >= score);
+        if pos < max {
+            if ranked.len() == max {
+                ranked.pop();
+            }
+            ranked.insert(pos, (score, p, n, row));
+        }
+    }
+    let items: Vec<String> = ranked
         .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let p = super::grounding::result_iri(row.get(0)?, result_prefixes)?;
-            let n = super::grounding::result_count(row.get(1)?)?;
+        .map(|(_, p, n, row)| {
             let sample = row
                 .get(2)
                 .filter(|_| samples)
                 .and_then(Value::as_str)
                 .map(|s| format!(", such as {}", super::prompts::cut(s, 80)))
                 .unwrap_or_default();
-            Some(format!(
-                "{} ({n}{sample})",
-                super::grounding::compact(&p, prefixes)
-            ))
+            format!("{} ({n}{sample})", super::grounding::compact(&p, prefixes))
         })
-        .take(max)
         .collect();
     (!items.is_empty()).then(|| format!("{subject}: {}\n", items.join("; ")))
 }
@@ -315,11 +331,42 @@ mod tests {
     }
 
     #[test]
+    fn exploration_preserves_rare_question_matches_and_their_own_samples() {
+        let rows = json!({
+            "prefixes": {"src":"http://example.org/"},
+            "rows": [
+                ["src:visited", "900", "launch date"],
+                ["src:address", "500", "other"],
+                ["src:launchDate", "1", "1985"],
+                ["src:launchTime", "1", "16:00"],
+            ]
+        });
+        let prefixes = json!({"ex":"http://example.org/"});
+        let p = prefixes.as_object().unwrap();
+        let words = crate::mcp::relevance::words("When was the launch date?");
+        let usage = |max, samples| usage_line("thing", &rows, p, &words, max, samples);
+        assert_eq!(
+            usage(1, true).as_deref(),
+            Some("thing: ex:launchDate (1, such as 1985)\n")
+        );
+        assert_eq!(
+            usage(3, false).as_deref(),
+            Some("thing: ex:launchDate (1); ex:launchTime (1); ex:visited (900)\n")
+        );
+        assert!(usage(0, true).is_none());
+        let unrelated = crate::mcp::relevance::words("Who painted this portrait?");
+        assert_eq!(
+            usage_line("thing", &rows, p, &unrelated, 2, false).as_deref(),
+            Some("thing: ex:visited (900); ex:address (500)\n")
+        );
+    }
+
+    #[test]
     fn samples_and_rows_only_when_rows_may_leave() {
         let rows = json!({ "rows": [["<http://ex.org/p>", "3", "Secret value"]], "prefixes": {} });
         let p = serde_json::Map::new();
-        let with = usage_line("e", &rows, &p, 5, true).unwrap();
-        let without = usage_line("e", &rows, &p, 5, false).unwrap();
+        let with = usage_line("e", &rows, &p, &Default::default(), 5, true).unwrap();
+        let without = usage_line("e", &rows, &p, &Default::default(), 5, false).unwrap();
         assert!(with.contains("Secret value"), "{with}");
         assert!(
             !without.contains("Secret value") && without.contains("(3)"),
