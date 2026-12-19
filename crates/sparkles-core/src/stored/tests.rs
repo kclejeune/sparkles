@@ -1303,23 +1303,25 @@ fn prepared_bindings_charge_expanded_values_and_poll_mid_list() {
 fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
     use crate::access::Preparation;
     use crate::task::Control;
+    use std::sync::atomic::Ordering;
 
     let definition = def(
         "SELECT ?claim WHERE { ?claim <http://ex.org/p> ?v }",
         json!({"v":{"type":"term"}}),
     );
     let store = store();
-    store
-        .set_prefix("ex", &format!("urn:{}:", "x".repeat(4000)))
-        .unwrap();
+    let long_ns = format!("urn:{}:", "x".repeat(4000));
+    store.set_prefix("ex", &long_ns).unwrap();
 
-    // A malformed multi-term VALUES payload with repeated prefixed names (both
-    // whitespace- and delimiter-separated) must be rejected without expanding each
-    // prefix inside SparqlParser, staying strictly within a tight memory grant.
-    let spaced = vec!["ex:a"; 256].join(" ");
-    let tight_delims = vec!["ex:a<urn:b>"; 128].join("");
-    let trailing_literal = format!("\"ok\"^^ex:a {}", vec!["ex:b"; 128].join(" "));
-    for payload in [spaced, tight_delims, trailing_literal] {
+    // Malformed multi-term VALUES payloads (whitespace, delimiters, and adjacent
+    // signed numerics like `ex:a+1ex:a+1`) must be rejected during the short-prefix
+    // arity check without ever invoking the real-prefix parse.
+    let spaced = vec!["ex:a"; 64].join(" ");
+    let tight_delims = vec!["ex:a<urn:b>"; 64].join("");
+    let adjacent_numeric = vec!["ex:a+1"; 64].join("");
+    let trailing_literal = format!("\"ok\"^^ex:a {}", vec!["ex:b"; 64].join(" "));
+    for payload in [spaced, tight_delims, adjacent_numeric, trailing_literal] {
+        let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
         let params = given(json!({ "v": payload }));
         let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
         let mut held = prep.reserve(0).unwrap();
@@ -1327,8 +1329,37 @@ fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
             .bind_prepared(&params, &store, &mut held)
             .unwrap_err();
         assert!(
-            matches!(err, Error::Invalid(_) | Error::BudgetExceeded(_)),
+            matches!(err, Error::Invalid(_)),
             "unexpected error: {err:?}"
         );
+        assert_eq!(
+            REAL_PREFIX_PARSES.load(Ordering::Relaxed),
+            before,
+            "multi-term payload must not reach real-prefix expansion"
+        );
+    }
+
+    // Valid escaped prefixed names (both standalone and as datatype suffixes) must
+    // still be accepted and expanded accurately.
+    for (input, expected) in [
+        (
+            r"ex:a\,b",
+            Term::NamedNode(NamedNode::new(format!("{long_ns}a,b")).unwrap()),
+        ),
+        (
+            r#""ok"^^ex:a\,b"#,
+            Term::Literal(Literal::new_typed_literal(
+                "ok",
+                NamedNode::new(format!("{long_ns}a,b")).unwrap(),
+            )),
+        ),
+    ] {
+        let params = given(json!({ "v": input }));
+        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let bound = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap();
+        assert_eq!(bound.initial, vec![("v".to_string(), expected)]);
     }
 }
