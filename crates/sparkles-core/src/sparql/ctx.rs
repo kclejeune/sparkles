@@ -1473,9 +1473,6 @@ pub struct Ctx {
     /// the query's compiled regular expressions, charged in both accounting modes
     regex: super::query_regex::RegexCache,
     // Opt-in cursor accounting stays after the ordinary execution fields.
-    /// whether the query streams through pull cursors, whose grant follows their live
-    /// bytes (see [`Ctx::streams`])
-    streams: bool,
     /// active scoped strict-decode guards (such as constant folding) that refuse eager
     /// decode envelope overflows instead of silently dropping them
     strict_decode: AtomicU32,
@@ -1579,17 +1576,6 @@ impl Drop for FastMemory {
             grant.release(eager);
         }
     }
-}
-
-/// How a context accounts its memory, the one place that reads the mode (see
-/// [`Ctx::accounting`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Accounting {
-    /// Eager execution, which collects whole tables. Its pool contribution stays at
-    /// the admitted high point until the result is dropped.
-    Collect,
-    /// Pull cursors, whose grant follows their live bytes.
-    Cursor,
 }
 
 /// The first supported execution refusal that infallible code met. Scalar evaluation
@@ -2049,7 +2035,6 @@ impl Ctx {
             retained: Default::default(),
             owner: Default::default(),
             regex: Default::default(),
-            streams: false,
             strict_decode: AtomicU32::new(0),
             fast: Default::default(),
             plan_scratch_leases: Default::default(),
@@ -2500,29 +2485,10 @@ impl Ctx {
         // charged already, and the ledger carries their reservations over, so the
         // cursor keeps them.
         self.memory().cursor_mode()?;
-        self.streams = true;
         // The result cache and sampled filters stay as the query set them, so that a
         // query plans alike in every mode (item 827). The cache serves the subtrees a
         // cursor runs whole, and sampled filters take their samples once per plan.
         Ok(())
-    }
-
-    /// How this context accounts its memory.
-    #[inline]
-    pub(super) fn accounting(&self) -> Accounting {
-        if self.streams {
-            Accounting::Cursor
-        } else {
-            Accounting::Collect
-        }
-    }
-
-    /// Whether the query streams through pull cursors. Both modes charge the same state
-    /// and refuse decode-envelope overflows alike, so only the routing of a query and the
-    /// accumulation of an EXISTS key set across batches read it.
-    #[inline]
-    pub(super) fn streams(&self) -> bool {
-        self.accounting() == Accounting::Cursor
     }
 
     /// Let retained charges release through this shared context, in both accounting
@@ -2561,21 +2527,12 @@ impl Ctx {
         self.owner.lock().upgrade()
     }
 
-    /// The cursor's own context, for state that runs a cursor operator tree of its own
-    /// (the key set of an EXISTS pattern). `None` in eager execution.
-    pub(super) fn cursor_owner(&self) -> Option<Arc<Ctx>> {
-        if !self.streams {
-            return None;
-        }
-        self.owner.lock().upgrade()
-    }
-
     /// Weak owner for retained state, or `Ok(None)` when an unattached eager context
     /// keeps retained state uncharged.
     fn retained_owner(&self) -> Result<Option<Weak<Ctx>>> {
         let owner = self.owner.lock().clone();
         if owner.strong_count() == 0 {
-            if !self.streams {
+            if !self.memory.get().is_some_and(|ledger| ledger.tracks_live()) {
                 return Ok(None);
             }
             return Err(Error::invalid("cursor context owner has not been attached"));
@@ -2647,11 +2604,7 @@ impl Ctx {
             Some(id) => self.memory().release(id, bytes),
             None => {
                 debug_assert_eq!(bytes, 0);
-                // Only cursor accounting trims, and it always has a ledger. An eager
-                // query that a pulled LIMIT gave a ledger does not take its lock here.
-                if self.streams
-                    && let Some(ledger) = self.memory.get()
-                {
+                if let Some(ledger) = self.memory.get() {
                     ledger.trim_zero(self.grant());
                 }
             }
@@ -3578,9 +3531,6 @@ impl Ctx {
     /// context drops. A fast account within [`RETAIN_SLACK`] of what the result keeps is
     /// left alone, so that a small query never takes the ledger.
     pub(super) fn shrink_retained(&self, result: u64) -> Result<()> {
-        if self.streams {
-            return Ok(());
-        }
         let fast = match self.memory.get() {
             Some(_) => None,
             None if self.grant().is_some() => Some(self.fast.eager.load(Ordering::Acquire)),
@@ -7814,99 +7764,6 @@ mod charge_tests {
             assert_eq!(context.term(id), Some(value.to_term()));
         }
         assert!(inline > 20, "most of the values are inline: {inline}");
-    }
-
-    /// The executors read the accounting mode in at most this many places outside tests.
-    /// Stage 4 of item 453 lowered it as each twin merged, item 827 took the planning
-    /// reads out so that a query plans alike in every mode, and item 1308 Wave 2 removed
-    /// the eager decoding-envelope bypass. The routing of `query_execution_with_plan` and
-    /// the EXISTS key set accumulated across batches remain, with the four reads of the
-    /// flag that decide whether a cursor owner exists, whether a context without an owner
-    /// may keep retained state uncharged, whether an empty release trims the ledger and
-    /// whether a finished query's pool contribution shrinks.
-    const MODE_CHECKS: usize = 6;
-
-    /// Counts the reads of the accounting mode in the non-test sources of the SPARQL
-    /// engine, and fails when they exceed [`MODE_CHECKS`] (decision D9 of item 453). A
-    /// read is a call of `streams()` or `accounting()`, a use of `Accounting::Cursor` or
-    /// `Accounting::Collect`, or a direct read of the `streams` field. The bodies of the
-    /// two accessors and the one write of the field are not reads.
-    #[test]
-    fn the_accounting_mode_is_read_in_a_bounded_number_of_places() {
-        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    sources(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
-        }
-        /// Whether `line` reads the mode, as a word match so that `streams` inside a
-        /// longer name does not count.
-        fn reads_mode(line: &str) -> bool {
-            let code = line.split("//").next().unwrap_or("");
-            if code.contains(".streams()")
-                || code.contains(".accounting()")
-                || code.contains("Accounting::Cursor")
-                || code.contains("Accounting::Collect")
-            {
-                return true;
-            }
-            let mut rest = code;
-            while let Some(at) = rest.find(".streams") {
-                let after = &rest[at + ".streams".len()..];
-                let next = after.chars().next();
-                let word_end = next.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                // `.streams = ` writes the flag, and `.streams()` was counted above
-                let writes =
-                    after.trim_start().starts_with("= ") && !after.trim_start().starts_with("==");
-                if word_end && next != Some('(') && !writes {
-                    return true;
-                }
-                rest = after;
-            }
-            false
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sparql");
-        let mut files = Vec::new();
-        sources(&root, &mut files);
-        let mut sites = Vec::new();
-        for file in files {
-            let name = file.file_name().unwrap().to_string_lossy().into_owned();
-            if name == "tests.rs" || name.ends_with("_tests.rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&file).unwrap();
-            // a file's unit tests follow its code
-            let code = text
-                .find("\n#[cfg(test)]\nmod ")
-                .map_or(text.as_str(), |end| &text[..end]);
-            // the body of `fn accounting` and of `fn streams`, up to their closing brace
-            let mut accessor = false;
-            for (line, content) in code.lines().enumerate() {
-                if name == "ctx.rs" {
-                    if content.starts_with("    pub(super) fn streams(")
-                        || content.starts_with("    pub(super) fn accounting(")
-                    {
-                        accessor = true;
-                    }
-                    if accessor {
-                        accessor = content != "    }";
-                        continue;
-                    }
-                }
-                if reads_mode(content) {
-                    sites.push(format!("{name}:{}", line + 1));
-                }
-            }
-        }
-        assert!(
-            sites.len() <= MODE_CHECKS,
-            "{} reads of the accounting mode, more than {MODE_CHECKS}: {sites:?}",
-            sites.len()
-        );
     }
 
     /// A program compiled before the context has an owner, as in eager planning, is

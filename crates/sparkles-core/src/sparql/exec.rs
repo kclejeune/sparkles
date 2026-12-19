@@ -1080,31 +1080,11 @@ fn described_children(ctx: &Ctx, n: &Node) -> Vec<PlanInfo> {
 /// Why the right side of a join did not run.
 pub(super) const LEFT_EMPTY: &str = "the left side produced no rows";
 
-/// Execute with the result cache: subtrees that are cheap to recompute (leaf scans and
-/// value tables) bypass it; everything else is looked up and stored.
-/// This legacy raw facade returns caller-owned, uncredited storage. Internal
-/// bounded consumers retain execute_materialized's actual owner instead.
-///
-/// The context is shared first when it was not, as [`Ctx::into_shared`] shares it, so
-/// that a LIMIT, an ASK or an EXISTS pattern in `n` reads its input only to the rows it
-/// needs whoever built the context (item 980).
-pub fn execute(ctx: &std::sync::Arc<Ctx>, n: &Node) -> Result<(Table, PlanInfo)> {
-    if ctx.shared().is_none() {
-        ctx.attach_owner();
-    }
-    let (output, info) = execute_materialized(ctx, n)?;
-    Ok((output.table, info))
-}
-pub(super) fn execute_owned(ctx: &Ctx, n: &Node) -> Result<(Materialized<'static>, PlanInfo)> {
-    let (output, info) = execute_owned_inner(ctx, n, contains_algorithm(n))?;
-    Ok((output.into_lease_owned(ctx)?, info))
-}
-pub(crate) fn execute_materialized<'ctx>(
-    ctx: &'ctx Ctx,
-    n: &Node,
-) -> Result<(Materialized<'ctx>, PlanInfo)> {
-    execute_owned_inner(ctx, n, contains_algorithm(n))
-}
+use super::cursor::collect::{Header, collect_with_header};
+/// Compatibility entry point for applications that take ownership of raw columns.
+pub use super::cursor::collect_table as execute;
+use super::cursor::{collect_owned, collect_plan};
+
 pub(super) fn contains_algorithm(n: &Node) -> bool {
     matches!(n.kind, Kind::AlgoCall(_))
         || match &n.kind {
@@ -1120,98 +1100,14 @@ pub(super) fn execute_cursor_count(
     n: &Node,
 ) -> Result<(Materialized<'static>, Vec<PlanInfo>)> {
     if !n.children.is_empty() {
-        let (output, mut info) = execute_owned(ctx, n)?;
+        let (output, mut info) = collect_owned(ctx, n)?;
         if ctx.should_redact_plan() {
             info.redact();
         }
         return Ok((output, info.children));
     }
-    let (output, _) =
-        execute_owned_with_diagnostics(ctx, n, contains_algorithm(n), Header::Cursor)?;
+    let (output, _) = collect_with_header(ctx, n, Header::Cursor)?;
     Ok((output.into_lease_owned(ctx)?, Vec::new()))
-}
-
-/// Who supplies the successful node's plan header. Failures always record
-/// their own diagnostics, including when a cursor owns the successful plan.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Header {
-    Eager,
-    Checked,
-    Cursor,
-}
-
-fn execute_owned_inner<'ctx>(
-    ctx: &'ctx Ctx,
-    n: &Node,
-    algorithm: bool,
-) -> Result<(Materialized<'ctx>, PlanInfo)> {
-    execute_owned_with_diagnostics(ctx, n, algorithm, Header::Eager)
-}
-
-fn execute_owned_with_diagnostics<'ctx>(
-    ctx: &'ctx Ctx,
-    n: &Node,
-    algorithm: bool,
-    header: Header,
-) -> Result<(Materialized<'ctx>, PlanInfo)> {
-    if let Some(branch) = n.graph_singleton() {
-        return execute_owned_with_diagnostics(ctx, branch, algorithm, Header::Checked)
-            .inspect_err(|_| {
-                if let Some(info) = ctx.take_failed(branch) {
-                    ctx.set_failed(n, info);
-                }
-            });
-    }
-    ctx.check()
-        .inspect_err(|_| fail(ctx, n, Instant::now(), Vec::new()))?;
-    let results = &ctx.snap.results;
-    let cacheable = ctx.snap.cacheable && ctx.use_cache && results.enabled() && caches(&n.kind);
-    let key = if cacheable {
-        super::cache::key(n, ctx)
-    } else {
-        None
-    };
-    // the subtree beside its key, whose footprint a reuse proof and the insertion share
-    let plan = super::cache::KeyPlan::new(n);
-    if let Some(k) = &key {
-        let start = Instant::now();
-        let hit = if algorithm {
-            results.get_owned(k, &plan, ctx)?
-        } else {
-            results
-                .get_with_plan(k, &plan, ctx)?
-                .map(Materialized::plain)
-        };
-        if let Some(t) = hit {
-            ctx.produced(t.table.len())?;
-            let mut info = if header == Header::Cursor {
-                PlanInfo::default()
-            } else if header == Header::Checked {
-                let preparation = ctx.source_preparation.as_ref().expect("checked GRAPH");
-                graph_diagnostics::tree(ctx, n, preparation)?
-            } else {
-                describe(ctx, n)
-            };
-            info.actual_rows = t.table.len() as i64;
-            info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
-            info.cached = true;
-            // the subtree it was computed from, which did not run this time
-            info.children = std::mem::take(&mut info.children)
-                .into_iter()
-                .map(|c| c.skip("the result of a parent was read from the result cache"))
-                .collect();
-            return Ok((t, info));
-        }
-    }
-    let (t, mut info) = execute_node(ctx, n, None, algorithm, None, header)?;
-    if let Some(k) = key {
-        info.fidelity_mut().cache_miss = true;
-        // only worth caching when recomputation is not trivially cheap
-        if info.time_ms >= results.min_ms {
-            results.put_with_plan(k, plan, &t.table, ctx);
-        }
-    }
-    Ok((t, info))
 }
 
 /// Whether the result cache keeps the result of a node of `kind`. Leaf scans and value
@@ -1235,11 +1131,12 @@ pub(super) fn caches(kind: &Kind) -> bool {
 }
 
 /// The inputs of an operator, from a caller that produces each child's table itself.
-struct Inputs<'scope, 'ctx> {
-    template: Option<&'scope mut Option<Box<super::lateral_batch::Template>>>,
-    read: &'scope mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
+pub(super) struct Inputs<'scope, 'ctx> {
+    pub(super) whole: bool,
+    pub(super) template: Option<&'scope mut Option<Box<super::lateral_batch::Template>>>,
+    pub(super) read: &'scope mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
     /// Output rows already delivered by earlier batches of this operator.
-    prior_rows: usize,
+    pub(super) prior_rows: usize,
 }
 
 /// Whether `execute_with_inputs` reads every child of a node of this kind only as an
@@ -1273,25 +1170,26 @@ pub(super) fn execute_expansion<'ctx>(
     read: &mut dyn FnMut(usize) -> Result<(Materialized<'ctx>, PlanInfo)>,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
     debug_assert!(reads_inputs(n));
-    execute_node(
+    apply_kernel(
         ctx,
         n,
-        Some(Inputs {
+        Inputs {
             read,
             prior_rows,
             template,
-        }),
-        contains_algorithm(n),
+            whole: false,
+        },
         None,
-        Header::Eager,
+        Header::Full,
     )
 }
 
-fn execute_node<'ctx>(
+/// Apply the physical kernel to inputs supplied by the cursor. A whole input
+/// allows cross-operator shortcuts, a single batch must keep its own boundaries.
+pub(super) fn apply_kernel<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
-    inputs: Option<Inputs<'_, 'ctx>>,
-    algorithm: bool,
+    inputs: Inputs<'_, 'ctx>,
     equality: Option<(VarId, VarId)>,
     header: Header,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
@@ -1332,215 +1230,22 @@ fn execute_node<'ctx>(
             }
         }
     }
-    // The result goes straight to the caller, and the guard keeps the plan only when
-    // `run_node` returns an error, so the success path pays nothing for it.
-    run_node(
-        ctx,
-        n,
-        inputs,
-        start,
-        &mut failing.infos,
-        &mut failing.prepared,
-        header == Header::Cursor,
-        &mut failing.armed,
-        algorithm,
-        equality,
-    )
-}
-
-/// Keeps the plan of a node that failed, as far as it ran (see [`fail`]), when it is
-/// dropped while still armed: `run_node` disarms it just before it succeeds.
-struct Failing<'a> {
-    ctx: &'a Ctx,
-    n: &'a Node,
-    start: Instant,
-    infos: Vec<PlanInfo>,
-    prepared: Option<DiagnosticState>,
-    armed: bool,
-}
-
-struct DiagnosticState {
-    header: PlanInfo,
-    held: Reservation,
-}
-
-impl DiagnosticState {
-    fn finish(mut self, infos: Vec<PlanInfo>) -> PlanInfo {
-        self.header.children = infos;
-        PreparedDiagnostics::attach(&mut self.header, self.held);
-        self.header
-    }
-}
-
-impl Drop for Failing<'_> {
-    fn drop(&mut self) {
-        if self.armed && !std::thread::panicking() {
-            if let Some(mut diagnostic) = self.prepared.take() {
-                diagnostic.header.fidelity_mut().incomplete = true;
-                diagnostic.header.time_ms = self.start.elapsed().as_secs_f64() * 1000.0;
-                if matches!(self.n.kind, Kind::GraphBranches(_)) {
-                    for (branch, info) in self
-                        .n
-                        .graph_diagnostic_children()
-                        .iter()
-                        .zip(&mut self.infos)
-                    {
-                        if let Some(failure) = self.ctx.take_failed(branch) {
-                            *info = failure;
-                        }
-                    }
-                }
-                let mut info = diagnostic.finish(std::mem::take(&mut self.infos));
-                if self.ctx.should_redact_plan() {
-                    info.redact();
-                }
-                self.ctx.set_failed(self.n, info);
-                return;
-            }
-            fail(
-                self.ctx,
-                self.n,
-                self.start,
-                std::mem::take(&mut self.infos),
-            );
-        }
-    }
-}
-
-/// Keep the plan of `n`, which failed after `start` with its first children's plans in
-/// `infos`, for its parent (see [`fail_at`]).
-#[cold]
-fn fail(ctx: &Ctx, n: &Node, start: Instant, infos: Vec<PlanInfo>) {
-    fail_at(ctx, n, start, infos.into_iter().enumerate().collect());
-}
-
-/// Keep the plan of `n`, which failed after `start`, for its parent: the children in
-/// `known` by index, the partial plan of a child that failed, and the others marked as
-/// never run. The node's own counts are unknown, and it is marked incomplete.
-#[cold]
-fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)>) {
-    if let Some(preparation) = &ctx.source_preparation {
-        // Under a prepared source, omit the failed plan immediately when unwinding a
-        // memory/parent refusal so unwind never issues fresh parent reservations while
-        // the failed query's own reservations are still live.
-        if ctx.has_memory_failure() || ctx.has_mem_refusal() {
-            return;
-        }
-        // Otherwise admit the shallow failure header through Preparation instead of
-        // calling unchecked `describe_node` or `PlanInfo::skip`. If Preparation refuses
-        // (for example after a diagnostic budget refusal or cancellation), omit the
-        // failed plan with zero uncharged allocations.
-        let Ok(mut held) = graph_diagnostics::owner(preparation) else {
-            return;
-        };
-        if held.grow_by(size_of::<PlanFidelity>() as u64).is_err() {
-            return;
-        }
-        let Ok(mut info) = graph_diagnostics::leaf(ctx, n, &mut held, None) else {
-            return;
-        };
-        info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
-        info.fidelity_mut().incomplete = true;
-        for (i, c) in n.children.iter().enumerate() {
-            if !known.iter().any(|(k, _)| *k == i)
-                && let Some(p) = ctx.take_failed(c)
-            {
-                known.push((i, p));
-            }
-        }
-        known.sort_by_key(|(i, _)| *i);
-        let child_bytes = known.len().saturating_mul(size_of::<PlanInfo>()) as u64;
-        if held.grow_by(child_bytes).is_err() {
-            return;
-        }
-        let mut children = Vec::new();
-        if children.try_reserve_exact(known.len()).is_err() {
-            return;
-        }
-        children.extend(known.into_iter().map(|(_, p)| p));
-        info.children = children;
-        PreparedDiagnostics::attach(&mut info, held);
-        if ctx.should_redact_plan() {
-            info.redact();
-        }
-        ctx.set_failed(n, info);
-        return;
-    }
-    let mut info = describe(ctx, n);
-    info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
-    info.fidelity_mut().incomplete = true;
-    for (i, c) in n.children.iter().enumerate() {
-        if !known.iter().any(|(k, _)| *k == i)
-            && let Some(p) = ctx.take_failed(c)
-        {
-            known.push((i, p));
-        }
-    }
-    let described = std::mem::take(&mut info.children);
-    info.children = described
-        .into_iter()
-        .enumerate()
-        .map(|(i, d)| match known.iter().position(|(k, _)| *k == i) {
-            Some(at) => known.swap_remove(at).1,
-            None => d.skip("the query stopped before it ran"),
-        })
-        .collect();
-    if ctx.should_redact_plan() {
-        info.redact();
-    }
-    ctx.set_failed(n, info);
-}
-
-// One caller: inlined so that the success path returns its table and plan directly.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn run_node<'ctx>(
-    ctx: &'ctx Ctx,
-    n: &Node,
-    mut inputs: Option<Inputs<'_, 'ctx>>,
-    start: Instant,
-    infos: &mut Vec<PlanInfo>,
-    diagnostics: &mut Option<DiagnosticState>,
-    cursor_header: bool,
-    failing: &mut bool,
-    algorithm: bool,
-    equality: Option<(VarId, VarId)>,
-) -> Result<(Materialized<'ctx>, PlanInfo)> {
+    let infos = &mut failing.infos;
+    let diagnostics = &mut failing.prepared;
+    let cursor_header = header == Header::Cursor;
     // the children's tables count against the memory budget until this operator is done
     let held = ctx.charge(0)?;
     let owned_input = std::cell::Cell::new(false);
     let last_input = std::cell::Cell::new(InputCredit::Plain);
-    let filtered_cross = inputs.is_none().then(|| string_cross_hint(n)).flatten();
-    let checked_diagnostics = diagnostics.is_some();
     let child_header = if checked_diagnostics {
         Header::Checked
     } else {
-        Header::Eager
+        Header::Full
     };
-    let has_inputs = inputs.is_some();
-    let prior_rows = inputs.as_ref().map_or(0, |i| i.prior_rows);
-    let template = inputs.as_mut().and_then(|i| i.template.take());
+    let prior_rows = inputs.prior_rows;
+    let template = inputs.template;
     let mut child = |i: usize, infos: &mut Vec<PlanInfo>| -> Result<Table> {
-        let (mut t, info) = match inputs.as_mut() {
-            Some(inputs) => (inputs.read)(i)?,
-            // A filtered subset is not the unfiltered child's result. In particular,
-            // never look it up or store it under the ordinary Cross cache key. The
-            // logical parent Filter and both complete inputs still cache normally.
-            None if i == 0 && filtered_cross.is_some() => execute_node(
-                ctx,
-                &n.children[i],
-                None,
-                algorithm,
-                filtered_cross,
-                child_header,
-            )?,
-            None => execute_owned_with_diagnostics(
-                ctx,
-                &n.children[i],
-                algorithm && contains_algorithm(&n.children[i]),
-                child_header,
-            )?,
-        };
+        let (mut t, info) = (inputs.read)(i)?;
         infos.push(info);
         let credit = t.adopt_input(ctx, &held)?;
         last_input.set(credit);
@@ -1580,12 +1285,7 @@ fn run_node<'ctx>(
             let mut out = Materialized::empty_fast(ctx, &n.vars, &[])?;
             for (index, branch) in branches.inputs.iter().enumerate() {
                 ctx.check()?;
-                let (rows, info) = execute_owned_with_diagnostics(
-                    ctx,
-                    branch,
-                    algorithm && contains_algorithm(branch),
-                    Header::Checked,
-                )?;
+                let (rows, info) = collect_with_header(ctx, branch, Header::Checked)?;
                 infos[index] = info;
                 let rows = rows.as_table();
                 let count = out
@@ -1641,11 +1341,7 @@ fn run_node<'ctx>(
             }
             None => {
                 // the values are not totally ordered: the generic plan decides
-                let (mut out, info) = execute_owned_inner(
-                    ctx,
-                    &spec.fallback,
-                    algorithm && contains_algorithm(&spec.fallback),
-                )?;
+                let (mut out, info) = collect_plan(ctx, &spec.fallback)?;
                 if out.lease.is_some() {
                     held.adopt(&mut out.lease)?;
                     owned_input.set(true);
@@ -1987,17 +1683,12 @@ fn run_node<'ctx>(
         Kind::OrderBy {
             keys,
             limit: Some(k),
-        } if !has_inputs
+        } if inputs.whole
             && !checked_diagnostics
             && let Some(plan) = deferred_topk(ctx, n, *k) =>
         {
             let input = &plan.group.children[0];
-            let (mut m, input_info) = execute_owned_with_diagnostics(
-                ctx,
-                input,
-                algorithm && contains_algorithm(input),
-                child_header,
-            )?;
+            let (mut m, input_info) = collect_with_header(ctx, input, child_header)?;
             match m.adopt_input(ctx, &held)? {
                 InputCredit::Lease => owned_input.set(true),
                 InputCredit::Fast => {}
@@ -2046,7 +1737,7 @@ fn run_node<'ctx>(
         }
         Kind::Distinct => {
             let union_child = if ctx.opt.sorted_union_distinct
-                && !has_inputs
+                && inputs.whole
                 && !super::demand::numbered_distinct(n)
                 && !n.vars.is_empty()
                 && n.children.len() == 1
@@ -2073,12 +1764,7 @@ fn run_node<'ctx>(
                 let mut total_rows = 0usize;
                 let mut all_sorted = true;
                 for branch in &union_node.children {
-                    let (mut t, info) = execute_owned_with_diagnostics(
-                        ctx,
-                        branch,
-                        algorithm && contains_algorithm(branch),
-                        child_header,
-                    )?;
+                    let (mut t, info) = collect_with_header(ctx, branch, child_header)?;
                     let credit = t.adopt_input(ctx, &held)?;
                     if credit == InputCredit::Plain {
                         held.add(t.table.mem_bytes())?;
@@ -2151,7 +1837,7 @@ fn run_node<'ctx>(
                 Ok(info) => infos.push(info),
                 Err(error) => {
                     if ctx.source_preparation.is_some() {
-                        *failing = false;
+                        failing.armed = false;
                     }
                     return Err(error);
                 }
@@ -2195,7 +1881,7 @@ fn run_node<'ctx>(
             }
         }
         Kind::Group { .. }
-            if !has_inputs
+            if inputs.whole
                 && !checked_diagnostics
                 && let Some((t, info)) = reach_count(ctx, n)? =>
         {
@@ -2204,21 +1890,15 @@ fn run_node<'ctx>(
             t
         }
         Kind::Group { keys, aggs }
-            if !has_inputs
+            if inputs.whole
                 && !checked_diagnostics
-                && filtered_cross.is_none()
                 && let Some((ext, k, e)) = counted_bind(ctx, n) =>
         {
             // The BIND below runs here: its input is read as its own operator would read
             // it, and its rows are counted per distinct input value when they repeat.
             let t0 = Instant::now();
             let input = &ext.children[0];
-            let (mut m, input_info) = execute_owned_with_diagnostics(
-                ctx,
-                input,
-                algorithm && contains_algorithm(input),
-                child_header,
-            )?;
+            let (mut m, input_info) = collect_with_header(ctx, input, child_header)?;
             match m.adopt_input(ctx, &held)? {
                 InputCredit::Lease => owned_input.set(true),
                 InputCredit::Fast => {}
@@ -2594,6 +2274,12 @@ fn run_node<'ctx>(
     } else {
         ctx.check_output(output.table.len(), output.table.width())?;
     }
+    // A whole morsel may outlive this kernel. Carry its actual capacity
+    // through projection, cache insertion and the final result handoff.
+    if inputs.whole && !output.has_credit() {
+        let credit = ctx.charge(super::algosvc::table_capacity(&output.table)?)?;
+        output = Materialized::with_fast(output.table, credit)?;
+    }
     ctx.produced(output.table.len())?;
     if let (Some(diag), Some(note)) = (diagnostics.as_mut(), note.as_deref()) {
         diag.header.description = graph_diagnostics::text(&mut diag.held, |out| {
@@ -2627,8 +2313,151 @@ fn run_node<'ctx>(
     info.actual_rows = output.table.len() as i64;
     info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     info.counters = counters;
-    *failing = false;
+    failing.armed = false;
     Ok((output, info))
+}
+
+/// Keeps the plan of a node that failed, as far as it ran (see [`fail`]), when it is
+/// dropped while still armed: `apply_kernel` disarms it just before it succeeds.
+struct Failing<'a> {
+    ctx: &'a Ctx,
+    n: &'a Node,
+    start: Instant,
+    infos: Vec<PlanInfo>,
+    prepared: Option<DiagnosticState>,
+    armed: bool,
+}
+
+struct DiagnosticState {
+    header: PlanInfo,
+    held: Reservation,
+}
+
+impl DiagnosticState {
+    fn finish(mut self, infos: Vec<PlanInfo>) -> PlanInfo {
+        self.header.children = infos;
+        PreparedDiagnostics::attach(&mut self.header, self.held);
+        self.header
+    }
+}
+
+impl Drop for Failing<'_> {
+    fn drop(&mut self) {
+        if self.armed && !std::thread::panicking() {
+            if let Some(mut diagnostic) = self.prepared.take() {
+                diagnostic.header.fidelity_mut().incomplete = true;
+                diagnostic.header.time_ms = self.start.elapsed().as_secs_f64() * 1000.0;
+                if matches!(self.n.kind, Kind::GraphBranches(_)) {
+                    for (branch, info) in self
+                        .n
+                        .graph_diagnostic_children()
+                        .iter()
+                        .zip(&mut self.infos)
+                    {
+                        if let Some(failure) = self.ctx.take_failed(branch) {
+                            *info = failure;
+                        }
+                    }
+                }
+                let mut info = diagnostic.finish(std::mem::take(&mut self.infos));
+                if self.ctx.should_redact_plan() {
+                    info.redact();
+                }
+                self.ctx.set_failed(self.n, info);
+                return;
+            }
+            fail(
+                self.ctx,
+                self.n,
+                self.start,
+                std::mem::take(&mut self.infos),
+            );
+        }
+    }
+}
+
+/// Keep the plan of `n`, which failed after `start` with its first children's plans in
+/// `infos`, for its parent (see [`fail_at`]).
+#[cold]
+pub(super) fn fail(ctx: &Ctx, n: &Node, start: Instant, infos: Vec<PlanInfo>) {
+    fail_at(ctx, n, start, infos.into_iter().enumerate().collect());
+}
+
+/// Keep the plan of `n`, which failed after `start`, for its parent: the children in
+/// `known` by index, the partial plan of a child that failed, and the others marked as
+/// never run. The node's own counts are unknown, and it is marked incomplete.
+#[cold]
+fn fail_at(ctx: &Ctx, n: &Node, start: Instant, mut known: Vec<(usize, PlanInfo)>) {
+    if let Some(preparation) = &ctx.source_preparation {
+        // Under a prepared source, omit the failed plan immediately when unwinding a
+        // memory/parent refusal so unwind never issues fresh parent reservations while
+        // the failed query's own reservations are still live.
+        if ctx.has_memory_failure() || ctx.has_mem_refusal() {
+            return;
+        }
+        // Otherwise admit the shallow failure header through Preparation instead of
+        // calling unchecked `describe_node` or `PlanInfo::skip`. If Preparation refuses
+        // (for example after a diagnostic budget refusal or cancellation), omit the
+        // failed plan with zero uncharged allocations.
+        let Ok(mut held) = graph_diagnostics::owner(preparation) else {
+            return;
+        };
+        if held.grow_by(size_of::<PlanFidelity>() as u64).is_err() {
+            return;
+        }
+        let Ok(mut info) = graph_diagnostics::leaf(ctx, n, &mut held, None) else {
+            return;
+        };
+        info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+        info.fidelity_mut().incomplete = true;
+        for (i, c) in n.children.iter().enumerate() {
+            if !known.iter().any(|(k, _)| *k == i)
+                && let Some(p) = ctx.take_failed(c)
+            {
+                known.push((i, p));
+            }
+        }
+        known.sort_by_key(|(i, _)| *i);
+        let child_bytes = known.len().saturating_mul(size_of::<PlanInfo>()) as u64;
+        if held.grow_by(child_bytes).is_err() {
+            return;
+        }
+        let mut children = Vec::new();
+        if children.try_reserve_exact(known.len()).is_err() {
+            return;
+        }
+        children.extend(known.into_iter().map(|(_, p)| p));
+        info.children = children;
+        PreparedDiagnostics::attach(&mut info, held);
+        if ctx.should_redact_plan() {
+            info.redact();
+        }
+        ctx.set_failed(n, info);
+        return;
+    }
+    let mut info = describe(ctx, n);
+    info.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+    info.fidelity_mut().incomplete = true;
+    for (i, c) in n.children.iter().enumerate() {
+        if !known.iter().any(|(k, _)| *k == i)
+            && let Some(p) = ctx.take_failed(c)
+        {
+            known.push((i, p));
+        }
+    }
+    let described = std::mem::take(&mut info.children);
+    info.children = described
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| match known.iter().position(|(k, _)| *k == i) {
+            Some(at) => known.swap_remove(at).1,
+            None => d.skip("the query stopped before it ran"),
+        })
+        .collect();
+    if ctx.should_redact_plan() {
+        info.redact();
+    }
+    ctx.set_failed(n, info);
 }
 
 /// Reason string attached to the skipped generic scan child when the vector index answers
@@ -3957,7 +3786,7 @@ fn count_distinct_scan(ctx: &Ctx, spec: &ScanSpec) -> Result<u64> {
     Ok(n)
 }
 
-fn scan<'ctx>(
+pub(super) fn scan<'ctx>(
     ctx: &'ctx Ctx,
     spec: &ScanSpec,
     vars: &[VarId],
@@ -4076,7 +3905,7 @@ pub(super) fn leaf_rows<'ctx>(
             finish(out, Vec::new(), count == names.table.len())
         }
         Kind::Values(_) | Kind::SharedValues(_) | Kind::Empty => {
-            let (t, info) = execute_materialized(ctx, n)?;
+            let (t, info) = collect_plan(ctx, n)?;
             Ok(Some((t, info, true)))
         }
         // the pattern reader stops at the rows asked for, as the cursor's does
@@ -4135,7 +3964,7 @@ pub(super) fn whole_or_refused<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
 ) -> Result<Option<(Materialized<'ctx>, PlanInfo)>> {
-    match execute_materialized(ctx, n) {
+    match collect_plan(ctx, n) {
         Ok(run) => Ok(Some(run)),
         Err(Error::BudgetExceeded(b))
             if matches!(
@@ -6914,7 +6743,7 @@ fn kept_order_iter<'a>(
 /// A single variable value-equality over two independent, certainly-bound inputs.
 /// This is an execution hint, not an RDF-term join or an algebra rewrite. The
 /// original FILTER is evaluated after candidate generation in every case.
-fn string_cross_hint(n: &Node) -> Option<(VarId, VarId)> {
+pub(super) fn string_cross_hint(n: &Node) -> Option<(VarId, VarId)> {
     let Kind::Filter(es) = &n.kind else {
         return None;
     };
@@ -19109,7 +18938,7 @@ mod paid_eager_producer_tests {
             );
             node.children.push(child);
             let before = super::super::query_memory::LEDGER_OPS.with(|n| n.get());
-            let output = execute_materialized(&ctx, &node).unwrap().0;
+            let output = collect_plan(&ctx, &node).unwrap().0;
             assert_eq!(output.table.len, 1);
             assert_eq!(output.table.cols[0].capacity(), 2);
             assert_eq!(
@@ -19151,7 +18980,7 @@ mod paid_eager_producer_tests {
             "review slice".into(),
         );
         node.children.push(child);
-        let (output, _) = execute_materialized(&ctx, &node).unwrap();
+        let (output, _) = collect_plan(&ctx, &node).unwrap();
         assert_eq!(output.table.cols, [vec![expected]]);
         assert_eq!(
             ctx.live_bytes(),
@@ -19250,7 +19079,7 @@ mod paid_eager_producer_tests {
         let expected = super::super::algosvc::table_capacity(&table).unwrap();
         ctx.mem_limit = expected;
         let node = Node::leaf(Kind::Values(table), vec![0], 1.0, "paid values".into());
-        let (output, _) = execute_owned_inner(&ctx, &node, false).unwrap();
+        let (output, _) = collect_plan(&ctx, &node).unwrap();
         assert_eq!(output.table.cols, [vec![Id::UNDEF]]);
         assert_eq!(
             ctx.live_bytes(),
@@ -19433,7 +19262,7 @@ mod paid_eager_producer_tests {
             "paid projection".into(),
         );
         node.children.push(child);
-        let (output, _) = execute_owned_inner(&ctx, &node, false).unwrap();
+        let (output, _) = collect_plan(&ctx, &node).unwrap();
         assert_eq!(output.table.cols, [vec![Id::UNDEF]]);
         assert_eq!(
             ctx.live_bytes(),

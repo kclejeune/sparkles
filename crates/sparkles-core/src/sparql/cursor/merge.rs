@@ -1855,7 +1855,7 @@ mod tests {
             optional(values(vec![0, 2], &middle), values(vec![0, 3], &right)),
         );
         let expected = rows(
-            &exec::execute_materialized(&context(u64::MAX), &node)
+            &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                 .unwrap()
                 .0
                 .table,
@@ -1971,7 +1971,9 @@ mod tests {
                 node.children.swap(0, 1);
             }
             let eager = context(1 << 20);
-            let expected = exec::execute_materialized(&eager, &node).unwrap().0;
+            let expected = crate::sparql::cursor::collect_plan(&eager, &node)
+                .unwrap()
+                .0;
             let work = eager.rows_produced();
             assert_eq!(work, 4);
             for limit in [work, work - 1] {
@@ -2117,7 +2119,7 @@ mod tests {
             values(vec![0, 1], &side(0)),
             values(vec![0, 2], &side(100_000)),
         );
-        let expected = exec::execute_materialized(&context(u64::MAX), &node)
+        let expected = crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
             .unwrap()
             .0
             .table
@@ -2167,7 +2169,12 @@ mod tests {
                 join(other, nested)
             };
             let eager = context(u64::MAX);
-            let expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            let expected = rows(
+                &crate::sparql::cursor::collect_plan(&eager, &node)
+                    .unwrap()
+                    .0
+                    .table,
+            );
             for cap in [32, 127] {
                 let ctx = context_with_spill(128 << 10, Some(&spill));
                 let mut op =
@@ -2418,7 +2425,12 @@ mod tests {
             for cap in [1, 2, 3, 4096] {
                 let ctx = context(1 << 20);
                 let node = join(values(vec![0, 1, 2], left), values(vec![0, 1, 3], right));
-                let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
+                let expected = rows(
+                    &crate::sparql::cursor::collect_plan(&ctx, &node)
+                        .unwrap()
+                        .0
+                        .table,
+                );
                 let mut op =
                     Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
                 assert!(!op.materializes);
@@ -2470,7 +2482,12 @@ mod tests {
                     node.kind = Kind::LeftJoin { expr: None };
                 }
                 assert_eq!(native_merge_key(&ctx, &node), Some(0));
-                let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
+                let expected = rows(
+                    &crate::sparql::cursor::collect_plan(&ctx, &node)
+                        .unwrap()
+                        .0
+                        .table,
+                );
                 let mut op =
                     Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
                 assert!(matches!(op.state, super::super::State::Merge(_)));
@@ -2552,7 +2569,12 @@ mod tests {
             };
             let ctx = context(1 << 20);
             assert_eq!(native_merge_key(&ctx, &node), Some(0));
-            let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
+            let expected = rows(
+                &crate::sparql::cursor::collect_plan(&ctx, &node)
+                    .unwrap()
+                    .0
+                    .table,
+            );
             let passing = expected.iter().filter(|row| !row[row.len() - 1].is_undef());
             assert!(passing.count() > 0 && expected.len() > lr.len() / 2);
             for cap in [1, 2, 3, 4, 7, 4096] {
@@ -2703,7 +2725,7 @@ mod tests {
                 expr: Some(condition.clone()),
             };
             let expected = rows(
-                &exec::execute_materialized(&context(u64::MAX), &node)
+                &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                     .unwrap()
                     .0
                     .table,
@@ -2791,7 +2813,7 @@ mod tests {
             expr: Some(condition.clone()),
         };
         let expected = rows(
-            &exec::execute_materialized(&context(u64::MAX), &node)
+            &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                 .unwrap()
                 .0
                 .table,
@@ -2881,7 +2903,7 @@ mod tests {
                 expr: Some(condition.clone()),
             };
             let expected = rows(
-                &exec::execute_materialized(&context(u64::MAX), &node)
+                &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                     .unwrap()
                     .0
                     .table,
@@ -3700,7 +3722,12 @@ mod tests {
                     node.sorted = vec![0];
                     node.children = vec![left, values(vec![0, 2], right)];
                     assert_eq!(native_merge_key(&ctx, &node), Some(0));
-                    let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
+                    let expected = rows(
+                        &crate::sparql::cursor::collect_plan(&ctx, &node)
+                            .unwrap()
+                            .0
+                            .table,
+                    );
                     let mut op =
                         Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
                             .unwrap();
@@ -3773,7 +3800,12 @@ mod tests {
         );
         let ctx = context(1 << 20);
         assert_eq!(native_merge_key(&ctx, &node), None);
-        let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
+        let expected = rows(
+            &crate::sparql::cursor::collect_plan(&ctx, &node)
+                .unwrap()
+                .0
+                .table,
+        );
         let mut op =
             Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization).unwrap();
         assert!(matches!(op.state, super::super::State::Binary(_)));
@@ -3956,7 +3988,7 @@ mod tests {
                     node.kind = Kind::LeftJoin { expr };
                 }
                 let expected = rows(
-                    &exec::execute_materialized(&context(u64::MAX), &node)
+                    &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                         .unwrap()
                         .0
                         .table,
@@ -4049,7 +4081,7 @@ mod tests {
         let node = make_node(condition.clone());
         assert_eq!(node.vars, vec![0, 1, 2]);
         let expected = rows(
-            &exec::execute_materialized(&context(u64::MAX), &node)
+            &crate::sparql::cursor::collect_plan(&context(u64::MAX), &node)
                 .unwrap()
                 .0
                 .table,
@@ -4176,7 +4208,7 @@ mod tests {
             expr: Some(condition.clone()),
         };
         let first_run_expected = rows(
-            &exec::execute_materialized(&context(u64::MAX), &first_run_node)
+            &crate::sparql::cursor::collect_plan(&context(u64::MAX), &first_run_node)
                 .unwrap()
                 .0
                 .table,
@@ -4849,7 +4881,7 @@ mod tests {
         assert_eq!(node.vars.len(), 31);
 
         let expected = rows(
-            &exec::execute_materialized(&make_ctx(u64::MAX, false), &node)
+            &crate::sparql::cursor::collect_plan(&make_ctx(u64::MAX, false), &node)
                 .unwrap()
                 .0
                 .table,

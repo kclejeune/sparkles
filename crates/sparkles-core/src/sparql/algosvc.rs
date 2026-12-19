@@ -3106,7 +3106,7 @@ mod projection_capacity_tests {
             {
                 let warm = Ctx::new(snapshot.clone());
                 let node = adapter(&warm);
-                drop(super::super::exec::execute_owned(&warm, &node).unwrap());
+                drop(super::super::cursor::collect_owned(&warm, &node).unwrap());
             }
             let ctx = Ctx::new(snapshot.clone());
             let node = adapter(&ctx);
@@ -3140,7 +3140,7 @@ mod projection_capacity_tests {
                 },
                 None,
             );
-            let (out, info) = super::super::exec::execute_owned(&ctx, &node).unwrap();
+            let (out, info) = super::super::cursor::collect_owned(&ctx, &node).unwrap();
             drop(hook);
             assert!(!info.cached);
             assert!(ctx.use_cache);
@@ -3265,7 +3265,7 @@ mod projection_capacity_tests {
                     assert_eq!(spec.proj.graph, GraphFilter::One(ids[2].0));
                 }
             }
-            let (out, _) = super::super::exec::execute_owned(&ctx, &node).unwrap();
+            let (out, _) = super::super::cursor::collect_owned(&ctx, &node).unwrap();
             if case == 2 {
                 assert_eq!(out.table.len, 0);
             } else {
@@ -3292,7 +3292,7 @@ mod projection_capacity_tests {
         let snapshot = store.snapshot();
         let peak = {
             let ctx = Ctx::new(snapshot.clone());
-            let (out, info) = super::super::exec::execute_owned(&ctx, &adapter(&ctx)).unwrap();
+            let (out, info) = super::super::cursor::collect_owned(&ctx, &adapter(&ctx)).unwrap();
             let mut leaves = Vec::new();
             algo_infos(&info, &mut leaves);
             let peak = leaves[0].counters.as_ref().unwrap()["peakBytes"]
@@ -3307,7 +3307,7 @@ mod projection_capacity_tests {
         // Warm the exact cached projection path before measuring its own peak.
         let warm_peak = {
             let ctx = Ctx::new(snapshot.clone());
-            let (_out, info) = super::super::exec::execute_owned(&ctx, &adapter(&ctx)).unwrap();
+            let (_out, info) = super::super::cursor::collect_owned(&ctx, &adapter(&ctx)).unwrap();
             let mut leaves = Vec::new();
             algo_infos(&info, &mut leaves);
             leaves[0].counters.as_ref().unwrap()["peakBytes"]
@@ -3338,7 +3338,7 @@ mod projection_capacity_tests {
                 .unwrap();
             let planned_live = ctx.memory().live.load(Ordering::Acquire);
             let planned_local = ctx.local_len();
-            let result = super::super::exec::execute_owned(&ctx, &node);
+            let result = super::super::cursor::collect_owned(&ctx, &node);
             if short {
                 assert!(
                     matches!(result,Err(Error::BudgetExceeded(e)) if e.kind==crate::error::BudgetKind::Memory)
@@ -3371,7 +3371,7 @@ mod projection_capacity_tests {
                 ctx.memory().live.load(Ordering::Acquire),
                 planned_live + retained
             );
-            let second = super::super::exec::execute_owned(&ctx, &node);
+            let second = super::super::cursor::collect_owned(&ctx, &node);
             assert_eq!(second.is_err(), short);
             drop(second);
             assert_eq!(
@@ -3481,7 +3481,7 @@ mod projection_capacity_tests {
             // Independent warm caller ends before the two measured owners begin.
             {
                 let ctx = Ctx::new(snapshot.clone());
-                drop(super::super::exec::execute_owned(&ctx, &adapter(&ctx)).unwrap());
+                drop(super::super::cursor::collect_owned(&ctx, &adapter(&ctx)).unwrap());
             }
             let pool = QueryPool::new(64 << 20);
             let a = Arc::new(pool.empty_grant());
@@ -3492,7 +3492,7 @@ mod projection_capacity_tests {
             };
             let mut ctx = Ctx::new(snapshot.clone());
             ctx.set_grant(Some(a.clone()));
-            let (first, info) = super::super::exec::execute_owned(&ctx, &adapter(&ctx)).unwrap();
+            let (first, info) = super::super::cursor::collect_owned(&ctx, &adapter(&ctx)).unwrap();
             let mut leaves = Vec::new();
             algo_infos(&info, &mut leaves);
             assert_eq!(
@@ -3503,7 +3503,7 @@ mod projection_capacity_tests {
             let live = ctx.memory().live.load(Ordering::Acquire);
             let held_a = a.used();
             ctx.reconfigure_grant(Some(b.clone()));
-            let (second, info) = super::super::exec::execute_owned(&ctx, &adapter(&ctx)).unwrap();
+            let (second, info) = super::super::cursor::collect_owned(&ctx, &adapter(&ctx)).unwrap();
             let mut leaves = Vec::new();
             algo_infos(&info, &mut leaves);
             assert_eq!(
@@ -4154,7 +4154,7 @@ mod projection_capacity_tests {
             )
             .unwrap();
             let (out, _) =
-                super::super::exec::execute_owned(&prepared.ctx, &prepared.node).unwrap();
+                super::super::cursor::collect_owned(&prepared.ctx, &prepared.node).unwrap();
             assert!(
                 out.lease.as_ref().is_some_and(|l| l.service.is_none()),
                 "{q}"
@@ -4197,7 +4197,8 @@ mod projection_capacity_tests {
         drop(first);
         assert_eq!(grant.used(), 0);
         let prepared = super::super::prepare_query(s.snapshot(), &parsed, &options, None).unwrap();
-        let (out, info) = super::super::exec::execute_owned(&prepared.ctx, &prepared.node).unwrap();
+        let (out, info) =
+            super::super::cursor::collect_owned(&prepared.ctx, &prepared.node).unwrap();
         assert!(info.cached);
         assert_eq!(out.table.cols, expected.cols);
         assert_eq!(
@@ -4678,7 +4679,7 @@ mod graph_variable_tests {
         let node = planner
             .plan(pattern, &ActiveGraph::Var(ctx.var("g")), Vec::new())
             .unwrap();
-        let (out, _) = super::super::exec::execute_owned(&ctx, &node).unwrap();
+        let (out, _) = super::super::cursor::collect_owned(&ctx, &node).unwrap();
         let name = |id: Id| -> String {
             if let Some(i) = (0..10).find(|&i| Id::from_i64(i) == Some(id)) {
                 return i.to_string();

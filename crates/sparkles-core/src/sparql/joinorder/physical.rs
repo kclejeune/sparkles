@@ -164,7 +164,7 @@ fn replan_only_complete_sorted_inputs_before_emission() {
     assert!(!replan(&ctx, &node, &l, &r).unwrap());
     node.children[0].est = 1.0;
     assert!(replan(&ctx, &node, &l, &r).unwrap());
-    let (result, _) = exec::execute_materialized(&ctx, &node).unwrap();
+    let (result, _) = crate::sparql::cursor::collect_plan(&ctx, &node).unwrap();
     assert_eq!(result.as_table().cols, l.cols);
     node.sorted.push(key);
     assert!(!replan(&ctx, &node, &l, &r).unwrap());

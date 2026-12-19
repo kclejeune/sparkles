@@ -1303,7 +1303,7 @@ mod tests {
             assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
             let hold =
                 OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
-            let err = crate::sparql::exec::execute(&ctx, &node).err();
+            let err = crate::sparql::cursor::collect_table(&ctx, &node).err();
             assert!(
                 matches!(
                     err,
@@ -1343,7 +1343,7 @@ mod tests {
             let ctx = make_ctx(1 << 20, probe.clone());
             assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
             let baseline = ctx.memory().live.load(Ordering::Relaxed);
-            let err = crate::sparql::exec::execute(&ctx, &node).err();
+            let err = crate::sparql::cursor::collect_table(&ctx, &node).err();
             assert!(
                 matches!(&err, Some(Error::Service(m)) if m.contains("sentinel: reached resolve")),
                 "eager SERVICE must reach resolve under generous budget, got {err:?}"

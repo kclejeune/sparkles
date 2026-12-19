@@ -2851,7 +2851,7 @@ fn run_delete_insert(
                 | super::plan::Kind::SharedValues(_)
                 | super::plan::Kind::Empty
         ) {
-            let (input, _) = super::exec::execute_materialized(&ctx, &node)?;
+            let (input, _) = super::cursor::collect_plan(&ctx, &node)?;
             apply_batch(&input.table)
         } else {
             super::cursor::drain(&ctx, &node, &mut apply_batch)
@@ -3920,7 +3920,7 @@ mod hoist_stream_differential_tests {
                 let ctx = ctx.into_shared();
                 let plan_depth = crate::sparql::depth::check_plan(node.depth())?;
                 let (input, _) = crate::sparql::depth::with_stack(plan_depth, || {
-                    crate::sparql::exec::execute_materialized(&ctx, &node)
+                    crate::sparql::cursor::collect_plan(&ctx, &node)
                 })?;
                 let table = &input.table;
                 ctx.check()?;

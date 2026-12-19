@@ -2150,6 +2150,10 @@ impl QueryMemoryLedger {
             return Ok(());
         }
     }
+    pub(super) fn tracks_live(&self) -> bool {
+        self.lock().cursor
+    }
+
     pub(crate) fn check_cursor_transition(&self) -> Result<()> {
         if self.lock().calls != 0 {
             return Err(Error::invalid(
@@ -3174,10 +3178,10 @@ mod tests {
         let mut ctx = context();
         let ctl = Control::for_query(&ctx, u64::MAX).unwrap();
         assert!(ctx.enable_cursor_accounting().is_err());
-        assert!(!ctx.streams());
+        assert!(!ctx.memory().tracks_live());
         drop(ctl);
         ctx.enable_cursor_accounting().unwrap();
-        assert!(ctx.streams());
+        assert!(ctx.memory().tracks_live());
     }
     #[test]
     fn shared_service_frames_transfer_retire_and_close_without_query_release() {
@@ -3286,7 +3290,7 @@ mod tests {
         );
         drop(ctl);
         ctx.enable_cursor_accounting().unwrap();
-        assert!(ctx.streams());
+        assert!(ctx.memory().tracks_live());
     }
     #[test]
     fn concurrent_native_admission_peak_excludes_rejected_pending_capacity() {

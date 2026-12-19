@@ -1094,7 +1094,7 @@ fn prepare(
     // warm-up, while cursor batches use the state on the plan.
     let mut local = KeySet::empty(keys.len());
     let warmup = warmup.filter(|_| ctx.shared().is_some());
-    let mut cursor_seen = (warmup.is_none() && ctx.streams()).then(|| decor.seen.lock());
+    let mut cursor_seen = (warmup.is_none() && ctx.shared().is_some()).then(|| decor.seen.lock());
     let mut cumulative = if let Some(warmup) = warmup {
         let ptr = std::ptr::from_ref(spec) as usize;
         Some(warmup.seen.entry(ptr).or_default())
@@ -1213,7 +1213,7 @@ fn prepare(
         retained: None,
     };
     let node = plan.node.clone();
-    let built = match ctx.cursor_owner() {
+    let built = match ctx.shared() {
         Some(owner) => build_streaming(&owner, &node, meta),
         None => build(ctx, &node, meta),
     };
@@ -1270,7 +1270,7 @@ fn build(ctx: &Ctx, node: &Node, mut meta: KeyMeta<'_>) -> Result<Build> {
     // Compatibility estimates drop after the input backing. An actual paid
     // materialization keeps its own owner and must not be charged a second time.
     let held = ctx.charge(0)?;
-    let (input, _) = super::depth::guard_exists(|| super::exec::execute_materialized(ctx, node))?;
+    let (input, _) = super::depth::guard_exists(|| super::cursor::collect_plan(ctx, node))?;
     let t = &input.table;
     if !input.has_credit() {
         held.add(t.mem_bytes())?;
