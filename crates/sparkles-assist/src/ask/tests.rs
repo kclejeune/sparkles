@@ -261,8 +261,6 @@ fn answers_and_summarizes() {
     assert_eq!(out["usage"]["complexity"]["score"], 1);
 }
 
-/// The wire representation matters. A shared substring inside two distinct user
-/// messages does not give a message-based cache a reusable turn.
 #[test]
 fn gemini_reorders_predicates_and_defers_evidence_without_changing_the_fallback() {
     let mut ctx = QuestionContext::default();
@@ -282,6 +280,8 @@ fn gemini_reorders_predicates_and_defers_evidence_without_changing_the_fallback(
     );
 }
 
+/// The wire representation matters. A shared substring inside two distinct user
+/// messages does not give a message-based cache a reusable turn.
 #[test]
 fn gemini_reuses_complete_grounding_question_and_repair_messages() {
     let s = server(ORG);
