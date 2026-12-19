@@ -6810,6 +6810,14 @@ impl Scan {
             // The batches of one block share it and one charge of its decoded columns,
             // which last while any of them is held.
             let bytes = block.decoded_bytes() + 512;
+            // Dictionary terms have no fixed decoded-size limit. Under a
+            // finite budget avoid pinning more column storage than an owned
+            // batch would need. No row has been published or counted yet.
+            let owned = (end - base.row) as u64 * vars.len() as u64 * size_of::<Id>() as u64;
+            if ctx.mem_limit != u64::MAX && bytes > owned + 512 {
+                base.unshare();
+                return Ok(SharedAttempt::Unsupported);
+            }
             let batch = match &base.shared {
                 Some(shared) => {
                     let shared = shared.clone();
@@ -8038,6 +8046,47 @@ mod tests {
             "the finished scans still hold their blocks: live {}",
             cursor.ctx.live_bytes()
         );
+    }
+
+    #[test]
+    fn bounded_root_scan_leaves_room_for_a_large_first_term() {
+        use crate::io::Source;
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut data = format!("<urn:s00000> <urn:p> \"{}\" .\n", "v".repeat(600 << 10));
+        for i in 1..40_000 {
+            data.push_str(&format!("<urn:s{i:05}> <urn:p> \"v\" .\n"));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        for kib in [1152, 1216, 1280, 1344] {
+            let opts = QueryOptions {
+                max_memory_bytes: Some(kib << 10),
+                no_cache: true,
+                ..Default::default()
+            };
+            let mut cursor = select_cursor(
+                store.snapshot(),
+                "SELECT ?s ?v { ?s <urn:p> ?v }",
+                &opts,
+                &CursorOptions {
+                    batch_rows: 4096,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let batch = cursor.next_batch().unwrap().unwrap();
+            assert!(matches!(batch.inner.buffer, BatchBuffer::Owned(_)));
+            let value = batch.term(0, 1).unwrap().unwrap();
+            assert!(
+                matches!(value.as_term(), oxrdf::Term::Literal(l) if l.value().len() == 600 << 10)
+            );
+        }
     }
 
     /// A root scan that hands out shared batches keeps the block it reads, charged, while
