@@ -233,8 +233,27 @@ impl Parameter {
         // Reserve lexical conversion, short-prefix validation, one real prefix
         // expansion, and parser copies before converting each value. Only the
         // resulting RDF term outlives this scratch.
+        //
+        // For `Term` and untyped `Literal`, `sparql_term` parses `VALUES ?v { text }`
+        // and `spargebra` materializes every row before arity is checked. Each
+        // `DataBlockValue` token occupies at least 2 bytes (e.g. `"0 "`, `"+0"`,
+        // `""`, `<>`), so reserve conservatively for up to `(text / 2) + 1` rows
+        // (including `Vec` growth headroom and per-term heap allocation).
+        let values_rows_bytes = if matches!(self.kind, ParamType::Term | ParamType::Literal)
+            && self.datatype.is_none()
+        {
+            let row_bytes = std::mem::size_of::<Vec<Option<spargebra::term::GroundTerm>>>()
+                .saturating_add(std::mem::size_of::<Option<spargebra::term::GroundTerm>>())
+                .saturating_add(64) as u64;
+            ((text as u64) / 2)
+                .saturating_add(1)
+                .saturating_mul(row_bytes.saturating_mul(2))
+        } else {
+            0
+        };
         (text as u64)
             .saturating_mul(12)
+            .saturating_add(values_rows_bytes)
             .saturating_add(extra.saturating_mul(4))
             .saturating_add(256)
     }

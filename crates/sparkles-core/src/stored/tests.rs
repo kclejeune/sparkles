@@ -1323,7 +1323,7 @@ fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
     for payload in [spaced, tight_delims, adjacent_numeric, trailing_literal] {
         let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
         let params = given(json!({ "v": payload }));
-        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let prep = Preparation::new(Control::none(), 256 * 1024).unwrap();
         let mut held = prep.reserve(0).unwrap();
         let err = definition
             .bind_prepared(&params, &store, &mut held)
@@ -1336,6 +1336,30 @@ fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
             REAL_PREFIX_PARSES.load(Ordering::Relaxed),
             before,
             "multi-term payload must not reach real-prefix expansion"
+        );
+    }
+
+    // Dense multi-term input without prefixes (e.g. `"0 ".repeat(1600)`) would
+    // materialize >= 76 KiB of VALUES rows before arity checks run; admission
+    // must conservatively reserve for row storage and refuse under a 64 KiB grant
+    // before invoking the parser.
+    {
+        let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
+        let dense = "0 ".repeat(1600);
+        let params = given(json!({ "v": dense }));
+        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let err = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded for dense multi-term input under 64 KiB grant, got {err:?}"
+        );
+        assert_eq!(
+            REAL_PREFIX_PARSES.load(Ordering::Relaxed),
+            before,
+            "budget-refused dense input must not reach real-prefix expansion"
         );
     }
 
