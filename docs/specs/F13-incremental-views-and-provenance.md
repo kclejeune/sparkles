@@ -880,9 +880,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 Item 1101 delivered [bounded settling and draining across mode changes](#view-read-deadlines-across-mode-changes).
-Items 1346–1348 track remaining grant containment work. The maintained operator
-and online witness machinery supply inputs for future offline certificates in
-[item 1732](../ROADMAP-DETAILS.md#tier-5-backlog).
+Items 224, 430, 507, 545 and 1346–1348 shipped in `b38dc82ea` (see
+[Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)).
+The maintained operator and online witness machinery supply inputs for future offline
+certificates in [item 1732](../ROADMAP-DETAILS.md#tier-5-backlog).
 
 **Phase 1 delivered on 2026-10-24.** Item 413, the load-time checks and the split of the
 runtime into modules, was delivered on 2026-10-31, and so were the internal circuits of
@@ -1003,8 +1004,8 @@ of Phases 2 and 3 is not built, and [ROADMAP](../ROADMAP.md) item 17 tracks it a
   (§8.3) are left to item 223. The worker starts on first use in the library and when the
   server opens the dataset, so a view never attaches before the server's policy can
   resolve its principal.
-- `--max-live-queries` and `--max-live-queries-per-principal` count per dataset, not per
-  server.
+- `--max-live-queries` and `--max-live-queries-per-principal` are enforced server-wide
+  across all open datasets through a shared `LiveAdmission` handle (item 224).
 - An SSE row is `{"values": [...]}` with one SPARQL JSON term or `null` per variable, and
   `count` when it is not 1. ASK streams `{commit, value}`. A stream ends with an
   `access-changed` error on a policy reload or when the stream's own session or token
@@ -1192,7 +1193,8 @@ the circuits.
   is checkpointed too. The fingerprint covers the compiler version, the id, the
   normalized query, the access, the sink and whether the default graph is the union of
   the named graphs, so a changed spec or setting builds the circuit again. View
-  checkpoints do not cover the union setting, which item 507 adds. A file of
+  checkpoints originally omitted the union setting; item 507 closed this gap (see
+  [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)). A file of
   another format is left in place and the circuit is built from the data, which a test
   checks. A checkpoint is never written over a file of another format at the same
   commit, for views as well.
@@ -1870,8 +1872,9 @@ not attached, because it is suspended, failed to attach or waits for the next ro
 no principal resolved under the current policy, so it is decided as a view that reads
 every quad. Only an unrestricted caller or a `view:{name}` grant reads it then, and a
 contained caller is refused until the view is attached again, including the moment after
-a policy reload or a new host while the next round attaches it. Item 1348 tracks deciding
-such a view on its principal under the current policy. Decisions are cached per
+a policy reload or a new host while the next round attaches it. Item 1348 subsequently
+closed this by deciding detached views on their principal under the current policy with
+redacted errors (see [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)). Decisions are cached per
 view name, caller grant set and principal grant set, and whether the caller's guards are
 decided at each snapshot. An entry is found by a hash of all four and used only when all
 four are equal to the request's, so a change of the caller's grants, of the view's
@@ -1958,14 +1961,45 @@ the JSON audit lines, the records of allowed and refused management including an
 callers with dataset visibility, metadata decided on the state it reports across a
 replacement, and the reduced reason of a suspended view.
 
-The comparison of IRI patterns is incomplete. A caller pattern with literal text between
-two `*`, such as `http://*/data/*`, proves no containment of another pattern, and an
-excluded pattern or guard of the caller that may overlap a principal's pattern refuses
-unless the principal excludes it too. Such reads are refused rather than allowed, and
-[ROADMAP](../ROADMAP.md) item 1346 tracks a complete pattern comparison. Callers whose
+The initial comparison of IRI patterns was incomplete. A caller pattern with literal text between
+two `*`, such as `http://*/data/*`, proved no containment of another pattern, and an
+excluded pattern or guard of the caller that might overlap a principal's pattern refused
+unless the principal excluded it too. Item 1346 closed complete IRI-pattern comparison
+with bounded glob-automaton containment. Callers whose
 guards bind under a pattern protection, patterns that `Protection::stable` cannot
-prove stable, and protections whose patterns use `MIN` or `MAX` are refused containment
-too, and item 1347 tracks deciding them without that refusal.
+prove stable, and protections whose patterns use `MIN` or `MAX` were also refused
+containment until item 1347 added build-time mask snapshot containment (see
+[Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)).
+
+### Global caps, lazy streaming and snapshot containment
+
+Wave D7 (`b38dc82ea`: `329b2b1e3`, `ad519cf43`) closed items 224, 430, 507, 545, 1346,
+1347 and 1348 and added the change-ring attach/detach regression for item 226:
+
+- **Server-wide live-query caps (item 224).** `RuntimeOptions::live_admission` in
+  `crates/sparkles-incremental/src/live.rs` enforces `--max-live-queries` and
+  `--max-live-queries-per-principal` globally across all open datasets and releases
+  slots after drops and failed subscriptions.
+- **Lazy chunked `ViewRows` streaming (item 430).** `ViewChunks` in
+  `crates/sparkles-incremental/src/runtime/chunks.rs` and `crates/sparkles/src/cursor.rs`
+  stream library `ViewRows` reads in bounded chunks under memory admission without
+  materializing the full result table at once.
+- **Checkpoint fingerprinting and zero-length `*` paths (items 507, 545).** View
+  checkpoint fingerprints now cover `union_default_graph` in both directions, and
+  `crates/sparkles-incremental/src/ops/path.rs` propagates graph-existence changes to
+  zero-length `*` paths without disclosing hidden named-graph data.
+- **Exact IRI-pattern, snapshot and detached containment (items 1346, 1347, 1348).**
+  `crates/sparkles-incremental/src/runtime/contain.rs` implements a bounded glob
+  containment automaton verified against enumeration for multi-wildcard patterns and
+  exclusions. `crates/sparkles-incremental/src/runtime/auth.rs` and
+  `crates/sparkles-incremental/src/runtime/support.rs` capture build-time mask
+  publication snapshots so callers whose guards bind under pattern protections decide
+  containment per snapshot, and detached, suspended or reloading views resolve their
+  principal under the current policy while redacting detached error details.
+- **Change-ring attach/detach regression (item 226).** `change_ring_follows_view_live_and_internal_consumers`
+  in `crates/sparkles-incremental/src/internal_tests.rs` verifies that the commit-path
+  change ring captures deltas only while views, live queries or internal circuits
+  subscribe. Quiet Intel or qualified write-screen verification remains open under item 226.
 
 ### Scope changes
 

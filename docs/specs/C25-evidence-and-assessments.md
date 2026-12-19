@@ -444,9 +444,11 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 The delivered scope includes settings, cross-dataset holds, historical
 configuration and selectors, resolution rebuilds, support-aware accepted
-projections, claim proposition indexing, CLI policies and dependent reports.
-Items 81 and 340 track wider adoption. Items 1315 and 1316 track release and
-scheduled reconciliation, 781 refusal coverage, and 809 stale report marking.
+projections, claim proposition indexing, CLI policies, dependent reports,
+handover adoption queries (item 81), refusal coverage (item 781), stale report
+marking (item 809), deleted-origin foreign-hold release (item 1315) and
+scheduled reconciliation (item 1316). Item 340 tracks maintained-analysis
+integration.
 
 Phase 1 delivers the version 1 RDF resource profile under
 [`crates/sparkles/resources/evidence/v1`](../../crates/sparkles/resources/evidence/v1/README.md).
@@ -2360,8 +2362,8 @@ finding the changes that the principal's feed cannot show.
 
 A rewrite spends tokens within `tokensPerDay` like any other. When the budget stops a
 run, a report waiting for its rewrite keeps its earlier citations, which name what it
-read at its `gr:sourceCommit`, until a later run writes it. Roadmap item 809 marks such
-a report `stale` while it waits.
+read at its `gr:sourceCommit`, until a later run writes it; item 809 closed this gap by
+marking such a budget-deferred report `stale` when cited evidence has ended while it waits.
 
 #### Reading reports
 
@@ -2574,11 +2576,13 @@ include the originating dataset for foreign holds.
 A hold stays while either dataset is unavailable or ambiguously registered.
 A pending or refused registration with an unknown UUID prevents automatic release
 until the catalog can establish the hold's origin.
-Deleting the origin leaves the foreign hold for an administrator to release until
-item 1315 adds durable cleanup. Automatic reconciliation currently runs after
-proposals publish on the target or acquire holds there. Item 1316 tracks scheduled
-cleanup and an index for large historical scans. A foreign hold also stays if its
-origin can recover an unpublished receipt or its history cannot be checked within
+Deleting a dataset records its completed deletion by dataset UUID in the catalog
+registry so foreign holds on other datasets release safely, including after an
+interrupted delete (item 1315). Automatic reconciliation runs after proposals publish or
+acquire holds and on a scheduled background pass (`reconcile_scheduled` every 300 s)
+that resumes long idle receipt histories through indexed receipt scans (item 1316). A
+foreign hold stays while either dataset is unavailable or ambiguously registered, if its
+origin can recover an unpublished receipt, or if its history cannot be checked within
 the scan bounds.
 
 Tests cover catalog ambiguity, copied store handles, mixed persistence, foreign
@@ -2885,6 +2889,31 @@ contract review replays bind policy metadata to the original commit's historical
 configuration after checking full original policy visibility and omit it when historical
 configuration is unavailable (including pre-activation commits). Existing HTTP and MCP
 routes continue to dispatch through their established typed handlers.
+
+### Evidence lifecycle closure (items 81, 781, 809, 1315, 1316)
+
+Wave D1 (`881685dfe`: `a903c4ac7`, `f4182960e`, `a44cdf370`–`201feb352`) closed the
+remaining C25 evidence lifecycle gaps:
+
+- **C17 adoption queries (item 81).** `crates/sparkles/tests/integration/evidence_claims.rs`
+  qualifies source lineage, review status and independent-support handover queries
+  (`handover_sources_review_and_independent_support`) against the managed evidence
+  operations.
+- **Claims ingestion refusal coverage (item 781).** `crates/sparkles-assist/src/ingest/tests.rs`
+  adds regressions for commit-guard refusal, persistent dataset reopen after a refused
+  or interrupted claims batch, and `candidates` reporting for new entities, verifying
+  that the C18 source, chunks and evidence records remain unwritten together.
+- **Stale report marking (item 809).** `crates/sparkles-assist/src/graphrag/build.rs`
+  marks deferred `reviewed` and `unreviewed` community reports `stale` when a daily
+  token budget stops a policy-backed refresh while earlier recorded claims or decisions
+  ended, preserving prior citations without turning rejected reports readable.
+- **Deleted-origin foreign hold release and scheduled reconciliation (items 1315, 1316).**
+  `crates/sparkles/src/catalog/delete.rs`, `crates/sparkles/src/catalog/mod.rs` and
+  `crates/sparkles/src/catalog/registry_io.rs` persist completed dataset deletions by
+  UUID so foreign holds release safely across ordinary and interrupted deletions.
+  `sparkles::evidence::propose::reconcile_scheduled` and the 300-second background task
+  in `crates/sparkles-runtime/src/jobs.rs` reclaim orphaned holds on idle datasets and
+  resume long receipt histories across passes.
 
 ### Scope changes
 

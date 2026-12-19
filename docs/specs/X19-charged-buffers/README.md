@@ -4,12 +4,23 @@
 
 This spec covers buffers whose memory charge is their allocation and one heap audit
 shared by every cursor operator.
-[Roadmap item 1192](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) covers the remaining buffer migrations.
+[Roadmap item 1192](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456)
+(with item 1144, plus items 1185 and 1187) tracks the remaining spooled merge
+writer charging and [criterion 4](SPEC.md#acceptance-criteria) Intel timing
+confirmations.
 
-The `Charged` buffer type and the audit harness are in place, and the audit runs a
-fixture for each cursor operator. The operators whose readings are above the exact
-allowance are listed in the [findings](SPEC.md#findings), each with its roadmap item.
-DISTINCT and the external sort’s vocabulary hints use `Charged` buffers.
+The `Charged` buffer type and the audit harness are in place, and every cursor heap-parity fixture
+in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` passes
+`Allowance::EXACT` across DISTINCT, external sort, grouping, decoded sort/filter
+keys, BIND reuse and the audited cursor operators. The spooled merge writer in
+`crates/sparkles-core/src/sparql/cursor/merge.rs` still opens runs through
+uncharged `create` (tracked with `SPOOLED_ALLOWED` in
+`crates/sparkles-core/tests/heap_audit/cursor_alloc_audit.rs` under items 1144
+and 1192), item 453 tracks eager arithmetic `FILTER` heap parity, and unbounded
+instruction counts and Intel timing confirmations for the newly moved operators
+(including `ORDER BY` and `FILTER` in both modes) remain open under items 1185,
+1187 and 1192. The initial audit [findings](SPEC.md#findings) preserve the
+pre-migration baseline.
 The [sort audit](../../benchmarks/memory/RESULTS.md#external-sort-memory)
 also covers run writing, merge heads and deep offsets. Item 1193 and
 [criterion 4](SPEC.md#acceptance-criteria) for the external sort are complete:

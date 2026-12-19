@@ -23,8 +23,10 @@ default gate host.
 ## Qualification boundary
 
 The Boat transport and workload adapters are separate from provider qualification. The
-batch query screen runs on Boat and is the only screen of record; Namespace is retired and
-not used. Local contract tests check quoting, exact source identities, result bounds and
+batch query screen on a quiet Intel host (`atlas` or `forge`) is the screen of record,
+while a screen on an admitted Boat worker is an approximate quick screen that decides
+nothing; Namespace is retired and not used. Local contract tests check quoting, exact
+source identities, result bounds and
 cleanup, without establishing provider behavior or performance equivalence. Remaining
 command qualification and a write screen are tracked in [ROADMAP.md](ROADMAP.md) (items
 762 and 1134).
@@ -58,7 +60,7 @@ readings are recorded with the qualification or refusal.
 
 Every job unit on a Boat worker carries a 12-GiB `MemoryMax` — covering lane CI
 (`scripts/remote-ci.sh`), gates (`scripts/gate/gate.sh`), screen workloads
-(`scripts/remote-screen.sh`) and screen builds (`scripts/nsc-build-host.sh`).
+(`scripts/remote-screen.sh`) and screen builds (`scripts/build-host.sh`).
 `BOAT_JOB_MEMORY_GIB` in `scripts/boat/metadata-probe.py` defines that cap, and a test
 enforces consistency across scripts. The worker's user slice allows no swap regardless of
 `MemorySwapMax`. The largest single process is `rustc` building the server's unit-test
@@ -326,7 +328,7 @@ two revisions at fresh paths causes path-embedded metadata misses and distinct b
 
 ### Detached builds and gate bundles
 
-Remote builds run detached from SSH in named `nsc-build-*` scopes, polled over fresh
+Remote builds run detached from SSH in named `screen-build-*` scopes, polled over fresh
 connections for logs and exit status. Every remote step is idempotent with bounded retries
 on dropped connections; lost start replies resolve from recorded state, refused starts fail
 immediately, and cancellation takes the start lock to fence late scopes. A start whose
@@ -363,9 +365,12 @@ Failed or interrupted runs retain their worker directories and local receipts. C
 never stops another job or the warm sandbox; the lifecycle owner manages retention and
 verified stop after evidence and leases close.
 
-The `bench:nsc`, `bench:nsc-writes` and `bench:jena-nsc` tasks, the `nsc` executor and the
-`nsc` and `nsc:MACHINE` test shares are retired and unsupported ([ROADMAP.md](ROADMAP.md),
-item 1134). The underlying `nsc-*` helper scripts used by `bench:remote`,
-`bench:remote-writes` and SSH build hosts keep their names and stay in use. Failed Boat
-operations never fall back silently to another provider or local host, and historical
-benchmark records retain their original provider and host attribution.
+The `bench:nsc`, `bench:nsc-writes` and `bench:jena-nsc` tasks, the `nsc` executor, the
+`nsc` and `nsc:MACHINE` test shares and the `nsc-*` scripts are retired and removed.
+`bench:remote`, `bench:remote-writes`, `bench:jena-remote` and SSH build hosts run
+through `scripts/bench-remote.sh`, `scripts/writes-remote.sh`, `scripts/jena-remote.sh`,
+`scripts/build-host.sh` and the `scripts/screen-*.sh` helpers (`SPARKLES_SCREEN_*`).
+Item 1134 tracks only the live Boat or local A/A noise qualification for
+`bench:remote-writes`. Failed Boat operations never fall back silently to another
+provider or local host, and historical benchmark records retain their original provider
+and host attribution.

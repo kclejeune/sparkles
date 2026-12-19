@@ -29,8 +29,10 @@ count stayed the same.
 the branch and its latest commit to match the version that was reviewed.
 
 A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
-another endpoint through `SERVICE`. Use an [incremental view](querying/incremental-views.md)
-to follow changes to a supported table query. A live query resumes from its last
+another endpoint through `SERVICE`. An [incremental view](querying/incremental-views.md)
+tracks changes to a supported table query under exact IRI-pattern and snapshot
+grant containment, while the server enforces global live-query caps and streams
+Rust library reads in bounded chunks. A live query resumes from its last
 complete answer even when a replacement spans several pages.
 Check [standards coverage](querying/README.md#standards-conformance)
 and [aggregate errors](querying/README.md#aggregate-errors) when porting a query.
@@ -41,8 +43,9 @@ returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
 For joins on several variables, [query execution](querying/README.md#planning-and-execution)
 can count matching tuples without storing every pair of rows.
-Large sorts and deep offsets can [spill sorted runs](querying/README.md#disk-spill)
-and merge them within the query’s memory budget.
+Query operators, grouping, sort-key decoding and spill files charge allocations
+before growth, and large sorts and deep offsets [spill sorted runs](querying/README.md#disk-spill)
+within the query’s memory budget.
 
 ## Storage and history
 
@@ -76,7 +79,9 @@ such as which galleries are nearest to a point.
 
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
-An explanation traces a derived fact to the assertions and rules that support it.
+An explanation traces a derived fact to the assertions and rules that support it,
+backed by compact columnar derivation records and stratified maintenance over
+negative rule dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
 during materialization and on demand. Rules share equality and property chains
 with the rest of the profile. OWL 2 QL rewrites queries at evaluation time.
@@ -112,9 +117,11 @@ lets browsers and RDF clients request different representations of a resource.
 
 Answers can carry source citations tied to specific commits. The
 [memory example](ai/README.md#agent-memory) records a fact with a citation and
-recalls it without a model. Keep [evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
-with the claim. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
-record when the claim held, which can differ from when the database stored it.
+recalls it without a model. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
+manage commit-pinned claims, deleted-origin foreign holds and scheduled hold
+reconciliation. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
+record when a claim held, and [`POST /{ds}/temporal/select`](API.md#temporal-select)
+streams bounded validity projections at a pinned commit.
 
 [MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
 opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a
@@ -124,8 +131,10 @@ configured model to propose SPARQL. Review the query and sources in the
 
 [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts
 text for search. [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag)
-summarize communities. The [jobs guide](ai/graphrag-and-ingestion.md#durable-jobs)
-covers work that must survive a restart.
+summarize communities and mark deferred reports stale when budgets pause a refresh
+over changed evidence. The [jobs guide](ai/graphrag-and-ingestion.md#durable-jobs)
+covers ready-time dispatch, submitter grant intersection and 30-day terminal retention
+for work that must survive a restart.
 
 ## Visualization and editing
 

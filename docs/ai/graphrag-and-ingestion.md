@@ -24,7 +24,7 @@ With evidence enabled, `mode: "claims"` ([spec](../specs/C25-evidence-and-assess
 
 Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
 
-Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: auto` updates changed communities only. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims/decisions/child reports, and refresh on evidence or policy changes ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
+Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: auto` updates changed communities only. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims/decisions/child reports, refresh on evidence or policy changes, and mark deferred reports `stale` when a daily budget stops a run over ended claims or decisions ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
 
@@ -49,7 +49,7 @@ flowchart TB
 
 ### Managed graphs, holds, and operations
 
-Admins configure 6 graph roles (sources, proposals, decisions, supports, identities, projections) and policies via `PUT /$/evidence/{ds}/settings` or `serve --settings` ([API.md](../API.md#evidence-settings)). Enabled graphs lock in `managed.json` (`409 profile-managed-graph` on direct writes; re-protection stamps an epoch nonce; `/$/evidence/{ds}/reauthenticate` vouches for digest-verified records). Durable holds keep referenced commits across catalog datasets ([API.md](../API.md#evidence-holds)).
+Admins configure 6 graph roles (sources, proposals, decisions, supports, identities, projections) and policies via `PUT /$/evidence/{ds}/settings` or `serve --settings` ([API.md](../API.md#evidence-settings)). Enabled graphs lock in `managed.json` (`409 profile-managed-graph` on direct writes; re-protection stamps an epoch nonce; `/$/evidence/{ds}/reauthenticate` vouches for digest-verified records). Durable holds keep referenced commits across catalog datasets, release safely after recorded origin deletion, and reclaim orphans through scheduled background reconciliation ([API.md](../API.md#evidence-holds)).
 
 - `POST /{ds}/claims/resolve` verifies records and selectors at exact commits up to a 64 MiB cap, and `POST /{ds}/claims` atomically publishes sources, passages, RDF 1.2 triple-term claims, and assessments with idempotency keys ([API.md](../API.md#evidence-proposals)).
 - `claims/review`, `withdraw`, and `projections/reconcile` manage projections, `claims/identities` maintains immutable `ev:resolvesTo` maps without `owl:sameAs`, and `claims/dependents` finds affected assessments and reports ([API.md](../API.md#evidence-reviews)).
@@ -58,7 +58,7 @@ Python, Node.js, and JVM expose `.evidence` handles with typed refusal codes ([i
 
 ## Valid-time profile
 
-Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) ship vocabulary, SHACL shapes, normalization rules, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability (`400 invalid-proposal`), and attach validated `validity` records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)).
+Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) ship vocabulary, SHACL shapes, normalization rules, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability (`400 invalid-proposal`), and attach validated `validity` records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)). When the `temporal` settings kind is enabled, `POST /{ds}/temporal/select` streams bounded NDJSON validity projections for a pinned stored SELECT at one recorded commit ([API.md](../API.md#temporal-select)).
 
 ## Shared entity representation
 
@@ -66,7 +66,7 @@ The [shared entity profile](../specs/A01-shared-entity-representation/README.md)
 
 ## Durable jobs
 
-Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)). Workers claim runs under process-epoch leases, committing quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules (`Dataset::jobs()`, `/$/jobs/{ds}`; [API.md](../API.md#durable-jobs), [USAGE.md](../USAGE.md#running-durable-jobs)). Restores pause runs/schedules until review; clones copy definitions with an empty ledger.
+Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)). A rebuildable ready-time index dispatches eligible runs under per-principal bounds, cursor-paged listings, shutdown and authority publish fences, and submitter-worker grant intersection. Workers claim runs under process-epoch leases, committing quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules (`Dataset::jobs()`, `/$/jobs/{ds}`; [API.md](../API.md#durable-jobs), [USAGE.md](../USAGE.md#running-durable-jobs)), and Git sync operations publish under the run's lease fence. Terminal run families retain idempotency keys for 30 days before bounded collection. Restores pause runs/schedules until review; clones copy definitions with an empty ledger.
 
 ## Configuration and usage
 

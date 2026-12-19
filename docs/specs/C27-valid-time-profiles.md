@@ -2,11 +2,13 @@
 
 > **Status:** implemented in part
 >
-> **Phases:** Phase 1 is complete. Version 1 profile resources, shapes, fixtures and
-> stored-query templates are available. Authenticated claim proposals assign
-> server-owned local availability, refuse backdating and carry validity records. Phase
-> 2's projection helper and event-time UI, and Phase 3's expiry integration, remain
-> planned. No temporal index is added.
+> **Phases:** Phase 1 and the Phase 2 backend are complete. Version 1 profile
+> resources, shapes, fixtures and stored-query templates are available,
+> authenticated claim proposals assign server-owned local availability, refuse
+> backdating and carry validity records, and the `temporal` settings kind and
+> `POST /{ds}/temporal/select` NDJSON validity projection helper have shipped.
+> Phase 2's event-time UI controls and Phase 3's C26 expiry and F22 invalidation
+> integration remain open under item 341. No temporal index is added.
 >
 > **User docs:** [Valid-time profile](../ai/graphrag-and-ingestion.md#valid-time-profile).
 >
@@ -537,13 +539,25 @@ existing and other validity under the same occurrence answers
 `immutable-record-conflict`. A server test covers the JSON member, its refusals and the
 stored triples.
 
-The bounded projection helper, runtime configuration, event-time UI, expiry fencing
-and analysis invalidation remain unimplemented later phases. Shared bitemporal contract
-primitives (`ValidTimeSelection`, `VerdictPolicy`, `TemporalVerdict`,
-`BitemporalSelection`, and `evaluate_validity`) are now available in
-`sparkles::access::contract` and `sparkles::evidence::contract` with half-open interval
-validation, exact `xsd:dateTime` offset matching, single-resolution request clocks, and
-server-assigned first-availability cutoffs bound to pinned commit times. The existing U01
+Wave D1 (`881685dfe`: `a903c4ac7`, `f4182960e`, `a44cdf370`–`201feb352`) delivered the
+Phase 2 backend projection helper and runtime configuration. `PreparedView::project_validity`
+in `crates/sparkles-core/src/evidence/temporal.rs` performs bounded, caller-visible C27
+metadata lookups under the candidate's prepared mask and query admission, returning
+`unknown` without disclosing hidden metadata when a source revision or availability
+receipt is absent or masked. `crates/sparkles-runtime/src/settings/temporal.rs` adds the
+C19 `temporal` settings kind (disabled by default, pinning `profileDigests`, versioned
+and digest-checked `candidates`, `claimGraphs` and `maxSpanMs`). `POST /{ds}/temporal/select`
+in `crates/sparkles-http/src/temporal.rs` pins dataset and branch UUIDs and a single
+recorded commit (`at`), rejects malformed selectors (`400 temporal-selector-invalid`),
+unconfigured candidates (`404`), pruned states (`410`) and cache-eviction or remote
+service calls, and streams NDJSON rows with `temporalVerdict`, `sourceRevision`,
+`interval` and `reason` under query memory budgets (satisfying A7 through A10, verified
+by `crates/sparkles-http/src/router_tests/temporal.rs` and OpenAPI parity tests).
+Shared bitemporal contract primitives (`ValidTimeSelection`, `VerdictPolicy`,
+`TemporalVerdict`, `BitemporalSelection`, and `evaluate_validity`) remain available in
+`sparkles::access::contract` and `sparkles::evidence::contract`. Event-time UI controls
+(**Recorded state** and **Valid time**, A11) and Phase 3 C26 expiry fencing with F22
+invalidation integration (A12 through A14) remain open under item 341. The existing U01
 slider continues to select recorded history.
 
 ### Scope changes

@@ -1238,9 +1238,10 @@ eager the plans it kept eager, and not for the eager memory retry, whose alterna
 the eager failure. The tests in `tests/scan_block_budget.rs` check that each mode's
 answers are monotone in the budget on both fixtures, that the scan's peak does not step
 by a block, and that root scans answer at every larger budget, one of them decoding a
-literal of 300 KiB. A root scan that shares its block can still be refused the decoding
-of a term larger than the room the block leaves, under a budget at which a copy would
-answer, and roadmap item 1051 holds that. A cursor over a read-through snapshot, which keeps no blocks,
+literal of 300 KiB. Initially a root scan that shared its block could still be refused
+decoding a term larger than the room the block left, under a budget at which a copy
+would answer; item 1051 closed this by bounding shared root-scan headroom with
+`Vocab::max_key_bound` and reconstruction scratch. A cursor over a read-through snapshot, which keeps no blocks,
 decodes its current block again for each batch of copied rows, and no cursor query reads such a
 snapshot.
 
@@ -1444,8 +1445,8 @@ they do for one eager call. A remote LATERAL loop runs through `enhancer::Remote
 which the eager loop calls once and the cursor calls per batch. The cursor holds the rows
 of a partial bulk request until the request is full or its input ends, so it sends the
 requests and the bulk groups of an eager run, and it keeps the answers it holds charged
-and counts each key's solutions once. Both modes still parse a whole remote response before
-the budget sees it, which [item 1104](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) changes.
+and counts each key's solutions once. Item 1104 subsequently closed oversized-response
+and caller-ledger admission across eager and cursor remote response parsing.
 
 The whole-input operator of `cursor/whole.rs` serves a vector or hybrid search whose
 candidates come from its input, a path search under a limit and an algorithm call that
@@ -1489,7 +1490,7 @@ hash probes compute composite keys on demand. A nullable suffix still needs a
 compatibility check. The merge cursor can stream those compatible rows to its
 aggregate in bounded batches.
 
-For [item 1103](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456),
+For item 1103 (landed in `1c0c1e065`, predating Wave D5),
 a counted join charges the input work and the single aggregate row. The number of
 matching pairs can exceed the row address limit of a materialized table. Before
 [item 1129](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456), the
@@ -1583,10 +1584,9 @@ execution holds it. The reader pins the log at the first commit of its range unt
 range ends or the reader is released, so retention keeps the segments it has still to
 read, past `maxBytes` too, and turning the log off is refused meanwhile. It counts the
 changes it accepts and fails past the row budget at the change where an eager run fails.
-Deleting the branch or dataset still removes the segments under a read, which
-[item 1173](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) holds, eager execution does not admit records before it
-decodes them, which [item 1124](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) holds, and a read-only log's newest-first
-walk is [item 1175](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
+Item 1173 closed deleted-segment conflict handling during pinned history reads, item
+1124 closed checked pinned-pager admission for eager history decoding, and item 1175
+closed structural newest-first walks over read-only logs.
 
 Every `SERVICE path:search` without `path:limit` now runs natively through
 `cursor/pathsearch.rs` and `pathsearch::Reader`, covering `path:shortest`,
@@ -2564,8 +2564,9 @@ geometry it builds until the query ends, so an expression that can call one, dir
 through `fn:apply` or `afn:eval`, never enters the map, and item 1321 tracks a releasable
 charge that would admit it. A CRS warning that the budget
 refuses during the misses is raised again by the ordinary evaluation. A BIND that ends its input releases them for the operators
-above it, and every loop checks cancellation. The batch charge is a bound sized by the batch, so the memory audit's
-`bind` fixture allows its ledger to stand above its heap until item 1320 tightens it.
+above it, and every loop checks cancellation. Initially the batch charge was a bound
+sized by the batch, until item 1320 tightened BIND miss admission so the memory audit's
+`bind` fixture passes `Allowance::EXACT`.
 
 Weak repetition, from one repeated row in eight up to one in two, admits a
 parallel-capable expression on more than one worker only when it pays for the map. The
@@ -2945,3 +2946,37 @@ cursors bound exported term budgets with detached credit release on drop (`4b27f
 `0545892c4`, `72abb475f`), and shared resource admission covers retained caches,
 spatial columns, vector and `SERVICE` payloads and per-volume disk reservations
 (`86f59057e`, `5554363a7`, `29c2fedbc`, `84538d7c9`, `8971be02d`, `959a1a4f2`).
+
+### Wave D5 strict decoding, cursor admission and correctness closure
+
+Wave D5 (`ccf486be6`: `9fd93a818` through `47003aca5`) completed items 1308 (Wave 3),
+1104, 1124, 1173, 1175, 1051, 441, 1137, 1196, 1211 and 1320, and landed the
+`cursor_memory_audit.rs` `Allowance::EXACT` cores for X19 items 1185, 1187 and 1192
+plus sealed-header merge bounds for item 1144 (item 1103 had already landed earlier
+in `1c0c1e065`; narrowed items 1144, 1185, 1187 and 1192 remain open in `D10` for
+spooled merge writer `create_charged` charging, `cursor_alloc_audit.rs`
+`SPOOLED_ALLOWED` tightening and X19 criterion 4 Intel timing, while item 453 tracks
+eager arithmetic `FILTER` heap parity):
+
+- **Strict decoding Wave 3 (item 1308).** Scoped `FILTER` description decode credit
+  admits temporary terms before allocation and releases credit after rendering, and the
+  unused FFI decode bypass is retired (`7e19da0b7`).
+- **Root-scan decode headroom (item 1051).** `Vocab::max_key_bound` and
+  `crates/sparkles-core/src/sparql/cursor.rs` bound shared root-scan block sharing by
+  maximum row decode size plus reconstruction scratch so large terms under tight caps
+  fall back to copied rows instead of failing decode (`ee08e9123`, `47003aca5`).
+- **History, remote parsing, merge, top-k, timezone and RDFS fixes (items 1104, 1124, 1173, 1175, 441, 1137, 1144 core, 1196, 1211; item 1103 earlier in `1c0c1e065`).**
+  Eager `SERVICE`, `SILENT SERVICE`, remote `LATERAL` and local `SERVICE` enforce
+  oversized-response and caller-ledger admission (`26a9ed760`); eager history queries
+  read through the checked pinned pager and retain only live quad payloads (`a1a8e83b3`),
+  returning a conflict error when a pinned segment is deleted during a read (`1173`) and
+  walking read-only newest-first segments structurally without allocating oversized
+  older records (`1175`); `CountJoin` and eager counts had already aligned
+  `max_rows_produced` in `1c0c1e065` (`1103`);
+  whole-piece ordered top-k applies generic tie order before truncation (`3ad7102e6`);
+  merge frames admit from sealed headers with decompression scratch (`1144` core; writer
+  `create_charged` and `SPOOLED_ALLOWED` remain open in `D10`) and variable maps
+  size after `EXISTS` planning (`296548d53`, `4b06923f9`, `f0accc029`); live timezone
+  calls (`afn:system-timezone()`, `afn:nowtz()`) are excluded from expression-cache
+  reuse (`e389a111c`); and RDFS initial bindings apply only to original query variables
+  (`9fd93a818`).

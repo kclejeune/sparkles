@@ -1806,10 +1806,11 @@ extension only when none of its pairs passed, carrying that state across batches
 merge reports no count under a condition, holds the condition once for the operator,
 and charges its variable map, its candidate table and the pair and extension of a
 one-row batch before the test. A spooled run drops a consumed frame before it decodes
-the next, but its reservation of eight bytes per encoded cell can fall short for wide,
-poorly compressible frames and for the capacity the reader's buffer keeps, which item
-1144 covers. The variable map is sized before
-planning a nested EXISTS interns more variables, which item 1137 covers.
+the next; sealed-header reader bounds have since landed while switching the spooled
+merge writer in `crates/sparkles-core/src/sparql/cursor/merge.rs` from `create` to
+`create_charged` and tightening `SPOOLED_ALLOWED` remain open under narrowed item 1144.
+Item 1137 closed variable-map sizing after planning a nested EXISTS interns more
+variables.
 
 A quiet A/B on `atlas`, an Intel benchmark worker, compared bc647108, which hashed every
 conditional OPTIONAL in the cursor, as A with ca1532ba as B at 10.5M quads with one

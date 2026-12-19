@@ -4,6 +4,87 @@
 
 ### Wave D
 
+- **C25 evidence closure and C27 valid-time HTTP projection (items 81, 781, 809,
+  1315, 1316; item 341 Phase 2 backend).** Landed in `881685dfe` (`a903c4ac7`,
+  `f4182960e`, `a44cdf370`–`201feb352`). Qualified C17 handover adoption queries
+  (item 81), added claims-ingestion commit-guard refusal, reopen and `candidates`
+  regressions (item 781), marked budget-deferred GraphRAG reports `stale` when
+  cited evidence ended (item 809), recorded completed dataset deletions by UUID to
+  release foreign holds safely (item 1315), added scheduled background foreign-hold
+  reconciliation with indexed receipt scans (item 1316), and delivered the
+  `temporal` C19 settings kind and `POST /{ds}/temporal/select` NDJSON streaming
+  validity projection helper (item 341 Phase 2 backend; event-time UI and C26
+  expiry / F22 invalidation remain open).
+- **C26 jobs scale, grant intersection, 30-day retention and Git lease fencing
+  (items 902, 903, 934, 1600).** Landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
+  Added the rebuildable ready-time dispatch index, cursor-paged listing,
+  per-principal bounds, shutdown fencing and authority publish fence (item 902),
+  recorded and intersected submitter effective graph grants with worker grants at
+  claim and publication (item 903), added bounded 30-day terminal run-family
+  retention protecting recovery and unresolved deliveries (item 934), and fenced
+  Git sync commits, merges and prefix updates under the run's live lease
+  (item 1600). Item 935 remains open for the quiet Intel idle-overhead check.
+- **Glibc floor, Intel timing kit, Namespace retirement and test determinism
+  (items 800, 1159; items 527, 762, 1134, 1240 cores).** Landed in `45bef3bf1`
+  (`277fbba15`, `1784adaa2`). Enforced the `manylinux_2_28` glibc floor and static
+  musl server builds with ELF symbol-version checks in CI (item 800), unified
+  `scripts/timing-kit.py` with execution-window instruction counters and
+  core-pinned short-query reasoning latency (item 1240 core; optional active early
+  stopping qualification remains open in `D9`), bumped the flake `mise`
+  version and verified Playwright Chromium in `scripts/check-chromium.sh`
+  (item 1159), retired all `nsc-*` scripts and `SPARKLES_NSC_*` settings in favor
+  of `scripts/bench-remote.sh`, `scripts/writes-remote.sh`, `scripts/build-host.sh`
+  and `scripts/screen-*.sh` with safe variadic `mise.toml` argument quoting
+  (item 1134; live Boat/local A/A noise record remains open), hardened Boat disk
+  watches and stable build paths (item 762 v1 core complete; Wave G tail remains),
+  and removed flaky retries from `.config/nextest.toml` with deterministic waits
+  across workspace tests (item 527; both quiet-host F05 A5 p99 < 5 ms backup
+  lock-hold checks in `crates/sparkles-backup/src/restore/tests.rs` and
+  `crates/sparkles-core/src/store/backup.rs` remain open).
+- **Incremental view caps, lazy `ViewRows` streaming and snapshot containment
+  (items 224, 430, 507, 545, 1346–1348; item 226 regression).** Landed in
+  `b38dc82ea` (`329b2b1e3`, `ad519cf43`). Enforced server-wide `--max-live-queries`
+  and per-principal caps across open datasets (item 224), streamed Rust library
+  `ViewRows` in bounded chunks via `ViewChunks` (item 430), included
+  `union_default_graph` in view checkpoint fingerprints (item 507), propagated
+  hidden named-graph existence changes to zero-length `*` paths (item 545), added
+  bounded glob-automaton IRI-pattern containment (item 1346), build-time mask
+  snapshot containment (item 1347), policy-resolved detached view containment with
+  redacted errors (item 1348), and verified change-ring attach/detach behavior
+  (item 226; quiet Intel write-screen verification remains open).
+- **F23 stratified maintenance core, columnar derivation records and reasoner
+  fixes (items 974, 922, 815, 816, 1756; items 836, 837 cores).** Landed in
+  `db0bc06db` (`15e56811a`–`5ed7a1486`). Implemented compact columnar derivation
+  records (6 bytes per allocated row plus 8 bytes per live binding) with intact-proof
+  skip, stale-record repair, witness seeding and budget-exhaustion fallback
+  (item 836 core), stratified `noValue` maintenance across negative dependencies
+  and visit-estimate deletion dispatch (item 837 core), bounded `all-disjoint-classes`
+  joins (item 974), isolated `makeSkolem` equality stage tables (item 922),
+  deletion-bounded witness preparation (item 815), preserved abandoned fallback
+  `peakBytes` (item 816), and pinned `prp-rng` datatype-range literal typing
+  (item 1756). External quiet Intel and Nemo gates remain open under items 836
+  and 837.
+- **X19 charged buffers, strict decode Wave 3 and cursor correctness (items 441,
+  1051, 1104, 1124, 1137, 1173, 1175, 1196, 1211, 1308, 1320; items 1144, 1185,
+  1187, 1192 cores; item 1103 earlier in `1c0c1e065`).** Landed in `ccf486be6`
+  (`9fd93a818`–`47003aca5`). Moved grouping, sort/filter key decoding, spill
+  reading, BIND miss admission and the audited cursor operators onto pre-allocation
+  `Charged` buffers so every cursor heap-parity fixture in `cursor_memory_audit.rs` passes
+  `Allowance::EXACT` (item 1320 closed; narrowed items 1144, 1185, 1187 and 1192
+  remain open in `D10` for the spooled merge writer's `create_charged` migration
+  and `cursor_alloc_audit.rs` `SPOOLED_ALLOWED` tightening plus X19 criterion 4
+  instruction counts and Intel timing, including `ORDER BY` and `FILTER` in both
+  modes, while item 453 tracks eager arithmetic `FILTER` heap parity), completed
+  strict decoding Wave 3 with scoped `FILTER` description credit and retired the
+  unused FFI decode bypass (item 1308), bounded shared root-scan headroom by
+  `Vocab::max_key_bound` and reconstruction scratch (item 1051), closed
+  eager/cursor history admission, deleted-segment conflicts and read-only
+  newest-first walks (items 1124, 1173, 1175), closed remote `SERVICE`/`LATERAL`
+  admission parity (item 1104), fixed whole-piece ordered top-k ties (item 441),
+  post-`EXISTS` variable-map sizing (item 1137), sealed-header merge frame bounds
+  (item 1144 core), live timezone cache exclusion (item 1196), and RDFS
+  initial-binding scoping (item 1211). Item 1103 (`CountJoin` and eager
+  `max_rows_produced` alignment) had already landed earlier in `1c0c1e065`.
 - **Rust store API.** Set `StoreOptions::replay_progress` to `None` in existing
   struct literals or use `..Default::default()`. To track replay, pass the handle
   in these options to `Store::open_with_index_settings` or `Store::open_existing`.
