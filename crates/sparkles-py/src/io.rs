@@ -1062,6 +1062,57 @@ impl Write for PyFileWriter<'_> {
     }
 }
 
+/// Keep the native byte frame under the query's account through the Python copy.
+/// File and path outputs stream directly, without a collected frame.
+pub(crate) fn write_query(
+    out: Output,
+    budget: &sparkles::sparql::output::OutputBudget,
+    check: &dyn Fn() -> sparkles::Result<()>,
+    write: impl FnOnce(&mut dyn Write) -> sparkles::Result<u64>,
+) -> sparkles::Result<Option<sparkles::sparql::output::OwnedBytes>> {
+    if !matches!(out, Output::Bytes) {
+        write_checked(out, None, export::DEFAULT_LIMIT, check, write)?;
+        return Ok(None);
+    }
+    struct Limited<'a> {
+        sink: &'a mut dyn Write,
+        remaining: usize,
+    }
+    impl Write for Limited<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.remaining {
+                return Err(std::io::Error::other(format!(
+                    "collected output exceeds {} bytes, use a path or stream",
+                    export::DEFAULT_LIMIT
+                )));
+            }
+            self.sink.write_all(bytes)?;
+            self.remaining -= bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.sink.flush()
+        }
+    }
+    check()?;
+    let mut failed = None;
+    let bytes = budget.native_budget()?.encode_bytes(|sink| {
+        let sink = Limited {
+            sink,
+            remaining: export::DEFAULT_LIMIT,
+        };
+        // Preserve engine errors across the native writer's io::Result boundary.
+        if let Err(error) = export::encode(sink, Default::default(), check, write) {
+            failed = Some(error);
+        }
+        Ok(())
+    })?;
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok(Some(bytes))
+}
+
 /// Write to `out`, without the GIL unless `out` is a Python file object: `f` gets a
 /// writer and returns a count. Returns the bytes for `Output::Bytes`.
 pub fn write_output<'py>(
