@@ -114,6 +114,11 @@ fn named_only_schema_and_entity_evidence_reach_exploration() {
     });
     assert_eq!(out["outcome"], "answered", "{out}");
     assert_eq!(out["result"]["results"]["total"], 1);
+    let query = out["result"]["query"].as_str().unwrap();
+    assert!(
+        sparkles::sparql::parse_query(query, None, &[]).is_ok(),
+        "{query}"
+    );
     assert!(
         ground["classes"]
             .as_array()

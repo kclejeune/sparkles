@@ -1401,3 +1401,6 @@ fn selected_clarification_displaces_the_last_entity_when_full() {
 
 #[path = "graph_tests.rs"]
 mod graph_tests;
+
+#[path = "compact_tests.rs"]
+mod compact_tests;

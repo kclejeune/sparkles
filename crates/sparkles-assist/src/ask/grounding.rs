@@ -1,41 +1,79 @@
 //! Conservative question-time choices over candidates already visible to the caller.
 use serde_json::Value;
 
-/// Retain common vocabulary for structural joins, then add question matches. The
-/// split is fixed independently of every question's gold or model answer.
-pub(super) fn balanced_entries(common: &Value, relevant: &Value, max: usize) -> Vec<Value> {
-    let common = common.as_array().map(Vec::as_slice).unwrap_or_default();
-    let relevant = relevant.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut seen = std::collections::BTreeSet::new();
-    common
-        .iter()
-        .take(max / 2)
-        .chain(relevant)
-        .chain(common)
-        .filter(|entry| {
-            entry["iri"]
-                .as_str()
-                .is_some_and(|iri| seen.insert(iri.to_string()))
-        })
-        .take(max)
-        .cloned()
-        .collect()
-}
-
-/// How many of the first `entries` that [`balanced_entries`] chose come from the head
-/// of `common`, the part of the list that is the same for every question.
-pub(super) fn common_head(common: &Value, entries: &[Value], max: usize) -> usize {
-    let head: std::collections::BTreeSet<&str> = common
+/// Return unique entries and the length of their question-independent head.
+/// On large schemas halve the common allowance, keeping the entire original
+/// question allowance. Size comes from the common report alone so a question
+/// can never change the cache boundary.
+pub(super) fn balanced_entries(
+    common: &Value,
+    relevant: &Value,
+    key: &str,
+    max: usize,
+) -> (Vec<Value>, usize) {
+    let large = common["totals"][key].as_u64().unwrap_or_default()
+        > if key == "classes" { 200 } else { 300 };
+    let prefixes = &common["prefixes"];
+    let common = common[key]
         .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let relevant = relevant[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut head: Vec<_> = common.iter().collect();
+    if large && key == "classes" {
+        // Equal counts alone cannot identify aliases. Only defer unlabelled
+        // Wikidata items and DUL classes, and only in the common head.
+        let labelled: std::collections::BTreeSet<_> = common
+            .iter()
+            .filter(|c| c["label"].is_string())
+            .filter_map(|c| c["instances"].as_u64())
+            .collect();
+        head.sort_by_cached_key(|c| {
+            !c["label"].is_string()
+                && c["instances"]
+                    .as_u64()
+                    .is_some_and(|n| labelled.contains(&n))
+                && result_iri(&c["iri"], prefixes).is_some_and(|iri| {
+                    iri.starts_with("http://www.ontologydesignpatterns.org/ont/dul/DUL.owl#")
+                        || iri
+                            .strip_prefix("http://www.wikidata.org/entity/Q")
+                            .is_some_and(|id| {
+                                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                            })
+                })
+        });
+    }
+    let allowance = if large { max / 4 } else { max / 2 };
+    let limit = if large && !relevant.is_empty() {
+        allowance + max / 2
+    } else {
+        max
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unique = |entry: &&Value| {
+        entry["iri"]
+            .as_str()
+            .is_some_and(|iri| seen.insert(iri.to_string()))
+    };
+    let mut entries: Vec<_> = head
         .into_iter()
-        .flatten()
-        .take(max / 2)
-        .filter_map(|e| e["iri"].as_str())
+        .take(allowance)
+        .filter(&mut unique)
+        .cloned()
         .collect();
-    entries
-        .iter()
-        .take_while(|e| e["iri"].as_str().is_some_and(|i| head.contains(i)))
-        .count()
+    let split = entries.len();
+    entries.extend(
+        relevant
+            .iter()
+            .chain(common)
+            .filter(unique)
+            .take(limit - split)
+            .cloned(),
+    );
+    (entries, split)
 }
 
 /// Words that distinguish a question's subject from its grammatical form.
@@ -311,13 +349,16 @@ pub(super) fn compact(iri: &str, prefixes: &serde_json::Map<String, Value>) -> S
         .max_by_key(|(_, ns)| ns.len());
     if let Some((p, ns)) = best {
         let local = &iri[ns.len()..];
+        // Alphanumeric alone includes characters such as ² outside
+        // SPARQL's PN_CHARS. Check unusual names against the actual grammar.
         let plain = local
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-            && local
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            && !local.starts_with('-')
+            && (local.is_ascii()
+                || spargebra::SparqlParser::new()
+                    .parse_query(&format!("PREFIX p: <urn:p:> ASK {{ ?s a p:{local} }}"))
+                    .is_ok());
         if plain {
             return format!("{p}:{local}");
         }
