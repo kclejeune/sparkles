@@ -159,6 +159,8 @@ pub struct ApiRules {
 /// Repositories and policies by name.
 #[derive(Default)]
 pub struct Registry {
+    api_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
     pub repos: RwLock<BTreeMap<String, RepoEntry>>,
     pub policies: RwLock<BTreeMap<String, PolicyEntry>>,
     /// the config file's credential sources and API limits (replaced on reload)
@@ -254,6 +256,30 @@ fn write_json<T: Serialize>(dir: &Path, file: &str, value: &T) -> anyhow::Result
 }
 
 impl Registry {
+    /// Bind operator entries to their storage sidecars when sharing the
+    /// runtime's registry with the embedded catalog.
+    #[doc(hidden)]
+    pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
+        self.config_path = path;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn storage_options(
+        &self,
+        name: &str,
+        source: ConfigSource,
+    ) -> Result<super::RepositoryOptions, BackupError> {
+        let path = match source {
+            ConfigSource::Api => &self.api_path,
+            ConfigSource::Config => &self.config_path,
+        };
+        path.as_deref()
+            .map(|p| super::RepositoryOptions::registered(p, name))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     /// Serialize an API policy edit with repository changes and staged reloads.
     /// Hold through persistence and any rollback, without holding a map across I/O.
     pub fn policy_mutation(&self) -> parking_lot::MutexGuard<'_, ()> {
@@ -358,6 +384,9 @@ impl Registry {
             self.repos.write().insert(name.into(), entry);
             return Err(e);
         }
+        if let Some(dir) = dir {
+            super::RepositoryOptions::default().register(&dir.join(REPOSITORIES_FILE), name)?;
+        }
         Ok(true)
     }
     fn persist_repositories(&self, dir: Option<&Path>) -> Result<(), BackupError> {
@@ -393,6 +422,8 @@ impl Registry {
             }
         }
         let reg = Registry {
+            api_path: Some(dir.join(REPOSITORIES_FILE)),
+            config_path: None,
             repos: RwLock::new(repos),
             policies: RwLock::new(policies),
             api: RwLock::default(),
@@ -584,10 +615,17 @@ impl Registry {
     /// (`404 no-such-repository` if it is not registered). See `BackupState::repo`,
     /// which opens it.
     pub fn repo(&self, name: &str) -> Result<Option<Arc<Repository>>, BackupError> {
-        match self.repos.read().get(name) {
-            None => Err(no_such_repository(name)),
-            Some(e) => Ok(e.opened.clone()),
+        let (source, opened) = self
+            .repos
+            .read()
+            .get(name)
+            .map(|entry| (entry.source, entry.opened.clone()))
+            .ok_or_else(|| no_such_repository(name))?;
+        if let Some(repo) = &opened {
+            self.storage_options(name, source)?
+                .check_marker(repo.marker())?;
         }
+        Ok(opened)
     }
 
     /// The configuration of repository `name` (`404 no-such-repository`).

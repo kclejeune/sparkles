@@ -317,9 +317,38 @@ pub struct DatasetRef {
     pub branch: Option<sparkles_core::store::BackupBranch>,
     pub name: String,
     pub id: Uuid,
-    /// `persistent`, or `mem` for a backup of an in-memory dataset
-    #[serde(rename = "type", default = "persistent")]
+    /// The source dataset type or the kind of catalog run.
+    #[serde(flatten, with = "summary_kind")]
     pub kind: String,
+}
+
+// The API's dataset type is a closed enum. A run restores a persistent
+// catalog. Its members retain their individual source dataset types.
+mod summary_kind {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+    pub fn serialize<S: Serializer>(kind: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if matches!(kind, "multi" | "server") {
+            map.serialize_entry("type", "persistent")?;
+            map.serialize_entry("runKind", kind)?;
+        } else {
+            map.serialize_entry("type", kind)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        #[derive(Deserialize)]
+        struct Source {
+            #[serde(rename = "type", default = "super::persistent")]
+            kind: String,
+            #[serde(rename = "runKind")]
+            run: Option<String>,
+        }
+        let source = Source::deserialize(d)?;
+        Ok(source.run.unwrap_or(source.kind))
+    }
 }
 
 fn persistent() -> String {
@@ -483,6 +512,10 @@ pub struct Backup {
     /// the manifest features a reader must know to restore the backup
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<crate::history::Generation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Manifest>,
 }
 
 /// The dataset of a manifest.
@@ -598,9 +631,29 @@ pub struct Manifest {
     /// `definition`. A reader refuses a backup that requires a feature it does not know.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<crate::history::Generation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Manifest>,
 }
 
 impl Manifest {
+    pub fn is_run(&self) -> bool {
+        self.kind == crate::run::KIND
+    }
+    pub(crate) fn all_files(&self) -> impl Iterator<Item = &FileEntry> {
+        self.files
+            .iter()
+            .chain(self.members.iter().flat_map(|m| &m.files))
+    }
+    pub(crate) fn datasets(&self) -> &[Manifest] {
+        if self.is_run() {
+            &self.members
+        } else {
+            std::slice::from_ref(self)
+        }
+    }
+
     /// The listing form, for the repository registered as `repository`.
     pub fn summary(&self, repository: &str) -> BackupSummary {
         BackupSummary {
@@ -645,6 +698,8 @@ impl Manifest {
             derived: self.derived.clone(),
             branches_omitted: self.branches_omitted,
             requires: self.requires.clone(),
+            retained: self.retained.clone(),
+            members: self.members.clone(),
         }
     }
 }

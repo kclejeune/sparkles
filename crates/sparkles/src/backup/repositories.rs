@@ -1,6 +1,6 @@
 //! Repository handles and durable configuration, shared by a catalog's callers.
 use super::registry::{Registry, RepoEntry};
-use super::{BackupError, Code, ConfigSource, OpenEnv, RepoConfig, Repository, error, open};
+use super::{BackupError, Code, ConfigSource, OpenEnv, RepoConfig, Repository, block_on, error};
 use crate::Result;
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -83,14 +83,20 @@ impl Repositories {
         if let Some(r) = self.registry.repo(name).map_err(error)? {
             return Ok(r);
         }
-        let cfg = self.registry.config(name).map_err(error)?;
+        let (cfg, known, source) = {
+            let repos = self.registry.repos.read();
+            let entry = &repos[name];
+            (entry.config.clone(), entry.id, entry.source)
+        };
         cfg.validate(&self.forbid).map_err(error)?;
-        let known = self.registry.repos.read()[name].id;
+        let options = self.registry.storage_options(name, source).map_err(error)?;
         let env = OpenEnv {
             init: known.is_none() && !cfg.readonly,
             ..Default::default()
         };
-        let r = Arc::new(open(&cfg, &env)?);
+        let r = Arc::new(
+            block_on(Repository::open_with_options(&cfg, &env, &options))?.map_err(error)?,
+        );
         if known.is_some_and(|id| id != r.id()) {
             return Err(error(BackupError::new(
                 Code::RepositoryUnavailable,

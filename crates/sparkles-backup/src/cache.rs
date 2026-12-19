@@ -110,6 +110,11 @@ impl ManifestCache {
     /// Store `m` as the entry of `name` at `version` and `size` (atomically: a
     /// temporary file and a rename).
     pub fn put(&self, name: &str, version: &str, size: u64, m: &Manifest) {
+        // Older GC readers deserialize the cache directly and would miss
+        // embedded member blobs. Force them through the versioned parser.
+        if m.is_run() {
+            return;
+        }
         let e = Entry {
             version: version.to_string(),
             size,

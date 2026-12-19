@@ -81,6 +81,7 @@ pub struct CreateArgs {
     /// `(policy, run id)` of a policy run
     pub policy: Option<(String, String)>,
     pub license_warned: bool,
+    pub history: bool,
 }
 
 /// `409 repository-read-only` for a write to a read-only repository.
@@ -162,6 +163,7 @@ pub fn create_for_policy(
         note: o.note,
         policy: o.policy,
         license_warned,
+        history: false,
     };
     create_now(st, &b, &ds, repo, a, o.ctl)
 }
@@ -224,31 +226,36 @@ fn create_in(
         min_free_disk_bytes: st.limits.min_free_disk_bytes,
         ctl: ctl.clone(),
     };
-    let create = || {
-        ds.dataset
-            .backups(&repo)
-            .create_checked_with(&o, &ctl.control(), tmp, |cap| {
-                b.metrics.capture_lock(cap.lock_hold);
-                if !a.license_warned {
-                    check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
-                }
-                Ok(())
-            })
-    };
-    // Tokio's blocking pool still enters its runtime. The library's blocking API
-    // runs outside that context, including when an embedding host drives this path.
-    let s = if tokio::runtime::Handle::try_current().is_ok() {
-        let span = tracing::Span::current();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| span.in_scope(create))
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
+    let s = if a.history {
+        let (source, opts) = capture_member(st, b, ds, &o, true)?;
+        b.block_on(repo.create(source, &opts))??
     } else {
-        create()
-    }
-    .map_err(library_error)?;
+        let create = || {
+            ds.dataset
+                .backups(&repo)
+                .create_checked_with(&o, &ctl.control(), tmp, |cap| {
+                    b.metrics.capture_lock(cap.lock_hold);
+                    if !a.license_warned {
+                        check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
+                    }
+                    Ok(())
+                })
+        };
+        // Tokio's blocking pool still enters its runtime. The library's blocking API
+        // runs outside that context, including when an embedding host drives this path.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let span = tracing::Span::current();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| span.in_scope(create))
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        } else {
+            create()
+        }
+        .map_err(library_error)?
+    };
     // the manifest (cached by the create) has the blob counts
     let stats = b
         .block_on(repo.manifest(&s.name))
@@ -703,4 +710,200 @@ pub async fn delete_with_ctl(
         b.refresh_later(repo);
     }
     r.map(|_| ())
+}
+
+/// Keep the per-member license check, memory validation guard and reasoning
+/// floor when the caller publishes several captures together.
+pub(super) fn capture_member(
+    st: &AppState,
+    b: &BackupState,
+    ds: &Dataset,
+    opts: &CreateOptions,
+    history: bool,
+) -> Result<(sparkles_backup::Source, CreateOptions), BackupError> {
+    let (source, mut options) = ds
+        .dataset
+        .capture_backup_checked_with(
+            opts,
+            &opts.ctl.control(),
+            &st.data_dir.join("tmp"),
+            history,
+            |cap| {
+                b.metrics.capture_lock(cap.lock_hold);
+                check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
+                Ok(())
+            },
+        )
+        .map_err(library_error)?;
+    options.dataset_name = ds.name.clone();
+    Ok((source, options))
+}
+
+#[cfg(all(test, feature = "reasoning"))]
+mod capture_tests {
+    use super::*;
+    use crate::state::DbType;
+
+    fn fixture() -> (tempfile::TempDir, AppState, BackupState, CreateOptions) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::with_memory(
+            dir.path(),
+            Default::default(),
+            Duration::from_secs(30),
+            Some(16 << 20),
+        )
+        .unwrap();
+        let b = BackupState::new(dir.path(), None, 2).unwrap();
+        let opts = CreateOptions {
+            name: "run".into(),
+            ..Default::default()
+        };
+        (dir, st, b, opts)
+    }
+
+    #[test]
+    fn run_materializes_a_linked_member() {
+        let (_dir, st, b, opts) = fixture();
+        let main = st.create("wiki", DbType::Persistent).unwrap();
+        main.dataset
+            .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+            .unwrap();
+        main.store
+            .create_branch("dev", &Default::default())
+            .unwrap();
+        let ds = st.branch_dataset(&main, "dev").unwrap();
+        assert!(ds.store.snapshot().generation.linked().is_some());
+        let (src, _) = capture_member(&st, &b, &ds, &opts, false).unwrap();
+        assert_eq!(src.commit.quads, 1);
+    }
+
+    #[test]
+    fn run_captures_pending_memory_imports() {
+        use sparkles::reasoning::{ReasonRequest, reasoner::ImportMode};
+        let (dir, st, b, opts) = fixture();
+        st.attach("mem", DbType::Mem, None).unwrap();
+        let ds = st.get("mem").unwrap();
+        ds.dataset.update("INSERT DATA { <urn:o> <http://www.w3.org/2002/07/owl#imports> <urn:missing>, <urn:import> }").unwrap();
+        let file = dir.path().join("import.ttl");
+        std::fs::write(&file, "<urn:s> <urn:p> <urn:first> .").unwrap();
+        let mut request = ReasonRequest::default();
+        request.inputs.imports = ImportMode::Fetch;
+        let names = &mut request.inputs.location_mapping.names;
+        names.insert("urn:missing".into(), "x".repeat(32 << 10));
+        names.insert("urn:import".into(), format!("file://{}", file.display()));
+        // Leave room for the import journal, but not for the large warning in
+        // the final reasoning record. The import itself has already committed.
+        let pool = ds.dataset.pool().unwrap();
+        let stats = pool.domain_stats();
+        let blocker = pool
+            .retained_parent()
+            .reserve(stats.retained_capacity - stats.retained_reserved - 1024)
+            .unwrap();
+        assert!(ds.dataset.reasoning().run(&request).is_err());
+        drop(blocker);
+        assert_eq!(ds.store.snapshot().commit, 2);
+        let member = capture_member(&st, &b, &ds, &opts, false).unwrap();
+        let other = st.create("wiki", DbType::Persistent).unwrap();
+        let other = capture_member(&st, &b, &other, &opts, false).unwrap();
+        let out = dir.path().join("out");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cfg = RepoConfig::from_url("test", "memory://").unwrap();
+                let repo = sparkles_backup::Repository::open(
+                    &cfg,
+                    &sparkles_backup::OpenEnv {
+                        store: Some(Arc::new(
+                            sparkles_backup::object_store::memory::InMemory::new(),
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                repo.create_run(vec![member, other], None, &opts)
+                    .await
+                    .unwrap();
+                repo.restore_run("run", &out, &Default::default())
+                    .await
+                    .unwrap();
+            });
+        let journal =
+            std::fs::read_to_string(out.join("databases/mem/reasoning-imports.json")).unwrap();
+        assert!(journal.contains("urn:import"));
+    }
+
+    #[test]
+    fn retained_capture_checks_the_reasoning_version() {
+        let (_dir, st, b, opts) = fixture();
+        let ds = st.create("wiki", DbType::Persistent).unwrap();
+        let mut record = ds
+            .dataset
+            .reasoning()
+            .run(&Default::default())
+            .unwrap()
+            .record;
+        record.reasoning_format = u32::MAX;
+        ds.dataset.state().set_reasoning(Some(record)).unwrap();
+        assert!(capture_member(&st, &b, &ds, &opts, true).is_err());
+    }
+
+    #[test]
+    fn retained_capture_resamples_ranges_after_compaction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_dir, st, b, opts) = fixture();
+        let ds = st.create("wiki", DbType::Persistent).unwrap();
+        ds.dataset
+            .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+            .unwrap();
+        let once = AtomicBool::new(true);
+        ds.store.set_failpoint(
+            "backup-capture-unlocked",
+            Some(Arc::new(move |store| {
+                if once.swap(false, Ordering::SeqCst) {
+                    store.compact().unwrap();
+                }
+            })),
+        );
+        let (src, _) = capture_member(&st, &b, &ds, &opts, true).unwrap();
+        assert_eq!(src.generation, "gen-0002");
+        assert_eq!(src.retained.last().unwrap().name, src.generation);
+        assert_eq!(src.retained.len(), ds.store.history().generations.len());
+    }
+
+    #[test]
+    fn run_keeps_the_reasoning_record_from_the_writer_cut() {
+        let (_dir, st, b, opts) = fixture();
+        let ds = st.create("wiki", DbType::Persistent).unwrap();
+        ds.dataset
+            .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+            .unwrap();
+        let before = ds
+            .dataset
+            .reasoning()
+            .run(&Default::default())
+            .unwrap()
+            .record;
+        let changed = ds.dataset.clone();
+        ds.store.set_failpoint(
+            "backup-capture-unlocked",
+            Some(Arc::new(move |_| {
+                changed.update("INSERT DATA { <urn:b> <urn:p> 2 }").unwrap();
+                changed.reasoning().run(&Default::default()).unwrap();
+            })),
+        );
+        let captured = capture_member(&st, &b, &ds, &opts, true);
+        ds.store.set_failpoint("backup-capture-unlocked", None);
+        let (src, opts) = captured.unwrap();
+        assert_eq!(Some(src.commit.seq), before.commit);
+        let (_, bytes) = opts
+            .extra
+            .iter()
+            .find(|(p, _)| p == "reasoning.json")
+            .expect("missing reasoning record");
+        let saved: J = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(saved["commit"], src.commit.seq);
+    }
 }

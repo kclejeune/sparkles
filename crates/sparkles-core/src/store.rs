@@ -4589,7 +4589,7 @@ impl Store {
                 root.display()
             )));
         }
-        Self::open_inner(root, opts, None, OpenMode::Create, source)
+        Self::open_inner(root, opts, None, OpenMode::Create, source, true)
     }
 
     /// Open only an existing root, optionally requiring its original dataset UUID.
@@ -4606,7 +4606,7 @@ impl Store {
                 "an existing dataset root cannot be a member branch",
             ));
         }
-        Self::open_inner(root, opts, None, OpenMode::Existing(expected), None)
+        Self::open_inner(root, opts, None, OpenMode::Existing(expected), None, true)
     }
 
     /// Open the store of a branch (by the dataset's [`BranchSet`]).
@@ -4616,7 +4616,7 @@ impl Store {
         ctx: branching::OpenCtx,
         mode: OpenMode,
     ) -> Result<Store> {
-        Self::open_inner(root, opts, Some(ctx), mode, None)
+        Self::open_inner(root, opts, Some(ctx), mode, None, true)
     }
 
     fn open_inner(
@@ -4625,6 +4625,7 @@ impl Store {
         mut ctx: Option<branching::OpenCtx>,
         mode: OpenMode,
         index_settings_source: Option<IndexSettingsSource>,
+        collect_on_open: bool,
     ) -> Result<Store> {
         // A database whose migration stopped part way is refused, before this open
         // creates the directory a missing root would get, and again under the lock
@@ -5345,7 +5346,9 @@ impl Store {
         if store.branching.ident.is_none() {
             store.refresh_follower_holds(store.opts.replication_hold_ttl_ms);
         }
-        store.collect_history(gen_no, head.seq);
+        if collect_on_open {
+            store.collect_history(gen_no, head.seq);
+        }
         if store.branching.ident.is_none()
             && let Err(e) = source_manifests::sweep(&store, root, head.seq)
         {

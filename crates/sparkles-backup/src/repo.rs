@@ -768,6 +768,27 @@ pub(crate) fn is_already_exists(e: &object_store::Error) -> bool {
     )
 }
 
+impl crate::RepositoryOptions {
+    /// Enforce the same registration requirements on cached and fresh handles.
+    pub fn check_marker(&self, marker: &Marker) -> Result<()> {
+        if self.content_defined_chunking && marker.chunking.is_none() {
+            return Err(invalid(
+                "contentDefinedChunking",
+                "an existing repository keeps its chunking settings",
+            ));
+        }
+        if let Some(requested) = &self.s3_policy
+            && marker.s3_policy.as_ref() != Some(requested)
+        {
+            return Err(invalid(
+                "s3Policy",
+                "an existing repository keeps its storage policy",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Repository {
     /// Attach to the repository at `cfg`'s location, or initialize it:
     /// * a marker: parse and check it (`422 incompatible-repository` for a newer
@@ -947,23 +968,10 @@ impl Repository {
         {
             return Err(crate::crypto::slots::required());
         }
-        if repository_options.content_defined_chunking && marker.chunking.is_none() {
-            return Err(invalid(
-                "contentDefinedChunking",
-                "an existing repository keeps its chunking settings",
-            ));
-        }
         if let Some(policy) = &marker.s3_policy {
             check_policy(policy)?;
         }
-        if let Some(requested) = &repository_options.s3_policy
-            && marker.s3_policy.as_ref() != Some(requested)
-        {
-            return Err(invalid(
-                "s3Policy",
-                "an existing repository keeps its storage policy",
-            ));
-        }
+        repository_options.check_marker(&marker)?;
         let cache_dir = env
             .cache_dir
             .as_ref()
@@ -1395,7 +1403,11 @@ impl Repository {
     /// `storedBytes` counts blob objects (manifests are small and not counted).
     pub async fn stats(&self) -> Result<RepoStats> {
         let ms = self.manifests().await?;
-        let datasets: HashSet<Uuid> = ms.iter().map(|m| m.dataset.id).collect();
+        let datasets: HashSet<Uuid> = ms
+            .iter()
+            .flat_map(|m| m.datasets())
+            .map(|m| m.dataset.id)
+            .collect();
         let logical_bytes: u64 = ms.iter().map(|m| m.stats.logical_bytes).sum();
         let stored_bytes: u64 = self
             .store
@@ -1454,7 +1466,9 @@ impl Repository {
                     crate::storage::DeleteOutcome::Missing => Ok(false),
                     crate::storage::DeleteOutcome::Retained => Err(BackupError::new(
                         Code::ObjectRetained,
-                        format!("backup {name:?} is protected by S3 Object Lock"),
+                        format!(
+                            "expiry deferred because backup {name:?} is protected by S3 Object Lock"
+                        ),
                     )),
                     crate::storage::DeleteOutcome::Eligible => unreachable!("not a dry run"),
                 };

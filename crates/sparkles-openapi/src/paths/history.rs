@@ -649,7 +649,7 @@ pub(super) fn backups(p: &mut Paths) {
 
         POST "/$/repositories" => "createRepository", "Register a backup repository"
             .q_bool("verify", "`false` skips the connection test.")
-            .json_req("RepositoryConfig")
+            .json_req("RegisterRepositoryRequest")
             .created("Registered.", "Repository")
             .errors(&[400, 409]);
 
@@ -684,6 +684,18 @@ pub(super) fn backups(p: &mut Paths) {
             .ok("One page of backups.", "BackupList")
             .paginated("time", &["limit", "before"], "next");
 
+        POST "/$/repositories/{repo}/backups" => "createBackupRun", "Back up multiple datasets in one run"
+            .doc("Each dataset records its own commit. One manifest publishes the entire run. The completed task reports a BackupSummary.")
+            .json_req("BackupRunRequest")
+            .task()
+            .errors(&[400, 409]);
+
+        POST "/$/repositories/{repo}/copy" => "copyRepository", "Copy verified backups to another repository"
+            .doc("Each complete backup is published separately. The task reports copied names, existing names and upload totals.")
+            .json_req("RepositoryCopyRequest")
+            .task()
+            .errors(&[400, 409]);
+
         POST "/$/repositories/{repo}/gc" => "collectRepository", "Delete unreferenced blobs"
             .json_opt("GcRequest")
             .task()
@@ -700,6 +712,12 @@ pub(super) fn backups(p: &mut Paths) {
     }}
 
     routes! { p, tag = "Backups", see = "backup-routes" => {
+        POST "/$/server/backups" => "createServerBackup", "Back up server settings and selected datasets"
+            .doc("The run includes the catalog and sealed secrets. Sessions and the sealing key are excluded. Restore the run offline into an empty data directory.")
+            .json_req("ServerBackupRequest")
+            .task()
+            .errors(&[400, 409]);
+
         GET "/$/backups/{ds}" => "listDatasetBackups", "List a dataset's backups"
             .doc("In every repository, or in `repository` only, newest first.")
             .param("branch")
@@ -724,7 +742,7 @@ pub(super) fn backups(p: &mut Paths) {
             .errors(&[409]);
 
         POST "/$/backups/{ds}/{repo}/{backup}/restore" => "restoreBackup", "Restore a backup"
-            .doc("Needs `admin` on the target too.")
+            .doc("Needs `admin` on the target too. Whole runs require an offline restore.")
             .param("branch")
             .see("restore")
             .json_req("RestoreRequest")

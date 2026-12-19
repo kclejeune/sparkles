@@ -13,8 +13,8 @@ use object_store::{GetOptions, ObjectMeta, ObjectStore};
 use std::collections::HashSet;
 
 /// Parse a stored manifest: at most [`MAX_MANIFEST_BYTES`], JSON, `kind`
-/// `sparkles-backup` and `format` 1 or 2, unknown fields ignored. Violations are
-/// `422 invalid-backup` naming the field. Does not run [`validate`].
+/// `sparkles-backup` and `format` 1 or 2, or a format 3 run with dataset
+/// manifests. Does not run [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(BackupError::invalid_backup(
@@ -24,6 +24,16 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     }
     let m: Manifest =
         serde_json::from_slice(bytes).map_err(|e| BackupError::invalid_backup("manifest", e))?;
+    if m.is_run() {
+        crate::run::check_version(&m)?;
+        return Ok(m);
+    }
+    if !m.members.is_empty() {
+        return Err(BackupError::invalid_backup(
+            "members",
+            "unexpected run members",
+        ));
+    }
     if m.kind != MANIFEST_KIND {
         return Err(BackupError::invalid_backup(
             "kind",
@@ -64,7 +74,11 @@ pub(crate) fn validate_for_repo(
     index_formats: &[u32],
 ) -> Result<()> {
     validate(m, marker.piece_bytes, index_formats)?;
-    if marker.chunking.is_none() && m.requires.iter().any(|f| f == crate::chunking::FEATURE) {
+    if marker.chunking.is_none()
+        && m.datasets()
+            .iter()
+            .any(|ds| ds.requires.iter().any(|f| f == crate::chunking::FEATURE))
+    {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             "a content-defined backup requires a repository with vocabulary chunking enabled",
@@ -98,6 +112,12 @@ pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
 /// restore's.
 pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result<()> {
     let bad = |field: &str, msg: String| Err(BackupError::invalid_backup(field, msg));
+    if m.is_run() {
+        return crate::run::validate(m, piece_bytes, index_formats);
+    }
+    if !m.members.is_empty() {
+        return bad("members", "unexpected run members".into());
+    }
     if m.kind != MANIFEST_KIND {
         return bad("kind", format!("{:?} is not {MANIFEST_KIND}", m.kind));
     }
@@ -233,6 +253,7 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
         return bad("files", "empty".into());
     }
     // a feature this build does not know changes what the backup means: refused
+    crate::history::validate(m)?;
     let features = sparkles_core::formats::BACKUP_MANIFEST_FEATURES;
     if let Some(f) = m.requires.iter().find(|f| !features.contains(&f.as_str())) {
         return Err(BackupError::new(
@@ -321,12 +342,17 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
         }
         if let Some(d) = &f.definition {
             check_definition(m, i, f, d)?;
-        } else if !valid_backup_path(&f.path) {
+        } else if !(valid_backup_path(&f.path)
+            || (f.path == "history.json"
+                && !m.retained.is_empty()
+                && f.kind == sparkles_core::store::FileKind::Meta))
+        {
             return bad(&field("path"), format!("{:?} is not allowed", f.path));
         } else if !history
             && source_manifest.is_none()
             && let Some((dir, _)) = f.path.split_once('/')
             && dir != m.generation
+            && !m.retained.iter().any(|g| g.name == dir)
         {
             return bad(
                 &field("path"),

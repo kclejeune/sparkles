@@ -33,12 +33,15 @@ pub mod error;
 #[cfg(test)]
 mod fixture;
 pub mod gc;
+pub mod history;
 pub mod layout;
 pub mod lock;
 pub mod manifest;
 pub mod policy;
+mod registration;
 pub mod repo;
 pub mod restore;
+pub mod run;
 pub mod seal;
 mod security;
 mod storage;
@@ -205,7 +208,8 @@ pub struct ListFilter {
 }
 
 /// Settings for initializing a repository with opt-in features.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct RepositoryOptions {
     /// Enable content-defined chunking for immutable vocabulary files. A repository
     /// keeps this setting for its lifetime.

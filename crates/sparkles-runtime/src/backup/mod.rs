@@ -65,6 +65,8 @@ pub struct BackupState {
     pub outbound: RwLock<OutboundPolicy>,
     /// backup tasks admitted and not finished (running or waiting for a slot)
     admitted: Mutex<usize>,
+    // Serialize registry changes with their storage requirement files.
+    registration: Mutex<()>,
     /// `serve --backup-config`
     pub config_path: Option<PathBuf>,
     /// `serve --backup-max-tasks`: backup, restore, verify and GC tasks running at once
@@ -108,7 +110,8 @@ impl BackupState {
         if let (Some(f), Some(p)) = (&file, &config_path) {
             validate_file(f, data_dir).with_context(|| format!("backup config {}", p.display()))?;
         }
-        let registry = registry::Registry::load_configured(&dir, file.as_ref())?;
+        let registry = registry::Registry::load_configured(&dir, file.as_ref())?
+            .with_config_path(config_path.clone());
         let max_tasks = max_tasks.max(1);
         let policies = policies::Policies::load(&dir, &registry)?;
         let mut forbid = vec![data_dir.to_path_buf()];
@@ -122,6 +125,7 @@ impl BackupState {
             forbid,
             outbound: RwLock::new(OutboundPolicy::default()),
             admitted: Mutex::new(0),
+            registration: Mutex::new(()),
             config_path,
             max_tasks,
             handle: OnceLock::new(),
@@ -335,8 +339,13 @@ impl BackupState {
             let entry = repos
                 .get(name)
                 .ok_or_else(|| registry::no_such_repository(name))?;
-            if let Some(repo) = &entry.opened {
-                return Ok(repo.clone());
+            if let Some(repo) = entry.opened.clone() {
+                let source = entry.source;
+                drop(repos);
+                self.registry
+                    .storage_options(name, source)?
+                    .check_marker(repo.marker())?;
+                return Ok(repo);
             }
             (entry.generation(), entry.opening_gate())
         };
@@ -358,12 +367,18 @@ impl BackupState {
             if e.generation() != generation {
                 return Err(configuration_changed());
             }
-            if let Some(r) = &e.opened {
-                return Ok(r.clone());
+            if let Some(repo) = e.opened.clone() {
+                let source = e.source;
+                drop(repos);
+                self.registry
+                    .storage_options(name, source)?
+                    .check_marker(repo.marker())?;
+                return Ok(repo);
             }
             (e.config.clone(), e.id, e.source, e.encryption().cloned())
         };
         let env = self.open_env(&cfg, source, known.is_none() && !cfg.readonly);
+        let options = self.registry.storage_options(name, source)?;
         let opened = match self.prepare(&cfg, source) {
             Ok(c) => {
                 if let Some(settings) = &encryption {
@@ -383,7 +398,8 @@ impl BackupState {
                         match resolve(settings, &context, ctl).await {
                             Ok(keys) if self.current_generation(name, generation) => {
                                 ctl.check()?;
-                                Repository::open_encrypted(&c, &env, &keys).await
+                                Repository::open_encrypted_with_options(&c, &env, &keys, &options)
+                                    .await
                             }
                             Ok(_) => return Err(configuration_changed()),
                             Err(_) if ctl.is_cancelled() => Err(BackupError::cancelled()),
@@ -403,7 +419,7 @@ impl BackupState {
                     }
                 } else if self.current_generation(name, generation) {
                     ctl.check()?;
-                    Repository::open(&c, &env).await
+                    Repository::open_with_options(&c, &env, &options).await
                 } else {
                     return Err(configuration_changed());
                 }

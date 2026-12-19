@@ -16,71 +16,61 @@ pub struct Backups<'r> {
     pub(crate) repo: &'r Repository,
 }
 
-impl Backups<'_> {
-    /// Capture a consistent dataset and upload it, preserving the reasoning record
-    /// at the captured commit and in-memory validation configuration.
-    pub fn create_with(
-        &self,
-        opts: &crate::backup::CreateOptions,
-        ctl: &Control,
-    ) -> Result<BackupSummary> {
-        self.create_observed_with(opts, ctl, &std::env::temp_dir(), |_| {})
-    }
-
+impl Dataset {
+    /// Capture without publishing so a run can upload every member under
+    /// one repository lock. The metadata callback runs on each writer cut,
+    /// including a retry after compaction.
     #[doc(hidden)]
-    pub fn create_observed_with(
+    pub fn capture_backup_checked_with(
         &self,
         opts: &crate::backup::CreateOptions,
         ctl: &Control,
         tmp: &std::path::Path,
-        captured: impl FnOnce(&crate::store::BackupCapture),
-    ) -> Result<BackupSummary> {
-        self.create_checked_with(opts, ctl, tmp, |cap| {
-            captured(cap);
-            Ok(())
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn create_checked_with(
-        &self,
-        opts: &crate::backup::CreateOptions,
-        ctl: &Control,
-        tmp: &std::path::Path,
+        history: bool,
         check: impl FnOnce(&crate::store::BackupCapture) -> Result<()>,
-    ) -> Result<BackupSummary> {
+    ) -> Result<(crate::backup::Source, crate::backup::CreateOptions)> {
         ctl.check()?;
-        let memory = self.ds.store().root().is_none();
+        let memory = self.store().root().is_none();
         if memory {
-            self.ds.store().failpoint("reasoning-before-memory-capture");
+            self.store().failpoint("reasoning-before-memory-capture");
         }
         let mut pending = None;
         let mut recorded = None;
         let mut capture_metadata = || {
-            let journal = self.ds.state().pending_imports.lock();
-            recorded = Some(self.ds.state().recorded_reasoning());
+            let journal = self.state().pending_imports.lock();
+            recorded = Some(self.state().recorded_reasoning());
             if memory {
-                let commit = self.ds.store().snapshot().commit;
-                pending = Some(journal.backup_snapshot(self.ds.pool(), commit)?);
+                let commit = self.store().snapshot().commit;
+                pending = Some(journal.backup_snapshot(self.pool(), commit)?);
                 Ok(None)
             } else {
-                self.ds.store().capture_import_journal()
+                self.store().capture_import_journal()
             }
         };
-        let cap = if self.ds.store().root().is_some()
-            && self.ds.store().snapshot().generation.linked().is_none()
-        {
-            self.ds.store().backup_capture_with_metadata(
+        let control = crate::guard::WriteOptions {
+            cancel: Some(ctl.cancel.flag()),
+            deadline: ctl.deadline,
+            ..Default::default()
+        };
+        let mut retained = None;
+        let cap = if history {
+            let (capture, files) = crate::backup::history::Retained::capture(
+                self.store(),
                 &opts.name,
-                &crate::guard::WriteOptions {
-                    cancel: Some(ctl.cancel.flag()),
-                    deadline: ctl.deadline,
-                    ..Default::default()
-                },
+                &control,
+                &mut capture_metadata,
+            )
+            .map_err(error)?;
+            retained = Some(files);
+            capture
+        } else if !memory && self.store().snapshot().generation.linked().is_none() {
+            self.store().backup_capture_with_metadata(
+                &opts.name,
+                &control,
                 &mut capture_metadata,
             )?
         } else {
-            self.ds.store().materialized_backup_capture_with_metadata(
+            self.store().materialized_backup_capture_with_metadata(
                 &opts.name,
                 &crate::store::MemoryCaptureOptions {
                     tmp_dir: tmp.to_path_buf(),
@@ -116,7 +106,7 @@ impl Backups<'_> {
             ));
         }
         if cap.in_memory
-            && let Some(guard) = self.ds.write_guard()
+            && let Some(guard) = self.write_guard()
         {
             extra.extend(guard.memory_files());
         }
@@ -126,12 +116,56 @@ impl Backups<'_> {
             ctl.clone()
         };
         let o = crate::backup::CreateOptions {
-            dataset_name: self.ds.name().unwrap_or(&opts.dataset_name).into(),
+            dataset_name: self.name().unwrap_or(&opts.dataset_name).into(),
             extra,
             ctl: (&progress).into(),
             ..opts.clone()
         };
-        block_on(self.repo.create(crate::backup::Source::from(cap), &o))?.map_err(error)
+        let source = match retained {
+            Some(files) => files.into_source(cap),
+            None => crate::backup::Source::from(cap),
+        };
+        Ok((source, o))
+    }
+}
+
+impl Backups<'_> {
+    /// Capture a consistent dataset and upload it, preserving the reasoning record
+    /// at the captured commit and in-memory validation configuration.
+    pub fn create_with(
+        &self,
+        opts: &crate::backup::CreateOptions,
+        ctl: &Control,
+    ) -> Result<BackupSummary> {
+        self.create_observed_with(opts, ctl, &std::env::temp_dir(), |_| {})
+    }
+
+    #[doc(hidden)]
+    pub fn create_observed_with(
+        &self,
+        opts: &crate::backup::CreateOptions,
+        ctl: &Control,
+        tmp: &std::path::Path,
+        captured: impl FnOnce(&crate::store::BackupCapture),
+    ) -> Result<BackupSummary> {
+        self.create_checked_with(opts, ctl, tmp, |cap| {
+            captured(cap);
+            Ok(())
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn create_checked_with(
+        &self,
+        opts: &crate::backup::CreateOptions,
+        ctl: &Control,
+        tmp: &std::path::Path,
+        check: impl FnOnce(&crate::store::BackupCapture) -> Result<()>,
+    ) -> Result<BackupSummary> {
+        let (source, options) = self
+            .ds
+            .capture_backup_checked_with(opts, ctl, tmp, false, check)?;
+        block_on(self.repo.create(source, &options))?.map_err(error)
     }
 
     /// The dataset's backups matching `filter`, newest first. The filter's

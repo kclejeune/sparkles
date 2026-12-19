@@ -20,6 +20,7 @@
 //! 8 MiB read. The manifest is created last, so a failed or cancelled backup leaves
 //! only unreferenced blobs, which the next attempt reuses (or GC removes).
 
+mod run;
 use crate::blob::{self, Hasher};
 use crate::error::{Code, Result};
 use crate::layout::{self, MAX_SEGMENTS};
@@ -251,24 +252,31 @@ impl Repository {
         let started = Instant::now();
         let created = crate::now_rfc3339();
         let guard = lock::acquire(self, LockKind::Shared, LockOperation::Create, &o.ctl).await?;
-        let r = self.create_locked(src, o, started, created, &guard).await;
+        let r = async {
+            let security = self.security().await?;
+            let (m, _lease) = self
+                .prepare(src, o, started, created, &guard, &security)
+                .await?;
+            self.finish(m, o, &guard, &security).await
+        }
+        .await;
         if let Err(e) = guard.release().await {
             tracing::warn!(target: "sparkles::backup", "releasing a lock: {e}");
         }
         r
     }
 
-    async fn create_locked(
+    async fn prepare(
         &self,
         src: Source,
         o: &CreateOptions,
         started: Instant,
         created: String,
         guard: &lock::LockGuard,
-    ) -> Result<BackupSummary> {
+        security: &crate::security::Security,
+    ) -> Result<(Manifest, sparkles_core::store::LeaseGuard)> {
         let ctl = &o.ctl;
         let until = self.retention_deadline(guard)?;
-        let security = self.security().await?;
         let key = layout::manifest_key(&o.name);
         match self.store.head(&key).await {
             Ok(_) => return Err(exists(&o.name)),
@@ -278,6 +286,7 @@ impl Repository {
         ctl.report(0.05, "planning");
         // the lease is dropped once the manifest is written (or on failure)
         let Source {
+            retained,
             dataset_id,
             commit,
             generation,
@@ -349,7 +358,9 @@ impl Repository {
         }
         let mut paths = HashSet::new();
         for f in &files {
-            let allowed = layout::valid_backup_path(&f.path) || defined.contains_key(&f.path);
+            let allowed = (!retained.is_empty() && f.path == "history.json")
+                || layout::valid_backup_path(&f.path)
+                || defined.contains_key(&f.path);
             if !allowed || !paths.insert(f.path.as_str()) {
                 return Err(BackupError::internal(format!(
                     "captured file {:?} cannot be backed up",
@@ -363,7 +374,7 @@ impl Repository {
             .marker
             .chunking
             .as_ref()
-            .map(|_| crate::chunking::gear(self.id(), &security).map(Arc::new))
+            .map(|_| crate::chunking::gear(self.id(), security).map(Arc::new))
             .transpose()?;
 
         // plan
@@ -400,7 +411,7 @@ impl Repository {
                     });
                 let plan = match (f.kind, prior) {
                     (FileKind::Append, Some(prior)) if prior.size > 0 && prior.size <= f.len => {
-                        self.plan_append(&files, i, prior, piece, ctl, &security)
+                        self.plan_append(&files, i, prior, piece, ctl, security)
                             .await?
                     }
                     _ if gear.is_some() && crate::chunking::eligible(&f.path, f.kind) => {
@@ -555,7 +566,12 @@ impl Repository {
         }) {
             requires.push("control/1".to_string());
         }
+        if !retained.is_empty() {
+            requires.push(crate::history::FEATURE.into());
+        }
         let manifest = Manifest {
+            members: Vec::new(),
+            retained,
             format: crate::manifest::manifest_format(branch.as_ref().map(|b| b.name.as_str())),
             kind: layout::MANIFEST_KIND.to_string(),
             name: o.name.clone(),
@@ -600,6 +616,7 @@ impl Repository {
             branches_omitted,
             requires,
         };
+        crate::history::validate(&manifest)?;
         // A retained descriptor can still read bytes changed in place after
         // capture. A content-addressed configuration generation whose uploaded
         // digest no longer matches its name would make restore refuse the backup.
@@ -613,15 +630,28 @@ impl Repository {
                 entry.path
             )));
         }
+        Ok((manifest, lease))
+    }
+
+    async fn finish(
+        &self,
+        manifest: Manifest,
+        o: &CreateOptions,
+        guard: &lock::LockGuard,
+        security: &crate::security::Security,
+    ) -> Result<BackupSummary> {
+        let ctl = &o.ctl;
         ctl.check()?;
         ctl.report(0.97, "writing the manifest");
-        let body = Bytes::from(
-            security.seal_manifest(
-                &o.name,
-                serde_json::to_vec(&manifest)
-                    .map_err(|e| BackupError::internal(format!("manifest: {e}")))?,
-            )?,
-        );
+        let json = serde_json::to_vec(&manifest)
+            .map_err(|e| BackupError::internal(format!("manifest: {e}")))?;
+        if json.len() as u64 > layout::MAX_MANIFEST_BYTES {
+            return Err(BackupError::invalid_backup(
+                "manifest",
+                "manifest exceeds size limit",
+            ));
+        }
+        let body = Bytes::from(security.seal_manifest(&o.name, json)?);
         let size = body.len() as u64;
         let span = tracing::info_span!("backup.manifest", sparkles.repository = %self.config.name,
             sparkles.backup.name = %o.name);
@@ -655,7 +685,7 @@ impl Repository {
                 self.cache.put(&o.name, tag, size, &manifest);
             }
         }
-        drop(lease);
+
         tracing::info!(
             target: "sparkles::backup",
             repository = %self.config.name,

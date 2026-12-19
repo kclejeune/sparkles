@@ -142,9 +142,44 @@ impl Repository {
         tmp: &Path,
         o: &RestoreOptions,
     ) -> Result<RestoreReport> {
-        Ok(self
-            .restore_as(name, tmp, o, LockOperation::Restore)
-            .await?)
+        Ok(self.restore_as(name, tmp, o, Some(false)).await?)
+    }
+
+    /// Restore a complete run into an absent or empty catalog directory.
+    /// Nothing is published until all member checks and the catalog check pass.
+    pub async fn restore_run(
+        &self,
+        name: &str,
+        target: &Path,
+        o: &RestoreOptions,
+    ) -> Result<crate::BackupSummary> {
+        let target = std::path::absolute(target)?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| BackupError::new(Code::InvalidRequest, "invalid data directory"))?;
+        match std::fs::symlink_metadata(&target) {
+            Ok(m) if m.is_dir() && std::fs::read_dir(&target)?.next().is_none() => {}
+            Ok(_) => {
+                return Err(BackupError::new(
+                    Code::DatasetExists,
+                    "restore requires an absent or empty data directory",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(parent)?,
+            Err(e) => return Err(e.into()),
+        }
+        let stage = parent.join(format!(".restore-{}", Uuid::new_v4()));
+        let report = self.restore_as(name, &stage, o, Some(true)).await?;
+        if let Err(e) = o
+            .ctl
+            .check()
+            .and_then(|()| Ok(std::fs::rename(&stage, &target)?))
+        {
+            remove_dir(&stage);
+            return Err(e);
+        }
+        sync_dir(parent)?;
+        Ok(report.backup)
     }
 
     /// [`restore`](Self::restore), with the failure kept apart for verification and
@@ -154,13 +189,24 @@ impl Repository {
         name: &str,
         tmp: &Path,
         o: &RestoreOptions,
-        op: LockOperation,
+        run: Option<bool>,
     ) -> std::result::Result<RestoreReport, Failure> {
         let t0 = Instant::now();
         o.ctl.check()?;
         // created first, so that everything written afterwards is inside it; an
         // existing directory is refused and left alone
-        std::fs::create_dir(tmp).map_err(|e| {
+        let op = if run.is_some() {
+            LockOperation::Restore
+        } else {
+            LockOperation::Verify
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(tmp).map_err(|e| {
             let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
                 format!("the restore directory {} already exists", tmp.display())
             } else {
@@ -170,7 +216,7 @@ impl Repository {
         })?;
         let r = match lock::acquire(self, LockKind::Shared, op, &o.ctl).await {
             Ok(lock) => {
-                let r = self.restore_locked(name, tmp, o, t0, &lock).await;
+                let r = self.restore_locked(name, tmp, o, t0, &lock, run).await;
                 let _ = lock.release().await;
                 r
             }
@@ -190,6 +236,7 @@ impl Repository {
         o: &RestoreOptions,
         t0: Instant,
         lock: &LockGuard,
+        run: Option<bool>,
     ) -> std::result::Result<RestoreReport, Failure> {
         let security = self.security().await?;
         let (m, _, _) = manifest::fetch_with_security(self, name, None, &security).await?;
@@ -198,8 +245,82 @@ impl Repository {
             &self.marker,
             sparkles_core::formats::READABLE_INDEX_FORMATS,
         )?;
-        // definitions of an unknown kind that are not required are left out
+        if run.is_some_and(|expected| expected != m.is_run()) {
+            return Err(BackupError::new(
+                Code::InvalidRequest,
+                "use restore-server for a run and restore for a single dataset",
+            )
+            .into());
+        }
+        if !m.is_run() {
+            return self.restore_dataset(m, tmp, o, &security, lock, None).await;
+        }
+        if m.repository_id != self.id() || o.identity == Identity::New || o.in_place_head.is_some()
+        {
+            return Err(BackupError::invalid_backup(
+                "run",
+                "a run requires its original repository and dataset identities",
+            )
+            .into());
+        }
+        let space = reserve_restore_space(
+            tmp,
+            manifest::logical_size(&m),
+            o.store_opts.min_free_disk_bytes.unwrap_or(0),
+            "restoring server files",
+        )?;
         let mut m = m;
+        let members = std::mem::take(&mut m.members);
+        self.download(&m, tmp, &o.ctl, &security, lock, space)
+            .await?;
+        m.members = members;
+        crate::run::check_download(tmp, &m)?;
+        sync_tree(tmp)?;
+        let paused = tmp.join("restore-paused");
+        let databases = tmp.join("databases");
+        std::fs::create_dir(&databases)?;
+        let member_options = RestoreOptions {
+            identity: Identity::Keep,
+            ..o.clone()
+        };
+        let mut checks = serde_json::Map::new();
+        for ds in std::mem::take(&mut m.members) {
+            o.ctl.check()?;
+            let path = databases.join(&ds.dataset.name);
+            std::fs::create_dir(&path)?;
+            let report = self
+                .restore_dataset(ds, &path, &member_options, &security, lock, Some(&paused))
+                .await?;
+            checks.insert(report.backup.dataset.name, report.check.unwrap_or_default());
+        }
+        if paused.try_exists()? {
+            sync_tree(&paused)?;
+        }
+        sync_dir(&databases)?;
+        sync_dir(tmp)?;
+        lock.check_live().await?;
+        Ok(RestoreReport {
+            backup: m.summary(&self.config.name),
+            dataset_id: m.id,
+            identity: "kept",
+            forked_from: None,
+            check: Some(J::Object(checks)),
+            millis: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn restore_dataset(
+        &self,
+        mut m: Manifest,
+        tmp: &Path,
+        o: &RestoreOptions,
+        security: &crate::security::Security,
+        lock: &LockGuard,
+        paused: Option<&Path>,
+    ) -> std::result::Result<RestoreReport, Failure> {
+        let t0 = Instant::now();
+        let name = &m.name;
+        // definitions of an unknown kind that are not required are left out
         m.files = manifest::restored_files(&m);
         let keep = identity_rule(&m, o)?;
         let space = reserve_restore_space(
@@ -209,10 +330,13 @@ impl Repository {
             &format!("restoring {name}"),
         )?;
         o.ctl.report(0.02, "downloading");
-        self.download(&m, tmp, &o.ctl, &security, lock, space)
+        self.download(&m, tmp, &o.ctl, security, lock, space)
             .await?;
         o.ctl.check()?;
 
+        if let Some(paused) = paused {
+            crate::run::pause_embeddings(tmp, paused, &m.dataset.name)?;
+        }
         let source = ForkedFrom {
             id: m.dataset.id,
             seq: m.commit.seq,
@@ -317,8 +441,15 @@ impl Repository {
 
         o.ctl.report(0.95, "opening");
         let (dir, opts) = (tmp.to_path_buf(), o.store_opts.clone());
+        let retained = m.retained.clone();
         let (head, quads, id) = blocking(move || {
-            let s = Store::open(&dir, opts)?;
+            let s = if retained.is_empty() {
+                Store::open(&dir, opts)?
+            } else {
+                Store::open_for_restore_verification(&dir, opts, dataset_id)
+                    .map_err(|e| BackupError::new(Code::RestoreMismatch, e.to_string()))?
+            };
+            crate::history::check_restored(&s, &retained)?;
             let r = (s.head_commit().seq, s.snapshot().len(), s.dataset_id());
             drop(s);
             Ok(r)
@@ -447,6 +578,9 @@ impl Repository {
                     )
                     .into());
                 }
+            }
+            if m.is_run() {
+                return Ok(());
             }
             // each definition is one this build reads, of the version its entry names,
             // and comes back paused until its principal and inputs are checked
@@ -617,9 +751,7 @@ impl Repository {
             store_opts: o.store_opts.clone(),
             ctl: o.ctl.clone(),
         };
-        let r = self
-            .restore_as(name, &tmp, &ro, LockOperation::Verify)
-            .await;
+        let r = self.restore_as(name, &tmp, &ro, None).await;
         if r.is_ok() {
             let dir = tmp.clone();
             let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;

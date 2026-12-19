@@ -588,6 +588,26 @@ pub const BACKUP_MANIFEST: FileKind = FileKind {
     reads: &[1, 2],
 };
 
+/// A complete multi-dataset or whole-server run, with embedded dataset manifests.
+pub const BACKUP_RUN: FileKind = FileKind {
+    id: "sparkles-backup-run",
+    files: "multi-dataset and server backup manifests",
+    marker: "`kind`, `format` and required features of the run and each member",
+    class: Class::Archive,
+    writes: 3,
+    reads: &[3],
+};
+
+/// Operator requirements stored beside a repository registration.
+pub const BACKUP_STORAGE: FileKind = FileKind {
+    id: "backup-storage",
+    files: "*.storage.json",
+    marker: "`format`",
+    class: Class::Config,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The nested definition entries of a backup manifest: a `files` entry whose path is
 /// a managed definition, such as `views/NAME/view.json`, and whose `definition` member
 /// names its kind and the version of the definition file. A manifest with such entries
@@ -610,6 +630,7 @@ pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
     "evidence-configuration-history/2",
     "control/1",
     "fastcdc-2016/1",
+    "retained-history/1",
 ];
 
 /// A kind of dataset-managed definition that backups and clones carry beside the data,
@@ -785,6 +806,8 @@ pub const KINDS: &[&FileKind] = &[
     &BACKUP_BLOB,
     &BACKUP_SLOTS,
     &BACKUP_MANIFEST,
+    &BACKUP_RUN,
+    &BACKUP_STORAGE,
     &BACKUP_DEFINITION,
 ];
 

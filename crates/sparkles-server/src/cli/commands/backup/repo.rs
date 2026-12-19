@@ -15,12 +15,14 @@
 //! `sparkles backup --loc DB --out DIR` (no subcommand) keeps writing a compressed
 //! N-Quads dump, zstd by default (handled in `main.rs`).
 
+mod remote;
 use crate::backup::config::{
     self, ConfigFile, ConfiguredRepository, KeyInput, KeySource, RepoToml, RepositoryEncryption,
 };
 use crate::state;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use remote::Remote;
 use serde::Serialize;
 use serde_json::{Value as J, json};
 use sparkles::store::StoreOptions;
@@ -230,6 +232,17 @@ pub enum RepoCmd {
         /// Never write to it (restore and verify only)
         #[arg(long)]
         readonly: bool,
+        /// Use content-defined vocabulary chunks.
+        #[arg(long, alias = "content-defined-chunking")]
+        fastcdc: bool,
+        #[arg(long, requires = "s3")]
+        storage_class: Option<String>,
+        #[arg(long, requires_all=["s3","retention_days"])]
+        object_lock: Option<String>,
+        #[arg(long, requires = "object_lock")]
+        retention_days: Option<u16>,
+        #[arg(long, requires = "object_lock")]
+        legal_hold: bool,
         /// Attach only: fail unless the location already holds a repository
         #[arg(long)]
         no_init: bool,
@@ -239,7 +252,7 @@ pub enum RepoCmd {
         #[command(flatten)]
         keys: NewKeyArgs,
         #[command(flatten)]
-        config: ConfigArg,
+        config: Box<ConfigArg>,
         #[command(flatten)]
         out: OutputArg,
     },
@@ -255,12 +268,16 @@ pub enum RepoCmd {
     /// List the repositories of the backup config file
     List {
         #[command(flatten)]
+        remote: Remote,
+        #[command(flatten)]
         config: ConfigArg,
         #[command(flatten)]
         out: OutputArg,
     },
     /// Show a repository: settings, id, reachability and totals
     Show {
+        #[command(flatten)]
+        remote: Remote,
         /// A name from the backup config file, or a URL
         name: String,
         #[command(flatten)]
@@ -270,6 +287,8 @@ pub enum RepoCmd {
     },
     /// Run the connection test (create, create again, read, list, delete a probe)
     Test {
+        #[command(flatten)]
+        remote: Remote,
         /// A name from the backup config file, or a URL
         repo: String,
         #[command(flatten)]
@@ -280,6 +299,8 @@ pub enum RepoCmd {
     /// Verify every backup of a repository and count orphaned blobs; exits 0 when
     /// clean, 1 on errors, 2 on warnings only (orphans)
     Verify {
+        #[command(flatten)]
+        remote: Remote,
         repo: String,
         /// exists or data
         #[arg(long, default_value = "exists", value_parser = ["exists", "data"])]
@@ -295,8 +316,31 @@ pub enum RepoCmd {
         #[command(flatten)]
         config: ConfigArg,
     },
+    /// Copy verified backups to an existing repository, preserving complete runs.
+    Copy {
+        source: String,
+        destination: String,
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Select this dataset's backups, including entire runs that contain it.
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        allow_plaintext_destination: bool,
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(flatten)]
+        out: OutputArg,
+        #[command(flatten)]
+        remote: Remote,
+    },
     /// Delete blobs no backup references (two-phase, under a repository lock)
+    #[command(visible_alias = "prune")]
     Gc {
+        #[command(flatten)]
+        remote: Remote,
         repo: String,
         /// Report what would be deleted, delete nothing
         #[arg(long)]
@@ -356,8 +400,19 @@ pub enum RepoKeyCmd {
 pub enum BackupCmd {
     /// Back up a database directory that no server has open to a repository
     Create {
+        #[command(flatten)]
+        remote: Remote,
+        #[arg(long,required_unless_present_any=["data","server"], conflicts_with_all=["data","server","whole_server"])]
+        loc: Option<PathBuf>,
+        /// Capture a stopped catalog. Select datasets by repeating --dataset.
+        #[arg(long, conflicts_with = "server")]
+        data: Option<PathBuf>,
+        /// Include the server settings and catalog in the run.
         #[arg(long)]
-        loc: PathBuf,
+        whole_server: bool,
+        /// Include retained generations, pins and retention settings.
+        #[arg(long, alias = "history")]
+        include_history: bool,
         /// A repository name from the backup config file, or a URL
         #[arg(long)]
         repo: String,
@@ -367,8 +422,8 @@ pub enum BackupCmd {
         #[arg(long)]
         note: Option<String>,
         /// The dataset name recorded in the backup (default: the directory's name)
-        #[arg(long, value_name = "NAME")]
-        dataset: Option<String>,
+        #[arg(long, value_name = "NAME", value_delimiter = ',', alias = "datasets")]
+        dataset: Vec<String>,
         #[command(flatten)]
         config: ConfigArg,
         #[command(flatten)]
@@ -378,6 +433,8 @@ pub enum BackupCmd {
     },
     /// List a repository's backups, newest first
     List {
+        #[command(flatten)]
+        remote: Remote,
         #[arg(long)]
         repo: String,
         /// Only backups of this dataset name
@@ -396,6 +453,11 @@ pub enum BackupCmd {
     },
     /// Show a backup's manifest
     Show {
+        #[command(flatten)]
+        remote: Remote,
+        /// Dataset route on the remote server. Inferred for repository administrators.
+        #[arg(long, requires = "server")]
+        dataset: Option<String>,
         #[arg(long)]
         repo: String,
         name: String,
@@ -406,6 +468,11 @@ pub enum BackupCmd {
     },
     /// Delete a backup (its manifest; blobs go at the next GC)
     Delete {
+        #[command(flatten)]
+        remote: Remote,
+        /// Dataset route on the remote server. Inferred for repository administrators.
+        #[arg(long, requires = "server")]
+        dataset: Option<String>,
         #[arg(long)]
         repo: String,
         name: String,
@@ -414,26 +481,26 @@ pub enum BackupCmd {
     },
     /// Restore a backup to a directory, or into a stopped server's data directory
     Restore {
+        #[command(flatten)]
+        remote: Remote,
+        /// Dataset route on the remote server. Inferred for repository administrators.
+        #[arg(long, requires = "server")]
+        dataset: Option<String>,
         #[arg(long)]
         repo: String,
         name: String,
         /// Restore into this directory (absent or empty)
-        #[arg(long, required_unless_present = "data", conflicts_with = "data")]
+        #[arg(long, required_unless_present_any = ["data","server"], conflicts_with_all = ["data","server"])]
         to: Option<PathBuf>,
         /// With --to: replace the database in DIR (no process may hold it)
-        #[arg(long, requires = "to", conflicts_with = "data")]
+        #[arg(long, conflicts_with = "data")]
         replace: bool,
         /// A stopped server's data directory: restore into databases/<name> and
         /// register it
-        #[arg(long)]
+        #[arg(long, conflicts_with = "server")]
         data: Option<PathBuf>,
         /// With --data: the dataset name (default: the backup's)
-        #[arg(
-            long = "as",
-            value_name = "DS",
-            requires = "data",
-            conflicts_with = "to"
-        )]
+        #[arg(long = "as", value_name = "DS", conflicts_with = "to")]
         as_name: Option<String>,
         /// auto (keep the dataset id unless a dataset has it), new, or keep
         #[arg(long, default_value = "auto", value_parser = ["auto", "new", "keep"])]
@@ -449,11 +516,29 @@ pub enum BackupCmd {
     /// Verify a backup: exists (blobs present), data (blobs hashed) or restore (a full
     /// restore and check in a temporary directory); exits 1 when it fails
     Verify {
+        #[command(flatten)]
+        remote: Remote,
+        /// Dataset route on the remote server. Inferred for repository administrators.
+        #[arg(long, requires = "server")]
+        dataset: Option<String>,
         #[arg(long)]
         repo: String,
         name: String,
         #[arg(long, default_value = "exists", value_parser = ["exists", "data", "restore"])]
         level: String,
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(flatten)]
+        out: OutputArg,
+    },
+    /// Restore a complete server or multi-dataset run offline into an empty catalog.
+    #[command(visible_alias = "restore-run")]
+    RestoreServer {
+        name: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        data: PathBuf,
         #[command(flatten)]
         config: ConfigArg,
         #[command(flatten)]
@@ -557,14 +642,24 @@ impl Cli {
     }
 
     /// Open (attach to) a repository; `init` also initializes an empty location.
-    fn open(&self, cfg: &ConfiguredRepository, init: bool) -> Result<Repository> {
+    fn open(&self, cfg: &Registered, init: bool) -> Result<Repository> {
         self.open_forbidden(cfg, init, &[])
     }
     fn open_forbidden(
         &self,
+        cfg: &Registered,
+        init: bool,
+        forbidden: &[PathBuf],
+    ) -> Result<Repository> {
+        self.open_options(cfg, init, forbidden, &cfg.options)
+    }
+
+    fn open_options(
+        &self,
         cfg: &ConfiguredRepository,
         init: bool,
         forbidden: &[PathBuf],
+        options: &sparkles_backup::RepositoryOptions,
     ) -> Result<Repository> {
         let env = OpenEnv {
             cache_dir: cache_dir(),
@@ -586,7 +681,12 @@ impl Cli {
                     &self.ctl(),
                 ))?;
                 return self
-                    .block_on(Repository::open_encrypted(&cfg.config, &env, &keys))
+                    .block_on(Repository::open_encrypted_with_options(
+                        &cfg.config,
+                        &env,
+                        &keys,
+                        options,
+                    ))
                     .map_err(Into::into);
             }
             #[cfg(not(feature = "backup-encryption"))]
@@ -597,7 +697,7 @@ impl Cli {
                 );
             }
         }
-        self.block_on(Repository::open(&cfg.config, &env))
+        self.block_on(Repository::open_with_options(&cfg.config, &env, options))
             .with_context(|| format!("repository {}", describe_repo(cfg)))
     }
 }
@@ -706,12 +806,26 @@ fn save_config(path: &Path, f: &ConfigFile) -> Result<()> {
     r.with_context(|| format!("writing backup config {}", path.display()))
 }
 
+struct Registered {
+    configured: ConfiguredRepository,
+    options: sparkles_backup::RepositoryOptions,
+}
+impl std::ops::Deref for Registered {
+    type Target = ConfiguredRepository;
+    fn deref(&self) -> &Self::Target {
+        &self.configured
+    }
+}
+
 /// The configuration of `--repo`: a URL, or a name from the config file.
-fn resolve(repo: &str, c: &ConfigArg) -> Result<ConfiguredRepository> {
+fn resolve(repo: &str, c: &ConfigArg) -> Result<Registered> {
     if repo.contains("://") {
-        return Ok(ConfiguredRepository {
-            config: RepoConfig::from_url(URL_REPO_NAME, repo)?,
-            encryption: c.keys()?,
+        return Ok(Registered {
+            options: Default::default(),
+            configured: ConfiguredRepository {
+                config: RepoConfig::from_url(URL_REPO_NAME, repo)?,
+                encryption: c.keys()?,
+            },
         });
     }
     let path = config_path(c)?;
@@ -723,7 +837,10 @@ fn resolve(repo: &str, c: &ConfigArg) -> Result<ConfiguredRepository> {
             if let Some(overrides) = c.keys()? {
                 retained.encryption = Some(overrides);
             }
-            Ok(retained)
+            Ok(Registered {
+                configured: retained,
+                options: sparkles_backup::RepositoryOptions::registered(&path, repo)?,
+            })
         }
         None => bail!(
             "no repository {repo:?} in {} (known: {}); a URL (file:///dir, s3://bucket/prefix) works too",
@@ -940,6 +1057,11 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             credentials_name,
             readonly,
             no_init,
+            fastcdc,
+            storage_class,
+            object_lock,
+            retention_days,
+            legal_hold,
             encrypt,
             keys,
             config,
@@ -1029,7 +1151,27 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
                 config: f.resolve_credentials(cfg.clone())?,
                 encryption: encryption.clone(),
             };
-            let repo = cli.open(&retained, !no_init && !readonly)?;
+            let storage_class = storage_class
+                .map(|s| serde_json::from_value(json!(s.to_ascii_uppercase().replace('-', "_"))))
+                .transpose()?;
+            let object_lock = object_lock
+                .map(|s| serde_json::from_value(json!(s.to_ascii_uppercase())))
+                .transpose()?
+                .map(|mode| sparkles_backup::ObjectLock {
+                    mode,
+                    retention_days: retention_days.unwrap_or_default(),
+                    legal_hold,
+                });
+            let options = sparkles_backup::RepositoryOptions {
+                content_defined_chunking: fastcdc,
+                s3_policy: (object_lock.is_some() || storage_class.is_some()).then_some(
+                    sparkles_backup::S3WritePolicy {
+                        storage_class,
+                        object_lock,
+                    },
+                ),
+            };
+            let repo = cli.open_options(&retained, !no_init && !readonly, &[], &options)?;
             let test = cli.block_on(repo.test())?;
             if !test.ok {
                 print_test(&test);
@@ -1042,7 +1184,11 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             let mut table = RepoToml::from_config(&cfg);
             table.encryption = encryption;
             f.repositories.insert(name.clone(), table);
-            save_config(&path, &f)?;
+            options.register(&path, &name)?;
+            if let Err(e) = save_config(&path, &f) {
+                let _ = sparkles_backup::RepositoryOptions::default().register(&path, &name);
+                return Err(e);
+            }
             if out.is_json() {
                 print_json(&json!({
                     "repository": cfg,
@@ -1070,7 +1216,14 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             }
             Ok(())
         }
-        RepoCmd::List { config, out } => {
+        RepoCmd::List {
+            config,
+            out,
+            remote,
+        } => {
+            if remote.enabled() {
+                return remote.get("/$/repositories", &[]);
+            }
             let path = config_path(&config)?;
             let f = load_or_empty(&path)?;
             let repos = f.configured_repositories()?;
@@ -1103,8 +1256,27 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             config,
             out,
         } => run_repo_key(command, &config, &out),
-        RepoCmd::Show { name, config, out } => repo_show(&name, &config, &out),
-        RepoCmd::Test { repo, config, out } => {
+        RepoCmd::Show {
+            name,
+            config,
+            out,
+            remote,
+        } => {
+            if remote.enabled() {
+                remote.repository(&name, "", None)
+            } else {
+                repo_show(&name, &config, &out)
+            }
+        }
+        RepoCmd::Test {
+            repo,
+            config,
+            out,
+            remote,
+        } => {
+            if remote.enabled() {
+                return remote.repository(&repo, "/test", Some(json!({})));
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1120,11 +1292,15 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             Ok(())
         }
         RepoCmd::Verify {
+            remote,
             repo,
             level,
             config,
             out,
         } => {
+            if remote.enabled() {
+                return remote.repository(&repo, "/verify", Some(json!({"level":level})));
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1166,13 +1342,53 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             }
             f.repositories.remove(&name);
             save_config(&path, &f)?;
+            sparkles_backup::RepositoryOptions::default().register(&path, &name)?;
             println!(
                 "removed repository {name} from {} (its contents are untouched)",
                 path.display()
             );
             Ok(())
         }
+        RepoCmd::Copy {
+            source,
+            destination,
+            names,
+            dataset,
+            since,
+            allow_plaintext_destination,
+            remote,
+            config,
+            out,
+        } => {
+            if remote.enabled() {
+                return remote.repository(&source,"/copy",Some(json!({"destination":destination,"names":names,"dataset":dataset,"since":since,"allowPlaintextDestination":allow_plaintext_destination})));
+            }
+            let cli = Cli::new()?;
+            let src = cli.open(&resolve(&source, &config)?, false)?;
+            let dst = cli.open(&resolve(&destination, &config)?, false)?;
+            let report = cli.block_on(src.copy_to(
+                &dst,
+                &sparkles_backup::CopyOptions {
+                    names,
+                    dataset,
+                    since,
+                    allow_plaintext_destination,
+                    ctl: cli.ctl(),
+                },
+            ))?;
+            if out.is_json() {
+                print_json(&report)
+            } else {
+                println!(
+                    "copied {} backups, {} already present",
+                    report.copied.len(),
+                    report.already_present.len()
+                );
+                Ok(())
+            }
+        }
         RepoCmd::Gc {
+            remote,
             repo,
             dry_run,
             grace,
@@ -1180,6 +1396,13 @@ pub fn run_repo(cmd: RepoCmd) -> Result<()> {
             out,
         } => {
             let grace_d = policy::parse_duration(&grace).context("--grace")?;
+            if remote.enabled() {
+                return remote.repository(
+                    &repo,
+                    "/gc",
+                    Some(json!({"dryRun":dry_run,"graceHours":grace_d.as_secs_f64()/3600.0})),
+                );
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1547,6 +1770,10 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
     match cmd {
         BackupCmd::Create {
             loc,
+            data,
+            whole_server,
+            include_history,
+            remote,
             repo,
             name,
             note,
@@ -1554,8 +1781,76 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             config,
             out,
             license,
-        } => create(&loc, &repo, name, note, dataset, &config, &out, &license),
+        } => {
+            if (remote.enabled() || data.is_some())
+                && crate::cli::commands::branch::branch().is_some_and(|b| b != "main")
+            {
+                bail!("catalog and remote backups require the main branch");
+            }
+            if remote.enabled() {
+                return remote.create(&repo, dataset, whole_server, name, note, include_history);
+            }
+            if let Some(data) = data {
+                return create_catalog(
+                    &data,
+                    &repo,
+                    name,
+                    note,
+                    dataset,
+                    whole_server,
+                    include_history,
+                    &config,
+                    &out,
+                    &license,
+                );
+            }
+            if dataset.len() > 1 {
+                bail!("use --data for multiple datasets");
+            }
+            create(
+                &loc.context("--loc is required")?,
+                &repo,
+                name,
+                note,
+                dataset.into_iter().next(),
+                &config,
+                &out,
+                &license,
+                include_history,
+            )
+        }
+        BackupCmd::RestoreServer {
+            name,
+            data,
+            repo,
+            config,
+            out,
+        } => {
+            let cli = Cli::new()?;
+            let r = cli.open_forbidden(
+                &resolve(&repo, &config)?,
+                false,
+                std::slice::from_ref(&data),
+            )?;
+            let report = cli.block_on(r.restore_run(
+                &name,
+                &data,
+                &RestoreOptions {
+                    identity: Identity::Keep,
+                    store_opts: opts,
+                    ctl: cli.ctl(),
+                    ..Default::default()
+                },
+            ))?;
+            if out.is_json() {
+                print_json(&report)
+            } else {
+                println!("restored {name} to {}", data.display());
+                Ok(())
+            }
+        }
         BackupCmd::List {
+            remote,
             repo,
             dataset,
             dataset_id,
@@ -1563,6 +1858,14 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             config,
             out,
         } => {
+            if remote.enabled() {
+                return remote.list(
+                    &repo,
+                    dataset.as_deref(),
+                    dataset_id.as_deref(),
+                    policy.as_deref(),
+                );
+            }
             let dataset_id = dataset_id
                 .map(|s| Uuid::parse_str(&s).with_context(|| format!("--dataset-id {s:?}")))
                 .transpose()?;
@@ -1595,11 +1898,16 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             Ok(())
         }
         BackupCmd::Show {
+            remote,
+            dataset,
             repo,
             name,
             config,
             out,
         } => {
+            if remote.enabled() {
+                return remote.backup(&repo, &name, dataset.as_deref(), "show", None);
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1638,6 +1946,18 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                     ),
                 ],
             ];
+            if m.is_run() {
+                rows.splice(1..4, [vec!["kind".into(), m.dataset.kind.clone()]]);
+                for member in &m.members {
+                    rows.push(vec![
+                        member.dataset.name.clone(),
+                        format!(
+                            "{} · commit {} · {}",
+                            member.dataset.id, member.commit.seq, member.generation
+                        ),
+                    ]);
+                }
+            }
             if let Some(p) = &m.parent {
                 rows.push(vec!["parent".into(), p.clone()]);
             }
@@ -1670,7 +1990,16 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             print!("{}", table(&files));
             Ok(())
         }
-        BackupCmd::Delete { repo, name, config } => {
+        BackupCmd::Delete {
+            repo,
+            name,
+            config,
+            remote,
+            dataset,
+        } => {
+            if remote.enabled() {
+                return remote.backup(&repo, &name, dataset.as_deref(), "delete", None);
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1683,6 +2012,8 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             Ok(())
         }
         BackupCmd::Restore {
+            remote,
+            dataset,
             repo,
             name,
             to,
@@ -1694,6 +2025,12 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             config,
             out,
         } => {
+            if remote.enabled() {
+                let body = json!({
+                    "target": as_name, "replace": replace, "identity": identity, "check": check
+                });
+                return remote.backup(&repo, &name, dataset.as_deref(), "restore", Some(body));
+            }
             let identity = match identity.as_str() {
                 "new" => Identity::New,
                 "keep" => Identity::Keep,
@@ -1718,12 +2055,23 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             }
         }
         BackupCmd::Verify {
+            remote,
+            dataset,
             repo,
             name,
             level,
             config,
             out,
         } => {
+            if remote.enabled() {
+                return remote.backup(
+                    &repo,
+                    &name,
+                    dataset.as_deref(),
+                    "verify",
+                    Some(json!({"level":level})),
+                );
+            }
             let cfg = resolve(&repo, &config)?;
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
@@ -1802,10 +2150,8 @@ fn create(
     config: &ConfigArg,
     out: &OutputArg,
     license: &crate::resources::export::LocalArgs,
+    history: bool,
 ) -> Result<()> {
-    use crate::resources::export::{self, DatasetCut, Versions};
-    let (resources, catalog_name) = license.catalog(loc)?;
-    let catalog = export::read(&resources);
     let dataset = match dataset {
         Some(d) => d,
         None => std::path::absolute(loc)?
@@ -1827,32 +2173,7 @@ fn create(
     let cfg = resolve(repo, config)?;
     let cli = Cli::new()?;
     // opens the database (the "in use by another process" error while a server has it)
-    let src = Source::from_closed_branch_checked(
-        loc,
-        crate::cli::commands::branch::branch().unwrap_or("main"),
-        &sparkles::store::MemoryCaptureOptions {
-            cancel: Some(cli.ctl().cancel.clone()),
-            ..Default::default()
-        },
-        |main, selected, commit| {
-            let cut = DatasetCut {
-                name: &catalog_name,
-                main,
-                selected,
-                commit,
-                versions: Versions::Historical,
-            };
-            let blocked = cut.backup(&resources, catalog.as_deref())?;
-            if blocked && license.license_policy == crate::resources::license::Policy::Enforce {
-                return Err(sparkles_backup::BackupError::new(
-                    sparkles_backup::Code::LicensePolicyRefused,
-                    format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
-                ));
-            }
-            license.check(blocked)?;
-            Ok(())
-        },
-    )?;
+    let src = capture_closed(loc, license, history, &cli)?;
     let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
     let branch_root = src
         .branch
@@ -1974,7 +2295,7 @@ fn refuse_if_open(dir: &Path) -> Result<()> {
 /// `--to DIR [--replace]`: restore next to DIR, then rename (or swap) it into place.
 /// `auto` identity keeps the id here (no registry to compare with).
 fn restore_to(
-    cfg: &ConfiguredRepository,
+    cfg: &Registered,
     a: RestoreArgs,
     to: &Path,
     replace: bool,
@@ -2041,7 +2362,7 @@ fn restore_to(
 
 /// Restore into the catalog of a stopped server, using its registry and identity rules.
 fn restore_data(
-    cfg: &ConfiguredRepository,
+    cfg: &Registered,
     a: RestoreArgs,
     data: &Path,
     as_name: Option<String>,
@@ -2194,7 +2515,12 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                     let encrypted = selected.encryption.is_some();
                     let opened = (|| -> Result<_> {
                         selected.config = f.resolve_credentials(selected.config)?;
-                        worker_cli.open_forbidden(&selected, !selected.readonly, &forbidden)
+                        worker_cli.open_options(
+                            &selected,
+                            !selected.readonly,
+                            &forbidden,
+                            &sparkles_backup::RepositoryOptions::registered(&path, &selected.name)?,
+                        )
                     })();
                     let repository = Arc::new(opened.map_err(|e| {
                         if !encrypted {
@@ -2489,6 +2815,132 @@ fn policy_json(
         }
     }
     j
+}
+
+fn capture_closed(
+    loc: &Path,
+    license: &crate::resources::export::LocalArgs,
+    history: bool,
+    cli: &Cli,
+) -> Result<Source> {
+    use crate::resources::export::{self, DatasetCut, Versions};
+    let (resources, catalog_name) = license.catalog(loc)?;
+    let catalog = export::read(&resources);
+    let check = |main: &sparkles::store::Store,
+                 selected: &sparkles::store::Store,
+                 commit: u64|
+     -> sparkles_backup::Result<()> {
+        let cut = DatasetCut {
+            name: &catalog_name,
+            main,
+            selected,
+            commit,
+            versions: Versions::Historical,
+        };
+        let blocked = cut.backup(&resources, catalog.as_deref())?;
+        if blocked && license.license_policy == crate::resources::license::Policy::Enforce {
+            return Err(sparkles_backup::BackupError::new(
+                sparkles_backup::Code::LicensePolicyRefused,
+                format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
+            ));
+        }
+        license.check(blocked)?;
+        Ok(())
+    };
+    let branch = crate::cli::commands::branch::branch().unwrap_or("main");
+    if history {
+        if branch != "main" {
+            bail!("retained history requires the main branch");
+        }
+        return Ok(Source::from_closed_dir_checked(
+            loc,
+            true,
+            &sparkles::guard::WriteOptions {
+                cancel: Some(cli.cancel.clone()),
+                ..Default::default()
+            },
+            check,
+        )?);
+    }
+    Ok(Source::from_closed_branch_checked(
+        loc,
+        branch,
+        &sparkles::store::MemoryCaptureOptions {
+            cancel: Some(cli.cancel.clone()),
+            ..Default::default()
+        },
+        check,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_catalog(
+    data: &Path,
+    repo: &str,
+    name: Option<String>,
+    note: Option<String>,
+    datasets: Vec<String>,
+    whole: bool,
+    history: bool,
+    config: &ConfigArg,
+    out: &OutputArg,
+    license: &crate::resources::export::LocalArgs,
+) -> Result<()> {
+    let _lock = sparkles::catalog::lock_data_dir(data)?;
+    if !data.join("config.json").is_file() {
+        bail!("missing catalog config.json");
+    }
+    let cli = Cli::new()?;
+    let catalog = sparkles::Catalog::inspect(data)?;
+    let all = datasets.is_empty() || datasets == ["*"];
+    let mut sources = Vec::new();
+    for ds in catalog {
+        if !all && !datasets.contains(&ds.name) {
+            continue;
+        }
+        let path = ds
+            .path
+            .context("in-memory datasets require a live --server backup")?;
+        let src = capture_closed(&path, license, history, &cli)?;
+        let extra = reasoning_file(&path, src.commit.seq).into_iter().collect();
+        sources.push((
+            src,
+            sparkles_backup::CreateOptions {
+                dataset_name: ds.name,
+                extra,
+                ..Default::default()
+            },
+        ));
+    }
+    let registry: J = serde_json::from_slice(&std::fs::read(data.join("config.json"))?)?;
+    let count = registry["datasets"]
+        .as_array()
+        .context("invalid catalog")?
+        .len();
+    if sources.len() != if all { count } else { datasets.len() } {
+        bail!("missing, duplicate or unavailable dataset in backup selection");
+    }
+    let cfg = resolve(repo, config)?;
+    cfg.validate(&[data.to_owned()])?;
+    let r = cli.open_forbidden(&cfg, true, &[data.to_owned()])?;
+    let opts = sparkles_backup::CreateOptions {
+        name: name.unwrap_or_else(|| {
+            sparkles_backup::layout::default_backup_name(
+                if whole { "server" } else { "run" },
+                chrono::Utc::now(),
+            )
+        }),
+        note,
+        ctl: cli.ctl(),
+        ..Default::default()
+    };
+    let report = cli.block_on(r.create_run(sources, whole.then_some(data), &opts))?;
+    if out.is_json() {
+        print_json(&report)
+    } else {
+        println!("created run {}", report.name);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

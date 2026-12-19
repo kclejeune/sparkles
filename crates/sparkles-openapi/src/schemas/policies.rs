@@ -14,6 +14,31 @@ fn requests(put: &mut dyn FnMut(&str, J)) {
         *"repository": string(),
         "name": string() => "The backup's name; generated when left out.",
         "note": string(),
+        "includeHistory": boolean().default_val(false) => "Include retained generations, pins and retention settings for a persistent main dataset.",
+    }};
+    let run = props! {
+        "name": string() => "The run name is generated when omitted.",
+        "note": string(),
+        "message": string() => "Alias for `note`. Supply only one of these fields.",
+        "includeHistory": boolean().default_val(false) => "Include retained generations, pins and retention settings for every member. All members must be persistent main datasets.",
+    };
+    let names = strings().extra("uniqueItems", true);
+    put_closed! { put, "BackupRunRequest", "A selection of datasets to publish together.", "backup-routes" => {
+        ..run.clone(),
+        "repository": string() => "If supplied, this must match the repository in the path.",
+        *"datasets": any_of([string_enum(&["*"]), names.clone().min_items(1)]) => "Use `*` for all datasets or supply a nonempty list of distinct names.",
+    }};
+    put_closed! { put, "ServerBackupRequest", "Server settings and a selection of datasets.", "backup-routes" => {
+        ..run,
+        *"repository": string(),
+        "datasets": any_of([string_enum(&["*"]), names]).default_val("*") => "Omit for all datasets. An empty list captures only server state.",
+    }};
+    put_closed! { put, "RepositoryCopyRequest", "Copy the backups matching all supplied filters.", "backup-routes" => {
+        *"destination": string() => "The name of a different, writable repository.",
+        "names": strings() => "Omit or pass an empty list to scan every backup.",
+        "dataset": string() => "A matching member selects its entire run.",
+        "since": string().format("date-time") => "Include backups completed at or after this instant.",
+        "allowPlaintextDestination": boolean().default_val(false) => "Required to copy encrypted backups into a plaintext repository.",
     }};
     put_obj! { put, "RestoreRequest", "Where and how to restore a backup.", "restore" => {
         "target": string() => "The dataset to create, or to replace. `{ds}` by default.",

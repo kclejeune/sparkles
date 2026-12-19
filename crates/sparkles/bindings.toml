@@ -51,6 +51,16 @@ python = "BackupRepository.break_lock"
 jvm = "SparklesBackupRepository.breakLock"
 node = "Repository.breakLock"
 
+["backup.repository.copy_to"]
+python = "planned: repository transfer with backup selection and destination options"
+jvm = "planned: repository transfer with backup selection and destination options"
+node = "planned: repository transfer with backup selection and destination options"
+
+["backup.repository.create_run"]
+python = "planned: multi-dataset capture with an optional server directory"
+jvm = "planned: multi-dataset capture with an optional server directory"
+node = "planned: multi-dataset capture with an optional server directory"
+
 ["backup.repository.gc"]
 python = "BackupRepository.gc"
 jvm = "SparklesBackupRepository.gc"

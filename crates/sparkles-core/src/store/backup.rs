@@ -1272,6 +1272,14 @@ impl CapturedOriginal {
 }
 
 impl BackupCapture {
+    /// The same exclusions apply to live, materialized and retained generations.
+    #[doc(hidden)]
+    pub fn include_generation_file(name: &str) -> bool {
+        !name.ends_with(".tmp")
+            && !name.ends_with(".deleting")
+            && !name.starts_with("commits.bin.corrupt-")
+    }
+
     /// The captured file at `path` (`gen-0001/wal.log`, `CURRENT`, …).
     pub fn file(&self, path: &str) -> Option<&CapturedFile> {
         self.files.iter().find(|f| f.path == path)
@@ -1448,6 +1456,80 @@ fn capture_source_manifests(
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+impl Store {
+    /// Sample retained ranges inside a backup metadata callback. The callback
+    /// already holds the writer, so it must not call `history()` recursively.
+    #[doc(hidden)]
+    pub fn backup_generation_ranges(&self) -> Vec<(String, u64, u64)> {
+        let Some(history) = &self.history else {
+            return Vec::new();
+        };
+        let snapshot = self.snapshot();
+        history
+            .lock()
+            .gens
+            .values()
+            .map(|entry| {
+                let end = if entry.name == snapshot.generation.name {
+                    snapshot.commit
+                } else {
+                    entry.end
+                };
+                (entry.name.clone(), entry.base.seq, end)
+            })
+            .collect()
+    }
+
+    /// Verify a private restore stage without applying wall-clock retention.
+    /// The first ordinary open resumes collection under the restored policy.
+    #[doc(hidden)]
+    pub fn open_for_restore_verification(
+        root: &Path,
+        opts: super::StoreOptions,
+        expected: uuid::Uuid,
+    ) -> Result<Self> {
+        if super::branching::read_branch_file(root)?.is_some() {
+            return Err(Error::Corrupt("retained backup cannot be a branch".into()));
+        }
+        let store = Self::open_inner(
+            root,
+            opts,
+            None,
+            super::OpenMode::Existing(Some(expected)),
+            None,
+            false,
+        )?;
+        let current = store.snapshot();
+        let history = store.history.as_ref().expect("persistent store").lock();
+        for entry in history.gens.values() {
+            crate::check::retained_generation(root, entry)?;
+            if entry.name == current.generation.name {
+                // Open already replayed the current generation.
+                continue;
+            }
+            // Select the generation explicitly. A history lookup at a compaction
+            // boundary can read the next generation's base instead of this WAL.
+            let generation = super::Generation::open_sealed(&entry.dir, &entry.name)?;
+            let limit = &crate::budgeted::Unlimited;
+            let end = super::wal_point_with(&generation, entry, entry.end, limit)?;
+            super::wal::apply_forward(
+                &entry.dir.join("wal.log"),
+                &generation,
+                &store.cache,
+                &mut super::Delta::default(),
+                super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                },
+                end,
+                limit,
+            )?;
+        }
+        drop(history);
+        Ok(store)
+    }
 }
 
 impl Store {
@@ -2006,7 +2088,7 @@ impl Store {
             check_preparation()?;
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if e.file_type()?.is_file() && !name.ends_with(".tmp") {
+            if e.file_type()?.is_file() && BackupCapture::include_generation_file(&name) {
                 names.push(name);
             }
         }
@@ -2371,7 +2453,7 @@ impl Store {
             check_preparation()?;
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if !e.file_type()?.is_file() || name.ends_with(".tmp") {
+            if !e.file_type()?.is_file() || !BackupCapture::include_generation_file(&name) {
                 continue;
             }
             if name == "delta.vocab"

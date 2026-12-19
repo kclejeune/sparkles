@@ -37,15 +37,14 @@ struct Item {
 
 /// The distinct blobs of `m` with their plaintext sizes.
 fn blob_refs(m: &Manifest) -> impl Iterator<Item = (&str, u64)> {
-    m.files
-        .iter()
+    m.all_files()
         .flat_map(|f| f.blobs.iter().map(|b| (b.id.as_str(), b.size)))
 }
 
 /// Checks the verification needs before a manifest's blobs are looked up (the full
 /// validation is `manifest::validate`): blob ids that name objects.
 fn check_blob_ids(m: &Manifest) -> std::result::Result<(), String> {
-    for (i, f) in m.files.iter().enumerate() {
+    for (i, f) in m.all_files().enumerate() {
         for (j, b) in f.blobs.iter().enumerate() {
             if !layout::valid_blob_id(&b.id) {
                 return Err(format!(

@@ -1051,6 +1051,30 @@ fn entries() -> Vec<(&'static str, Entry)> {
         ),
         op_if!(
             "backup",
+            "createBackupRun",
+            "backup.repository.create_run",
+            |_| {
+                drop(any::<sparkles::backup::Repository>().create_run(any(), None, &any()));
+            }
+        ),
+        op_if!(
+            "backup",
+            "createServerBackup",
+            "backup.repository.create_run",
+            |_| {
+                drop(any::<sparkles::backup::Repository>().create_run(any(), Some(any()), &any()));
+            }
+        ),
+        op_if!(
+            "backup",
+            "copyRepository",
+            "backup.repository.copy_to",
+            |_| {
+                drop(any::<sparkles::backup::Repository>().copy_to(&any(), &any()));
+            }
+        ),
+        op_if!(
+            "backup",
             "collectRepository",
             "backup.repository.gc",
             |_| {

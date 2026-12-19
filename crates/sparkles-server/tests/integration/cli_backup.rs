@@ -758,9 +758,34 @@ fn the_legacy_dump_is_unchanged() {
 }
 
 #[test]
+fn local_backup_create_records_the_supplied_dataset_name() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let db = database(h);
+    let url = file_url(&h.join("r"));
+    let backup = json_of(&expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--dataset",
+            "renamed",
+            "--loc",
+            &db,
+            "--repo",
+            &url,
+            "--json",
+        ],
+        0,
+    ));
+    assert_eq!(backup["dataset"]["name"], "renamed");
+}
+
+#[test]
 fn bad_combinations_are_usage_errors() {
     // clap refuses them before anything runs
     for args in [
+        vec!["backup", "create", "--repo", "r", "--dataset", "db"],
         vec!["backup", "restore", "--repo", "r", "b1"],
         vec![
             "backup", "restore", "--repo", "r", "b1", "--to", "x", "--data", "y",
@@ -1753,8 +1778,13 @@ struct Server {
 
 impl Server {
     fn start(data: &Path) -> Server {
+        Self::start_with(data, &[])
+    }
+
+    fn start_with(data: &Path, args: &[&str]) -> Server {
         let (child, port) = common::ServerProcess::start(
             common::serve()
+                .args(args)
                 .arg("--data")
                 .arg(data)
                 .env_remove("SPARKLES_BACKUP_CONFIG"),
@@ -2313,4 +2343,369 @@ fn encrypted_offline_zero_dataset_policy_provider_cancellation_is_reaped_and_red
     std::fs::write(&config, file.to_text().unwrap()).unwrap();
     let report = json_of(&bounded_policy(h, &config, &data, 0));
     assert!(report["datasets"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for name in ["alpha", "beta", "gamma"] {
+            let ds = catalog.create(name, &Default::default()).unwrap();
+            ds.update("INSERT DATA { <urn:a> <urn:p> 1 }").unwrap();
+            ds.store()
+                .create_snapshot("one", &sparkles::history::At::Head, Some("original".into()))
+                .unwrap();
+            ds.update("INSERT DATA { <urn:b> <urn:p> 2 }").unwrap();
+            ds.store().compact().unwrap();
+        }
+    }
+    std::fs::write(data.join("models.json"), br#"{"format":1,"roles":{}}"#).unwrap();
+    for repo in ["src", "dst"] {
+        expect(
+            h,
+            &["repo", "add", repo, "--path", s(&h.join(repo)), "--fastcdc"],
+            0,
+        );
+    }
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--repo",
+            "src",
+            "--dataset",
+            "alpha,beta",
+            "--name",
+            "pair",
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--repo",
+            "src",
+            "--whole-server",
+            "--include-history",
+            "--name",
+            "whole",
+        ],
+        0,
+    );
+    expect(h, &["repo", "copy", "src", "dst"], 0);
+    expect(h, &["repo", "prune", "dst", "--dry-run"], 0);
+    expect(h, &["repo", "verify", "dst", "--level", "data"], 0);
+    let marker = h.join("src").join(sparkles_backup::layout::MARKER);
+    let mut value: J = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("chunking").is_some());
+    // A structurally valid downgrade must still conflict with the operator's pin.
+    value["format"] = sparkles_backup::layout::FORMAT.into();
+    std::fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+    let refusal = expect(h, &["repo", "test", "src"], 1);
+    assert!(
+        stderr(&refusal).contains("chunking"),
+        "{}",
+        stderr(&refusal)
+    );
+    for (name, count) in [("pair", 2), ("whole", 3)] {
+        let out = h.join(name);
+        std::fs::create_dir(&out).unwrap();
+        let view = json_of(&expect(
+            h,
+            &["backup", "show", name, "--repo", "dst", "--json"],
+            0,
+        ));
+        assert_eq!(view["members"].as_array().unwrap().len(), count);
+        expect(
+            h,
+            &[
+                "backup",
+                "restore-server",
+                name,
+                "--data",
+                s(&out),
+                "--repo",
+                "dst",
+            ],
+            0,
+        );
+        expect(
+            h,
+            &[
+                "backup",
+                "restore-server",
+                name,
+                "--data",
+                s(&out),
+                "--repo",
+                "dst",
+            ],
+            1,
+        );
+        assert!(!out.join("models.json").exists());
+        assert_eq!(
+            out.join("restore-paused/models.json").exists(),
+            name == "whole"
+        );
+        assert_eq!(sparkles::Catalog::inspect(&out).unwrap().len(), count);
+        let catalog = sparkles::Catalog::open(&out, Default::default()).unwrap();
+        let ds = catalog.get("alpha").unwrap();
+        assert_eq!(ds.store().snapshot().len(), 2);
+        assert_eq!(ds.store().named_snapshot("one").is_some(), name == "whole");
+        if name == "whole" {
+            assert_eq!(
+                ds.store()
+                    .snapshot_at(
+                        &sparkles::history::At::Snapshot("one".into()),
+                        &Default::default()
+                    )
+                    .unwrap()
+                    .0
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for name in ["alpha", "beta"] {
+            catalog
+                .create(name, &Default::default())
+                .unwrap()
+                .update("INSERT DATA { <urn:a> <urn:p> 1 }")
+                .unwrap();
+        }
+    }
+    let server = Server::start(&data);
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::blocking::Client::new();
+    for repo in ["src", "dst"] {
+        let response = client
+            .post(format!("{url}/$/repositories"))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"name":repo,"type":"fs","path":h.join(repo)}).to_string())
+            .send()
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().unwrap()
+        );
+    }
+    let remote = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--server", &url]);
+        json_of(&expect(h, &args, 0))
+    };
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--dataset",
+            "alpha",
+            "--name",
+            "single",
+            "--include-history"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["backup", "list", "--repo", "src"])["backups"][0]["name"],
+        "single"
+    );
+    assert_eq!(
+        remote(&["backup", "show", "single", "--repo", "src"])["dataset"]["name"],
+        "alpha"
+    );
+    assert_eq!(
+        remote(&[
+            "backup", "verify", "single", "--level", "restore", "--repo", "src"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--dataset",
+            "*",
+            "--name",
+            "all"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "create",
+            "--repo",
+            "src",
+            "--whole-server",
+            "--name",
+            "server"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["backup", "show", "server", "--repo", "src"])["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        remote(&[
+            "backup", "verify", "all", "--level", "restore", "--repo", "src"
+        ])["state"],
+        "done"
+    );
+    assert_eq!(
+        remote(&["repo", "copy", "src", "dst", "--name", "server"])["detail"]["copied"][0],
+        "server"
+    );
+    assert_eq!(
+        remote(&[
+            "backup",
+            "restore",
+            "single",
+            "--as",
+            "recovered",
+            "--repo",
+            "src"
+        ])["state"],
+        "done"
+    );
+    assert!(remote(&["backup", "delete", "single", "--repo", "src"]).is_null());
+    assert!(remote(&["repo", "verify", "dst", "--no-wait"])["id"].is_string());
+    let restored = h.join("restored");
+    expect(
+        h,
+        &[
+            "backup",
+            "restore-server",
+            "server",
+            "--repo",
+            &file_url(&h.join("dst")),
+            "--data",
+            s(&restored),
+        ],
+        0,
+    );
+    assert_eq!(sparkles::Catalog::inspect(&restored).unwrap().len(), 2);
+}
+
+#[test]
+fn restored_server_sends_no_embeddings_until_reinstated() {
+    use sparkles::vector::embed::mock::MockProvider;
+    use std::fs;
+
+    let mock = MockProvider::start(8);
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("data");
+    let out = h.join("restored");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        let ds = catalog.create("wiki", &Default::default()).unwrap();
+        ds.update(r#"INSERT DATA { <urn:a> <urn:label> "private text" }"#)
+            .unwrap();
+    }
+    // A direct URL bypasses model resolution, so moving models.json alone
+    // would leave a live worker on the first writable startup.
+    let vectors = serde_json::to_vec(&serde_json::json!({
+        "formatVersion": 1,
+        "indexes": {
+            "names": {"predicate":"urn:emb","dimension":8,"embedding":{
+                "model":"mock-model","url":mock.url(),"predicates":["urn:label"]
+            }},
+            "plain": {"predicate":"urn:other","dimension":8}
+        }
+    }))
+    .unwrap();
+    let models = br#"{"format":1,"roles":{}}"#;
+    let path = "databases/wiki/vector.json";
+    fs::write(data.join(path), &vectors).unwrap();
+    fs::write(data.join("models.json"), models).unwrap();
+    expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
+    expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--data",
+            s(&data),
+            "--whole-server",
+            "--repo",
+            "src",
+            "--name",
+            "nightly",
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "restore-server",
+            "nightly",
+            "--data",
+            s(&out),
+            "--repo",
+            "src",
+        ],
+        0,
+    );
+
+    let start = || Server::start_with(&out, &["--outbound-allow-private"]);
+    let wait_for_request = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mock.state().requests == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "embedding worker did not contact the mock"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    {
+        let server = start();
+        let index = server.get("/$/vector/wiki/names");
+        if !index["embedding"].is_null() {
+            wait_for_request();
+        }
+        assert_eq!(mock.state().requests, 0);
+        assert!(index["embedding"].is_null(), "{index}");
+        assert_eq!(server.get("/$/vector/wiki/plain")["predicate"], "urn:other");
+    }
+    assert_eq!(mock.state().requests, 0);
+    assert!(!out.join("models.json").exists());
+    let paused = out.join("restore-paused");
+    assert_eq!(fs::read(paused.join(path)).unwrap(), vectors);
+    assert_eq!(fs::read(paused.join("models.json")).unwrap(), models);
+    fs::copy(paused.join(path), out.join(path)).unwrap();
+    fs::copy(paused.join("models.json"), out.join("models.json")).unwrap();
+    let _server = start();
+    wait_for_request();
+    assert_eq!(mock.state().inputs, ["private text"]);
 }

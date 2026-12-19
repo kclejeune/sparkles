@@ -3170,6 +3170,14 @@
                 "minimum": 1,
                 "type": "integer"
               },
+              "runKind": {
+                "description": "Set for a persistent catalog run. Each member records its own dataset type and commit.",
+                "enum": [
+                  "multi",
+                  "server"
+                ],
+                "type": "string"
+              },
               "type": {
                 "enum": [
                   "persistent",
@@ -3228,6 +3236,10 @@
                     "type": "object"
                   },
                   "type": "array"
+                },
+                "chunker": {
+                  "description": "The content-defined chunker version, when used.",
+                  "type": "string"
                 },
                 "definition": {
                   "description": "A dataset-managed definition, such as `views/{name}/view.json`: its kind, the version of the definition file, and whether a reader that does not know the kind must refuse the backup (absent: true). Absent for data and settings files.",
@@ -3292,6 +3304,13 @@
           "logicalBytes": {
             "type": "integer"
           },
+          "members": {
+            "description": "The datasets published in a format 3 run. Absent when the run has no datasets.",
+            "items": {
+              "$ref": "#/components/schemas/BackupRunMember"
+            },
+            "type": "array"
+          },
           "millis": {
             "type": "integer"
           },
@@ -3323,6 +3342,32 @@
             "description": "Manifest features a reader must know to restore the backup, such as `definitions` when files carry a definition. Absent when the backup needs none.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "retained": {
+            "description": "Generation names and inclusive commit ranges captured with the pins and retention settings.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "baseSeq": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "endSeq": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "baseSeq",
+                "endSeq"
+              ],
+              "type": "object"
             },
             "type": "array"
           },
@@ -3532,6 +3577,11 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
         },
         "properties": {
+          "includeHistory": {
+            "default": false,
+            "description": "Include retained generations, pins and retention settings for a persistent main dataset.",
+            "type": "boolean"
+          },
           "name": {
             "description": "The backup's name; generated when left out.",
             "type": "string"
@@ -3545,6 +3595,431 @@
         },
         "required": [
           "repository"
+        ],
+        "type": "object"
+      },
+      "BackupRunMember": {
+        "description": "One dataset manifest embedded in a run.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-types"
+        },
+        "properties": {
+          "branchesOmitted": {
+            "type": "integer"
+          },
+          "commit": {
+            "properties": {
+              "bulk": {
+                "type": "boolean"
+              },
+              "deleted": {
+                "type": "integer"
+              },
+              "exact": {
+                "type": "boolean"
+              },
+              "generation": {
+                "type": "string"
+              },
+              "inserted": {
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "parent": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "quads": {
+                "type": "integer"
+              },
+              "reconstructed": {
+                "type": "boolean"
+              },
+              "ref": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "timestamp": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "seq",
+              "parent",
+              "ref",
+              "timestamp",
+              "kind",
+              "inserted",
+              "deleted",
+              "quads",
+              "generation",
+              "bulk",
+              "exact"
+            ],
+            "type": "object"
+          },
+          "completed": {
+            "type": "string"
+          },
+          "created": {
+            "type": "string"
+          },
+          "dataset": {
+            "properties": {
+              "branch": {
+                "$ref": "#/components/schemas/BackupBranch"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "nextOrdinal": {
+                "description": "The first unused branch blank-node ordinal. Restores reserve earlier allocation ranges, including those of merged or deleted branches. Older backups may omit this field.",
+                "maximum": 65536,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "persistent",
+                  "mem"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "id",
+              "type"
+            ],
+            "type": "object"
+          },
+          "derived": {
+            "properties": {
+              "text": {
+                "oneOf": [
+                  {
+                    "properties": {
+                      "rebuildOnRestore": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "rebuildOnRestore"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "encryption": {
+            "oneOf": [
+              {
+                "properties": {
+                  "epoch": {
+                    "type": "integer"
+                  },
+                  "scheme": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "scheme",
+                  "epoch"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files": {
+            "items": {
+              "properties": {
+                "blobs": {
+                  "items": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "size": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "size"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "chunker": {
+                  "description": "The content-defined chunker version, when used.",
+                  "type": "string"
+                },
+                "definition": {
+                  "description": "A dataset-managed definition, such as `views/{name}/view.json`: its kind, the version of the definition file, and whether a reader that does not know the kind must refuse the backup (absent: true). Absent for data and settings files.",
+                  "externalDocs": {
+                    "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-types"
+                  },
+                  "properties": {
+                    "format": {
+                      "type": "integer"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "format"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "enum": [
+                    "immutable",
+                    "append",
+                    "meta"
+                  ],
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path",
+                "kind",
+                "size",
+                "sha256",
+                "blobs"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "format": {
+            "type": "integer"
+          },
+          "generation": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "indexFeatures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "indexFormat": {
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "sparkles-backup"
+            ],
+            "type": "string"
+          },
+          "millis": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repositoryId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requires": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "retained": {
+            "description": "Generation names and inclusive commit ranges captured with the pins and retention settings.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "baseSeq": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "endSeq": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "baseSeq",
+                "endSeq"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "run": {
+            "type": "string"
+          },
+          "server": {
+            "properties": {
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "version"
+            ],
+            "type": "object"
+          },
+          "stats": {
+            "properties": {
+              "addedBytes": {
+                "type": "integer"
+              },
+              "blobs": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "logicalBytes": {
+                "type": "integer"
+              },
+              "newBlobs": {
+                "type": "integer"
+              },
+              "reusedBlobs": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "format",
+          "name",
+          "id",
+          "repositoryId",
+          "dataset",
+          "commit",
+          "generation",
+          "indexFormat",
+          "created",
+          "completed",
+          "millis",
+          "server",
+          "parent",
+          "policy",
+          "run",
+          "note",
+          "files",
+          "stats",
+          "derived",
+          "encryption"
+        ],
+        "type": "object"
+      },
+      "BackupRunRequest": {
+        "additionalProperties": false,
+        "description": "A selection of datasets to publish together.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "datasets": {
+            "anyOf": [
+              {
+                "enum": [
+                  "*"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              }
+            ],
+            "description": "Use `*` for all datasets or supply a nonempty list of distinct names."
+          },
+          "includeHistory": {
+            "default": false,
+            "description": "Include retained generations, pins and retention settings for every member. All members must be persistent main datasets.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "Alias for `note`. Supply only one of these fields.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The run name is generated when omitted.",
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "repository": {
+            "description": "If supplied, this must match the repository in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "datasets"
         ],
         "type": "object"
       },
@@ -3595,6 +4070,14 @@
                 "type": "string"
               },
               "name": {
+                "type": "string"
+              },
+              "runKind": {
+                "description": "Set for a persistent catalog run. Each member records its own dataset type and commit.",
+                "enum": [
+                  "multi",
+                  "server"
+                ],
                 "type": "string"
               },
               "type": {
@@ -26742,6 +27225,161 @@
         },
         "type": "array"
       },
+      "RegisterRepositoryRequest": {
+        "description": "Repository settings with optional storage requirements pinned at registration.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-types"
+        },
+        "properties": {
+          "allowHttp": {
+            "type": "boolean"
+          },
+          "bucket": {
+            "type": "string"
+          },
+          "conditionalWrites": {
+            "type": "boolean"
+          },
+          "contentDefinedChunking": {
+            "default": false,
+            "description": "Require FastCDC chunking of immutable vocabulary files.",
+            "type": "boolean"
+          },
+          "credentials": {
+            "description": "Where the credentials come from. Sparkles stores no secrets.",
+            "properties": {
+              "accessKeyIdVar": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "secretAccessKeyVar": {
+                "type": "string"
+              },
+              "sessionTokenVar": {
+                "type": "string"
+              },
+              "source": {
+                "enum": [
+                  "default",
+                  "env",
+                  "file",
+                  "named"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "source"
+            ],
+            "type": "object"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "kmsKeyId": {
+            "type": "string"
+          },
+          "maxConcurrency": {
+            "type": "integer"
+          },
+          "maxDownloadBytesPerSec": {
+            "type": "integer"
+          },
+          "maxUploadBytesPerSec": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pathStyle": {
+            "type": "boolean"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "readonly": {
+            "type": "boolean"
+          },
+          "region": {
+            "type": "string"
+          },
+          "s3Policy": {
+            "additionalProperties": false,
+            "description": "Require the specified S3 storage class, Object Lock settings or both.",
+            "minProperties": 1,
+            "properties": {
+              "objectLock": {
+                "additionalProperties": false,
+                "properties": {
+                  "legalHold": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "mode": {
+                    "enum": [
+                      "GOVERNANCE",
+                      "COMPLIANCE"
+                    ],
+                    "type": "string"
+                  },
+                  "retentionDays": {
+                    "maximum": 65535,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "mode",
+                  "retentionDays"
+                ],
+                "type": "object"
+              },
+              "storageClass": {
+                "enum": [
+                  "STANDARD",
+                  "STANDARD_IA",
+                  "ONEZONE_IA",
+                  "INTELLIGENT_TIERING",
+                  "GLACIER_IR",
+                  "GLACIER",
+                  "DEEP_ARCHIVE"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "sse": {
+            "enum": [
+              "AES256",
+              "aws:kms"
+            ],
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "fs",
+              "s3",
+              "gcs",
+              "azure"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "type": "object"
+      },
       "RegisterSourceRequest": {
         "additionalProperties": false,
         "description": "The arguments of `register_source` without `dataset`.",
@@ -27951,6 +28589,44 @@
         "required": [
           "name",
           "type"
+        ],
+        "type": "object"
+      },
+      "RepositoryCopyRequest": {
+        "additionalProperties": false,
+        "description": "Copy the backups matching all supplied filters.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "allowPlaintextDestination": {
+            "default": false,
+            "description": "Required to copy encrypted backups into a plaintext repository.",
+            "type": "boolean"
+          },
+          "dataset": {
+            "description": "A matching member selects its entire run.",
+            "type": "string"
+          },
+          "destination": {
+            "description": "The name of a different, writable repository.",
+            "type": "string"
+          },
+          "names": {
+            "description": "Omit or pass an empty list to scan every backup.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "Include backups completed at or after this instant.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination"
         ],
         "type": "object"
       },
@@ -29208,6 +29884,57 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "ServerBackupRequest": {
+        "additionalProperties": false,
+        "description": "Server settings and a selection of datasets.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "datasets": {
+            "anyOf": [
+              {
+                "enum": [
+                  "*"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              }
+            ],
+            "default": "*",
+            "description": "Omit for all datasets. An empty list captures only server state."
+          },
+          "includeHistory": {
+            "default": false,
+            "description": "Include retained generations, pins and retention settings for every member. All members must be persistent main datasets.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "Alias for `note`. Supply only one of these fields.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The run name is generated when omitted.",
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository"
         ],
         "type": "object"
       },
@@ -38386,7 +39113,7 @@
     },
     "/$/backups/{ds}/{repo}/{backup}/restore": {
       "post": {
-        "description": "Needs `admin` on the target too.",
+        "description": "Needs `admin` on the target too. Whole runs require an offline restore.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#restore"
         },
@@ -61251,7 +61978,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RepositoryConfig"
+                "$ref": "#/components/schemas/RegisterRepositoryRequest"
               }
             }
           },
@@ -61561,6 +62288,140 @@
           ],
           "style": "time"
         },
+        "x-sparkles-permission": "server-admin"
+      },
+      "post": {
+        "description": "Each dataset records its own commit. One manifest publishes the entire run. The completed task reports a BackupSummary.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "createBackupRun",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/repo"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupRunRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Back up multiple datasets in one run",
+        "tags": [
+          "Backup repositories"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/repositories/{repo}/copy": {
+      "post": {
+        "description": "Each complete backup is published separately. The task reports copied names, existing names and upload totals.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "copyRepository",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/repo"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryCopyRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Copy verified backups to another repository",
+        "tags": [
+          "Backup repositories"
+        ],
         "x-sparkles-permission": "server-admin"
       }
     },
@@ -64348,6 +65209,69 @@
           "Server"
         ],
         "x-sparkles-permission": "any caller"
+      }
+    },
+    "/$/server/backups": {
+      "post": {
+        "description": "The run includes the catalog and sealed secrets. Sessions and the sealing key are excluded. Restore the run offline into an empty data directory.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "createServerBackup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerBackupRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Back up server settings and selected datasets",
+        "tags": [
+          "Backups"
+        ],
+        "x-sparkles-permission": "server-admin"
       }
     },
     "/$/server/memory": {

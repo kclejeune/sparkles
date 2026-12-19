@@ -138,8 +138,7 @@ impl crate::Repository {
             .as_ref()
             .ok_or_else(|| s3::unavailable("no version-aware S3 transport"))?;
         let ids: std::collections::HashSet<String> = manifest
-            .files
-            .iter()
+            .all_files()
             .flat_map(|file| &file.blobs)
             .map(|blob| blob.id.clone())
             .collect();

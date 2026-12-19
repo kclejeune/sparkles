@@ -52,7 +52,7 @@ struct Mark {
 
 impl Mark {
     fn reference(&mut self, m: &Manifest) {
-        for f in &m.files {
+        for f in m.all_files() {
             for b in &f.blobs {
                 self.referenced.insert(b.id.clone());
             }
