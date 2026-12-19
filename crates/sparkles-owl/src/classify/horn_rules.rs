@@ -2289,7 +2289,12 @@ fn flush_r3<S: Sink, const DEFER: bool>(
     // are fixed. On the next dirty flush only a new universal on a
     // superrole can change the fillers. A signature collision merely
     // repeats the old work. Pending links are outside the saved prefix.
-    let track = was_dirty && !DEFER && !dominates(ix) && !ix.has_individuals();
+    // The same holds with assertion roots only. Becoming real cannot
+    // switch a successor to named delivery when no core contains a nominal.
+    let track = was_dirty
+        && !DEFER
+        && !dominates(ix)
+        && (!ix.has_individuals() || hi.is_some_and(|h| h.is(TOP, HornIx::ROOTS_ONLY)));
     let mut touched = 0u64;
     if track && prev_succ != 0 {
         for &(r, _) in &h.alls[prev_alls..] {
@@ -2424,7 +2429,16 @@ fn flush_r3<S: Sink, const DEFER: bool>(
         }
         let mut end = fs.len();
         if fs.len() > 1 {
-            sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
+            // The stack buffer bounds one in-place sort. A spill can be
+            // arbitrarily long and must poll inside the partition loops.
+            if fs.len() <= 256 {
+                if !scratch.out.proof_poll() {
+                    return None;
+                }
+                fs.sort_unstable();
+            } else {
+                sort_expression_ids(fs, &mut |_| proof_step(scan_work, scratch.out)).ok()?;
+            }
             end = 1;
             for i in 1..fs.len() {
                 proof_step(scan_work, scratch.out).ok()?;
