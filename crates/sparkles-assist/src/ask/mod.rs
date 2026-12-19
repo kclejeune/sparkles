@@ -37,6 +37,7 @@ mod prompts;
 mod repair;
 #[cfg(test)]
 mod routing_tests;
+mod schema;
 #[cfg(test)]
 mod tests;
 
@@ -463,16 +464,17 @@ impl UsageScope {
 
 /// A link candidate as a line of the context: its IRI, label and types, and with
 /// `uses` how many triples name it as their object.
-fn candidate_line(c: &Value, uses: bool) -> String {
-    let types: Vec<&str> = c["types"]
+fn candidate_line(c: &Value, uses: bool, mut term: impl FnMut(&str) -> String) -> String {
+    let types: Vec<_> = c["types"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(&mut term)
         .collect();
     let mut line = format!(
         "  {} {} types: {}",
-        c["iri"].as_str().unwrap_or(""),
+        term(c["iri"].as_str().unwrap_or("")),
         label(c),
         types.join(" ")
     );
@@ -1028,14 +1030,27 @@ impl Asking<'_, '_> {
             (100, 150, 5, 5)
         };
         let mut ctx = QuestionContext::default();
+        let mut shared = self
+            .server
+            .dataset(self.principal, Some(&self.o.dataset))
+            .map(|ds| schema::Terms::new(&crate::mcp::tools::dataset_prefixes(&ds)))
+            .unwrap_or_default();
+        let mut specific = shared.clone();
         let split = self.has_gemini_turns();
         let mut ground_event = json!({});
         let mut mentions = mentions(&self.o.question);
         // §4.4: without type hints the linker reads only the question, so it runs first,
         // and an ambiguous mention is asked about before the schema, the examples and
         // the predicate use are read for a draft that does not happen yet.
-        let mut linked = (!self.o.type_hints)
-            .then(|| self.link_mentions(&mut mentions, candidates_k, &[], &Value::Null));
+        let mut linked = (!self.o.type_hints).then(|| {
+            self.link_mentions(
+                &mut mentions,
+                candidates_k,
+                &[],
+                &Value::Null,
+                &mut specific,
+            )
+        });
         if let Some(l) = linked.take_if(|l| self.clarifies(l)) {
             return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
         }
@@ -1067,35 +1082,47 @@ impl Asking<'_, '_> {
         let mut prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
         prefixes.extend(common_prefixes.clone());
         let mut schema_prefixes = Value::Object(prefixes);
-        let classes =
-            grounding::balanced_entries(&common["classes"], &schema["classes"], max_classes);
+        let (classes, class_head) =
+            grounding::balanced_entries(&common, &schema, "classes", max_classes);
+        let (predicates, predicate_head) =
+            grounding::balanced_entries(&common, &schema, "predicates", max_predicates);
         // with type hints the linker reads the matched classes, so it runs after the schema
         let linked = match linked {
             Some(l) => l,
             None => {
-                let l = self.link_mentions(&mut mentions, candidates_k, &classes, &schema_prefixes);
+                let l = self.link_mentions(
+                    &mut mentions,
+                    candidates_k,
+                    &classes,
+                    &schema_prefixes,
+                    &mut specific,
+                );
                 if self.clarifies(&l) {
                     return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
                 }
                 l
             }
         };
+        let (stable_classes, rest_classes) = classes.split_at(class_head);
+        let (stable_predicates, rest_predicates) = predicates.split_at(predicate_head);
+        let shared_classes = shared.classes(stable_classes);
+        let shared_predicates = shared.predicates(stable_predicates);
+        common_prefixes.extend(shared.prefixes);
         let inventory = if scope.named {
-            let inventory = self.graph_inventory(&scope, context_tokens, &mut common_prefixes);
-            if let Some(p) = schema_prefixes.as_object_mut() {
-                p.extend(common_prefixes.clone());
-            }
-            inventory
+            self.graph_inventory(&scope, context_tokens, &mut common_prefixes)
         } else {
             String::new()
         };
-        let extra_prefixes: serde_json::Map<String, Value> = schema["prefixes"]
-            .as_object()
-            .into_iter()
-            .flatten()
+        let question_classes = specific.classes(rest_classes);
+        let ordinary = specific.predicates(rest_predicates);
+        let prefixes = schema_prefixes.as_object_mut().expect("schema prefix map");
+        prefixes.extend(common_prefixes.clone());
+        prefixes.extend(specific.prefixes.clone());
+        let extra_prefixes = prefixes
+            .iter()
             .filter(|(k, _)| !common_prefixes.contains_key(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+            .collect::<Map<_, _>>();
         let mut stable = String::new();
         let prefix_lines = |p: &serde_json::Map<String, Value>| -> String {
             p.iter()
@@ -1115,73 +1142,15 @@ impl Asking<'_, '_> {
             });
             ctx.push_str(&prefix_lines(&extra_prefixes));
         }
-        let predicates = grounding::balanced_entries(
-            &common["predicates"],
-            &schema["predicates"],
-            max_predicates,
-        );
-        let class_head = grounding::common_head(&common["classes"], &classes, max_classes);
-        let predicate_head =
-            grounding::common_head(&common["predicates"], &predicates, max_predicates);
-        let class_line = |c: &Value| {
-            format!(
-                "{} {} {}\n",
-                c["iri"].as_str().unwrap_or(""),
-                label(c),
-                c["instances"]
-            )
-        };
-        let predicate_line = |p: &Value| {
-            let objects: Vec<&str> = p["objects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            format!(
-                "{} {} {} {}\n",
-                p["iri"].as_str().unwrap_or(""),
-                label(p),
-                p["triples"],
-                objects.join(" ")
-            )
-        };
-        const CLASSES: &str = "\nClasses (IRI, label, instances):\n";
-        const PREDICATES: &str =
-            "\nPredicates (IRI, label, triples, kinds or classes of the values):\n";
-        // the stable part ends with every class and predicate of the head, and the
-        // question's part holds the rest of each list under its heading
-        let (stable_classes, rest_classes) = classes.split_at(class_head);
-        let (stable_predicates, rest_predicates) = predicates.split_at(predicate_head);
-        if !stable_classes.is_empty() {
-            stable.push_str(CLASSES);
-            stable.extend(stable_classes.iter().map(class_line));
-        }
-        if !stable_predicates.is_empty() {
-            stable.push_str(PREDICATES);
-            stable.extend(stable_predicates.iter().map(predicate_line));
-        }
-        if !rest_classes.is_empty() {
-            ctx.push_str(CLASSES);
-            for class in rest_classes {
-                ctx.push_str(&class_line(class));
-            }
-        }
-        if !rest_predicates.is_empty() {
-            ctx.push_str(PREDICATES);
-            let ordinary: String = rest_predicates.iter().map(predicate_line).collect();
-            if split && predicates.len() == max_predicates {
-                let mut ranked: Vec<_> = rest_predicates.iter().collect();
-                grounding::rank_question_predicates(
-                    &mut ranked,
-                    &self.o.question,
-                    &schema_prefixes,
-                );
-                let gemini: String = ranked.into_iter().map(predicate_line).collect();
-                ctx.push_variants(&ordinary, &gemini);
-            } else {
-                ctx.push_str(&ordinary);
-            }
+        stable.push_str(&shared_classes);
+        stable.push_str(&shared_predicates);
+        ctx.push_str(&question_classes);
+        if split && rest_predicates.len() >= max_predicates / 2 {
+            let mut ranked: Vec<_> = rest_predicates.iter().collect();
+            grounding::rank_question_predicates(&mut ranked, &self.o.question, &schema_prefixes);
+            ctx.push_variants(&ordinary, &specific.predicates(ranked));
+        } else {
+            ctx.push_str(&ordinary);
         }
         ground_event["classes"] = classes.iter().map(|c| c["iri"].clone()).collect();
         ground_event["predicates"] = predicates.iter().map(|c| c["iri"].clone()).collect();
@@ -1391,6 +1360,7 @@ impl Asking<'_, '_> {
         candidates_k: usize,
         classes: &[Value],
         schema_prefixes: &Value,
+        terms: &mut schema::Terms,
     ) -> Linked {
         let mut out = Linked::default();
         if mentions.is_empty() {
@@ -1527,7 +1497,8 @@ impl Asking<'_, '_> {
                 if let Some(i) = c["iri"].as_str() {
                     out.shown.insert(grounding::expanded(i, &v["prefixes"]));
                 }
-                out.lines.push_str(&candidate_line(c, self.o.type_hints));
+                out.lines
+                    .push_str(&candidate_line(c, self.o.type_hints, |s| terms.term(s)));
             }
         }
         out
@@ -1648,7 +1619,7 @@ impl Asking<'_, '_> {
                         Value::from(m["text"].as_str().unwrap_or(""))
                     ));
                     for c in &more {
-                        out.push_str(&candidate_line(c, true));
+                        out.push_str(&candidate_line(c, true, str::to_owned));
                     }
                     if ground.scope.named {
                         let iris: Vec<_> = more.iter().map(|c| json!({"iri": c["iri"]})).collect();

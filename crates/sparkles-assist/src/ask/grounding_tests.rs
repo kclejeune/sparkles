@@ -161,7 +161,10 @@ fn balanced_schema_keeps_structure_question_matches_and_unique_terms() {
     let common =
         json!([{"iri":"rdf:type"},{"iri":"rdfs:label"},{"iri":"ex:common"},{"iri":"ex:other"}]);
     let relevant = json!([{"iri":"rdfs:label"},{"iri":"ex:timeZone"},{"iri":"ex:birthPlace"},{"iri":"ex:common"}]);
-    let actual = balanced_entries(&common, &relevant, 4);
+    let common = json!({"classes": common});
+    let relevant = json!({"classes": relevant});
+    let (actual, split) = balanced_entries(&common, &relevant, "classes", 4);
+    assert_eq!(split, 2);
     assert_eq!(
         actual
             .iter()
@@ -169,9 +172,23 @@ fn balanced_schema_keeps_structure_question_matches_and_unique_terms() {
             .collect::<Vec<_>>(),
         ["rdf:type", "rdfs:label", "ex:timeZone", "ex:birthPlace"]
     );
-    assert_eq!(balanced_entries(&Value::Null, &relevant, 4).len(), 4);
-    assert_eq!(balanced_entries(&common, &Value::Null, 4).len(), 4);
-    assert!(balanced_entries(&common, &relevant, 0).is_empty());
+    assert_eq!(
+        balanced_entries(&Value::Null, &relevant, "classes", 4)
+            .0
+            .len(),
+        4
+    );
+    assert_eq!(
+        balanced_entries(&common, &Value::Null, "classes", 4)
+            .0
+            .len(),
+        4
+    );
+    assert!(
+        balanced_entries(&common, &relevant, "classes", 0)
+            .0
+            .is_empty()
+    );
 }
 #[test]
 fn display_preference_respects_type_namespaces_and_rival_match_evidence() {
@@ -350,4 +367,31 @@ fn direct_from_predicate_survives_a_full_page() {
     assert_eq!(predicates[0]["iri"], "ex:head");
     assert_eq!(predicates[1]["iri"], "ex:message");
     assert_eq!(predicates[2]["iri"], "ex:from");
+}
+
+#[test]
+fn large_schema_defers_equal_count_aliases_without_excluding_matches() {
+    let common = json!({
+        "totals": {"classes": 300},
+        "classes": [
+            {"iri":"wd:Q5", "instances":10},
+            {"iri":"dbo:Person","label":"Person","instances":10},
+            {"iri":"dbo:Place","instances":9},
+            {"iri":"dbo:City","instances":8},
+            {"iri":"dbo:Country","instances":7},
+            {"iri":"dbo:School","instances":6},
+            {"iri":"dbo:Team","instances":5}
+        ]
+    });
+    let relevant = json!({"classes":[{"iri":"wd:Q5"}, {"iri":"dbo:Lake"}]});
+    let (entries, head) = balanced_entries(&common, &relevant, "classes", 8);
+    assert_eq!(head, 2);
+    assert_eq!(entries.len(), 6);
+    assert_eq!(entries[0]["iri"], "dbo:Person");
+    assert_eq!(entries[1]["iri"], "dbo:Place");
+    assert_eq!(entries[2]["iri"], "wd:Q5");
+    assert_eq!(entries[3]["iri"], "dbo:Lake");
+    let (fallback, n) = balanced_entries(&common, &Value::Null, "classes", 8);
+    assert_eq!(&entries[..head], &fallback[..n]);
+    assert_eq!(fallback.len(), 7);
 }
