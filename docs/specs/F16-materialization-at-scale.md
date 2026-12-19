@@ -1659,10 +1659,10 @@ round, 24.5 s against 24.1 s for RDFS and 41.9 s against 40.7 s for OWL 2 RL, wh
 materialization runs none of the item's code beyond one entry per commit in the log's
 index, and on the laptop the build executes 0.4% more instructions in a one-thread
 OWL 2 RL run. The cause is not known. The slowdown is accepted with this item, and
-[ROADMAP](../ROADMAP.md) item 938 takes it up with the one-thread run it already
+[ROADMAP](../ROADMAP.md) item 941 takes it up with the one-thread run it already
 investigates.
 
-Item 938 stays open. A change of 100,000 triples under OWL 2 RL at 20 threads, read back
+Item 941 stays open. A change of 100,000 triples under OWL 2 RL at 20 threads, read back
 from the dataset, takes 5.86 to 5.99 s with this work against 6.25 to 6.40 s before it and
 5.69 to 5.96 s before the derived tier, so the read of the changes as ids recovers most
 of what the tier cost that run. A run without changes, which loads the kept closure into the tier, takes 1.82 s, against

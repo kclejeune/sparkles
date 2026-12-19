@@ -869,7 +869,7 @@ and `dt-rng-meet` then conclude the ranges these entail. A test derives both tab
 the integer bounds and checks them against the rules. A range that the tables extend
 still types each literal value of its property once per datatype it now names, so a
 property with a range of `xsd:byte` types each value six times where it typed it once,
-which roadmap item 1743 follows up.
+which roadmap item 1756 follows up.
 
 The conclusions of the other four state no axiom to check, and the test counts them as
 unchecked rather than as passes. `WebOnt-I5.5-005` and `WebOnt-I5.26-010` conclude a

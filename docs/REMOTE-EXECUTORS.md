@@ -93,7 +93,7 @@ store objects and a 5-GiB managed target. After a normal stop and resume onto a 
 machine, rebuilding the same commit at its stable path takes about 4 minutes with zero
 misses and produces the same binary. Because a full 40-GiB store consumes over a third of
 the 111 GB of own files a large worker restores, keeping saved files under that cap is
-tracked in [ROADMAP.md](ROADMAP.md) (item 858).
+tracked in [ROADMAP.md](ROADMAP.md) (item 762).
 
 Resuming onto a new machine downloads snapshot files in the background. If a file arrives
 while a compiler reads it, MBX discards the action and fails the build. `admit` therefore
@@ -188,7 +188,7 @@ transient scope `gate-prep-NAME`, which systemd ends with all its processes
 `GATE_BOAT_PREP_SECONDS` after it begins, 900 by default, and the runtime adds that bound,
 so a late activation still ends in time. `gate.sh` computes the runtime before it sends the
 start, so a slow dispatch can still carry a gate past the lead ([ROADMAP.md](ROADMAP.md),
-item 803). Partitions request
+item 762). Partitions request
 `TEST_PARTITION_TIMEOUT` and check again after archive transfer. Boat caps follow the
 original qualification deadline. The `--duration` screen option applies only to the
 retired Namespace executor and has no effect on a Boat worker.
@@ -232,15 +232,15 @@ the build, metadata service and host reserve, and `SPARKLES_BOAT_BUILD_MEMORY_MA
 the job environment. The build scope keeps `OOMPolicy=continue` so exceeding 13 GiB kills
 only a build process (if the host runs short first, the kernel chooses). Because resumed
 unreclaimable memory varies, the host formula is not part of that check
-([ROADMAP.md](ROADMAP.md), item 1092). `SPARKLES_BOAT_BUILD_MEMORY_MAX` accepts `8G` to
+([ROADMAP.md](ROADMAP.md), item 762). `SPARKLES_BOAT_BUILD_MEMORY_MAX` accepts `8G` to
 `13G` and `SPARKLES_BOAT_BUILD_JOBS` accepts `2` to `8`; out-of-range values fail before
 admission. Because a cold build of both revisions takes most of an hour, the worker's
 admitted lifetime must cover both builds, the screen and its reruns.
 
 Binaries built on a Boat worker differ from binaries built elsewhere, so timings from
 different providers or hosts are never compared. Boat and Namespace screens of the same
-two batches differed by roughly 10% in geometric mean ([ROADMAP.md](ROADMAP.md), item
-1133 settles the difference on an Intel host).
+two batches differed by roughly 10% in geometric mean; the archived Intel calibration
+evidence is recorded in [CHANGELOG.md](../CHANGELOG.md#key-matching-optional-probes-and-remote-calibration).
 
 The operator establishes actual native/cgroup/lease closure before supplying the fresh
 job-closure receipt. `boat:finish` validates that evidence and observes the guard's
@@ -365,7 +365,7 @@ verified stop after evidence and leases close.
 
 The `bench:nsc`, `bench:nsc-writes` and `bench:jena-nsc` tasks, the `nsc` executor and the
 `nsc` and `nsc:MACHINE` test shares are retired and unsupported ([ROADMAP.md](ROADMAP.md),
-item 1135). The underlying `nsc-*` helper scripts used by `bench:remote`,
+item 1134). The underlying `nsc-*` helper scripts used by `bench:remote`,
 `bench:remote-writes` and SSH build hosts keep their names and stay in use. Failed Boat
 operations never fall back silently to another provider or local host, and historical
 benchmark records retain their original provider and host attribution.

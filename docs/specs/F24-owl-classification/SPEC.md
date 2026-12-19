@@ -12277,7 +12277,7 @@ undeclared property is such a triple. A class assertion whose class is a blank n
 no triple of the terminology describes, such as `:x a _:c` alone, is one too. A
 classification later in a ROBOT chain, such as `relax` followed by `classify`, counts the
 unmapped triples of the input that the chain read, while a `check` there checks the
-mapped document, which has lost them, as roadmap item 1311 records. A classification with
+mapped document, which has lost them, as roadmap item 1309 records. A classification with
 unmapped triples still runs the modules' pass for its left-out axioms, whose answer the
 unmapped triples then override, and roadmap item 1309 records skipping it. A typing as `rdf:Property` alone, as RDFS
 vocabularies type their properties, carries no logical content, so a classification does

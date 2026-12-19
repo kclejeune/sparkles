@@ -18,7 +18,7 @@ This page consolidates the current technical and operational boundaries across a
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
 - Property paths return one witness, unbound endpoints scan all step subjects, and restricted union-graph readers can briefly see stale zero-length `*` rows.
-- Shared view circuits inherit creator budgets, and view maintenance is single-threaded per dataset.
+- View maintenance is single-threaded per dataset.
 - Backups and persistent clones restore views suspended, while in-memory clones drop them.
 - Views skip disclosure-guarded graphs and refuse multi-wildcard or clock-reading protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
