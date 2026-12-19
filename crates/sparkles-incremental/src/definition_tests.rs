@@ -388,10 +388,9 @@ fn failed_paused_view_uses_only_its_own_sidecar_and_never_resumes_the_placeholde
     let dir = tmp.path().join("views/bad");
     std::fs::create_dir_all(&dir).unwrap();
     let pause = definitions::Paused::now("restored");
-    let paused = super::views::to_bytes(&ViewDef::default(), Some(&pause)).unwrap();
     let original = b"\xff{";
-    std::fs::write(dir.join("view.json"), &paused).unwrap();
-    std::fs::write(dir.join("view.failed.json"), original).unwrap();
+    definitions::pause_failed_view(tmp.path(), "views/bad/view.json", original).unwrap();
+    let paused = std::fs::read(dir.join("view.json")).unwrap();
     {
         let (store, rt) = open(tmp.path());
         let cap = store.backup_capture("restored").unwrap();
@@ -414,6 +413,77 @@ fn failed_paused_view_uses_only_its_own_sidecar_and_never_resumes_the_placeholde
     let cap = store.backup_capture("repaired").unwrap();
     assert_eq!(cap.definitions[0].kind, "view");
     assert_eq!(step_of(&cap.definitions[0].bytes), 12);
+}
+
+#[test]
+fn reopening_a_clone_requires_the_referenced_original_for_capture_and_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source");
+    let dst = tmp.path().join("clone");
+    std::fs::create_dir(&src).unwrap();
+    definitions::pause_failed_view(&src, "views/bad/view.json", b"bad").unwrap();
+    {
+        let (s, _rt) = open(&src);
+        s.clone_to(&dst, &Default::default()).unwrap();
+    }
+    let original = dst.join("views/bad/view.failed.json");
+    std::fs::remove_file(&original).unwrap();
+    for damage in ["missing", "substituted"] {
+        if damage == "substituted" {
+            std::fs::write(&original, b"BAD").unwrap();
+        }
+        let (s, rt) = open(&dst);
+        assert!(rt.put(&s, "bad", ViewDef::table(query(1))).is_err());
+        assert!(s.backup_capture("live").is_err());
+        assert!(
+            s.clone_to(&tmp.path().join(damage), &Default::default())
+                .is_err()
+        );
+        drop(rt);
+        assert!(s.backup_capture("offline").is_err());
+        assert!(
+            s.clone_to(
+                &tmp.path().join(format!("offline-{damage}")),
+                &Default::default()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn future_view_stays_write_fenced_through_restore_and_persistent_clones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut root = tmp.path().join("restored");
+    std::fs::create_dir(&root).unwrap();
+    let original = br#"{"format":9,"query":"ASK {}"}"#;
+    definitions::pause_failed_view(&root, "views/newer/view.json", original).unwrap();
+    for generation in 0..=2 {
+        let (s, rt) = open(&root);
+        assert_eq!(
+            &*s.backup_capture("live").unwrap().definitions[0].bytes,
+            original
+        );
+        assert!(matches!(
+            rt.put(&s, "other", ViewDef::table(query(1))),
+            Err(sparkles_core::Error::Unsupported(_))
+        ));
+        assert!(rt.delete("newer").is_err());
+        assert!(rt.rebuild("newer").is_err());
+        let next = tmp.path().join(format!("clone-{generation}"));
+        if generation == 0 {
+            s.clone_to(&next, &Default::default()).unwrap();
+        }
+        drop(rt);
+        assert_eq!(
+            &*s.backup_capture("offline").unwrap().definitions[0].bytes,
+            original
+        );
+        if generation == 1 {
+            s.clone_to(&next, &Default::default()).unwrap();
+        }
+        root = next;
+    }
 }
 
 #[test]

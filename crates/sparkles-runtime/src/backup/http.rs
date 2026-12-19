@@ -331,6 +331,32 @@ fn record_test(e: &mut RepoEntry, t: &TestReport) {
             .find_map(|s| s.error.clone().filter(|_| !s.ok))
             .unwrap_or_else(|| "the connection test failed".into());
         e.mark_unreachable(&err);
+        // A failed step may have proved a violation or left support unknown.
+        // Report the decision used by the handle that will publish the next backup.
+        if let Some(repo) = &e.opened {
+            e.status.conditional_writes = repo.conditional_writes();
+            e.status.single_writer = repo.single_writer();
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_connection_test_records_the_cached_writer_mode() {
+    for conditional in [true, false] {
+        let mut cfg = RepoConfig::from_url("test", "memory://").unwrap();
+        cfg.conditional_writes = conditional;
+        let repo = Repository::open(&cfg, &Default::default()).await.unwrap();
+        let mut entry = RepoEntry::new(cfg, ConfigSource::Api);
+        entry.opened = Some(Arc::new(repo));
+        entry.status.single_writer = conditional;
+        entry.status.conditional_writes = Some(!conditional);
+        record_test(&mut entry, &TestReport::default());
+        assert!(!entry.status.reachable);
+        assert_eq!(entry.status.single_writer, !conditional);
+        assert_eq!(
+            entry.status.conditional_writes,
+            (!conditional).then_some(false)
+        );
     }
 }
 

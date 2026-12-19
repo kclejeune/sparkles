@@ -111,22 +111,61 @@ fn read(file: &Path, max: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn paused_bytes(path: &str, bytes: &[u8], pause: &Paused) -> Result<Vec<u8>> {
-    let def = views::parse(path, bytes)
-        .ok()
-        .map(|(def, _)| def)
-        .filter(|def| def.check().is_err())
-        .unwrap_or_default();
-    let paused = views::to_bytes(&def, Some(pause))?;
-    if paused.len() as u64 > 2 * MAX_DEFINITION_BYTES {
-        // Pretty-printing a compact array may exceed the paused-file bound.
-        // The original still travels intact beside a small inert placeholder.
-        return views::to_bytes(&views::ViewDef::default(), Some(pause));
-    }
-    Ok(paused)
+// Format 2 already fences readers that cannot pause a view. The failedView
+// reference has its own version, independent of the opaque original's format.
+const FAILED_VIEW_FORMAT: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FailedView {
+    format: u32,
+    original_sha256: String,
 }
 
-/// A single bounded read supplies the runtime and its backup snapshot. A future
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FailedPlaceholder {
+    format: u32,
+    paused: Paused,
+    failed_view: FailedView,
+}
+
+fn paused_bytes(bytes: &[u8], pause: &Paused) -> Result<Vec<u8>> {
+    let marker = FailedPlaceholder {
+        format: views::PAUSED_FORMAT,
+        paused: pause.clone(),
+        failed_view: FailedView {
+            format: FAILED_VIEW_FORMAT,
+            original_sha256: crate::managed::settings_digest(bytes),
+        },
+    };
+    serde_json::to_vec_pretty(&marker).map_err(|e| Error::Invalid(e.to_string()))
+}
+
+fn read_original(file: &Path, value: serde_json::Value) -> Result<(Vec<u8>, Paused)> {
+    let marker: FailedPlaceholder = serde_json::from_value(value)
+        .map_err(|e| Error::Corrupt(format!("{}: failedView: {e}", file.display())))?;
+    if marker.format != views::PAUSED_FORMAT || marker.failed_view.format != FAILED_VIEW_FORMAT {
+        return Err(Error::Unsupported(format!(
+            "{}: unknown failed view format {} with failedView version {}",
+            file.display(),
+            marker.format,
+            marker.failed_view.format
+        )));
+    }
+    let original = file.with_file_name(ORIGINAL);
+    let bytes = read(&original, MAX_DEFINITION_BYTES)?
+        .ok_or_else(|| Error::Corrupt(format!("{} is missing", original.display())))?;
+    if crate::managed::settings_digest(&bytes) != marker.failed_view.original_sha256 {
+        return Err(Error::Corrupt(format!(
+            "{}: SHA-256 mismatch",
+            original.display()
+        )));
+    }
+    Ok((bytes, marker.paused))
+}
+
+/// Bounded reads supply both the runtime and its backup snapshot. A future
 /// format remains protected against edits even when backup can copy it.
 pub struct StoredView {
     pub name: String,
@@ -138,7 +177,17 @@ pub struct StoredView {
 
 /// Visit each stored view in name order without retaining the whole set of
 /// parsed definitions during an offline capture.
-pub fn read_views(root: &Path, mut visit: impl FnMut(StoredView)) -> Result<()> {
+pub fn read_views(root: &Path, visit: impl FnMut(StoredView)) -> Result<()> {
+    visit_views(root, false, visit)
+}
+
+/// The public view reader rejects unparseable definitions and future formats.
+/// Backup and the live registry retain those bytes with a write fence for newer files.
+pub(crate) fn read_views_strict(root: &Path, visit: impl FnMut(StoredView)) -> Result<()> {
+    visit_views(root, true, visit)
+}
+
+fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> Result<()> {
     use std::fs;
     let kind = crate::formats::definition_kind("view").unwrap();
     let base = root.join(kind.dir);
@@ -154,37 +203,61 @@ pub fn read_views(root: &Path, mut visit: impl FnMut(StoredView)) -> Result<()> 
         let Ok(name) = dir.file_name().into_string() else {
             continue;
         };
-        if views::valid_name(&name) && dir.file_type()?.is_dir() {
+        if !views::valid_name(&name) {
+            continue;
+        }
+        let ty = dir.file_type()?;
+        if ty.is_symlink() {
+            return Err(Error::Invalid(format!(
+                "{} is not a plain directory",
+                dir.path().display()
+            )));
+        }
+        if ty.is_dir() {
             names.push(name);
         }
     }
     names.sort();
     for name in names {
         let path = kind.path(&name);
-        let Some(mut bytes) = read(&root.join(&path), 2 * MAX_DEFINITION_BYTES)? else {
+        let file = root.join(&path);
+        let Some(mut bytes) = read(&file, 2 * MAX_DEFINITION_BYTES)? else {
             continue;
         };
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| Error::Corrupt(format!("{path}: {e}")));
+        // A recognized reference must resolve. Never reclassify a damaged
+        // placeholder as another opaque original.
+        let (parsed, bound_pause) = match value {
+            Ok(v) if v.get("failedView").is_some() => {
+                let (original, pause) = read_original(&file, v)?;
+                bytes = original;
+                (views::parse(&path, &bytes), Some(pause))
+            }
+            other => (other.and_then(|v| views::parse_value(&path, v)), None),
+        };
         let mut newer = None;
-        let (def, paused) = match views::parse(&path, &bytes) {
+        let (mut def, mut paused) = match parsed {
             Ok(parsed) => parsed,
             Err(err) => {
+                if strict && (bound_pause.is_none() || matches!(err, Error::Unsupported(_))) {
+                    return Err(err);
+                }
                 if matches!(err, Error::Unsupported(_)) {
                     newer = Some(err.to_string());
                 }
                 (views::ViewDef::default(), None)
             }
         };
-        let failed = def.check().is_err();
-        if let Some(pause) = &paused {
-            if !failed {
-                bytes = views::to_bytes(&def, None)?;
-            } else if let Some(original) = read(
-                &views::dir(root, &name).join(ORIGINAL),
-                MAX_DEFINITION_BYTES,
-            )? && paused_bytes(&path, &original, pause)? == bytes
-            {
-                bytes = original;
+        let failed = bound_pause.is_some() || def.check().is_err();
+        if bound_pause.is_some() {
+            // Even a valid original supplied as a failed entry must never run.
+            if def.check().is_ok() {
+                def = views::ViewDef::default();
             }
+            paused = bound_pause;
+        } else if paused.is_some() && !failed {
+            bytes = views::to_bytes(&def, None)?;
         }
         if bytes.len() as u64 > MAX_DEFINITION_BYTES {
             return Err(Error::Invalid(format!(
@@ -353,7 +426,7 @@ pub fn write_all(root: &Path, defs: &[DefinitionFile], reason: Option<&str>) -> 
             let file = stage_file(root, &d.path)?;
             let pause = paused.clone().unwrap_or_else(|| Paused::now("restored"));
             write_new(&file.with_file_name(ORIGINAL), &d.bytes)?;
-            write_new(&file, &paused_bytes(&d.path, &d.bytes, &pause)?)?;
+            write_new(&file, &paused_bytes(&d.bytes, &pause)?)?;
         } else {
             let kind = crate::formats::definition_kind(d.kind)
                 .ok_or_else(|| Error::Invalid(format!("unknown definition kind {:?}", d.kind)))?;
@@ -390,7 +463,7 @@ pub fn write_all(root: &Path, defs: &[DefinitionFile], reason: Option<&str>) -> 
 pub fn pause_failed_view(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     check_failed(path, 1, bytes)?;
     let file = stage_file(root, path)?;
-    let paused = paused_bytes(path, bytes, &Paused::now("restored"))?;
+    let paused = paused_bytes(bytes, &Paused::now("restored"))?;
     write_new(&file.with_file_name(ORIGINAL), bytes)?;
     super::write_atomic(&file, &paused)
 }
@@ -530,5 +603,42 @@ mod tests {
             assert_eq!(&*defs[0].bytes, bytes);
             check_all(&defs).unwrap();
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn capture_refuses_a_symlinked_view_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("view.json"), b"{}").unwrap();
+        std::fs::create_dir(tmp.path().join("views")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("views/link")).unwrap();
+        let err = read_views(tmp.path(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("views/link"), "{err}");
+    }
+
+    #[test]
+    fn failed_view_binding_is_versioned_and_required() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut d = view("bad", "ASK {}");
+        d.kind = FAILED_VIEW;
+        d.bytes = b"not json".as_slice().into();
+        write_all(tmp.path(), std::slice::from_ref(&d), Some("cloned")).unwrap();
+        let path = tmp.path().join(&d.path);
+        let original = path.with_file_name(ORIGINAL);
+        let kind = crate::formats::definition_kind("view").unwrap();
+        assert_eq!(read_dir(tmp.path(), kind).unwrap(), [d.clone()]);
+        std::fs::remove_file(&original).unwrap();
+        assert!(read_dir(tmp.path(), kind).is_err());
+        std::fs::write(&original, b"also bad").unwrap();
+        assert!(read_dir(tmp.path(), kind).is_err());
+        std::fs::write(&original, &d.bytes).unwrap();
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        marker["failedView"]["format"] = 99.into();
+        std::fs::write(&path, marker.to_string()).unwrap();
+        assert!(matches!(
+            read_dir(tmp.path(), kind),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

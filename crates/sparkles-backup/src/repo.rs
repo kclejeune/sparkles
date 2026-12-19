@@ -774,20 +774,45 @@ pub(crate) fn is_already_exists(e: &object_store::Error) -> bool {
 pub async fn probe_create_only(store: &dyn ObjectStore) -> Result<()> {
     let key = layout::probe_key(Uuid::new_v4());
     let original = Bytes::from(Uuid::new_v4().to_string());
-    store
+    if let Err(e) = store
         .put_opts(&key, original.clone().into(), PutMode::Create.into())
-        .await?;
+        .await
+    {
+        reconcile_probe(store, &key, &original).await;
+        return Err(e.into());
+    }
     // Only remove a key whose first create we own, even on a failed check.
     let conflict = check_conflict(store, &key).await;
     let read = read_probe(store, &key, &original).await;
     let cleanup = store.delete(&key).await;
-    conflict?;
-    read?;
+    require_probe(conflict, SECOND_CREATE)?;
+    require_probe(read, CHANGED_CONTENT)?;
     cleanup?;
     Ok(())
 }
 
-async fn check_conflict(store: &dyn ObjectStore, key: &Key) -> Result<()> {
+// A lost acknowledgement can make the first create look like a conflict on
+// retry. Only the exact random body proves ownership of this otherwise unknown key.
+async fn reconcile_probe(store: &dyn ObjectStore, key: &Key, original: &[u8]) {
+    if matches!(read_probe(store, key, original).await, Ok(true)) {
+        let _ = store.delete(key).await;
+    }
+}
+
+const SECOND_CREATE: &str =
+    "the second conditional create succeeded: the service ignores If-None-Match";
+const CHANGED_CONTENT: &str = "read back different content after If-None-Match";
+
+// Ok(false) proves a violation. A request error leaves support undetermined.
+fn require_probe(result: Result<bool>, violation: &str) -> Result<()> {
+    if result? {
+        Ok(())
+    } else {
+        Err(BackupError::new(Code::RepositoryUnavailable, violation))
+    }
+}
+
+async fn check_conflict(store: &dyn ObjectStore, key: &Key) -> Result<bool> {
     match store
         .put_opts(
             key,
@@ -796,31 +821,32 @@ async fn check_conflict(store: &dyn ObjectStore, key: &Key) -> Result<()> {
         )
         .await
     {
-        Err(e) if is_already_exists(&e) => Ok(()),
-        Ok(_) => Err(BackupError::new(
-            Code::RepositoryUnavailable,
-            "the second conditional create succeeded: the service ignores If-None-Match",
-        )),
+        Err(e) if is_already_exists(&e) => Ok(true),
+        Ok(_) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
-async fn read_probe(store: &dyn ObjectStore, key: &Key, original: &[u8]) -> Result<()> {
-    let mut remaining = original;
-    let mut body = store.get(key).await?.into_stream();
-    let changed = || {
-        BackupError::new(
-            Code::RepositoryUnavailable,
-            "read back different content after If-None-Match",
-        )
-    };
+async fn read_probe(store: &dyn ObjectStore, key: &Key, original: &[u8]) -> Result<bool> {
+    let response = store.get(key).await?;
+    let size = response.meta.size;
+    let mut body = response.into_stream();
+    let mut received = 0;
+    let mut remaining = Some(original);
     while let Some(chunk) = body.try_next().await? {
-        remaining = remaining.strip_prefix(chunk.as_ref()).ok_or_else(changed)?;
+        received += chunk.len() as u64;
+        if received > original.len() as u64 {
+            return Ok(false);
+        }
+        remaining = remaining.and_then(|bytes| bytes.strip_prefix(chunk.as_ref()));
     }
-    if !remaining.is_empty() {
-        return Err(changed());
+    if size != received {
+        return Err(BackupError::new(
+            Code::RepositoryUnavailable,
+            "incomplete probe response",
+        ));
     }
-    Ok(())
+    Ok(remaining == Some(&[]))
 }
 
 impl crate::RepositoryOptions {
@@ -1239,10 +1265,7 @@ impl Repository {
             });
         }
         let key = layout::probe_key(Uuid::new_v4());
-        let body = Bytes::from(format!(
-            "sparkles connection test {}\n",
-            crate::now_rfc3339()
-        ));
+        let body = Bytes::from(Uuid::new_v4().to_string());
         let conditional_mode = self.config.conditional_writes;
         // create
         let t = Instant::now();
@@ -1268,6 +1291,7 @@ impl Repository {
             created.map(|_| ()).map_err(msg),
         ));
         if !steps[0].ok {
+            reconcile_probe(self.store.as_ref(), &key, &body).await;
             for s in [
                 TestStepKind::CreateAgain,
                 TestStepKind::Read,
@@ -1290,21 +1314,32 @@ impl Repository {
         // create again: must be refused
         let t = Instant::now();
         let again = if conditional {
-            check_conflict(self.store.as_ref(), &key)
-                .await
-                .map_err(|e| e.message().to_string())
+            check_conflict(self.store.as_ref(), &key).await
         } else {
-            Ok(())
+            Ok(true)
         };
-        conditional &= again.is_ok();
-        steps.push(step(TestStepKind::CreateAgain, t, again));
+        let mut violated = matches!(again, Ok(false));
+        steps.push(step(
+            TestStepKind::CreateAgain,
+            t,
+            require_probe(again, SECOND_CREATE).map_err(|e| e.message().to_string()),
+        ));
         // A service can return a conflict after overwriting the original.
         let t = Instant::now();
-        let read = read_probe(self.store.as_ref(), &key, &body)
-            .await
-            .map_err(|e| e.message().to_string());
-        conditional &= read.is_ok();
-        steps.push(step(TestStepKind::Read, t, read));
+        let read = read_probe(self.store.as_ref(), &key, &body).await;
+        violated |= matches!(read, Ok(false));
+        steps.push(step(
+            TestStepKind::Read,
+            t,
+            require_probe(read, CHANGED_CONTENT).map_err(|e| e.message().to_string()),
+        ));
+        // An inconclusive test must not turn concurrent publishers into
+        // single writers issuing HEAD followed by an unconditional overwrite.
+        if !conditional || violated {
+            self.conditional.store(COND_NO, Ordering::Relaxed);
+        } else if steps.iter().all(|s| s.ok) {
+            self.conditional.store(COND_YES, Ordering::Relaxed);
+        }
         // list
         let t = Instant::now();
         let listed = self
@@ -1325,13 +1360,9 @@ impl Repository {
         let t = Instant::now();
         let deleted = self.store.delete(&key).await.map_err(msg);
         steps.push(step(TestStepKind::Delete, t, deleted));
-        self.conditional.store(
-            if conditional { COND_YES } else { COND_NO },
-            Ordering::Relaxed,
-        );
         Ok(TestReport {
             ok: steps.iter().all(|s| s.ok),
-            conditional_writes: conditional,
+            conditional_writes: !self.single_writer(),
             steps,
         })
     }

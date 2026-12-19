@@ -146,12 +146,21 @@ pub async fn count(store: &dyn ObjectStore, prefix: &str) -> usize {
 pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Send + Sync;
 type Backdate = dyn Fn(RequestOp, &Key) -> chrono::Duration + Send + Sync;
 
+#[derive(Clone, Copy)]
+pub enum ProbeFault {
+    Get,
+    Stream,
+    LostAck,
+    Foreign,
+}
+
 /// A store that forwards to `inner`, except that `hook` may fail a put first (the
 /// fault-injection wrapper of the backend tests), and conditional creates may be
 /// ignored (`ignore_create`: a service without `If-None-Match`) or refused as not
 /// implemented (`no_create`: S3 with conditional puts disabled), and "already exists"
 /// may be answered as a precondition failure (`precondition`: 412).
 pub struct Faulty {
+    pub probe_fault: Option<ProbeFault>,
     /// Change only the metadata returned by the selected request.
     pub backdate: Arc<Backdate>,
     pub overwrite_then_conflict: bool,
@@ -169,6 +178,7 @@ impl Faulty {
     pub fn new(inner: Arc<dyn ObjectStore>) -> Faulty {
         Faulty {
             inner,
+            probe_fault: None,
             backdate: Arc::new(|_, _| chrono::Duration::zero()),
             overwrite_then_conflict: false,
             hook: None,
@@ -217,6 +227,20 @@ impl ObjectStore for Faulty {
         {
             b.wait().await;
         }
+        if opts.mode == PutMode::Create && location.as_ref().starts_with("probe/") {
+            match self.probe_fault {
+                Some(ProbeFault::LostAck) => {
+                    self.inner.put_opts(location, payload, opts).await?;
+                    return Err(generic("503 lost acknowledgement"));
+                }
+                Some(ProbeFault::Foreign) => {
+                    self.inner
+                        .put(location, PutPayload::from_static(b"another writer"))
+                        .await?;
+                }
+                _ => {}
+            }
+        }
         if opts.mode == PutMode::Create {
             if self.no_create {
                 return Err(object_store::Error::NotImplemented {
@@ -262,6 +286,17 @@ impl ObjectStore for Faulty {
             RequestOp::Get
         };
         let mut result = self.inner.get_opts(location, options).await?;
+        if location.as_ref().starts_with("probe/") {
+            match self.probe_fault {
+                Some(ProbeFault::Get) => return Err(generic("503 failed probe GET")),
+                Some(ProbeFault::Stream) => {
+                    result.payload = object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::once(async { Err(generic("broken probe stream")) }),
+                    ));
+                }
+                _ => {}
+            }
+        }
         result.meta.last_modified -= (self.backdate)(op, location);
         Ok(result)
     }

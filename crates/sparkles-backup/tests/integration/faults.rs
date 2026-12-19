@@ -52,6 +52,61 @@ async fn one_name_one_winner() {
     assert_eq!(v.status, VerifyStatus::Warning);
 }
 
+#[tokio::test]
+async fn failed_probe_reads_preserve_create_only_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    make_db(&a);
+    make_db(&b);
+    for fault in [ProbeFault::Get, ProbeFault::Stream] {
+        let mut f = Faulty::new(mem());
+        f.probe_fault = Some(fault);
+        f.manifest_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let repo = open_on(Arc::new(f), &memory_config("shared")).await;
+        let report = repo.test().await.unwrap();
+        assert!(!report.ok && report.steps[1].ok && !report.steps[2].ok);
+        let (oa, ob) = (opts("same", "a"), opts("same", "b"));
+        let (x, y) = tokio::join!(
+            repo.create(closed_source(&a), &oa),
+            repo.create(closed_source(&b), &ob),
+        );
+        let (winner, loser) = match (x, y) {
+            (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+            other => panic!("expected exactly one winner: {other:?}"),
+        };
+        assert_eq!(loser.code(), Code::BackupExists);
+        assert_eq!(
+            repo.manifest("same").await.unwrap().dataset.id,
+            winner.dataset.id
+        );
+        assert_eq!(repo.conditional_writes(), None);
+        assert!(report.conditional_writes && !repo.single_writer());
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_probe_create_cleans_up_only_its_own_bytes() {
+    use sparkles_backup::repo::probe_create_only;
+    for strict in [true, false] {
+        for (fault, remaining) in [(ProbeFault::LostAck, 0), (ProbeFault::Foreign, 1)] {
+            let inner = mem();
+            let mut f = Faulty::new(inner.clone());
+            f.probe_fault = Some(fault);
+            let repo = open_on(Arc::new(f), &memory_config("ambiguous")).await;
+            if strict {
+                assert!(probe_create_only(repo.store().as_ref()).await.is_err());
+            } else {
+                assert!(!repo.test().await.unwrap().ok);
+            }
+            assert_eq!(count(inner.as_ref(), "probe").await, remaining);
+            if remaining == 0 {
+                assert_eq!(repo.requests().put.error, 1);
+                assert_eq!(repo.requests().delete.ok, 1);
+            }
+        }
+    }
+}
+
 /// A cancelled backup leaves no manifest; the next attempt reuses what it uploaded.
 #[tokio::test]
 async fn cancel_then_reuse() {
