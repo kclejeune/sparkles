@@ -15957,6 +15957,13 @@ stay the same. Each request still sends the full text. The provider decides
 whether to reuse a prefix. Sparkles creates no explicit Gemini cache and holds
 no cache identifier between questions.
 
+On Google's endpoint and its evaluation proxy, Sparkles asks Gemini to skip
+implicit cache writes for summaries, explanations, optimizations and connectivity
+tests. Drafts and repairs allow writes by default. Setting `promptCaching.enabled`
+to `false` skips writes for every Gemini request. The opt-out still allows
+cached reads. Requests with this Google option or an OpenAI routing key do
+not follow redirects.
+
 ```json
 "claude": {
   "kind": "anthropic", "endpoint": "https://api.anthropic.com",
